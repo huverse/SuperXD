@@ -253,3 +253,63 @@ test('清空、损坏、超限与写失败均撤下旧内容，课表和漫画�
   form.onUpdateForm('week');
   expectCleared();
 });
+
+test('无痕撤卡部分失败后重启仍可重试，全部刷新成功才清除待撤标记', async () => {
+  const first = widgets();
+  first.add('recent', 2);
+  first.add('week', 4);
+  first.add('course', 2, 'course_card');
+  await first.publish(snapshot);
+  const update = first.formProvider.updateForm;
+  first.formProvider.updateForm = async (id, data) => {
+    if (id === 'recent') throw new Error('ipc');
+    await update(id, data);
+  };
+  await assert.rejects(first.publish({items: []}), /WIDGET_UPDATE_FAILED/);
+  assert.equal(first.sent.at(-1).data.rowsJson, '[]');
+  assert.equal(first.values.has('anime_snapshot'), false);
+  assert.equal(first.values.get('anime_clear_pending'), true);
+  const retry = widgets(18, first.values);
+  retry.formProvider.updateForm = async () => { throw new Error('ipc'); };
+  await assert.rejects(invoke(retry.plugin, 'retryAnimeClear'), /WIDGET_UPDATE_FAILED/);
+  assert.equal(first.values.get('anime_clear_pending'), true);
+  const recovered = widgets(18, first.values);
+  assert.equal(await invoke(recovered.plugin, 'retryAnimeClear'), null);
+  assert.deepEqual(recovered.sent.map(entry => entry.id), ['recent', 'week']);
+  assert.equal(recovered.sent[0].data.hasRecent, false);
+  assert.equal(recovered.sent[1].data.rowsJson, '[]');
+  assert.equal(first.values.has('anime_clear_pending'), false);
+  assert.equal(await invoke(recovered.plugin, 'retryAnimeClear'), null);
+  assert.equal(recovered.sent.length, 2);
+});
+
+test('撤卡重试在发布队列内复核待撤状态，不覆盖已替代的新快照', async () => {
+  const first = widgets();
+  first.add('recent', 2);
+  first.formProvider.updateForm = async () => { throw new Error('ipc'); };
+  await assert.rejects(first.publish({items: []}), /WIDGET_UPDATE_FAILED/);
+  const reopened = widgets(18, first.values);
+  await Promise.all([reopened.publish(snapshot), invoke(reopened.plugin, 'retryAnimeClear')]);
+  assert.equal(reopened.sent.length, 1);
+  assert.equal(reopened.sent[0].data.title, recent.title);
+  assert.equal(JSON.parse(first.values.get('anime_snapshot')).title, recent.title);
+  assert.equal(first.values.has('anime_clear_pending'), false);
+});
+
+test('撤卡确认写盘失败时保留待撤标记，恢复前台仍能核实并补撤', async () => {
+  const current = widgets();
+  current.add('recent', 2);
+  await current.publish(snapshot);
+  const flush = current.store.flushSync;
+  current.store.flushSync = () => {
+    if (!current.values.has('anime_clear_pending')) throw new Error('failed');
+  };
+  await assert.rejects(current.publish({items: []}), /WIDGET_UPDATE_FAILED/);
+  assert.equal(current.values.get('anime_clear_pending'), true);
+  current.store.flushSync = flush;
+  const before = current.sent.length;
+  await invoke(current.plugin, 'retryAnimeClear');
+  assert.equal(current.sent.length, before + 1);
+  assert.equal(current.sent.at(-1).data.hasRecent, false);
+  assert.equal(current.values.has('anime_clear_pending'), false);
+});

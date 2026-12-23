@@ -52,17 +52,23 @@ export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
       case 'publish':
       case 'publishManga':
       case 'publishAnime':
+      case 'retryAnimeClear':
       case 'theme': {
         const publish = call.method !== 'theme';
-        const name = call.method === 'publishAnime' ? 'anime_card'
+        const retry = call.method === 'retryAnimeClear';
+        const name = retry || call.method === 'publishAnime' ? 'anime_card'
           : call.method === 'publishManga' ? 'manga_card' : 'course_card';
-        const value = call.argument(publish ? 'snapshot' : 'theme') as string | null;
+        const value = retry ? '{"items":[]}' : call.argument(publish ? 'snapshot' : 'theme') as string | null;
         if (typeof value !== 'string' || !value) {
           result.error('WIDGET_ARGUMENT', '卡片数据不完整', null);
           return;
         }
         // 主题与快照共享队列，旧的系统更新不能晚于新账号的更新提交。
         this.pending = this.pending.then(async () => {
+          if (retry && !CourseWidgetStore.animeClearPending(ctx)) {
+            result.success(null);
+            return;
+          }
           if (publish) {
             let snapshot = '';
             try {
@@ -71,6 +77,7 @@ export class SuperXdWidgetPlugin implements FlutterPlugin, MethodCallHandler {
               // 使用本次数据，避免回读失败把有效内容变成空卡片。写失败则撤下旧内容。
               await this.refreshAllForms(ctx, [name], snapshot);
             }
+            if (name === 'anime_card' && !snapshot) CourseWidgetStore.confirmAnimeClear(ctx);
           } else {
             CourseWidgetStore.saveTheme(ctx, value);
             await this.refreshAllForms(ctx, ['course_card', 'toolbox_card', 'manga_card', 'anime_card'], undefined, value);

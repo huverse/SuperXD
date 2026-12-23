@@ -1,5 +1,8 @@
 import 'package:superxd/domain/background_task.dart';
 
+/// 只有明确未投递才保留待提醒水位。投递已发起但回执丢失时避免重复推送。
+enum AnimeNoticeResult { notSent, unknown, sent }
+
 /// 仅在用户打开提醒时申请权限，未授权时保留原设置。
 final class AnimeNotificationDenied implements Exception {
   const AnimeNotificationDenied();

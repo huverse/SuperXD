@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'package:superxd/domain/anime_sync_models.dart' show AnimeSyncTitleException;
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
@@ -106,7 +107,15 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
       if (!mounted) return;
       if (task != _Task.sync && error is! FormatException) await _load();
       if (!mounted) return;
-      if (task == _Task.sync) {
+      if (error is AnimeSyncTitleException) {
+        final key = error.searchKey;
+        final hint = key == null ? '有番名无法同步，请检查本机追番' : '番名无法同步，请在追番中搜索「$key」并取消追番';
+        if (task == _Task.sync) {
+          _status = hint;
+        } else {
+          showCampusToast(context, hint);
+        }
+      } else if (task == _Task.sync) {
         _status = '同步未完成，请核对网络和服务器配置';
       } else {
         showCampusToast(context, switch (task) {

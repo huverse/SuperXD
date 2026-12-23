@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 import 'package:superxd/device/campus_notifications.dart';
+import 'package:superxd/domain/anime_maintenance_models.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/sync_record.dart';
@@ -58,25 +59,45 @@ class SyncNotifications implements SyncNotices {
   }
 
   // 只接收本轮有新集的番剧数。系统通知与点击参数均不携带番剧、账号或播放信息。
-  Future<void> showAnime(int count, {bool Function()? keepGoing}) async {
-    if (count <= 0 || keepGoing?.call() == false) return;
-    if (campusIsOhos) {
-      final shown = await _ohosReminder.invokeMethod<bool>('showAnimeNotice', {'count': count});
-      if (shown != true) throw StateError('追番更新通知未送达');
-      return;
+  Future<AnimeNoticeResult> showAnime(int count, {bool Function()? keepGoing}) async {
+    if (count <= 0 || keepGoing?.call() == false) return AnimeNoticeResult.notSent;
+    // 分别限时，避免权限检查超时后迟到的回包继续发通知。
+    const timeout = Duration(seconds: 1);
+    try {
+      if (!await _allowed().timeout(timeout)) return AnimeNoticeResult.notSent;
+    } catch (error, stack) {
+      campusLog('[SyncNotices] action=anime_permission errorType=${error.runtimeType}\n$stack');
+      return AnimeNoticeResult.notSent;
     }
-    if (!await _allowed()) throw StateError('通知权限未开启');
-    if (keepGoing?.call() == false) return;
-    await _plugin.show(
-      id: _animeId,
-      title: '追番更新',
-      body: '有 $count 部在追番剧更新了',
-      notificationDetails: _animeDetails,
-      payload: animeUpdatesPayload,
-    );
+    if (keepGoing?.call() == false) return AnimeNoticeResult.notSent;
+    try {
+      if (campusIsOhos) {
+        final shown = await _ohosReminder.invokeMethod<bool>('showAnimeNotice', {'count': count}).timeout(timeout);
+        return switch (shown) {
+          true => AnimeNoticeResult.sent,
+          false => AnimeNoticeResult.notSent,
+          null => AnimeNoticeResult.unknown,
+        };
+      }
+      await _plugin.show(
+        id: _animeId,
+        title: '追番更新',
+        body: '有 $count 部在追番剧更新了',
+        notificationDetails: _animeDetails,
+        payload: animeUpdatesPayload,
+      ).timeout(timeout);
+      return AnimeNoticeResult.sent;
+    } catch (error, stack) {
+      campusLog('[SyncNotices] action=show_anime errorType=${error.runtimeType}\n$stack');
+      return error is MissingPluginException ? AnimeNoticeResult.notSent : AnimeNoticeResult.unknown;
+    }
   }
 
   Future<bool> _allowed() async {
+    if (campusIsOhos) {
+      final status = await _ohosReminder.invokeMapMethod<String, Object?>('capability');
+      return status?['notifications'] == true;
+    }
     await initializeCampusNotifications(_plugin);
     return switch ((_android, _ios)) {
       (final android?, _) => await android.areNotificationsEnabled() ?? false,

@@ -14,6 +14,7 @@ const KEY_MANGA_FORM_IDS = 'manga_form_ids';
 const KEY_MANGA_SNAPSHOT = 'manga_snapshot';
 const KEY_ANIME_FORM_IDS = 'anime_form_ids';
 const KEY_ANIME_SNAPSHOT = 'anime_snapshot';
+const KEY_ANIME_CLEAR_PENDING = 'anime_clear_pending';
 const FORM_KEYS: Array<string> = [KEY_FORM_IDS, KEY_TOOLBOX_IDS, KEY_MANGA_FORM_IDS, KEY_ANIME_FORM_IDS];
 
 function formKey(name: string): string {
@@ -246,6 +247,11 @@ export class CourseWidgetStore {
       }
       if (snapshot) store.putSync(key, snapshot);
       else store.deleteSync(key);
+      if (key === KEY_ANIME_SNAPSHOT) {
+        // 空快照与待撤标记一起落盘。FormKit 更新未确认时，重启仍可重发空状态。
+        if (snapshot) store.deleteSync(KEY_ANIME_CLEAR_PENDING);
+        else store.putSync(KEY_ANIME_CLEAR_PENDING, true);
+      }
       store.flushSync();
       CourseWidgetStore.invalidSnapshots.delete(key);
       return snapshot;
@@ -253,6 +259,25 @@ export class CourseWidgetStore {
       // 写入失败时优先移除旧快照。删除失败仍由调用方发布空状态并报告失败。
       store.deleteSync(key);
       store.flushSync();
+      throw error as Error;
+    }
+  }
+
+  static animeClearPending(context: common.Context): boolean {
+    const store = openPrefs(context);
+    if (!store) throw new Error('widget preferences unavailable');
+    return store.getSync(KEY_ANIME_CLEAR_PENDING, false) === true;
+  }
+
+  static confirmAnimeClear(context: common.Context): void {
+    const store = openPrefs(context);
+    if (!store) throw new Error('widget preferences unavailable');
+    try {
+      store.deleteSync(KEY_ANIME_CLEAR_PENDING);
+      store.flushSync();
+    } catch (error) {
+      // deleteSync 已先改内存，落盘未确认时仍要让同一进程的下次前台复核看到待撤。
+      store.putSync(KEY_ANIME_CLEAR_PENDING, true);
       throw error as Error;
     }
   }

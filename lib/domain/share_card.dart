@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:superxd/domain/anime_media_resolve.dart';
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -312,6 +313,7 @@ final class AnimeWatchListShare extends ShareCard {
       final id = item.bangumiId;
       final url = item.referenceUrl;
       if (!isPublicAnimeLabel(item.title, maxLength: 256) ||
+          !AnimeSyncLocalFollow.isPortableTitle(item.title) ||
           item.status == AnimeFollowStatus.none ||
           id != null && (id < 1 || id > 0x7fffffff) ||
           item.watchedEpisodes < 0 || item.watchedEpisodes > 0x7fffffff ||

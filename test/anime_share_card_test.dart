@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/share_card.dart';
 
 void main() {
@@ -49,6 +50,26 @@ void main() {
     expect(() => list([const AnimeWatchListItem(title: '星海', status: AnimeFollowStatus.none)]), invalid);
     expect(() => decoded.items.clear(), throwsUnsupportedError);
     expect(decodeShareCard({...encodeShareCard(card), 'version': 2}), isA<UnknownShare>());
+  });
+
+  test('有无编号的番单都在发送和接收时拒绝同步不接受的盘符路径', () {
+    for (final title in ['C:/作品', '片名=d:/作品']) {
+      expect(AnimeSyncLocalFollow.isPortableTitle(title), isFalse);
+      for (final id in [null, 42]) {
+        final item = AnimeWatchListItem(title: title, bangumiId: id);
+        expect(() => list([item]), invalid);
+        expect(
+          () => decodeShareCard({
+            'type': AnimeWatchListShare.typeName,
+            'version': 1,
+            'body': {
+              'items': [item.toJson()],
+            },
+          }),
+          invalid,
+        );
+      }
+    }
   });
 
   test('番单拒绝私密链接、隐藏路径和敏感展示字段', () {

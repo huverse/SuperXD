@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -133,6 +134,9 @@ class _AnimeCardTileState extends State<_AnimeCardTile> {
       if (!mounted || ModalRoute.of(context)?.isCurrent != true || ports != widget.service.ports) return;
       final opened = await ports.openAnimeFormManager?.call();
       if (mounted && opened != true) showCampusToast(context, '请从系统卡片管理添加追番卡片');
+    } catch (error, stack) {
+      campusLog('[AnimeWidget] action=add errorType=${error.runtimeType}\n$stack');
+      if (mounted) showCampusToast(context, '追番卡片更新失败，请重试');
     } finally {
       if (mounted) setState(() => _opening = false);
     }

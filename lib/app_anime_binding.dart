@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:superxd/app_anime_player.dart';
+import 'package:superxd/app_anime_widgets.dart';
 import 'package:superxd/device/anime_external_export.dart';
 import 'package:superxd/device/anime_widget_publisher.dart';
 import 'package:superxd/domain/anime_kazumi_rule.dart'
@@ -39,11 +40,12 @@ import 'package:superxd/toolbox/cinema/anime/anime_ui_ports.dart';
 AnimeUiPorts bindAnimeGatewayUi(
   AnimeGatewayPort port, {
   bool Function()? animeEnabled,
+  AnimeWidgetLifecycle? animeWidgets,
   AnimeMaintenancePort? maintenance,
   Future<void> Function()? onCleared,
 }) {
   if (port is! AnimeGatewayWorkspace) throw ArgumentError('需要完整的动漫工作区');
-  final card = campusIsOhos ? _AnimeCardBinding(port, animeEnabled) : null;
+  final card = campusIsOhos ? _AnimeCardBinding(port, animeEnabled, animeWidgets) : null;
   final catalog = AnimeCatalogBinding(port, onCalendar: card?.updateCalendar);
   final extensions = AnimeExtensionBinding(port);
   final sources = AnimeSourcesBinding(port);
@@ -64,7 +66,7 @@ AnimeUiPorts bindAnimeGatewayUi(
     onCleared: () async {
       // 清除时页面可能已退出，不能依赖重新绑定工作区或下一次发布才能撤下快照。
       await Future.wait([
-        if (card != null) const AnimeWidgetPublisher().clear(),
+        if (card != null) card.widgets.clear(),
         if (onCleared != null) onCleared(),
       ]);
     },
@@ -75,15 +77,19 @@ typedef AnimeCalendarWeek = Map<int, List<catalog.AnimeBangumiSubject>>;
 
 /// 每个句柄仅保留当前放送表的星期与钟点。卡片沿用页面结果，不另发网络请求。
 final class _AnimeCardBinding {
-  _AnimeCardBinding(this.workspace, this.enabled) : current = workspace.captureGeneration();
+  _AnimeCardBinding(this.workspace, bool Function()? enabled, AnimeWidgetLifecycle? lifecycle)
+    : current = workspace.captureGeneration(),
+      enabled = enabled ?? (lifecycle == null ? null : () => lifecycle.enabled),
+      widgets = lifecycle ?? _standalone;
 
   final AnimeGatewayWorkspace workspace;
+  static final _standalone = AnimeWidgetLifecycle();
+  final AnimeWidgetLifecycle widgets;
   final bool Function()? enabled;
   final bool Function() current;
   bool get active => current() && (enabled?.call() ?? true);
   static const _publisher = AnimeWidgetPublisher();
   static const _watching = AnimeFollowQuery(status: AnimeFollowStatus.watching, limit: 100);
-  static int _revision = 0;
   Map<int, (int, String?)>? _calendar;
 
   void updateCalendar(AnimeCalendarWeek week) {
@@ -92,7 +98,9 @@ final class _AnimeCardBinding {
       for (final day in week.entries)
         for (final entry in day.value) entry.id: (day.key, entry.airTime),
     };
-    unawaited(publish());
+    unawaited(publish().catchError((Object error, StackTrace stack) {
+      campusLog('[AnimeWidget] action=calendar errorType=${error.runtimeType}\n$stack');
+    }));
   }
 
   Iterable<AnimeWidgetSchedule> _schedule(List<AnimeFollowRecord> records) sync* {
@@ -107,18 +115,15 @@ final class _AnimeCardBinding {
   }
 
   Future<void> publish() async {
+    if (!current()) return;
+    if (workspace.currentSettings.incognito) return widgets.clear();
     if (!active) return;
-    final ticket = ++_revision;
-    try {
-      if (workspace.currentSettings.incognito) return await _publisher.clear();
-      final (watching, history) = await (workspace.listFollows(_watching), workspace.listHistory(limit: 1)).wait;
-      // 另一入口清空或撤权时，旧的日历回调不得恢复已撤下的标题。
-      if (ticket != _revision || !active) return;
-      if (workspace.currentSettings.incognito) return await _publisher.clear();
-      await _publisher.publish(recent: history.firstOrNull, schedule: _schedule(watching));
-    } catch (error, stack) {
-      campusLog('[AnimeWidget] action=publish errorType=${error.runtimeType}\n$stack');
-    }
+    final currentPublication = widgets.beginPublication();
+    final (watching, history) = await (workspace.listFollows(_watching), workspace.listHistory(limit: 1)).wait;
+    // 另一入口清空或撤权时，旧的日历回调不得恢复已撤下的标题。
+    if (!currentPublication() || !active) return;
+    if (workspace.currentSettings.incognito) return widgets.clear();
+    await widgets.publish(history.firstOrNull, _schedule(watching));
   }
 
   Future<bool> open() async => active && await _publisher.openFormManager();

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
+import 'package:superxd/domain/anime_maintenance_models.dart';
 import 'package:superxd/domain/background_task.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
@@ -34,7 +35,7 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
   final bool Function() enabled;
   final Future<bool> Function() onWifi;
   final Future<CampusTimetable> Function() timetable;
-  final Future<void> Function(int count, {bool Function()? keepGoing}) notify;
+  final Future<AnimeNoticeResult> Function(int count, {bool Function()? keepGoing}) notify;
   final Future<AnimeMaintenanceGate> Function()? openGate;
   final Future<void> Function()? onChecked;
   final DateTime Function() _now;
@@ -83,7 +84,9 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
       final gate = opened?.enabled ?? enabled;
       if (!active() || !gate()) return;
       final classes = prefs.respectQuietHours ? (await timetable()).items : const <CourseOccurrence>[];
-      bool proceed() => active() && gate() && classQuietUntil(_now().toUtc(), classes) == null;
+      bool Function()? pageCurrent;
+      bool proceed() =>
+          active() && gate() && (pageCurrent?.call() ?? true) && classQuietUntil(_now().toUtc(), classes) == null;
       if (!proceed() || prefs.wifiOnly && !await onWifi() || !proceed()) return;
       final owner = await ownership.openResource(
         () async => _CheckOwner(
@@ -101,6 +104,7 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
       if (owner == null || !proceed()) return;
       _active = owner;
       final page = await owner.workspace.watchingBangumiPage(old.cursor, batchSize + 1);
+      pageCurrent = page.current;
       final aired = Map.of(old.aired);
       // 只在有当天正片时查询，每轮共享一次。缺少明确时刻的当天分集留到次日。
       late final calendar = owner.bangumi.fetchCurrentCalendar();
@@ -114,7 +118,7 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
       var cursor = '';
       var count = 0;
       var checked = 0;
-      for (final key in page.take(batchSize)) {
+      for (final key in page.keys.take(batchSize)) {
         if (!proceed()) return;
         // 预留写盘和通知时间，慢请求不应吞掉本轮已完成的进度。
         final budget = deadline.difference(_now()) - const Duration(seconds: 2);
@@ -148,16 +152,16 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
       if (!proceed()) return;
       final next = AnimeCheckState(
         prefs.copyWith(lastCheckedAt: startedAt),
-        cursor: checked == page.length ? '' : cursor,
+        cursor: checked == page.keys.length ? '' : cursor,
         aired: aired,
       );
-      // 每轮至多投递一次，系统投递结果不明时不重复推送。
-      if (!await store.commit(old, next, proceed)) return;
-      try {
-        if (count > 0 && proceed()) await notify(count, keepGoing: proceed);
-      } finally {
-        if (proceed()) await onChecked?.call();
-      }
+      final committed = await store.commit(
+        old,
+        next,
+        proceed,
+        notify: count > 0 ? () => notify(count, keepGoing: proceed) : null,
+      );
+      if (committed && proceed()) await onChecked?.call();
     } finally {
       _active = null;
       _running = false;

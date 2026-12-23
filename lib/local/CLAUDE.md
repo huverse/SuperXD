@@ -6,7 +6,8 @@
 
 - cinema_mode_store.dart 的 FileCinemaModePrefStore 串行原子更新 toolbox/cinema/mode_pref.json，仅存启动模式与上次模式，缺失或损坏时回落普通模式，与两库无关。
 - anime_maintenance_store.dart 在动漫目录内原子保存偏好、轮转游标与已播基线，保留上限见 AnimeMaintenanceStore.limit。清空时共享锁并作废旧版本。后台读取灰度用 rollout_memory.dart 的只读模式。
-- anime_workspace.dart 按在看列表游标检查更新，番单导入在事务内去重并保留本机状态。anime_offline_store.dart 在导出期间锁定分集至原生回执，见 anime_export_test.dart。
+- anime_workspace.dart 的在看分页随追番写入、导入、恢复或清空失效。番单导入在事务内去重并校验实际保留的无编号番名，见 anime_webdav_binding_test.dart。
+- anime_maintenance_store.dart 在锁内准备临时文件并确认投递状态，明确未发送时保留原水位和检查时间，见 anime_maintenance_test.dart。
 - anime_offline_store.dart 在读锁内捕获成品代次，删除、重发和清空前先撤销租约并等传输结束。导出锁定分集至原生回执，见 anime_export_test.dart。
 - anime_database.dart 管独立的 toolbox/anime/anime.db。鸿蒙物理库在 RDB 同名子目录，跳过日志与同步策略设置。索引按追番分组、最近使用和季集顺序排列。
 - anime_workspace.dart 的 openAnimeWorkspace 接受应用支持目录，同一设备各入口共享连接与清理锁。按番、季、集、剪辑、源与线路保留各自最新记录，清除时回收全部动漫数据，iOS 保留带备份排除标记的空目录。

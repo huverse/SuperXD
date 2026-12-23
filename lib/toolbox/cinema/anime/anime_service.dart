@@ -259,6 +259,16 @@ class AnimeService extends ChangeNotifier {
   int _writes = 0;
   bool get busy => _writes != 0;
 
+  Future<bool> _publishWidget() async {
+    try {
+      await ports.publishAnimeWidget?.call();
+      return true;
+    } catch (error, stack) {
+      campusLog('[AnimeWidget] action=publish errorType=${error.runtimeType}\n$stack');
+      return false;
+    }
+  }
+
   // 清空与关库须等本页发起的读写全部结束。过期查询在轮到执行前、结果返回后各检查一次。
   Future<bool> _run(String action, Future<void> Function() task, {bool write = true}) {
     if (_closing != null) return Future.value(false);
@@ -272,15 +282,11 @@ class AnimeService extends ChangeNotifier {
         return false;
       } finally {
         // 回读持久化状态。清空全部数据另走 onCleared，退出页面也会撤下旧快照。
-        if (const {
+        if (_ports != null && const {
           'load', 'refresh_progress', 'save_follow', 'add_follow', 'delete_follow',
-          'delete_history', 'clear_history', 'incognito', 'settings',
+          'delete_history', 'clear_history', 'settings',
         }.contains(action)) {
-          try {
-            await _ports?.publishAnimeWidget?.call();
-          } catch (error, stack) {
-            campusLog('[AnimeWidget] action=publish errorType=${error.runtimeType}\n$stack');
-          }
+          await _publishWidget();
         }
         if (write) _writes--;
         if (_closing == null) notifyListeners();
@@ -442,8 +448,17 @@ class AnimeService extends ChangeNotifier {
     _settings = settings.copyWith(startupMode: mode);
   });
 
-  Future<bool> setIncognito(bool value) =>
-      _run('incognito', () => _save((s) => s.copyWith(incognito: value)));
+  // 返回值只表示偏好是否已保存。桌面撤卡失败时无痕仍生效，单独通知本次操作的界面。
+  Future<bool> setIncognito(bool value, {VoidCallback? onWidgetClearFailed}) async {
+    var clearFailed = false;
+    final saved = await _run('incognito', () async {
+      await _save((s) => s.copyWith(incognito: value));
+      final published = await _publishWidget();
+      clearFailed = value && !published;
+    });
+    if (clearFailed) onWidgetClearFailed?.call();
+    return saved;
+  }
 
   Future<bool> sortFollows(AnimeFollowSort sort) => _run('sort', () async {
     await _save((s) => s.copyWith(followSort: sort));

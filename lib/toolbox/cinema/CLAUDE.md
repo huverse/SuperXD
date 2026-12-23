@@ -23,7 +23,7 @@
 - anime_sync_webdav.dart 经 anime_sync_webdav_port.dart 配置并测试 WebDAV、同步快照和导出恢复加密备份。恢复码与冲突确认见 anime_sync_webdav_dialogs.dart。
 - anime_link_inbox.dart 按用途排队去重，单类上限见 _maxPendingPerKind，逐条过期。加仓交给扩展确认页，灰度撤回取消本次自动授权。漫画仍使用原收件箱。见 anime_deep_links_test.dart。
 - anime_share_sheet.dart 为番单与一起看邀请提供公开预览、复制和分享。anime_shared_list_page.dart 经确认导入并保留本机进度。见 anime_send_share_test.dart 和 anime_received_share_test.dart。
-- anime_more_view.dart 在鸿蒙提供追番桌面卡片入口。提醒开关和通知授权见 anime_maintenance_ui_test.dart，离线媒体、字幕弹幕与加密快照导出见 anime_export_test.dart 和 anime_ui_downloads.dart。
+- anime_more_view.dart 在鸿蒙提供追番桌面卡片入口。无痕偏好和撤卡结果分别反馈。撤卡失败、提醒开关和通知授权见 anime_maintenance_ui_test.dart，离线媒体、字幕弹幕与加密快照导出见 anime_export_test.dart 和 anime_ui_downloads.dart。
 - anime_foundation_test.dart 覆盖独立工作区、快捷入口与模式切换。anime_full_ui_test.dart 汇总五栏界面、选源、下载、扩展和同步用例。
 
 # 动漫播放器

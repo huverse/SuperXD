@@ -9,13 +9,34 @@ import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/app_anime_binding.dart';
+import 'package:superxd/app_anime_widgets.dart';
+import 'package:superxd/application/app_accounts.dart';
+import 'package:superxd/application/rollouts.dart';
 import 'package:superxd/device/anime_widget_publisher.dart';
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/app_account.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/domain/rollout.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
+import 'package:superxd/local/rollout_memory.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+
+class _Accounts extends Fake implements AppAccountClient {
+  @override
+  Future<List<AppAccountRef>> dropLegacy() async => const [];
+
+  @override
+  Future<AppAccountSession?> accountOf() async => const AppAccountSession(
+    account: AppAccountRef(accountId: 'a', slot: 'sample'),
+    username: 'tester',
+  );
+
+  @override
+  Future<void> signOut() async {}
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -111,7 +132,113 @@ void main() {
     expect(await publisher.openFormManager(), isFalse);
   });
 
-  test('真实工作区追番、排期和历史触发发布，无痕和撤权不泄露快照', () async {
+  Future<AnimeWidgetLifecycle> watch({
+    AppAccounts? accounts,
+    DateTime? until,
+    DateTime Function()? now,
+  }) async {
+    final memory = FileRolloutMemory.memory();
+    await memory.saveTargets(
+      'a',
+      RolloutTargets(
+        flags: [RolloutTarget(animeFlag.id, until: until)],
+        accountCreatedAt: date,
+      ),
+    );
+    final gate = Rollouts(
+      memory: memory,
+      channel: 'alpha',
+      platform: 'ohos',
+      versionCode: 1,
+      accountId: () => accounts == null ? 'a' : accounts.accountId,
+      now: now,
+    );
+    addTearDown(gate.dispose);
+    final lifecycle = AnimeWidgetLifecycle(features: gate, accounts: accounts);
+    addTearDown(lifecycle.dispose);
+    lifecycle.start();
+    return lifecycle;
+  }
+
+  test('未接入灰度服务时启动和恢复前台都不改写快照', () async {
+    final lifecycle = AnimeWidgetLifecycle();
+    addTearDown(lifecycle.dispose);
+    lifecycle.start();
+    lifecycle.resume();
+    expect(lifecycle.enabled, isFalse);
+    expect(calls, isEmpty);
+  });
+
+  test('灰度先等应用账号加载，退出点名账号立即撤卡且旧发布不可复活', () async {
+    final accounts = AppAccounts(client: _Accounts());
+    addTearDown(accounts.dispose);
+    final lifecycle = await watch(accounts: accounts);
+    lifecycle.resume();
+    expect(calls, isEmpty);
+    await accounts.load();
+    expect(calls.single.method, 'retryAnimeClear');
+    expect(lifecycle.enabled, isTrue);
+    await lifecycle.publish(progress, const []);
+    expect(snapshot()['title'], '星空');
+    final current = lifecycle.beginPublication();
+    await accounts.signOut();
+    expect(snapshot(), empty);
+    expect(lifecycle.enabled, isFalse);
+    expect(current(), isFalse);
+    await accounts.load();
+    expect(lifecycle.enabled, isTrue);
+    expect(current(), isFalse);
+  });
+
+  testWidgets('点名到期时无配置变更也自动撤卡', (tester) async {
+    final until = date.add(const Duration(seconds: 3));
+    var now = date;
+    final lifecycle = await watch(until: until, now: () => now);
+    await lifecycle.publish(progress, const []);
+    await tester.pump(const Duration(seconds: 2));
+    expect(snapshot()['title'], '星空');
+    now = until;
+    await tester.pump(const Duration(seconds: 1));
+    expect(snapshot(), empty);
+    expect(lifecycle.enabled, isFalse);
+  });
+
+  test('点名在后台到期，恢复前台立即复核撤卡', () async {
+    var now = date;
+    final lifecycle = await watch(
+      until: date.add(const Duration(days: 1)),
+      now: () => now,
+    );
+    await lifecycle.publish(progress, const []);
+    now = date.add(const Duration(days: 2));
+    lifecycle.resume();
+    expect(snapshot(), empty);
+    expect(lifecycle.enabled, isFalse);
+  });
+
+  test('退出无痕发布新快照期间恢复前台，不在新快照后面强制撤卡', () async {
+    final lifecycle = await watch();
+    final published = Completer<void>();
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'publishAnime') {
+        if (snapshot()['title'] == null) {
+          throw PlatformException(code: 'WIDGET_UPDATE_FAILED');
+        }
+        await published.future;
+      }
+      return null;
+    });
+    await expectLater(lifecycle.clear(), throwsA(isA<PlatformException>()));
+    final publish = lifecycle.publish(progress, const []);
+    expect(snapshot()['title'], '星空');
+    lifecycle.resume();
+    published.complete();
+    await publish;
+    expect(calls.last.method, 'retryAnimeClear');
+  });
+
+  Future<AnimeGatewayWorkspace> openWorkspace() async {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
     final root = await Directory.systemTemp.createTemp('anime-card-');
@@ -119,7 +246,7 @@ void main() {
     final previous = await databaseFactory.getDatabasesPath();
     await databaseFactory.setDatabasesPath('${root.path}/rdb');
     addTearDown(() => databaseFactory.setDatabasesPath(previous));
-    final workspace = await openAnimeGatewayWorkspace(
+    return openAnimeGatewayWorkspace(
       root,
       network: const OnlineNetworkPolicy(),
       createClient: () => MockClient((request) async {
@@ -130,6 +257,47 @@ void main() {
         );
       }),
     );
+  }
+
+  test('真实工作区开启无痕撤卡失败后仍保存偏好，离开页面后恢复前台补撤', () async {
+    final lifecycle = await watch();
+    final workspace = await openWorkspace();
+    final service = AnimeService(
+      workspace: workspace,
+      bindUi: (port) => bindAnimeGatewayUi(port, animeWidgets: lifecycle),
+    );
+    addTearDown(service.close);
+    await workspace.saveProgress(progress);
+    expect(await service.load(), isTrue);
+    expect(snapshot()['title'], '星空');
+    var fail = true;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (fail) throw PlatformException(code: 'WIDGET_UPDATE_FAILED');
+      return null;
+    });
+    var notified = false;
+    final saved = await service.setIncognito(
+      true,
+      onWidgetClearFailed: () => notified = true,
+    );
+    expect(saved, isTrue);
+    expect(notified, isTrue);
+    expect((await workspace.loadSettings()).incognito, isTrue);
+    await service.close();
+    fail = false;
+    final before = calls.length;
+    lifecycle.resume();
+    await Future<void>.delayed(Duration.zero);
+    expect(calls.length, before + 1);
+    expect(calls.last.method, 'publishAnime');
+    expect(snapshot(), empty);
+    lifecycle.resume();
+    expect(calls.last.method, 'retryAnimeClear');
+  });
+
+  test('真实工作区追番、排期和历史触发发布，无痕和撤权不泄露快照', () async {
+    final workspace = await openWorkspace();
     var enabled = true;
     final service = AnimeService(
       workspace: workspace,

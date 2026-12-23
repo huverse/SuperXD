@@ -47,6 +47,7 @@ final class _Store {
   int references = 0;
   // 同库所有入口在此锁内交接。跨平台连接池可能切换物理连接，不能依赖 total_changes。
   Object syncRevision = Object();
+  Object followRevision = Object();
   late final database = AnimeDatabase(p.join(storage.path, 'anime.db'));
   bool _ready = false;
 
@@ -200,9 +201,14 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
   Future<void> close() => _closing ??= _store.lock.synchronized(_store.release);
 
   @override
-  Future<void> clearAll() => _locked(() => AnimeMaintenanceStore.duringClear(_store.clear));
+  Future<void> clearAll() => _locked(() {
+    _store.followRevision = Object();
+    return AnimeMaintenanceStore.duringClear(_store.clear);
+  });
 
-  Future<T> _write<T>(Future<T> Function(Database db) operation) => _run((db) async {
+  Future<T> _write<T>(Future<T> Function(Database db) operation, {bool changesFollows = false}) => _run((db) async {
+    // 先撤销其他入口正在检查的分页，避免等待 SQLite 期间仍用旧列表发请求或通知。
+    if (changesFollows) _store.followRevision = Object();
     // 写入结果未知时也撤销先前的覆盖许可。
     try {
       return await operation(db);
@@ -256,6 +262,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
             'data': jsonEncode(checkpoint),
           }, conflictAlgorithm: ConflictAlgorithm.replace);
         }),
+        changesFollows: !identical(previous.snapshot, snapshot),
       );
 
   /// 追番或历史携带的快照可能较旧，不能把另一个入口刚更新的番名和评分覆盖掉。
@@ -373,6 +380,22 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
         pending.remove(row['subject_id']);
       }
       if (pending.isEmpty) return 0;
+      // 下方按编号保留旧条目。先核对实际会用于同步的旧番名，避免重新追番后阻断整份备份。
+      final localIds = pending.keys.where((id) => id.startsWith('local:')).toList();
+      if (localIds.isNotEmpty) {
+        final subjects = await tx.query(
+          'anime_subject',
+          columns: ['data'],
+          where: 'subject_id IN (${List.filled(localIds.length, '?').join(',')})',
+          whereArgs: localIds,
+        );
+        for (final row in subjects) {
+          final subject = AnimeSubject.fromJson(_decode(row['data']));
+          if (!AnimeSyncLocalFollow.isPortableTitle(subject.displayTitle)) {
+            throw AnimeSyncTitleException(subject.subjectId);
+          }
+        }
+      }
       final batch = tx.batch();
       final now = DateTime.now().toUtc();
       for (final MapEntry(key: id, value: item) in pending.entries) {
@@ -397,6 +420,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
       await batch.commit(noResult: true);
       return pending.length;
     }),
+    changesFollows: true,
   );
 
   @override
@@ -410,6 +434,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
         }
         await tx.insert('anime_follow', _followColumns(record), conflictAlgorithm: ConflictAlgorithm.replace);
       }),
+      changesFollows: true,
     );
   }
 
@@ -436,6 +461,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
         whereArgs: [subjectId],
       );
     }),
+    changesFollows: episodeId == null,
   );
 
   @override
@@ -464,7 +490,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
   });
 
   /// 维护只取 Bangumi 编号。按主键接续，避免每轮读取全部追番元数据。
-  Future<List<String>> watchingBangumiPage(String cursor, int limit) => _run((db) async {
+  Future<({List<String> keys, bool Function() current})> watchingBangumiPage(String cursor, int limit) => _run((db) async {
     final rows = await db.rawQuery(
       '''SELECT subject_id FROM anime_follow
          WHERE subject_id > ? AND subject_id GLOB 'bgm:[1-9]*'
@@ -472,7 +498,11 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
          ORDER BY subject_id LIMIT ?''',
       [cursor, AnimeFollowStatus.watching.name, RangeError.checkValueInInterval(limit, 1, 64)],
     );
-    return [for (final row in rows) row['subject_id'] as String];
+    final revision = _store.followRevision;
+    return (
+      keys: [for (final row in rows) row['subject_id'] as String],
+      current: () => _closing == null && identical(revision, _store.followRevision),
+    );
   });
 
   @override

@@ -7,10 +7,11 @@
 - anime_ohos_media.dart 经 SuperXdAnimeMediaPlugin.ets 逐会话管理纹理、播放指令与事件。超分仅限 API 18 起，播放期间仅在 AVPlayer 终止且错误码匹配当次超分拒绝时重建。见 anime_ohos_media_port_test.dart。
 - anime_cast.dart 校验媒体来源，安卓 AnimeCastBridge.kt 用选择器和单文件只读授权，iOS AnimeCastBridge.swift 仅切系统路由，鸿蒙 SuperXdAnimeCastPlugin.ets 维护视频会话与本集投屏授权。见 anime_cast_port_test.dart。
 - anime_widget_publisher.dart 通过 SuperXdWidgetPlugin.ets 发布续播摘要和校园周排期。AnimeCard.ets 三种尺寸只读展示字段，单日和整周上限见 CourseWidgetStore.ets。见 anime_widget_publisher_test.dart。
+- CourseWidgetStore.ets 用单个 anime_clear_pending 标记未确认撤卡。retryAnimeClear 在原生发布队列内复核，后续有效快照取代待撤状态。
 - anime_external_export.dart 经工具文件通道发布私有成品，cache 下的临时导出目录串行使用、完成清理，下次导出回收异常残留。见 anime_export_test.dart。
 - SuperXdToolboxFilesPlugin.ets 在复制前登记公共暂存文件，数量上限见 ANIME_TEMP_LIMIT。重新获权时按同目录、随机文件名、属主和文件编号核对，只回收本应用登记且不在途的文件。
 - manga_oauth_callback.dart 按原始入口和协议校验插件中心与授权回调。三端按模块和用途各暂存最多 4 条冷启动链接，逐条保留 10 分钟，监听就绪后依次交接。见 manga_oauth_callback_test.dart。
-- sync_notifications.dart 的追番提醒单独编号，只显示更新数量。见 anime_notification_test.dart。
+- sync_notifications.dart 的追番提醒单独编号，只显示更新数量。权限检查和投递分别限时，发起投递后丢失回执按结果未知处理，见 anime_notification_test.dart。
 - anime_signed_verifier.dart 的 DeviceAnimeSignedVerifier 只认 SignedContent.animePlugin。官方目录使用内置公钥，第三方按仓库固定公钥，见 lib/gateway/CLAUDE.md。
 - anime_media_resolver.dart 经 superxd/anime_resolve 调用三端前台观察桥，按会话交接、取消和复核候选地址。原生端校验宿主固定脚本摘要，只替换会话号与布尔参数。
 - 安卓 MainActivity.kt 通过 AnimeMediaResolveBridge.kt 绑定独立进程服务。iOS AppDelegate.swift 加载 Runner 编译的 AnimeMediaResolveBridge.swift，使用非持久化 WKWebView。

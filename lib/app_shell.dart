@@ -13,6 +13,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'package:superxd/app_anime_binding.dart';
 import 'package:superxd/app_anime_player.dart';
+import 'package:superxd/app_anime_widgets.dart';
 import 'package:superxd/app_diagnostics.dart';
 import 'package:superxd/app_services.dart';
 import 'package:superxd/app_session.dart';
@@ -21,7 +22,6 @@ import 'package:superxd/application/app_moments.dart';
 import 'package:superxd/application/campus_timetable.dart';
 import 'package:superxd/device/anime_media_resolver.dart';
 import 'package:superxd/device/anime_signed_verifier.dart';
-import 'package:superxd/device/anime_widget_publisher.dart';
 import 'package:superxd/device/display_orientation_device.dart';
 import 'package:superxd/device/manga_challenge_bridge.dart';
 import 'package:superxd/device/manga_external_storage.dart';
@@ -183,7 +183,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     cinemaModePrefStore: FileCinemaModePrefStore.lazy(getApplicationSupportDirectory),
     bindAnimeUi: (workspace) => bindAnimeGatewayUi(
       workspace,
-      animeEnabled: () => mounted && (_toolbox.features?.isOn(animeFlag) ?? animeFlag.fallback),
+      animeWidgets: _animeWidgets,
       maintenance: switch (widget.services.animeMaintenance) {
         final binding? => AnimeMaintenancePort(load: binding.load, save: binding.save),
         null => null,
@@ -257,19 +257,15 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
   BuildContext? Function()? _navigatorContext;
   MangaOAuthInbox? _mangaOAuth;
   AnimeLinkInbox? _animeLinks;
-  StreamSubscription<void>? _mangaFeatures;
+  late final _animeWidgets = AnimeWidgetLifecycle(
+    features: _toolbox.features,
+    accounts: widget.services.appAccounts,
+    onChange: _resumeOAuth,
+  );
 
   void _resumeOAuth() {
     _mangaOAuth?.resume();
     _animeLinks?.resume();
-  }
-
-  Future<void> _clearAnimeWidget() async {
-    try {
-      await const AnimeWidgetPublisher().clear();
-    } catch (error, stack) {
-      campusLog('[AnimeWidget] action=clear errorType=${error.runtimeType}\n$stack');
-    }
   }
 
   void _listenOAuth() {
@@ -306,14 +302,6 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
       navigatorContext: () => _navigatorContext?.call(),
       canOpen: canOpen,
     );
-    var animeAvailable = features.isOn(animeFlag);
-    if (campusIsOhos && !animeAvailable) unawaited(_clearAnimeWidget());
-    _mangaFeatures = features.changes.listen((_) {
-      final available = features.isOn(animeFlag);
-      if (campusIsOhos && animeAvailable && !available) unawaited(_clearAnimeWidget());
-      animeAvailable = available;
-      _resumeOAuth();
-    });
     WidgetsBinding.instance.addPostFrameCallback((_) => _resumeOAuth());
     widget.splashGone?.addListener(_resumeOAuth);
     unawaited(legal.agreed.then((_) => _resumeOAuth()));
@@ -343,6 +331,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     WidgetsBinding.instance.addObserver(this);
     nativeSurfaceWake.addListener(_onSurfaceWake);
     _listenOAuth();
+    _animeWidgets.start();
     widget.services.mangaMaintenance?.register(() async {
       if (!mounted) throw StateError('应用外壳已关闭');
       await _toolbox.initialize();
@@ -531,7 +520,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
       return;
     }
     if (state != AppLifecycleState.resumed) return;
-    _resumeOAuth();
+    _animeWidgets.resume();
     // 熄屏解锁或切回前台时立即下发强制帧，避免 paused→resumed 边界上的帧门控竞态把首帧推迟到系统超时。
     SchedulerBinding.instance.scheduleForcedFrame();
     // 后台或熄屏返回首 1.5s 暂缓液态玻璃掉帧计数，避免 OS 回收后的首几帧把玻璃质量误降级。
@@ -835,7 +824,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     WidgetsBinding.instance.removeObserver(this);
     nativeSurfaceWake.removeListener(_onSurfaceWake);
     widget.splashGone?.removeListener(_resumeOAuth);
-    unawaited(_mangaFeatures?.cancel());
+    _animeWidgets.dispose();
     _mangaOAuth?.dispose();
     _mangaOAuth = null;
     _animeLinks?.dispose();

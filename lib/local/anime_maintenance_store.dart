@@ -69,7 +69,11 @@ final class AnimeMaintenanceStore {
   Future<AnimeCheckState> snapshot() => _lock.synchronized(_read);
   Future<AnimeMaintenancePreferences> read() async => (await snapshot()).preferences;
 
-  Future<bool> _write(AnimeCheckState next, bool Function() current) async {
+  Future<bool> _write(
+    AnimeCheckState next,
+    bool Function() current, {
+    Future<AnimeNoticeResult> Function()? notify,
+  }) async {
     await _file.parent.create(recursive: true);
     final tmp = File('${_file.path}.tmp');
     await tmp.writeAsString(
@@ -81,7 +85,12 @@ final class AnimeMaintenanceStore {
       }),
       flush: true,
     );
-    if (!current()) return false;
+    // 先备好待提交的文件，再在同一把锁内确认投递。权限检查时被叫停保留旧水位，
+    // 已经发起且结果未知则和成功一样完成提交，避免下一轮重复通知。
+    if (!current() || notify != null && await notify() == AnimeNoticeResult.notSent) {
+      await tmp.delete();
+      return false;
+    }
     await tmp.rename(_file.path);
     return true;
   }
@@ -94,9 +103,13 @@ final class AnimeMaintenanceStore {
   });
 
   /// 清空、改设置或另一轮先完成时，旧结果不得覆盖新偏好或再次提醒。
-  Future<bool> commit(AnimeCheckState old, AnimeCheckState next, bool Function() current) =>
-      _lock.synchronized(() async {
-        if (!current() || (await _read()).revision != old.revision || !current()) return false;
-        return _write(next, current);
-      });
+  Future<bool> commit(
+    AnimeCheckState old,
+    AnimeCheckState next,
+    bool Function() current, {
+    Future<AnimeNoticeResult> Function()? notify,
+  }) => _lock.synchronized(() async {
+    if (!current() || (await _read()).revision != old.revision || !current()) return false;
+    return _write(next, current, notify: notify);
+  });
 }

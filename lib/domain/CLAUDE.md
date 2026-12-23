@@ -5,12 +5,10 @@
 
 # 文件职责
 
-- anime_sync_models.dart 的 AnimeOAuthAttempt 只撤销本次系统授权。
-
 - anime_ohos_media_port.dart 定义单路播放会话，anime_cast_port.dart 定义外播、投屏和播放状态。anime_export.dart 仅按任务键和文件种类授权导出。
-- anime_maintenance_models.dart 定义默认关闭的追番检查、允许的间隔和后台需求。门禁和后台预算见 lib/gateway/CLAUDE.md。
-- share_card.dart 的公开番单和一起看邀请分别按 maxItems、maxBytes 限制，拒绝凭据和私有链接。anime_workspace_port.dart 的 AnimeWatchListPort 只接受已验证番单，见 anime_share_card_test.dart。
 - anime_offline_playlist.dart 为回环播放和 ZIP 导出共用 HLS 标签与属性白名单，重建本地引用并去掉分片标题。导出拒绝含密钥的清单。
+- anime_maintenance_models.dart 定义默认关闭的追番检查、允许的间隔和后台需求。AnimeNoticeResult 区分未发送、结果未知和已发送。
+- share_card.dart 的公开番单和一起看邀请按 maxItems、maxBytes 限制，拒绝凭据和私有链接。番名复用 AnimeSyncLocalFollow.isPortableTitle。anime_workspace_port.dart 的 AnimeWatchListPort 只接受已验证番单，见 anime_share_card_test.dart。
 - anime_plugin_models.dart 的 parseAnimeAddRepoLink 与 parseAnimeBangumiCallback 校验模块、地址、指纹和授权参数。漫画链接由 mangaRepoLinkFromPluginCenter 复用既有通路。
 - anime_models.dart 定义影院启动模式、番季集身份、追番状态与 Bangumi 编号、进度和剪辑校准。AnimeSettings 管设备偏好与离线配额，AnimeDefault 限制播放、弹幕和下载选项的类型与范围。
 - anime_plugin_models.dart 区分规则格式与安装信任来源，保存授权范围与仓库公钥。解析请求与候选播放地址只在内存传递。
@@ -21,6 +19,7 @@
 - anime_media_resolve.dart 定义隔离观察端口、授权主机与候选媒体校验。改 animeMediaObserverScript 须同步三端模板摘要，见 lib/device/CLAUDE.md。
 - anime_danmaku_models.dart 管弹幕解析、合并、屏蔽预编译和弹弹play 签名。anime_subtitle_parser.dart 按字节与条数限制 SRT、WebVTT、ASS 和 SSA 字幕。
 - anime_sync_models.dart 的 AnimeSyncSnapshot 按 _rowLimit 限制总记录数，分区合并进度、收藏和偏好等数据。规则仅恢复成待确认条目，凭据和执行权限不入快照。
+- anime_sync_models.dart 的 AnimeOAuthAttempt 只撤销本次系统授权。AnimeSyncTitleException 通过本机编号片段定位旧番名，不回显原文。
 - manga_models.dart 区分内部漫画源身份与 MihonSourceId，跨脚本与平台传十进制字符串。页引用、只读租约与阅读锚点均按原始页序定位。
 - manga_challenge.dart 定义手动验证请求和隔离窗口端口。扩展交互标记限定单次重跑、同一图源、同一版本与操作。图源异常和聚合搜索失败可携带请求。
 - manga_ports.dart 定义 MangaOAuthCallbackPort 和图源、页面资源、阅读解码、书架、追踪、备份、归档与脚本仲裁端口。MangaRequest 区分手动读图、预取和隐身。forceRefresh 仅供手动重取在线单页。每步脚本交还槽位后才等待外部操作。

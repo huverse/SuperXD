@@ -76,6 +76,16 @@ final class AnimeWidgetPublisher {
 
   Future<void> clear() => publish();
 
+  /// 冷启动时由原生在发布队列里复核待撤标记，不能覆盖后续已更新的快照。
+  Future<void> retryPendingClear() async {
+    if (!campusIsOhos) return;
+    try {
+      await _channel.invokeMethod<void>('retryAnimeClear').timeout(_timeout);
+    } on MissingPluginException {
+      // 不含 FormKit 的宿主没有需要恢复的快照。
+    }
+  }
+
   Future<bool> openFormManager() async {
     if (!campusIsOhos) return false;
     try {

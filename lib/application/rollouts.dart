@@ -73,6 +73,21 @@ class Rollouts extends ChangeNotifier implements FeatureGate {
   @override
   bool isOn(FeatureFlag flag) => enabled(flag.id, fallback: flag.fallback);
 
+  // 到期时即使配置与点名一直返回 304，持有隐私数据的入口也要按同一时钟重新判定。
+  Duration? nextReview(FeatureFlag flag) {
+    final now = _now();
+    final rule = memory.config.rules[flag.id];
+    DateTime? next;
+    for (final at in [
+      for (final target in memory.targetsOf(subject))
+        if (target.id == flag.id) target.until,
+      if (rule != null) ...[rule.from, rule.until, for (final stage in rule.stages) stage.from],
+    ]) {
+      if (at != null && at.isAfter(now) && (next == null || at.isBefore(next))) next = at;
+    }
+    return next?.difference(now);
+  }
+
   // 开着时配置给这个开关的参数；没开、没写这一项为空（点名开的也读配置里的参数）。
   Object? param(FeatureFlag flag, String key) => isOn(flag) ? memory.config.rules[flag.id]?.params[key] : null;
 

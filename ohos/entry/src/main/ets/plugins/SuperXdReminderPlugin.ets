@@ -147,16 +147,20 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
       result.success(false);
       return;
     }
-    let enabled = false;
-    try {
-      enabled = await notificationManager.isNotificationEnabled();
-    } catch (_) {
-      enabled = false;
+    // 追番由 Dart 先用 capability 查权限，检查完成后仍需复核追番列表和后台任务代次。
+    if (!anime) {
+      let enabled = false;
+      try {
+        enabled = await notificationManager.isNotificationEnabled();
+      } catch (_) {
+        enabled = false;
+      }
+      if (!enabled) {
+        result.success(false);
+        return;
+      }
     }
-    if (!enabled) {
-      result.success(false);
-      return;
-    }
+    let publishing = false;
     try {
       const id = anime ? ANIME_NOTICE_ID : SYNC_NOTICE_ID;
       const agent = await this.buildNoticeWantAgent(id);
@@ -173,12 +177,17 @@ export class SuperXdReminderPlugin implements FlutterPlugin, MethodCallHandler {
           },
         },
       };
+      publishing = true;
       await notificationManager.publish(request);
       result.success(true);
     } catch (err) {
       const be = err as BusinessError;
       hilog.warn(0x0000, TAG, 'showSyncNotice failed code=%{public}d', be.code ?? -1);
-      result.success(false);
+      if (anime && publishing) {
+        result.error('ANIME_NOTICE_UNCONFIRMED', '未能确认追番通知投递结果', null);
+      } else {
+        result.success(false);
+      }
     }
   }
 

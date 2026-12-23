@@ -424,7 +424,9 @@ class AnimeIncognitoControl extends StatelessWidget {
     label: '无痕模式',
     icon: CampusIcons.hatGlasses,
     read: (s) => s.incognito,
-    save: service.setIncognito,
+    save: (value) => service.setIncognito(value, onWidgetClearFailed: () {
+      if (context.mounted) showCampusToast(context, '无痕已开启，桌面卡片撤下未确认，回到前台时重试');
+    }),
   );
 }
 

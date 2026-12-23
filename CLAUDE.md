@@ -49,7 +49,7 @@
 - app_shell.dart 向动漫工作区注入联网策略、DeviceAnimeMediaResolver 与 DeviceAnimeSignedVerifier。三端隔离观察桥见 lib/device/CLAUDE.md。协议、扩展、独立下载与同步见 lib/gateway/CLAUDE.md。组合根回归见 anime_integration_wiring_test.dart。
 - app_anime_binding.dart 用 bindAnimeGatewayUi 把当前工作区接到五栏界面。工具层只持有端口，见 lib/toolbox/cinema/CLAUDE.md。
 - app_anime_player.dart 绑定搜源、取流、独立下载、弹幕与一起看。openAnimePlayer 复用当前句柄，保存本机完播进度后异步回写 Bangumi。
-- 动漫三端能力的组合根与跨端回归见 lib/CLAUDE.md。鸿蒙原生测试入口与动漫扩展 CLI 见 tool/CLAUDE.md。
+- app_anime_widgets.dart 管追番卡片生命周期。动漫三端能力的组合根与跨端回归见 lib/CLAUDE.md。鸿蒙原生测试入口与动漫扩展 CLI 见 tool/CLAUDE.md。
 - anime_app_integration_test.dart 与 anime_app_ports.dart 覆盖工作区绑定、选集与续播、双模式切换、漫画跳转、联网和资源回收。
 - anime_catalog_binding_test.dart 覆盖目录、分集与关联。偏好并发与重开见 anime_defaults_binding_test.dart。
 - anime_sources_binding_test.dart 覆盖双轨片源播放、跨源匹配、撤权和网页门禁。扩展安装与草稿接线见 anime_extensions_binding_test.dart。

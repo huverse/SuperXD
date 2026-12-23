@@ -4,7 +4,7 @@
 
 # 动漫工作区 anime
 
-- anime_background_runner.dart 按 batchSize 轮转在看条目，检查灰度、联网、校园安静期与预算。首次仅记已播基线，单轮合并提醒，见 anime_maintenance_test.dart。
+- anime_background_runner.dart 按 batchSize 轮转在看条目，请求和提交前复核追番代次、灰度、联网、校园安静期与预算。首次仅记基线，单轮合并提醒，见 anime_maintenance_test.dart。
 - maintenance_network.dart 为漫画和动漫维护核对活动无线接口，不能保证传输期间系统默认路由不变。
 - anime_offline_lease.dart 通过媒体网关提供本机分片和鸿蒙投屏 MP4 的限时访问。租约绑定首次核验的成品代次，带密钥的离线清单不交给外部应用。见 anime_offline_lease_test.dart。
 - anime_gateway_workspace.dart 的 openAnimeGatewayWorkspace 按设备目录共享服务与下载队列，最后一个入口关闭时释放。clearAll 停止旧服务后清动漫库、离线文件和独立凭据，再次访问可重建。见 anime_integration_wiring_test.dart。

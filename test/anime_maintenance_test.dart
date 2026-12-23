@@ -9,10 +9,12 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/domain/anime_maintenance_models.dart';
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/background_task.dart';
 import 'package:superxd/domain/course_occurrence.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/schedule_store.dart';
+import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/gateway/anime/anime_background_runner.dart';
 import 'package:superxd/local/anime_maintenance_store.dart';
 import 'package:superxd/local/anime_workspace.dart';
@@ -87,7 +89,11 @@ void main() {
     }
   });
 
-  Future<void> run({Future<void> Function()? during, int seconds = 30}) async {
+  Future<void> run({
+    Future<void> Function()? during,
+    Future<AnimeNoticeResult> Function(bool Function() current)? deliver,
+    int seconds = 30,
+  }) async {
     final scope = _Scope();
     final runner = AnimeBackgroundRunner(
       support: root,
@@ -98,7 +104,9 @@ void main() {
       onWifi: () async => wifi,
       notify: (count, {keepGoing}) async {
         expect(keepGoing!(), isTrue);
+        if (deliver != null) return deliver(keepGoing);
         notices.add(count);
+        return AnimeNoticeResult.sent;
       },
       client: MockClient((request) async {
         if (request.url.path == '/p1/calendar') {
@@ -256,6 +264,101 @@ void main() {
     await run(during: workspace.clearAll);
     expect((await store.read()).enabled, isFalse);
     expect(requests, ['1']);
+    expect(notices, isEmpty);
+  });
+
+  test('检查首部时另一入口退追次部，旧页停止查放送表、后续番剧与提醒', () async {
+    await store.save(enabled);
+    await run();
+    final old = await store.snapshot();
+    now = now.add(const Duration(hours: 12));
+    requests.clear();
+    await run(during: () => workspace.deleteFollow('bgm:2'));
+    expect(requests, ['1']);
+    expect(calendars, 1);
+    expect(notices, isEmpty);
+    expect((await store.snapshot()).revision, old.revision);
+    await run();
+    expect(requests, ['1', '1']);
+    expect(notices, [1]);
+  });
+
+  test('改追番状态、导入番单与同步恢复使旧分页失效，普通偏好写入不影响', () async {
+    final other = await openAnimeWorkspace(root);
+    addTearDown(other.close);
+    final before = await workspace.watchingBangumiPage('', 12);
+    await other.saveSettings(const AnimeSettings());
+    expect(before.current(), isTrue);
+    await other.saveFollow(AnimeFollowRecord(subjectId: 'bgm:1', status: AnimeFollowStatus.watched, updatedAt: now));
+    expect(before.current(), isFalse);
+    final changed = await workspace.watchingBangumiPage('', 12);
+    expect(changed.keys, ['bgm:2']);
+    await other.importWatchList(AnimeWatchListShare(items: const [AnimeWatchListItem(title: '合成番', bangumiId: 3)]));
+    expect(changed.current(), isFalse);
+    final imported = await workspace.watchingBangumiPage('', 12);
+    expect(imported.keys, ['bgm:2', 'bgm:3']);
+    await other.commitSyncState(await other.readSyncState(), AnimeSyncSnapshot(), null);
+    expect(imported.current(), isFalse);
+    expect((await workspace.watchingBangumiPage('', 12)).keys, isEmpty);
+  });
+
+  test('等通知权限时退追，旧页不投递、不提交，下一轮只提醒在看条目', () async {
+    await store.save(enabled);
+    await run();
+    final old = await store.snapshot();
+    now = now.add(const Duration(hours: 12));
+    await run(
+      deliver: (current) async {
+        await workspace.deleteFollow('bgm:1');
+        expect(current(), isFalse);
+        return AnimeNoticeResult.notSent;
+      },
+    );
+    expect((await store.snapshot()).revision, old.revision);
+    await run();
+    expect(notices, [1]);
+  });
+
+  test('通知权限检查被抢占时不推进水位和检查时间，下次补发一次', () async {
+    await store.save(enabled);
+    await run();
+    final old = await store.snapshot();
+    now = now.add(const Duration(hours: 12));
+    await run(
+      deliver: (current) async {
+        gate = false;
+        expect(current(), isFalse);
+        return AnimeNoticeResult.notSent;
+      },
+    );
+    final stopped = await store.snapshot();
+    expect(stopped.aired, old.aired);
+    expect(stopped.preferences.lastCheckedAt, old.preferences.lastCheckedAt);
+    expect(stopped.revision, old.revision);
+    gate = true;
+    await run();
+    now = now.add(const Duration(hours: 12));
+    await run();
+    expect(notices, [2]);
+  });
+
+  test('通知已发起后任务被叫停且回执未知，保留水位避免重发', () async {
+    await store.save(enabled);
+    await run();
+    final old = await store.snapshot();
+    now = now.add(const Duration(hours: 12));
+    await run(
+      deliver: (current) async {
+        gate = false;
+        return AnimeNoticeResult.unknown;
+      },
+    );
+    final saved = await store.snapshot();
+    expect(saved.aired['bgm:1'], greaterThan(old.aired['bgm:1']!));
+    expect(saved.preferences.lastCheckedAt, now);
+    gate = true;
+    now = now.add(const Duration(hours: 12));
+    await run();
     expect(notices, isEmpty);
   });
 
