@@ -192,6 +192,12 @@ GPL 的例外：下文第四节所述 math-curve-loaders 改编部分（lib/them
    用途：胖乖生活登录需要人机验证时调用。
    许可：鸿蒙 HAR 标注 Apache License 2.0，许可全文与随包的 TypeScript 声明见第七节。在线验证服务按厂商条款提供。
 
+17. Anime4K v4.0（GLSL 着色器）
+   来源：https://github.com/bloc97/Anime4K，取自 Kazumi v2.5.1 的 assets/shaders，原样随包分发。
+   许可：MIT（全文见第七节及 assets/shaders/anime4k/LICENSE）
+   版权：Copyright (c) 2019 bloc97（LICENSE），Copyright (c) 2019-2021 bloc97（着色器文件）
+   用途：电影院动漫模式的 mpv 画面增强，含 Clamp Highlights 和 Restore CNN 系列。
+
 
 三、参考与借鉴
 

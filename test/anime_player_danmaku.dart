@@ -1,0 +1,477 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:superxd/domain/anime_danmaku_models.dart';
+import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_workspace_port.dart';
+import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/cinema/anime/danmaku/anime_danmaku_engine.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_danmaku_sheet.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
+
+const _episode = AnimeEpisode(
+  subjectId: 'sky',
+  seasonId: 's1',
+  episodeId: 'e1',
+);
+
+class _DanmakuWorkspace extends Fake implements AnimeGatewayPort {
+  @override
+  bool danDanConfigured = true;
+  var settings = const AnimeSettings(danmakuEnabled: true, danmakuArea: 1);
+  AnimeDanmakuMap? mapping = AnimeDanmakuMap(
+    subjectId: _episode.subjectId,
+    episodeId: _episode.episodeId,
+    provider: 'danDan',
+    danmakuId: '17',
+    updatedAt: DateTime.utc(2026),
+  );
+  final rules = <AnimeShieldRule>[];
+  final requests = <int>[];
+  final started = Completer<void>();
+  Completer<List<AnimeDanmakuItem>>? pending;
+  List<AnimeDanmakuItem> comments = const [
+    AnimeDanmakuItem(timeSec: 0, text: '开场', source: AnimeDanmakuSource.danDan),
+  ];
+
+  @override
+  Future<AnimeSettings> loadSettings() async => settings;
+  @override
+  Future<void> saveSettings(AnimeSettings value) async => settings = value;
+  @override
+  Future<List<AnimeShieldRule>> listShieldRules() async => rules;
+  @override
+  Future<void> saveShieldRule(AnimeShieldRule rule) async => rules.add(rule);
+  @override
+  Future<AnimeDanmakuMap?> loadDanmakuMap(
+    String subjectId,
+    String episodeId,
+  ) async => mapping?.subjectId == subjectId && mapping?.episodeId == episodeId
+      ? mapping
+      : null;
+  @override
+  Future<void> saveDanmakuMap(AnimeDanmakuMap value) async => mapping = value;
+  @override
+  Future<List<AnimeDanmakuItem>> fetchDanmaku(int episodeId) {
+    requests.add(episodeId);
+    if (!started.isCompleted) started.complete();
+    return pending?.future ?? Future.value(comments);
+  }
+}
+
+AnimeDanmakuSession _session(
+  _DanmakuWorkspace workspace, {
+  WidgetTester? tester,
+  bool offline = false,
+  AnimeEpisode episode = _episode,
+  String? cachePath,
+  ValueNotifier<double>? avoid,
+  Future<void> Function(String)? sendChat,
+  AnimeDanDanSearch? searchDanDan,
+}) {
+  final start = tester?.binding.clock.now();
+  final clock = AnimeMediaClock(
+    now: tester == null
+        ? null
+        : () => tester.binding.clock.now().difference(start!),
+  );
+  final bottom = avoid ?? ValueNotifier<double>(0);
+  final session = AnimeDanmakuSession(
+    workspace: workspace,
+    clock: clock,
+    episode: episode,
+    offline: offline,
+    settings: workspace.settings,
+    cachePath: cachePath,
+    avoidBottomFraction: bottom,
+    sendChat: sendChat,
+    searchDanDan: searchDanDan,
+  );
+  addTearDown(() {
+    session.dispose();
+    clock.dispose();
+    bottom.dispose();
+  });
+  return session;
+}
+
+Future<void> _play(WidgetTester tester, AnimeDanmakuSession session) async {
+  session.clock.update(playing: true);
+  await tester.pumpWidget(
+    Directionality(textDirection: TextDirection.ltr, child: session.overlay()),
+  );
+  await tester.pump();
+}
+
+void registerDanmakuTests() {
+  group('播放器弹幕会话', () {
+    testWidgets('默认关闭时已有映射也不联网，面板打开后才请求并保存开关', (tester) async {
+      final workspace = _DanmakuWorkspace()..settings = const AnimeSettings();
+      final session = _session(workspace, tester: tester);
+      await session.initialize();
+      await tester.pumpWidget(
+        MaterialApp(theme: campusTheme(), home: const Scaffold()),
+      );
+      final sheet = session.show(tester.element(find.byType(Scaffold)));
+      await tester.pumpAndSettle();
+      expect(find.text('导入 XML / JSON'), findsOneWidget);
+      expect(workspace.requests, isEmpty);
+      expect(session.controller.visible, isFalse);
+      workspace.settings = workspace.settings.copyWith(incognito: true);
+      await tester.tap(find.text('显示弹幕'));
+      await tester.pumpAndSettle();
+      expect(workspace.requests, [17]);
+      expect(workspace.settings.danmakuEnabled, isTrue);
+      expect(workspace.settings.incognito, isTrue);
+      expect(session.controller.visible, isTrue);
+      expect(find.text('共 1 条'), findsOneWidget);
+      Navigator.of(tester.element(find.text('显示弹幕'))).pop();
+      await tester.pumpAndSettle();
+      await sheet;
+    });
+
+    testWidgets('来源过滤与样式直接联动画布，不会重复请求或覆盖其他偏好', (tester) async {
+      final workspace = _DanmakuWorkspace();
+      final session = _session(workspace, tester: tester);
+      await session.initialize();
+      await tester.pumpWidget(
+        MaterialApp(theme: campusTheme(), home: const Scaffold()),
+      );
+      final sheet = session.show(tester.element(find.byType(Scaffold)));
+      await tester.pumpAndSettle();
+      Future<void> tap(String label) async {
+        final target = find.text(label);
+        await tester.ensureVisible(target);
+        await tester.pumpAndSettle();
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+
+      await tap('来源与样式');
+      await tap('哔哩哔哩');
+      expect(
+        session.controller.config.sources,
+        isNot(contains(AnimeDanmakuSource.bilibili)),
+      );
+      expect(
+        session.controller.config.sources,
+        contains(AnimeDanmakuSource.danDan),
+      );
+      await tap('跟随倍速');
+      expect(session.controller.config.followSpeed, isFalse);
+      final size = find.byType(Slider).first;
+      await tester.ensureVisible(size);
+      await tester.pumpAndSettle();
+      workspace.settings = workspace.settings.copyWith(
+        skipMode: AnimeSkipMode.ask,
+      );
+      await tester.tap(size);
+      await tester.pumpAndSettle();
+      expect(session.controller.config.fontSize, isNot(20));
+      expect(
+        workspace.settings.danmakuFontSize,
+        session.controller.config.fontSize,
+      );
+      expect(workspace.settings.skipMode, AnimeSkipMode.ask);
+      expect(workspace.requests, [17]);
+      Navigator.of(tester.element(find.text('显示弹幕'))).pop();
+      await tester.pumpAndSettle();
+      await sheet;
+    });
+
+    testWidgets('网络失败只允许手动重试，成功后清除失败提示', (tester) async {
+      final workspace = _DanmakuWorkspace()
+        ..pending = Completer<List<AnimeDanmakuItem>>();
+      final session = _session(workspace, tester: tester);
+      final loading = session.initialize();
+      await workspace.started.future;
+      workspace.pending!.completeError(TimeoutException('合成超时'));
+      await loading;
+      workspace.pending = null;
+      await tester.pumpWidget(
+        MaterialApp(theme: campusTheme(), home: const Scaffold()),
+      );
+      final sheet = session.show(tester.element(find.byType(Scaffold)));
+      await tester.pumpAndSettle();
+      expect(workspace.requests, [17]);
+      expect(find.text('弹幕加载失败'), findsOneWidget);
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(workspace.requests, [17, 17]);
+      expect(find.text('弹幕加载失败'), findsNothing);
+      expect(session.count, 1);
+      Navigator.of(tester.element(find.text('显示弹幕'))).pop();
+      await tester.pumpAndSettle();
+      await sheet;
+    });
+
+    test('未配置弹弹play 时无请求且可继续导入本机 JSON', () async {
+      final workspace = _DanmakuWorkspace()..danDanConfigured = false;
+      final session = _session(workspace);
+      await session.initialize();
+      expect(session.error, isNull);
+      expect(session.count, 0);
+      await session.importFile(
+        utf8.encode('{"comments":[{"m":"合成","p":"0,1,255"}]}'),
+      );
+      expect(session.count, 1);
+      expect(workspace.requests, isEmpty);
+    });
+
+    test('离线播放只读取同集 danmaku.json，有映射也不请求', () async {
+      final directory = await Directory.systemTemp.createTemp('anime_danmaku_');
+      addTearDown(() => directory.delete(recursive: true));
+      final file = File('${directory.path}/danmaku.json');
+      await file.writeAsString(
+        '{"danmakus":[{"timeSec":1,"text":"甲"},{"timeSec":2,"text":"乙"}]}',
+      );
+      final workspace = _DanmakuWorkspace();
+      final session = _session(workspace, offline: true, cachePath: file.path);
+      await session.initialize();
+      expect(session.count, 2);
+      expect(session.error, isNull);
+      expect(workspace.requests, isEmpty);
+    });
+
+    test('离线无副本时禁止回源及房间发送', () async {
+      final workspace = _DanmakuWorkspace();
+      final room = <String>[];
+      final session = _session(
+        workspace,
+        offline: true,
+        sendChat: (text) async => room.add(text),
+      );
+      await session.initialize();
+      await expectLater(session.send('不能上传', room: true), throwsStateError);
+      expect(room, isEmpty);
+      expect(workspace.requests, isEmpty);
+      expect(session.count, 0);
+    });
+
+    testWidgets('搜索弹弹play 并点选分集，按返回的真实编号获取并保存映射', (tester) async {
+      final workspace = _DanmakuWorkspace()..mapping = null;
+      final queries = <String>[];
+      final session = _session(
+        workspace,
+        tester: tester,
+        searchDanDan: (keyword) async {
+          queries.add(keyword);
+          return [
+            (title: '合成星轨', episode: '序章', id: 2401),
+            (title: '合成星轨', episode: '黎明', id: 8742),
+          ];
+        },
+      );
+      await session.initialize();
+      await tester.pumpWidget(
+        MaterialApp(theme: campusTheme(), home: const Scaffold()),
+      );
+      final sheet = session.show(tester.element(find.byType(Scaffold)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('选择弹弹play 分集'));
+      await tester.pumpAndSettle();
+      expect(queries, isEmpty);
+      final input = find.byWidgetPredicate(
+        (widget) =>
+            widget is TextField && widget.decoration?.hintText == '番剧名称',
+      );
+      await tester.enterText(input, '合成星轨');
+      await tester.pump();
+      await tester.tap(find.byTooltip('搜索弹弹play'));
+      await tester.pumpAndSettle();
+      expect(queries, ['合成星轨']);
+      expect(workspace.requests, isEmpty);
+      await tester.ensureVisible(find.text('黎明'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('黎明'));
+      await tester.pumpAndSettle();
+      expect(workspace.requests, [8742]);
+      expect(workspace.mapping?.danmakuId, '8742');
+      expect(workspace.mapping?.episodeId, _episode.episodeId);
+      expect(session.mappedId, 8742);
+      expect(find.text('弹弹play 分集 8742'), findsOneWidget);
+      Navigator.of(tester.element(find.text('显示弹幕'))).pop();
+      await tester.pumpAndSettle();
+      await sheet;
+    });
+
+    test('手选真实分集编号并微调偏移，重进同集恢复且调整不重新取弹幕', () async {
+      final workspace = _DanmakuWorkspace()..mapping = null;
+      final first = _session(workspace);
+      await first.initialize();
+      expect(workspace.requests, isEmpty);
+      await first.mapEpisode(1251);
+      await first.setOffset(-321);
+      expect(workspace.mapping?.subjectId, 'sky');
+      expect(workspace.mapping?.episodeId, 'e1');
+      expect(workspace.mapping?.provider, 'danDan');
+      expect(workspace.mapping?.danmakuId, '1251');
+      expect(workspace.mapping?.offsetMs, -321);
+      expect(workspace.requests, [1251]);
+      final next = _session(workspace);
+      await next.initialize();
+      expect(next.mappedId, 1251);
+      expect(next.controller.config.offsetSec, -.321);
+      expect(workspace.requests, [1251, 1251]);
+    });
+
+    test('关闭弹幕后旧请求晚到也不替换时间轴', () async {
+      final workspace = _DanmakuWorkspace()
+        ..pending = Completer<List<AnimeDanmakuItem>>();
+      final session = _session(workspace);
+      final loading = session.initialize();
+      await workspace.started.future;
+      await session.setEnabled(false);
+      workspace.pending!.complete(workspace.comments);
+      await loading;
+      expect(session.count, 0);
+      expect(session.controller.visible, isFalse);
+      expect(workspace.settings.danmakuEnabled, isFalse);
+    });
+
+    testWidgets('导入本地 XML 直接展示并阻止拉取已映射的在线弹幕', (tester) async {
+      final workspace = _DanmakuWorkspace()..settings = const AnimeSettings();
+      final session = _session(workspace, tester: tester);
+      await session.initialize();
+      await session.importFile(
+        utf8.encode('<i><d p="0,5,18,255">夜 &amp; 星</d></i>'),
+      );
+      await _play(tester, session);
+      final item = session.controller.snapshot.single.item;
+      expect(item.text, '夜 & 星');
+      expect(item.source, AnimeDanmakuSource.bilibili);
+      expect(item.mode, AnimeDanmakuMode.top);
+      expect(session.controller.visible, isTrue);
+      expect(workspace.settings.danmakuEnabled, isFalse);
+      expect(workspace.requests, isEmpty);
+    });
+
+    testWidgets('换源沿用本集导入弹幕和本机消息，不带入下一集', (tester) async {
+      final workspace = _DanmakuWorkspace()..settings = const AnimeSettings();
+      final initial = _session(workspace, tester: tester);
+      await initial.importFile(utf8.encode('<i><d p="0,5,18,255">保留</d></i>'));
+      await initial.send('本机消息', room: false);
+      final switched = _session(workspace, tester: tester)
+        ..inheritFrom(initial);
+      await switched.initialize();
+      await _play(tester, switched);
+      expect(switched.enabled, isTrue);
+      expect(switched.count, 2);
+      expect(switched.controller.snapshot.single.item.text, '保留');
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(switched.controller.snapshot.last.item.text, '本机消息');
+      final next = _session(
+        workspace,
+        tester: tester,
+        episode: const AnimeEpisode(
+          subjectId: 'sky',
+          seasonId: 's1',
+          episodeId: 'e2',
+        ),
+      )..inheritFrom(switched);
+      await next.initialize();
+      expect(next.count, 0);
+      expect(next.enabled, isFalse);
+      expect(workspace.requests, isEmpty);
+    });
+
+    test('本地导入损坏时保留原时间轴且不发起额外请求', () async {
+      final workspace = _DanmakuWorkspace();
+      final session = _session(workspace);
+      await session.initialize();
+      await expectLater(
+        session.importFile(utf8.encode('{"danmakus":[')),
+        throwsFormatException,
+      );
+      expect(session.count, 1);
+      expect(workspace.requests, [17]);
+    });
+
+    testWidgets('房间聊天独立发送，本机消息只在本机画布出现', (tester) async {
+      final workspace = _DanmakuWorkspace()..mapping = null;
+      final room = <String>[];
+      final session = _session(
+        workspace,
+        tester: tester,
+        sendChat: (text) async => room.add(text),
+      );
+      await session.initialize();
+      await _play(tester, session);
+      await session.send('发给房间', room: true);
+      expect(session.count, 0);
+      await session.send('本机可见', room: false);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(room, ['发给房间']);
+      final item = session.controller.snapshot.single.item;
+      expect(item.text, '本机可见');
+      expect(item.source, AnimeDanmakuSource.local);
+      expect(item.selfSend, isTrue);
+      expect(workspace.requests, isEmpty);
+    });
+
+    testWidgets('120Hz 两次校时间按帧移动，暂停保持当前轨道', (tester) async {
+      final workspace = _DanmakuWorkspace();
+      final session = _session(workspace, tester: tester);
+      await session.initialize();
+      await _play(tester, session);
+      var left = session.controller.snapshot.single.bounds.left;
+      for (var frame = 0; frame < 12; frame++) {
+        await tester.pump(const Duration(microseconds: 8333));
+        final current = session.controller.snapshot.single.bounds.left;
+        expect(current, lessThan(left));
+        left = current;
+      }
+      session.clock.update(playing: false);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(session.controller.snapshot.single.bounds.left, left);
+      expect(session.controller.isTickerActive, isFalse);
+      expect(workspace.requests, [17]);
+    });
+
+    testWidgets('屏蔽词和正则保存后立即过滤，非法表达式不覆盖有效规则', (tester) async {
+      final workspace = _DanmakuWorkspace()
+        ..comments = const [
+          AnimeDanmakuItem(timeSec: 0, text: '有剧透'),
+          AnimeDanmakuItem(timeSec: 0, text: '广告42'),
+          AnimeDanmakuItem(timeSec: 0, text: '保留'),
+        ];
+      final session = _session(workspace, tester: tester);
+      await session.initialize();
+      await _play(tester, session);
+      expect(session.controller.activeCount, 3);
+      await session.addShield('剧透');
+      await session.addShield(r'/^广告\d+$/');
+      await expectLater(session.addShield('/(a+)+/'), throwsFormatException);
+      expect(workspace.rules.map((rule) => rule.regex), [false, true]);
+      expect(session.controller.snapshot.single.item.text, '保留');
+    });
+
+    testWidgets('字幕活跃时底部避让比例立即生效，消失后恢复', (tester) async {
+      final workspace = _DanmakuWorkspace()
+        ..comments = [
+          for (var i = 0; i < 25; i++)
+            AnimeDanmakuItem(timeSec: 0, text: '滚动$i'),
+        ];
+      final bottom = ValueNotifier<double>(0);
+      final session = _session(workspace, tester: tester, avoid: bottom);
+      await session.initialize();
+      await _play(tester, session);
+      final half = tester.getSize(find.byType(AnimeDanmakuOverlay)).height / 2;
+      expect(session.controller.snapshot.last.bounds.bottom, greaterThan(half));
+      bottom.value = .5;
+      await tester.pump();
+      expect(session.controller.snapshot, isNotEmpty);
+      for (final line in session.controller.snapshot) {
+        expect(line.bounds.bottom, lessThanOrEqualTo(half));
+      }
+      bottom.value = 0;
+      session.clock.update(position: Duration.zero, seek: true);
+      await tester.pump();
+      expect(session.controller.snapshot.last.bounds.bottom, greaterThan(half));
+    });
+  });
+}

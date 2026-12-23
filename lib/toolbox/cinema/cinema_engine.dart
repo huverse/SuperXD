@@ -1,11 +1,12 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
-import 'package:video_player/video_player.dart';
+import 'package:video_player/video_player.dart' hide VideoTrack;
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
@@ -116,11 +117,95 @@ abstract class CinemaEngine {
   Future<void> dispose();
 }
 
+// [人工决策-2026-12-23 19:05:06] 动漫模式按能力启用可选功能，普通影院沿用原接口和内核选择。
+class CinemaEngineCapabilities {
+  const CinemaEngineCapabilities({
+    this.local = false,
+    this.audioTracks = false,
+    this.videoTracks = false,
+    this.subtitleTracks = false,
+    this.subtitleText = false,
+    this.shaders = false,
+    this.capture = false,
+    this.systemSuperResolution = false,
+  });
+
+  final bool local;
+  final bool audioTracks;
+  final bool videoTracks;
+  final bool subtitleTracks;
+  final bool subtitleText;
+  final bool shaders;
+  final bool capture;
+  // 鸿蒙系统超分的独立入口，接通原生能力前保持关闭。
+  final bool systemSuperResolution;
+}
+
+class CinemaTrack {
+  const CinemaTrack({required this.id, required this.label, this.selected = false});
+
+  final String id;
+  final String label;
+  final bool selected;
+}
+
+String _trackLabel(String fallback, String? title, {String? language, int? height}) {
+  final parts = {
+    if (height != null && height > 0) '${height}p',
+    if (title != null && title.trim().isNotEmpty) title.trim(),
+    if (language != null && language.isNotEmpty && language != 'und') language,
+  };
+  return parts.isEmpty ? fallback : parts.join(' · ');
+}
+
+File _localFile(String path) {
+  final file = File(path);
+  // media_kit 会将文件地址按行写入临时播放列表，单个文件名不能跨行。
+  if (!file.isAbsolute || path.contains(RegExp(r'[\x00\r\n]'))) throw const CinemaEngineException('无效的本地文件路径');
+  return file;
+}
+
+mixin CinemaEngineExtras {
+  CinemaEngineCapabilities get capabilities;
+  Future<void> openLocal(String path, {Duration start = Duration.zero});
+  Future<List<CinemaTrack>> audioTracks() async => const [];
+  Future<List<CinemaTrack>> videoTracks() async => const [];
+  Future<List<CinemaTrack>> subtitleTracks() async => const [];
+  Future<void> selectAudioTrack(String id) async {}
+  // null 恢复自动清晰度，字幕传 null 则关闭。
+  Future<void> selectVideoTrack(String? id) async {}
+  Future<void> selectSubtitleTrack(String? id) async {}
+  Stream<String> takeSubtitleText() => const Stream.empty();
+  Future<void> setSubtitleDelay(Duration delay) async {}
+  Future<void> setShaders(List<String> paths) async {}
+  Stream<void> get shaderErrors => const Stream.empty();
+  Future<Uint8List?> capturePng() async => null;
+}
+
+// 旧的 implements CinemaEngine 仍能直接使用。可选方法只分派到声明过扩展的内核。
+extension CinemaEngineFeatures on CinemaEngine {
+  CinemaEngineExtras? get _extras => this is CinemaEngineExtras ? this as CinemaEngineExtras : null;
+  CinemaEngineCapabilities get capabilities => _extras?.capabilities ?? const CinemaEngineCapabilities();
+  Future<void> openLocal(String path, {Duration start = Duration.zero}) =>
+      _extras?.openLocal(path, start: start) ?? open(_localFile(path).uri.toString(), const {}, start: start);
+  Future<List<CinemaTrack>> audioTracks() async => await _extras?.audioTracks() ?? const [];
+  Future<List<CinemaTrack>> videoTracks() async => await _extras?.videoTracks() ?? const [];
+  Future<List<CinemaTrack>> subtitleTracks() async => await _extras?.subtitleTracks() ?? const [];
+  Future<void> selectAudioTrack(String id) async => _extras?.selectAudioTrack(id);
+  Future<void> selectVideoTrack(String? id) async => _extras?.selectVideoTrack(id);
+  Future<void> selectSubtitleTrack(String? id) async => _extras?.selectSubtitleTrack(id);
+  Stream<String> takeSubtitleText() => _extras?.takeSubtitleText() ?? const Stream.empty();
+  Future<void> setSubtitleDelay(Duration delay) async => _extras?.setSubtitleDelay(delay);
+  Future<void> setShaders(List<String> paths) async => _extras?.setShaders(paths);
+  Stream<void> get shaderErrors => _extras?.shaderErrors ?? const Stream.empty();
+  Future<Uint8List?> capturePng() async => _extras?.capturePng();
+}
+
 // libmpv 每个进程只要初始化一次。
 var _mediaKitReady = false;
 
 // mpv（media_kit）：原来的播放器，跳转与缓存的真实状态经 CinemaPlaybackTruth 问 libmpv。
-class CinemaMpvEngine implements CinemaEngine {
+class CinemaMpvEngine with CinemaEngineExtras implements CinemaEngine {
   factory CinemaMpvEngine() {
     if (!_mediaKitReady) {
       MediaKit.ensureInitialized();
@@ -142,6 +227,125 @@ class CinemaMpvEngine implements CinemaEngine {
   final Player _player;
   final VideoController? _video;
   final CinemaPlaybackTruth _truth;
+  var _customSubtitles = false;
+  // 自动模式也有正在解码的视频轨道，只有用户手动指定的清晰度才标选中。
+  String? _manualVideoId;
+  var _videoRevision = 0;
+
+  NativePlayer? get _native => switch (_player.platform) {
+    final NativePlayer native => native,
+    _ => null,
+  };
+
+  @override
+  CinemaEngineCapabilities get capabilities => CinemaEngineCapabilities(
+    local: true,
+    audioTracks: true,
+    videoTracks: true,
+    subtitleTracks: true,
+    subtitleText: true,
+    shaders: cinemaSupportsMpv && _native != null,
+    capture: true,
+  );
+
+  @override
+  Future<void> openLocal(String path, {Duration start = Duration.zero}) async =>
+      open(_localFile(path).uri.toString(), const {}, start: start);
+
+  // media_kit 在自动选轨时保留 auto，用 mpv 的当前轨道标识高亮实际选中项。
+  Future<String> _selected(String type, String id) async {
+    if (id != 'auto') return id;
+    return await _native?.getProperty('current-tracks/$type/id') ?? id;
+  }
+
+  static bool _realTrack(String id) => id != 'auto' && id != 'no';
+
+  @override
+  Future<List<CinemaTrack>> audioTracks() async {
+    final selected = await _selected('audio', _player.state.track.audio.id);
+    return [
+      for (final t in _player.state.tracks.audio)
+        if (_realTrack(t.id))
+          CinemaTrack(id: t.id, label: _trackLabel('音轨 ${t.id}', t.title, language: t.language), selected: t.id == selected),
+    ];
+  }
+
+  @override
+  Future<List<CinemaTrack>> subtitleTracks() async {
+    final selected = await _selected('sub', _player.state.track.subtitle.id);
+    return [
+      for (final t in _player.state.tracks.subtitle)
+        if (_realTrack(t.id))
+          CinemaTrack(id: t.id, label: _trackLabel('字幕 ${t.id}', t.title, language: t.language), selected: t.id == selected),
+    ];
+  }
+
+  @override
+  Future<List<CinemaTrack>> videoTracks() async {
+    return [
+      for (final t in _player.state.tracks.video)
+        if (_realTrack(t.id) && t.albumart != true && t.image != true)
+          CinemaTrack(id: t.id, label: _trackLabel('视频 ${t.id}', t.title, height: t.h), selected: t.id == _manualVideoId),
+    ];
+  }
+
+  @override
+  Future<void> selectAudioTrack(String id) async =>
+      _player.setAudioTrack(_player.state.tracks.audio.firstWhere((track) => track.id == id));
+
+  @override
+  Future<void> selectSubtitleTrack(String? id) async =>
+      _player.setSubtitleTrack(id == null ? SubtitleTrack.no() : _player.state.tracks.subtitle.firstWhere((track) => track.id == id));
+
+  @override
+  Future<void> selectVideoTrack(String? id) async {
+    final revision = ++_videoRevision;
+    await _player.setVideoTrack(id == null ? VideoTrack.auto() : _player.state.tracks.video.firstWhere((track) => track.id == id));
+    if (revision == _videoRevision) _manualVideoId = id;
+  }
+
+  // 首次构建 view 前由动漫播放器接管，普通影院仍用 Video 的字幕层。
+  @override
+  Stream<String> takeSubtitleText() {
+    _customSubtitles = true;
+    return _subtitleText();
+  }
+
+  Stream<String> _subtitleText() async* {
+    String text(List<String> lines) => lines.where((line) => line.isNotEmpty).join('\n');
+    yield text(_player.state.subtitle);
+    yield* _player.stream.subtitle.map(text);
+  }
+
+  @override
+  Future<void> setSubtitleDelay(Duration delay) async =>
+      _native?.setProperty('sub-delay', (delay.inMilliseconds / 1000).toStringAsFixed(3));
+
+  @override
+  Future<Uint8List?> capturePng() => _player.screenshot(format: 'image/png');
+
+  // mpv 按帧编译着色器，可能在挂载完成后才报错。只向动漫播放器通知失败，不传原始诊断文本。
+  @override
+  Stream<void> get shaderErrors => _player.stream.log.where((event) {
+    if (event.level != 'error' && event.level != 'fatal') return false;
+    if (!event.prefix.startsWith('vo/') && !event.prefix.startsWith('libmpv')) return false;
+    final message = event.text.toLowerCase();
+    return message.contains('shader') || message.contains('glsl');
+  }).map<void>((_) {});
+
+  @override
+  Future<void> setShaders(List<String> paths) async {
+    final native = _native;
+    if (native == null || !cinemaSupportsMpv) throw const CinemaEngineException('当前内核不支持着色器');
+    final separator = Platform.isWindows ? ';' : ':';
+    for (final path in paths) {
+      if (path.contains(separator) || !await _localFile(path).exists()) throw const CinemaEngineException('找不到着色器');
+    }
+    final value = paths.join(separator);
+    await native.command(['change-list', 'glsl-shaders', paths.isEmpty ? 'clr' : 'set', value]);
+    // media_kit 的 command 在 mpv 返回错误码时也可能正常完成，回读挂载列表再向上层报告。
+    if (await native.getProperty('glsl-shaders') != value) throw const CinemaEngineException('着色器挂载失败');
+  }
 
   @override
   CinemaEngineKind get kind => CinemaEngineKind.mpv;
@@ -168,8 +372,11 @@ class CinemaMpvEngine implements CinemaEngine {
   int? get inputRate => _truth.inputRate;
 
   @override
-  Future<void> open(String uri, Map<String, String> headers, {Duration start = Duration.zero, bool playlist = false}) =>
-      _player.open(Media(uri, httpHeaders: headers, start: start > Duration.zero ? start : null));
+  Future<void> open(String uri, Map<String, String> headers, {Duration start = Duration.zero, bool playlist = false}) {
+    ++_videoRevision;
+    _manualVideoId = null;
+    return _player.open(Media(uri, httpHeaders: headers, start: start > Duration.zero ? start : null));
+  }
 
   @override
   Future<void> seek(Duration target) => _player.seek(target);
@@ -188,7 +395,15 @@ class CinemaMpvEngine implements CinemaEngine {
     final video = _video;
     if (video == null) return const ColoredBox(color: Colors.black);
     // 屏幕常亮由播放页统一管（两个内核一样，人工决策见 cinema_player_page.dart 的 _syncAwake），不用 Video 自带的那份。
-    return Video(controller: video, controls: NoVideoControls, fit: fit, aspectRatio: ratio, fill: Colors.black, wakelock: false);
+    return Video(
+      controller: video,
+      controls: NoVideoControls,
+      fit: fit,
+      aspectRatio: ratio,
+      fill: Colors.black,
+      wakelock: false,
+      subtitleViewConfiguration: _customSubtitles ? const SubtitleViewConfiguration(visible: false) : const SubtitleViewConfiguration(),
+    );
   }
 
   @override
@@ -221,7 +436,7 @@ Map<String, String> cinemaSystemHeaders(Map<String, String> headers) => {
 // 系统播放器（video_player：安卓 ExoPlayer、iOS AVPlayer）：每个媒体一个控制器，换媒体时丢掉旧的（旧的事件随之不再来）。
 // 回看缓冲 backBuffer（ExoPlayer 默认不留看过的，真机回看 8 秒要 0.8 秒、不留要约 3 秒）；进度每 tick 问一次（video_player 自己半秒一次，进度条会一顿一顿）。
 // 缓存段问不到（video_player 的 buffered 只给零到往前缓冲的末端），seekable 一直是读不到；跳转计时只有「目标处走起来」，没有原生恢复。
-class CinemaSystemEngine implements CinemaEngine {
+class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine {
   static const backBuffer = Duration(minutes: 2);
   static const tick = Duration(milliseconds: 250);
 
@@ -242,6 +457,7 @@ class CinemaSystemEngine implements CinemaEngine {
   int? get inputRate => null;
 
   VideoPlayerController? _controller;
+  String? _manualVideoId;
   // 各控制器还没回来的 play（释放前等它，见 _drop）。
   final _playing = Expando<Future<void>>();
   String? _uri;
@@ -256,6 +472,48 @@ class CinemaSystemEngine implements CinemaEngine {
 
   @override
   CinemaEngineKind get kind => CinemaEngineKind.system;
+
+  @override
+  CinemaEngineCapabilities get capabilities => CinemaEngineCapabilities(
+    local: true,
+    audioTracks: _controller?.isAudioTrackSupportAvailable() ?? false,
+    videoTracks: _controller?.isVideoTrackSupportAvailable() ?? false,
+  );
+
+  @override
+  Future<List<CinemaTrack>> audioTracks() async {
+    final controller = _controller;
+    if (controller == null || !capabilities.audioTracks) return const [];
+    return [
+      for (final t in await controller.getAudioTracks())
+        CinemaTrack(id: t.id, label: _trackLabel('音轨 ${t.id}', t.label, language: t.language), selected: t.isSelected),
+    ];
+  }
+
+  @override
+  Future<List<CinemaTrack>> videoTracks() async {
+    final controller = _controller;
+    if (controller == null || !capabilities.videoTracks) return const [];
+    return [
+      for (final t in await controller.getVideoTracks())
+        CinemaTrack(id: t.id, label: _trackLabel('视频 ${t.id}', t.label, height: t.height), selected: t.id == _manualVideoId),
+    ];
+  }
+
+  @override
+  Future<void> selectAudioTrack(String id) async {
+    if (capabilities.audioTracks) await _controller?.selectAudioTrack(id);
+  }
+
+  @override
+  Future<void> selectVideoTrack(String? id) async {
+    final controller = _controller;
+    if (controller == null || !capabilities.videoTracks) return;
+    final track = id == null ? null : (await controller.getVideoTracks()).firstWhere((track) => track.id == id);
+    if (!identical(controller, _controller)) return;
+    await controller.selectVideoTrack(track);
+    if (identical(controller, _controller)) _manualVideoId = id;
+  }
 
   @override
   late final CinemaEngineStreams stream = CinemaEngineStreams(
@@ -292,12 +550,26 @@ class CinemaSystemEngine implements CinemaEngine {
   Future<void> open(String uri, Map<String, String> headers, {Duration start = Duration.zero, bool playlist = false}) async {
     _drop();
     _uri = uri;
-    final controller = _controller = VideoPlayerController.networkUrl(
+    final controller = VideoPlayerController.networkUrl(
       Uri.parse(uri),
       formatHint: playlist ? VideoFormat.hls : null,
       httpHeaders: cinemaSystemHeaders(headers),
       videoPlayerOptions: VideoPlayerOptions(backBufferDurationMs: backBuffer.inMilliseconds),
     );
+    await _initialize(controller, start);
+  }
+
+  @override
+  Future<void> openLocal(String path, {Duration start = Duration.zero}) async {
+    final file = _localFile(path);
+    _drop();
+    _uri = file.uri.toString();
+    final controller = VideoPlayerController.file(file, videoPlayerOptions: VideoPlayerOptions(backBufferDurationMs: backBuffer.inMilliseconds));
+    await _initialize(controller, start);
+  }
+
+  Future<void> _initialize(VideoPlayerController controller, Duration start) async {
+    _controller = controller;
     controller.addListener(_changed);
     try {
       await controller.initialize();
@@ -324,6 +596,7 @@ class CinemaSystemEngine implements CinemaEngine {
   // 丢掉上一个媒体的控制器（不再听它的事件）；还有没回来的 play 时等它回来再释放（见 _play）。
   void _drop() {
     _poll?.cancel();
+    _manualVideoId = null;
     final old = _controller;
     _controller = null;
     _shown.value = null;

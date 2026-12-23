@@ -1,0 +1,337 @@
+import 'dart:async';
+
+import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart';
+import 'package:superxd/domain/anime_workspace_port.dart';
+import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/toolbox/cinema/anime/danmaku/anime_danmaku_engine.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_danmaku_sheet.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_oped_bar.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_subtitle_sheet.dart';
+import 'package:superxd/toolbox/cinema/cinema_engine.dart';
+import 'package:superxd/toolbox/cinema/cinema_player_page.dart' show cinemaFirstFrame;
+
+void logAnimePlayer(String action, Object error, StackTrace stack) {
+  campusLog('[AnimePlayer] action=$action errorType=${error.runtimeType}\n$stack');
+}
+
+Future<void> finishAnimePlayer(String action, Future<void> Function() run) async {
+  try {
+    await run();
+  } catch (error, stack) {
+    logAnimePlayer(action, error, stack);
+  }
+}
+
+/// 每次换源只保留原播放与准备中的候选。切换内核可以沿用同一租约，避免重复打开观察窗口。
+final class AnimePlayerInput {
+  AnimePlayerInput(this.source, this.episode, this.download);
+
+  final AnimePlayerSource? source;
+  final AnimeEpisode episode;
+  final AnimePlayerDownload? download;
+  final _cancel = Completer<void>();
+  AnimePlayerMedia? _media;
+  Uri? get url => _media?.url;
+  String get sourceId => source?.sourceId ?? download!.sourceId;
+  String get roadKey => source?.roadKey ?? download!.roadKey;
+
+  Future<void> resolve() async {
+    if (source == null || _media != null) return;
+    final media = await source!.resolve(episode, _cancel.future);
+    if (_cancel.isCompleted) {
+      await media.release();
+      return;
+    }
+    _media = media;
+  }
+
+  Future<void> open(CinemaEngine engine, Duration start) async {
+    if (_cancel.isCompleted) throw StateError('已取消播放');
+    if (download case final file?) {
+      await engine.openLocal(file.path, start: start);
+    } else {
+      final media = _media!;
+      await engine.open(media.url.toString(), const {}, start: start, playlist: media.playlist);
+    }
+  }
+
+  Future<void> release() async {
+    if (!_cancel.isCompleted) _cancel.complete();
+    await _media?.release();
+  }
+}
+
+/// 媒体时钟和绘制层跟随本路内核。低频位置事件只校时，不触发整页布局。
+final class AnimePlaybackSession {
+  AnimePlaybackSession({
+    required this.input,
+    required this.engine,
+    required this.workspace,
+    required this.settings,
+    required this.onState,
+    required this.onFailure,
+    required this.onShaderError,
+    required this.onSeek,
+    required this.sendChat,
+    required this.searchDanDan,
+    Duration Function()? now,
+  }) : clock = AnimeMediaClock(now: now) {
+    subtitles = AnimeSubtitleController(clock: clock, engine: engine);
+    comments = AnimeDanmakuSession(
+      clock: clock,
+      workspace: workspace,
+      episode: input.episode,
+      settings: settings,
+      offline: input.download != null,
+      cachePath: input.download?.danmakuPath,
+      avoidBottomFraction: subtitles.avoidBottomFraction,
+      sendChat: sendChat,
+      searchDanDan: searchDanDan,
+    );
+    final streams = engine.stream;
+    _subscriptions
+      ..add(
+        streams.error.listen((_) {
+          if (_disposed || failed) return;
+          failed = true;
+          _stopPreparing();
+          // 解码器错误不保证底层已停播，阻止失败线路在换源后继续出声。
+          unawaited(
+            finishAnimePlayer(
+              'pause_error',
+              () => _commands.synchronized(() async {
+                if (!_disposed && engine.state.playing) await engine.playOrPause();
+              }),
+            ),
+          );
+          clock.update(playing: false);
+          onFailure();
+        }),
+      )
+      ..add(
+        streams.position.listen((value) {
+          if (_disposed || failed) return;
+          if (!_ready) {
+            if (cinemaFirstFrame(value, start: _start, firstSeen: null)) _finishWaiting();
+            return;
+          }
+          position = value;
+          if (!_reported && cinemaFirstFrame(value, start: _start, firstSeen: _firstSeen)) {
+            recordRoute(true);
+          }
+          _firstSeen ??= value;
+          clock.update(position: value);
+          _tick();
+        }),
+      )
+      ..add(
+        streams.duration.listen((value) {
+          if (_disposed || failed || value <= Duration.zero || duration == value) return;
+          duration = value;
+          _finishWaiting();
+          if (!_ready) return;
+          _calibrate();
+          _tick();
+          onState();
+        }),
+      )
+      ..add(
+        streams.buffering.listen((busy) {
+          if (_disposed || failed) return;
+          clock.update(buffering: busy);
+          _tick();
+          if (_ready) onState();
+        }),
+      )
+      ..add(
+        streams.playing.listen((playing) {
+          if (!_ready || _disposed || failed) return;
+          clock.update(playing: playing);
+          _tick();
+          onState();
+        }),
+      )
+      ..add(
+        streams.completed.listen((done) {
+          if (!done || !_ready || _disposed || failed) return;
+          if (duration > Duration.zero) position = duration;
+          clock.update(position: position, playing: false);
+          onState();
+        }),
+      );
+    if (engine.capabilities.shaders) _subscriptions.add(engine.shaderErrors.listen((_) => onShaderError()));
+  }
+
+  final CinemaEngine engine;
+  final AnimePlayerInput input;
+  final AnimeWorkspacePort workspace;
+  final AnimeSettings settings;
+  final AnimeMediaClock clock;
+  final void Function() onState, onFailure, onShaderError;
+  final Future<void> Function(Duration) onSeek;
+  final Future<void> Function(String)? sendChat;
+  final AnimeDanDanSearch? searchDanDan;
+  final _subscriptions = <StreamSubscription<Object?>>[];
+  final _elapsed = Stopwatch()..start();
+  late final AnimeSubtitleController subtitles;
+  late final AnimeDanmakuSession comments;
+  AnimeOpEdController? segments;
+  Duration position = Duration.zero, duration = Duration.zero, _start = Duration.zero;
+  Duration? _firstSeen;
+  bool _ready = false, _disposed = false, failed = false, _reported = false;
+  bool get playing => clock.playing && !failed;
+  bool get buffering => clock.buffering && !failed;
+
+  final _identified = Completer<void>(), _stopped = Completer<void>();
+
+  void _stopPreparing() {
+    if (!_stopped.isCompleted) _stopped.complete();
+    _finishWaiting();
+  }
+
+  // 打开接口可能一直等原生回执。退出或收到异步错误时立即解除页面等待和超时定时器。
+  Future<void> prepare(Future<void> operation, Duration limit) async {
+    await Future.any([operation, _stopped.future]).timeout(limit);
+    if (failed) throw const CinemaEngineException('内核准备失败');
+  }
+
+  void _finishWaiting() {
+    if (!_identified.isCompleted) _identified.complete();
+  }
+
+  Future<void> open(Duration start, {required bool play, required double rate, required double volume}) async {
+    _start = start;
+    await input.open(engine, start);
+    if (_disposed || failed) return;
+    // mpv 的 open 只代表入队。先等片长或时钟确实走过起点，再让旧路交出画面和租约。
+    if (engine.state.duration <= Duration.zero && !cinemaFirstFrame(engine.state.position, start: start, firstSeen: null)) {
+      await _identified.future;
+    }
+    if (_disposed || failed) return;
+    if (!play && engine.state.playing) await engine.playOrPause();
+    if (!_disposed && engine.state.rate != rate) await engine.setRate(rate);
+    if (!_disposed && engine.state.volume != volume) await engine.setVolume(volume);
+    if (_disposed || failed) return;
+    final state = engine.state;
+    if (state.duration > Duration.zero) duration = state.duration;
+    position = start > Duration.zero && state.position == Duration.zero ? start : state.position;
+    if (duration > Duration.zero && position > duration) position = duration;
+    clock.update(position: position, playing: state.playing, playbackRate: rate, sourceChanged: true);
+  }
+
+  void activate(void Function() onSubtitleError) {
+    _ready = true;
+    final state = engine.state;
+    if (state.position > Duration.zero) position = state.position;
+    if (duration > Duration.zero && position > duration) position = duration;
+    clock.update(position: position, playing: state.playing);
+    _calibrate();
+    _tick();
+    unawaited(comments.initialize());
+    if (input.download?.subtitlePath case final path? when !subtitles.hasExternalTrack) {
+      unawaited(
+        subtitles.loadFile(path).catchError((Object error, StackTrace stack) {
+          logAnimePlayer('offline_subtitle', error, stack);
+          if (!_disposed) onSubtitleError();
+        }),
+      );
+    }
+  }
+
+  void _calibrate() {
+    if (duration <= Duration.zero) return;
+    final explicit = input.source?.cutKey ?? input.download?.cutKey;
+    // [人工决策-2026-12-23 19:05:06] 按番、季和剪辑版隔离，只跳播放轴。
+    // 未提供剪辑标识时，同一线路按实际片长区分，防止等长的其他版本误用本路标记。
+    final key = explicit != null && explicit.isNotEmpty
+        ? explicit
+        : animePlayerCutKey(input.sourceId, input.roadKey, duration);
+    if (segments?.cutKey == key) return;
+    final mode = segments?.mode ?? settings.skipMode;
+    segments?.dispose();
+    final controller = segments = AnimeOpEdController(
+      workspace: workspace,
+      episode: input.episode,
+      cutKey: key,
+      mode: mode,
+      seek: onSeek,
+      readPosition: () => clock.position,
+    );
+    unawaited(controller.initialize());
+  }
+
+  void _tick() {
+    if (_ready && !_disposed && !failed) segments?.update(position, duration, clock.advancing);
+  }
+
+  final _commands = AnimeSyncLock();
+  Future<void> command(Future<void> Function() run) => _commands.synchronized(() async {
+    if (!_disposed && !failed) await run();
+  });
+
+  Future<void> seek(Duration target) => command(() async {
+    if (duration > Duration.zero && target > duration) target = duration;
+    if (target.isNegative) target = Duration.zero;
+    final paused = !engine.state.playing;
+    await engine.seek(target);
+    if (_disposed || failed) return;
+    if (paused && engine.state.playing) await engine.playOrPause();
+    if (_disposed || failed) return;
+    position = target;
+    clock.update(position: target, playing: engine.state.playing, seek: true);
+    _tick();
+  });
+
+  Future<void> setPlaying(bool value) => command(() async {
+    if (engine.state.playing != value) await engine.playOrPause();
+    if (_disposed || failed) return;
+    clock.update(playing: engine.state.playing);
+    _tick();
+    onState();
+  });
+
+  Future<void> setRate(double value) => command(() async {
+    await engine.setRate(value);
+    if (!_disposed) clock.update(playbackRate: value);
+  });
+
+  void recordRoute(bool success) {
+    final source = input.source;
+    if (_reported || source == null || settings.incognito) return;
+    _reported = true;
+    final elapsed = _elapsed.elapsedMilliseconds;
+    unawaited(
+      finishAnimePlayer('route_stat', () async {
+        final stats = await workspace.listRouteStats(source.sourceId);
+        final last = stats.where((s) => s.roadKey == source.roadKey).firstOrNull;
+        await workspace.saveRouteStat(
+          AnimeRouteStat(
+            sourceId: source.sourceId,
+            roadKey: source.roadKey,
+            updatedAt: DateTime.now().toUtc(),
+            successes: (last?.successes ?? 0) + (success ? 1 : 0),
+            failures: (last?.failures ?? 0) + (success ? 0 : 1),
+            firstFrameMs: success ? elapsed : last?.firstFrameMs ?? 0,
+          ),
+        );
+      }),
+    );
+  }
+
+  Future<void> close({bool release = true}) async {
+    if (_disposed) return;
+    _disposed = true;
+    _stopPreparing();
+    comments.dispose();
+    subtitles.dispose();
+    segments?.dispose();
+    clock.dispose();
+    await Future.wait([
+      for (final subscription in _subscriptions) finishAnimePlayer('unsubscribe', subscription.cancel),
+      finishAnimePlayer('dispose', engine.dispose),
+      if (release) finishAnimePlayer('release', input.release),
+    ]);
+  }
+}
