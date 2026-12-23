@@ -16,6 +16,7 @@ import 'package:superxd/social/identity_vault.dart';
 import 'package:superxd/social/social_service.dart';
 import 'package:superxd/social/social_spaces.dart';
 
+import 'button_action_support.dart';
 import 'fake_nearby_radio.dart';
 import 'fake_relay.dart';
 import 'share_card_test.dart' show sampleSchedule;
@@ -83,7 +84,7 @@ void main() {
     expect(find.text('附近有 1 位好友'), findsOneWidget);
     expect(find.textContaining('在附近'), findsOneWidget);
     expect(find.bySemanticsLabel(RegExp('小明，在附近')), findsOneWidget);
-    await tester.tap(find.text('小明'));
+    tapThroughSemantics(tester, RegExp('小明，在附近'));
     await advanceUntil(tester, () => find.byType(ConversationPage).evaluate().isNotEmpty);
     expect(find.text('已成为好友'), findsOneWidget);
   });
@@ -130,6 +131,7 @@ void main() {
     expect(find.text('面对面发送'), findsOneWidget);
     await tester.tap(find.text('小明'));
     await advanceUntil(tester, () => find.text('已发送').evaluate().isNotEmpty);
+    expectNoSemanticTap(RegExp(r'^小明，'));
     final received = (await tester.runAsync(() => b.service.conversation(b.service.friends.single.deviceId)))!;
     expect(received.first.card, isA<ScheduleShare>());
   });

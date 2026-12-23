@@ -162,7 +162,7 @@ class _NearbyPageState extends State<NearbyPage> {
       actions: [
         if (_nearby.status == NearbyStatus.ready && widget.card == null) Padding(
           padding: const EdgeInsets.only(right: 12),
-          child: Builder(builder: (anchor) => CampusGlassCircleButton(label: '面对面设置', size: 44, onPressed: () => _more(anchor), icon: const CampusIcon(CampusIcons.manage))),
+          child: CampusMenuButton(label: '面对面设置', onOpen: _more),
         ),
       ],
     ),
@@ -305,9 +305,12 @@ class _NearbyFriendRow extends StatelessWidget {
       _ => null,
     };
     return Semantics(
+      container: true,
       label: '${friend.displayName}，$where${friend.unread > 0 ? '，${friend.unread} 条未读' : ''}',
       excludeSemantics: true,
       button: onTap != null,
+      enabled: onTap != null,
+      onTap: onTap,
       child: ListTile(
         key: ValueKey(friend.deviceId),
         contentPadding: const EdgeInsets.symmetric(horizontal: 20),

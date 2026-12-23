@@ -13,6 +13,7 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
 
+import 'button_action_support.dart';
 import 'fixture_campus_gateway.dart';
 
 const term = TermRef(xn: '2090', xq: '0', label: '测试学期');
@@ -280,6 +281,10 @@ void main() {
     await tapVisible(tester, cell(2));
     expect(week(2), isTrue);
     expect(preset('单周'), isFalse);
+    tapThroughSemantics(tester, '第2周');
+    await tester.pumpAndSettle();
+    expect(week(2), isFalse);
+    expect(preset('单周'), isTrue);
   });
 
   testWidgets('窄屏大字周次表单可滚动，失败保留草稿，返回须确认', (tester) async {

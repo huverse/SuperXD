@@ -21,6 +21,17 @@ import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 
+bool _canTapLevel(ChallengeLevel level, PlaygroundGame? game, bool running) {
+  if (!running || game == null || !game.challengeable) return false;
+  return switch (level.state) {
+    ChallengeLevelState.open => level.puzzle != null,
+    ChallengeLevelState.gated => level.gate != null,
+    // 只有仍带题面的普通关可以重做取回碎片。
+    ChallengeLevelState.solved => level.extraOf == null && level.puzzle != null,
+    ChallengeLevelState.locked || ChallengeLevelState.failed => false,
+  };
+}
+
 // 一局挑战的总览（人工决策见 challenge_rules.dart 的 11-14 23:11 那条）：上面是剩下的时间，下面是关卡流程图（同参考页的大厅）——
 // 每道门一段：给碎片的几关并排，箭头上写门上的数怎么来（「A × B」），下面是门后那一关；最后是终章（全部碎片相加）。
 // 开着的点进去做，门前的点了输门上的数，过了的点了重做一遍再看碎片；底下一块本机笔记记碎片。结算后上面换成成绩。
@@ -102,12 +113,15 @@ class _ChallengeRunPageState extends State<ChallengeRunPage> with WidgetsBinding
   PlaygroundGame? _game(String id) => widget.games.where((game) => game.id == id).firstOrNull;
 
   Future<void> _tap(ChallengeLevel level) async {
-    if (!_controller.run.running) return;
+    final game = _game(level.game);
+    if (game == null || !_canTapLevel(level, game, _controller.run.running)) return;
     switch (level.state) {
       case ChallengeLevelState.open:
-        await _play(level);
+        await _play(level, game);
       case ChallengeLevelState.solved:
-        if (level.extraOf == null && await showCampusConfirm(context, title: '重做${challengeLevelName(level)}？', message: '再看一次碎片，计时照走', action: '重做') && mounted) await _play(level);
+        if (await showCampusConfirm(context, title: '重做${challengeLevelName(level)}？', message: '再看一次碎片，计时照走', action: '重做') && mounted && _controller.run.running) {
+          await _play(level, game);
+        }
       case ChallengeLevelState.gated:
         await _enter(level);
       case ChallengeLevelState.locked || ChallengeLevelState.failed:
@@ -116,9 +130,7 @@ class _ChallengeRunPageState extends State<ChallengeRunPage> with WidgetsBinding
   }
 
   // 进一关：题面、档位或改写的那一处这个版本认不得（服务器换了写法、应用没更新）时不进，提示更新应用。
-  Future<void> _play(ChallengeLevel level) async {
-    final game = _game(level.game);
-    if (game == null) return;
+  Future<void> _play(ChallengeLevel level, PlaygroundGame game) async {
     final PlayChallenge challenge;
     try {
       challenge = _controller.challengeFor(level.id);
@@ -171,7 +183,7 @@ class _ChallengeRunPageState extends State<ChallengeRunPage> with WidgetsBinding
           CampusGlassCircleButton(label: '玩法', size: 44, onPressed: () => showCampusNotice(context, _rules, title: '挑战的玩法'), icon: const CampusIcon(CampusIcons.info)),
           if (run.running) ...[
             const SizedBox(width: 4),
-            Builder(builder: (anchor) => CampusGlassCircleButton(label: '更多操作', size: 44, onPressed: () => _more(anchor), icon: const CampusIcon(CampusIcons.manage))),
+            CampusMenuButton(label: '更多操作', onOpen: _more),
           ],
           const SizedBox(width: 8),
         ],
@@ -351,7 +363,8 @@ class _LevelTile extends StatelessWidget {
     final palette = CampusPalette.of(context);
     final tier = PuzzleTier.named(level.tier) ?? PuzzleTier.entry;
     final color = playTierColor(palette, tier);
-    final active = running && (level.state == ChallengeLevelState.open || level.state == ChallengeLevelState.gated);
+    final canTap = _canTapLevel(level, game, running);
+    final active = canTap && level.state != ChallengeLevelState.solved;
     final (icon, status) = switch (level.state) {
       ChallengeLevelState.open => (CampusIcons.next, running ? '进入' : '没做完'),
       ChallengeLevelState.gated => (CampusIcons.key, '开门'),
@@ -360,11 +373,14 @@ class _LevelTile extends StatelessWidget {
       ChallengeLevelState.locked => (CampusIcons.locked, '锁着'),
     };
     return Semantics(
-      button: running && level.state != ChallengeLevelState.locked && level.state != ChallengeLevelState.failed,
+      container: true,
+      button: canTap,
+      enabled: canTap,
+      onTap: canTap ? onTap : null,
       label: '${challengeLevelName(level)}，${game?.name ?? level.game}，${tier.label}，$status',
       excludeSemantics: true,
       child: CampusSurface(
-        onTap: running ? onTap : null,
+        onTap: canTap ? onTap : null,
         padding: const EdgeInsets.fromLTRB(12, 12, 12, 12),
         child: Row(children: [
           SizedBox.square(dimension: 36, child: DecoratedBox(

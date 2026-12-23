@@ -23,6 +23,7 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 
+import 'button_action_support.dart';
 import 'fixture_campus_gateway.dart';
 
 const _term = TermRef(xn: '2026', xq: '0');
@@ -275,8 +276,9 @@ void main() {
     await _swipeDate(tester, '2026-09-23', -100);
     expect(find.text('第4周 · 3天前'), findsOneWidget);
     expect(tester.widget<AnimatedRotation>(find.descendant(of: find.byKey(const ValueKey('today-reset')), matching: find.byType(AnimatedRotation))).turns, .5);
-    await tester.tap(find.byKey(const ValueKey('today-reset')));
+    tapThroughSemantics(tester, '回今天');
     await tester.pumpAndSettle();
+    expect(find.semantics.byLabel('回今天'), findsNothing);
     expect(_date('2026-09-25'), findsOneWidget);
     expect(gateway.reads, reads);
     expect(gateway.network, 0);

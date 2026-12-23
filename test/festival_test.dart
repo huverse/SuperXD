@@ -28,6 +28,7 @@ import 'package:superxd/relay/relay_reward_client.dart';
 import 'package:superxd/relay/relay_crypto.dart';
 import 'package:superxd/theme/campus_theme.dart';
 
+import 'button_action_support.dart';
 import 'fake_relay.dart';
 
 // 合成的抽签：按给定结果回，calls 记次数；gate 不为空时等它完成才回（测并发只抽一次）。
@@ -516,10 +517,7 @@ void main() {
         final subject = festivals(client);
         await tester.pumpWidget(host(subject));
         await tester.pump();
-        expect(find.text('领取红包'), findsOneWidget);
-        await tester.tap(find.text('领取红包'));
-        await tester.pump();
-        expect(find.text('领取中'), findsOneWidget);
+        await tapBusyButton(tester, label: '领取红包', busyLabel: '领取中');
         expect(client.requests, hasLength(1));
         gate.complete();
         await tester.pump();
