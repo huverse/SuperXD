@@ -9,11 +9,11 @@ import 'package:superxd/toolbox/chaoxing/chaoxing_models.dart';
 // 代签凭据包：把「手机号 + 学习通密文密码 + 昵称 + 设备码 + 人脸照片」打成一个包，交给信得过的人。
 // 包体用一次性随机密钥做 AES-256-GCM 加密：密钥不进服务器，也不跟密文放在一起（二维码里才有一份）。
 // 设备码跟着一起走，是为了让对方签到时用同一个设备号，避免学习通提示「更换了签到设备」（第 3 版同时带来源标记，固定随机码也保持一致）；
-// 人脸照片只带学习通云盘里的 objectId（最多 5 张），对方替你签人脸签到时用。
+// 人脸照片只带学习通云盘里的 objectId，数量仍占一个字节，旧包布局不变。
 // 第 3 版增加设备码来源、冲突标记、账号设备标识与机型；第 1、2 版仍可导入。
 const chaoxingPackVersion = 3;
 const chaoxingPackLegacyVersion = 1;
-const chaoxingPackFaceLimit = 5;
+const chaoxingPackFaceLimit = ChaoxingAccount.faceImageLimit;
 const chaoxingPackObjectIdMaxLength = 64;
 const chaoxingPackKeyBytes = 32;
 const chaoxingPackMaxBytes = 2048;

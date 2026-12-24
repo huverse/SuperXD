@@ -9,6 +9,8 @@ enum ChaoxingFailureCode {
   alreadySigned,
   duplicateDevice,
   faceConfirmation,
+  signEnvironment,
+  faceDeviceInfo,
   wrongPosition,
   captchaRequired,
   faceRequired,
@@ -32,7 +34,7 @@ class ChaoxingFailure implements Exception {
   final String message;
   final Duration? retryAfter;
 
-  // 服务端附带的原始信息：位置超范围的距离、需要验证码的 enc2、人脸态等。
+  // 服务端附带的原始信息：位置超范围的距离、人脸续传的 enc2、人脸态等。
   final String? payload;
 
   // 是签到前的检查（preSign 页面、班级检查）推断出来的，不是提交后学习通退回的；这类可以强制签到。
@@ -48,6 +50,7 @@ class ChaoxingFailure implements Exception {
 
 // 多处共用的提示文案，改一处即全处生效。
 const chaoxingSessionExpiredMessage = '登录已过期，请重新登录';
+const chaoxingSignEnvironmentMessage = '签到环境异常，请重新进入签到页，在学习通完成验证';
 const chaoxingSignRetryMessage = '签到没完成，请稍后重试';
 const chaoxingUnsupportedTypeMessage = '这个活动的签到类型暂不支持';
 const chaoxingPhotoRequiredMessage = '这场签到要照片，请先选一张';
@@ -103,6 +106,9 @@ class ChaoxingUnit {
 }
 
 class ChaoxingAccount {
+  // [人工决策-2026-12-24 17:20:00] 每个账号最多保留 15 张人脸照片的索引，代签凭据包沿用同一上限。
+  static const faceImageLimit = 15;
+
   const ChaoxingAccount({
     required this.phoneNumber,
     required this.uid,

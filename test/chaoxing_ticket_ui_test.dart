@@ -44,10 +44,10 @@ class _Tickets extends Fake implements ChaoxingDelegateController {
 
 class _Faces extends Fake implements ChaoxingFaceController {
   final previews = <Completer<Uint8List>>[];
+  List<ChaoxingFaceImage> images = const [ChaoxingFaceImage(objectId: 'photo', useCount: 0, failedBefore: false)];
 
   @override
-  Future<List<ChaoxingFaceImage>> faceImages(ChaoxingAccountRecord record) async =>
-      const [ChaoxingFaceImage(objectId: 'photo', useCount: 0, failedBefore: false)];
+  Future<List<ChaoxingFaceImage>> faceImages(ChaoxingAccountRecord record) async => images;
 
   @override
   Future<Uint8List> faceImageBytes(String objectId) {
@@ -213,6 +213,40 @@ void main() {
     await tester.pump();
     expect(tickets.revoked, ['stale/token-stale', 'latest/token-latest', 'late/token-late']);
     expect(tickets.submitted, hasLength(4));
+  });
+
+  testWidgets('人脸照片满 15 张时按滚动位置加载预览，滑到底能看到上限提示', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 780));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final owner = _Owner();
+    owner.faces.images = List.generate(15, (i) => ChaoxingFaceImage(objectId: 'photo-$i', useCount: i, failedBefore: false));
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold()));
+    final sheet = showChaoxingFaceSheet(
+      tester.element(find.byType(Scaffold)),
+      controller: owner,
+      record: owner.current,
+      pickImage: null,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+    final initial = owner.faces.previews.length;
+    expect(initial, inInclusiveRange(1, 8));
+    expect(find.byKey(const ValueKey('photo-0')), findsOneWidget);
+    expect(find.byKey(const ValueKey('photo-14')), findsNothing);
+
+    final scroll = tester.state<ScrollableState>(find.byType(Scrollable));
+    // 第一遍滚到列表尾部，操作区换行后的实际高度要到下一帧才能量出。
+    for (var i = 0; i < 2; i++) {
+      scroll.position.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pump();
+    }
+    expect(owner.faces.previews.length, greaterThan(initial));
+    expect(find.byKey(const ValueKey('photo-14')), findsOneWidget);
+    expect(find.text('最多存 15 张，删掉一张再加'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    await sheet;
   });
 
   testWidgets('照片预览失败后重试只显示加载，等待期间不能重复提交', (tester) async {

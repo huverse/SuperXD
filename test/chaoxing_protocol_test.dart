@@ -118,7 +118,7 @@ void main() {
     );
     expect(
       chaoxingSignOutcome('validate_enc2value'),
-      isA<ChaoxingSignNeedsCaptcha>().having((value) => value.enc2, 'enc2', 'enc2value'),
+      isA<ChaoxingSignNeedsCaptcha>(),
     );
     for (final (body, code) in [
       ('您已签到过了', ChaoxingFailureCode.alreadySigned),
@@ -126,6 +126,8 @@ void main() {
       ('errorLocation_123.4', ChaoxingFailureCode.wrongPosition),
       ('checkFace_abc', ChaoxingFailureCode.faceCheck),
       ('[face]未检测到人脸', ChaoxingFailureCode.faceRequired),
+      ('签到环境异常，请重新进入签到页', ChaoxingFailureCode.signEnvironment),
+      ('签到环境异常，请重新进入签到页（提示）', ChaoxingFailureCode.server),
       ('未知回复', ChaoxingFailureCode.server),
     ]) {
       expect(
@@ -186,7 +188,7 @@ void main() {
     expect((double.parse(locationQuery['latitude']!) - 39.915).abs(), _withinRange(chaoxingLocationRange));
     expect(locationQuery['deviceCode'], 'device-code');
     expect(locationQuery.containsKey('location'), isFalse);
-    expect(jsonDecode(locationQuery['locationResult']!) as Map, contains('mockData'));
+    expect((jsonDecode(locationQuery['locationResult']!) as Map)['mockData'], {'strategy': 0, 'probability': -1});
 
     final passwordQuery = chaoxingSignRequestUri(
       account: _account,
@@ -223,7 +225,7 @@ void main() {
     expect(qrQuery['latitude'], '-1');
     expect(qrQuery['longitude'], '-1');
     expect(jsonDecode(qrQuery['location']!) as Map, isNot(contains('mockData')));
-    expect(jsonDecode(qrQuery['locationResult']!) as Map, contains('mockData'));
+    expect((jsonDecode(qrQuery['locationResult']!) as Map)['mockData'], {'strategy': 0, 'probability': -1});
     expect(qrQuery['vpProbability'], '-1');
 
     // 人脸参数只有位置与二维码签到才带。
@@ -446,8 +448,8 @@ void main() {
     expect(await chaoxingPreSign(client, relisted.single), ChaoxingPreSignStatus.readyToSign);
     // preSign 回传的是活动列表 data 级别的 ext，不是每条活动自己的字段。
     expect(jsonDecode(Uri.splitQueryString(fake.preSignBody!)['ext']!), {'list': 'ext'});
-    // preSign 之后紧跟 analysis → analysis2，把页面里的 code 原样带过去。
-    expect(fake.analysis2Code, 'abc123ef');
+    expect(fake.calls.last, 'POST mobilelearn.chaoxing.com/newsign/preSign');
+    expect(fake.calls.where((call) => call.contains('/pptSign/analysis')), isEmpty);
 
     fake.signResponse = 'success';
     final result = await chaoxingSubmit(
@@ -455,6 +457,7 @@ void main() {
       ChaoxingSignSubmission(activity: activities.single, signCode: '1234'),
     );
     expect(result.late, isFalse);
+    expect(fake.signOrigin, 'https://mobilelearn.chaoxing.com');
     expect(fake.signQuery!['activeId'], '501');
     expect(fake.signQuery!['uid'], '7007');
     expect(fake.signQuery!['fid'], '1234');
@@ -575,6 +578,11 @@ void main() {
     expect(fake.captchaResultQuery, contains('token=${fake.captchaToken}'));
     expect(fake.captchaReferer, referer.toString());
 
+    await chaoxingCaptchaVerify(client, puzzle: puzzle, position: -8, referer: referer);
+    final query = Uri.splitQueryString(fake.captchaResultQuery!);
+    expect(query['callback'], 'cx_captcha_function');
+    expect(query['textClickArr'], '[{"x":0}]');
+
     fake.captchaPassed = false;
     final failed = await chaoxingCaptchaVerify(client, puzzle: puzzle, position: 10, referer: referer);
     expect(failed.passed, isFalse);
@@ -594,7 +602,7 @@ void main() {
     expect(chaoxingCaptchaPosition(10, 0), -8);
   });
 
-  test('拍照签到的照片会随机裁剪旋转后再上传', () {
+  test('手动重处理默认人脸照片与普通拍照签到独立', () {
     final source = picture.encodeJpg(picture.Image(width: 600, height: 400));
     final stylized = chaoxingStylizePhoto(source, random: Random(5));
     final decoded = picture.decodeImage(stylized);
@@ -608,7 +616,25 @@ void main() {
     expect(() => chaoxingStylizePhoto([1, 2, 3]), throwsA(isA<ChaoxingFailure>()));
   });
 
-  test('拍照签到：风格化后传云盘，再带 objectId 提交', () async {
+  test('普通拍照签到保留四角与原始尺寸，去掉照片设备信息', () {
+    final photo = picture.Image(width: 320, height: 180);
+    photo.exif.imageIfd.make = 'Synthetic';
+    for (final (x, y) in [(0, 0), (312, 0), (0, 172), (312, 172)]) {
+      picture.fillRect(photo, x1: x, y1: y, x2: x + 7, y2: y + 7, color: picture.ColorRgb8(255, 255, 255));
+    }
+    final bytes = picture.encodeJpg(photo);
+    final prepared = chaoxingPrepareSignPhoto(bytes);
+    expect(chaoxingPrepareSignPhoto(bytes), prepared);
+    final decoded = picture.decodeJpg(prepared)!;
+    expect((decoded.width, decoded.height), (320, 180));
+    expect(decoded.exif.imageIfd.make, isNull);
+    for (final (x, y) in [(0, 0), (319, 0), (0, 179), (319, 179)]) {
+      expect(decoded.getPixel(x, y).r, greaterThan(240));
+    }
+    expect(() => chaoxingPrepareSignPhoto([1, 2, 3]), throwsA(isA<ChaoxingFailure>()));
+  });
+
+  test('拍照签到：整张转 JPEG 上传云盘，再带 objectId 提交', () async {
     final fake = await FakeChaoxing.create();
     final client = await ChaoxingClient.signIn(
       http: ChaoxingHttp(client: fake.client()),
@@ -616,7 +642,7 @@ void main() {
       password: 'myPassword123',
     );
     final source = picture.encodeJpg(picture.Image(width: 300, height: 200));
-    final objectId = await chaoxingUploadPhoto(client, bytes: chaoxingStylizePhoto(source, random: Random(2)));
+    final objectId = await chaoxingUploadPhoto(client, bytes: chaoxingPrepareSignPhoto(source));
     expect(objectId, 'obj-1');
     expect(fake.uploadQuery, contains('_from=mobilelearn'));
     expect(fake.uploadQuery, contains('_token=cloud-token'));
@@ -676,31 +702,108 @@ void main() {
     );
   });
 
-  test('人脸 faceResult 与换取 faceEnc', () async {
+  test('缺失或无法解读 clientId 时提示刷新账号信息，不发未签名请求', () async {
     final fake = await FakeChaoxing.create();
     final client = await ChaoxingClient.signIn(
       http: ChaoxingHttp(client: fake.client()),
       phoneNumber: '13800138000',
       password: 'myPassword123',
     );
-
-    // 没有 clientId 时只带最基本的几个字段（测试账号登录返回里没有 clientId）。
-    final result = await chaoxingFaceResult(client, objectId: 'obj-9', now: DateTime.fromMillisecondsSinceEpoch(1700000000000));
-    expect(result['currentFaceId'], 'obj-9');
-    expect(result['LiveDetectionStatus'], 1);
-    expect(result['collectStatus'], 1);
-    expect(result['cxtime'], '1700000000000');
-    expect(result.containsKey('signToken'), isFalse);
-
+    addTearDown(client.close);
     expect(await chaoxingProfileFaceObjectId(client), 'face-object-1');
-
-    final enc = await chaoxingFaceEnc(client, activeId: 501, objectId: 'face-object-1');
-    expect(enc, 'FACE-ENC');
-    expect(fake.faceQuery!['activeId'], '501');
-    expect(fake.faceQuery!['faceResult'], contains('"currentFaceId":"face-object-1"'));
+    for (final id in [null, ' ', 'broken-device-id', base64Encode(Uint8List(128))]) {
+      fake.clientId = id;
+      client.account = await client.loadAccount();
+      await expectLater(
+        chaoxingFaceEnc(client, activeId: 501, objectId: 'face-object-1'),
+        throwsA(isA<ChaoxingFailure>()
+            .having((error) => error.code, 'code', ChaoxingFailureCode.faceDeviceInfo)
+            .having((error) => error.message, 'message', contains('刷新账号信息'))),
+      );
+    }
+    expect(fake.faceQuery, isNull);
   });
 
-  test('preSign 返回 302 视为不在班级；analysis 抠不到 code 时不拦签到', () async {
+  test('人脸设备字段必须完整，签名覆盖 cxcid 和时间，密钥不入请求', () async {
+    final fake = await FakeChaoxing.create();
+    fake.clientId = 'synthetic-device';
+    final client = await ChaoxingClient.signIn(
+      http: ChaoxingHttp(client: fake.client()),
+      phoneNumber: '13800138000',
+      password: 'myPassword123',
+    );
+    addTearDown(client.close);
+    for (final fields in <Map<String, Object?>>[
+      {'cid': 'cid-value'},
+      {'sc': 'secret-value'},
+      {'cid': ' ', 'sc': 'secret-value'},
+      {'cid': 'cid-value', 'sc': false},
+    ]) {
+      await expectLater(
+        chaoxingFaceVerification(
+          client,
+          activeId: 501,
+          objectId: 'obj-1',
+          referer: Uri.parse(chaoxingPreSignUri),
+          decodeClientId: (_) => fields,
+        ),
+        throwsA(isA<ChaoxingFailure>().having((e) => e.code, 'code', ChaoxingFailureCode.faceDeviceInfo)),
+      );
+    }
+    expect(fake.faceQuery, isNull);
+    final result = await chaoxingFaceResult(
+      client,
+      objectId: 'obj-1',
+      now: DateTime.fromMillisecondsSinceEpoch(1700000000000, isUtc: true),
+      decodeClientId: decodeSyntheticClientId,
+    );
+    expect(result, {
+      'currentFaceId': 'obj-1',
+      'LiveDetectionStatus': 1,
+      'collectStatus': 1,
+      'cxtime': '1700000000000',
+      'cxcid': 'cid-value',
+      'signToken': '665e15cb0025c2dd1acf6534e40bab17',
+    });
+  });
+
+  test('人脸验证只接受成功状态和非空凭据，环境异常优先于成功字段', () {
+    for (final status in [1, '1']) {
+      final face = ChaoxingFaceVerification.fromJson({'status': status, 'enc': 'ok', 'code': 'CFR001'});
+      expect((face.enc, face.code), ('ok', 'CFR001'));
+    }
+    for (final reply in <Map<String, Object?>>[
+      {'enc': 'ok'},
+      {'status': 0, 'enc': 'stale'},
+      {'status': 1.5, 'enc': 'ok'},
+      {'status': 1, 'enc': ' '},
+      {'status': 1, 'enc': false},
+      {'status': 1},
+    ]) {
+      expect(() => ChaoxingFaceVerification.fromJson(reply),
+          throwsA(isA<ChaoxingFailure>().having((e) => e.code, 'code', ChaoxingFailureCode.faceRequired)));
+    }
+    expect(
+      () => ChaoxingFaceVerification.fromJson({'status': 1, 'enc': 'stale', 'code': 'CFR002'}),
+      throwsA(isA<ChaoxingFailure>().having((e) => e.code, 'code', ChaoxingFailureCode.signEnvironment)),
+    );
+  });
+
+  test('手势页单独使用微信 WebView UA，识别中间带其他属性的输入框', () async {
+    final fake = await FakeChaoxing.create();
+    final client = await ChaoxingClient.signIn(
+      http: ChaoxingHttp(client: fake.client()),
+      phoneNumber: '13800138000',
+      password: 'myPassword123',
+    );
+    addTearDown(client.close);
+    expect(await chaoxingGestureCode(client, 501), '159');
+    expect(fake.lastUserAgent, contains('MicroMessenger/'));
+    await chaoxingPreSign(client, _activity(ChaoxingSignType.gesture));
+    expect(fake.lastUserAgent, isNot(contains('MicroMessenger/')));
+  });
+
+  test('preSign 返回 302 视为不在班级，正常时只发一次请求', () async {
     final fake = await FakeChaoxing.create();
     final client = await ChaoxingClient.signIn(
       http: ChaoxingHttp(client: fake.client()),
@@ -714,9 +817,9 @@ void main() {
     );
     fake.preSignStatusCode = 200;
     fake.preSignHtml = '<script>signstatus = 0;</script>';
-    fake.analysisPage = '<html>改版了</html>';
+    final callsBefore = fake.calls.length;
     expect(await chaoxingPreSign(client, _activity(ChaoxingSignType.password)), ChaoxingPreSignStatus.readyToSign);
-    expect(fake.analysis2Code, isNull);
+    expect(fake.calls.skip(callsBefore), ['POST mobilelearn.chaoxing.com/newsign/preSign']);
   });
 
   test('迟到按活动截止时间判断，截止前提交成功不算迟到', () async {

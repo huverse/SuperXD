@@ -9,6 +9,11 @@ const chaoxingDefaultAppVersion = '6.7.5';
 const chaoxingDefaultVersionCode = '10941';
 const chaoxingDefaultSignature = '1e27068798b6697821abbeb44a17da5483c4fb7fad7b9ce7890465ed04d0cbe0';
 
+// [人工决策-2026-12-24 17:20:00] 华理在线包不可见时，设备信息与预设 UA 使用同一组版本。
+const chaoxingHualiPackage = 'com.chaoxing.hualionline';
+const chaoxingHualiVersion = '5.2.4';
+const chaoxingHualiVersionCode = '854';
+
 // 取不到 OAID 时有的系统给全 0 占位，不能拿来算设备码。
 final _placeholderOaid = RegExp(r'^0{16,64}$');
 
@@ -86,6 +91,7 @@ abstract interface class ChaoxingDeviceProbe {
 // app_name 报的是被模拟的学习通客户端包名，与 UA、签名摘要是同一个身份。
 Map<String, Object?> chaoxingDeviceInfo(ChaoxingDeviceFacts facts, {required String packageName, required DateTime now, String? deviceModel}) {
   final deviceUniqueId = chaoxingSha256Hex('$packageName:${facts.androidId}:${facts.fingerprint}');
+  final huali = packageName == chaoxingHualiPackage;
   return {
     'deviceUniqueId': deviceUniqueId,
     'cdid': deviceUniqueId,
@@ -103,8 +109,8 @@ Map<String, Object?> chaoxingDeviceInfo(ChaoxingDeviceFacts facts, {required Str
     'model': deviceModel?.isNotEmpty == true ? deviceModel : facts.model,
     'cpu_ar': facts.abis,
     'app_name': packageName,
-    'app_ver': facts.appVersionName ?? chaoxingDefaultAppVersion,
-    'versionCode': facts.appVersionCode ?? chaoxingDefaultVersionCode,
+    'app_ver': facts.appVersionName ?? (huali ? chaoxingHualiVersion : chaoxingDefaultAppVersion),
+    'versionCode': facts.appVersionCode ?? (huali ? chaoxingHualiVersionCode : chaoxingDefaultVersionCode),
     'signatures': facts.signatures ?? chaoxingDefaultSignature,
     'resolution': '${facts.width}*${facts.height}',
     'dpi': facts.density,

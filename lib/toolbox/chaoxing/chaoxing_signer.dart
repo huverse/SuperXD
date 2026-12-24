@@ -7,8 +7,6 @@ import 'package:superxd/toolbox/chaoxing/chaoxing_models.dart';
 const chaoxingPreSignUri = 'https://mobilelearn.chaoxing.com/newsign/preSign';
 const chaoxingSignUri = 'https://mobilelearn.chaoxing.com/pptSign/stuSignajax';
 const chaoxingCheckSignCodeUri = 'https://mobilelearn.chaoxing.com/widget/sign/pcStuSignController/checkSignCode';
-const chaoxingAnalysisUri = 'https://mobilelearn.chaoxing.com/pptSign/analysis?vs=1&DB_STRATEGY=RANDOM';
-const chaoxingAnalysis2Uri = 'https://mobilelearn.chaoxing.com/pptSign/analysis2?DB_STRATEGY=RANDOM';
 
 enum ChaoxingPreSignStatus { readyToSign, alreadySigned, expired }
 
@@ -62,17 +60,13 @@ class ChaoxingSignSucceeded extends ChaoxingSignOutcome {
 }
 
 class ChaoxingSignNeedsCaptcha extends ChaoxingSignOutcome {
-  const ChaoxingSignNeedsCaptcha(this.enc2);
-  final String enc2;
+  const ChaoxingSignNeedsCaptcha();
 }
 
 // preSign 返回的是网页，签到状态只能从页面里认。
 final _primaryAttendPattern = RegExp(r'"primaryAttend"\s*:\s*\{[^{}]*?"status"\s*:\s*(\d+)');
 final _signStatusPattern = RegExp(r'signstatus\s*=\s*(\d+)');
 const _signedStatuses = {1, 2, 3, 9};
-
-// analysis 页面里内嵌的一段 code，要原样交给 analysis2。
-final _analysisCodePattern = RegExp(r"code='\+'([a-f0-9]+)'");
 
 ChaoxingPreSignStatus chaoxingPreSignStatus(String html) {
   if (html.contains('校验失败，未查询到活动数据')) {
@@ -90,6 +84,9 @@ final _teacherDistancePattern = RegExp(r'距教师指定签到地点\s*(\d+(?:\.
 // success2 是「迟到或签到已结束」，学习通客户端按失败处理，这里一致；迟到与否另按活动截止时间判断。
 ChaoxingSignOutcome chaoxingSignOutcome(String body) {
   final text = body.trim();
+  if (text == '签到环境异常，请重新进入签到页') {
+    throw const ChaoxingFailure(ChaoxingFailureCode.signEnvironment, chaoxingSignEnvironmentMessage);
+  }
   if (text.contains('同一设备不允许重复签到')) {
     campusLog('[Chaoxing] action=sign_rejected code=duplicate_device');
     throw const ChaoxingFailure(ChaoxingFailureCode.duplicateDevice, '同一设备不允许重复签到');
@@ -133,8 +130,7 @@ ChaoxingSignOutcome chaoxingSignOutcome(String body) {
     throw const ChaoxingFailure(ChaoxingFailureCode.alreadySigned, '已经签到过了');
   }
   if (text == 'validate' || text.startsWith('validate_')) {
-    const prefix = 'validate_';
-    return ChaoxingSignNeedsCaptcha(text.startsWith(prefix) ? text.substring(prefix.length) : '');
+    return const ChaoxingSignNeedsCaptcha();
   }
   if (text == 'success') return const ChaoxingSignSucceeded();
   throw ChaoxingFailure(ChaoxingFailureCode.server, text.isEmpty ? '签到失败，请稍后重试' : text);
@@ -283,7 +279,7 @@ ChaoxingLocation? _submitted(ChaoxingSignSubmission submission) =>
 
 Never _fail(String message) => throw ChaoxingFailure(ChaoxingFailureCode.invalidInput, message);
 
-// preSign 之后紧跟 analysis → analysis2（学习通客户端打开签到页时的必经请求），再判断签到状态。
+// [人工决策-2026-12-24 17:20:00] preSign 直接解析页面，移除已停用的 analysis 和 analysis2。
 // 返回 302 或「校验失败」说明这个账号不在该班级。
 // 返回 403 是学习通新接口拒了这个会话（参考项目 1.19.2 修的「访问被拒绝」）：按会话过期报，
 // 由调用方的 accounts.run 重登一次再重发，重发仍是 403 就提示重新登录。
@@ -298,57 +294,55 @@ Future<ChaoxingPreSignStatus> chaoxingPreSign(ChaoxingClient client, ChaoxingAct
   if (response.statusCode == 302) {
     throw const ChaoxingFailure(ChaoxingFailureCode.noPermission, '你的账号不在该班级里');
   }
-  final status = chaoxingPreSignStatus(response.body);
-  if (!activity.legacy) await chaoxingAnalysis(client, activity.activeId);
-  return status;
+  return chaoxingPreSignStatus(response.body);
 }
 
-// analysis 页面里抠不到 code 时只记日志不拦签到：这两步不返回业务结果，学习通改版换了页面也不该让签到整体失败。
-Future<void> chaoxingAnalysis(ChaoxingClient client, int activeId) async {
-  final page = await client.http.get(
-    Uri.parse(chaoxingAnalysisUri).replace(queryParameters: {...Uri.parse(chaoxingAnalysisUri).queryParameters, 'aid': '$activeId'}),
-  );
-  final code = _analysisCodePattern.firstMatch(page.body)?.group(1);
-  if (code == null) {
-    campusLog('[Chaoxing] action=analysis errorType=code_missing');
-    return;
-  }
-  await client.http.get(Uri.parse(chaoxingAnalysis2Uri).replace(queryParameters: {...Uri.parse(chaoxingAnalysis2Uri).queryParameters, 'code': code}));
-}
-
-// 迟到按活动截止时间判断：截止之后才提交成功的就是迟到。
-Future<ChaoxingSignResult> chaoxingSubmit(ChaoxingClient client, ChaoxingSignSubmission submission) async {
+// [人工决策-2026-12-24 17:20:00] 只生成一次请求表单。验证码续提只补 validate，保留坐标、
+// 人脸校验与可能已确认的字段。只保留业务请求头，每次由 HTTP 层重取 Cookie 和计算正文长度。
+Future<ChaoxingSignResult> chaoxingSubmit(
+  ChaoxingClient client,
+  ChaoxingSignSubmission submission, {
+  Future<String?> Function()? solveCaptcha,
+}) async {
+  final activity = submission.activity;
   final uri = chaoxingSignRequestUri(account: client.account!, submission: submission);
   final body = Map<String, String>.of(uri.queryParameters);
   final headers = {
-    'Referer': chaoxingPreSignRequestUri(activity: submission.activity, account: client.account!).toString(),
+    'Origin': 'https://mobilelearn.chaoxing.com',
+    'Referer': chaoxingPreSignRequestUri(activity: activity, account: client.account!).toString(),
     'X-Requested-With': 'XMLHttpRequest',
   };
-  Future<ChaoxingResponse> send() => submission.activity.legacy && submission.activity.signType != ChaoxingSignType.location
-      ? client.http.get(uri, timeout: const Duration(seconds: 25))
-      : client.http.postForm(
-          uri.replace(query: ''),
-          chaoxingFormBody(body),
-          headers: headers,
-          timeout: const Duration(seconds: 25),
-        );
-  var response = await send();
-  // [人工决策-2026-12-01 21:45:28] 同参考项目，仅明确 faceFail_ 时携同一份人脸校验结果确认一次；网络失败不重放。
-  if (!submission.activity.legacy && submission.faceObjectId != null && response.body.trim().startsWith('faceFail_')) {
-    final code = int.tryParse(response.body.trim().substring('faceFail_'.length));
-    if (code != null) {
-      body.addAll({'faceFailCode': '$code', 'faceFailConfirmed': '1'});
-      response = await send();
-      if (response.body.trim().startsWith('faceFail_')) {
-        throw ChaoxingFailure(ChaoxingFailureCode.faceRequired, code == 2 ? '活体检测失败' : '未通过人脸校验');
+  const timeout = Duration(seconds: 25);
+  while (true) {
+    final response = activity.legacy && activity.signType != ChaoxingSignType.location
+        ? await client.http.get(uri.replace(queryParameters: body), timeout: timeout)
+        : await client.http.postForm(uri.replace(query: ''), chaoxingFormBody(body), headers: headers, timeout: timeout);
+    final text = response.body.trim();
+    // [人工决策-2026-12-01 21:45:28] 仅明确 faceFail_ 时携同一份人脸校验结果确认一次；网络失败不重放。
+    if (!activity.legacy && submission.faceObjectId != null && text.startsWith('faceFail_')) {
+      final code = int.tryParse(text.substring('faceFail_'.length));
+      if (body['faceFailConfirmed'] == '1') {
+        throw ChaoxingFailure(ChaoxingFailureCode.faceRequired, body['faceFailCode'] == '2' ? '活体检测失败' : '未通过人脸校验');
+      }
+      if (code != null) {
+        body.addAll({'faceFailCode': '$code', 'faceFailConfirmed': '1'});
+        continue;
       }
     }
+    switch (chaoxingSignOutcome(text)) {
+      case ChaoxingSignSucceeded():
+        return ChaoxingSignResult(late: activity.endedAt(DateTime.now().toUtc()));
+      case ChaoxingSignNeedsCaptcha():
+        if (_present(body['validate'])) {
+          throw const ChaoxingFailure(ChaoxingFailureCode.captchaRequired, '安全验证未通过，请重新进入签到页');
+        }
+        final answer = await solveCaptcha?.call();
+        if (answer == null || answer.trim().isEmpty) {
+          throw const ChaoxingFailure(ChaoxingFailureCode.captchaRequired, '需要完成安全验证才能签到');
+        }
+        body['validate'] = answer;
+    }
   }
-
-  return switch (chaoxingSignOutcome(response.body)) {
-    ChaoxingSignSucceeded() => ChaoxingSignResult(late: submission.activity.endedAt(DateTime.now().toUtc())),
-    ChaoxingSignNeedsCaptcha(:final enc2) => throw ChaoxingFailure(ChaoxingFailureCode.captchaRequired, '这次签到需要先完成安全验证', payload: enc2),
-  };
 }
 
 // 签到码与手势码先校验一次，省掉必然失败的提交。
@@ -378,6 +372,7 @@ Uri _legacySubmission(ChaoxingAccount account, ChaoxingSignSubmission submission
     'activeId': '${submission.activeId ?? activity.activeId}',
     'uid': '${account.puid}',
     'clientip': '',
+    if (_present(submission.captchaValidate)) 'validate': submission.captchaValidate!,
     if (activity.signType == ChaoxingSignType.location) ...{
       'address': (location ?? _fail('位置签到需要先选签到位置')).address,
       'latitude': '${location.latitude}',
@@ -418,10 +413,14 @@ Future<ChaoxingActiveInfo> chaoxingLegacyInfo(ChaoxingClient client, ChaoxingAct
 }
 
 Future<String> chaoxingGestureCode(ChaoxingClient client, int activeId) async {
+  // [人工决策-2026-12-24 17:20:00] 仅微信手势页使用 WebView UA，允许输入框中间带其他属性。
+  const wechatUserAgent = 'Mozilla/5.0 (Linux; Android 12; wv) AppleWebKit/537.36 (KHTML, like Gecko) '
+      'Version/4.0 Chrome/120.0.6099.230 Mobile Safari/537.36 MicroMessenger/8.0.50';
   final response = await client.http.get(
     Uri.https('mobilewx.chaoxing.com', '/widget/weixin/sign/stuSignController/preSign', {'activeId': '$activeId', 'puid': '${client.account!.puid}'}),
+    headers: const {'User-Agent': wechatUserAgent},
   );
-  final match = RegExp(r'id="signCode"\s+value="([1-9]+)"').firstMatch(response.body);
+  final match = RegExp(r'id="signCode"[^>]*?value="([1-9]+)"').firstMatch(response.body);
   final code = match?.group(1);
   if (code == null || code.length > 9 || code.split('').toSet().length != code.length) {
     throw const ChaoxingFailure(ChaoxingFailureCode.invalidResponse, '没有读到手势，请手动画图');

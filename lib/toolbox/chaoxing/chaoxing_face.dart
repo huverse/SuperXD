@@ -19,7 +19,7 @@ String chaoxingFaceImageUrl(String objectId) => 'https://p.cldisk.com/star4/$obj
 // 人脸照片原图的响应上限：比普通接口宽（参考项目下载原图无上限），默认 1MB 会把预览截断。
 const chaoxingFacePreviewLimit = 10 * 1024 * 1024;
 
-// 还原 clientId 里的设备信息（含 cid 与 sc）；解不出来返回空，人脸签到会退化成不带签名。
+// 还原 clientId 里的设备信息（含 cid 与 sc），解不出来返回空，由调用方提示刷新。
 Map<String, Object?>? chaoxingDecryptClientId(String clientId) {
   final modulus = chaoxingRsaModulus();
   if (modulus == null || clientId.isEmpty) return null;
@@ -37,7 +37,7 @@ Map<String, Object?>? chaoxingDecryptClientId(String clientId) {
     // PKCS#1 v1.5 的填充：00 01 FF…FF 00 之后才是内容。
     if (bytes.length < 3 || bytes[0] != 0 || bytes[1] != 1) return null;
     final separator = bytes.indexOf(0, 2);
-    if (separator < 2) return null;
+    if (separator < 10 || bytes.getRange(2, separator).any((byte) => byte != 0xff)) return null;
     output.add(bytes.sublist(separator + 1));
   }
   try {
@@ -61,23 +61,41 @@ String chaoxingFaceSignToken({required Map<String, String> fields, required Stri
   return chaoxingMd5(buffer.toString());
 }
 
-Future<Map<String, Object?>> chaoxingFaceResult(ChaoxingClient client, {required String objectId, DateTime? now}) async {
-  final fields = <String, String>{'currentFaceId': objectId, 'LiveDetectionStatus': '1', 'collectStatus': '1'};
-  final cxtime = '${(now ?? DateTime.now()).millisecondsSinceEpoch}';
-  final result = <String, Object?>{'currentFaceId': objectId, 'LiveDetectionStatus': 1, 'collectStatus': 1, 'cxtime': cxtime};
-  final clientId = client.account?.clientId ?? '';
-  final deviceInfo = chaoxingDecryptClientId(clientId);
-  final cid = chaoxingString(deviceInfo?['cid']);
-  final secret = chaoxingString(deviceInfo?['sc']);
-  // 没有签名时人脸签到照样提交，但通过率会受影响：留一条日志，区分「没下发」与「解不开」。
-  if (cid.isEmpty || secret.isEmpty) {
-    campusLog('[Chaoxing] action=face_sign errorType=${clientId.isEmpty ? 'no_client_id' : 'client_id_unreadable'}');
-  } else {
-    result['cxcid'] = cid;
-    // signToken 的拼串里也要有 cxcid（与 fields、cxtime 一起排序拼接，对齐参考项目的 TreeMap 口径），
-    // 只把它写进上报 JSON 而不参与 md5 的话，服务端校验签名会不通过。
-    result['signToken'] = chaoxingFaceSignToken(fields: {...fields, 'cxtime': cxtime, 'cxcid': cid}, secret: secret);
+typedef ChaoxingClientIdDecoder = Map<String, Object?>? Function(String clientId);
+
+({String cid, String secret}) chaoxingFaceDeviceInfo(ChaoxingClient client, ChaoxingClientIdDecoder decodeClientId) {
+  // [人工决策-2026-12-24 17:20:00] 缺少有效的设备信息时终止人脸校验，绝不发送未签名请求。
+  final clientId = client.account?.clientId?.trim() ?? '';
+  if (clientId.isEmpty) {
+    campusLog('[Chaoxing] action=face_sign errorType=no_client_id');
+    throw const ChaoxingFailure(ChaoxingFailureCode.faceDeviceInfo, '缺少设备信息，请重开工具或切换到该账号，刷新账号信息');
   }
+  final deviceInfo = decodeClientId(clientId);
+  final cid = deviceInfo?['cid'];
+  final secret = deviceInfo?['sc'];
+  if (cid is! String || cid.trim().isEmpty || secret is! String || secret.trim().isEmpty) {
+    campusLog('[Chaoxing] action=face_sign errorType=client_id_unreadable');
+    throw const ChaoxingFailure(ChaoxingFailureCode.faceDeviceInfo, '设备信息无效，请重开工具或切换到该账号，刷新账号信息');
+  }
+  return (cid: cid, secret: secret);
+}
+
+Future<Map<String, Object?>> chaoxingFaceResult(
+  ChaoxingClient client, {
+  required String objectId,
+  DateTime? now,
+  ChaoxingClientIdDecoder decodeClientId = chaoxingDecryptClientId,
+}) async {
+  final (:cid, :secret) = chaoxingFaceDeviceInfo(client, decodeClientId);
+  final result = <String, Object?>{
+    'currentFaceId': objectId,
+    'LiveDetectionStatus': 1,
+    'collectStatus': 1,
+    'cxtime': '${(now ?? DateTime.now()).millisecondsSinceEpoch}',
+    'cxcid': cid,
+  };
+  // 包括 cxcid 的所有上报字段都参与签名。
+  result['signToken'] = chaoxingFaceSignToken(fields: result.map((key, value) => MapEntry(key, '$value')), secret: secret);
   return result;
 }
 
@@ -85,6 +103,18 @@ class ChaoxingFaceVerification {
   const ChaoxingFaceVerification(this.enc, this.code);
   final String enc;
   final String code;
+
+  factory ChaoxingFaceVerification.fromJson(Map<String, Object?> json) {
+    final code = chaoxingString(json['code']);
+    if (code == 'CFR002') {
+      throw const ChaoxingFailure(ChaoxingFailureCode.signEnvironment, '人脸验证环境异常，请重开工具或切换到该账号，刷新账号信息');
+    }
+    final enc = json['enc'];
+    if ((json['status'] != 1 && json['status'] != '1') || enc is! String || enc.trim().isEmpty) {
+      throw const ChaoxingFailure(ChaoxingFailureCode.faceRequired, '人脸识别没通过，请重新验证');
+    }
+    return ChaoxingFaceVerification(enc, code);
+  }
 }
 
 Future<ChaoxingFaceVerification> chaoxingFaceVerification(
@@ -92,18 +122,14 @@ Future<ChaoxingFaceVerification> chaoxingFaceVerification(
   required int activeId,
   required String objectId,
   required Uri referer,
+  ChaoxingClientIdDecoder decodeClientId = chaoxingDecryptClientId,
 }) async {
-  final result = await chaoxingFaceResult(client, objectId: objectId);
+  final result = await chaoxingFaceResult(client, objectId: objectId, decodeClientId: decodeClientId);
   final response = await client.http.get(
     Uri.parse(chaoxingFaceResultUri).replace(queryParameters: {'activeId': '$activeId', 'faceResult': jsonEncode(result)}),
     headers: {'Referer': referer.toString()},
   );
-  final json = chaoxingJson(response.body);
-  final enc = chaoxingString(json['enc']);
-  if (enc.isEmpty) {
-    throw const ChaoxingFailure(ChaoxingFailureCode.faceRequired, '人脸识别没通过，请换一张再试');
-  }
-  return ChaoxingFaceVerification(enc, chaoxingString(json['code']));
+  return ChaoxingFaceVerification.fromJson(chaoxingJson(response.body));
 }
 
 // 学习通里已经存着的人脸照片：取它的 objectId 直接用，不用再传一次。
