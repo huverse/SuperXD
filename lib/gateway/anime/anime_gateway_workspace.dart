@@ -370,7 +370,7 @@ final class _Engines {
 }
 
 /// 工作区开关和本机操作均不联网，不受设备联网偏好变更影响。
-final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpdater, AnimeWorkspaceResets, AnimeWatchListPort {
+final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpdater, AnimeWorkspaceResets, AnimeWatchListPort, AnimeUndoPort {
   AnimeGatewayWorkspace._(this._device, this._resolver);
 
   final _DeviceWorkspace _device;
@@ -648,6 +648,8 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
   @override
   Future<void> saveFollow(AnimeFollowRecord record) => _local.saveFollow(record);
   @override
+  Future<void> restoreDeletedFollow(AnimeFollowRecord record) => _local.restoreDeletedFollow(record);
+  @override
   Future<void> commitTrackingFollow(
     AnimeFollowRecord record, {
     required AnimeFollowRecord? expected,
@@ -704,6 +706,8 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
   Future<List<AnimeWatchProgress>> listContinueWatching(int limit) => _local.listContinueWatching(limit);
   @override
   Future<void> deleteHistory(String subjectId, String episodeId) => _local.deleteHistory(subjectId, episodeId);
+  @override
+  Future<void> restoreDeletedHistory(AnimeWatchProgress progress) => _local.restoreDeletedHistory(progress);
   @override
   Future<void> clearHistory() => _local.clearHistory();
 

@@ -508,7 +508,11 @@ class AnimeService extends ChangeNotifier {
         await _workspace.loadFollow(id) != null) {
       throw StateError('追番记录已变更');
     }
-    await _workspace.saveFollow(record);
+    if (_workspace case final AnimeUndoPort undo) {
+      await undo.restoreDeletedFollow(record);
+    } else {
+      await _workspace.saveFollow(record);
+    }
     if (!record.sameRevision(await _workspace.loadFollow(id))) throw StateError('未恢复原追番记录');
     _removedFollows.remove(id);
     await _reloadFollows();
@@ -523,7 +527,11 @@ class AnimeService extends ChangeNotifier {
           if (_removedHistory[key] != row.updatedAt || await _workspace.loadProgress(key.$1, key.$2) != null) {
             throw StateError('播放记录已变更');
           }
-          await _workspace.saveProgress(row);
+          if (_workspace case final AnimeUndoPort undo) {
+            await undo.restoreDeletedHistory(row);
+          } else {
+            await _workspace.saveProgress(row);
+          }
           // 无痕与删除水位都会让保存被忽略，实际回读后才能提示已撤销。
           final saved = await _workspace.loadProgress(key.$1, key.$2);
           if (saved == null || saved.updatedAt != row.updatedAt || saved.lastPlayedAt != row.lastPlayedAt ||

@@ -194,7 +194,7 @@ Future<Map<(String, String), AnimeEpisode>> _readEpisodeBatch(DatabaseExecutor d
   return episodes;
 }
 
-final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
+final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort, AnimeUndoPort {
   AnimeWorkspace._(this._store);
 
   static const searchHistoryLimit = 100;
@@ -557,6 +557,24 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
   Future<void> saveFollow(AnimeFollowRecord record) {
     if (record.status == AnimeFollowStatus.none) return deleteFollow(record.subjectId);
     return _write((db) => db.transaction((tx) => _putFollow(tx, record)), changesFollows: true);
+  }
+
+  @override
+  Future<void> restoreDeletedFollow(AnimeFollowRecord record) {
+    if (record.status == AnimeFollowStatus.none) throw const FormatException('追番状态无效');
+    return _write(
+      (db) => db.transaction((tx) async {
+        final existing = await tx.query('anime_follow', columns: ['subject_id'], where: 'subject_id=?', whereArgs: [record.subjectId]);
+        if (existing.isNotEmpty) throw StateError('追番记录已变更');
+        await _revokeSingleDeletion(tx, subjectId: record.subjectId, editedAt: record.updatedAt);
+        if (record.subject case final subject?) {
+          if (subject.subjectId != record.subjectId) throw const FormatException('追番编号不符');
+          await _saveSubject(tx, subject);
+        }
+        await tx.insert('anime_follow', _followColumns(record), conflictAlgorithm: ConflictAlgorithm.abort);
+      }),
+      changesFollows: true,
+    );
   }
 
   Future<void> _putFollow(Transaction tx, AnimeFollowRecord record) async {
@@ -994,6 +1012,47 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
   @override
   Future<void> deleteHistory(String subjectId, String episodeId) =>
       _write((db) => db.transaction((tx) => _deleteHistory(tx, subjectId, episodeId)));
+
+  @override
+  Future<void> restoreDeletedHistory(AnimeWatchProgress progress) => _write(
+    (db) => db.transaction((tx) async {
+      if ((await _settings(tx)).incognito) throw StateError('无痕模式不恢复播放记录');
+      final existing = await tx.query(
+        'anime_progress',
+        columns: ['updated_at'],
+        where: 'subject_id=? AND episode_id=?',
+        whereArgs: [progress.subjectId, progress.episodeId],
+      );
+      if (existing.isNotEmpty) throw StateError('播放记录已变更');
+      await _revokeSingleDeletion(
+        tx,
+        subjectId: progress.subjectId,
+        episodeId: progress.episodeId,
+        editedAt: progress.lastPlayedAt ?? progress.updatedAt,
+      );
+      if (progress.subject case final subject?) {
+        if (subject.subjectId != progress.subjectId) throw const FormatException('历史编号不符');
+        await _saveSubject(tx, subject);
+      }
+      await tx.rawInsert(
+        '''
+      INSERT INTO anime_progress(subject_id, episode_id, updated_at, last_played_at, next_episode_id,
+                                 completed, playback_completed, search, data)
+      VALUES (?,?,?,?,?,?,?,?,?)''',
+        [
+          progress.subjectId,
+          progress.episodeId,
+          progress.updatedAt.microsecondsSinceEpoch,
+          progress.lastPlayedAt?.microsecondsSinceEpoch,
+          progress.nextEpisode?.episodeId,
+          progress.completed ? 1 : 0,
+          progress.playbackCompleted ? 1 : 0,
+          _search([progress.subjectId, progress.episodeTitle, progress.episodeNumber.toString()]),
+          jsonEncode(progress),
+        ],
+      );
+    }),
+  );
 
   @override
   Future<void> clearHistory() => _write(
