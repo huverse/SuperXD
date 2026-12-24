@@ -11,9 +11,9 @@
 # 定位
 
 - 校园课表与成绩 Flutter 应用，支持 Android、iOS 和原生鸿蒙测试版。内置山东现代学院 Kingo，自填同协议学校尚未实测，其他适配来自签名目录或开发者模式的本机插件。
-- 百宝箱和游乐场自由模式免教务登录。住理生活、胖乖生活含真金支付和设备控制，胖乖生活默认关闭。私信只发功能卡片，按应用账号端到端加密中转，面对面模式见 social/nearby_service.dart。
+- 百宝箱和游乐场自由模式免教务登录。住理生活、胖乖生活含真金支付和设备控制，功能开关及远程急停见 domain/feature_flags.dart。私信只发功能卡片，按应用账号端到端加密中转，面对面模式见 social/nearby_service.dart。
 - server/README.md 说明中转、应用账号、分发与运营服务、电影院境外转发 server/edge 及部署约束。教务账号和应用账号各管各的。
-- 公开 Alpha，GPL-3.0，curve_geometry.dart 的许可例外见 README.md。设计见 UITEMP/design_language.md，平台见 docs/ohos.md，签名与贡献见 CONTRIBUTING.md，变更见 CHANGELOG.md。
+- SuperXD Spring 正式发行版（保留原有包名与更新渠道），GPL-3.0，curve_geometry.dart 的许可例外见 README.md。设计见 UITEMP/design_language.md，平台见 docs/ohos.md，签名与贡献见 CONTRIBUTING.md，变更见 CHANGELOG.md。
 - 改功能、数据流或隐私时核对 README.md 的功能分档、限制、数据去向和 docs/toolbox.md、docs/faq.md。分档决策见 README.md 顶部，docs/images 用 tool/readme_demo.dart 合成样本。
 - 教务插件规范见 docs/edu_plugins/platform.md。参考适配在 edu_plugins/kingo，投稿仓库 huverse/superxd-edu-plugins 共用 tool/edu_*。学校及安装见 application/edu_schools.dart、application/edu_plugins.dart、local/edu_school_memory.dart、local/edu_plugin_store.dart。自填学校最多备份 20 所，插件排除规则见下。
 - packages/superxd_qjs 的来源、补丁、许可、哈希和升级见包内 README.md，分析见包内 CLAUDE.md。引擎冒烟、预算、内存和收尾分别由 edu_engine_smoke_test.dart、edu_engine_budget_test.dart、edu_engine_memory_test.dart、edu_engine_lifecycle_test.dart 守护。
@@ -22,10 +22,10 @@
 # 常用命令
 
 - Flutter、Dart 版本看 CI 和 pubspec.yaml。所有 Flutter 命令加 PUB_HOSTED_URL=https://pub.dev 前缀，防止本机镜像改写 pubspec.lock。常用 flutter analyze、flutter test test/<文件>.dart。
-- flutter run 默认 production 开发包，和 Alpha 并装且数据独立。按需用 --dart-define 注入 SUPERXD_RELAY、SUPERXD_AMAP_WEB_KEY、SUPERXD_AMAP_WEB_SECRET、SUPERXD_SVPARSE_KEY、SUPERXD_PANACHE_URL 和 SUPERXD_PANACHE_TOKEN。发版走 release 环境机密，不写进源码。
+- flutter run 默认 production 开发包，和 Spring 发行版并装且数据独立。按需用 --dart-define 注入 SUPERXD_RELAY、SUPERXD_AMAP_WEB_KEY、SUPERXD_AMAP_WEB_SECRET、SUPERXD_SVPARSE_KEY、SUPERXD_PANACHE_URL 和 SUPERXD_PANACHE_TOKEN。发版走 release 环境机密，不写进源码，构建与签名见 CONTRIBUTING.md。
 - 服务端在 server 运行 docker compose -f docker-compose.test.yml up -d --wait，再运行 npm test 和 npm run typecheck，覆盖境外转发。部署见 server/edge/deploy.sh。改 server/sql 跑 scripts/schema_drift_check.sh，线上升级只用 scripts/migrate_db.sh 和表结构台账。
-- 每轮一条 PR，按主题分提交。只有用户明确要求发版才在最后一次提交升版本。带新版本号合并到 main 会由 .github/workflows/release.yml 自动构建并发布安卓各架构和 iOS 未签名包，配置 OHOS_CLT_SHA256 时另发鸿蒙未签名 HAP。
-- 本机跑分析、所涉模块和两项全局测试，全量由 CI 运行。跳过 CI 合并前本机跑全量。必需检查为分析测试、中转、Android 和 iOS 构建，PR 的 iOS 路径例外见 ci.yml 的人工决策。
+- 每轮一条 PR，按主题分提交。只有维护者明确要求发版才在最后一次提交升版本。合并前核对发版及其他自动生效路径的副作用。带新版本号合并到 main 会由 .github/workflows/release.yml 自动构建并发布安卓各架构和 iOS 未签名包，配置 OHOS_CLT_SHA256 时另发鸿蒙未签名 HAP。
+- 本机跑全项目分析、所涉模块和两项全局测试，全量由 CI 运行。明确获准跳过 CI 合并前本机跑全量。必需检查、条件触发及合并流程见 CONTRIBUTING.md。
 - .github/dependabot.yml 管依赖更新，QuickJS-NG 文档目录的例外见其中的人工决策。JitPack、华为和荣耀依赖升级后重生成校验文件，范围见 android/build.gradle.kts。iOS 锁文件、来源证明和供应链检查见 CONTRIBUTING.md。
 
 # 分层与依赖方向
@@ -119,10 +119,18 @@
 - 会变化的列表按稳定键排序，状态变化时条目不跳动。
 - 文案简洁，少放说明性文字；账号授权、旧数据归属、删除或覆盖确认以及必要的错误文案必须保留。一句话超过 40 个字要在上面三行内写「// 长文案：原因」，test/code_conventions_test.dart 守护（[人工决策] 在测试处）。
 - 手势、方向等偏离常见习惯的要求，先提醒用户确认再实现。
-- 文字最小 14px；带浮动标签的输入框，上方间距随字号缩放（campusFieldGap）。
+- 常规文字最小 14px，悬浮底栏标签与角标例外见 theme/campus_tokens.dart；带浮动标签的输入框，上方间距随字号缩放（campusFieldGap）。
 - 同一行混排不同字号：汉字按行中线对齐，不按基线或底边；数字连单位按基线，整组和别的字排一行时按单位那行定高（strut），别让大数字把单位压下去；同字号的字必须在同一条基线上（11-11、11-26 两次截图指出）。
 - 提示条一律 showCampusToast，停在底栏与页面底部按钮上方，点一下或划一下就收起、四周留白点穿；页面底部常驻的栏或主按钮包 CampusToastAnchor（规则见 theme/campus_transitions.dart 的人工决策）。没有可见结果的操作（清缓存、收藏等）点完要有提示条。
 - 节日动画、新信这类不是用户要的内容只在打扰时机出现：上下课前后的安静期、从快捷入口进来的那次前台都不出现，每次回到前台最多一件（规则见 domain/interruption.dart 与 application/app_moments.dart）。
+
+# 研发与审查
+
+- 按完整用户场景纵向拆分任务，明确基线、文件归属、共享契约与验收证据；并行修改使用独立工作树，共享文件与集成接线由唯一负责人收敛，避免横切空壳与越界写入。
+- 按整条 PR 的最终新增与删除行数、源码文件数和风险决定审查范围；视觉与高风险条件可同时命中，全部适用审查通过后才允许合入。
+- 高风险改动由独立审查者先核需求与不变量再查实现；审查未完成、必要证据缺失或存在未闭环 P0/P1 时不得放行。
+- 自动审查最多一轮初审加一轮增量复审；复审继承既有问题与验收标准，只查修复、补丁回归与本轮显性漏检，触及上限、连修熔断或争议时交维护者仲裁。
+- 界面、原生、外网与服务端按实际影响补充验收，已合并版本发现新缺陷开启新一轮修复；细节见 CONTRIBUTING.md。
 
 # 改动前检查清单
 
@@ -130,13 +138,13 @@
 2. 在改动文件及调用方查找人工决策标记，覆盖实际涉及的平台与服务端。修改带标记的代码前先请用户确认。新确认的决定在代码处记录 [人工决策-北京时间]，用 TZ=Asia/Shanghai date 取时，精确到秒。
 3. 长期记忆以 Claude Code 的项目记忆为准，按任务查 MEMORY.md。真实操作查授权，验证查设备和验收证据，界面查被否决方案，第三方接入查对应工具，提交或发布查版本控制。记忆不可用时说明证据缺口，不推定授权。
 4. 我当前的指令优先于 skill 里的指令。业务取舍给出方案让用户选择。已授权的常规工作做到验收完成。密钥与凭据、删除、付款、对外发布和不可逆操作先核实明确授权。
-5. 按常用命令和测试章节完成静态检查、涉及模块及两项全局测试。界面或运行行为改动在模拟器验证。按任务补充真机与平台证据，报告未验证项。提交前确认 pubspec.lock 未变。
-6. 文件、职责、流程、库表或限额变化时，同一提交更新最近的 CLAUDE.md。每轮在 CHANGELOG 的 Unreleased 下记一条。
+5. 按常用命令和测试章节完成全项目静态检查、涉及模块及两项全局测试。界面或运行行为改动按平台实际验证，补充必要真机证据，明确未验证项。提交前核对依赖锁无非预期变化。
+6. 文件、职责、流程、库表或限额变化时，同一提交更新最近的 CLAUDE.md。每轮统一在 CHANGELOG 的 Unreleased 下记一条。
 
 # 测试
 
 - 每次跑 project_structure_test.dart 和 code_conventions_test.dart。前者检查分层、索引、日志与请求，后者检查路由、文案、无障碍和组件用法。改发版工具或版本节跑 release_changelog_test.dart。release_cleanup_test.dart 用 bash、rsync 验证发布清理。
-- golden_test.dart 在 Linux 比较深浅色，容差万分之一。先看 test/failures 或 CI 的 golden-failures，确认有意变化才用 flutter test --update-goldens test/golden_test.dart 并提交。
+- golden_test.dart 在 Linux 按 goldenTolerance 比较深浅色。先审阅 test/failures 或 CI 的 golden-failures 差异图，确认有意变化后由集成负责人执行 flutter test --update-goldens test/golden_test.dart 并重跑；基准图不能替代实际交互和转场验收。
 - 测试入口 flutter_test_config.dart。合成网关、页面、百宝箱和排版支撑见 fixture_campus_gateway.dart、page_fixture_support.dart、toolbox_test_support.dart、form_layout_support.dart、text_fit_support.dart。更新、签名、中转和学习通替身见 app_update_fakes.dart、content_signing_support.dart、fake_relay.dart、chaoxing_fake_server.dart、chaoxing_fake_hub.dart。
 - CI 按文件分片，tool/coverage_check.dart 查合并覆盖率。服务端 npm run coverage 只出报告。tool/ci_native_retry.sh 只在 sqlite3、wxscan 的 TFLite、libmpv 或漫画源码包下载与校验报错时整条重跑，最多三次。tool/apk_size_check.dart 查 arm64 profile 体积，有意增长在同一 PR 调预算并说明理由。
 
