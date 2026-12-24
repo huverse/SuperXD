@@ -328,6 +328,7 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
         return AnimeBangumiSearchQuery.structured(
           date: '0001-01-01..${formatCampusDate(cutoff)}',
           sort: 'rank',
+          rank: '1..',
           tags: tags,
         );
       case _Feed.trending:

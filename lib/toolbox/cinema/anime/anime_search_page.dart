@@ -221,7 +221,7 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
       _invalid = null;
     });
     try {
-      final parsed = terms.validate();
+      final parsed = terms.validate(boundRank: !_local);
       // 可视条件放在胶囊中，输入框只保留关键词。无效表达式仍原样留在输入框。
       if (!more) _field.text = terms.keyword;
       final tag = terms.literalTag;
@@ -804,6 +804,7 @@ String _filterLabel(_Filter filter) {
     case 'rank':
     case 'score':
       final name = key == 'rank' ? '排名' : '评分';
+      if (key == 'rank' && value.startsWith('1..') && value.length > 3) return '排名前 ${value.substring(3)}';
       if (value.startsWith('..')) return '$name ≤ ${value.substring(2)}';
       if (value.endsWith('..')) return '$name ≥ ${value.substring(0, value.length - 2)}';
       return '$name ${value.replaceAll('..', ' 至 ')}';
@@ -868,15 +869,19 @@ class _SearchTerms {
   String? get literalTag => values('literal').firstOrNull;
   String get sort => values('sort').lastOrNull?.toLowerCase() ?? 'heat';
 
-  AnimeBangumiSearchQuery validate() {
+  AnimeBangumiSearchQuery validate({bool boundRank = false}) {
     if (raw.length > 4096) throw const FormatException();
+    final extraRank = boundRank && sort == 'rank' && !has('rank') && !has('id');
     if (literalTitle || literalTag != null) {
-      final text = _SearchTerms(literalTitle ? '' : keyword, filters.where((f) => f.$1 != 'literal').toList());
+      final text = _SearchTerms(
+        literalTitle ? '' : keyword,
+        [...filters.where((f) => f.$1 != 'literal'), if (extraRank) ('rank', '1..')],
+      );
       final query = AnimeBangumiSearchQuery.parse(text.raw);
       if (literalTitle) return query.withKeyword(keyword);
       return query.withAdditionalTags([literalTag!]);
     }
-    return AnimeBangumiSearchQuery.parse(raw);
+    return AnimeBangumiSearchQuery.parse(extraRank ? '$raw rank:1..' : raw);
   }
 
   String get problem {
@@ -952,7 +957,9 @@ class _AnimeSearchFiltersSheetState extends State<AnimeSearchFiltersSheet> {
       if (value == _yearRange(year)) _year = int.tryParse(year) ?? 0;
     }
     final rank = terms.values('rank').firstOrNull;
-    if (rank == '..100' || rank == '..500') _rank = int.parse(rank!.substring(2));
+    if (rank == '..100' || rank == '1..100' || rank == '..500' || rank == '1..500') {
+      _rank = int.parse(rank!.split('..').last);
+    }
     final score = terms.values('score').firstOrNull?.split('..').first;
     if (score != null) _score = (double.tryParse(score) ?? 0).clamp(0, 10);
   }
@@ -1009,7 +1016,7 @@ class _AnimeSearchFiltersSheetState extends State<AnimeSearchFiltersSheet> {
         for (final tag in _tags) ('tag', tag),
       if (_edits.contains('season') && _year > 0)
         if (_quarter == 0) ('date', _yearRange(year)) else ('season', '${year}Q$_quarter'),
-      if (_edits.contains('rank') && _rank != 0) ('rank', '..$_rank'),
+      if (_edits.contains('rank') && _rank != 0) ('rank', '1..$_rank'),
       if (_edits.contains('score') && _score > 0) ('score', '${_score.toStringAsFixed(1)}..'),
       if (_edits.contains('sort')) ('sort', _sort),
       if (_edits.contains('weekday'))
@@ -1234,7 +1241,7 @@ class _AnimeSearchFiltersSheetState extends State<AnimeSearchFiltersSheet> {
             '题材 tag:校园,日常',
             '季度 season:2024Q1',
             '首播 date:2024-01-01..2024-03-31',
-            '排名 rank:..100',
+            '排名 rank:1..100',
             '评分 score:8..',
             '放送日 weekday:1,3',
             '排序 sort:heat / rank / score / match',

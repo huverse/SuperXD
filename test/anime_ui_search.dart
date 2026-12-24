@@ -275,7 +275,7 @@ void searchTests() {
       _layout(tester);
       await tester.tap(find.text('查找番剧'));
       await tester.pumpAndSettle();
-      expect(workspace.filters.single.rank, ['<=500']);
+      expect(workspace.filters.single.rank, ['>=1', '<=500']);
       _layout(tester);
       await tester.pumpWidget(const SizedBox.shrink());
     }
@@ -378,7 +378,7 @@ void searchTests() {
     await tester.enterText(find.byType(TextField).last, '合成 tag:奇幻 rank:..500 season:2023Q4');
     await tester.tap(find.text('查找番剧'));
     await tester.pumpAndSettle();
-    expect(workspace.filters.last.rank, ['<=100']);
+    expect(workspace.filters.last.rank, ['>=1', '<=100']);
     expect(workspace.filters.last.tags, ['奇幻']);
     expect(workspace.filters.last.airDate, ['>=2023-04-01', '<2023-07-01']);
     expect(find.text('相同条件已改用点选的值'), findsOneWidget);
@@ -570,7 +570,7 @@ void searchTests() {
     _layout(tester);
     await tester.tap(find.text('查找番剧'));
     await tester.pumpAndSettle();
-    expect(workspace.queries.last.$1, '合成 tag:校园 rank:..100 score:8.0..');
+    expect(workspace.queries.last.$1, '合成 tag:校园 rank:1..100 score:8.0..');
     await _filters(tester);
     await tester.tap(find.text('重置'));
     await tester.pumpAndSettle();
@@ -686,5 +686,16 @@ void searchTests() {
     await tester.pumpAndSettle();
     expect(find.text('合成番剧2'), findsOneWidget);
     expect(workspace.writes, 1);
+  });
+
+  testWidgets('按排名排序但未指定区间时自动补充 rank>=1，避免未上榜番剧排在最前', (tester) async {
+    final workspace = await _open(tester, initial: '合成');
+    expect(workspace.filters.single.rank, isEmpty);
+    await _tap(tester, find.text('热度'));
+    await _tap(tester, find.text('排名').last);
+    expect(workspace.filters.last.sort, 'rank');
+    expect(workspace.filters.last.rank, ['>=1']);
+    expect(find.byTooltip('移除排名前 100'), findsNothing);
+    _layout(tester);
   });
 }

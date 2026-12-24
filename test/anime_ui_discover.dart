@@ -472,6 +472,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('首播满 10 年，按番剧库排名'), findsOneWidget);
       expect(workspace.searches.single.sort, 'rank');
+      expect(workspace.searches.single.rank, ['>=1']);
       expect(workspace.searches.single.airDate.last, '<=2016-10-01');
       await _tap(tester, find.text('热门趋势'));
       expect(find.text('原创 番剧'), findsOneWidget);

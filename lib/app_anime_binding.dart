@@ -199,23 +199,28 @@ final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, Ani
   }) async {
     final client = workspace.bangumi;
     final allowed = userInitiated ? null : () => autoBrowseAllowed;
+    if (ranked) {
+      // Bangumi v0 search 按 rank 升序排列，未上榜条目的 rank=0 会排在最前，必须限定 rank>=1。
+      return _page(await client.searchSubjects(
+        AnimeBangumiSearchQuery.structured(
+          tags: [?tag],
+          sort: 'rank',
+          rank: '1..',
+        ),
+        offset: offset,
+        limit: 24,
+        refresh: refresh,
+        cancel: cancel,
+        allowed: allowed,
+      ));
+    }
     if (tag != null) {
       return _page(await client.fetchByTag(
-        tag, offset: offset, refresh: refresh, sort: ranked ? 'rank' : 'heat', cancel: cancel, allowed: allowed,
+        tag, offset: offset, refresh: refresh, sort: 'heat', cancel: cancel, allowed: allowed,
       ));
     }
-    if (!ranked) {
-      return _page(await client.fetchTrending(
-        offset: offset, refresh: refresh, source: source, cancel: cancel, allowed: allowed,
-      ));
-    }
-    return _page(await client.searchSubjects(
-      AnimeBangumiSearchQuery.parse('sort:rank'),
-      offset: offset,
-      limit: 24,
-      refresh: refresh,
-      cancel: cancel,
-      allowed: allowed,
+    return _page(await client.fetchTrending(
+      offset: offset, refresh: refresh, source: source, cancel: cancel, allowed: allowed,
     ));
   }
 
