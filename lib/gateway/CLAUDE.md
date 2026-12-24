@@ -11,9 +11,10 @@
 - 多入口按设备串行读改写偏好，存储成功后更新离线配额与调度并发。联调可用 createClient 独立回放各上游传输。
 - 打开与本机读写不触网。工作区逐次核对 NetworkPolicy，自动任务加查 animeAuto。仅本机保留用户主动的公网 HTTPS 浏览、下载与弹幕。见 anime_foundation_test.dart。
 - anime_gateway_http.dart 为浏览、图搜与弹幕封装公网请求、取消、超时和错误分类。AnimeTtlCache 同时限制时效、条数和总权重。
-- anime_bangumi_client.dart 管发现、搜索和条目，作品和分集按上游原始页长翻页，主动刷新绕过缓存。anime_bangumi_query.dart 合并查询条件。
+- anime_bangumi_client.dart 管发现、搜索和条目，作品和分集按上游原始页长翻页，主动刷新绕过缓存。anime_bangumi_query.dart 兼容导出领域查询条件。
+- 公共趋势和日历遇网络或 HTTP 故障可切换接口。镜像只接收公开搜索与日历，不带令牌。季度查询同享整轮预算，错误隔离和取消见 anime_catalog_gateway_test.dart。
 - anime_bangumi_graph.dart 排列前传与续集，anime_bangumi_people.dart 解析人物、吐槽与分集。
-- anime_trace_moe_client.dart 仅上传校正方向并脱敏的 JPEG 或用户选择的公网图片链接。anime_dandan_client.dart 管弹弹play 选集与弹幕缓存。构建时缺 SUPERXD_DANDAN_APPID 或 SUPERXD_DANDAN_SECRET 即停用该来源。
+- anime_trace_moe_client.dart 支持单次取消解码与传输，仅上传校正方向并脱敏的 JPEG 或用户选择的公网图片链接。anime_dandan_client.dart 管弹弹play 选集与弹幕缓存。构建时缺 SUPERXD_DANDAN_APPID 或 SUPERXD_DANDAN_SECRET 即停用该来源。
 - anime_media_resolve_guard.dart 在调用原生桥和交付候选前核对 animeWebResolve，清除时取消在途会话。
 - anime_media_gateway.dart 按授权代次签发回环租约，逐跳复核来源与签名清单权限。扩展变更时旧租约失效。anime_media_playlist.dart 按原顺序重写 HLS 引用。
 - anime_extension_service.dart 管 Kazumi 规则与签名扩展，官方验签经组合根注入，第三方仓库固定公钥。安装、启用和扩权分别确认，写入前在仓库锁内复核目标。

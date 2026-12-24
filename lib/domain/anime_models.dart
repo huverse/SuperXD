@@ -1,3 +1,7 @@
+import 'package:superxd/domain/anime_catalog.dart' show AnimeBangumiHostMode;
+
+export 'package:superxd/domain/anime_catalog.dart' show AnimeBangumiHostMode;
+
 enum CinemaMode { normal, anime }
 enum CinemaStartupMode { normal, anime, rememberLast }
 
@@ -617,6 +621,8 @@ final class AnimeDefaultValues {
 final class AnimeSettings {
   const AnimeSettings({
     this.startupMode = CinemaStartupMode.normal,
+    this.bangumiHostMode = AnimeBangumiHostMode.auto,
+    this.bangumiMirror = '',
     this.followLayout = AnimeFollowLayout.grid,
     this.followSort = AnimeFollowSort.recent,
     this.incognito = false,
@@ -633,6 +639,9 @@ final class AnimeSettings {
   // [人工决策-2026-12-23 19:05:06] D8 动漫离线内容独立计量，私有目录默认 8 GiB。
   static const defaultOfflineQuotaBytes = 8 << 30;
   final CinemaStartupMode startupMode;
+  // 路径仅作用于本机公共目录，不随同步快照传播，也不用于追踪和授权。
+  final AnimeBangumiHostMode bangumiHostMode;
+  final String bangumiMirror;
   final AnimeFollowLayout followLayout;
   final AnimeFollowSort followSort;
   final bool incognito;
@@ -655,6 +664,8 @@ final class AnimeSettings {
 
   AnimeSettings copyWith({
     CinemaStartupMode? startupMode,
+    AnimeBangumiHostMode? bangumiHostMode,
+    String? bangumiMirror,
     AnimeFollowLayout? followLayout,
     AnimeFollowSort? followSort,
     bool? incognito,
@@ -668,6 +679,8 @@ final class AnimeSettings {
     AnimeDefaultValues? defaults,
   }) => AnimeSettings(
     startupMode: startupMode ?? this.startupMode,
+    bangumiHostMode: bangumiHostMode ?? this.bangumiHostMode,
+    bangumiMirror: bangumiMirror ?? this.bangumiMirror,
     followLayout: followLayout ?? this.followLayout,
     followSort: followSort ?? this.followSort,
     incognito: incognito ?? this.incognito,
@@ -683,6 +696,8 @@ final class AnimeSettings {
 
   Map<String, Object> toJson() => {
     'startupMode': startupMode.name,
+    'bangumiHostMode': bangumiHostMode.name,
+    if (bangumiMirror.isNotEmpty) 'bangumiMirror': bangumiMirror,
     'followLayout': followLayout.name,
     'followSort': followSort.name,
     'incognito': incognito,
@@ -708,6 +723,11 @@ final class AnimeSettings {
     return AnimeSettings(
       defaults: AnimeDefaultValues._decode(json['defaults']),
       startupMode: option('startupMode', CinemaStartupMode.values, defaults.startupMode),
+      bangumiHostMode: option('bangumiHostMode', AnimeBangumiHostMode.values, defaults.bangumiHostMode),
+      bangumiMirror: switch (json['bangumiMirror']) {
+        String raw when raw.length <= 512 => raw,
+        _ => '',
+      },
       followLayout: option('followLayout', AnimeFollowLayout.values, defaults.followLayout),
       followSort: option('followSort', AnimeFollowSort.values, defaults.followSort),
       // 无痕状态损坏时阻止历史写入，不能按默认值继续。

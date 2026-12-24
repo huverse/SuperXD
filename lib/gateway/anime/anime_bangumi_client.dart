@@ -1,12 +1,15 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
-import 'package:superxd/domain/campus_clock.dart' show clockMinutes;
-import 'package:superxd/gateway/anime/anime_bangumi_query.dart';
+import 'package:superxd/domain/anime_catalog.dart';
+import 'package:superxd/domain/campus_clock.dart'
+    show clockMinutes, campusInstant, formatCampusDate;
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 
-export 'package:superxd/gateway/anime/anime_bangumi_query.dart';
+export 'package:superxd/domain/anime_catalog.dart';
 export 'package:superxd/gateway/anime/anime_gateway_http.dart'
     show AnimeGatewayError, AnimeGatewayException;
 
@@ -56,6 +59,10 @@ final class AnimeBangumiSubject {
     required this.nameCn,
     required this.summary,
     required this.image,
+    required this.coverMediumUrl,
+    required this.coverLargeUrl,
+    required this.tagCounts,
+    required this.metaTags,
     required this.tags,
     required this.aliases,
     required this.date,
@@ -76,6 +83,10 @@ final class AnimeBangumiSubject {
   final String nameCn;
   final String summary;
   final String image;
+  final String coverMediumUrl;
+  final String coverLargeUrl;
+  final Map<String, int> tagCounts;
+  final List<String> metaTags;
   final List<String> tags;
   final List<String> aliases;
   final String date;
@@ -114,11 +125,27 @@ Iterable<String> _labels(Object? values) sync* {
   }
 }
 
+bool _validSubject(_Json row) {
+  final id = _int(row['id']);
+  final type = _int(
+    row['subject_type'] ?? (row.containsKey('type') ? row['type'] : 2),
+  );
+  return id > 0 &&
+      id <= 0x7fffffff &&
+      type >= 1 &&
+      type <= 6 &&
+      (!row.containsKey('nsfw') || row['nsfw'] is bool);
+}
+
 AnimeBangumiSubject _subject(_Json row, {int? weekday, _Json? entry}) {
   final id = _int(row['id']);
-  if (id < 1) throw _badResponse;
   final airtime = _map(row['airtime']);
-  final time = _first([_map(entry?['airtime'])['time'], entry?['air_time'], airtime['time'], row['air_time']]);
+  final time = _first([
+    _map(entry?['airtime'])['time'],
+    entry?['air_time'],
+    airtime['time'],
+    row['air_time'],
+  ]);
   final date = _first([row['date'], airtime['date'], row['air_date']]);
   final rating = _map(row['rating']);
   final counts = rating['count'];
@@ -135,6 +162,16 @@ AnimeBangumiSubject _subject(_Json row, {int? weekday, _Json? entry}) {
       ? score.toDouble()
       : double.tryParse(_text(score));
   final votes = _int(rating['total']);
+  final images = _map(row['images']);
+  final metadata = _labels(row['metaTags'] ?? row['meta_tags']).toSet();
+  final tagCounts = <String, int>{};
+  for (final tag in _maps(row['tags'])) {
+    final name = _text(tag['name']);
+    final count = _int(tag['count']);
+    if (name.isNotEmpty && count > (tagCounts[name] ?? 0)) {
+      tagCounts[name] = count;
+    }
+  }
   return AnimeBangumiSubject._(
     id: id,
     type: _int(row['subject_type'] ?? row['type'] ?? 2),
@@ -142,11 +179,18 @@ AnimeBangumiSubject _subject(_Json row, {int? weekday, _Json? entry}) {
     nameCn: _first([row['name_cn'], row['nameCN']]),
     summary: _text(row['summary']),
     image: _image(row),
-    tags: List.unmodifiable({
-      ..._labels(row['tags']),
-      ..._labels(row['metaTags'] ?? row['meta_tags']),
-    }),
+    coverMediumUrl: _first([
+      images['medium'],
+      images['common'],
+      images['small'],
+      images['grid'],
+    ]),
+    coverLargeUrl: _first([images['large'], images['common'], row['image']]),
+    tagCounts: Map.unmodifiable(tagCounts),
+    metaTags: List.unmodifiable(metadata),
+    tags: List.unmodifiable({..._labels(row['tags']), ...metadata}),
     aliases: List.unmodifiable({
+      ..._labels(row['aliases']),
       for (final field in _maps(row['infobox']))
         if (field['key'] == '别名') ..._labels(field['values'] ?? field['value']),
     }),
@@ -168,6 +212,61 @@ AnimeBangumiSubject _subject(_Json row, {int? weekday, _Json? entry}) {
   );
 }
 
+// 仅在容许缺行的目录列表内隔离畸形条目。分集同步等身份敏感操作继续严格校验。
+AnimeBangumiSubject? _catalogEntry(Object? raw, {int? weekday}) {
+  final row = _map(raw);
+  final data = _map(row.containsKey('subject') ? row['subject'] : row);
+  if (!_validSubject(data)) return null;
+  return _subject(data, weekday: weekday, entry: row);
+}
+
+bool _matches(AnimeBangumiSubject item, AnimeBangumiSearchQuery query) {
+  if (query.tags.isNotEmpty && !item.tags.toSet().containsAll(query.tags)) {
+    return false;
+  }
+  if (query.keyword.isNotEmpty) {
+    final names = [
+      item.name,
+      item.nameCn,
+      ...item.aliases,
+    ].join(' ').toLowerCase();
+    if (!query.keyword
+        .toLowerCase()
+        .split(RegExp(r'\s+'))
+        .every(names.contains)) {
+      return false;
+    }
+  }
+  if (query.airDate.isNotEmpty) {
+    final date = item.date;
+    if (!RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(date) ||
+        DateTime.tryParse('${date}T00:00:00Z')
+                ?.toIso8601String()
+                .startsWith(date) !=
+            true) {
+      return false;
+    }
+    for (final bound in query.airDate) {
+      final matches = switch (bound.substring(0, 2)) {
+        '>=' => date.compareTo(bound.substring(2)) >= 0,
+        '<=' => date.compareTo(bound.substring(2)) <= 0,
+        _ => date.compareTo(bound.substring(1)) < 0,
+      };
+      if (!matches) return false;
+    }
+  }
+  bool within(num value, List<String> bounds) =>
+      bounds.isEmpty ||
+      value > 0 &&
+          bounds.every((bound) {
+            final endpoint = num.parse(bound.substring(2));
+            return bound.startsWith('>=')
+                ? value >= endpoint
+                : value <= endpoint;
+          });
+  return within(item.rank, query.rank) && within(item.score, query.score);
+}
+
 /// 翻页使用上游原始条数，不能用去重和筛选后的列表长度推算偏移。
 final class AnimeBangumiPage<T> extends UnmodifiableListView<T> {
   AnimeBangumiPage._(
@@ -175,24 +274,31 @@ final class AnimeBangumiPage<T> extends UnmodifiableListView<T> {
     this.rawCount,
     this.total,
     int offset,
-    int limit,
-  ) : nextOffset = offset + rawCount,
-      hasMore =
-          rawCount > 0 &&
-          (total == null ? rawCount >= limit : offset + rawCount < total);
+    int limit, {
+    this.source = AnimeCatalogSource.api,
+  }) : nextOffset = offset + rawCount,
+       hasMore =
+           rawCount > 0 &&
+           (total == null ? rawCount >= limit : offset + rawCount < total);
 
+  final AnimeCatalogSource source;
   final int rawCount;
   final int? total;
   final int nextOffset;
   final bool hasMore;
 }
 
-List<_Json> _rows(Object? payload) {
+List<Object?> _rawRows(Object? payload) {
   final object = _map(payload);
   final values = payload is List<Object?>
       ? payload
       : object['data'] ?? object['list'];
   if (values is! List<Object?>) throw _badResponse;
+  return values;
+}
+
+List<_Json> _rows(Object? payload) {
+  final values = _rawRows(payload);
   final rows = _maps(values);
   if (rows.length != values.length) throw _badResponse;
   return rows;
@@ -210,10 +316,14 @@ final class AnimeBangumiClient {
     http.Client? client,
     AnimeBeforeRequest? onBeforeRequest,
     String? accessToken,
+    this._hostMode = AnimeBangumiHostMode.auto,
+    String mirror = '',
     String userAgent = 'SuperXD/2.0 (https://github.com/huverse/SuperXD)',
     DateTime Function()? now,
     Duration cacheTtl = const Duration(minutes: 10),
-  }) : _http = AnimeGatewayHttp(
+  }) : _mirror = validateMirror(mirror),
+       _now = now ?? DateTime.now,
+       _http = AnimeGatewayHttp(
          'AnimeBangumi',
          client: client,
          onBeforeRequest: onBeforeRequest,
@@ -232,8 +342,66 @@ final class AnimeBangumiClient {
        );
 
   final AnimeGatewayHttp _http;
+  final DateTime Function() _now;
   final Map<String, String> _headers;
   final AnimeTtlCache<(Uri, String?), String> _cache;
+  AnimeBangumiHostMode _hostMode;
+  String _mirror;
+
+  /// 自选镜像仅承接公开搜索和旧版日历。不接受路径、认证信息或查询参数。
+  static String validateMirror(String raw) {
+    final text = raw.trim();
+    if (text.isEmpty) return '';
+    final uri = animePublicUri(text);
+    if (uri == null ||
+        uri.hasQuery ||
+        (uri.path.isNotEmpty && uri.path != '/')) {
+      throw _badInput;
+    }
+    return uri.origin;
+  }
+
+  void configure({
+    required AnimeBangumiHostMode hostMode,
+    required String mirror,
+  }) {
+    final next = validateMirror(mirror);
+    if (_hostMode == hostMode && _mirror == next) return;
+    cancelPending();
+    _cache.clear();
+    _hostMode = hostMode;
+    _mirror = next;
+  }
+
+  AnimeCatalogSource get _api =>
+      _hostMode != AnimeBangumiHostMode.official && _mirror.isNotEmpty
+      ? AnimeCatalogSource.mirror
+      : AnimeCatalogSource.api;
+
+  /// 两条路径协议不同，只有传输和 HTTP 失败才切换一次。取消、策略和解析错误原样返回。
+  Future<T> _select<T>(Future<T> Function(AnimeCatalogSource) fetch) async {
+    final generation = _http.generation;
+    final apiFirst = _hostMode == AnimeBangumiHostMode.apiFirst;
+    try {
+      return await fetch(apiFirst ? _api : AnimeCatalogSource.next);
+    } on AnimeGatewayException catch (error, stack) {
+      _http.checkGeneration(generation);
+      if (!const {
+        AnimeGatewayError.network,
+        AnimeGatewayError.timeout,
+        AnimeGatewayError.http,
+        AnimeGatewayError.rateLimited,
+        AnimeGatewayError.quotaExceeded,
+      }.contains(error.code)) {
+        rethrow;
+      }
+      final next = apiFirst ? AnimeCatalogSource.next : _api;
+      campusLog(
+        '[AnimeBangumi] action=fallback source=${next.name} errorType=${error.code.name}\n$stack',
+      );
+      return fetch(next);
+    }
+  }
 
   void close() {
     _cache.clear();
@@ -241,6 +409,7 @@ final class AnimeBangumiClient {
   }
 
   void cancelPending() => _http.cancelPending();
+  void cancelAutomatic() => _http.cancelAutomatic();
 
   // 只缓存通过结构校验的原文，按 UTF-16 大小估重。凭据固定在实例内。
   Future<T> _read<T>(
@@ -250,17 +419,25 @@ final class AnimeBangumiClient {
     Map<String, String>? params,
     Map<String, Object>? body,
     bool refresh = false,
+    Future<void>? cancel,
+    bool Function()? allowed,
+    bool mirror = false,
+    Duration timeout = const Duration(seconds: 15),
   }) async {
     final generation = _http.generation;
     _http.checkGeneration(generation);
-    final uri = Uri.https(
-      path.startsWith('/p1/') ? 'next.bgm.tv' : 'api.bgm.tv',
-      path,
-      params,
-    );
+    if (mirror && _api != AnimeCatalogSource.mirror) throw _badInput;
+    final uri = mirror
+        ? Uri.parse(_mirror).replace(path: path, queryParameters: params)
+        : Uri.https(
+            path.startsWith('/p1/') ? 'next.bgm.tv' : 'api.bgm.tv',
+            path,
+            params,
+          );
     final encoded = body == null ? null : jsonEncode(body);
     final key = (uri, encoded);
     final hit = refresh ? null : _cache.get(key);
+    if (hit != null && cancel != null) await _checkCachedCancellation(cancel);
     final raw =
         hit ??
         await _http.send(
@@ -268,8 +445,13 @@ final class AnimeBangumiClient {
           uri,
           action: action,
           body: encoded,
+          cancel: cancel,
+          allowed: allowed,
+          timeout: timeout,
           headers: {
-            ..._headers,
+            for (final entry in _headers.entries)
+              if (!mirror || entry.key != 'Authorization')
+                entry.key: entry.value,
             if (encoded != null)
               'Content-Type': 'application/json; charset=utf-8',
           },
@@ -286,12 +468,32 @@ final class AnimeBangumiClient {
     }
   }
 
+  static Future<void> _checkCachedCancellation(Future<void> cancel) async {
+    var stopped = false;
+    unawaited(
+      cancel.then<void>(
+        (_) {
+          stopped = true;
+        },
+        onError: (Object _) {
+          stopped = true;
+        },
+      ),
+    );
+    await Future<void>.value();
+    if (stopped) throw const AnimeGatewayException(AnimeGatewayError.cancelled);
+  }
+
   Future<AnimeBangumiPage<AnimeBangumiSubject>> _subjects({
     required int limit,
     required int offset,
     required Set<int> excludeIds,
+    required AnimeCatalogSource source,
     AnimeBangumiSearchQuery? query,
     bool refresh = false,
+    Future<void>? cancel,
+    bool Function()? allowed,
+    Duration timeout = const Duration(seconds: 15),
   }) async {
     final params = _page(limit, offset);
     final weekdays = query?.weekdays ?? const <int>[];
@@ -303,35 +505,65 @@ final class AnimeBangumiClient {
         (weekdays.isEmpty || weekdays.contains(subject.weekday)) &&
         seen.add(subject.id);
 
-    // v0 无 ID 过滤器。精确定位直接读取详情，不把数字作为关键词提交。
+    // v0 没有 ID 过滤器。查详情后逐一核对同时指定的条件，缺少判定依据时不命中。
     if (query?.id case final id?) {
-      if (offset > 0) return AnimeBangumiPage._([], 0, 1, offset, limit);
-      final item = await fetchSubjectDetail(id, refresh: refresh);
-      return AnimeBangumiPage._([if (include(item)) item], 1, 1, offset, limit);
+      if (offset > 0) {
+        return AnimeBangumiPage._(
+          [],
+          0,
+          1,
+          offset,
+          limit,
+          source: AnimeCatalogSource.next,
+        );
+      }
+      final item = await fetchSubjectDetail(
+        id,
+        refresh: refresh,
+        cancel: cancel,
+        allowed: allowed,
+      );
+      return AnimeBangumiPage._(
+        [if (include(item) && _matches(item, query!)) item],
+        1,
+        1,
+        offset,
+        limit,
+        source: AnimeCatalogSource.next,
+      );
     }
     if (query == null) params['type'] = '2';
     return _read(
       query == null ? 'trending' : 'search',
       query == null ? '/p1/trending/subjects' : '/v0/search/subjects',
       (data) {
-        final rows = _rows(data);
+        final rows = _rawRows(data);
         final total = _map(data)['total'];
         final items = <AnimeBangumiSubject>[];
+        var valid = 0;
         for (final row in rows) {
-          final subject = _subject(_map(row['subject'] ?? row));
-          if (include(subject)) items.add(subject);
+          final item = _catalogEntry(row);
+          if (item == null) continue;
+          valid++;
+          if (include(item)) items.add(item);
         }
+        if (rows.isNotEmpty && valid == 0) throw _badResponse;
         return AnimeBangumiPage._(
           items,
           rows.length,
           total is int && total >= 0 ? total : null,
           offset,
           limit,
+          source: source,
         );
       },
       params: params,
       body: query?.toBody(),
       refresh: refresh,
+      cancel: cancel,
+      allowed: allowed,
+      mirror: source == AnimeCatalogSource.mirror,
+      timeout: timeout,
     );
   }
 
@@ -341,20 +573,57 @@ final class AnimeBangumiClient {
     int offset = 0,
     Set<int> excludeIds = const {},
     bool refresh = false,
+    Future<void>? cancel,
+    bool Function()? allowed,
   }) => _subjects(
     query: query,
     limit: limit,
     offset: offset,
     excludeIds: excludeIds,
     refresh: refresh,
+    cancel: cancel,
+    allowed: allowed,
+    source: _api,
   );
+
+  // 热门替代页只搜最近半年已开播的动画，按校园日界截断，月末向前钳位。
+  AnimeBangumiSearchQuery _recent() {
+    final today = campusInstant(_now());
+    final last = DateTime.utc(today.year, today.month - 5, 0);
+    final first = DateTime.utc(
+      last.year,
+      last.month,
+      today.day.clamp(1, last.day),
+    );
+    return AnimeBangumiSearchQuery.structured(
+      date: '${formatCampusDate(first)}..${formatCampusDate(today)}',
+    );
+  }
 
   Future<AnimeBangumiPage<AnimeBangumiSubject>> fetchTrending({
     int limit = 24,
     int offset = 0,
     Set<int> excludeIds = const {},
     bool refresh = false,
-  }) => _subjects(limit: limit, offset: offset, excludeIds: excludeIds, refresh: refresh);
+    Future<void>? cancel,
+    bool Function()? allowed,
+    AnimeCatalogSource? source,
+  }) {
+    Future<AnimeBangumiPage<AnimeBangumiSubject>> fetch(
+      AnimeCatalogSource route,
+    ) => _subjects(
+      limit: limit,
+      offset: offset,
+      excludeIds: excludeIds,
+      refresh: refresh,
+      cancel: cancel,
+      allowed: allowed,
+      source: route,
+      query: route == AnimeCatalogSource.next ? null : _recent(),
+    );
+    // 趋势和热度搜索不是同一张榜，翻页锁定第一页的来源。
+    return offset > 0 && source != null ? fetch(source) : _select(fetch);
+  }
 
   /// 换一批时传上一页的 nextOffset，并把已展示的 ID 放入 excludeIds。
   Future<AnimeBangumiPage<AnimeBangumiSubject>> fetchByTag(
@@ -364,42 +633,88 @@ final class AnimeBangumiClient {
     String sort = 'heat',
     Set<int> excludeIds = const {},
     bool refresh = false,
+    Future<void>? cancel,
+    bool Function()? allowed,
   }) => searchSubjects(
     AnimeBangumiSearchQuery.byTag(tag, sort: sort),
     limit: limit,
     offset: offset,
     excludeIds: excludeIds,
     refresh: refresh,
+    cancel: cancel,
+    allowed: allowed,
   );
 
-  Future<Map<int, List<AnimeBangumiSubject>>> fetchCurrentCalendar({bool refresh = false}) =>
-      _read('calendar', '/p1/calendar', (payload) {
-        final days = _map(_map(payload)['data'] ?? payload);
-        if (!days.keys.any(
-          (key) => const {'1', '2', '3', '4', '5', '6', '7'}.contains(key),
-        )) {
-          throw _badResponse;
-        }
-        final calendar = _emptyWeek();
-        for (final day in calendar.keys) {
-          final seen = <int>{};
-          for (final row in _rows(days['$day'] ?? const [])) {
-            final item = _subject(_map(row['subject'] ?? row), weekday: day, entry: row);
-            if (item.type == 2 && !item.nsfw && seen.add(item.id)) {
-              calendar[day]!.add(item);
-            }
-          }
-        }
-        return calendar;
-      }, refresh: refresh);
+  Future<AnimeCatalogCalendar<AnimeBangumiSubject>> fetchCurrentCalendar({
+    bool refresh = false,
+    Future<void>? cancel,
+    bool Function()? allowed,
+  }) => _select(
+    (source) => _read(
+      'calendar',
+      source == AnimeCatalogSource.next ? '/p1/calendar' : '/calendar',
+      (payload) => _calendar(payload, source),
+      refresh: refresh,
+      cancel: cancel,
+      allowed: allowed,
+      mirror: source == AnimeCatalogSource.mirror,
+    ),
+  );
 
-  /// 热度以评分人数计，热度或评分相同的条目按 ID 升序。
-  Future<Map<int, List<AnimeBangumiSubject>>> fetchSeasonCalendar(
+  static AnimeCatalogCalendar<AnimeBangumiSubject> _calendar(
+    Object? payload,
+    AnimeCatalogSource source,
+  ) {
+    final data = _map(payload)['data'] ?? payload;
+    final week = _emptyWeek();
+    final seen = <(int, int)>{};
+    var malformed = false;
+    var valid = false;
+    void add(int day, Object? entries) {
+      if (day < 1 || day > 7 || entries is! List<Object?>) {
+        malformed = true;
+        return;
+      }
+      for (final row in entries) {
+        final item = _catalogEntry(row, weekday: day);
+        if (item == null) {
+          malformed = true;
+          continue;
+        }
+        valid = true;
+        if (item.type == 2 && !item.nsfw && seen.add((day, item.id))) {
+          week[day]!.add(item);
+        }
+      }
+    }
+
+    if (source == AnimeCatalogSource.next) {
+      final days = _map(data);
+      if (!week.keys.any((day) => days.containsKey('$day'))) throw _badResponse;
+      for (final day in week.keys) {
+        if (days.containsKey('$day')) add(day, days['$day']);
+      }
+    } else {
+      if (data is! List<Object?>) throw _badResponse;
+      for (final raw in data) {
+        final row = _map(raw);
+        add(_int(_map(row['weekday'])['id']), row['items']);
+      }
+    }
+    if (malformed && !valid) throw _badResponse;
+    return AnimeCatalogCalendar(week, source: source);
+  }
+
+  /// 热度以评分人数计，热度或评分相同的条目按 ID 升序。整轮共享一次预算。
+  Future<AnimeCatalogCalendar<AnimeBangumiSubject>> fetchSeasonCalendar(
     int year,
     int quarter, {
     int maxPages = 8,
     String sort = 'heat',
     bool refresh = false,
+    Future<void>? cancel,
+    bool Function()? allowed,
+    Duration budget = const Duration(seconds: 30),
   }) async {
     if (maxPages < 1 ||
         maxPages > 100 ||
@@ -408,24 +723,51 @@ final class AnimeBangumiClient {
     }
     final query = AnimeBangumiSearchQuery.season(year, quarter);
     final generation = _http.generation;
+    final elapsed = Stopwatch()..start();
     final week = _emptyWeek();
     final seen = <int>{};
     var offset = 0;
+    var partial = false;
+    AnimeCatalogFailure? failure;
     for (var page = 0; page < maxPages; page++) {
-      final result = await searchSubjects(
-        query,
-        offset: offset,
-        limit: 100,
-        excludeIds: seen,
-        refresh: refresh,
-      );
-      _http.checkGeneration(generation);
-      for (final subject in result) {
-        week[subject.weekday]?.add(subject);
-        seen.add(subject.id);
+      try {
+        final remaining = budget - elapsed.elapsed;
+        if (remaining <= Duration.zero) {
+          throw const AnimeGatewayException(AnimeGatewayError.timeout);
+        }
+        const perPage = Duration(seconds: 15);
+        final result = await _subjects(
+          query: query,
+          offset: offset,
+          limit: 100,
+          excludeIds: seen,
+          refresh: refresh,
+          cancel: cancel,
+          allowed: allowed,
+          timeout: remaining < perPage ? remaining : perPage,
+          source: _api,
+        );
+        _http.checkGeneration(generation);
+        for (final subject in result) {
+          week[subject.weekday]?.add(subject);
+          seen.add(subject.id);
+        }
+        partial = result.hasMore;
+        if (!partial) break;
+        offset = result.nextOffset;
+      } on AnimeGatewayException catch (error, stack) {
+        if (error.code == AnimeGatewayError.cancelled ||
+            error.code == AnimeGatewayError.denied ||
+            !week.values.any((day) => day.isNotEmpty)) {
+          rethrow;
+        }
+        campusLog(
+          '[AnimeBangumi] action=season page=$page errorType=${error.code.name}\n$stack',
+        );
+        failure = error;
+        partial = true;
+        break;
       }
-      if (!result.hasMore) break;
-      offset = result.nextOffset;
     }
     for (final day in week.values) {
       day.sort((a, b) {
@@ -437,19 +779,37 @@ final class AnimeBangumiClient {
         return order != 0 ? order : a.id.compareTo(b.id);
       });
     }
-    return week;
+    return AnimeCatalogCalendar(
+      week,
+      source: _api,
+      partial: partial,
+      failure: failure,
+    );
   }
 
   static Map<int, List<AnimeBangumiSubject>> _emptyWeek() => {
     for (var i = 1; i <= 7; i++) i: [],
   };
 
-  Future<AnimeBangumiSubject> fetchSubjectDetail(int subjectId, {bool refresh = false}) =>
-      _read('subject', '/p1/subjects/${_id(subjectId)}', (value) {
-        final subject = _subject(_map(value));
-        if (subject.id != subjectId) throw _badResponse;
-        return subject;
-      }, refresh: refresh);
+  Future<AnimeBangumiSubject> fetchSubjectDetail(
+    int subjectId, {
+    bool refresh = false,
+    Future<void>? cancel,
+    bool Function()? allowed,
+  }) => _read(
+    'subject',
+    '/p1/subjects/${_id(subjectId)}',
+    (value) {
+      final row = _map(value);
+      if (!_validSubject(row) || _int(row['id']) != subjectId) {
+        throw _badResponse;
+      }
+      return _subject(row);
+    },
+    refresh: refresh,
+    cancel: cancel,
+    allowed: allowed,
+  );
 
   Future<List<AnimeBangumiCharacter>> fetchSubjectCharacters(int subjectId) =>
       _read(
@@ -500,8 +860,12 @@ final class AnimeBangumiClient {
     (data) {
       final rows = _rows(data);
       final total = _map(data)['total'];
-      if (rows.length > limit || rows.any((row) =>
-          row.containsKey('subject_id') && _int(row['subject_id']) != subjectId)) {
+      if (rows.length > limit ||
+          rows.any(
+            (row) =>
+                row.containsKey('subject_id') &&
+                _int(row['subject_id']) != subjectId,
+          )) {
         throw _badResponse;
       }
       return AnimeBangumiPage._(

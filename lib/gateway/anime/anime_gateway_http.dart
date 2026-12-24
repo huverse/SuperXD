@@ -4,34 +4,22 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
+import 'package:superxd/domain/anime_catalog.dart'
+    show AnimeCatalogFailure, AnimeGatewayError;
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/manga_remote_models.dart'
     show validMangaDnsHost, validMangaHttpAuthority;
+
+export 'package:superxd/domain/anime_catalog.dart'
+    show AnimeCatalogFailure, AnimeGatewayError;
 
 /// 每次访问上游前调用，可直接返回 NetworkPolicy.allows 的结果。
 /// 只有明确返回 true 才放行。命中本机缓存不触发联网。
 typedef AnimeBeforeRequest = FutureOr<bool> Function();
 
-enum AnimeGatewayError {
-  rateLimited,
-  quotaExceeded,
-  http,
-  network,
-  timeout,
-  tooLarge,
-  cancelled,
-  invalidResponse,
-  invalidInput,
-  denied,
-}
-
 /// 原始网络异常可能包含请求路径、带签名的地址或响应正文，跨层只传分类。
-final class AnimeGatewayException implements Exception {
-  const AnimeGatewayException(this.code, {this.statusCode, this.retryAfter});
-
-  final AnimeGatewayError code;
-  final int? statusCode;
-  final Duration? retryAfter;
+final class AnimeGatewayException extends AnimeCatalogFailure {
+  const AnimeGatewayException(super.code, {super.statusCode, super.retryAfter});
 
   @override
   String toString() => 'AnimeGatewayException(${code.name}, $statusCode)';
@@ -145,6 +133,7 @@ final class AnimeGatewayHttp {
   final CampusHttp _http;
   final AnimeBeforeRequest? onBeforeRequest;
   final _pending = <Completer<void>>{};
+  final _automatic = <Completer<void>>{};
   var _generation = 0;
   bool _closed = false;
 
@@ -159,9 +148,16 @@ final class AnimeGatewayHttp {
   void cancelPending() {
     _generation++;
     for (final request in _pending) {
-      request.complete();
+      if (!request.isCompleted) request.complete();
     }
     _pending.clear();
+  }
+
+  void cancelAutomatic() {
+    for (final request in _automatic) {
+      if (!request.isCompleted) request.complete();
+    }
+    _automatic.clear();
   }
 
   void close() {
@@ -179,6 +175,8 @@ final class AnimeGatewayHttp {
     Map<String, String> headers = const {},
     String? body,
     List<int>? bodyBytes,
+    Future<void>? cancel,
+    bool Function()? allowed,
     Duration timeout = const Duration(seconds: 15),
     int limit = 4 << 20,
   }) async {
@@ -187,13 +185,36 @@ final class AnimeGatewayHttp {
     if (!animePublicHttps(uri)) {
       throw const AnimeGatewayException(AnimeGatewayError.invalidInput);
     }
-    final cancel = Completer<void>();
-    _pending.add(cancel);
+    final stop = Completer<void>();
+    _pending.add(stop);
+    if (allowed != null) _automatic.add(stop);
+    void checkCancelled() {
+      checkGeneration(start);
+      if (stop.isCompleted) {
+        throw const AnimeGatewayException(AnimeGatewayError.cancelled);
+      }
+    }
+
+    final elapsed = Stopwatch()..start();
     try {
+      if (cancel != null) {
+        _forwardCancel(cancel, stop);
+        // 解码、排队或上一页结束时可能已取消，不得再创建网络请求。
+        await Future<void>.value();
+        checkCancelled();
+      }
       final guard = onBeforeRequest;
       if (guard != null) {
-        await checkAnimeAccess(guard, cancel.future, timeout);
-        checkGeneration(start);
+        await checkAnimeAccess(guard, stop.future, timeout);
+        checkCancelled();
+      }
+      if (allowed != null) {
+        await checkAnimeAccess(allowed, stop.future, timeout - elapsed.elapsed);
+        checkCancelled();
+      }
+      final remaining = timeout - elapsed.elapsed;
+      if (remaining <= Duration.zero) {
+        throw const AnimeGatewayException(AnimeGatewayError.timeout);
       }
 
       // 先验响应头。即使限流页声明了超大正文，也保留状态和冷却时间。
@@ -201,9 +222,9 @@ final class AnimeGatewayHttp {
       final response = await _http.sendStream(
         method,
         uri,
-        timeout: timeout,
+        timeout: remaining,
         limit: limit,
-        cancel: cancel.future,
+        cancel: stop.future,
         logUri: Uri(path: '/$action'),
         headers: headers,
         body: body,
@@ -214,7 +235,7 @@ final class AnimeGatewayHttp {
             : CampusHttpStreamDecision.reject,
         onChunk: bytes.add,
       );
-      checkGeneration(start);
+      checkCancelled();
       if (response.decision == CampusHttpStreamDecision.reject) {
         final head = response.head;
         throw AnimeGatewayException(
@@ -229,10 +250,10 @@ final class AnimeGatewayHttp {
       }
       return utf8.decode(bytes.takeBytes());
     } on AnimeGatewayException {
-      checkGeneration(start);
+      checkCancelled();
       rethrow;
     } catch (error, stack) {
-      checkGeneration(start);
+      checkCancelled();
       final code = switch (error) {
         http.RequestAbortedException() => AnimeGatewayError.cancelled,
         CampusHttpPrivateAddress() => AnimeGatewayError.denied,
@@ -243,8 +264,19 @@ final class AnimeGatewayHttp {
       };
       Error.throwWithStackTrace(AnimeGatewayException(code), stack);
     } finally {
-      _pending.remove(cancel);
+      _pending.remove(stop);
+      _automatic.remove(stop);
+      if (!stop.isCompleted) stop.complete();
     }
+  }
+
+  // 延迟完成的信号只保留通知器，不引用已经结束的传输或响应体。
+  static void _forwardCancel(Future<void> cancel, Completer<void> stop) {
+    void abort() {
+      if (!stop.isCompleted) stop.complete();
+    }
+
+    unawaited(cancel.then((_) => abort(), onError: (Object _) => abort()));
   }
 }
 
