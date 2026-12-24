@@ -9,6 +9,7 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_tokens.dart';
@@ -19,7 +20,7 @@ import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 import 'package:superxd/toolbox/cinema/cinema_player_controls.dart';
 import 'package:superxd/toolbox/cinema/cinema_poster.dart';
 
-/// 手势只跟随本次播放，进入全屏、切换线路和连播沿用当前选择。
+/// 手势从播放偏好初始化，进入全屏、切换线路和连播沿用当前选择。
 typedef AnimePlayerGestures = ({bool volumeOnLeft, bool doubleTapPlayback, double holdSpeed});
 
 const defaultAnimeGestures = (volumeOnLeft: false, doubleTapPlayback: true, holdSpeed: cinemaLongPressSpeed);
@@ -41,6 +42,7 @@ class AnimePlayerControls extends StatefulWidget {
     required this.onPlayPause,
     required this.onSeek,
     required this.onRate,
+    required this.onTemporaryRate,
     required this.onDanmaku,
     required this.onSubtitle,
     required this.onOpEd,
@@ -83,6 +85,8 @@ class AnimePlayerControls extends StatefulWidget {
   final ValueChanged<CinemaFit> onFit;
   final ValueChanged<Duration> onSeek;
   final ValueChanged<double> onRate;
+  // 长按及松手恢复只改变当前播放，不能覆盖菜单选择的默认倍速。
+  final ValueChanged<double> onTemporaryRate;
   final VoidCallback onBack, onFullscreen, onReload, onPlayPause;
   final VoidCallback onDanmaku, onSubtitle, onOpEd, onSettings, onEpisodes;
   final Widget? followButton;
@@ -397,7 +401,7 @@ class _AnimePlayerControlsState extends State<AnimePlayerControls> with WidgetsB
     final previous = _beforeBoost;
     if (previous == null) return;
     setState(() => _beforeBoost = null);
-    widget.onRate(previous);
+    widget.onTemporaryRate(previous);
   }
 
   Widget _gestures(Size size) {
@@ -420,7 +424,7 @@ class _AnimePlayerControlsState extends State<AnimePlayerControls> with WidgetsB
             : (_) {
                 if (!_playing || _beforeBoost != null) return;
                 setState(() => _beforeBoost = widget.player.state.rate);
-                widget.onRate(widget.gestures.holdSpeed);
+                widget.onTemporaryRate(widget.gestures.holdSpeed);
               },
         onLongPressEnd: enabled ? (_) => _endBoost() : null,
         onLongPressCancel: enabled ? _endBoost : null,
@@ -483,7 +487,13 @@ class _AnimePlayerControlsState extends State<AnimePlayerControls> with WidgetsB
     if (mounted && anchor.mounted && value != null) apply(value);
   }
 
-  Widget _button(String tip, IconData icon, VoidCallback? action) => IconButton(
+  Widget _button(String tip, IconData icon, VoidCallback? action) =>
+      _actionButton(tip, CampusIcon(icon, color: action == null ? Colors.white38 : Colors.white), action);
+
+  Widget _danmakuButton() =>
+      _actionButton('弹幕', const CustomPaint(size: Size.square(24), painter: _DanmakuGlyph()), widget.onDanmaku);
+
+  Widget _actionButton(String tip, Widget glyph, VoidCallback? action) => IconButton(
     tooltip: tip,
     onPressed: action == null
         ? null
@@ -492,16 +502,15 @@ class _AnimePlayerControlsState extends State<AnimePlayerControls> with WidgetsB
             _scheduleHide();
             action();
           },
-    icon: CampusIcon(icon, color: action == null ? Colors.white38 : Colors.white),
+    icon: glyph,
   );
 
   Future<void> _fitMenu(BuildContext anchor) => _choose(anchor, widget.fit, [
-    for (final fit in CinemaFit.values) CampusMenuItem(value: fit, label: fit.label, icon: CampusIcons.aspectRatio),
+    for (final fit in CinemaFit.values) CampusMenuItem(value: fit, label: fit.label),
   ], widget.onFit);
 
   Future<void> _speedMenu(BuildContext anchor) => _choose(anchor, widget.player.state.rate, [
-    for (final rate in cinemaSpeeds)
-      CampusMenuItem(value: rate, label: cinemaSpeedLabel(rate), icon: CampusIcons.speed),
+    for (final rate in cinemaSpeeds) CampusMenuItem(value: rate, label: cinemaSpeedLabel(rate)),
   ], widget.onRate);
 
   Widget _ratio() => Builder(
@@ -613,12 +622,12 @@ class _AnimePlayerControlsState extends State<AnimePlayerControls> with WidgetsB
                 )
               : const SizedBox.shrink(),
         ),
-        if (full && _visible && !_locked) const _MinuteClock(),
+        if (full) const _MinuteClock(),
         if (wide && widget.onSyncplay != null) _button('一起看', CampusIcons.switchAccount, widget.onSyncplay),
         if (wide) _button('片头片尾', CampusIcons.skipIntro, widget.onOpEd),
         if (!full) AnimeOpEdSlot(inline: true, child: widget.opEdBar),
         if (quick) _quickButton(),
-        if (!full) _button('弹幕', CampusIcons.messages, widget.onDanmaku),
+        if (!full) _danmakuButton(),
         if (widget.followButton case final button?) SizedBox.square(dimension: 48, child: button),
         if (ratio) _ratio(),
         if (sleep != null)
@@ -699,7 +708,7 @@ class _AnimePlayerControlsState extends State<AnimePlayerControls> with WidgetsB
                                   if (widget.onSource case final source?) _button('换源', CampusIcons.swapDevice, source),
                                   if (widget.onComments case final action?)
                                     _button('评论', CampusIcons.messagesSelected, action),
-                                  _button('弹幕', CampusIcons.messages, widget.onDanmaku),
+                                  _danmakuButton(),
                                   _button('字幕', CampusIcons.captions, widget.onSubtitle),
                                   Builder(
                                     builder: (anchor) => _button('倍速', CampusIcons.speed, () => _speedMenu(anchor)),
@@ -808,6 +817,23 @@ class _AnimePlayerControlsState extends State<AnimePlayerControls> with WidgetsB
     ),
   );
 
+  // 开始淡出就交还画面手势。淡出后卸下进度订阅，顶栏保留追番读写状态。
+  Widget _fade(bool show, Widget child, {bool maintainState = false}) => IgnorePointer(
+    ignoring: !show,
+    child: ExcludeFocus(
+      excluding: !show,
+      child: TweenAnimationBuilder<double>(
+        tween: Tween(end: show ? 1.0 : 0.0),
+        duration: CampusMotion.allowed(context) ? const Duration(milliseconds: 200) : Duration.zero,
+        child: child,
+        builder: (_, opacity, child) => Opacity(
+          opacity: opacity,
+          child: Visibility(visible: show || opacity > 0, maintainState: maintainState, child: child!),
+        ),
+      ),
+    ),
+  );
+
   Widget _layout(BuildContext context, BoxConstraints constraints) {
     final size = constraints.biggest;
     final show = _visible && !_locked;
@@ -826,42 +852,71 @@ class _AnimePlayerControlsState extends State<AnimePlayerControls> with WidgetsB
       fit: StackFit.expand,
       children: [
         _gestures(size),
-        if (show) ...[
-          const IgnorePointer(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [Colors.black87, Colors.transparent, Colors.transparent, Colors.black87],
-                  stops: [0, .3, .55, 1],
+        _fade(
+          show,
+          Stack(
+            fit: StackFit.expand,
+            children: [
+              const IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Colors.black87, Colors.transparent, Colors.transparent, Colors.black87],
+                      stops: [0, .3, .55, 1],
+                    ),
+                  ),
                 ),
               ),
-            ),
+              Align(
+                alignment: Alignment.bottomCenter,
+                child: CampusToastAnchor(enabled: widget.fullscreen, child: _bottomBar()),
+              ),
+              if (!feedback && undo == null && _seconds == null)
+                AnimeOpEdSlot.unobstructed(
+                  bar: widget.opEdBar,
+                  child: Center(
+                    child: Semantics(
+                      label: _playing ? '暂停' : '播放',
+                      button: true,
+                      child: Material(
+                        type: MaterialType.circle,
+                        color: Colors.black45,
+                        child: InkWell(
+                          onTap: _toggle,
+                          customBorder: const CircleBorder(),
+                          child: SizedBox.square(
+                            dimension: 56,
+                            child: CampusIcon(
+                              _playing ? CampusIcons.pause : CampusIcons.resume,
+                              size: 32,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
           ),
-          Align(
-            alignment: Alignment.bottomCenter,
-            child: CampusToastAnchor(enabled: widget.fullscreen, child: _bottomBar()),
-          ),
-        ],
-        // 保持追番按钮的状态，自动隐藏后唤回控件无需重新读库，保存中的回执也不会丢失。
-        Visibility(
-          key: const ValueKey('anime-controls-top'),
-          visible: show,
-          maintainState: true,
-          child: Align(alignment: Alignment.topCenter, child: _topBar(context, size.width)),
         ),
-        if (showLock)
-          CampusSmartReachAnchor(
-            defaultAlignment: Alignment.centerLeft,
-            leftAlignment: Alignment.centerLeft,
-            rightAlignment: Alignment.centerRight,
-            child: DecoratedBox(
-              decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.black45),
-              child: _button(_locked ? '解锁' : '锁定', _locked ? CampusIcons.lock : CampusIcons.unlock, () {
-                setState(() => _locked = !_locked);
-                _scheduleHide();
-              }),
+        Align(alignment: Alignment.topCenter, child: _fade(show, _topBar(context, size.width), maintainState: true)),
+        if (widget.fullscreen)
+          _fade(
+            showLock,
+            CampusSmartReachAnchor(
+              defaultAlignment: Alignment.centerLeft,
+              leftAlignment: Alignment.centerLeft,
+              rightAlignment: Alignment.centerRight,
+              child: DecoratedBox(
+                decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.black45),
+                child: _button(_locked ? '解锁' : '锁定', _locked ? CampusIcons.lock : CampusIcons.unlock, () {
+                  setState(() => _locked = !_locked);
+                  _scheduleHide();
+                }),
+              ),
             ),
           ),
         if (feedback && !_locked)
@@ -874,32 +929,6 @@ class _AnimePlayerControlsState extends State<AnimePlayerControls> with WidgetsB
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.tight),
                   child: _feedback(),
-                ),
-              ),
-            ),
-          ),
-        if (show && !feedback && undo == null && _seconds == null)
-          AnimeOpEdSlot.unobstructed(
-            bar: widget.opEdBar,
-            child: Center(
-              child: Semantics(
-                label: _playing ? '暂停' : '播放',
-                button: true,
-                child: Material(
-                  type: MaterialType.circle,
-                  color: Colors.black45,
-                  child: InkWell(
-                    onTap: _toggle,
-                    customBorder: const CircleBorder(),
-                    child: SizedBox.square(
-                      dimension: 56,
-                      child: CampusIcon(
-                        _playing ? CampusIcons.pause : CampusIcons.resume,
-                        size: 32,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
                 ),
               ),
             ),
@@ -931,6 +960,28 @@ class _AnimePlayerControlsState extends State<AnimePlayerControls> with WidgetsB
   }
 }
 
+// Lucide 没有弹幕图标，沿用 24dp 网格和 2dp 圆头描边，屏内三条文字错位滚动。
+class _DanmakuGlyph extends CustomPainter {
+  const _DanmakuGlyph();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final stroke = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2
+      ..strokeCap = StrokeCap.round;
+    canvas
+      ..drawRRect(RRect.fromLTRBR(2, 4, 22, 20, const Radius.circular(3)), stroke)
+      ..drawLine(const Offset(6, 8), const Offset(12, 8), stroke)
+      ..drawLine(const Offset(11, 12), const Offset(18, 12), stroke)
+      ..drawLine(const Offset(6, 16), const Offset(9, 16), stroke);
+  }
+
+  @override
+  bool shouldRepaint(_DanmakuGlyph oldDelegate) => false;
+}
+
 /// 仅在顶栏可见时计时，对齐下一分钟，避免为时钟重绘整层控件。
 class _MinuteClock extends StatefulWidget {
   const _MinuteClock();
@@ -943,9 +994,10 @@ class _MinuteClockState extends State<_MinuteClock> {
   Timer? _timer;
 
   @override
-  void initState() {
-    super.initState();
-    _schedule();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _timer?.cancel();
+    if (TickerMode.valuesOf(context).enabled) _schedule();
   }
 
   void _schedule() {

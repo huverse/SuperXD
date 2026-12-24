@@ -3,13 +3,48 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_ohos_media_port.dart';
+import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_ohos_media_engine.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_page.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_syncplay_sheet.dart';
 
 import 'anime_player_flow.dart';
 
 void main() => registerLifecycleTests();
+
+class _ResolutionPort implements AnimeOhosMediaPort {
+  _ResolutionPort(this.supportedAtCreate);
+
+  final bool supportedAtCreate;
+  final updates = StreamController<Map<Object?, Object?>>.broadcast();
+  final requests = <bool>[];
+
+  @override
+  Stream<Map<Object?, Object?>> get events => updates.stream;
+
+  @override
+  Future<Map<Object?, Object?>> create(String url) async => {
+    'textureId': 37,
+    'width': 1280,
+    'height': 720,
+    'duration': 90000,
+    'superResolutionSupported': supportedAtCreate,
+  };
+
+  @override
+  Future<double> setRate(double rate) async => rate;
+
+  @override
+  Future<void> command(String method, [Map<String, Object> arguments = const {}]) async {
+    if (method == 'setSuperResolution') requests.add(arguments['enabled'] as bool);
+  }
+
+  @override
+  Future<void> dispose() => updates.close();
+}
 
 class _Room {
   final events = StreamController<AnimeRoomEvent>.broadcast();
@@ -117,6 +152,74 @@ Future<void> _setTimer(WidgetTester tester, String label) async {
 
 void registerLifecycleTests() {
   group('动漫播放器生命周期', () {
+    testWidgets('鸿蒙超分记住手动选择，迟报支持时只申请一次，画面状态以系统回执为准', (tester) async {
+      final original = debugCampusOsOverride;
+      debugCampusOsOverride = CampusOs.ohos;
+      addTearDown(() => debugCampusOsOverride = original);
+      final flow = FlowFixture();
+      Future<_ResolutionPort> open({bool supported = true}) async {
+        final port = _ResolutionPort(supported);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: campusTheme(),
+            home: AnimePlayerPage(
+              args: flow.args(),
+              workspace: flow.workspace,
+              createEngine: (_) => AnimeOhosMediaEngine(port),
+              setAwake: flow.setAwake,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('播放设置'));
+        await tester.pumpAndSettle();
+        return port;
+      }
+
+      final enable = find.widgetWithText(CampusGlassChip, '开启');
+      final first = await open();
+      expect(first.requests, isEmpty);
+      await tester.tap(enable);
+      await tester.pumpAndSettle();
+      expect(first.requests, [true]);
+      expect(tester.widget<CampusGlassChip>(enable).selected, isFalse);
+      first.updates.add({'superResolutionEnabled': true});
+      await tester.pumpAndSettle();
+      expect(tester.widget<CampusGlassChip>(enable).selected, isTrue);
+      expect(flow.workspace.settings.readDefault(AnimeDefault.systemSuperResolution), isTrue);
+      await flow.close(tester);
+
+      final ready = await open();
+      expect(ready.requests, [true]);
+      // 系统临时降级不能触发循环申请，也不能覆盖用户的默认选择。
+      ready.updates.add({'superResolutionEnabled': true});
+      ready.updates.add({'superResolutionEnabled': false});
+      await tester.pumpAndSettle();
+      expect(ready.requests, [true]);
+      expect(flow.workspace.settings.readDefault(AnimeDefault.systemSuperResolution), isTrue);
+      await flow.close(tester);
+
+      final next = await open(supported: false);
+      expect(next.requests, isEmpty);
+      expect(find.text('系统硬件超分'), findsNothing);
+      next.updates.add({'superResolutionSupported': true});
+      await tester.pumpAndSettle();
+      expect(next.requests, [true]);
+      next.updates.add({'superResolutionEnabled': true});
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(CampusGlassChip, '关闭'));
+      await tester.pumpAndSettle();
+      next.updates.add({'superResolutionEnabled': false});
+      await tester.pumpAndSettle();
+      expect(next.requests, [true, false]);
+      expect(flow.workspace.settings.readDefault(AnimeDefault.systemSuperResolution), isFalse);
+      await flow.close(tester);
+
+      final last = await open();
+      expect(last.requests, isEmpty);
+      await flow.close(tester);
+    });
+
     testWidgets('编辑弹幕时切到后台，回前台后收起面板仍保持暂停', (tester) async {
       final flow = FlowFixture();
       await flow.mount(tester, size: const Size(390, 844));
@@ -301,10 +404,17 @@ void registerLifecycleTests() {
       flow.engine.buffering.add(false);
       await tester.pump();
       expect(room.clock.last, (rate: 2.0, buffering: false));
+      room.events.add(
+        AnimeRoomEvent(AnimeRoomSignal.playback, identity: room.current, positionMs: 6100, paused: false, speed: .95),
+      );
+      await tester.pump();
+      expect(flow.engine.state.rate, .95);
+      expect(flow.workspace.settings.readDefault(AnimeDefault.playbackSpeed), 2);
       room.playAt(6600);
       await tester.pump();
       expect(room.published, [false]);
       expect(flow.engine.state.rate, 2);
+      expect(flow.workspace.settings.readDefault(AnimeDefault.playbackSpeed), 2);
       await flow.close(tester);
     });
 

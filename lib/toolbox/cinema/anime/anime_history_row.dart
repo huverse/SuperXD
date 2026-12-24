@@ -105,7 +105,7 @@ class AnimeHistoryRow extends StatelessWidget {
       builder: (anchor) => IconButton(
         tooltip: '更多操作',
         onPressed: onTap == null ? null : () => _menu(anchor),
-        icon: const RotatedBox(quarterTurns: 3, child: CampusIcon(CampusIcons.manage, size: 20)),
+        icon: const CampusIcon(CampusIcons.manage, size: 20),
       ),
     );
   }

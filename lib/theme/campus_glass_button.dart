@@ -207,6 +207,7 @@ class CampusGlassCircleButton extends StatelessWidget {
           shape: const CircleBorder(),
           fixedSize: Size.square(size),
           minimumSize: Size.square(size),
+          iconSize: size >= 50 ? 24 : 20,
           padding: EdgeInsets.zero,
           backgroundBuilder: (context, states, child) => CampusGlassButtonSurface(
             states: states,

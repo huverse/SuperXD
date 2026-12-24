@@ -187,14 +187,10 @@ class AnimeService extends ChangeNotifier {
   List<({String name, int count})> get followGroups => _followGroups;
   bool _onlyDownloaded = false;
   bool get onlyDownloaded => _onlyDownloaded;
-  AnimePosterDensity _discoverDensity = AnimePosterDensity.grid;
-  AnimePosterDensity get discoverDensity => _discoverDensity;
+  AnimePosterDensity get discoverDensity => AnimePosterDensity.values[settings.readDefault(AnimeDefault.discoverDensity)];
 
-  void setDiscoverDensity(AnimePosterDensity density) {
-    if (_closing != null || _discoverDensity == density) return;
-    _discoverDensity = density;
-    notifyListeners();
-  }
+  Future<bool> setDiscoverDensity(AnimePosterDensity density) =>
+      _run('discover_density', () => _save((s) => s.withDefault(AnimeDefault.discoverDensity, density.index)));
 
   void setOnlyDownloaded(bool value) {
     if (_closing != null || _onlyDownloaded == value) return;
@@ -606,11 +602,14 @@ class AnimeService extends ChangeNotifier {
 
   Future<bool> updateMaintenance(Future<void> Function() task) => _run('update_maintenance', task);
 
-  Future<bool> saveDefault<T extends Object>(AnimeDefault<T> key, T value) =>
-      _run('save_default', () async {
-        await ports.defaults!.saveDefault(key, value);
-        _refreshSettings();
-      });
+  Future<bool> saveDefault<T extends Object>(AnimeDefault<T> key, T value, {bool Function()? canSave}) {
+    final generation = dataGeneration;
+    return _run('save_default', () async {
+      if (generation != dataGeneration || canSave?.call() == false) throw StateError('动漫工作区已切换');
+      await ports.defaults!.saveDefault(key, value);
+      _refreshSettings();
+    });
+  }
 
   void _refreshSettings() {
     if (_workspace case final AnimeSettingsUpdater updater) {
@@ -966,7 +965,6 @@ class AnimeService extends ChangeNotifier {
       _followCounts = Map.unmodifiable(_emptyCounts());
       _followGroups = const [];
       _onlyDownloaded = false;
-      _discoverDensity = AnimePosterDensity.grid;
       for (final shelf in _followShelves.values) {
         shelf.reset();
       }

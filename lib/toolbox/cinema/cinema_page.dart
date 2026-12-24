@@ -13,12 +13,12 @@ import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_module_bar.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
-import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/cinema/cinema_models.dart';
 import 'package:superxd/toolbox/cinema/cinema_rule.dart';
@@ -194,22 +194,19 @@ class _CinemaPageState extends State<CinemaPage> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(
+    appBar: CampusModuleBar(
       title: widget.onSwitchToAnime == null
           ? widget.titleWidget ?? const Text('电影院')
           : CinemaModeTitle(
               mode: CinemaMode.normal,
               onSwitch: _canManage ? _switchToAnime : null,
-              child: widget.titleWidget ?? const Text('电影院'),
+              child: widget.titleWidget,
             ),
-      actions: widget.onClearData == null ? null : [
-        CampusMenuButton(label: '普通模式管理', busy: _clearing, onOpen: _canManage ? _manage : null),
+      actions: [
+        if (widget.onClearData != null)
+          CampusMenuButton(label: '普通模式管理', busy: _clearing, onOpen: _canManage ? _manage : null),
       ],
-      leading: IconButton(
-        tooltip: '返回',
-        onPressed: () => context.canPop() ? context.pop() : Navigator.pop(context),
-        icon: const CampusIcon(CampusIcons.back),
-      ),
+      onBack: () => context.canPop() ? context.pop() : Navigator.pop(context),
     ),
     body: CampusScrollFade(
       child: SafeArea(
@@ -331,10 +328,10 @@ class _CinemaPageState extends State<CinemaPage> {
 
 /// 菜单只切换模式，普通规则、时长券与动漫库都不参与选项判断。
 class CinemaModeTitle extends StatelessWidget {
-  const CinemaModeTitle({super.key, required this.mode, required this.onSwitch, required this.child});
+  const CinemaModeTitle({super.key, required this.mode, required this.onSwitch, this.child});
   final CinemaMode mode;
   final VoidCallback? onSwitch;
-  final Widget child;
+  final Widget? child;
 
   Future<void> _choose(BuildContext context) async {
     final selected = await showCampusMenu<CinemaMode>(
@@ -349,15 +346,14 @@ class CinemaModeTitle extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) => CampusChrome(
-    child: Tooltip(
-      message: '切换模式',
-      child: TextButton.icon(
-        onPressed: onSwitch == null ? null : () => _choose(context),
-        icon: const CampusIcon(CampusIcons.expand, size: 18),
-        iconAlignment: IconAlignment.end,
-        label: MediaQuery.withClampedTextScaling(maxScaleFactor: 1.3, child: child),
-      ),
+  Widget build(BuildContext context) => Tooltip(
+    message: '切换模式',
+    child: CampusModeTitle(
+      label: mode == CinemaMode.anime ? '动漫模式' : '电影院',
+      alternateLabel: mode == CinemaMode.anime ? '电影院' : '动漫模式',
+      compactLabel: mode == CinemaMode.anime ? '动漫' : '影院',
+      onTap: onSwitch == null ? null : () => _choose(context),
+      child: child,
     ),
   );
 }

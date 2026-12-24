@@ -1021,7 +1021,11 @@ class _QueueState extends State<_Queue> with WidgetsBindingObserver {
     if (widget.port == null) {
       return const CampusIllustratedEmpty(icon: CampusIcons.download, title: '当前工作区不支持离线下载');
     }
-    return AnimeSkeleton.episodes(loading: _used == null, child: _used == null ? const SizedBox.shrink() : _list());
+    return AnimeSkeleton.episodes(
+      label: '正在加载下载记录',
+      loading: _used == null,
+      child: _used == null ? const SizedBox.shrink() : _list(),
+    );
   }
 
   Widget _list() {
@@ -1045,15 +1049,10 @@ class _QueueState extends State<_Queue> with WidgetsBindingObserver {
       itemBuilder: (context, index) {
         if (index == 0) return AnimeDownloadUsage(service: widget.service, used: _used!, tasks: _tasks.values);
         if (rows.isEmpty) {
-          return CampusIllustratedEmpty(
+          return const CampusIllustratedEmpty(
             icon: CampusIcons.download,
             title: '还没有离线番剧',
             subtitle: '选好番源后可以把剧集存到本机',
-            action: FilledButton.tonalIcon(
-              onPressed: () => AnimeRoutes.search(context, widget.service),
-              icon: const CampusIcon(CampusIcons.search),
-              label: const Text('去找番'),
-            ),
           );
         }
         final row = rows[index - 1];

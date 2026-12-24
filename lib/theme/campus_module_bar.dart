@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import 'package:superxd/theme/campus_glass_surface.dart';
@@ -108,20 +110,17 @@ class CampusModuleBar extends StatelessWidget implements PreferredSizeWidget {
                     if (incognito)
                       CampusGlassPresence.content(
                         visible: visible,
-                        child: Semantics(
-                          label: '无痕模式已开启',
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: CampusPalette.of(context).attentionText,
-                              shape: BoxShape.circle,
-                            ),
-                            child: const SizedBox.square(dimension: CampusGap.small),
-                          ),
+                        child: CampusIcon(
+                          CampusIcons.hatGlasses,
+                          size: 18,
+                          color: CampusPalette.of(context).attentionText,
+                          semanticLabel: '无痕模式已开启',
                         ),
                       ),
                   ],
                 ),
               ),
+              // [人工决策-2026-12-24 21:14:28] 顶栏保留 48 的触区，44 的圆钮与胶囊在其中居中。
               if (actions.isNotEmpty)
                 CampusGlassPresence(
                   visible: visible,
@@ -134,7 +133,7 @@ class CampusModuleBar extends StatelessWidget implements PreferredSizeWidget {
                             minWidth: kMinInteractiveDimension,
                             minHeight: kMinInteractiveDimension,
                           ),
-                          child: action,
+                          child: Center(widthFactor: 1, heightFactor: 1, child: action),
                         ),
                     ],
                   ),
@@ -202,51 +201,72 @@ class _SearchFieldState extends State<_SearchField> {
   }
 }
 
-/// 以顶栏扣除无痕点、操作区和胶囊内边距后的实际余宽决定标题。
+/// 以顶栏扣除无痕图标、操作区和胶囊内边距后的实际余宽决定标题。
 class CampusModeTitle extends StatelessWidget {
-  const CampusModeTitle({super.key, required this.label, required this.compactLabel, required this.onTap});
+  const CampusModeTitle({
+    super.key,
+    required this.label,
+    required this.compactLabel,
+    required this.onTap,
+    this.alternateLabel,
+    this.child,
+  });
 
   final String label;
   final String compactLabel;
-  final VoidCallback onTap;
+  final String? alternateLabel;
+  final VoidCallback? onTap;
+  final Widget? child;
 
   @override
   Widget build(BuildContext context) {
-    final style = Theme.of(context).textTheme.titleLarge;
-    return CampusChrome(
-      child: FilledButton(
-        onPressed: onTap,
-        style: FilledButton.styleFrom(
-          minimumSize: const Size(kMinInteractiveDimension, 44),
-          padding: EdgeInsets.zero,
-          visualDensity: VisualDensity.standard,
-        ),
-        child: Semantics(
-          label: '$label，切换',
-          excludeSemantics: true,
-          child: LayoutBuilder(
-            builder: (context, box) {
-              const arrow = 16.0;
-              const spacing = CampusGap.tight;
-              final available = box.maxWidth - arrow - spacing;
-              final full = campusTextWidth(context, label, style: style) <= available - CampusGap.medium * 2;
-              final display = full ? label : compactLabel;
-              final spare = available - campusTextWidth(context, display, style: style).ceil();
-              final padding = (spare / 2).clamp(0.0, CampusGap.medium);
-              return Padding(
-                padding: EdgeInsets.symmetric(horizontal: padding),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  spacing: spacing,
-                  children: [
-                    Flexible(
-                      child: Text(display, style: style, maxLines: 1, overflow: TextOverflow.ellipsis),
-                    ),
-                    const CampusIcon(CampusIcons.expand, size: arrow),
-                  ],
-                ),
-              );
-            },
+    final text = Theme.of(context).textTheme;
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.3,
+      child: CampusChrome(
+        child: FilledButton(
+          onPressed: onTap,
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(kMinInteractiveDimension, 44),
+            padding: EdgeInsets.zero,
+            visualDensity: VisualDensity.standard,
+            tapTargetSize: MaterialTapTargetSize.padded,
+          ),
+          child: Semantics(
+            label: '$label，切换',
+            excludeSemantics: true,
+            child: LayoutBuilder(
+              builder: (context, box) {
+                const arrow = 18.0;
+                const spacing = CampusGap.tight;
+                final available = box.maxWidth - arrow - spacing;
+                // 小屏同时显示三个操作和无痕图标时，优先保留短标题的完整字形。
+                final compactWidth = campusTextWidth(context, compactLabel, style: text.titleLarge).ceilToDouble();
+                final style = compactWidth <= available ? text.titleLarge : text.titleMedium;
+                // 两种模式按较长的名称留出同样宽度，切换时胶囊外缘保持不动。
+                final labelWidth = math
+                    .max(
+                      campusTextWidth(context, label, style: style),
+                      alternateLabel == null ? 0.0 : campusTextWidth(context, alternateLabel!, style: style),
+                    )
+                    .ceilToDouble();
+                final full = labelWidth <= available - CampusGap.medium * 2;
+                final display = full ? label : compactLabel;
+                return SizedBox(
+                  width: (full ? labelWidth : compactWidth) + CampusGap.medium * 2 + arrow + spacing,
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    spacing: spacing,
+                    children: [
+                      Flexible(
+                        child: child ?? Text(display, style: style, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      ),
+                      const CampusIcon(CampusIcons.expand, size: arrow),
+                    ],
+                  ),
+                );
+              },
+            ),
           ),
         ),
       ),

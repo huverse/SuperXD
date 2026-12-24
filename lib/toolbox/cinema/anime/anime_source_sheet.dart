@@ -6,6 +6,7 @@ import 'package:superxd/domain/anime_kazumi_rule.dart';
 import 'package:superxd/domain/anime_models.dart' show AnimeEpisode, AnimeSubject;
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -819,32 +820,17 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       itemBuilder: (context, index) {
         if (index == 0) return _summary();
         if (index > length) {
+          final search = TextButton.icon(
+            icon: const CampusIcon(CampusIcons.search),
+            label: const Text('换个名字搜'),
+            onPressed: _edit,
+          );
+          if (allFailed) {
+            return CampusActivityEmpty(icon: CampusIcons.search, title: '所有番源都没有搜到', action: search);
+          }
           return Padding(
             padding: const EdgeInsets.only(top: CampusGap.medium),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (allFailed) const Text('所有番源都没有搜到'),
-                Wrap(
-                  spacing: CampusGap.small,
-                  runSpacing: CampusGap.tight,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    TextButton.icon(
-                      icon: const CampusIcon(CampusIcons.search),
-                      label: const Text('换个名字搜'),
-                      onPressed: _edit,
-                    ),
-                    if (allFailed)
-                      TextButton.icon(
-                        icon: const CampusIcon(CampusIcons.toolbox),
-                        label: const Text('管理番源'),
-                        onPressed: _manage,
-                      ),
-                  ],
-                ),
-              ],
-            ),
+            child: Center(child: search),
           );
         }
         final i = index - 1;
@@ -892,24 +878,22 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
 
   Widget _offlineList(List<AnimeDownloadItem> tasks) {
     final ports = widget.service.ports;
+    final search = ports.sources != null && ports.extensions != null && ports.detail?.browseAllowed != false
+        ? FilledButton.icon(
+            onPressed: () => _load(explicit: true),
+            icon: const CampusIcon(CampusIcons.search),
+            label: const Text('联网搜源'),
+          )
+        : null;
+    if (tasks.isEmpty) {
+      return CampusActivityEmpty(icon: CampusIcons.cloudOff, title: '动漫浏览未联网', subtitle: '还没有下载这部番', action: search);
+    }
     return ListView.builder(
       padding: const EdgeInsets.symmetric(vertical: CampusGap.large),
       itemCount: 1 + tasks.length,
       itemBuilder: (context, index) {
         if (index == 0) {
-          return Column(
-            spacing: CampusGap.small,
-            children: [
-              const Text('动漫浏览未联网'),
-              if (tasks.isEmpty) const Text('还没有下载这部番'),
-              if (ports.sources != null && ports.extensions != null && ports.detail?.browseAllowed != false)
-                FilledButton.icon(
-                  onPressed: () => _load(explicit: true),
-                  icon: const CampusIcon(CampusIcons.search),
-                  label: const Text('联网搜源'),
-                ),
-            ],
-          );
+          return Column(spacing: CampusGap.small, children: [const Text('动漫浏览未联网'), ?search]);
         }
         final item = tasks[index - 1];
         return CampusSurface(
@@ -932,13 +916,13 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
   }
 
   Widget _body() {
-    if (_loading) return AnimeSkeleton.rows();
+    if (_loading) return AnimeSkeleton.rows(label: '正在加载番源');
     if (_error case final message?) {
       return widget.service.ports.sources != null && widget.service.ports.extensions != null
           ? SingleChildScrollView(
               child: CampusLoadError(message: message, onRetry: _load),
             )
-          : Center(child: Text(message));
+          : CampusActivityEmpty(icon: CampusIcons.toolbox, title: message);
     }
     if (_offline case final entries?) return _offlineList(entries);
     if (_sources.isEmpty) {
@@ -988,8 +972,15 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
             child: Column(
               children: [
                 Row(
+                  spacing: CampusGap.tight,
                   children: [
-                    if (second) IconButton(tooltip: '返回匹配', onPressed: _back, icon: const CampusIcon(CampusIcons.back)),
+                    if (second)
+                      CampusGlassCircleButton(
+                        size: 44,
+                        label: '返回匹配',
+                        onPressed: _back,
+                        icon: const CampusIcon(CampusIcons.back),
+                      ),
                     Expanded(
                       child: Text(
                         _selection?.match.name ?? '选择番源',
@@ -999,12 +990,18 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
                       ),
                     ),
                     if (!second && _sources.isNotEmpty && _offline == null)
-                      IconButton(tooltip: '改词重搜', onPressed: _edit, icon: const CampusIcon(CampusIcons.search)),
+                      CampusGlassCircleButton(
+                        size: 44,
+                        label: '改词重搜',
+                        onPressed: _edit,
+                        icon: const CampusIcon(CampusIcons.search),
+                      ),
                     if (!second && widget.service.ports.extensions != null)
                       CampusMenuButton(label: '番源操作', onOpen: _menu)
                     else
-                      IconButton(
-                        tooltip: '关闭选源',
+                      CampusGlassCircleButton(
+                        size: 44,
+                        label: '关闭选源',
                         onPressed: () => Navigator.pop(context),
                         icon: const CampusIcon(CampusIcons.close),
                       ),
@@ -1133,6 +1130,90 @@ class _SourceCard extends StatelessWidget {
       AnimeSourceStatus.cancelled => true,
       _ => false,
     };
+    final cooling = row.cooling;
+    final heading = Semantics(
+      button: available,
+      expanded: available ? selected : null,
+      child: InkWell(
+        onTap: available ? onSelect : null,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 72),
+          padding: const EdgeInsets.symmetric(vertical: CampusGap.small),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: CampusGap.tight,
+            children: [
+              Row(
+                spacing: CampusGap.tight,
+                children: [
+                  if (item.pinned) CampusIcon(CampusIcons.pin, size: 16, color: palette.onSurfaceVariant),
+                  Flexible(child: Text(item.name, style: text.titleMedium)),
+                  if (available)
+                    CampusIcon(selected ? CampusIcons.collapse : CampusIcons.expand, size: 20, color: palette.primary),
+                ],
+              ),
+              Wrap(
+                spacing: CampusGap.small,
+                runSpacing: CampusGap.tight,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (status == null)
+                    const CampusLoader(size: 24)
+                  else
+                    Tooltip(
+                      message: available ? '本次搜索用时，含排队' : row.hit!.label,
+                      child: AnimeSourceStateBadge(state: status, rttMs: available ? row.elapsedMs : null),
+                    ),
+                  if (available) Text('${row.matches.length} 项匹配', style: secondary),
+                  if (recommended) Text('推荐', style: secondary),
+                  if (cooling) Text('${formatCampusClock(row.hit!.retryAt!, seconds: true)} 后重试', style: secondary),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    final actions = Wrap(
+      alignment: WrapAlignment.end,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      runSpacing: CampusGap.tight,
+      children: [
+        if (!cooling && (verify || retry))
+          TextButton.icon(
+            onPressed: row.verifying
+                ? null
+                : verify
+                ? onVerify
+                : onRetry,
+            icon: row.verifying
+                ? const CampusLoader(size: 16)
+                : CampusIcon(verify ? CampusIcons.shieldAlert : CampusIcons.sync, size: 16),
+            label: Text(
+              row.verifying
+                  ? '验证中'
+                  : verify
+                  ? '验证'
+                  : '重试',
+            ),
+          ),
+        if (item.canProbe)
+          IconButton(
+            tooltip: row.probe == null ? '为${item.name}测速' : '停止测速',
+            onPressed: onProbe,
+            icon: row.probe == null
+                ? const CampusIcon(CampusIcons.speed, size: 20)
+                : const CampusProgressRing(size: 24, child: CampusIcon(CampusIcons.stop, size: 16)),
+          ),
+        IconButton(
+          tooltip: '为${item.name}改词重搜',
+          onPressed: status == null || cooling ? null : onEdit,
+          icon: const CampusIcon(CampusIcons.edit, size: 20),
+        ),
+      ],
+    );
     return Padding(
       padding: const EdgeInsets.only(top: CampusGap.medium),
       child: CampusCardRow(
@@ -1141,87 +1222,25 @@ class _SourceCard extends StatelessWidget {
         child: Material(
           color: campusSurfaceFill(context),
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(CampusGap.medium, CampusGap.tight, CampusGap.medium, CampusGap.small),
+            padding: const EdgeInsetsDirectional.only(start: CampusGap.medium, end: CampusGap.tight),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Semantics(
-                        button: available,
-                        expanded: available ? selected : null,
-                        child: InkWell(
-                          onTap: available ? onSelect : null,
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(minHeight: 48),
-                            child: Row(
-                              spacing: CampusGap.tight,
-                              children: [
-                                if (item.pinned) CampusIcon(CampusIcons.pin, size: 16, color: palette.onSurfaceVariant),
-                                Expanded(child: Text(item.name, style: text.titleMedium)),
-                                if (available)
-                                  CampusIcon(
-                                    selected ? CampusIcons.collapse : CampusIcons.expand,
-                                    size: 20,
-                                    color: palette.primary,
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
+                LayoutBuilder(
+                  builder: (context, constraints) => Row(
+                    children: [
+                      Expanded(child: heading),
+                      // 验证或重试挤不下时单独换行，左侧仍留出番源名和状态的空间。
+                      ConstrainedBox(
+                        constraints: BoxConstraints(maxWidth: constraints.maxWidth * .55),
+                        child: actions,
                       ),
-                    ),
-                    if (item.canProbe)
-                      IconButton(
-                        tooltip: row.probe == null ? '为${item.name}测速' : '停止测速',
-                        onPressed: onProbe,
-                        icon: row.probe == null
-                            ? const CampusIcon(CampusIcons.speed, size: 20)
-                            : const CampusProgressRing(size: 24, child: CampusIcon(CampusIcons.stop, size: 16)),
-                      ),
-                    IconButton(
-                      tooltip: '为${item.name}改词重搜',
-                      onPressed: status == null || row.cooling ? null : onEdit,
-                      icon: const CampusIcon(CampusIcons.edit, size: 20),
-                    ),
-                  ],
-                ),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 48),
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Wrap(
-                      spacing: CampusGap.small,
-                      runSpacing: CampusGap.tight,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        if (status == null)
-                          const CampusLoader(size: 24)
-                        else
-                          Tooltip(
-                            message: available ? '本次搜索用时，含排队' : row.hit!.label,
-                            child: AnimeSourceStateBadge(state: status, rttMs: available ? row.elapsedMs : null),
-                          ),
-                        if (available) Text('${row.matches.length} 项匹配', style: secondary),
-                        if (recommended) Text('推荐', style: secondary),
-                        if (row.cooling)
-                          Text('${formatCampusClock(row.hit!.retryAt!, seconds: true)} 后重试', style: secondary)
-                        else if (verify || retry)
-                          TextButton.icon(
-                            onPressed: row.verifying ? null : verify ? onVerify : onRetry,
-                            icon: row.verifying
-                                ? const CampusLoader(size: 16)
-                                : CampusIcon(verify ? CampusIcons.shieldAlert : CampusIcons.sync, size: 16),
-                            label: Text(row.verifying ? '验证中' : verify ? '验证' : '重试'),
-                          ),
-                      ],
-                    ),
+                    ],
                   ),
                 ),
                 for (final result in row.routes)
                   Padding(
-                    padding: const EdgeInsets.only(top: CampusGap.small),
+                    padding: const EdgeInsetsDirectional.only(end: CampusGap.small, bottom: CampusGap.small),
                     child: Row(
                       spacing: CampusGap.small,
                       children: [

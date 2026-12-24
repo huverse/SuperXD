@@ -715,6 +715,16 @@ final class AnimeSearchHistoryItem {
 /// 播放器和离线队列的附加偏好。基础项仍使用工作区已有的 AnimeSettings。
 /// 显式区分参数类型，避免误把倍速当作整数或将开关作为数值写回。
 enum AnimeDefault<T extends Object> {
+  // [人工决策-2026-12-24 21:21:00] 推荐密度与播放、画面、手势和弹幕选项写入动漫偏好，独立于普通影院。
+  discoverDensity<int>(0),
+  // -1 表示沿用平台默认内核。其他索引与画面、超分档位均按已发布顺序追加。
+  playbackEngine<int>(-1),
+  videoFit<int>(0),
+  shaderPreset<int>(0),
+  systemSuperResolution<bool>(false),
+  holdSpeed<double>(2),
+  doubleTapPlayback<bool>(true),
+  volumeOnLeft<bool>(false),
   playbackSpeed<double>(1),
   autoNext<bool>(true),
   episodeConcurrency<int>(2),
@@ -741,6 +751,8 @@ enum AnimeDefault<T extends Object> {
   chConvert<int>(0),
   pauseOnEdit<bool>(true);
 
+  static const holdSpeeds = [0.0, 1.5, 2.0, 3.0];
+
   const AnimeDefault(this.initial);
   final T initial;
 
@@ -750,7 +762,12 @@ enum AnimeDefault<T extends Object> {
     if (value is! T) return null;
     if (value is bool) return value;
     if (value is! num || !value.isFinite) return null;
+    if (this == holdSpeed) return holdSpeeds.contains(value) ? value : null;
     final (min, max) = switch (this) {
+      discoverDensity => (0, 2),
+      playbackEngine => (-1, 1),
+      videoFit => (0, 4),
+      shaderPreset => (0, 3),
       playbackSpeed => (.5, 3),
       episodeConcurrency => (1, 5),
       segmentConcurrency => (1, 8),

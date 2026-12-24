@@ -7,6 +7,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/app_anime_binding.dart';
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
@@ -127,6 +128,11 @@ void main() {
     final defaults = bindAnimeGatewayUi(workspace).defaults!;
     final samples = <AnimeDefault<Object>, Object>{
       for (final key in AnimeDefault.values.whereType<AnimeDefault<bool>>()) key: !key.initial,
+      AnimeDefault.discoverDensity: 2,
+      AnimeDefault.playbackEngine: 1,
+      AnimeDefault.videoFit: 4,
+      AnimeDefault.shaderPreset: 3,
+      AnimeDefault.holdSpeed: 1.5,
       AnimeDefault.playbackSpeed: 1.5,
       AnimeDefault.episodeConcurrency: 4,
       AnimeDefault.segmentConcurrency: 6,
@@ -153,6 +159,25 @@ void main() {
       expect(restored.currentDefault(key), value, reason: key.name);
     }
     expect((reopened.downloads.episodeConcurrency, reopened.downloads.segmentConcurrency), (4, 6));
+  });
+
+  test('硬件偏好不进入同步快照，恢复其他设备的偏好时保留本机内核和超分', () async {
+    final workspace = await open();
+    await workspace.updateSettings((s) => s
+        .withDefault(AnimeDefault.playbackEngine, 1)
+        .withDefault(AnimeDefault.shaderPreset, 3)
+        .withDefault(AnimeDefault.systemSuperResolution, true)
+        .copyWith(followSort: AnimeFollowSort.rating));
+    final state = await workspace.readSyncState();
+    expect(state.snapshot.preferences.map((item) => item.name), ['followSort']);
+    await workspace.commitSyncState(state, AnimeSyncSnapshot(preferences: [
+      AnimeSyncPreference(name: 'followSort', value: 'title', updatedAt: DateTime.utc(2026)),
+    ]));
+    final restored = await workspace.loadSettings();
+    expect(restored.followSort, AnimeFollowSort.title);
+    expect(restored.readDefault(AnimeDefault.playbackEngine), 1);
+    expect(restored.readDefault(AnimeDefault.shaderPreset), 3);
+    expect(restored.readDefault(AnimeDefault.systemSuperResolution), isTrue);
   });
 
   test('设置页交替保存基础项和高级项不丢值，清空后另一入口也恢复初始值', () async {
@@ -188,6 +213,18 @@ void main() {
     expect((await other.loadSettings()).incognito, isFalse);
   });
 
+  test('清除前排队的偏好不能带入重建后的工作区', () async {
+    final workspace = await open();
+    final service = AnimeService(workspace: workspace, bindUi: bindAnimeGatewayUi);
+    addTearDown(service.close);
+    expect(await service.load(), isTrue);
+    final clearing = service.clearAll();
+    final stale = service.saveDefault(AnimeDefault.videoFit, 4);
+    expect(await clearing, isTrue);
+    expect(await stale, isFalse);
+    expect(service.ports.defaults!.currentDefault(AnimeDefault.videoFit), 0);
+  });
+
   test('两个入口同时保存不同偏好互不覆盖，无效并发值不写入也不影响调度', () async {
     final workspace = await open();
     final one = bindAnimeGatewayUi(workspace).defaults!;
@@ -213,6 +250,12 @@ void main() {
       'defaults': {
         'playbackSpeed': 2,
         'bottom': true,
+        'discoverDensity': 3,
+        'playbackEngine': 2,
+        'videoFit': 5,
+        'shaderPreset': -1,
+        'holdSpeed': 1.25,
+        'systemSuperResolution': 1,
         'episodeConcurrency': 0,
         'segmentConcurrency': 3.5,
         'offsetSec': '1',

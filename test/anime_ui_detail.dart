@@ -328,6 +328,44 @@ void main() => detailTests();
 void detailTests() {
   detailFollowTests();
 
+  testWidgets('392dp 详情滑到相邻页前立即显示裁剪骨架，未选中不请求分集', (tester) async {
+    final workspace = _Workspace()..catalog = [];
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.dispose);
+    await animePump(tester, AnimeDetailPage(service: service, subject: _title(2)), width: 392);
+    final pages = tester.widget<AnimeDetailTabs>(find.byType(AnimeDetailTabs)).controller;
+    pages.jumpTo(180);
+    await tester.pump();
+    final overview = find.byKey(const ValueKey(('bgm:2', 0)));
+    final preview = find.byKey(const ValueKey(('bgm:2', 1)));
+    for (final page in [overview, preview]) {
+      expect(tester.widget<ClipRect>(page).clipBehavior, Clip.hardEdge);
+      expect(tester.getSize(page).width, 392);
+    }
+    expect(tester.getRect(overview).right, tester.getRect(preview).left);
+    final skeleton = find.descendant(of: preview, matching: find.byType(CampusSkeletonBox));
+    expect(tester.getRect(skeleton.first).left, lessThan(392));
+    expect(workspace.episodeRequests, isEmpty);
+    pages.jumpToPage(1);
+    await tester.pumpAndSettle();
+    expect(workspace.episodeRequests, [0]);
+    expect(skeleton, findsNothing);
+    expect(find.descendant(of: preview, matching: find.byType(CampusActivityEmpty)), findsOneWidget);
+    expect(find.text('暂无分集'), findsOneWidget);
+  });
+
+  testWidgets('详情分享只保留顶栏入口，关联作品为空显示统一插画', (tester) async {
+    final workspace = await _pump(tester);
+    workspace.graph = const AnimeSeries(watchOrder: [], books: [], truncated: false);
+    await _tap(tester, '关联');
+    expect(find.descendant(of: find.byType(CampusActivityEmpty), matching: find.text('暂无关联作品')), findsOneWidget);
+    expect(find.byTooltip('分享番剧'), findsOneWidget);
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    expect(find.text('复制番名'), findsOneWidget);
+    expect(find.text('分享'), findsNothing);
+  });
+
   test('第二批取消时保留取消分类并刷新第一批已写入的占位资料', () async {
     final workspace = _RestoredWorkspace();
     final service = AnimeService(workspace: workspace);

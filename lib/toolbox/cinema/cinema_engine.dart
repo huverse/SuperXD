@@ -50,6 +50,10 @@ CinemaEngineKind get cinemaDefaultEngine => defaultTargetPlatform == TargetPlatf
 // 本机记下的选择（CinemaService.enginePreference）→ 内核；没记过、认不出或当前平台不支持时用默认。
 CinemaEngineKind cinemaEngineOf(String? saved) => cinemaAvailableEngines.where((kind) => kind.name == saved).firstOrNull ?? cinemaDefaultEngine;
 
+// 动漫与普通影院独立保存。未选过和设备不支持的内核均遵循平台默认值。
+CinemaEngineKind animePlaybackEngine(int saved) =>
+    saved >= 0 && saved < CinemaEngineKind.values.length ? cinemaEngineOf(CinemaEngineKind.values[saved].name) : cinemaDefaultEngine;
+
 // 测试用：换掉真的内核（真的要 libmpv 或系统播放器的原生实现），同 Flutter 的 debugDefaultTargetPlatformOverride。
 @visibleForTesting
 CinemaEngine Function(CinemaEngineKind kind)? debugCinemaEngineFactory;

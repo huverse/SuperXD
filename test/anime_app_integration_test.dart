@@ -35,6 +35,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_shell_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_port.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_page.dart';
+import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 import 'package:superxd/toolbox/cinema/cinema_service.dart';
 import 'package:superxd/toolbox/cinema/cinema_shell.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
@@ -271,7 +272,11 @@ void main() {
   testWidgets('推荐进详情搜源选集，回环播放后写入历史，推荐和历史均能按原集续播', (tester) async {
     await _withApp(tester, (app) async {
       await app.selectEpisode();
+      final selectedKind = CinemaEngineKind.values.firstWhere((kind) => kind != cinemaDefaultEngine);
+      expect(await tester.resolve(app.service.saveDefault(AnimeDefault.playbackEngine, selectedKind.index)), isTrue);
       final first = await app.play(find.text('第1集'));
+      expect(tester.widget<AnimePlayerPage>(find.byType(AnimePlayerPage)).initialEngine, selectedKind);
+      expect(first.kind, selectedKind);
       final lease = first.currentUri!;
       final response = await tester.resolve(_readMedia(lease));
       expect(response.statusCode, 200);
@@ -571,7 +576,7 @@ void main() {
       await tester.see(find.text('合成新番'));
       await app.tab('更多');
       await tester.tapWhenReady(find.byTooltip('设置'));
-      await tester.tapWhenReady(find.text('隐私与高级'));
+      await tester.tapWhenReady(find.text('隐私与数据'));
       await tester.tapWhenReady(find.text('清除全部动漫数据'));
       await tester.tapWhenReady(find.text('确认清除'));
       await tester.see(find.text('已清除动漫数据'));

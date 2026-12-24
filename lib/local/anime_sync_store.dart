@@ -22,6 +22,7 @@ final class AnimeSyncState {
   final Set<String> skippedFollows;
 }
 
+// [人工决策-2026-12-24 21:09:45] 内核与超分仅存本机。defaults 整组不进快照，恢复也只替换下列字段。
 const _portableSettings = {
   'followLayout',
   'followSort',
@@ -273,14 +274,16 @@ Future<void> _restoreSnapshot(Transaction tx, AnimeSyncState previous, AnimeSync
   final values = AnimeSettings.fromJson({
     ...settings,
     for (final name in _portableSettings) name: defaults[name],
-    for (final preference in snapshot.preferences) preference.name: preference.value,
+    for (final preference in snapshot.preferences)
+      if (_portableSettings.contains(preference.name)) preference.name: preference.value,
   });
   await tx.insert('anime_setting', {
     'id': 1,
     'data': jsonEncode({
       ...values.toJson(),
       'syncTimes': {
-        for (final preference in snapshot.preferences) preference.name: preference.updatedAt.toIso8601String(),
+        for (final preference in snapshot.preferences)
+          if (_portableSettings.contains(preference.name)) preference.name: preference.updatedAt.toIso8601String(),
       },
     }),
   }, conflictAlgorithm: ConflictAlgorithm.replace);
