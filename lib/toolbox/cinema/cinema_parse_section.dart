@@ -20,7 +20,8 @@ import 'package:superxd/toolbox/cinema/cinema_service.dart';
 import 'package:superxd/toolbox/toolbox_url.dart';
 
 // 电影院的「解析」一段（登记在 toolbox_catalog.dart 的电影院 children，id cinema.parse，在功能开关 cinemaParseFlag 后面，
-// 人工决策见 domain/feature_flags.dart）：视频网站播放页地址 → 云解析 → 播放；第一次解析前征得同意（地址会发给第三方解析服务）。
+// 人工决策见 domain/feature_flags.dart）：视频网站播放页地址 → 云解析 → 播放。
+// [人工决策-2026-12-24 17:20:00] 点「解析并播放」直接使用规则包里的云解析，媒体直链仍跳过云解析。
 class CinemaParseSection extends StatefulWidget {
   const CinemaParseSection({super.key});
   static const sectionId = 'cinema.parse';
@@ -59,17 +60,6 @@ class _CinemaParseSectionState extends State<CinemaParseSection> {
     setState(() => _message = null);
     _setParsing(true);
     try {
-      if (parser != null && !cinemaMediaUrl(target.toString()) && !await _service.parserConsented(parser)) {
-        if (!mounted) return;
-        final agreed = await showCampusConfirm(
-          context,
-          title: '使用云解析',
-          message: '播放页地址会发给${parser.name}（${parser.host}），画面来自第三方，版权归原权利人。',
-          action: '同意并解析',
-        );
-        if (!agreed) return;
-        await _service.grantParser(parser);
-      }
       final parsed = parser == null ? CinemaParsed(title: target.pathSegments.lastOrNull ?? '直链', type: 'direct', url: target.toString(), direct: true) : await _service.cloud.parse(parser, target.toString());
       if (!mounted) return;
       await Navigator.push<void>(context, CampusPageRoute(builder: (_) => CinemaPlayerPage.parsed(service: _service, displayOrientation: _displayOrientation, parser: parser, target: target.toString(), parsed: parsed)));

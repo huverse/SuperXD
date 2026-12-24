@@ -974,10 +974,7 @@ void main() {
         service.coordinator.close();
         await tester.runAsync(fixture.close);
       });
-      await tester.runAsync(() async {
-        await fixture.store.grantConsent(parser.source.id, parser.source.consentVersion);
-        await fixture.shortVideo.store.setPreference('history_enabled', 'false');
-      });
+      await tester.runAsync(() => fixture.shortVideo.store.setPreference('history_enabled', 'false'));
 
       final nav = GlobalKey<NavigatorState>();
       final pushed = <String?>[];
@@ -1079,8 +1076,8 @@ void main() {
     await runScenario(respondWhileCovered: true);
   });
 
-  testWidgets('ShortVideoPage 自有授权弹窗同意后可正常完成解析，但同意后在网络等待期被覆盖仍作废', (tester) async {
-    Future<List<String?>> runConsentFlow({required bool coverAfterConsent}) async {
+  testWidgets('ShortVideoPage 首次打开分享直接解析，网络等待期被覆盖仍作废', (tester) async {
+    Future<List<String?>> runSharedVideo({required bool coverDuringParse}) async {
       final fixture = ToolboxFixture();
       await tester.runAsync(fixture.initialize);
       final parser = _GatedVideoParser();
@@ -1119,26 +1116,21 @@ void main() {
             builder: (_) => ShortVideoPage(
               runtime: runtime,
               initialInput: 'https://example.com/work',
+              autoParse: true,
             ),
           ),
         ),
       );
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.text('解析'));
-      for (var i = 0; i < 30 && find.text('同意并解析').evaluate().isEmpty; i++) {
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
-        await tester.pump(const Duration(milliseconds: 40));
-      }
-      expect(find.text('同意并解析'), findsOneWidget);
-      await tester.tap(find.text('同意并解析'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
       for (var i = 0; i < 40 && parser.calls == 0; i++) {
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
         await tester.pump(const Duration(milliseconds: 40));
       }
-      expect(parser.calls, 1, reason: '同意自有第三方授权弹窗后应沿同一代次继续发出解析请求');
+      expect(find.text('同意并解析'), findsNothing);
+      expect(parser.calls, 1, reason: '无需再次点按即可解析分享链接');
 
-      if (coverAfterConsent) {
+      if (coverDuringParse) {
         unawaited(
           nav.currentState!.push(
             CampusPageRoute<void>(
@@ -1169,10 +1161,10 @@ void main() {
       return result;
     }
 
-    final normalRoutes = await runConsentFlow(coverAfterConsent: false);
+    final normalRoutes = await runSharedVideo(coverDuringParse: false);
     expect(normalRoutes, contains('MediaResultPage'));
 
-    final coveredRoutes = await runConsentFlow(coverAfterConsent: true);
+    final coveredRoutes = await runSharedVideo(coverDuringParse: true);
     expect(coveredRoutes, isNot(contains('MediaResultPage')));
   });
 

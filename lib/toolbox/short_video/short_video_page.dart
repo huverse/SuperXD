@@ -24,7 +24,6 @@ import 'package:superxd/toolbox/short_video/short_video_controller.dart';
 import 'package:superxd/toolbox/short_video/short_video_service.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
-import 'package:superxd/toolbox/toolbox_url.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 
@@ -39,7 +38,7 @@ class ShortVideoPage extends StatefulWidget {
   final ToolboxRuntime runtime;
   final String initialInput;
   final String? initialSource;
-  // 打开好友分享的作品时直接开始解析；首次使用来源仍先征得同意，好友的同意不代替本人。
+  // 打开好友分享的作品时按本机解析设置直接开始解析。
   final bool autoParse;
   @override
   State<ShortVideoPage> createState() => _ShortVideoPageState();
@@ -56,14 +55,10 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
   Object? _initError;
   Completer<void>? _userDemand;
   bool _waitingReady = false;
-  int? _promptingToken;
-  int? _ownedPromptToken;
   int _actionGeneration = 0;
   int _inputVersion = 0;
   String? _message;
   List<Map<String, Object?>> _recent = const [];
-
-  bool get _prompting => _promptingToken != null;
 
   bool get _isRouteExiting {
     final route = _route;
@@ -94,17 +89,11 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
 
   void _invalidatePendingActions({bool fromDependencies = false}) {
     _actionGeneration++;
-    _ownedPromptToken = null;
-    final hadPendingUi = _waitingReady || _promptingToken != null;
-    if (hadPendingUi) {
+    if (_waitingReady) {
       if (mounted && !fromDependencies) {
-        setState(() {
-          _waitingReady = false;
-          _promptingToken = null;
-        });
+        setState(() => _waitingReady = false);
       } else {
         _waitingReady = false;
-        _promptingToken = null;
       }
     }
     if (_controller?.busy ?? false) {
@@ -131,18 +120,7 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
     }
     final isCovered = !(_route?.isCurrent ?? true);
     if (_isRouteExiting || isCovered) {
-      // 仅允许非 iOS 平台本动作自己拉起的第三方授权确认弹窗暂时覆盖当前页；
-      // 只要本页已开始退场、失活或被无关路由覆盖，一律立刻作废在途动作并取消未完成的解析请求。
-      final coveredByOwnedPrompt =
-          defaultTargetPlatform != TargetPlatform.iOS &&
-          !_isRouteExiting &&
-          _ownedPromptToken != null &&
-          _ownedPromptToken == _actionGeneration &&
-          mounted &&
-          !(_route?.navigator?.userGestureInProgress ?? false);
-      if (!coveredByOwnedPrompt) {
-        _invalidatePendingActions(fromDependencies: true);
-      }
+      _invalidatePendingActions(fromDependencies: true);
     }
   }
 
@@ -259,61 +237,18 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
     }
   }
 
+  // [人工决策-2026-12-24 17:20:00] 点击解析直接提交给所选来源，页面退场或被覆盖仍取消在途动作。
   Future<void> _parse({bool refresh = false, String? source}) async {
-    if (_prompting || (_controller?.busy ?? false)) return;
+    if (_controller?.busy ?? false) return;
     final token = _beginAction();
-    if (!await _ensureReady(token)) return;
+    if (!await _ensureReady(token) || !_isActionValid(token)) return;
     final controller = _controller!;
     final service = _service!;
-    if (controller.busy || _prompting) return;
+    if (controller.busy) return;
     final version = _inputVersion;
-    setState(() {
-      _promptingToken = token;
-      _message = null;
-    });
+    if (_message != null) setState(() => _message = null);
     try {
-      final uri = shortVideoInput(_input.text);
-      final candidates = controller.coordinator.candidates(
-        source ?? controller.selected,
-        controller.enabled,
-      );
-      final needed = <String>[];
-      for (final provider in candidates) {
-        if (!await service.consents.consent(
-          provider.source.id,
-          provider.source.consentVersion,
-        )) {
-          needed.add(provider.source.id);
-        }
-      }
-      if (!mounted || !_isActionValid(token) || version != _inputVersion) return;
-      if (needed.isNotEmpty) {
-        await waitForCampusRouteSettle(context);
-        if (!mounted || !_isActionValid(token) || version != _inputVersion) return;
-        _ownedPromptToken = token;
-        final bool agreed;
-        try {
-          agreed = await showCampusConfirm(
-            context,
-            title: '第三方解析',
-            message: '作品链接将发送至：\n${needed.map((id) => controller.coordinator.providers[id]!.source.host).join('\n')}\n\n不发送教务信息。仅处理本人或已获授权的作品。',
-            action: '同意并解析',
-          );
-        } finally {
-          if (_ownedPromptToken == token) _ownedPromptToken = null;
-        }
-        if (!mounted || !_isActionValid(token) || !agreed || version != _inputVersion) return;
-        for (final id in needed) {
-          final source = controller.coordinator.providers[id]!.source;
-          await service.consents.grantConsent(id, source.consentVersion);
-          if (!mounted || !_isActionValid(token) || version != _inputVersion) return;
-        }
-      }
-      if (!mounted || !_isActionValid(token) || version != _inputVersion) return;
-      if (_promptingToken == token) {
-        setState(() => _promptingToken = null);
-      }
-      await controller.parse(uri.toString(), refresh: refresh, source: source);
+      await controller.parse(_input.text, refresh: refresh, source: source);
       if (!mounted || !_isActionValid(token) || version != _inputVersion || controller.outcome == null) {
         return;
       }
@@ -336,14 +271,6 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
         '[ShortVideo] action=input errorType=${error.runtimeType}\n$stack',
       );
       if (mounted && _isActionValid(token)) setState(() => _message = '请检查链接后重试');
-    } finally {
-      if (_promptingToken == token) {
-        if (mounted) {
-          setState(() => _promptingToken = null);
-        } else {
-          _promptingToken = null;
-        }
-      }
     }
   }
 
@@ -499,8 +426,6 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
     _route?.animation?.removeStatusListener(_onRouteStatus);
     _route = null;
     _actionGeneration++;
-    _ownedPromptToken = null;
-    _promptingToken = null;
     _waitingReady = false;
     _inputVersion++;
     final demand = _userDemand;
@@ -526,7 +451,7 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
       listenable: controller ?? _idleListenable,
       builder: (context, _) {
         final busy = controller?.busy ?? false;
-        final locked = _prompting || _waitingReady;
+        final locked = _waitingReady;
         return Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 800),
@@ -639,11 +564,11 @@ class _ShortVideoPageState extends State<ShortVideoPage> {
                                   ],
                                 ),
                               ),
-                              if (controller?.attempting case final id?)
+                              if (controller != null && controller.attempting.isNotEmpty)
                                 Padding(
                                   padding: const EdgeInsets.only(top: 12),
                                   child: Text(
-                                    '正在尝试 ${controller!.coordinator.providers[id]!.source.name}',
+                                    '正在尝试 ${controller.attempting.join('、')}',
                                   ),
                                 ),
                               if (_message != null || controller?.error != null)

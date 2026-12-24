@@ -150,9 +150,9 @@ class PangguaiClient {
 
   // 水卡充值档位：用这次扫码给的合作方会话问 apwork（这个商户没给充值地址时为空）。
   Future<List<PangguaiRechargeTier>> rechargeTiers(PangguaiWater water) async {
-    final merchantId = water.merchantId, merchantAreaId = water.merchantAreaId;
-    if (merchantId == null || merchantAreaId == null) return const [];
-    return decodePangguaiRechargeTiers(await _http.partner('/ewash/api/scanLd/getLdRechargeGift.json', {'token': water.session, 'merchantId': merchantId, 'merchantAreaId': merchantAreaId}));
+    final target = water.rechargeTarget;
+    if (target == null) return const [];
+    return decodePangguaiRechargeTiers(await _http.partner('/ewash/api/scanLd/getLdRechargeGift.json', {'token': water.session, 'merchantId': target.merchant, 'merchantAreaId': target.area}));
   }
 
   void close() => _http.close();

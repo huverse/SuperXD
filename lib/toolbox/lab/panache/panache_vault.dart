@@ -1,9 +1,7 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
-import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/toolbox/lab/panache/panache_models.dart';
 
@@ -18,48 +16,34 @@ class PanacheEndpoint {
   final String token;
   final bool custom;
 
-  String get originHeader => origin.hasPort &&
-          !((origin.scheme == 'https' && origin.port == 443) || (origin.scheme == 'http' && origin.port == 80))
-      ? '${origin.scheme}://${origin.host}:${origin.port}'
-      : '${origin.scheme}://${origin.host}';
+  String get originHeader => origin.origin;
 
   Uri resolve(String apiPath) => origin.replace(path: apiPath, query: null, fragment: null);
 }
 
-// 校验并规范化 Panache 服务地址：公网只接受 HTTPS（可带非标准端口，如 8443）；
-// 本机回环 127.0.0.1/localhost 放行 HTTP（供开发调试或 SSH 隧道使用），拒绝内网其他地址、凭据与路径。
+// [人工决策-2026-12-24 17:20:00] 自托管可使用 HTTP 和局域网地址，只接受服务源站。
 Uri parsePanacheOrigin(String raw) {
   final trimmed = raw.trim().replaceFirst(RegExp(r'/+$'), '');
   if (trimmed.isEmpty || trimmed.length > 512) {
     throw const PanacheException(PanacheFailure.invalidParameter, '请填写完整的服务地址');
   }
   final uri = Uri.tryParse(trimmed);
-  if (uri == null || !uri.hasAuthority || uri.host.isEmpty || uri.userInfo.isNotEmpty) {
+  if (uri == null || !uri.hasAuthority || uri.host.isEmpty || uri.userInfo.isNotEmpty ||
+      trimmed.contains(RegExp(r'[\s@\\]'))) {
     throw const PanacheException(PanacheFailure.invalidParameter, '服务地址格式不正确');
   }
   if (uri.path.isNotEmpty || uri.hasQuery || uri.hasFragment) {
     throw const PanacheException(PanacheFailure.invalidParameter, '服务地址只需写到域名或端口，不要带路径');
   }
-  final host = uri.host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
-  final loopback = host == '127.0.0.1' || host == 'localhost';
-  if (loopback) {
-    if (uri.scheme != 'http' && uri.scheme != 'https') {
-      throw const PanacheException(PanacheFailure.invalidParameter, '服务地址须以 https:// 开头');
-    }
-    return uri;
+  if (!uri.isScheme('http') && !uri.isScheme('https')) {
+    throw const PanacheException(PanacheFailure.invalidParameter, '服务地址须以 http:// 或 https:// 开头');
   }
-  if (uri.scheme != 'https') {
-    throw const PanacheException(PanacheFailure.invalidParameter, '远程服务须使用 https:// 地址');
+  try {
+    if (uri.port >= 1 && uri.port <= 65535) return uri;
+  } on FormatException {
+    // 超长数字可能在读取端口时才解析失败。
   }
-  final address = InternetAddress.tryParse(host);
-  if ((address == null && !host.contains('.')) ||
-      host.endsWith('.localhost') ||
-      host.endsWith('.local') ||
-      host.endsWith('.internal') ||
-      (address != null && !campusPublicAddress(address))) {
-    throw const PanacheException(PanacheFailure.invalidParameter, '不支持内网地址');
-  }
-  return uri;
+  throw const PanacheException(PanacheFailure.invalidParameter, '服务端口须在 1 到 65535 之间');
 }
 
 PanacheEndpoint? buildDefaultPanacheEndpoint({

@@ -16,6 +16,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/life_money.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_bath.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_ble.dart';
@@ -323,7 +324,9 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
     }));
   }
 
+  // [人工决策-2026-12-24 17:20:00] 开关水点击即执行。预扣、单价与提醒留在页面，状态同步锁住同帧连点。
   Future<void> _start() async {
+    if (_stage != _Stage.ready || _plan!.blocked != null) return;
     _channelSyncTimer?.cancel();
     _channelSyncTimer = null;
     final pendingChannel = _pendingChannel;
@@ -334,12 +337,9 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
         return (recent: <ZhuliDeviceEntry>[], favorites: <ZhuliDeviceEntry>[]);
       }));
     }
-    final plan = _plan!, device = _device!;
+    final device = _device!;
     if (!device.bluetooth) _dropWarm();
-    if (plan.confirm case final question?) {
-      final agreed = await showCampusConfirm(context, title: '开水', message: question, action: '仍要开');
-      if (!agreed || !mounted) return;
-    }
+    final retry = _error != null;
     final warm = device.bluetooth ? _takeWarm() : null;
     setState(() {
       _stage = _Stage.starting;
@@ -347,7 +347,8 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
       _mates = const [];
     });
     try {
-      final order = await _bath.start(device, warm: warm);
+      Future<ZhuliOrderStart> start() => _bath.start(device, warm: warm);
+      final order = await (retry ? LifeHttpBrake.manualRetry(start) : start());
       if (!mounted) return;
       _balanceAfter = order.balance;
       _running(order.orderId, _now());
@@ -380,22 +381,17 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
   void _switchTo(ZhuliDevice mate) => unawaited(Navigator.of(context).pushReplacement(CampusPageRoute<void>(builder: (_) => ZhuliBathPage(service: widget.service, phone: widget.phone, deviceId: mate.id, link: widget.link, clock: widget.clock, onClose: widget.onClose))));
 
   Future<void> _end() async {
+    if (_stage != _Stage.running) return;
     final device = _device!, orderId = _orderId!;
-    // 蓝牙的弹确认时就在后台连设备，点「关水」时多半已经连好；取消就断开。
-    final warm = device.bluetooth ? _bath.link(device) : null;
-    if (warm != null) unawaited(warm.then<void>((_) {}, onError: (Object _) {}));
-    final agreed = await showCampusConfirm(context, title: '关水', message: device.bluetooth ? '手机放在设备旁，现在关水并结算？' : '现在关水并结算？', action: '关水');
-    if (!agreed || !mounted) {
-      if (warm != null) _release(warm);
-      return;
-    }
+    final retry = _error != null;
     _poll?.cancel();
     setState(() {
       _stage = _Stage.ending;
       _error = null;
     });
     try {
-      final bill = await _bath.end(device, orderId, warm: warm);
+      Future<ZhuliBill> end() => _bath.end(device, orderId);
+      final bill = await (retry ? LifeHttpBrake.manualRetry(end) : end());
       if (mounted) _finished(bill);
     } on ZhuliException catch (error) {
       if (!mounted) return;
@@ -450,7 +446,7 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
             padding: campusScrollPadding(context, const EdgeInsets.all(16)),
             children: [
               if (plan == null)
-                if (_loadError case final error?) CampusLoadError(message: error, onRetry: () => unawaited(_check())) else const CampusLoading(label: '正在查设备', inline: true, network: true, remote: '住理生活')
+                if (_loadError case final error?) CampusLoadError(message: error, onRetry: () => unawaited(LifeHttpBrake.manualRetry(_check))) else const CampusLoading(label: '正在查设备', inline: true, network: true, remote: '住理生活')
               else ...[
                 _deviceCard(context, plan),
                 const SizedBox(height: CampusGap.large),
@@ -558,6 +554,7 @@ class _ZhuliBathPageState extends State<ZhuliBathPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (plan.notice case final notice?) Padding(padding: const EdgeInsets.only(bottom: CampusGap.medium), child: Text(notice, style: secondary)),
               if (bluetooth) Padding(padding: const EdgeInsets.only(bottom: CampusGap.medium), child: Text('手机靠近设备、打开蓝牙', style: secondary)),
               FilledButton(
                 style: campusProminent,

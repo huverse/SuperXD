@@ -119,11 +119,10 @@ class _PanachePageState extends State<PanachePage> {
         _text.text = workspace.draft;
       }
       setState(() => _initializing = false);
-      // 仅在用户已同意授权且服务已配置时，待路由落定后拉取内置字体列表。
-      if (endpoint != null && await _hasConsent()) {
-        if (!mounted) return;
+      // [人工决策-2026-12-24 17:20:00] 进入已配置的工作台就可取字体，正文与附件仍由用户主动提交。
+      if (endpoint != null) {
         await waitForCampusRouteSettle(context);
-        if (mounted) unawaited(_loadFonts(silent: true));
+        if (mounted) unawaited(_loadFonts());
       }
     } catch (error, stack) {
       campusLog('[Panache] action=bootstrap errorType=${error.runtimeType}\n$stack');
@@ -136,32 +135,9 @@ class _PanachePageState extends State<PanachePage> {
     }
   }
 
-  Future<bool> _hasConsent() async =>
-      widget.runtime.store.consent(PanacheService.serviceId, PanacheService.consentVersion);
-
-  Future<bool> _ensureReadyAndConsented() async {
-    final service = _service ?? await widget.runtime.service<PanacheService>(PanacheService.serviceId);
-    _service = service;
-    final endpoint = await service.resolveEndpoint();
-    if (!mounted) return false;
-    setState(() => _endpoint = endpoint);
-    if (endpoint == null) {
-      showCampusToast(context, '请先配置手写服务地址与令牌');
-      await _openServerSettings();
-      return _endpoint != null && await _ensureConsentedOnly(_endpoint!);
-    }
-    return _ensureConsentedOnly(endpoint);
-  }
-
-  Future<bool> _ensureConsentedOnly(PanacheEndpoint endpoint) async {
-    if (await _hasConsent()) return true;
-    if (!mounted) return false;
-    final label = endpoint.custom ? endpoint.originHeader : '开发者自建 Panache 服务';
-    final agreed = await showPanacheConsentSheet(context, serverLabel: label);
-    if (!agreed || !mounted) return false;
-    await widget.runtime.store.grantConsent(PanacheService.serviceId, PanacheService.consentVersion);
-    if (_fonts.isEmpty && mounted) unawaited(_loadFonts(silent: true));
-    return true;
+  Future<bool> _ensureReady() async {
+    if (_endpoint == null) await _openServerSettings();
+    return _endpoint != null && !_busy;
   }
 
   void _scheduleSave() {
@@ -179,23 +155,25 @@ class _PanachePageState extends State<PanachePage> {
     });
   }
 
-  Future<void> _loadFonts({bool silent = false}) async {
+  Future<void> _loadFonts() async {
     final service = _service;
-    if (service == null || _loadingFonts) return;
-    setState(() => _loadingFonts = true);
+    final endpoint = _endpoint;
+    if (service == null || endpoint == null || _loadingFonts) return;
+    _loadingFonts = true;
     try {
       final fonts = await service.fonts();
-      if (!mounted) return;
+      if (!mounted || endpoint != _endpoint) return;
       setState(() {
         _fonts = fonts;
         if (_settings.fontOption == null && fonts.isNotEmpty) {
           _settings = _settings.copyWith(fontOption: fonts.first);
         }
       });
-    } on PanacheException catch (error) {
-      if (mounted && !silent) setState(() => _error = error.message);
+    } catch (error, stack) {
+      // 预取失败仍可用服务端默认字体生成。
+      campusLog('[Panache] action=load_fonts errorType=${error.runtimeType}\n$stack');
     } finally {
-      if (mounted) setState(() => _loadingFonts = false);
+      if (endpoint == _endpoint) _loadingFonts = false;
     }
   }
 
@@ -209,16 +187,18 @@ class _PanachePageState extends State<PanachePage> {
     if (!mounted) return;
     setState(() {
       _endpoint = endpoint;
+      _fonts = const [];
+      _loadingFonts = false;
       _error = null;
     });
-    if (endpoint != null && await _hasConsent()) {
-      await _loadFonts(silent: true);
+    if (endpoint != null) {
+      unawaited(_loadFonts());
     }
   }
 
   Future<void> _openStyleSheet() async {
-    if (_fonts.isEmpty && _endpoint != null && await _hasConsent()) {
-      unawaited(_loadFonts(silent: true));
+    if (_fonts.isEmpty && _endpoint != null) {
+      unawaited(_loadFonts());
     }
     if (!mounted) return;
     await showPanacheStyleSheet(
@@ -312,8 +292,7 @@ class _PanachePageState extends State<PanachePage> {
       showCampusToast(context, '已导入正文（${_text.text.length} 字）');
       return;
     }
-    if (!await _ensureReadyAndConsented()) return;
-    if (!mounted) return;
+    if (!await _ensureReady() || !mounted) return;
     final cancel = Completer<void>();
     _activeCancel = cancel;
     setState(() {
@@ -390,8 +369,7 @@ class _PanachePageState extends State<PanachePage> {
 
   Future<void> _identifyPaperPhoto() async {
     if (_busy || _photoBytes == null) return;
-    if (!await _ensureReadyAndConsented()) return;
-    if (!mounted) return;
+    if (!await _ensureReady() || !mounted) return;
     final cancel = Completer<void>();
     _activeCancel = cancel;
     setState(() {
@@ -443,8 +421,7 @@ class _PanachePageState extends State<PanachePage> {
       showCampusToast(context, '请先选择一张纸张照片，或改用内置纸样');
       return;
     }
-    if (!await _ensureReadyAndConsented()) return;
-    if (!mounted) return;
+    if (!await _ensureReady() || !mounted) return;
     final cancel = Completer<void>();
     _activeCancel = cancel;
     setState(() {
@@ -498,8 +475,7 @@ class _PanachePageState extends State<PanachePage> {
       showCampusToast(context, '请先选择一张纸张照片');
       return;
     }
-    if (!await _ensureReadyAndConsented()) return;
-    if (!mounted) return;
+    if (!await _ensureReady() || !mounted) return;
     final cancel = Completer<void>();
     _activeCancel = cancel;
     setState(() {
@@ -896,7 +872,12 @@ class _PanachePageState extends State<PanachePage> {
                     const SizedBox(height: CampusGap.tight),
                     DotSeparatedText(
                       [
-                        if (state.message.isNotEmpty) state.message else '处理中',
+                        switch (state.status) {
+                          'pending' => '排队中',
+                          'cancelling' => '取消中',
+                          'completed' => '下载中',
+                          _ => '生成中',
+                        },
                         '${state.progress}%',
                         if (state.pagesCompleted > 0) '已完成 ${state.pagesCompleted} 页',
                       ].join(' · '),

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/toolbox/toolbox_models.dart';
+import 'package:superxd/toolbox/toolbox_url.dart';
 import 'package:superxd/toolbox/short_video/media_resource.dart';
 import 'package:superxd/toolbox/short_video/parse_result.dart';
 import 'package:superxd/toolbox/download/toolbox_download_manager.dart';
@@ -252,30 +253,125 @@ void main() {
     expect(fixture.resources.installed('large_tool'), isFalse);
   });
 
-  test('任务容量有界，不积累无限未完成文件', () async {
-    for (var index = 0; index < 10; index++) {
-      await fixture.downloadVideo(
-        ParseResult(
-          sourceUrl: Uri.parse('https://example.com/$index'),
-          providerId: 'bugpk',
-          title: '',
-          author: '',
-          resources: [
-            MediaResource(
-              id: 'video',
-              kind: MediaKind.video,
-              url: Uri.parse('https://cdn.example.com/$index.mp4'),
-              label: '视频',
+  test('媒体允许公网 HTTP 与非标准端口，工具资源仍须 HTTPS', () async {
+    const media = 'http://cdn.example.com:8080/video.mp4';
+    Future<List<String>> enqueue(String url, ToolboxDownloadKind kind) =>
+        fixture.manager.enqueue(
+          toolId: 'test',
+          title: '合成媒体',
+          identity: url,
+          items: [
+            ToolboxDownloadRequest(
+              id: kind.name,
+              url: Uri.parse(url),
+              kind: kind,
             ),
           ],
-        ),
+        );
+    final id = (await enqueue(media, ToolboxDownloadKind.video)).single;
+    expect(fixture.manager.byId(id)!.url.toString(), media);
+    expect(fixture.transfer.records.containsKey(id), isTrue);
+    await expectLater(
+      enqueue(media, ToolboxDownloadKind.resource),
+      throwsA(isA<ToolboxException>()),
+    );
+    for (final url in [
+      'http://127.0.0.1:8080/video',
+      'http://10.1.1.1:8080/video',
+      'http://user@example.com:8080/video',
+      'ftp://example.com:8080/video',
+      'https://example.com:65536/video',
+      'https://example.com:0/video',
+      'https://example.com:99999999999999999999999999/video',
+    ]) {
+      await expectLater(
+        enqueue(url, ToolboxDownloadKind.video),
+        throwsA(isA<ToolboxException>()),
       );
     }
+    expect(
+      () => toolboxPublicUrl(media, httpsOnly: true),
+      throwsA(isA<ToolboxException>()),
+    );
+    expect(
+      () => toolboxPublicUrl(media, anyPort: false),
+      throwsA(isA<ToolboxException>()),
+    );
+    expect(
+      toolboxPublicUrl(
+        'https://cdn.example.com:8443/video',
+        httpsOnly: true,
+      ).port,
+      8443,
+    );
+    expect(fixture.transfer.enqueueCount, 1);
+  });
+
+  test('媒体和工具资源共用 100 个任务组，满额时仍可复用已有任务', () async {
+    for (var index = 0; index < 100; index++) {
+      await fixture.downloadVideo(single(MediaKind.video, 'video_$index'));
+    }
+    expect(fixture.manager.forTool('short_video'), hasLength(100));
+    expect(fixture.transfer.enqueueCount, 6);
     await expectLater(
       fixture.downloadVideo(ToolboxFixture.video),
       throwsA(isA<ToolboxException>()),
     );
-    expect(fixture.transfer.enqueueCount, 2);
+    await expectLater(
+      fixture.manager.downloadResource('large_tool'),
+      throwsA(isA<ToolboxException>()),
+    );
+    final id = await fixture.downloadVideo(single(MediaKind.video, 'video_0'));
+    await fixture.manager.cancel(id);
+    await fixture.manager.downloadResource('large_tool');
+    expect(fixture.transfer.enqueueCount, 7);
+  });
+
+  test('暂停后补位，满六项时继续需等有空位', () async {
+    final ids = <String>[];
+    for (var index = 0; index < 7; index++) {
+      ids.add(
+        await fixture.downloadVideo(single(MediaKind.video, 'video_$index')),
+      );
+    }
+    await fixture.manager.pauseTask(ids.first);
+    expect(fixture.manager.byId(ids.last)!.submitted, isTrue);
+    await expectLater(
+      fixture.manager.resumeTask(ids.first),
+      throwsA(isA<ToolboxException>()),
+    );
+    expect(fixture.manager.byId(ids.first)!.state, ToolboxDownloadState.paused);
+    await fixture.manager.cancel(ids.last);
+    await fixture.manager.resumeTask(ids.first);
+    expect(
+      fixture.transfer.records[ids.first]!.state,
+      ToolboxDownloadState.downloading,
+    );
+  });
+
+  test('大图集不超过重启可恢复的记录数，清理后可以再次入队', () async {
+    Future<List<String>> album(int index, int count) => fixture.manager.enqueue(
+      toolId: 'album',
+      title: '合成图集',
+      identity: 'album_$index',
+      items: [
+        for (var i = 0; i < count; i++)
+          ToolboxDownloadRequest(
+            id: 'image_$i',
+            url: Uri.parse('https://cdn.example.com/$index/$i.png'),
+            kind: ToolboxDownloadKind.image,
+          ),
+      ],
+    );
+    for (var i = 0; i < 11; i++) {
+      await album(i, 100);
+    }
+    await album(11, 20);
+    await expectLater(album(12, 1), throwsA(isA<ToolboxException>()));
+    expect(await fixture.store.downloads(), hasLength(1120));
+    await fixture.manager.clearTool('album');
+    expect(await fixture.store.downloads(), isEmpty);
+    expect(await album(12, 1), hasLength(1));
   });
 
   test('保存中崩溃重启按任务ID发布，已有公共文件不重复创建', () async {
@@ -308,7 +404,7 @@ void main() {
     await restored.close();
   });
 
-  test('24小时未保存临时视频清理但已导出结果保留', () async {
+  test('超过 24 小时的待保存视频重启时保留，回前台继续保存', () async {
     final old = DateTime.now().toUtc().subtract(const Duration(days: 2));
     final record = ToolboxDownload(
       id: 'old',
@@ -331,12 +427,50 @@ void main() {
       resources: fixture.resources,
     )..foreground = false;
     await restored.initialize();
-    expect(restored.byId('old')!.state, ToolboxDownloadState.cancelled);
+    expect(restored.byId('old')!.state, ToolboxDownloadState.awaitingSave);
     expect(
       await File('${fixture.manager.directory.path}/old.part').exists(),
-      isFalse,
+      isTrue,
     );
     expect(fixture.publisher.calls, 0);
+    await restored.resume();
+    expect(restored.byId('old')!.state, ToolboxDownloadState.saved);
+    expect(fixture.publisher.calls, 1);
+    await restored.close();
+  });
+
+  test('重启按状态处理旧任务，保留暂停、派发排队、完成用户已发起的取消', () async {
+    final old = DateTime.now().toUtc().subtract(const Duration(days: 45));
+    await fixture.store.putDownloads([
+      for (final state in [
+        ToolboxDownloadState.queued,
+        ToolboxDownloadState.paused,
+        ToolboxDownloadState.cancelling,
+      ])
+        ToolboxDownload(
+          id: state.name,
+          toolId: 'short_video',
+          kind: ToolboxDownloadKind.video,
+          filename: '${state.name}.part',
+          createdAt: old,
+          updatedAt: old,
+          state: state,
+          url: Uri.parse('https://cdn.example.com/${state.name}.mp4'),
+        ),
+    ]);
+    final transfer = FakeTransfer();
+    final restored = ToolboxDownloadManager(
+      store: fixture.store,
+      transfer: transfer,
+      publisher: fixture.publisher,
+      directory: fixture.manager.directory,
+      resources: fixture.resources,
+    );
+    await restored.initialize();
+    await restored.resume();
+    expect(transfer.records.keys, ['queued']);
+    expect(restored.byId('paused')!.state, ToolboxDownloadState.paused);
+    expect(restored.byId('cancelling')!.state, ToolboxDownloadState.cancelled);
     await restored.close();
   });
 }

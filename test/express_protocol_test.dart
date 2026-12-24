@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/toolbox/express/express_anti_content.dart';
 import 'package:superxd/toolbox/express/express_client.dart';
 import 'package:superxd/toolbox/express/express_http.dart';
@@ -714,7 +715,37 @@ void main() {
       }
       expect(failure!.code, ExpressFailureCode.server);
       expect(failure.message, contains('网页登录'));
+      expect(failure.message, contains('HTTP 403'));
+      expect(failure.message, isNot(contains('forbidden')));
       client.close();
+    });
+
+    test('登录限流没有错误说明时给出 HTTP 429', () async {
+      final client = buildLoginClient(status: 429, body: const {});
+      addTearDown(client.close);
+      await expectLater(
+        client.sendLoginSms('13900000000', antiContent: 'ANTI', requestTimes: 0),
+        throwsA(isA<ExpressFailure>().having((e) => e.message, 'message', '登录没有成功（HTTP 429），请稍后重试')),
+      );
+    });
+
+    test('登录错误提示与日志不写外部字段名、非数字错误码和凭据', () async {
+      final logs = <String>[];
+      final previousLog = campusLog;
+      campusLog = logs.add;
+      addTearDown(() => campusLog = previousLog);
+      final client = buildLoginClient(
+        status: 429,
+        body: const {'error_code': 'private-code', 'error_msg': 'token=private-token', 'private-key': 'private-value', 'verify_auth_token': 'private-token'},
+        setCookie: 'private-cookie=private-value; Path=/',
+      );
+      addTearDown(client.close);
+      await expectLater(
+        client.sendLoginSms('13900000000', antiContent: 'private-anti', requestTimes: 0),
+        throwsA(isA<ExpressFailure>().having((e) => e.message, 'message', '登录没有成功（HTTP 429），请稍后重试')),
+      );
+      expect(logs.join(), contains('status=429'));
+      expect(logs.join(), isNot(contains('private-')));
     });
 
     test('登录成功但没下发 PDDAccessToken：抛没拿到会话', () async {

@@ -13,14 +13,14 @@ import 'package:superxd/toolbox/toolbox_store.dart';
 
 // [人工决策-2026-10-10 16:22:46] 短视频与学习通同构：解析来源、偏好与历史都归它自己（独立库 short_video.db，从框架库一次性迁移），
 // 框架不再替它组装解析器；用户选定「服务化，数据迁独立库」。
-// 短视频的服务：自己组装解析来源（BugPK 新版）、打开自己的库（偏好与解析历史），经框架的下载管理下载、
-// 经框架库记各来源的同意。框架（ToolboxRuntime）不认识这里的任何类型。
+// 短视频的服务：自己组装解析来源（BugPK 新版）、打开自己的库（偏好与解析历史），经框架的下载管理下载。
+// 框架（ToolboxRuntime）不认识这里的任何类型。
 class ShortVideoService implements ToolboxService, ToolboxWarmable {
   ShortVideoService({required this.coordinator, required this.store, required this.downloads, required this.consents});
   final ParseCoordinator coordinator;
   final ShortVideoStore store;
   final ToolboxDownloadManager downloads;
-  // 框架库：各解析来源的同意按来源 id 记在这里（同意是框架的公共能力）。
+  // [人工决策-2026-12-24 17:20:00] 框架库仅用于清理旧版来源同意记录。
   final ToolboxStore consents;
 
   // 工具 id：路由、服务与下载记录共用。
@@ -30,7 +30,7 @@ class ShortVideoService implements ToolboxService, ToolboxWarmable {
   static const originSourceUrl = 'sourceUrl';
   static const originProviderId = 'providerId';
 
-  // 解析来源按顺序登记，自动解析也按这个顺序试：当前仅保留 BugPK 新版（带 svparse 密钥时登记，人工决策见 svparse_video_parser.dart）。
+  // 解析来源由自动模式并发尝试：当前仅保留 BugPK 新版（带 svparse 密钥时登记，人工决策见 svparse_video_parser.dart）。
   static List<ParseProvider> providers(String svparse) => [
     if (svparse.isNotEmpty) SvparseVideoParser(key: svparse),
   ];
@@ -78,11 +78,11 @@ class ShortVideoService implements ToolboxService, ToolboxWarmable {
   }
 
   // [人工决策-2026-10-10 16:22:46] 清除数据：取消进行中的下载、删掉本工具的下载记录与临时文件、偏好与解析历史，
-  // 撤掉各解析来源的同意（再用要重新同意）；已导出到相册与下载目录的文件归用户，不动。用户选定「全清本机记录」。
+  // 清理旧版来源同意记录；已导出到相册与下载目录的文件归用户，不动。用户选定「全清本机记录」。
   @override
   Future<void> clearData() async {
     await downloads.clearTool(serviceId);
-    for (final id in {...coordinator.providers.keys, 'bugpk'}) {
+    for (final id in {...coordinator.providers.keys, 'svparse', 'bugpk'}) {
       await consents.revokeConsent(id);
     }
     coordinator.close();

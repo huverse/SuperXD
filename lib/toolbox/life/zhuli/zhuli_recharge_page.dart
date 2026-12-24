@@ -14,6 +14,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/life_money.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_models.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_pay.dart';
@@ -122,7 +123,7 @@ class _ZhuliRechargePageState extends State<ZhuliRechargePage> {
                 return CampusLoadError(message: error is ZhuliException ? error.message : '没读到充值信息', onRetry: () {
                   if (_ready != ready) return;
                   setState(() {
-                    _ready = _read();
+                    _ready = LifeHttpBrake.manualRetry(_read);
                   });
                 });
               }
@@ -289,8 +290,8 @@ class _ZhuliShopPageState extends State<ZhuliShopPage> {
     if (mounted) _reload();
   }
 
-  void _reload() => setState(() {
-    _ready = _read();
+  void _reload({bool retry = false}) => setState(() {
+    _ready = retry ? LifeHttpBrake.manualRetry(_read) : _read();
   });
 
   @override
@@ -319,7 +320,7 @@ class _ZhuliShopPageState extends State<ZhuliShopPage> {
       final loading = snapshot.connectionState != ConnectionState.done;
       if (!loading && snapshot.hasError) {
         final error = snapshot.error;
-        return CampusLoadError(message: error is ZhuliException ? error.message : '没读到在卖的券', onRetry: _reload);
+        return CampusLoadError(message: error is ZhuliException ? error.message : '没读到在卖的券', onRetry: () => _reload(retry: true));
       }
       // 买完回来重读时照旧显示上一份（FutureBuilder 换了 future 仍留着上一份数据），不清空再出现（11-23 用户：页面闪）；只有第一次读才出加载。
       final data = snapshot.data;

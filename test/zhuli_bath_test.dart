@@ -362,7 +362,7 @@ void main() {
 
     test('都没问题：带回设备、余额、券余额与按分组对上的计费规则', () async {
       final plan = await bath.prepare(101);
-      expect((plan.blocked, plan.confirm, plan.running, plan.profile.balance, plan.coupons.balance, plan.rule?.prepaid, plan.rule?.price), (null, null, null, 1749, 17635, 500, 7));
+      expect((plan.blocked, plan.notice, plan.running, plan.profile.balance, plan.coupons.balance, plan.rule?.prepaid, plan.rule?.price), (null, null, null, 1749, 17635, 500, 7));
     });
 
     test('拦下的情形照原 App 的顺序：维护、被使用、没有计费规则、待支付、余额门槛、供水时段', () async {
@@ -381,12 +381,12 @@ void main() {
       fake.pending = [];
       expect(await blocked(_device(101), config: {'minimum_consume_balance': 20.0}), '余额不足 ¥20.00，先充值');
       fake.config['continue_use_on_min_consume_balance_enabled'] = 1;
-      expect((await bath.prepare(101)).confirm, '余额可能不够这次用水，仍要开吗？');
+      expect((await bath.prepare(101)).notice, '余额可能不够这次用水');
       fake.config['minimum_consume_balance'] = 0.0;
       final morning = jsonEncode([{'start_time': '2025-03-08T06:00:00', 'end_time': '2025-03-08T08:00:00'}]);
       fake.devices[101] = _device(101, supply: morning);
-      expect((await bath.prepare(101)).confirm, '现在不在供水时段，可能没有热水，仍要开吗？');
-      expect(await blocked(_device(101, supply: morning), config: {'force_supply_time': 1}), '现在不在供水时段');
+      expect((await bath.prepare(101)).notice, '现在不在供水时段，可能没有热水');
+      expect(await blocked(_device(101, supply: morning), config: {'force_supply_time': 1, 'minimum_consume_balance': 20.0}), '现在不在供水时段', reason: '允许余额低于门槛也不能绕过学校的供水限制');
       expect(await blocked(_device(101), config: {'bath_enable': 0}), '这个学校没开洗浴');
     });
 
@@ -581,10 +581,11 @@ void main() {
       expect(find.text('水已开'), findsOneWidget);
       expect(findDotted('1.02 升 · ¥0.07'), findsOneWidget);
       expect(find.byType(CampusToastAnchor), findsNothing);
-      await tester.tap(find.text('关水'));
-      await _settle(tester);
-      await tester.tap(find.text('关水').last);
+      final end = tester.widget<FilledButton>(find.ancestor(of: find.text('关水'), matching: find.byType(FilledButton))).onPressed!;
+      end();
+      end();
       await _settle(tester, rounds: 30);
+      expect(fake.count('/webapi/v1/consume/remote_end_order'), 1, reason: '单击直接关水，同帧连点只发一次');
       expect(find.text('已关水'), findsOneWidget);
       expect(find.text('¥0.14'), findsOneWidget);
       expect(find.text('券 ¥0.14'), findsOneWidget);
@@ -639,7 +640,7 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('预先连：只有蓝牙的设备打开页面就连上，点开水直接用；预先连的已经断了就当场再连；关水弹确认时就连，取消就断开', (tester) async {
+    testWidgets('预先连：只有蓝牙的设备打开页面就连上，点开水直接用；预先连的已经断了就当场再连；单击关水即连，结算后断开', (tester) async {
       await signIn(tester);
       final link = _FakeLink();
       await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ZhuliBathPage(service: service, phone: _phone, deviceId: 102, link: () => link, clock: () => _beijing(21, 0))));
@@ -654,10 +655,24 @@ void main() {
       final before = link.disconnects;
       await tester.tap(find.text('关水'));
       await _settle(tester);
-      expect(link.connects.length, 3, reason: '弹确认时就开始连');
-      await tester.tap(find.text('取消'));
+      expect(link.connects.length, 3, reason: '关水直接重连');
+      expect(link.disconnects, greaterThan(before), reason: '关水后断开');
+      expect(find.text('已关水'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('余额低但允许继续时原地提示，直接开水且同帧连点只下一单', (tester) async {
+      await signIn(tester);
+      fake.config.addAll({'minimum_consume_balance': 20.0, 'continue_use_on_min_consume_balance_enabled': 1});
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ZhuliBathPage(service: service, phone: _phone, deviceId: 101)));
       await _settle(tester);
-      expect(link.disconnects, greaterThan(before), reason: '取消就断开');
+      expect(find.text('余额可能不够这次用水'), findsOneWidget);
+      expect(fake.count('/webapi/v1/consume/create_order'), 0);
+      final start = tester.widget<FilledButton>(find.ancestor(of: find.text('开水'), matching: find.byType(FilledButton))).onPressed!;
+      start();
+      start();
+      await _settle(tester);
+      expect(fake.count('/webapi/v1/consume/create_order'), 1);
       expect(find.text('关水'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
@@ -681,7 +696,6 @@ void main() {
       await tester.runAsync(fixture.initialize);
       addTearDown(fixture.close);
       await tester.runAsync(() async {
-        await fixture.store.grantConsent(ZhuliService.serviceId, ZhuliService.consentVersion);
         await service.signIn(_phone, _password);
         for (final id in [103, 101, 102]) {
           await service.devices.used(_phone, ZhuliDeviceEntry(id: id, name: '', place: '1号楼 2层 201', mode: id == 101 ? '云端/蓝牙' : '蓝牙'));
@@ -749,10 +763,7 @@ void main() {
       final fixture = ToolboxFixture();
       await tester.runAsync(fixture.initialize);
       addTearDown(fixture.close);
-      await tester.runAsync(() async {
-        await fixture.store.grantConsent(ZhuliService.serviceId, ZhuliService.consentVersion);
-        await service.signIn(_phone, _password);
-      });
+      await signIn(tester);
       String? rejected;
       final runtime = ToolboxRuntime.testing(
         catalog: toolboxCatalog,

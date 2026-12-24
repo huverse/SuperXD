@@ -12,6 +12,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_client.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_device_page.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_location.dart';
@@ -145,7 +146,7 @@ class _PangguaiNearbyPageState extends State<PangguaiNearbyPage> {
                   ),
                 )
               : _shops.isEmpty && _error != null
-              ? CampusLoadError(message: _error!, onRetry: () => unawaited(_next()))
+              ? CampusLoadError(message: _error!, onRetry: () => unawaited(LifeHttpBrake.manualRetry(_next)))
               : _shops.isEmpty && (_loading || _position == null)
               ? Center(child: CampusLoading(label: _position == null ? '正在取位置' : '正在找附近门店', network: _position != null, remote: '胖乖生活'))
               : ListView(
@@ -188,7 +189,7 @@ class _PangguaiNearbyPageState extends State<PangguaiNearbyPage> {
                       const SizedBox(height: CampusGap.medium),
                       Center(
                         child: OutlinedButton.icon(
-                          onPressed: _loading ? null : () => unawaited(_next()),
+                          onPressed: _loading ? null : () => unawaited(_error == null ? _next() : LifeHttpBrake.manualRetry(_next)),
                           icon: _loading ? null : const CampusIcon(CampusIcons.expand),
                           label: CampusBusyContent(busy: _loading, label: '加载更多', busyLabel: '读取中'),
                         ),
@@ -298,7 +299,7 @@ class _PangguaiShopPageState extends State<PangguaiShopPage> {
         child: SafeArea(
           bottom: false,
           child: types == null
-              ? (_error == null ? const Center(child: CampusLoading(label: '正在读取门店', network: true, remote: '胖乖生活')) : CampusLoadError(message: _error!, onRetry: () => unawaited(_loadTypes())))
+              ? (_error == null ? const Center(child: CampusLoading(label: '正在读取门店', network: true, remote: '胖乖生活')) : CampusLoadError(message: _error!, onRetry: () => unawaited(LifeHttpBrake.manualRetry(_loadTypes))))
               : ListView(
                   padding: campusScrollPadding(context, const EdgeInsets.all(16)),
                   children: [
@@ -346,7 +347,7 @@ class _PangguaiShopPageState extends State<PangguaiShopPage> {
                     if (_error != null) ...[
                       const SizedBox(height: CampusGap.medium),
                       Text(_error!, style: TextStyle(color: palette.danger)),
-                      Align(child: OutlinedButton.icon(onPressed: () => unawaited(_next()), icon: const CampusIcon(CampusIcons.sync), label: const Text('重试'))),
+                      Align(child: OutlinedButton.icon(onPressed: () => unawaited(LifeHttpBrake.manualRetry(_next)), icon: const CampusIcon(CampusIcons.sync), label: const Text('重试'))),
                     ],
                     if (_more && _machines.isNotEmpty && _error == null) ...[
                       const SizedBox(height: CampusGap.medium),

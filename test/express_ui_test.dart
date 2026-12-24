@@ -128,6 +128,18 @@ class _FakeAnti implements PddAntiContent {
   WebViewController? get webViewController => null;
 }
 
+class _DelayedVisibilityVault extends MemoryExpressVault {
+  final started = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<void> saveShowIdentity(bool show) async {
+    started.complete();
+    await release.future;
+    await super.saveShowIdentity(show);
+  }
+}
+
 // 隐藏网页加载失败时的 anti_content：每次都报错，并记下被要了几次。
 class _BrokenAnti implements PddAntiContent {
   var calls = 0;
@@ -264,7 +276,7 @@ void main() {
     },
   );
 
-  // 等到条件满足：用 runAsync 推进真实异步（sqflite 同意记录、MockClient 回包要它才走），再推一帧让界面重建；发验证码的 60 秒倒计时是假时钟定时器，pump(16ms) 慢慢走、不挡。
+  // 等到条件满足：用 runAsync 推进真实异步（MockClient 回包），再推一帧让界面重建；发验证码的 60 秒倒计时是假时钟定时器，pump(16ms) 慢慢走、不挡。
   Future<void> waitUntil(WidgetTester tester, bool Function() done) async {
     for (var i = 0; i < 200 && !done(); i++) {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
@@ -272,20 +284,17 @@ void main() {
     }
   }
 
-  // 输手机号、发验证码（首次会弹同意，点同意）、输码、勾选拼多多协议（agree 为假时不勾）、登录。发码成功后按钮倒数「重新发送」，据此等发码完成。
-  Future<void> signInWith(WidgetTester tester, {String code = '123456', bool agree = true}) async {
+  // 输手机号、发验证码、输码、登录。发码成功后按钮倒数「重新发送」，据此等发码完成。
+  Future<void> signInWith(WidgetTester tester, {String code = '123456'}) async {
     await tester.enterText(find.byType(TextField).at(0), '13900000000');
     await tester.tap(find.widgetWithText(FilledButton, '获取验证码'));
-    await waitUntil(tester, () => find.text('同意并登录').evaluate().isNotEmpty);
-    await tester.tap(find.text('同意并登录'));
     await waitUntil(tester, () => find.textContaining('重新发送').evaluate().isNotEmpty);
     await tester.enterText(find.byType(TextField).at(1), code);
-    if (agree) await tester.tap(find.byType(Checkbox));
     await tester.tap(find.widgetWithText(FilledButton, '登录'));
     await tester.pump();
   }
 
-  testWidgets('没勾选拼多多协议点登录：原地提示、不发登录请求；点「服务协议与隐私政策」用浏览器打开拼多多官方条款页', (tester) async {
+  testWidgets('保留拼多多官方条款链接，登录无需重复勾选', (tester) async {
     final requests = <http.Request>[];
     final launched = <Uri>[];
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ExpressPage(runtime: loginRuntime(
@@ -296,19 +305,14 @@ void main() {
       },
     ))));
     await tester.pumpAndSettle();
-    await signInWith(tester, agree: false);
-    await waitUntil(tester, () => find.text('请先勾选同意拼多多服务协议与隐私政策').evaluate().isNotEmpty);
-    expect(find.text('请先勾选同意拼多多服务协议与隐私政策'), findsOneWidget);
-    expect(requests.where((request) => request.url.path.endsWith('login_mobile')), isEmpty);
-    expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isFalse, reason: '同官方默认不勾');
-
+    expect(find.byType(Checkbox), findsNothing);
+    expect(find.text('登录即表示同意拼多多'), findsOneWidget);
     await tester.tap(find.text('服务协议与隐私政策'));
     await tester.pump();
     expect(launched, [Uri.parse(PddConstants.termsPage)]);
-    // 点「同意拼多多」几个字也能勾选。
-    await tester.tap(find.text('同意拼多多'));
-    await tester.pump();
-    expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isTrue);
+    await signInWith(tester);
+    await waitUntil(tester, () => find.text('合成昵称').evaluate().isNotEmpty);
+    expect(requests.where((request) => request.url.path.endsWith('login_mobile')), hasLength(1));
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -317,7 +321,7 @@ void main() {
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ExpressPage(runtime: buildRuntime())));
     await tester.pumpAndSettle();
     expect(find.textContaining('不保存'), findsNothing);
-    expect(find.textContaining('小号'), findsNothing, reason: '小号绑大号的建议只在同意弹窗里');
+    expect(find.textContaining('小号'), findsNothing);
     expect(find.text('登录会让其他设备上的拼多多下线'), findsOneWidget);
     Finder capsuleOf(int field) => find.ancestor(of: find.byType(TextField).at(field), matching: find.byType(AnimatedContainer)).first;
     expect(find.descendant(of: capsuleOf(0), matching: find.text('+86')), findsOneWidget);
@@ -350,8 +354,6 @@ void main() {
 
     await tester.enterText(find.byType(TextField).at(0), '13900000000');
     await tester.tap(find.widgetWithText(FilledButton, '获取验证码'));
-    await waitUntil(tester, () => find.text('同意并登录').evaluate().isNotEmpty);
-    await tester.tap(find.text('同意并登录'));
     await waitUntil(tester, () => find.textContaining('重新发送').evaluate().isNotEmpty);
     expect(find.byType(CampusRollingText), findsOneWidget);
     expect(find.bySemanticsLabel(RegExp(r'^重新发送\(\d+\)$')), findsOneWidget, reason: '读屏读整句');
@@ -378,16 +380,14 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('一帧里连点两下「获取验证码」：只弹一个同意弹窗、只发一次码', (tester) async {
+  testWidgets('一帧里连点两下「获取验证码」：不弹授权、只发一次码', (tester) async {
     final requests = <http.Request>[];
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ExpressPage(runtime: loginRuntime(loginClient(loginStatus: 200, loginBody: const {'success': true}, requests: requests)))));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField).at(0), '13900000000');
     await tester.tap(find.widgetWithText(FilledButton, '获取验证码'));
     await tester.tap(find.widgetWithText(FilledButton, '获取验证码'));
-    await waitUntil(tester, () => find.text('同意并登录').evaluate().isNotEmpty);
-    expect(find.text('同意并登录'), findsOneWidget);
-    await tester.tap(find.text('同意并登录'));
+    expect(find.text('同意并登录'), findsNothing);
     await waitUntil(tester, () => find.textContaining('重新发送').evaluate().isNotEmpty);
     expect(requests.where((request) => request.url.path.endsWith('mobile/code/request')), hasLength(1));
     await tester.pumpWidget(const SizedBox());
@@ -404,13 +404,44 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('没授权过时发验证码先弹同意', (tester) async {
-    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ExpressPage(runtime: loginRuntime(loginClient(loginStatus: 200, loginBody: const {'success': true})))));
+  testWidgets('拼多多要求语音验证码时只追加一次语音请求，不再弹确认', (tester) async {
+    final requests = <Map<String, Object?>>[];
+    final client = MockClient((request) async {
+      requests.add(jsonDecode(request.body) as Map<String, Object?>);
+      return _json({'success': true, 'need_call': true});
+    });
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ExpressPage(runtime: loginRuntime(client))));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField).at(0), '13900000000');
     await tester.tap(find.widgetWithText(FilledButton, '获取验证码'));
-    await waitUntil(tester, () => find.text('同意并登录').evaluate().isNotEmpty);
-    expect(find.text('同意并登录'), findsOneWidget);
+    await waitUntil(tester, () => find.textContaining('重新发送').evaluate().isNotEmpty);
+    expect(find.text('接听电话'), findsNothing);
+    expect(find.textContaining('请留意来电'), findsOneWidget);
+    expect(requests, hasLength(2));
+    expect(requests.first.containsKey('send_voice_code'), isFalse);
+    expect(requests.last['send_voice_code'], isTrue);
+    expect(requests.last['request_times'], 1);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('等待发码时改了手机号，不再向原号码发送语音验证码', (tester) async {
+    final gate = Completer<void>();
+    var sends = 0;
+    final client = MockClient((request) async {
+      sends++;
+      await gate.future;
+      return _json({'success': true, 'need_call': true});
+    });
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ExpressPage(runtime: loginRuntime(client))));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, '13900000000');
+    await tester.tap(find.widgetWithText(FilledButton, '获取验证码'));
+    await waitUntil(tester, () => sends == 1);
+    await tester.enterText(find.byType(TextField).first, '13900000001');
+    gate.complete();
+    await waitUntil(tester, () => find.text('获取验证码').evaluate().isNotEmpty);
+    expect(sends, 1);
+    expect(find.textContaining('请留意来电'), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -744,15 +775,13 @@ void main() {
     expect(find.text('没有待取件'), findsNothing);
 
     await tester.tap(find.text('去微信取件'));
-    await _settleReal(tester, () => find.text('驿站码已存到相册').evaluate().isNotEmpty);
+    await _settleReal(tester, () => launched.isNotEmpty);
     await tester.pumpAndSettle();
-    expect(find.text('驿站码已存到相册'), findsOneWidget);
-    expect(find.textContaining('选这张驿站码查询取件'), findsOneWidget);
+    expect(find.text('打开微信'), findsNothing);
+    expect(find.textContaining('保存驿站码到相册'), findsOneWidget);
     expect(publisher.externalFilename, '驿站码-S000000001.png');
     expect(publisher.mimeType, 'image/png');
     expect(publisher.bytes!.take(4), [0x89, 0x50, 0x4E, 0x47]);
-    await tester.tap(find.widgetWithText(FilledButton, '打开微信'));
-    await tester.pumpAndSettle();
     expect(launched, [Uri.parse('weixin://')]);
     await tester.pumpWidget(const SizedBox());
   });
@@ -773,8 +802,6 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('扫驿站的二维码查询取件'), findsOneWidget);
     expect(publisher.calls, 0);
-    await tester.tap(find.widgetWithText(FilledButton, '打开微信'));
-    await tester.pumpAndSettle();
     expect(find.text('没有找到微信'), findsOneWidget);
 
     await tester.tap(find.text('身份码'));
@@ -1420,6 +1447,44 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('直接显示设置随会话保存，重进后条码和二维码均可直接扫码，也能重新遮挡', (tester) async {
+    await vault.save(_session);
+    Future<void> openIdentity() async {
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ExpressPage(runtime: buildRuntime())));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('身份码'));
+      await tester.pumpAndSettle();
+    }
+
+    await openIdentity();
+    await tester.tap(find.text('直接显示身份码'));
+    await tester.pumpAndSettle();
+    expect(find.text('点击展开'), findsNothing);
+    expect(_blurred(tester, find.byType(BarcodeWidget)), isFalse);
+    expect(await vault.showIdentity(), isTrue);
+    await tester.pumpWidget(const SizedBox());
+
+    await openIdentity();
+    expect(find.text('点击展开'), findsNothing);
+    expect(_blurred(tester, find.byType(BarcodeWidget)), isFalse);
+    await tester.tap(find.text('二维码'));
+    await tester.pumpAndSettle();
+    expect(_blurred(tester, find.byType(PrettyQrView)), isFalse);
+    await tester.tapAt(tester.getCenter(find.byType(PrettyQrView)));
+    await tester.pumpAndSettle();
+    expect(find.byType(PrettyQrView), findsNWidgets(2));
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('直接显示身份码'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('直接显示身份码'));
+    await tester.pumpAndSettle();
+    expect(_blurred(tester, find.byType(PrettyQrView)), isTrue);
+    expect(find.text('点击展开'), findsOneWidget);
+    expect(await vault.showIdentity(), isFalse);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   // 真机反馈：先查驿站（有快递时驿站卡很长）再点身份码，身份码画在驿站卡下面、落在屏幕外，要自己下滑才看到。
   testWidgets('点了按钮的结果卡滚进可视区：驿站卡已在按钮下方就不动，身份码在屏幕外时滚到整张露出；到期自动换码不滚', (tester) async {
     await tester.binding.setSurfaceSize(const Size(360, 780));
@@ -1791,15 +1856,47 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  test('清除数据删除登录会话', () async {
+  for (final expired in [false, true]) {
+    test('直接显示正在写入时${expired ? '会话失效' : '主动退出'}，下一账号仍默认遮挡', () async {
+      final delayed = _DelayedVisibilityVault();
+      await delayed.save(_session);
+      final service = ExpressService(
+        vault: delayed,
+        clientFactory: (session) => ExpressClient(session: session, http: ExpressHttp(client: MockClient((_) async => _json({'error_code': 40001})))),
+      );
+      final controller = ExpressController(service);
+      addTearDown(controller.dispose);
+      await controller.initialize();
+      final write = controller.setShowIdentity(true);
+      await delayed.started.future;
+      final close = expired ? controller.generateIdentityCode() : controller.logout();
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.loggedIn, isFalse);
+      delayed.release.complete();
+      await Future.wait([write, close]);
+      expect(controller.showIdentity, isFalse);
+      expect(await delayed.load(), isNull);
+      expect(await delayed.showIdentity(), isFalse);
+      await delayed.save(const PddSession(accessToken: 'next', nickname: '账号乙'));
+      final next = ExpressController(service);
+      addTearDown(next.dispose);
+      await next.initialize();
+      expect(next.showIdentity, isFalse);
+    });
+  }
+
+  test('清除数据删除登录会话与直接显示设置', () async {
     await vault.save(_session);
+    await vault.saveShowIdentity(true);
     final service = ExpressService(vault: vault);
     await service.clearData();
     expect(await vault.load(), isNull);
+    expect(await vault.showIdentity(), isFalse);
   });
 
-  test('拿到未登录会回到登录态并清掉会话', () async {
+  test('拿到未登录会回到登录态并清掉会话与直接显示设置', () async {
     await vault.save(const PddSession(accessToken: 'stale'));
+    await vault.saveShowIdentity(true);
     final service = ExpressService(
       vault: vault,
       clientFactory: (session) => ExpressClient(
@@ -1813,6 +1910,8 @@ void main() {
     await controller.generateIdentityCode();
     expect(controller.loggedIn, isFalse);
     expect(await vault.load(), isNull);
+    expect(controller.showIdentity, isFalse);
+    expect(await vault.showIdentity(), isFalse);
     controller.dispose();
   });
 
@@ -1848,5 +1947,7 @@ void main() {
 }
 
 // 卡片里的码牌糊到认不出（σ 16，[人工决策] 见 express_identity_view.dart 的 build）。
-bool _blurred(WidgetTester tester, Finder code) =>
-    tester.widget<ImageFiltered>(find.ancestor(of: code, matching: find.byType(ImageFiltered))).imageFilter == ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16, tileMode: TileMode.clamp);
+bool _blurred(WidgetTester tester, Finder code) {
+  final filter = tester.widget<ImageFiltered>(find.ancestor(of: code, matching: find.byType(ImageFiltered)));
+  return filter.enabled && filter.imageFilter == ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16, tileMode: TileMode.clamp);
+}

@@ -13,6 +13,19 @@ class ExpressClient {
 
   Uri _api(String path) => Uri.parse('${PddConstants.apiBase}$path');
 
+  // 仅记录协议里的短数字错误码，响应字段名与 Cookie 名也可能含用户数据。
+  static final _numericCode = RegExp(r'^[0-9]{1,8}$');
+  static String _logCode(String code) => _numericCode.hasMatch(code) ? code : '-';
+
+  // 仅展示拼多多的简短中文提示。异常回显的令牌、号码、验证码与响应片段不带到页面。
+  static final _notice = RegExp(r'^[\u3400-\u9fff，。！？、：；（）「」 .,!?:0-9]+$');
+  static final _longDigits = RegExp(r'\d{4}');
+  static String _message(Object? raw) {
+    if (raw is! String || raw.length > 120) return '';
+    final text = raw.trim();
+    return _notice.hasMatch(text) && !_longDigits.hasMatch(text) ? text : '';
+  }
+
   Map<String, String> _headers(String referer) {
     final headers = session.headers(referer: referer);
     if (verifyToken.isNotEmpty) headers['VerifyAuthToken'] = verifyToken;
@@ -36,10 +49,11 @@ class ExpressClient {
     final hasErrorCode = data['error_code'] != null && !codeOk;
     if (data['success'] != false && (data['success'] == true || !hasErrorCode)) return data;
     // 文案多数接口叫 error_msg，物流接口叫 error_message。
-    final message = '${data['error_msg'] ?? data['error_message'] ?? ''}';
+    final raw = data['error_msg'] ?? data['error_message'];
     // 错误码记一行（不记文案与响应体）：异地登录真实返回的码可在真机 logcat 看到，用来精确对齐未登录判定。
-    campusLog('[Express] action=server_error code=$code');
-    if (_looksLikeAuthExpired(message)) throw const ExpressFailure(ExpressFailureCode.notLoggedIn, '登录已失效，请重新登录');
+    campusLog('[Express] action=server_error code=${_logCode(code)}');
+    if (raw is String && _looksLikeAuthExpired(raw)) throw const ExpressFailure(ExpressFailureCode.notLoggedIn, '登录已失效，请重新登录');
+    final message = _message(raw);
     throw ExpressFailure(ExpressFailureCode.server, message.isEmpty ? '拼多多返回失败，请稍后重试' : message);
   }
 
@@ -207,7 +221,7 @@ class ExpressClient {
   // 同官方登录页：发码与登录都 POST 到 sigerus，失败原因与验证令牌在响应体里（可能是 4xx），成功后拼多多经 Set-Cookie 下发 PDDAccessToken。
 
   // 发登录验证码：screen_token 是现生成的 anti_content，requestTimes 是这次已发过几次（同官方）；行为字段不伪造，发空值。
-  // 返回 need_call：拼多多改要电话告知验证码（这次没发短信），同意后带 send_voice_code 再发一次。
+  // [人工决策-2026-12-24 17:20:00] need_call 表示本次未发短信，表单直接带 send_voice_code 请求一次语音验证码。
   Future<bool> sendLoginSms(String mobile, {required String antiContent, required int requestTimes, bool voice = false}) async {
     final response = await _http.postJson(_api('/api/sigerus/mobile/code/request'), headers: _headers(PddConstants.loginPage), errorBody: true, body: {
       // 官方是 JSON.stringify(platformType)，数字 4 即 "4"。
@@ -249,18 +263,19 @@ class ExpressClient {
   }
 
   // 登录接口的响应：成功同 _unwrap 的判定；要验证的两种带上官方验证页（验证完跳回登录页），其余用拼多多给的文案。
-  // 每次记一行形状（状态、错误码、字段名与下发的 Cookie 名，不记值）：拼多多认不认空的行为字段，要从真机上的这一行看。
+  // [人工决策-2026-12-24 17:20:00] 登录失败未给出原因时补 HTTP 状态，日志只记状态、数字错误码与字段数量。
   Map<String, Object?> _unwrapLogin(ExpressResponse response, String action) {
+    final status = response.statusCode >= 400 ? '（HTTP ${response.statusCode}）' : '';
     final Map<String, Object?> data;
     try {
       data = expressJson(response.body);
     } on ExpressFailure {
       // 回的不是 JSON（如风控直接拒绝给的网页）：记下状态码，引导改用网页登录。
       campusLog('[Express] action=$action errorType=not_json status=${response.statusCode}');
-      throw const ExpressFailure(ExpressFailureCode.server, '拼多多没有接受这次登录，可以改用拼多多网页登录');
+      throw ExpressFailure(ExpressFailureCode.server, '拼多多没有接受这次登录$status，可以改用拼多多网页登录');
     }
     final code = '${data['error_code']}';
-    final shape = 'status=${response.statusCode} code=$code keys=${data.keys.join(',')} cookies=${_setCookies(response).keys.join(',')}';
+    final shape = 'status=${response.statusCode} code=${_logCode(code)} keys=${data.length} cookies=${_setCookies(response).length}';
     final failed = response.statusCode >= 400 || data['success'] == false || (data['error_code'] != null && code != '0' && code != '1000000');
     if (!failed) {
       campusLog('[Express] action=$action $shape');
@@ -282,8 +297,8 @@ class ExpressClient {
       });
       throw ExpressFailure(ExpressFailureCode.verifyRequired, '拼多多要求先确认是本人', verifyToken: token, verifyPage: page);
     }
-    final message = '${data['error_msg'] ?? ''}';
-    throw ExpressFailure(ExpressFailureCode.server, message.isEmpty ? '登录没有成功，请稍后重试' : message);
+    final message = _message(data['error_msg']);
+    throw ExpressFailure(ExpressFailureCode.server, message.isNotEmpty ? message : '登录没有成功$status，请稍后重试');
   }
 
   // 登录成功后的会话：拼多多经 Set-Cookie 下发 PDDAccessToken 等，全部 Cookie 拼成之后请求带的 Cookie 头；

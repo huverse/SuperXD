@@ -57,8 +57,9 @@ class PanacheClient {
       );
       final versionJson = _jsonMap(versionResp.bodyBytes);
       if (versionJson['version'] is String) version = versionJson['version'] as String;
-    } on PanacheException {
-      // 旧版或兼容端缺少 /api/version 时不阻断健康检查。
+    } on PanacheException catch (error) {
+      // 旧版或兼容端缺少 /api/version 时不阻断健康检查，取消仍要终止保存。
+      if (error.failure == PanacheFailure.cancelled) rethrow;
     }
     return PanacheHealth(version: version, renderingAvailable: rendering);
   }
@@ -265,7 +266,7 @@ class PanacheClient {
         throw const PanacheException(PanacheFailure.cancelled, '已取消生成');
       }
       if (state.isFailed) {
-        throw _mapErrorCode(state.errorCode, state.errorMessage ?? state.message);
+        throw _mapErrorCode(state.errorCode);
       }
       await Future.any([
         Future<void>.delayed(pollInterval),
@@ -318,6 +319,7 @@ class PanacheClient {
         idleTimeout: idleTimeout,
         limit: limit,
         headers: _headers(endpoint, extra: extraHeaders),
+        followRedirects: false,
         multipart: multipart,
         cancel: cancel,
         logUri: logUri,
@@ -332,6 +334,10 @@ class PanacheClient {
       throw const PanacheException(PanacheFailure.timeout, '连接服务超时，请稍后重试');
     } on CampusHttpTooLarge {
       throw const PanacheException(PanacheFailure.limitExceeded, '返回结果过大，请减少页数后重试');
+    } on FormatException catch (error, stack) {
+      // HTTP 字段校验错误可能原样回显 Authorization，只传递错误类别。
+      campusLog('[Panache] action=request_format errorType=${error.runtimeType}\n$stack');
+      throw const PanacheException(PanacheFailure.invalidParameter, '请检查服务地址与令牌格式');
     } on TlsException catch (error, stack) {
       campusLog('[Panache] action=tls_error errorType=${error.runtimeType}\n$stack');
       throw const PanacheException(PanacheFailure.network, 'HTTPS 证书校验失败');
@@ -347,61 +353,32 @@ class PanacheClient {
     }
   }
 
-  static final _sensitiveUrl = RegExp(r'[a-z][a-z0-9+.-]*://\S+', caseSensitive: false);
-  static final _sensitiveIpv4 = RegExp(
-    r'(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?::\d{1,5})?(?![\d.])',
-  );
-  static final _sensitiveIpv6 = RegExp(r'\[[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:]*\](?::\d{1,5})?');
-
-  // 服务端/反向代理返回文案进入界面前剥离网址与 IP 并截断，绝不把后端地址暴露给用户。
-  static String _sanitizeMessage(String? raw, String fallback) {
-    if (raw == null) return fallback;
-    final cleaned = raw
-        .replaceAll(RegExp(r'\s+'), ' ')
-        .replaceAll(_sensitiveUrl, '')
-        .replaceAll(_sensitiveIpv4, '')
-        .replaceAll(_sensitiveIpv6, '')
-        .trim();
-    if (cleaned.isEmpty) return fallback;
-    return cleaned.length > 80 ? '${cleaned.substring(0, 80)}…' : cleaned;
-  }
-
+  // 反向代理和自托管服务的响应可能回显令牌或地址，只展示状态码和本机翻译的错误原因。
   static PanacheException _mapHttpError(http.Response response) {
-    String? errorCode;
-    String? message;
+    String? code;
     try {
       final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-      if (decoded is Map) {
-        if (decoded['error_code'] is String) errorCode = decoded['error_code'] as String;
-        if (decoded['message'] is String) message = decoded['message'] as String;
-      }
+      if (decoded is Map && decoded['error_code'] is String) code = decoded['error_code'] as String;
     } on FormatException {
       // 非 JSON 错误体按状态码兜底。
     }
-    if (response.statusCode == 401) {
-      return const PanacheException(PanacheFailure.unauthorized, '访问令牌无效，请在服务设置中检查', code: 'unauthorized');
-    }
-    if (response.statusCode == 403) {
-      return const PanacheException(PanacheFailure.forbidden, '服务拒绝了本次访问来源', code: 'foreign_origin');
-    }
-    if (response.statusCode == 413) {
-      return PanacheException(
-        PanacheFailure.limitExceeded,
-        '输入内容或文件超出服务上限',
-        code: errorCode ?? 'upload_limit',
-      );
-    }
-    if (response.statusCode == 429) {
-      return const PanacheException(PanacheFailure.queueFull, '请求过于频繁，请稍后再试', code: 'rate_limited');
-    }
-    if (response.statusCode == 503 || errorCode == 'queue_full') {
-      return const PanacheException(PanacheFailure.queueFull, '渲染队列已满，请稍后再试', code: 'queue_full');
-    }
-    return _mapErrorCode(errorCode, _sanitizeMessage(message, '服务返回异常（${response.statusCode}）'));
+    final status = response.statusCode;
+    final error = switch (status) {
+      401 => _mapErrorCode('unauthorized'),
+      403 => _mapErrorCode('foreign_origin'),
+      413 => const PanacheException(PanacheFailure.limitExceeded, '输入内容或文件超出服务上限', code: 'upload_limit'),
+      429 => const PanacheException(PanacheFailure.queueFull, '请求过于频繁，请稍后再试', code: 'rate_limited'),
+      _ => _mapErrorCode(code, fallback: switch (status) {
+        >= 300 && < 400 => '服务地址发生跳转，请填写最终地址',
+        404 => '找不到服务接口，请检查服务地址',
+        502 || 503 || 504 => '手写服务暂不可用，请稍后再试',
+        _ => '手写服务请求失败',
+      }),
+    };
+    return PanacheException(error.failure, '${error.message}（HTTP $status）', code: error.code);
   }
 
-  static PanacheException _mapErrorCode(String? code, String fallback) {
-    final text = _sanitizeMessage(fallback, '生成失败，请重试');
+  static PanacheException _mapErrorCode(String? code, {String fallback = '生成失败，请重试'}) {
     return switch (code) {
       'unauthorized' => const PanacheException(PanacheFailure.unauthorized, '访问令牌无效，请在服务设置中检查', code: 'unauthorized'),
       'foreign_origin' => const PanacheException(PanacheFailure.forbidden, '服务拒绝了本次访问来源', code: 'foreign_origin'),
@@ -419,9 +396,9 @@ class PanacheClient {
       'invalid_font' => const PanacheException(PanacheFailure.invalidParameter, '字体文件无效或不受支持', code: 'invalid_font'),
       'invalid_image' => const PanacheException(PanacheFailure.invalidParameter, '图片无法读取，请更换一张照片', code: 'invalid_image'),
       'missing_background' => const PanacheException(PanacheFailure.invalidParameter, '缺少纸张背景图，请重新选纸', code: 'missing_background'),
-      'invalid_parameter' || 'invalid_upload' =>
-        PanacheException(PanacheFailure.invalidParameter, text, code: code),
-      _ => PanacheException(PanacheFailure.server, text, code: code),
+      'invalid_parameter' => const PanacheException(PanacheFailure.invalidParameter, '请检查排版参数', code: 'invalid_parameter'),
+      'invalid_upload' => const PanacheException(PanacheFailure.invalidParameter, '请检查上传文件', code: 'invalid_upload'),
+      _ => PanacheException(PanacheFailure.server, fallback),
     };
   }
 

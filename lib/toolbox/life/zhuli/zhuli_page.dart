@@ -17,6 +17,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/life_money.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_bath_page.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_coupons_page.dart';
@@ -115,25 +116,6 @@ class _ZhuliPageState extends State<ZhuliPage> {
     }
   }
 
-  // 第一次登录前取同意：手机号与密码发给住理、密码存本机安全存储（住理是新来源）。
-  Future<bool> _consent() async {
-    if (await widget.runtime.store.consent(ZhuliService.serviceId, ZhuliService.consentVersion)) return true;
-    if (!mounted) return false;
-    await waitForCampusRouteSettle(context);
-    if (!mounted) return false;
-    final agreed = await showCampusConfirm(
-      context,
-      title: '使用住理生活',
-      // 长文案：第三方账号的同意说明，写清发给谁、存什么。
-      message: '手机号和密码直接发给住理生活（whxinna.com）；密码存在本机的系统安全存储，会话过期时用来自动重新登录。余额、优惠券和订单不在本机保存。\n\n'
-          '在这里登录后，住理生活官方 App 可能要重新登录，反过来也一样。\n\n'
-          '住理生活是第三方服务，与本应用无关。只用本人的账号，并遵守它的服务条款。',
-      action: '同意并登录',
-    );
-    if (agreed) await widget.runtime.store.grantConsent(ZhuliService.serviceId, ZhuliService.consentVersion);
-    return agreed;
-  }
-
   // 登录、切换或退出账号之后：换成新的账号状态重画（退出了最后一个账号就回登录表单），还在路上的旧账号结果作废（_generation）。
   // 11-24 用户视频：以前只改字段不重画，退出后页面停在旧账号的报错页，⋯ 再点时当前账号已经没了、什么也不发生，像卡住。
   Future<void> _signedIn(String phone) async {
@@ -191,7 +173,7 @@ class _ZhuliPageState extends State<ZhuliPage> {
     ]);
     if (picked == null || !mounted) return;
     if (picked == '+') {
-      final added = await Navigator.of(context).push<String>(CampusPageRoute(builder: (_) => ZhuliLoginPage(service: _service, consent: _consent)));
+      final added = await Navigator.of(context).push<String>(CampusPageRoute(builder: (_) => ZhuliLoginPage(service: _service)));
       if (added != null) await _signedIn(added);
     } else if (picked == '-') {
       final agreed = await showCampusConfirm(context, title: '退出这个账号', message: '本机删掉 ${zhuliMaskedPhone(phone)} 记着的密码，再用要重新登录。', action: '退出', destructive: true);
@@ -229,7 +211,7 @@ class _ZhuliPageState extends State<ZhuliPage> {
                 children: [
                   CampusSurface(
                     padding: EdgeInsets.fromLTRB(16, campusFieldGap(context), 16, 16),
-                    child: ZhuliLoginForm(service: _service, consent: _consent, onSignedIn: (phone) => unawaited(_signedIn(phone))),
+                    child: ZhuliLoginForm(service: _service, onSignedIn: (phone) => unawaited(_signedIn(phone))),
                   ),
                 ],
               );
@@ -237,7 +219,7 @@ class _ZhuliPageState extends State<ZhuliPage> {
             return CustomScrollView(
               physics: const AlwaysScrollableScrollPhysics(),
               slivers: [
-                CampusRefreshControl(onRefresh: _load),
+                CampusRefreshControl(onRefresh: () => LifeHttpBrake.manualRetry(_load)),
                 SliverPadding(
                   padding: campusScrollPadding(context, const EdgeInsets.all(16)),
                   sliver: SliverList.list(
@@ -247,7 +229,7 @@ class _ZhuliPageState extends State<ZhuliPage> {
                       if (_relogin case final reason?)
                         CampusSurface(
                           padding: EdgeInsets.fromLTRB(16, campusFieldGap(context), 16, 16),
-                          child: ZhuliLoginForm(key: ValueKey(phone), service: _service, consent: _consent, phone: phone, reason: reason, onSignedIn: (phone) => unawaited(_signedIn(phone))),
+                          child: ZhuliLoginForm(key: ValueKey(phone), service: _service, phone: phone, reason: reason, onSignedIn: (phone) => unawaited(_signedIn(phone))),
                         )
                       // [人工决策-2026-11-23 12:47:51] 首页按用的多少排（用户截图指出主次不分、常用设备在不显眼处、按钮折行留大块空、最近使用占地方）：
                       // 洗浴提到余额前面；洗浴卡里常用设备与按楼栋选在前、扫码与设备号在后，各一行两个等宽；最近使用默认两台、点「全部」展开；优惠券与订单并成一张卡。
@@ -301,7 +283,7 @@ class _ZhuliPageState extends State<ZhuliPage> {
     if (profile == null || coupons == null) {
       return Column(children: [
         if (_error case final error?)
-          CampusLoadError(message: error, onRetry: () => unawaited(_load()))
+          CampusLoadError(message: error, onRetry: () => unawaited(LifeHttpBrake.manualRetry(_load)))
         else
           const CampusSurface(child: CampusLoading(label: '正在读取账户', inline: true, network: true, remote: '住理生活')),
         pending,

@@ -40,7 +40,6 @@ enum ParseFailureCode {
   provider,
   unavailable,
   cancelled,
-  consentRequired,
 }
 
 class ParseFailure implements Exception {

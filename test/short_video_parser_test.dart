@@ -27,6 +27,7 @@ void main() {
       shortVideoInput('分享 https://v.douyin.com/example/，看看').host,
       'v.douyin.com',
     );
+    expect(shortVideoInput('https://example.com:8080/a').port, 8080);
     for (final value in [
       '无链接',
       'https://example.com/a https://example.org/b',
@@ -34,7 +35,7 @@ void main() {
       'https://10.1.1.1/a',
       'https://user:pass@example.com/a',
       'https://localhost/a',
-      'https://example.com:8080/a',
+      'http://192.168.0.10:8080/a',
       'file:///etc/passwd',
     ]) {
       expect(() => shortVideoInput(value), throwsA(isA<ToolboxException>()));
@@ -121,7 +122,7 @@ void main() {
     final previousLog = campusLog;
     campusLog = logs.add;
     addTearDown(() => campusLog = previousLog);
-    Future<ParseFailure> failure(int code) async {
+    Future<ParseFailure> failure(Object code) async {
       final parser = SvparseVideoParser(
         key: 'test-key',
         client: MockClient((_) async => http.Response.bytes(utf8.encode(jsonEncode({'code': code, 'msg': '没有找到有效内容', 'data': <Object?>[]})), 200)),
@@ -140,6 +141,7 @@ void main() {
     expect((limited.code, limited.retryAfter), (ParseFailureCode.rateLimited, const Duration(seconds: 30)));
     expect((await failure(404)).code, ParseFailureCode.provider);
     expect(logs, ['[Svparse] action=resolve errorType=BusinessCode code=429', '[Svparse] action=resolve errorType=BusinessCode code=404']);
+    expect((await failure('401?key=test-key')).message, isNot(contains('test-key')));
     expect(logs.join(), isNot(contains('test-key')));
   });
   test('仅保留 BugPK 新版来源：带密钥时登记 svparse，没带时不登记', () {
@@ -151,15 +153,29 @@ void main() {
       provider.close();
     }
   });
-  test('陌生响应、业务错误、非HTTPS、内网及清单拒绝', () async {
+  test('HTTP 视频和 HLS 清单带非标准端口，封面、音频、备用视频同样支持', () {
+    final media = normalizeMediaJson({
+      'url': 'http://cdn.example.com:8080/a.M3U8?quality=high',
+      'video_backup': ['http://cdn.example.com/a.mp4'],
+      'cover': 'http://cdn.example.com:8080/cover.jpg',
+      'music': {'url': 'http://cdn.example.com:8080/music.mp3'},
+    }, input, 'svparse');
+    expect(media.videos.first.isHls, isTrue);
+    expect(media.videos.first.url.query, 'quality=high');
+    expect(media.videos.last.isHls, isFalse);
+    expect(media.cover!.url.port, 8080);
+    expect(media.audio.single.url.scheme, 'http');
+  });
+  test('陌生响应、业务错误、凭据、内网及 DASH 清单拒绝', () async {
     for (final body in [
       '<html>blocked</html>',
       '[]',
       '{"code":500}',
       for (final url in [
-        'http://cdn.example.com/a.mp4',
+        'http://user:pass@cdn.example.com/a.mp4',
         'https://127.0.0.1/a.mp4',
-        'https://cdn.example.com/a.m3u8',
+        'http://10.1.0.2:8080/a.m3u8',
+        'https://cdn.example.com/a.mpd',
       ])
         jsonEncode({
           'code': 200,
@@ -176,6 +192,21 @@ void main() {
       );
       parser.close();
     }
+  });
+  test('显示真实 HTTP 状态，响应正文及密钥不进入提示', () async {
+    final parser = SvparseVideoParser(
+      key: 'test-key',
+      client: MockClient((_) async => http.Response('key=test-key', 503)),
+    );
+    addTearDown(parser.close);
+    await expectLater(
+      parser.resolve(input, ToolboxCancellation()),
+      throwsA(isA<ParseFailure>().having(
+        (error) => error.message,
+        'message',
+        allOf(contains('HTTP 503'), isNot(contains('test-key'))),
+      )),
+    );
   });
   test('429携带有界冷却，JSON体容量不超过1MiB', () async {
     for (final response in [
@@ -212,7 +243,44 @@ void main() {
       parser.close();
     }
   });
-  test('自动有序切源、只调用已启用同意源，手动不回退', () async {
+  test('并发解析首个有效结果胜出，取消慢来源，迟到结果不回填缓存', () async {
+    var now = DateTime.utc(2026);
+    final slow = _Provider('slow')..pending = Completer<ParseResult>();
+    final fast = _Provider('fast')..pending = Completer<ParseResult>();
+    final coordinator = ParseCoordinator([slow, fast], clock: () => now);
+    final parsing = coordinator.parse(
+      input,
+      selected: 'auto',
+      enabled: {'slow', 'fast'},
+      cancellation: ToolboxCancellation(),
+    );
+    expect((slow.calls, fast.calls), (1, 1));
+    fast.pending!.complete(fast.result(input));
+    final winner = await parsing.timeout(const Duration(seconds: 1));
+    expect(winner.result.providerId, 'fast');
+    expect(slow.token!.isCancelled, isTrue);
+    slow.pending!.complete(slow.result(input));
+    await Future<void>.delayed(Duration.zero);
+    expect(coordinator.statuses.keys, ['fast']);
+    now = now.add(const Duration(seconds: 2));
+    final cached = await coordinator.parse(
+      input,
+      selected: 'auto',
+      enabled: {'slow', 'fast'},
+      cancellation: ToolboxCancellation(),
+    );
+    expect(cached.fromCache, isTrue);
+    expect(cached.result.providerId, 'fast');
+    expect((slow.calls, fast.calls), (1, 1));
+    await coordinator.parse(
+      input,
+      selected: 'slow',
+      enabled: {'fast'},
+      cancellation: ToolboxCancellation(),
+    );
+    expect(slow.calls, 2, reason: '迟到结果没有成为慢来源自己的缓存');
+  });
+  test('自动模式仅请求已启用来源，单源失败不影响其他来源；手动不回退', () async {
     final first = _Provider('first')
       ..failure = const ParseFailure(ParseFailureCode.provider, '失败');
     final second = _Provider('second');
@@ -222,7 +290,6 @@ void main() {
       input,
       selected: 'auto',
       enabled: {'first', 'second'},
-      consented: {'first', 'second'},
       cancellation: ToolboxCancellation(),
     );
     expect(outcome.result.providerId, 'second');
@@ -238,14 +305,13 @@ void main() {
         input,
         selected: 'first',
         enabled: {'first', 'second'},
-        consented: {'first', 'second'},
         cancellation: ToolboxCancellation(),
       ),
       throwsA(isA<ParseFailure>()),
     );
     expect(second.calls, 1);
   });
-  test('未授权不调用，来源冷却及缓存不串源，刷新绕缓存', () async {
+  test('未启用不调用，来源冷却及缓存不串源，刷新绕缓存', () async {
     var now = DateTime.utc(2026);
     final first = _Provider('first');
     final second = _Provider('second');
@@ -254,8 +320,7 @@ void main() {
       coordinator.parse(
         input,
         selected: 'auto',
-        enabled: {'first'},
-        consented: {},
+        enabled: {},
         cancellation: ToolboxCancellation(),
       ),
       throwsA(isA<ParseFailure>()),
@@ -265,7 +330,6 @@ void main() {
       input,
       selected: 'first',
       enabled: {'first'},
-      consented: {'first'},
       cancellation: ToolboxCancellation(),
     );
     expect(
@@ -273,7 +337,6 @@ void main() {
         input,
         selected: 'first',
         enabled: {'first'},
-        consented: {'first'},
         cancellation: ToolboxCancellation(),
       )).fromCache,
       isTrue,
@@ -282,7 +345,6 @@ void main() {
       input,
       selected: 'second',
       enabled: {'second'},
-      consented: {'second'},
       cancellation: ToolboxCancellation(),
     );
     expect(second.calls, 1);
@@ -291,44 +353,51 @@ void main() {
       input,
       selected: 'first',
       enabled: {'first'},
-      consented: {'first'},
       cancellation: ToolboxCancellation(),
       refresh: true,
     );
     expect(first.calls, 2);
   });
-  test('总预算和取消中断整条尝试链', () async {
-    final hanging = _Provider('first')..pending = Completer<ParseResult>();
-    final second = _Provider('second');
-    final coordinator = ParseCoordinator([
-      hanging,
-      second,
-    ], budget: const Duration(milliseconds: 30));
-    await expectLater(
-      coordinator.parse(
+  test('总预算或手动取消中断所有竞速请求', () async {
+    for (final cancel in [false, true]) {
+      final first = _Provider('first')..pending = Completer<ParseResult>();
+      final second = _Provider('second')..pending = Completer<ParseResult>();
+      final coordinator = ParseCoordinator([
+        first,
+        second,
+      ], budget: const Duration(milliseconds: 100));
+      final token = ToolboxCancellation();
+      final parsing = coordinator.parse(
         input,
         selected: 'auto',
         enabled: {'first', 'second'},
-        consented: {'first', 'second'},
-        cancellation: ToolboxCancellation(),
-      ),
-      throwsA(isA<ParseFailure>()),
-    );
-    expect(second.calls, 0);
-    expect(hanging.token!.isCancelled, isTrue);
+        cancellation: token,
+      );
+      if (cancel) token.cancel();
+      await expectLater(
+        parsing,
+        throwsA(isA<ParseFailure>().having(
+          (error) => error.code,
+          'code',
+          cancel ? ParseFailureCode.cancelled : ParseFailureCode.timeout,
+        )),
+      );
+      expect((first.calls, second.calls), (1, 1));
+      expect(first.token!.isCancelled, isTrue);
+      expect(second.token!.isCancelled, isTrue);
+    }
   });
   test('输入清空后迟到结果不能写回', () async {
     final fixture = ToolboxFixture();
     await fixture.initialize();
     final provider = _Provider('first')..pending = Completer<ParseResult>();
     final coordinator = ParseCoordinator([provider]);
-    await fixture.store.grantConsent('first', '1');
     final controller = ShortVideoController(
       ShortVideoService(coordinator: coordinator, store: fixture.shortVideo.store, downloads: fixture.manager, consents: fixture.store),
     );
     await controller.initialize();
     final parsing = controller.parse(input.toString());
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(provider.calls, 1);
     controller.invalidate();
     provider.pending!.complete(provider.result(input));
     await parsing;
@@ -346,7 +415,6 @@ class _Provider implements ParseProvider {
         name: id,
         host: 'example.com',
         version: '1',
-        consentVersion: '1',
       );
   @override
   final ParseSource source;

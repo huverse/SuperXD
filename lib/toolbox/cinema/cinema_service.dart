@@ -32,7 +32,8 @@ import 'package:superxd/toolbox/toolbox_module.dart';
 // [人工决策-2026-11-21 15:30:18] 改上面「搜索、选集全在手机上直连」一句（用户选「境外转发，直连不通的源才走它」，并在说明了绕过封锁的法律风险后确认照做）：
 // 国内连不上的源（11-21 从国内出口实测 6 个源的接口域名被封，它们的播放列表与分片在国内照样连得上），规则里标 forward，
 // 搜索与选集请求经开发者部署在 Cloudflare 上的转发（server/edge/cinema_forward.ts：只转白名单主机的 GET、不保存不记录、不把手机 IP 转给片源站）；
-// 播放列表、密钥与视频照旧手机直连。同意弹窗写明、改走转发的源重新同意，隐私政策升修订 13。
+// 播放列表、密钥与视频照旧手机直连。
+// [人工决策-2026-12-24 17:20:00] 搜索与选集按验签规则取用，换主机或改走转发也不再逐源确认。
 // 规则写法借鉴 Kazumi（GPL-3.0，与本项目同许可，出处见 assets/third_party_notices.txt），第一版只做它的 API 模式；XPath 规则与网页嗅探下一轮做。
 
 // 组合根注入的规则包来源：中转下发、验签通过的载荷字节，与本机构建号（规则包的 minClient 按它比）。
@@ -40,18 +41,6 @@ class CinemaRulesFeed {
   const CinemaRulesFeed({required this.fetch, required this.versionCode});
   final Future<Uint8List> Function() fetch;
   final Future<int> Function() versionCode;
-}
-
-// 同意的主体：一条片源规则或一个云解析，按接口主机认（换了主机要重新同意）。
-String cinemaRuleSubject(CinemaRule rule) => 'rule:${rule.id}';
-String cinemaParserSubject(CinemaParser parser) => 'parser:${parser.id}';
-
-// 这个源还没同意（新源、换了接口主机或改走境外转发），没发请求（见 CinemaService.chapters）。
-class CinemaConsentNeeded implements Exception {
-  const CinemaConsentNeeded(this.rule);
-  final CinemaRule rule;
-  @override
-  String toString() => 'CinemaConsentNeeded(${rule.id})';
 }
 
 class CinemaPlayable {
@@ -87,7 +76,7 @@ class CinemaService implements ToolboxService {
   // 暂停只为少打连着失败的源；偶发超时这类瞬时故障连着 3 次就被停半小时，源早恢复了还搜不到。同常见熔断的短冷却。
   static const pauseAfter = 3;
   static const pauseFor = Duration(minutes: 2);
-  // 拉规则包失败后这么久内不再去拉（照旧用本机的；页面上的「重试」不等）：进页面、同意、搜索不会接连撞同一个失败的请求。
+  // 拉规则包失败后这么久内不再去拉（照旧用本机的；页面上的「重试」不等）：进页面与搜索不会接连撞同一个失败的请求。
   static const retryGap = Duration(minutes: 5);
   // 选集在内存里留多久、最多几部（规则包换了版本即失效；播放地址可能带签名会过期，所以短；「重新载入」不用缓存）。
   static const chaptersLifetime = Duration(minutes: 10);
@@ -114,6 +103,7 @@ class CinemaService implements ToolboxService {
   late final CinemaCloudParse cloud;
   late final CinemaCatalog catalog;
   CinemaPackage? _package;
+  DateTime? _fetchedAt;
   Future<CinemaPackage>? _loading;
   // 各源连续失败几次、暂停到什么时刻、最后一次失败属于哪类（暂停着时按它分组；只在内存，每个源一项）。
   final _strikes = <String, int>{};
@@ -146,6 +136,7 @@ class CinemaService implements ToolboxService {
     if (cached != null) {
       try {
         service._package = decodeCinemaPackage(cached.payload);
+        service._fetchedAt = cached.fetchedAt;
       } on CinemaRuleException catch (error) {
         campusLog('[Cinema] action=cached_package errorType=CinemaRuleException message=${error.message}');
       }
@@ -158,9 +149,24 @@ class CinemaService implements ToolboxService {
 
   // 当前的规则包：本机没有或拉过超过 refreshGap 才去中转拉；拉不到照旧用本机的，本机也没有才报错；失败后 retryGap 内不再拉。
   // force 为真时不等间隔（页面上的「重试」）。本机有规则包时页面不必等它，见 cinema_page.dart 的 _initialize。
-  Future<CinemaPackage> rules({bool force = false}) => _loading ??= _rules(force).whenComplete(() => _loading = null);
+  // 搜索不再读取同意记录，可能先于后台读库结束。用开库和写入时记下的时刻判断是否过期，
+  // 只有真正的拉取才占用 _loading，避免用户的强制刷新误用一次仅检查缓存的结果。
+  Future<CinemaPackage> rules({bool force = false}) async {
+    if (_loading case final active?) return active;
+    final current = _package;
+    final feed = _feed;
+    final fetchedAt = _fetchedAt;
+    final now = _now();
+    if (feed == null || (!force && current != null && fetchedAt != null && now.difference(fetchedAt) < refreshGap)) {
+      return current ?? (throw const CinemaRuleException('还没拿到片源规则'));
+    }
+    final retryAt = _retryAt;
+    if (!force && retryAt != null && now.isBefore(retryAt)) return current ?? (throw const CinemaRuleException('连不上服务器，拿不到片源规则'));
+    _retryAt = now.add(retryGap);
+    return _loading = _fetchRules(feed, current).whenComplete(() => _loading = null);
+  }
 
-  // 现在能用的规则包：本机有就直接用（到了间隔顺带在后台更新，不等它），没有才等拉取。同意与搜索用它，后台刷新挡不住搜索。
+  // 现在能用的规则包：本机有就直接用（到了间隔顺带在后台更新，不等它），没有才等拉取。后台刷新挡不住搜索。
   Future<CinemaPackage> usable() async {
     final current = _package;
     if (current == null) return rules();
@@ -168,31 +174,25 @@ class CinemaService implements ToolboxService {
     return current;
   }
 
-  Future<CinemaPackage> _rules(bool force) async {
-    final cached = await store.package();
-    final current = _package;
-    final feed = _feed;
-    if (feed == null || (!force && current != null && cached != null && _now().difference(cached.fetchedAt) < refreshGap)) {
-      return current ?? (throw const CinemaRuleException('还没拿到片源规则'));
-    }
-    final retryAt = _retryAt;
-    if (!force && retryAt != null && _now().isBefore(retryAt)) return current ?? (throw const CinemaRuleException('连不上服务器，拿不到片源规则'));
-    _retryAt = _now().add(retryGap);
+  Future<CinemaPackage> _fetchRules(CinemaRulesFeed feed, CinemaPackage? current) async {
     try {
       final payload = await feed.fetch();
       final fetched = decodeCinemaPackage(payload);
-      if (current != null && fetched.version <= current.version) {
-        _retryAt = null;
-        await store.touchPackage(_now());
-        return current;
-      }
-      if (fetched.minClient > await feed.versionCode()) {
+      final newer = current == null || fetched.version > current.version;
+      final incompatible = newer && fetched.minClient > await feed.versionCode();
+      if (incompatible) {
         campusLog('[Cinema] action=rules skip=min_client version=${fetched.version}');
         if (current == null) throw const CinemaRuleException('片源规则要更新应用才能用');
-        await store.touchPackage(_now());
+      }
+      final fetchedAt = _now();
+      if (current != null && (!newer || incompatible)) {
+        await store.touchPackage(fetchedAt);
+        _fetchedAt = fetchedAt;
+        _retryAt = null;
         return current;
       }
-      await store.savePackage(fetched.version, payload, _now());
+      await store.savePackage(fetched.version, payload, fetchedAt);
+      _fetchedAt = fetchedAt;
       _retryAt = null;
       campusLog('[Cinema] action=rules version=${fetched.version} rules=${fetched.rules.length} parsers=${fetched.parsers.length}');
       return _package = fetched;
@@ -205,24 +205,15 @@ class CinemaService implements ToolboxService {
     }
   }
 
-  // 还没同意过的（新源、换了主机的）。
-  Future<List<CinemaRule>> unconsentedRules(CinemaPackage package) async {
-    final granted = await store.consents();
-    return [for (final rule in package.rules) if (granted[cinemaRuleSubject(rule)] != rule.host) rule];
-  }
+  // 兼容搜索页的准备步骤。所有验签规则都能直接使用，无需查询旧的同意记录。
+  Future<List<CinemaRule>> unconsentedRules(CinemaPackage package) async => const [];
 
-  Future<bool> parserConsented(CinemaParser parser) async => (await store.consents())[cinemaParserSubject(parser)] == parser.host;
-
-  Future<void> grantRules(Iterable<CinemaRule> rules) => store.grant({for (final rule in rules) cinemaRuleSubject(rule): rule.host});
-
-  Future<void> grantParser(CinemaParser parser) => store.grant({cinemaParserSubject(parser): parser.host});
-
-  // 多源并行搜索（只搜同意过的源），按片名加年份聚合，边搜边给快照（CinemaSearchResult.pending 是还没回来的源数，最后一份为 0）。
+  // 多源并行搜索，按片名加年份聚合，边搜边给快照（CinemaSearchResult.pending 是还没回来的源数，最后一份为 0）。
   // 一个源失败只进 failures，不影响别的源；暂停着的源不去请求、直接列进 failures。结果按第一次出现的先后排、只往后加，搜的过程中不跳动。
   // cancel 完成时中断还没回来的请求。fresh 为真时不用最近的搜索结果（见 searchCacheLifetime），页面上同一个词再按一次搜索就是它。
   Stream<CinemaSearchResult> search(String keyword, {Future<void>? cancel, bool fresh = false}) => _search(keyword, cancel: cancel, fresh: fresh);
 
-  // only 为空是全部同意过的源；「找其他片源」只搜这部片还没有的、刚才没失败的源。
+  // only 为空是规则包中的全部源；「找其他片源」只搜这部片还没有的、刚才没失败的源。
   // 首条带片名的结果与全部结束都立即推快照；中间各源紧挨着返回时按约两帧（32ms）合并一次，避免十几个源连珠炮回来时列表一秒重排十几次。
   Stream<CinemaSearchResult> _search(String keyword, {Future<void>? cancel, bool fresh = false, bool Function(CinemaRule rule)? only}) {
     late final StreamController<CinemaSearchResult> out;
@@ -246,13 +237,12 @@ class CinemaService implements ToolboxService {
         unawaited(() async {
           try {
             final package = await usable();
-            final granted = await store.consents();
             if (out.isClosed) return;
             final now = _now();
             final failures = <CinemaFailure>[];
             final active = <CinemaRule>[];
             for (final rule in package.rules) {
-              if (granted[cinemaRuleSubject(rule)] != rule.host || (only != null && !only(rule))) continue;
+              if (only != null && !only(rule)) continue;
               final until = _pausedUntil[rule.id];
               if (until != null && now.isBefore(until)) {
                 failures.add(CinemaFailure(ruleId: rule.id, name: rule.name, message: '${rule.name}连续没连上，${formatCampusClock(until)}前先不搜', kind: _lastFailure[rule.id] ?? CinemaFailureKind.broken, paused: true));
@@ -472,7 +462,7 @@ class CinemaService implements ToolboxService {
   };
 
   // [人工决策-2026-11-21 11:59:29] 播放页「找其他片源」（用户选「点了才搜」，同 TVBox、Kazumi 的换源；没选续播时后台自动补搜）：
-  // 从「看过的」续播只带着当时那个源，源坏了或下架就没得换。点了才按片名搜同意过的源（暂停着的照旧不搜），
+  // 从「看过的」续播只带着当时那个源，源坏了或下架就没得换。点了才按片名搜其他源（暂停着的照旧不搜），
   // 聚合键（片名加年份）与这部片相同的源接进这部片（addSource，已打开的菜单随之多出来），由用户自己选；返回新加了几个。cancel 完成时不再等。
   // 11-21 Codex 总交接第 7.2 节：这部片已经有的源、recentFailure 内刚失败过的源不再搜（刚失败的立刻再打一次多半还是失败，白占对方与流量）；
   // 一分钟内搜过同一个词的源直接用那次的结果（见 searchCacheLifetime）。
@@ -507,18 +497,13 @@ class CinemaService implements ToolboxService {
   // 一个源里这部片的选集（只留能直接播的线路），没有可播的报错让用户换源。先看缓存（选集页取过的，再看这条片源搜索自带的 carried）；
   // 同一部片同时只发一次，选集页与播放页一起等；cancel 完成时这一处不等了（抛 RequestAbortedException），别处还在等就不中断请求。
   // fresh 为真时不用缓存（「重新载入」）。
-  // 先核对同意（11-22 Codex 复核 P1：原来只在首页搜索前核，续播、选集页、换源直接取选集，源换了接口主机或加了境外转发也照发）：
-  // 这个源没同意过、或同意时的接口主机不是现在的（含转发主机，见 CinemaRule.host），不发请求，抛 CinemaConsentNeeded，页面当场问（cinema_consent.dart）。
-  // 放在看缓存之前：核对要读本机库，放在后面的话等它时另一处已经取完，这里会再发一次。
   Future<List<CinemaRoad>> chapters(CinemaRule rule, String source, {bool fresh = false, Future<void>? cancel, (DateTime, List<CinemaRoad>)? carried}) async {
-    var gone = false;
-    unawaited(cancel?.then((_) => gone = true));
-    final allowed = await consented(rule);
-    // 等授权记录时可能已经换源，取消优先于提示同意或发请求。
-    if (gone) throw http.RequestAbortedException();
-    if (!allowed) {
-      campusLog('[Cinema] action=chapters consent=missing rule=${rule.id}');
-      throw CinemaConsentNeeded(rule);
+    // 留出当前事件轮次接收已经发出的换源或离开通知，避免为立即取消的选集启动请求。
+    if (cancel != null) {
+      var gone = false;
+      unawaited(cancel.then((_) => gone = true));
+      await Future<void>.delayed(Duration.zero);
+      if (gone) throw http.RequestAbortedException();
     }
     final key = _chaptersKey(rule, source);
     if (!fresh) {
@@ -535,9 +520,6 @@ class CinemaService implements ToolboxService {
     }));
     return shared.wait(cancel);
   }
-
-  // 这个源同意过、且同意的就是现在的接口主机。
-  Future<bool> consented(CinemaRule rule) async => (await store.consents())[cinemaRuleSubject(rule)] == rule.host;
 
   // current 为假时（「重新载入」另起了更新的一次）不写缓存：新的先回来、旧的后回来时，旧地址不会盖掉新的。
   Future<List<CinemaRoad>> _fetchChapters(CinemaRule rule, String source, String key, Future<void> abort, {required bool Function() current}) async {
@@ -569,7 +551,7 @@ class CinemaService implements ToolboxService {
   void release(CinemaPlayable playable) => _proxy.release(playable.uri);
 
   // [人工决策-2026-11-20 20:32:51] 预取（Codex 建议第 6 条，用户选「快播完时预取下一集，再加选集页预取当前集」）：选集页取到选集后预取「接着看」那一集（没看过就第一集），
-  // 一集剩最后 2 分钟时预取下一集。只取播放清单（主清单再取第一个码率的子清单）并探好域名前置，几 KB，发给的是用户同意过的同一个片源站；
+  // 一集剩最后 2 分钟时预取下一集。只取播放清单（主清单再取第一个码率的子清单）并探好域名前置，几 KB，发给的是同一个片源站；
   // 结果在本机代理里留几分钟（直播清单不留），出错只记日志。直链（不是 m3u8）不预取。cancel 由发起的页面管（换源、离开时完成），别处还在等同一份就不中断。
   Future<void> warm(String url, {CinemaRule? rule, Future<void>? cancel}) async {
     if (!cinemaPlaylistUrl(url)) return;
@@ -601,7 +583,7 @@ class CinemaService implements ToolboxService {
     await store.close();
   }
 
-  // 清除数据：删掉 cinema.db（规则包缓存、同意记录、看过的记录）与海报磁盘缓存，再用要重新拉规则、重新同意。
+  // 清除数据：删掉 cinema.db（规则包缓存、旧版同意记录、看过的记录）与海报磁盘缓存，再用要重新拉规则。
   @override
   Future<void> clearData() async {
     await close();

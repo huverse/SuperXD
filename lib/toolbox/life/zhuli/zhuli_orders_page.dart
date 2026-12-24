@@ -13,6 +13,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/life_money.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_client.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_coupons_page.dart';
@@ -121,6 +122,7 @@ class _ZhuliOrdersPageState extends State<ZhuliOrdersPage> {
     final loaded = _loaded.contains(_tab), loading = _loading.contains(_tab), error = _errors[_tab];
     final more = _tab == _OrderTab.consume ? _consumeEnd != null : _rechargePage != null;
     final empty = _tab == _OrderTab.consume ? _consume.isEmpty : _recharge.isEmpty;
+    void loadPage() => unawaited(error == null ? _load(_tab) : LifeHttpBrake.manualRetry(() => _load(_tab)));
     return Scaffold(
       appBar: AppBar(
         leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
@@ -144,7 +146,7 @@ class _ZhuliOrdersPageState extends State<ZhuliOrdersPage> {
               ),
               const SizedBox(height: CampusGap.large),
               if (!loaded && error != null)
-                CampusLoadError(message: error, onRetry: () => unawaited(_load(_tab)))
+                CampusLoadError(message: error, onRetry: loadPage)
               else if (!loaded)
                 const CampusLoading(label: '正在读取订单', inline: true, network: true, remote: '住理生活')
               else if (empty)
@@ -160,7 +162,7 @@ class _ZhuliOrdersPageState extends State<ZhuliOrdersPage> {
                 if (more)
                   Center(
                     child: TextButton.icon(
-                      onPressed: loading ? null : () => unawaited(_load(_tab)),
+                      onPressed: loading ? null : loadPage,
                       icon: loading ? null : const CampusIcon(CampusIcons.expand),
                       label: CampusBusyContent(busy: loading, label: '加载更多', busyLabel: '读取中'),
                     ),
@@ -235,7 +237,7 @@ class _DetailSheetState<T> extends State<_DetailSheet<T>> {
                   if (snapshot.hasError) {
                     final error = snapshot.error;
                     return CampusLoadError(message: error is ZhuliException ? error.message : '没读到详情', onRetry: () => setState(() {
-                      _value = widget.read();
+                      _value = LifeHttpBrake.manualRetry(widget.read);
                     }));
                   }
                   return CampusFieldTable(rows: widget.rows(snapshot.data as T));

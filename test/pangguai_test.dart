@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -110,6 +111,8 @@ class _FakePangguai {
   var orderCounter = 0;
   final orders = <String, Map<String, Object?>>{};
   var waterBalance = 4.65;
+  var merchant = 'ABCD', merchantArea = 'DCBA', waterAccount = 'A1';
+  var rechargeAmount = 10, giftAmount = 0;
   var waterState = 0;
   var waterAvailable = true, hotAvailable = true;
   var waterWorkStatus = 1;
@@ -181,7 +184,7 @@ class _FakePangguai {
     if (blocked.contains(path)) return http.Response('<html>blocked</html>', 405);
     if (request.url.host == 'apwork.cn') {
       return _json({'success': fields['token'] == 'W-S' ? 'success' : 'token', 'giftAmountList': [
-        {'giftAmountSubId': 64950, 'rechargeAmount': 10, 'giftAmount': 0},
+        {'giftAmountSubId': 64950, 'rechargeAmount': rechargeAmount, 'giftAmount': giftAmount},
         {'giftAmountSubId': 64953, 'rechargeAmount': 100, 'giftAmount': 10},
       ]});
     }
@@ -282,8 +285,8 @@ class _FakePangguai {
           'respCode': '0000',
           'token': 'W-S',
           'deviceWorkStatus': waterWorkStatus,
-          'redirectUrl': 'https://apwork.cn/ewash/water-qie/recharge.html?merchantId=ABCD&washerAreaId=DCBA',
-          'accountInfo': {'accountId': 'A1', 'areaId': 6519, 'amount': waterBalance, 'giftAmount': 0.0, 'totalBalance': waterBalance, 'isShare': 1},
+          'redirectUrl': 'https://apwork.cn/ewash/water-qie/recharge.html?merchantId=$merchant&washerAreaId=$merchantArea',
+          'accountInfo': {'accountId': waterAccount, 'areaId': 6519, 'amount': waterBalance, 'giftAmount': 0.0, 'totalBalance': waterBalance, 'isShare': 1},
           'waterInit': {'maxWater': 5.0, 'balanceLimit': 0.3},
           'deviceInfo': {'macAddress': '0QHJM0000001', 'buildName': '合成公寓', 'floors': '2', 'washerId': 'W1', 'deviceStatus': 0, 'areaName': '合成校区'},
           'accountShare': [{'areaId': 6519, 'totalBalance': waterBalance, 'areaName': '合成校区'}],
@@ -514,6 +517,15 @@ void main() {
       }
     });
 
+    test('水卡充值金额和赠额必须精确到分，拒绝空编号和重复编号', () {
+      Map<String, Object> row(String id, String amount, String gift) => {'giftAmountSubId': id, 'rechargeAmount': amount, 'giftAmount': gift};
+      final good = row('1', '10.000', '0.1200');
+      expect(decodePangguaiRechargeTiers({'giftAmountList': [good]}).single, (id: '1', amount: 1000, gift: 12));
+      for (final bad in [good, row('', '10', '0'), row('2', '9.999', '0'), row('2', '10', '0.001'), row('2', '0', '0')]) {
+        expect(() => decodePangguaiRechargeTiers({'giftAmountList': [good, bad]}), throwsA(isA<PangguaiException>()));
+      }
+    });
+
     test('饮水机的两套凭据与充值标识分开；充值链接同官方的两次编码', () {
       final water = decodePangguaiWater(_hash, {
         'respCode': '0000', 'token': 'W-S', 'deviceName': '合成直饮水', 'redirectUrl': 'https://apwork.cn/ewash/water-qie/recharge.html?merchantId=ABCD&washerAreaId=DCBA',
@@ -570,14 +582,28 @@ void main() {
       await expectLater(kit.service.signIn(_phone, '0000', dark: false), throwsA(isA<PangguaiException>().having((error) => error.message, 'message', '验证码错误')));
     });
 
-    test('回 405 就停 30 秒：同一个域名这段时间里不再发任何请求，也不读拦截页', () async {
+    test('回 405 就停 30 秒：同一个域名不再自动请求，也不读拦截页', () async {
       final kit = _Kit();
       await kit.signIn();
       kit.fake.blocked.add('/order/list');
-      await expectLater(kit.service.ongoing(_phone), throwsA(isA<PangguaiException>().having((error) => (error.failure, error.message), 'failure', (PangguaiFailure.blocked, '胖乖生活暂时拒绝访问，30 秒后再试'))));
+      await expectLater(kit.service.ongoing(_phone), throwsA(isA<PangguaiException>()
+          .having((error) => error.failure, 'failure', PangguaiFailure.blocked)
+          .having((error) => error.message, 'message', allOf(contains('HTTP 405'), contains('手动重试'), isNot(contains('<html>'))))));
       final before = kit.fake.requests.length;
       await expectLater(kit.service.inspect(_phone, _washer), throwsA(isA<PangguaiException>().having((error) => error.failure, 'failure', PangguaiFailure.blocked)));
       expect(kit.fake.requests.length, before);
+    });
+
+    test('接口报错保留 HTTP 状态或业务码，不展示令牌和验证码', () async {
+      var status = 200;
+      final transport = PangguaiHttp(client: MockClient((_) async => http.Response.bytes(
+        utf8.encode(jsonEncode({'code': 701, 'msg': 'Bearer synthetic / 验证码 123456'})), status,
+      )));
+      addTearDown(transport.close);
+      Future<Object?> call() => transport.post('/test', const {});
+      await expectLater(call(), throwsA(isA<PangguaiException>().having((e) => e.message, 'message', '胖乖生活没有办成（701）')));
+      status = 503;
+      await expectLater(call(), throwsA(isA<PangguaiException>().having((e) => e.message, 'message', '胖乖生活暂时不可用（HTTP 503）')));
     });
 
     test('请求策略同住理（人工决策见 life_http_brake.dart）：不排队，一起发的请求同时在路上', () async {
@@ -629,7 +655,21 @@ void main() {
       expect((state.active, state.accounts.single.phone), (_other, _other));
     });
 
-    test('下单：先取位置，再一起重取详情与档位、之后依次试算与下单；价变了不下单交回新价；取不到位置一个请求都不发；下单没等到回复报不确定', () async {
+    test('扫码后预读位置仍在等待，超时后不另等一次定位', () async {
+      final kit = _Kit();
+      await kit.signIn();
+      final locating = kit.locator.hold = Completer<void>();
+      kit.locator.problem = PangguaiLocationProblem.unavailable;
+      final warming = kit.service.warmLocation();
+      final placing = kit.service.place(_phone, goodsId: _washer, skuId: '1102', expected: 100, scanned: true);
+      locating.complete();
+      await warming;
+      expect(await placing, kit.fake.orders.keys.single);
+      expect(kit.locator.asked, [false]);
+      expect(kit.fake.requests.last.headers['lat'], '');
+    });
+
+    test('下单：先取位置，再一起重取详情与档位、之后依次试算与下单；价变了不下单交回新价；非扫码取不到位置一个请求都不发；下单没等到回复报不确定', () async {
       final kit = _Kit();
       await kit.signIn();
       kit.fake.requests.clear();
@@ -1807,15 +1847,56 @@ void main() {
       await loadMore();
     });
 
-    testWidgets('没登录时是登录表单：先同意，要人机验证时先弹验证再发码，60 秒后才能再发，登录后是账号卡', (tester) async {
+    testWidgets('冷却期阻止自动请求，订单手动重试能直接请求，成功后恢复自动请求', (tester) async {
+      await tester.runAsync(kit.signIn);
+      kit.fake.blocked.add('/order/list');
+      await show(tester, PangguaiOrdersPage(service: kit.service, phone: _phone));
+      expect(find.textContaining('HTTP 405'), findsOneWidget);
+      kit.fake.blocked.clear();
+      await tester.pumpWidget(const SizedBox());
+      await show(tester, PangguaiOrdersPage(service: kit.service, phone: _phone));
+      expect(kit.fake.paths().where((path) => path == '/order/list'), hasLength(1));
+      expect(find.textContaining('HTTP 405'), findsOneWidget);
+      await tester.tap(find.text('重试'));
+      await _settle(tester);
+      expect(find.text('还没有订单'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await show(tester, PangguaiOrdersPage(service: kit.service, phone: _phone));
+      expect(find.text('还没有订单'), findsOneWidget);
+      expect(kit.fake.paths().where((path) => path == '/order/list'), hasLength(3));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('发码与登录同帧互斥，倒计时期间旧回调也不能重复发码', (tester) async {
+      kit.fake.needsCaptcha = true;
+      await show(tester, PangguaiPage(runtime: runtime()));
+      await tester.enterText(find.widgetWithText(TextField, '胖乖生活手机号'), _phone);
+      await tester.enterText(find.widgetWithText(TextField, '短信验证码'), _code);
+      final send = tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '获取验证码')).onPressed!;
+      final submit = tester.widget<FilledButton>(find.widgetWithText(FilledButton, '登录')).onPressed!;
+      send();
+      send();
+      submit();
+      await _settle(tester);
+      expect(kit.captcha.shown, 1);
+      send();
+      submit();
+      submit();
+      await _settle(tester);
+      expect(kit.captcha.shown, 2);
+      expect(kit.fake.paths().where((path) => path == '/common/sms/sendCode'), hasLength(1));
+      expect(kit.fake.paths().where((path) => path == '/user/reg'), hasLength(1));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('没登录时直接发码，发码和登录保留易盾验证，60 秒后才能再发，登录后是账号卡', (tester) async {
       kit.fake.needsCaptcha = true;
       await show(tester, PangguaiPage(runtime: runtime()));
       await tester.enterText(find.widgetWithText(TextField, '胖乖生活手机号'), _phone);
       await tester.tap(find.text('获取验证码'));
       await _settle(tester);
-      expect(find.text('使用胖乖生活'), findsOneWidget);
-      await tester.tap(find.text('同意并继续'));
-      await _settle(tester);
+      expect(find.text('使用胖乖生活'), findsNothing);
+      expect(find.text('同意并继续'), findsNothing);
       expect((kit.captcha.shown, kit.fake.paths().last), (1, '/common/sms/sendCode'));
       expect(find.textContaining('秒后重发'), findsOneWidget);
       await tester.enterText(find.widgetWithText(TextField, '短信验证码'), _code);
@@ -1824,7 +1905,8 @@ void main() {
       expect(find.text('合成用户'), findsOneWidget);
       expect(find.text('138****0001'), findsOneWidget);
       expect(find.text('附近门店'), findsOneWidget);
-      expect(await tester.runAsync(() => fixture.store.consent(PangguaiService.serviceId, PangguaiService.consentVersion)), isTrue);
+      expect(kit.captcha.shown, 2);
+      expect(kit.fake.paths().where((path) => path == '/captcha/checkCaptcha'), hasLength(2));
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -2765,7 +2847,35 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('不能用的设备写原因、不给下单；下单要位置：没权限原地写明并给「去设置」', (tester) async {
+    testWidgets('扫码后定位失败可留空坐标，变价仍须重新确认，按空坐标签名且只建一次单', (tester) async {
+      await tester.runAsync(kit.signIn);
+      kit.locator.problem = PangguaiLocationProblem.unavailable;
+      kit.alipay.onPay = () => kit.fake.pay(kit.fake.orders.keys.single);
+      await show(tester, PangguaiDevicePage(service: kit.service, phone: _phone, code: (key: 'NQT', value: _nqt)));
+      expect(kit.fake.paths(), contains('/goods/scan/v2'));
+      await tester.tap(find.text('桶自洁'));
+      await _settle(tester);
+      kit.fake.bump = 1;
+      await tester.tap(find.text('下单并付款 ¥1.00'));
+      await _settle(tester);
+      expect(kit.fake.orders, isEmpty);
+      expect(kit.alipay.paid, isEmpty);
+      expect(find.text('价格变成 ¥1.01 了，确认后再点一次'), findsOneWidget);
+      await tester.tap(find.text('下单并付款 ¥1.01'));
+      await _settle(tester);
+      await _settle(tester);
+      final create = kit.fake.requests.singleWhere((request) => request.path == '/trade/create');
+      expect((create.headers['lat'], create.headers['lng']), ('', ''));
+      expect(
+        create.headers['orderrisksign'],
+        pangguaiRiskSign('/trade/create', token: 'T1', timestamp: create.headers['orderRiskTimestamp']!, category: '00', imei: '860000000000001', latitude: '', longitude: ''),
+      );
+      expect(kit.alipay.paid, hasLength(1));
+      expect(find.text('使用中'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('不能用的设备写原因、不给下单；非扫码下单要位置：没权限原地写明并给「去设置」', (tester) async {
       await tester.runAsync(kit.signIn);
       await show(tester, PangguaiDevicePage(service: kit.service, phone: _phone, goodsId: _offline));
       expect(find.textContaining('4204'), findsOneWidget);
@@ -2781,6 +2891,52 @@ void main() {
       await _settle(tester);
       expect(kit.locator.opened, [PangguaiLocationProblem.denied]);
       expect(kit.fake.orders, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('水卡充值先复核商户、区域、账号、金额和赠额，变化时清空选择，同帧只跳一次支付宝', (tester) async {
+      await tester.runAsync(kit.signIn);
+      const channel = MethodChannel('plugins.flutter.io/url_launcher');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      var launches = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'launch') launches++;
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await tester.binding.setSurfaceSize(const Size(400, 1200));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await show(tester, PangguaiWaterPage(service: kit.service, phone: _phone, hash: _hash));
+      await tester.tap(find.text('充值'));
+      await _settleWater(tester);
+      Finder pay() => find.widgetWithText(FilledButton, '去支付宝充 ¥${lifeYuan(kit.fake.rechargeAmount * 100)}');
+      for (final change in <void Function()>[
+        () => kit.fake.merchant = 'CDEF',
+        () => kit.fake.merchantArea = 'BAFE',
+        () => kit.fake.waterAccount = 'A2',
+        () => kit.fake.rechargeAmount = 20,
+        () => kit.fake.giftAmount = 1,
+      ]) {
+        final press = tester.widget<FilledButton>(pay()).onPressed!;
+        change();
+        await tester.pump(const Duration(seconds: 4));
+        await _settleWater(tester);
+        press();
+        await _settleWater(tester);
+        expect(launches, 0);
+        expect(find.text('充值信息已变化，请重新选择档位'), findsOneWidget);
+        expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, '去支付宝充值')).onPressed, isNull);
+        await tester.tap(find.byKey(const ValueKey('64950')));
+        await tester.pump();
+      }
+      expect(find.text('¥20.00 送 ¥1.00'), findsOneWidget);
+      final press = tester.widget<FilledButton>(pay()).onPressed!;
+      final before = kit.fake.paths().where((path) => path == '/distributor/scan').length;
+      press();
+      press();
+      await _settleWater(tester);
+      expect(kit.fake.paths().where((path) => path == '/distributor/scan'), hasLength(before + 1));
+      expect(launches, 1);
       await tester.pumpWidget(const SizedBox());
     });
 
