@@ -13,8 +13,12 @@ import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
 import 'package:superxd/page/share_card_view.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
+
+import 'anime_ui_support.dart';
+import 'text_fit_support.dart';
 
 final _list = AnimeWatchListShare(items: const [
   AnimeWatchListItem(title: '星海', bangumiId: 1),
@@ -109,6 +113,33 @@ void main() {
     expect(workspace.imported, same(_list));
     expect(workspace.closed, isTrue);
     expect(find.text('已导入'), findsOneWidget);
+  });
+
+  testWidgets('公开番单窄屏大字无裁切，宽屏列表居中，未接入导入时不显示按钮', (tester) async {
+    final runtime = ToolboxRuntime(catalog: toolboxCatalog, features: _Gate()..enabled = true);
+    addTearDown(runtime.close);
+    final card = AnimeWatchListShare(
+      items: const [
+        AnimeWatchListItem(
+          title: '星空旅人和海岸边的灯塔守望者',
+          bangumiId: 123456,
+          watchedEpisodes: 237,
+          totalEpisodes: 365,
+          referenceUrl: 'https://bgm.tv/subject/123456',
+        ),
+      ],
+    );
+    final page = runtime.module('cinema')!.openShared!(card)!;
+    for (final width in [360.0, 900.0]) {
+      await animePump(tester, page, width: width);
+      expect(find.byType(CampusModuleBar), findsOneWidget);
+      expect(find.text('导入追番'), findsNothing);
+      expect(find.text('当前环境无法导入番单'), findsOneWidget);
+      expect(find.text('已看 237/365 集'), findsOneWidget);
+      expect(tester.getSize(find.byType(ListView)).width, width == 360 ? width : AnimeWidth.list);
+      expect(tester.getCenter(find.byType(ListView)).dx, width / 2);
+      expect(scanTexts(tester).where((issue) => issue.kind.contains('clip')), isEmpty);
+    }
   });
 
   testWidgets('一起看邀请仅主动复制公开文本，保留 TLS 方式与分集身份', (tester) async {
