@@ -11,8 +11,10 @@ import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/toolbox/cinema/anime/danmaku/anime_danmaku_engine.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
 import 'package:uuid/uuid.dart';
@@ -97,6 +99,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
   late int _perSecond, _onScreen;
   late double _stroke;
   bool _disposed = false, _loading = false, _loaded = false;
+  bool _imported = false, _unmatched = false;
   int _generation = 0;
   String? _error;
   bool _canRetry = false;
@@ -223,6 +226,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
     if (previous._loadedSidecar == null || identical(previous._loadedSidecar, sidecar?.call())) {
       _loadedSidecar = previous._loadedSidecar;
       _loaded = previous._loaded;
+      _imported = previous._imported;
       _items = previous._items;
     }
     _sent.addAll(previous._sent);
@@ -251,6 +255,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
       final items = await _decode(bytes);
       if (stop.isCompleted) return null;
       _loadedSidecar = read;
+      _imported = false;
       return items;
     } finally {
       if (_sidecarCancel == stop) _sidecarCancel = null;
@@ -272,6 +277,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
             mayMatch()) {
           final id = await match(episode, mayMatch);
           if (!mayMatch()) return null;
+          _unmatched = id == null || id <= 0;
           if (id != null && id > 0) await _saveMap(id: id, autoAllowed: mayMatch);
         }
         if (!current() || automatic && danmakuAutoAllowed?.call() == false) return null;
@@ -389,6 +395,8 @@ class AnimeDanmakuSession extends ChangeNotifier {
         _temporaryId = null;
         _invalidate();
         _loadedSidecar = null;
+        _imported = false;
+        _unmatched = false;
         _loaded = false;
         _items = const [];
         _filtered = null;
@@ -414,6 +422,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
     if (items.isEmpty) throw const FormatException('没有可用弹幕');
     _invalidate();
     _loadedSidecar = null;
+    _imported = true;
     _loaded = true;
     _items = items;
     _filtered = null;
@@ -479,9 +488,11 @@ class AnimeDanmakuSession extends ChangeNotifier {
 
   Widget overlay() => AnimeDanmakuOverlay(controller: controller);
 
+  Widget panel() => _DanmakuPanel(key: ObjectKey(this), session: this);
+
   Future<void> show(BuildContext context) => showCampusSheet<void>(
     context: context,
-    builder: (_) => _DanmakuSheet(session: this),
+    builder: (_) => CampusSheetPanel(child: panel()),
   );
 
   @override
@@ -494,16 +505,17 @@ class AnimeDanmakuSession extends ChangeNotifier {
   }
 }
 
-class _DanmakuSheet extends StatefulWidget {
-  const _DanmakuSheet({required this.session});
+class _DanmakuPanel extends StatefulWidget {
+  const _DanmakuPanel({super.key, required this.session});
   final AnimeDanmakuSession session;
 
   @override
-  State<_DanmakuSheet> createState() => _DanmakuSheetState();
+  State<_DanmakuPanel> createState() => _DanmakuPanelState();
 }
 
-class _DanmakuSheetState extends State<_DanmakuSheet> {
+class _DanmakuPanelState extends State<_DanmakuPanel> {
   AnimeDanmakuSession get session => widget.session;
+  Timer? _saveStyleTimer;
   final _message = TextEditingController();
   final _mapping = TextEditingController();
   final _patternInput = TextEditingController();
@@ -516,6 +528,7 @@ class _DanmakuSheetState extends State<_DanmakuSheet> {
 
   @override
   void dispose() {
+    _flushStyle();
     for (final input in [_message, _mapping, _patternInput, _search]) {
       input.dispose();
     }
@@ -552,11 +565,14 @@ class _DanmakuSheetState extends State<_DanmakuSheet> {
     if (mounted) showCampusToast(context, '已导入 ${session._items.length} 条弹幕');
   }
 
+  bool get _canMap =>
+      session.enabled && session._gateway != null && session._sources.contains(AnimeDanmakuSource.danDan);
+
   Future<void> _searchShows() async {
     final keyword = _search.text.trim();
-    if (keyword.isEmpty || !session.enabled || session._gateway == null) return;
+    if (keyword.isEmpty || !_canMap) return;
     final matches = await session.searchDanDan!(keyword).timeout(const Duration(seconds: 20));
-    if (!mounted || !session.enabled || session._disposed) return;
+    if (!mounted || !_canMap) return;
     _selected = null;
     _matches = matches;
     _episodes = const [];
@@ -564,9 +580,9 @@ class _DanmakuSheetState extends State<_DanmakuSheet> {
   }
 
   Future<void> _expand(AnimeDanDanShow show) async {
-    if (!session.enabled || session._gateway == null) return;
+    if (!_canMap) return;
     final episodes = await show.episodes().timeout(const Duration(seconds: 20));
-    if (!mounted || !session.enabled || session._disposed) return;
+    if (!mounted || !_canMap) return;
     if (episodes.isEmpty) {
       showCampusToast(context, '未找到分集');
       return;
@@ -584,6 +600,7 @@ class _DanmakuSheetState extends State<_DanmakuSheet> {
       final ok = await showCampusConfirm(context, title: '更换弹幕分集？', message: '本集将改用弹弹play 分集 $id。', action: '更换');
       if (!ok || !mounted || session._disposed) return;
     }
+    if (!_canMap) return;
     await session.mapEpisode(id);
     if (mounted) {
       _matches = const [];
@@ -674,6 +691,23 @@ class _DanmakuSheetState extends State<_DanmakuSheet> {
     },
   );
 
+  // 拖动即时预览，落盘合并。系统中断手势、读屏增减或收起面板也要保存最后一档。
+  void _flushStyle() {
+    if (_saveStyleTimer == null) return;
+    _saveStyleTimer!.cancel();
+    _saveStyleTimer = null;
+    unawaited(_persistStyle());
+  }
+
+  Future<void> _persistStyle() async {
+    try {
+      await session._saveSettings();
+    } catch (e, stack) {
+      _log('style', e, stack);
+      if (mounted) showCampusToast(context, '样式未保存');
+    }
+  }
+
   Widget _slider(
     String name,
     double value,
@@ -685,64 +719,128 @@ class _DanmakuSheetState extends State<_DanmakuSheet> {
   }) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      Text(name),
-      Slider(
-        value: value.clamp(min, max),
-        min: min,
-        max: max,
-        divisions: steps,
-        onChanged: (next) {
+      Text(name, style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
+      CampusSlider(
+        label: name,
+        value: (value.clamp(min, max) - min) / (max - min),
+        onChanged: (fraction) {
+          if (session._disposed) return;
+          final next = min + (max - min) * (fraction * steps).round() / steps;
+          if (value == next) return;
           change(next);
           session._style();
           session._refresh();
+          if (save) {
+            _saveStyleTimer?.cancel();
+            _saveStyleTimer = Timer(const Duration(milliseconds: 300), _flushStyle);
+          }
         },
-        onChangeEnd: save
-            ? (_) async {
-                try {
-                  await session._saveSettings();
-                } catch (e, stack) {
-                  _log('style', e, stack);
-                  if (mounted) showCampusToast(context, '样式未保存');
-                }
-              }
-            : null,
+        onChangeEnd: save ? (_) => _flushStyle() : null,
       ),
+    ],
+  );
+
+  List<Widget> _preview() {
+    final style = session.controller.config;
+    final speed = 8 / style.durationSec;
+    return [
+      _slider(
+        '字号 ${style.fontSize.round()}',
+        style.fontSize,
+        CampusFontSize.secondary,
+        48,
+        34,
+        (v) => session._settings = session._settings.copyWith(danmakuFontSize: v),
+      ),
+      _slider(
+        '不透明度 ${(style.opacity * 100).round()}%',
+        style.opacity,
+        .1,
+        1,
+        18,
+        (v) => session._settings = session._settings.copyWith(danmakuOpacity: v),
+      ),
+      _slider(
+        '显示区域 ${(style.area * 100).round()}%',
+        style.area,
+        .125,
+        1,
+        7,
+        (v) => session._settings = session._settings.copyWith(danmakuArea: v),
+      ),
+      _slider(
+        '速度 ${speed.toStringAsFixed(2)}×',
+        speed,
+        .5,
+        4,
+        14,
+        (v) => session._settings = session._settings.copyWith(danmakuSpeed: v),
+      ),
+      _offset(),
+    ];
+  }
+
+  Widget _danDanSwitch({required bool available}) {
+    final title = available ? '弹弹play' : '弹弹play 未配置';
+    final enabled = available && session._sources.contains(AnimeDanmakuSource.danDan);
+    // 未配置时禁用在线来源，不过滤本机文件里已有的弹弹play 标签。
+    return Semantics(
+      enabled: available,
+      child: CampusReloadGuard(
+        loading: !available,
+        child: CampusSwitchTile(
+          contentPadding: EdgeInsets.zero,
+          title: Text(title, style: available ? null : TextStyle(color: CampusPalette.of(context).onSurfaceVariant)),
+          subtitle: available ? null : const Text('可导入本机弹幕'),
+          value: enabled,
+          onChanged: (on) {
+            if (!available || session._gateway == null) return;
+            _filter(AnimeDanmakuSource.danDan, on);
+            session._style();
+            session._refresh();
+          },
+        ),
+      ),
+    );
+  }
+
+  void _filter(AnimeDanmakuSource source, bool on) {
+    if (on) {
+      session._sources.add(source);
+      return;
+    }
+    session._sources.remove(source);
+    if (session._loading &&
+        !session.offline &&
+        (!session._onlineSources || source == AnimeDanmakuSource.danDan && session._sidecarCancel == null)) {
+      session._invalidate();
+    }
+  }
+
+  Widget _sources() => Wrap(
+    spacing: CampusGap.small,
+    runSpacing: CampusGap.small,
+    children: [
+      for (final (source, label) in [
+        (AnimeDanmakuSource.bilibili, '哔哩哔哩'),
+        (AnimeDanmakuSource.gamer, '巴哈姆特'),
+        (AnimeDanmakuSource.local, '本机'),
+        if (!session.offline && session.sendChat != null) (AnimeDanmakuSource.room, '房间弹幕'),
+      ])
+        _chip(label, session._sources.contains(source), (on) => _filter(source, on)),
     ],
   );
 
   Widget _styles() {
     final style = session.controller.config;
-    final speed = 8 / style.durationSec;
     return ExpansionTile(
-      title: const Text('来源与样式'),
+      title: const BalancedText('更多弹幕设置'),
       leading: const CampusIcon(CampusIcons.filter),
       tilePadding: EdgeInsets.zero,
+      expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Wrap(
-          spacing: CampusGap.small,
-          runSpacing: CampusGap.small,
-          children: [
-            for (final source in AnimeDanmakuSource.values)
-              _chip(
-                switch (source) {
-                  AnimeDanmakuSource.danDan => '弹弹play',
-                  AnimeDanmakuSource.bilibili => '哔哩哔哩',
-                  AnimeDanmakuSource.gamer => '巴哈姆特',
-                  AnimeDanmakuSource.local => '本机',
-                  AnimeDanmakuSource.room => '房间弹幕',
-                },
-                session._sources.contains(source),
-                (on) {
-                  if (on) {
-                    session._sources.add(source);
-                  } else {
-                    session._sources.remove(source);
-                    if (!session._onlineSources && session._loading && !session.offline) session._invalidate();
-                  }
-                },
-              ),
-          ],
-        ),
+        if (session._gateway != null) _danDanSwitch(available: true),
+        _sources(),
         const Divider(),
         Wrap(
           spacing: CampusGap.small,
@@ -760,14 +858,6 @@ class _DanmakuSheetState extends State<_DanmakuSheet> {
         ),
         const SizedBox(height: CampusGap.large),
         _slider(
-          '字号 ${style.fontSize.round()}',
-          style.fontSize,
-          14,
-          48,
-          34,
-          (v) => session._settings = session._settings.copyWith(danmakuFontSize: v),
-        ),
-        _slider(
           '描边 ${style.strokeWidth.toStringAsFixed(1)}',
           style.strokeWidth,
           0,
@@ -777,27 +867,11 @@ class _DanmakuSheetState extends State<_DanmakuSheet> {
           save: false,
         ),
         _slider(
-          '不透明度 ${(style.opacity * 100).round()}%',
-          style.opacity,
-          .1,
-          1,
-          18,
-          (v) => session._settings = session._settings.copyWith(danmakuOpacity: v),
-        ),
-        _slider(
-          '显示区域 ${(style.area * 100).round()}%',
-          style.area,
-          .125,
-          1,
-          7,
-          (v) => session._settings = session._settings.copyWith(danmakuArea: v),
-        ),
-        _slider(
           '同屏最多 ${style.maxOnScreen} 条',
           style.maxOnScreen.toDouble(),
           10,
-          200,
-          19,
+          500,
+          49,
           (v) => session._onScreen = v.round(),
           save: false,
         ),
@@ -805,18 +879,34 @@ class _DanmakuSheetState extends State<_DanmakuSheet> {
           '每秒最多 ${style.maxPerSecond} 条',
           style.maxPerSecond.toDouble(),
           1,
-          60,
-          59,
+          100,
+          99,
           (v) => session._perSecond = v.round(),
           save: false,
         ),
-        _slider(
-          '速度 ${speed.toStringAsFixed(2)}×',
-          speed,
-          .5,
-          4,
-          14,
-          (v) => session._settings = session._settings.copyWith(danmakuSpeed: v),
+        _shields(),
+        TextField(
+          controller: _message,
+          maxLength: 200,
+          decoration: const InputDecoration(hintText: '写点什么', counterText: ''),
+        ),
+        Wrap(
+          alignment: WrapAlignment.end,
+          spacing: CampusGap.small,
+          runSpacing: CampusGap.small,
+          children: [
+            FilledButton.tonalIcon(
+              onPressed: _busy == null ? () => _send(false) : null,
+              label: const Text('本机弹幕'),
+              icon: const CampusIcon(CampusIcons.send),
+            ),
+            if (!session.offline && session.sendChat != null)
+              OutlinedButton.icon(
+                onPressed: _busy == null ? () => _send(true) : null,
+                label: const Text('房间聊天'),
+                icon: const CampusIcon(CampusIcons.messagesSelected),
+              ),
+          ],
         ),
       ],
     );
@@ -854,8 +944,11 @@ class _DanmakuSheetState extends State<_DanmakuSheet> {
 
   Widget _map() => ExpansionTile(
     tilePadding: EdgeInsets.zero,
-    title: Text(session.mappedId == null ? '选择弹弹play 分集' : '弹弹play 分集 ${session.mappedId}'),
-    leading: const CampusIcon(CampusIcons.episodes),
+    title: const BalancedText('手动选择剧集'),
+    subtitle: session.mappedId == null ? null : Text('弹弹play 分集 ${session.mappedId}'),
+    leading: const {'search', 'expand', 'map'}.contains(_busy)
+        ? const CampusLoader(size: 24)
+        : const CampusIcon(CampusIcons.episodes),
     children: [
       if (!session._loaded &&
           !session._loading &&
@@ -915,122 +1008,146 @@ class _DanmakuSheetState extends State<_DanmakuSheet> {
     ],
   );
 
-  Widget _offset() => Wrap(
-    spacing: CampusGap.small,
-    runSpacing: CampusGap.small,
-    crossAxisAlignment: WrapCrossAlignment.center,
-    children: [
-      Text('偏移 ${session.offsetMs} ms'),
-      for (final amount in [-500, 500, 0])
-        TextButton.icon(
-          onPressed: _busy != null
-              ? null
-              : () => _run('offset', () => session.setOffset(amount == 0 ? 0 : session.offsetMs + amount)),
-          icon: CampusIcon(
-            amount == 0
-                ? CampusIcons.restore
-                : amount < 0
-                ? CampusIcons.previous
-                : CampusIcons.next,
-          ),
-          label: Text(
-            amount == 0
-                ? '重置'
-                : amount < 0
-                ? '提前 0.5 秒'
-                : '延后 0.5 秒',
-          ),
+  Widget _offset() {
+    final ms = session.offsetMs;
+    final value = (ms / 1000).toStringAsFixed(ms % 100 == 0 ? 1 : 3);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text('偏移 $value 秒', style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
+            ),
+            if (_busy == 'offset') const CampusLoader(size: 20),
+            IconButton(
+              tooltip: '偏移归零',
+              icon: const CampusIcon(CampusIcons.restore),
+              onPressed: _busy != null || ms == 0 ? null : () => _run('offset', () => session.setOffset(0)),
+            ),
+          ],
         ),
-    ],
+        Wrap(
+          spacing: CampusGap.small,
+          runSpacing: CampusGap.tight,
+          alignment: WrapAlignment.spaceEvenly,
+          children: [
+            for (final amount in const [-5000, -500, 500, 5000])
+              FilledButton.tonalIcon(
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size.square(kMinInteractiveDimension),
+                  padding: const EdgeInsets.symmetric(horizontal: CampusGap.small),
+                ),
+                onPressed: _busy != null
+                    ? null
+                    : () => _run('offset', () => session.setOffset(session.offsetMs + amount)),
+                icon: CampusIcon(amount < 0 ? CampusIcons.previous : CampusIcons.next, size: 16),
+                label: Text(
+                  '${amount < 0 ? '−' : '+'}${amount.abs() == 5000 ? '5' : '0.5'}',
+                  semanticsLabel: '${amount < 0 ? '提前' : '延后'} ${amount.abs() == 5000 ? '5' : '0.5'} 秒',
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  String? get _status {
+    if (session._loading) return '正在加载弹幕';
+    if (!session.enabled) return null;
+    if (session._items.isEmpty && session._sent.isNotEmpty) return '本机弹幕 ${session._sent.length} 条';
+    if (session._loaded) {
+      if (session._items.isEmpty) return '没有匹配到弹幕';
+      if (!session._imported &&
+          !session.offline &&
+          session._loadedSidecar == null &&
+          !session._sources.contains(AnimeDanmakuSource.danDan)) {
+        return '弹弹play 已关闭';
+      }
+      final source = switch ((session._imported, session.offline, session._loadedSidecar)) {
+        (true, _, _) => '本机文件',
+        (_, true, _) => '已下载',
+        (_, _, != null) => '线路附带',
+        _ => '弹弹play',
+      };
+      return '$source ${MaterialLocalizations.of(context).formatDecimal(session._items.length)} 条';
+    }
+    if (session.error != null) return null;
+    if (session.offline) return '本集没有离线弹幕';
+    if (session._unmatched) return '没有匹配到弹幕';
+    if (session._gateway == null) return null;
+    if (!session._sources.contains(AnimeDanmakuSource.danDan)) return '弹弹play 已关闭';
+    return session.mappedId == null ? '尚未选择分集' : '尚未加载弹幕';
+  }
+
+  Widget _import() => OutlinedButton(
+    onPressed: _busy == null ? () => _run('import', _pick, failure: '弹幕导入失败，检查文件后重试') : null,
+    child: CampusBusyContent(
+      busy: _busy == 'import',
+      label: '导入 XML / JSON',
+      busyLabel: '正在导入',
+      icon: const CampusIcon(CampusIcons.installFile),
+    ),
   );
 
   @override
-  Widget build(BuildContext context) => CampusSheetPanel(
-    child: ListenableBuilder(
-      listenable: session,
-      builder: (_, _) => SingleChildScrollView(
-        padding: const EdgeInsets.all(CampusGap.large),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: CampusGap.small,
-          children: [
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('显示弹幕'),
-              subtitle: session.enabled ? Text('共 ${session.count} 条') : null,
-              secondary: session._loading || _busy != null
-                  ? const CampusLoader(size: 24)
-                  : const CampusIcon(CampusIcons.messages),
-              value: session.enabled,
-              onChanged: _toggle,
-            ),
-            if (session.error case final error?)
-              Wrap(
-                spacing: CampusGap.small,
-                runSpacing: CampusGap.small,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  Text(error),
-                  if (session.enabled && session._canRetry)
-                    TextButton.icon(
-                      icon: const CampusIcon(CampusIcons.sync),
-                      label: const Text('重试'),
-                      onPressed: session._loading ? null : () => _run('retry', session._load),
-                    ),
-                ],
-              ),
-            if (session.enabled && !session.offline)
-              if (session._gateway == null)
-                const Text('弹弹play 未配置，可导入本地弹幕')
-              else if (session._sources.contains(AnimeDanmakuSource.danDan))
-                _map(),
-            if (session.enabled &&
-                !session.offline &&
-                session._onlineSources &&
-                session.sidecar?.call() != null &&
-                session._loadedSidecar == null)
-              OutlinedButton.icon(
-                icon: const CampusIcon(CampusIcons.download),
-                label: const Text('加载片源弹幕'),
-                onPressed: _busy != null || session._loading
-                    ? null
-                    : () => _run('sidecar', () => session._load(sidecarOnly: true)),
-              ),
-            OutlinedButton.icon(
-              icon: const CampusIcon(CampusIcons.installFile),
-              label: const Text('导入 XML / JSON'),
-              onPressed: _busy == null ? () => _run('import', _pick, failure: '弹幕导入失败，请检查文件') : null,
-            ),
-            if (session.enabled) ...[
-              TextField(
-                controller: _message,
-                maxLength: 200,
-                decoration: const InputDecoration(hintText: '写点什么', counterText: ''),
-              ),
-              Wrap(
-                spacing: CampusGap.small,
-                runSpacing: CampusGap.small,
-                children: [
-                  FilledButton.tonalIcon(
-                    onPressed: _busy == null ? () => _send(false) : null,
-                    label: const Text('本机弹幕'),
-                    icon: const CampusIcon(CampusIcons.send),
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: session,
+    builder: (_, _) => SingleChildScrollView(
+      primary: false,
+      padding: const EdgeInsets.all(CampusGap.large),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: CampusGap.small,
+        children: [
+          CampusSwitchTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('显示弹幕'),
+            subtitle: switch (_status) {
+              final status? => Text(status),
+              null => null,
+            },
+            leading: session._loading ? const CampusLoader(size: 24) : const CampusIcon(CampusIcons.messages),
+            value: session.enabled,
+            onChanged: _toggle,
+          ),
+          if (session.error case final error?)
+            Wrap(
+              spacing: CampusGap.small,
+              runSpacing: CampusGap.small,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(error),
+                if (session.enabled && session._canRetry)
+                  TextButton.icon(
+                    icon: const CampusIcon(CampusIcons.sync),
+                    label: const Text('重试'),
+                    onPressed: session._loading ? null : () => _run('retry', session._load),
                   ),
-                  if (!session.offline && session.sendChat != null)
-                    OutlinedButton.icon(
-                      onPressed: _busy == null ? () => _send(true) : null,
-                      label: const Text('房间聊天'),
-                      icon: const CampusIcon(CampusIcons.messagesSelected),
-                    ),
-                ],
+              ],
+            ),
+          if (!session.offline && session._gateway == null) _danDanSwitch(available: false) else if (_canMap) _map(),
+          if (session.enabled &&
+              !session.offline &&
+              session._onlineSources &&
+              session.sidecar?.call() != null &&
+              session._loadedSidecar == null)
+            OutlinedButton(
+              onPressed: _busy != null || session._loading
+                  ? null
+                  : () => _run('sidecar', () => session._load(sidecarOnly: true)),
+              child: CampusBusyContent(
+                busy: _busy == 'sidecar',
+                label: '加载线路弹幕',
+                busyLabel: '正在加载',
+                icon: const CampusIcon(CampusIcons.download),
               ),
-              _offset(),
-              _styles(),
-              _shields(),
-            ],
-          ],
-        ),
+            ),
+          if (session.enabled) ...[..._preview(), _styles()],
+          _import(),
+        ],
       ),
     ),
   );

@@ -1,17 +1,57 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show SliverConstraints;
 
-import 'package:superxd/domain/anime_kazumi_rule.dart';
+import 'package:superxd/domain/anime_kazumi_rule.dart' hide AnimeEpisodeKind;
+import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_glass_menu.dart';
+import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
+import 'package:superxd/theme/campus_segmented.dart';
+import 'package:superxd/theme/campus_surface.dart';
+import 'package:superxd/theme/campus_tabs.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/theme/glass_panel.dart';
+import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_downloads_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart' show AnimeContent, AnimeProgressLine, AnimeWidth;
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
+
+// 未出现在视口里的分集尚未构建。用同一份分栏布局几何定位，默认保留可见的线路和分段。
+void _revealEpisode(
+  ScrollController scroll,
+  SliverConstraints constraints, {
+  required int index,
+  required int columns,
+  required double height,
+  required double spacing,
+  bool animate = false,
+}) {
+  final top = constraints.precedingScrollExtent + index ~/ columns * (height + spacing);
+  final viewport = constraints.viewportMainAxisExtent;
+  final offset = top + height <= viewport ? 0.0 : top - (viewport - height) / 2;
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (!scroll.hasClients) return;
+    final target = offset.clamp(0.0, scroll.position.maxScrollExtent);
+    if (animate) {
+      unawaited(scroll.animateTo(target, duration: const Duration(milliseconds: 200), curve: Curves.easeOut));
+    } else if (scroll.offset != target) {
+      scroll.jumpTo(target);
+    }
+  });
+}
 
 /// 线路与集号始终使用规则返回的原始下标。倒序、分段和多选只改变显示。
 class AnimeSourceEpisodes extends StatefulWidget {
@@ -20,18 +60,31 @@ class AnimeSourceEpisodes extends StatefulWidget {
     required this.roads,
     required this.onPlay,
     required this.onDownload,
+    this.targetIndex,
+    this.initialBatch = false,
+    this.onBatchEnd,
   });
 
   final List<AnimeRuleRoad> roads;
   final Future<void> Function(int roadIndex, int episodeIndex) onPlay;
   final Future<bool> Function(int roadIndex, int episodeIndex)? onDownload;
+  // 分集身份由播放入口匹配。未传时自由选集，返回 null 表示该线路没有匹配目标。
+  final int? Function(int roadIndex)? targetIndex;
+  final bool initialBatch;
+  final VoidCallback? onBatchEnd;
 
   @override
   State<AnimeSourceEpisodes> createState() => _AnimeSourceEpisodesState();
 }
 
 class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsBindingObserver {
-  late int _road = widget.roads.indexWhere((road) => road.episodes.isNotEmpty);
+  late final _roads = [
+    for (final (index, road) in widget.roads.indexed)
+      if (road.episodes.isNotEmpty) index,
+  ];
+  late int _road = _roads.firstOrNull ?? -1;
+  int? _target;
+  bool _locate = false;
   final _scroll = ScrollController();
   final _selections = <int, Set<int>>{};
   final _queued = <(int, int)>{};
@@ -44,13 +97,29 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
   Set<int> get _selected => _selections.putIfAbsent(_road, () => <int>{});
   int get _last => (_episodes.length - 1) ~/ _size;
   bool get _busy => _total > 0 || _playing != null;
-  bool get _active => mounted && ModalRoute.isCurrentOf(context) == true &&
+  bool get _active =>
+      mounted &&
+      ModalRoute.isCurrentOf(context) == true &&
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _batch = widget.initialBatch && widget.onDownload != null;
+    // 只在初次选线时寻找包含目标的第一条。手动切换后不抢回原线路。
+    if (widget.targetIndex case final find?) {
+      for (final road in _roads) {
+        final index = find(road);
+        if (index == null) continue;
+        _road = road;
+        _target = index;
+        _page = index ~/ _size;
+        _locate = true;
+        if (_batch) _selected.add(index);
+        break;
+      }
+    }
   }
 
   @override
@@ -68,10 +137,14 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
   void _switchView({int? road, int? size, bool? reverse, int? page}) {
     if (_busy) return;
     setState(() {
-      _road = road ?? _road;
+      if (road != null) {
+        _road = road;
+        _target = widget.targetIndex?.call(road);
+      }
       _size = size ?? _size;
       _reverse = reverse ?? _reverse;
-      _page = page ?? (_reverse ? _last : 0);
+      _locate = _target != null && (road != null || size != null);
+      _page = page ?? (_locate ? _target! ~/ _size : (_reverse ? _last : 0));
     });
     // 倒序按钮常驻，用户可能已经滚到分段末尾。切换后从新分段首集展示。
     _scroll.jumpTo(0);
@@ -140,52 +213,54 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
               ? '已加入 $added 集'
               : '已加入 $added 集，${selected.length} 集未加入';
           showCampusToast(context, message);
+          if (!_batch) widget.onBatchEnd?.call();
         }
       }
     }
   }
 
-  Widget _roads(BuildContext context) {
-    final height = campusTextHeight(context, '线路', style: Theme.of(context).textTheme.bodyMedium);
-    return SizedBox(
-      height: math.max(48, height + CampusGap.section),
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: widget.roads.length,
-        separatorBuilder: (_, _) => const SizedBox(width: CampusGap.small),
-        itemBuilder: (context, index) {
-          final road = widget.roads[index];
-          final name = road.name.isEmpty ? '线路 ${index + 1}' : road.name.replaceAll(RegExp(r'[\r\n]+'), ' ');
-          final prefix = name.characters.take(12).toString();
-          return Center(
-            child: Tooltip(
-              message: name,
-              child: CampusGlassChip(
-                label: name.length > prefix.length ? '$prefix…${index + 1}' : name,
-                selected: index == _road,
-                leading: const CampusIcon(CampusIcons.video, size: 16),
-                unavailable: road.episodes.isEmpty,
-                onSelected: _busy ? null : (_) => _switchView(road: index),
-              ),
-            ),
-          );
-        },
-      ),
-    );
+  String _roadName(int index) {
+    final name = widget.roads[index].name.trim().replaceAll(RegExp(r'[\r\n]+'), ' ');
+    return name.isEmpty ? '线路 ${index + 1}' : name;
   }
+
+  Widget _roadSelector() => LayoutBuilder(
+    builder: (context, bounds) {
+      final style = Theme.of(context).textTheme.bodyLarge?.copyWith(fontWeight: FontWeight.w600);
+      if (_roads.length < 6 &&
+          _roads.every(
+            (i) =>
+                campusTextWidth(context, _roadName(i), style: style) + CampusGap.section <=
+                bounds.maxWidth / _roads.length,
+          )) {
+        return CampusSegmented<int>(
+          values: _roads,
+          label: _roadName,
+          selected: _road,
+          onSelected: _busy ? null : (i) => _switchView(road: i),
+        );
+      }
+      return ClipRect(
+        child: CampusTabs<int>(
+          values: _roads,
+          label: _roadName,
+          selected: _road,
+          onSelected: (i) => _switchView(road: i),
+        ),
+      );
+    },
+  );
 
   Widget _segments() => Row(
     spacing: CampusGap.small,
     children: [
       Expanded(
-        child: SingleChildScrollView(
-          key: ValueKey((_road, _size, _reverse)),
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            spacing: CampusGap.small,
-            children: [
-              for (var i = 0; i <= _last; i++) _segment(_reverse ? _last - i : i),
-            ],
+        child: ClipRect(
+          child: CampusTabs<int>(
+            values: [for (var i = 0; i <= _last; i++) _reverse ? _last - i : i],
+            label: (i) => '${i * _size + 1}–${math.min((i + 1) * _size, _episodes.length)}',
+            selected: _page,
+            onSelected: (i) => _switchView(page: i),
           ),
         ),
       ),
@@ -197,40 +272,62 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
     ],
   );
 
-  Widget _segment(int index) => CampusGlassChip(
-    label: '${index * _size + 1}–${math.min((index + 1) * _size, _episodes.length)}',
-    leading: const CampusIcon(CampusIcons.services, size: 16),
-    selected: _page == index,
-    onSelected: _busy ? null : (_) => _switchView(page: index),
-  );
-
   Widget _grid(BuildContext context, int start, int end) {
-    final style = Theme.of(context).textTheme.bodyMedium!.copyWith(color: CampusPalette.of(context).onSurface);
-    final width = campusTextWidth(context, '第${_episodes.length}集', style: style) + 48;
-    final height = math.max(48.0, campusTextHeight(context, '第1集', style: style) + CampusGap.section);
+    final style = Theme.of(context).textTheme.bodyMedium!
+        .copyWith(color: CampusPalette.of(context).onSurface, fontFeatures: const [FontFeature.tabularFigures()]);
+    final width = _episodes
+        .getRange(start, end)
+        .fold(64.0, (size, item) => math.max(size, campusTextWidth(context, item.name, style: style) + 48));
+    final height = kMinInteractiveDimension + math.max(0.0, campusLineGrowth(context, style: style));
     return SliverLayoutBuilder(
-      builder: (context, constraints) => SliverGrid.builder(
-        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: math.max(1, (constraints.crossAxisExtent + CampusGap.small) ~/ (width + CampusGap.small)),
-          mainAxisExtent: height,
-          crossAxisSpacing: CampusGap.small,
-          mainAxisSpacing: CampusGap.tight,
-        ),
-        itemCount: end - start,
-        itemBuilder: (context, i) => _episode(context, _reverse ? end - i - 1 : start + i, style),
-      ),
+      builder: (context, constraints) {
+        final columns = math.max(1, (constraints.crossAxisExtent + CampusGap.small) ~/ (width + CampusGap.small));
+        if (_locate) {
+          _locate = false;
+          _revealEpisode(
+            _scroll,
+            constraints,
+            index: _reverse ? end - _target! - 1 : _target! - start,
+            columns: columns,
+            height: height,
+            spacing: CampusGap.tight,
+          );
+        }
+        return SliverGrid.builder(
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: columns,
+            mainAxisExtent: height,
+            crossAxisSpacing: CampusGap.small,
+            mainAxisSpacing: CampusGap.tight,
+          ),
+          itemCount: end - start,
+          itemBuilder: (context, i) => _episode(context, _reverse ? end - i - 1 : start + i, style),
+        );
+      },
     );
   }
 
   Widget _episode(BuildContext context, int index, TextStyle style) {
     final name = _episodes[index].name;
-    final selected = _batch && _selected.contains(index);
+    final target = _target == index;
+    final selected = _batch ? _selected.contains(index) : target;
     final queued = _batch && _queued.contains((_road, index));
-    final actionIcon = !_batch ? CampusIcons.resume : queued ? CampusIcons.success : CampusIcons.download;
+    final actionIcon = !_batch
+        ? CampusIcons.resume
+        : queued
+        ? CampusIcons.success
+        : CampusIcons.download;
     return Semantics(
       key: ValueKey((_road, index)),
-      selected: _batch ? selected : null,
-      label: !_batch ? '播放' : queued ? '已加入' : '选择下载',
+      selected: selected,
+      label: [
+        if (target) '目标集',
+        !_batch
+            ? '播放'
+            : queued
+            ? '已加入'
+            : '选择下载',
+      ].join('，'),
       child: Tooltip(
         message: name,
         child: FilledButton(
@@ -251,7 +348,14 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
                 const CampusProgressRing(size: 24, child: CampusIcon(CampusIcons.resume, size: 14))
               else
                 CampusIcon(selected && MediaQuery.highContrastOf(context) ? CampusIcons.check : actionIcon, size: 16),
-              Flexible(child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: style)),
+              Flexible(
+                child: Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: selected ? style.copyWith(color: CampusPalette.of(context).accentText) : style,
+                ),
+              ),
             ],
           ),
         ),
@@ -272,19 +376,14 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
               label: Text(_reverse ? '正序' : '倒序'),
             ),
           ),
-          Flexible(
-            child: FilledButton.icon(
-              onPressed: _busy ? null : () {
-                if (widget.onDownload == null) {
-                  showCampusToast(context, '当前工作区未接入离线下载');
-                  return;
-                }
-                setState(() => _batch = true);
-              },
-              icon: const CampusIcon(CampusIcons.download, size: 16),
-              label: const Text('批量下载'),
+          if (widget.onDownload != null)
+            Flexible(
+              child: FilledButton.icon(
+                onPressed: _busy ? null : () => setState(() => _batch = true),
+                icon: const CampusIcon(CampusIcons.download, size: 16),
+                label: const Text('批量下载'),
+              ),
             ),
-          ),
         ],
       );
     }
@@ -299,28 +398,36 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
         label: Text('${_stop ? '正在停止' : '停止加入'}  $_processed/$_total'),
       );
     }
-    final available = [for (var i = start; i < end; i++) if (!_queued.contains((_road, i))) i];
+    final available = [
+      for (var i = start; i < end; i++)
+        if (!_queued.contains((_road, i))) i,
+    ];
     final all = available.every(_selected.contains);
     return Row(
       spacing: CampusGap.tight,
       children: [
         IconButton(
           tooltip: '取消多选',
-          onPressed: () => setState(() {
-            _batch = false;
-            _selections.clear();
-          }),
+          onPressed: () {
+            setState(() {
+              _batch = false;
+              _selections.clear();
+            });
+            widget.onBatchEnd?.call();
+          },
           icon: const CampusIcon(CampusIcons.close),
         ),
         IconButton(
           tooltip: all ? '取消本段全选' : '全选本段',
-          onPressed: available.isEmpty ? null : () => setState(() {
-            if (all) {
-              _selected.removeAll(available);
-            } else {
-              _selected.addAll(available);
-            }
-          }),
+          onPressed: available.isEmpty
+              ? null
+              : () => setState(() {
+                  if (all) {
+                    _selected.removeAll(available);
+                  } else {
+                    _selected.addAll(available);
+                  }
+                }),
           icon: CampusIcon(all ? CampusIcons.invertSelection : CampusIcons.selectMultiple),
         ),
         Expanded(
@@ -340,34 +447,705 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
     if (_road < 0) return const Center(child: Text('暂无可选分集'));
     final start = _page * _size;
     final end = math.min(start + _size, _episodes.length);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Expanded(
-          child: CustomScrollView(
-            controller: _scroll,
-            slivers: [
-              SliverToBoxAdapter(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _roads(context),
-                    if (_episodes.length > 50) _segments(),
-                    const SizedBox(height: CampusGap.small),
-                  ],
+    return GlassPanelScope(
+      opaque: true,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: CustomScrollView(
+              controller: _scroll,
+              slivers: [
+                SliverToBoxAdapter(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (_roads.length > 1) _roadSelector(),
+                      if (widget.targetIndex != null && _target == null) const Text('这条线路没有匹配到目标集'),
+                      if (_episodes.length > 50) _segments(),
+                      const SizedBox(height: CampusGap.small),
+                    ],
+                  ),
                 ),
+                _grid(context, start, end),
+              ],
+            ),
+          ),
+          CampusToastAnchor(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: CampusGap.small),
+              child: _actions(start, end),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 仅在手选播放页存活期间借用搜源弹层的授权和入队操作。续播或切到别的
+/// 番源后需重新选源，不能用播放器的回环地址或同名线路拼装下载请求。
+final class AnimePlayingRoad {
+  AnimePlayingRoad._(this._request, this._enqueue);
+  static final _active = Expando<AnimePlayingRoad>();
+  final AnimePlayLaunchRequest Function(int, int) _request;
+  final Future<bool> Function(int, int) _enqueue;
+
+  static Future<void> attach(
+    AnimeService service,
+    AnimePlayLaunchRequest Function(int, int) request,
+    Future<bool> Function(int, int) enqueue,
+    Future<void> Function() play,
+  ) async {
+    if (_active[service] != null) return;
+    _active[service] = AnimePlayingRoad._(request, enqueue);
+    try {
+      await play();
+    } finally {
+      _active[service] = null;
+    }
+  }
+
+  _BatchRoad? _for(AnimePlayerArgs args, AnimePlayerSource source) {
+    if (!args.sources.contains(source) || !source.roadKey.startsWith('road:')) return null;
+    final index = int.tryParse(source.roadKey.substring(5));
+    if (index == null || index < 0 || source.episodes.isEmpty) return null;
+    final request = _request(index, 0);
+    final road = request.road;
+    if (road == null ||
+        request.subject.subjectId != args.subject.subjectId ||
+        request.sourceId != source.sourceId ||
+        request.roadKey != source.roadKey ||
+        road.episodes.length != source.episodes.length) {
+      return null;
+    }
+    return (
+      road: road,
+      enqueue: (_, item) async {
+        final current = _request(index, item);
+        if (!identical(road, current.road) || current.episodeId != source.episodes[item].episodeId) return false;
+        return _enqueue(index, item);
+      },
+    );
+  }
+}
+
+typedef _BatchRoad = ({AnimeRuleRoad road, Future<bool> Function(int, int) enqueue});
+
+bool _numbered(AnimeEpisode episode) =>
+    episode.kind == AnimeEpisodeKind.main &&
+    !episode.episodeId.startsWith('src:') &&
+    episode.episodeNumber > 0 &&
+    episode.episodeNumber <= 0x7fffffff &&
+    episode.episodeNumber == episode.episodeNumber.truncate();
+
+bool animeOfflineGap(AnimeEpisode from, AnimeEpisode next) =>
+    from.subjectId == next.subjectId &&
+    from.seasonId == next.seasonId &&
+    _numbered(from) &&
+    _numbered(next) &&
+    next.episodeNumber > from.episodeNumber + 1;
+
+typedef _EpisodeCell = ({AnimeEpisode? episode, String label});
+
+String _episodeName(AnimeEpisode item) {
+  if (_numbered(item)) return item.episodeNumber.toInt().toString();
+  final label = (item.titleCn.trim().isEmpty ? item.title : item.titleCn).trim();
+  if (label.isNotEmpty) return label.replaceAll(RegExp(r'[\n\r]+'), ' ');
+  final number = item.episodeNumber;
+  if (number <= 0 || !number.isFinite) return '正片';
+  return number == number.truncate() ? number.truncate().toString() : number.toString();
+}
+
+String _fullEpisodeName(_EpisodeCell cell) {
+  final episode = cell.episode;
+  if (episode == null || !_numbered(episode)) return cell.label;
+  final number = '第 ${cell.label} 集';
+  final title = (episode.titleCn.trim().isEmpty ? episode.title : episode.titleCn).trim().replaceAll(
+    RegExp(r'[\r\n]+'),
+    ' ',
+  );
+  if (title.isEmpty || title == cell.label || title.replaceAll(' ', '') == '第${cell.label}集') return number;
+  return '$number · $title';
+}
+
+// 只给明确的正片编号补空位，不虚构可播放对象。异常的大跨度只作一行提示。
+List<_EpisodeCell> _episodeCells(AnimePlayerSource source, AnimePlayerArgs args) {
+  final cells = <_EpisodeCell>[];
+  // 外部总集数和编号跨度不作为分配上限，超长的缺集区间合并展示。
+  var remainingGaps = 10000;
+  void gap(int first, int last) {
+    if (last < first) return;
+    if (last - first >= remainingGaps) {
+      cells.add((episode: null, label: '$first–$last'));
+    } else {
+      remainingGaps -= last - first + 1;
+      for (int n = first; n <= last; n++) {
+        cells.add((episode: null, label: '$n'));
+      }
+    }
+  }
+
+  final offline = args.offline != null;
+  final singleSeason = offline && source.episodes.every((item) => item.seasonId == args.episode.seasonId);
+  AnimeEpisode? previous;
+  for (final item in source.episodes) {
+    if (offline && _numbered(item)) {
+      if (previous == null && singleSeason) {
+        gap(1, item.episodeNumber.toInt() - 1);
+      } else if (previous != null && animeOfflineGap(previous, item)) {
+        gap(previous.episodeNumber.toInt() + 1, item.episodeNumber.toInt() - 1);
+      }
+    }
+    if (singleSeason && previous != null && _numbered(previous) && item.kind != AnimeEpisodeKind.main) {
+      gap(previous.episodeNumber.toInt() + 1, args.subject.totalEpisodes);
+    }
+    cells.add((episode: item, label: _episodeName(item)));
+    previous = item;
+  }
+  if (singleSeason && previous != null && _numbered(previous)) {
+    gap(previous.episodeNumber.toInt() + 1, args.subject.totalEpisodes);
+  }
+  return cells;
+}
+
+const _episodePageSize = 50;
+
+/// 竖屏和横屏抽屉共用。浏览线路只改变本面板的列表，点分集才向播放页提交。
+class AnimePlayerEpisodesPanel extends StatefulWidget {
+  const AnimePlayerEpisodesPanel({
+    super.key,
+    required this.args,
+    required this.workspace,
+    required this.service,
+    required this.current,
+    required this.episode,
+    required this.sources,
+    required this.autoNext,
+    required this.onAutoNext,
+    required this.onPlay,
+    this.busy = false,
+    this.incognito = false,
+    this.onCache,
+  });
+
+  final AnimePlayerArgs args;
+  final AnimeWorkspacePort workspace;
+  final AnimeService? service;
+  final AnimePlayerSource current;
+  final AnimeEpisode episode;
+  final List<AnimePlayerSource> sources;
+  final bool autoNext, busy, incognito;
+  final ValueChanged<bool> onAutoNext;
+  final void Function(AnimePlayerSource, AnimeEpisode) onPlay;
+  final VoidCallback? onCache;
+
+  @override
+  State<AnimePlayerEpisodesPanel> createState() => _AnimePlayerEpisodesPanelState();
+}
+
+class _AnimePlayerEpisodesPanelState extends State<AnimePlayerEpisodesPanel> with AutomaticKeepAliveClientMixin {
+  final _scroll = ScrollController();
+  int? _target;
+  late AnimePlayerSource _road;
+  late List<_EpisodeCell> _cells;
+  int _page = 0, _revision = 0;
+  bool _list = false, _flash = false;
+  Timer? _blink, _downloadRefresh;
+  _BatchRoad? _batch;
+  Map<String, AnimeWatchProgress?> _progress = const {};
+  Set<String> _downloaded = const {};
+  StreamSubscription<void>? _subscription;
+  bool get _offline => widget.args.offline != null;
+  int get _first => _page * _episodePageSize;
+  int get _end => math.min(_first + _episodePageSize, _cells.length);
+  bool _selected(AnimeEpisode? item) =>
+      item?.episodeId == widget.episode.episodeId && item?.seasonId == widget.episode.seasonId;
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  void initState() {
+    super.initState();
+    _showRoad(widget.current);
+    final downloads = widget.service?.ports.downloads;
+    if (!_offline && downloads != null) unawaited(_watchDownloads(downloads));
+  }
+
+  @override
+  void didUpdateWidget(AnimePlayerEpisodesPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.current != oldWidget.current ||
+        !_selected(oldWidget.episode) ||
+        widget.sources != oldWidget.sources && _road != widget.current && !widget.sources.contains(_road)) {
+      _showRoad(widget.current);
+    } else if (widget.incognito != oldWidget.incognito || oldWidget.busy && !widget.busy) {
+      unawaited(_readProgress());
+    }
+  }
+
+  @override
+  void dispose() {
+    _blink?.cancel();
+    _downloadRefresh?.cancel();
+    unawaited(
+      _subscription?.cancel().catchError((Object error, StackTrace stack) {
+        campusLog('[AnimePlayer] action=unsubscribe_downloads errorType=${error.runtimeType}\n$stack');
+      }),
+    );
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _showRoad(AnimePlayerSource road, {bool locate = false}) {
+    _batch = null;
+    _road = road;
+    _cells = _episodeCells(road, widget.args);
+    final index = _cells.indexWhere((cell) => _selected(cell.episode));
+    _page = math.max(0, index) ~/ _episodePageSize;
+    unawaited(_readProgress());
+    _readDownloads();
+    _target = math.max(0, index) - _first;
+    _blink?.cancel();
+    _flash = locate && CampusMotion.allowed(context);
+    if (_flash) {
+      _blink = Timer(const Duration(milliseconds: 720), () => setState(() => _flash = false));
+    }
+  }
+
+  void _selectPage(int page) {
+    if (page == _page) return;
+    setState(() {
+      _page = page;
+      unawaited(_readProgress());
+      _readDownloads();
+    });
+    _scroll.jumpTo(0);
+  }
+
+  Future<void> _readProgress() async {
+    final revision = ++_revision;
+    _progress = const {};
+    if (widget.incognito || widget.busy) return;
+    final ids = {for (int i = _first; i < _end; i++) ?_cells[i].episode?.episodeId};
+    if (ids.isEmpty) return;
+    try {
+      final progress = await widget.workspace.loadTrackingProgress(widget.episode.subjectId, ids);
+      if (mounted && revision == _revision) setState(() => _progress = progress);
+    } catch (error, stack) {
+      campusLog('[AnimePlayer] action=episode_progress errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
+  Future<void> _watchDownloads(AnimeDownloadsPort port) async {
+    try {
+      await port.downloadsReady();
+      if (!mounted) return;
+      _subscription = port.downloadChanges.listen(
+        (_) {
+          // 队列还会推送每个分片的字节进度，角标只关心成品是否已发布。
+          _downloadRefresh ??= Timer(const Duration(milliseconds: 500), () {
+            _downloadRefresh = null;
+            _readDownloads();
+          });
+        },
+        onError: (Object error, StackTrace stack) {
+          campusLog('[AnimePlayer] action=watch_downloads errorType=${error.runtimeType}\n$stack');
+        },
+      );
+      _readDownloads();
+    } catch (error, stack) {
+      campusLog('[AnimePlayer] action=downloads_ready errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
+  void _readDownloads() {
+    final port = widget.service?.ports.downloads;
+    if (port == null || _subscription == null || !mounted) return;
+    try {
+      final done = _finishedEpisodes(port);
+      if (done.length != _downloaded.length || !done.containsAll(_downloaded)) {
+        setState(() => _downloaded = done);
+      }
+    } catch (error, stack) {
+      campusLog('[AnimePlayer] action=episode_downloads errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
+  Set<String> _finishedEpisodes(AnimeDownloadsPort port) {
+    final subject = widget.args.subject;
+    if (port case final AnimeOfflineIndexPort index) {
+      final offline = index.offlineIndex;
+      return {
+        for (int i = _first; i < _end; i++)
+          if (_cells[i].episode case final item?)
+            if (offline.hasEpisode(
+              AnimeWatchProgress(
+                subjectId: subject.subjectId,
+                episodeId: item.episodeId,
+                updatedAt: subject.updatedAt,
+                sourceId: _road.sourceId,
+                sourceDigest: _road.sourceDigest,
+                roadKey: _road.roadKey,
               ),
-              _grid(context, start, end),
+            ))
+              item.episodeId,
+      };
+    }
+    return {
+      for (final task in port.downloadTasks)
+        if (task.state == AnimeDownloadState.completed &&
+            task.subject.subjectId == subject.subjectId &&
+            task.sourceId == _road.sourceId &&
+            task.roadKey == _road.roadKey &&
+            task.sourceDigest == _road.sourceDigest)
+          task.episodeId,
+    };
+  }
+
+  List<AnimePlayerSource> get _roads {
+    final current = widget.current;
+    final roads = {
+      for (final item in widget.sources)
+        if (item.sourceId == current.sourceId && item.sourceDigest == current.sourceDigest && item.episodes.isNotEmpty)
+          item.roadKey: item,
+      current.roadKey: current,
+    };
+    return roads.values.toList();
+  }
+
+  String _roadName(AnimePlayerSource source, int i) => source.roadName.trim().isEmpty ? '线路 ${i + 1}' : source.roadName;
+
+  Future<void> _pickRoad(BuildContext anchor, List<AnimePlayerSource> roads) async {
+    final selected = await showCampusMenu<AnimePlayerSource>(
+      anchor,
+      selected: _road,
+      items: [
+        for (final (i, item) in roads.indexed)
+          CampusMenuItem(value: item, label: _roadName(item, i), icon: CampusIcons.route),
+      ],
+    );
+    if (mounted && !widget.busy && selected != null && selected != _road && _roads.contains(selected)) {
+      setState(() => _showRoad(selected));
+    }
+  }
+
+  Widget _roadCard(BuildContext context) {
+    final roads = _roads;
+    final choice = roads.length > 1;
+    final name = _roadName(_road, math.max(0, roads.indexOf(_road)));
+    final source = _road.name.trim();
+    final palette = CampusPalette.of(context);
+    return CampusSurface(
+      onTap: !choice || widget.busy ? null : () => _pickRoad(context, roads),
+      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+      radius: CampusGap.medium,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 56),
+        child: Row(
+          spacing: CampusGap.small,
+          children: [
+            CampusIcon(_offline ? CampusIcons.download : CampusIcons.route, color: palette.accentText),
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, bounds) {
+                  final style = Theme.of(context).textTheme.titleMedium;
+                  final label = _offline
+                      ? '离线播放'
+                      : source.isEmpty
+                      ? name
+                      : '$name · $source';
+                  if (campusTextWidth(context, label, style: style) <= bounds.maxWidth) {
+                    return Text(label, maxLines: 1, style: style);
+                  }
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: CampusGap.small),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(_offline ? '离线播放' : name, style: style),
+                        if (!_offline && source.isNotEmpty)
+                          Text(
+                            source,
+                            style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: palette.onSurfaceVariant),
+                          ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+            if (choice) ...[
+              Text(
+                '共 ${roads.length} 条',
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: palette.onSurfaceVariant),
+              ),
+              const CampusIcon(CampusIcons.next),
             ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _cache() {
+    final service = widget.service!;
+    final batch = AnimePlayingRoad._active[service]?._for(widget.args, _road);
+    if (batch == null) {
+      widget.onCache?.call();
+      return;
+    }
+    setState(() => _batch = batch);
+  }
+
+  Widget _toolbar(bool long) => Row(
+    children: [
+      Expanded(
+        child: Text(
+          _offline ? '已下载 ${_road.episodes.length} 集' : '共 ${_cells.length} 集',
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
+      ),
+      IconButton(
+        tooltip: '定位当前集',
+        onPressed: () => setState(() => _showRoad(widget.current, locate: true)),
+        icon: const CampusIcon(CampusIcons.jumpToday),
+      ),
+      if (!long)
+        IconButton(
+          tooltip: _list ? '切换为网格' : '切换为列表',
+          onPressed: () => setState(() => _list = !_list),
+          icon: CampusIcon(_list ? CampusIcons.gridView : CampusIcons.dailySchedule),
+        ),
+      if (!_offline &&
+          widget.service?.ports.downloads != null &&
+          (widget.onCache != null || AnimePlayingRoad._active[widget.service!] != null))
+        IconButton(
+          tooltip: '批量缓存',
+          onPressed: widget.busy ? null : _cache,
+          icon: const CampusIcon(CampusIcons.download),
+        ),
+    ],
+  );
+
+  Widget _entry(_EpisodeCell cell, TextStyle style, bool list) {
+    final episode = cell.episode;
+    final disabled = episode == null || _offline && !widget.current.canAutoPlayEpisode(episode);
+    final current = _road == widget.current && _selected(episode);
+    final cached = !disabled && (_offline || _downloaded.contains(episode.episodeId));
+    final progress = _progress[episode?.episodeId];
+    final record = progress?.seasonId == null || progress?.seasonId == episode?.seasonId ? progress : null;
+    final watched = record?.completed == true;
+    final palette = CampusPalette.of(context);
+    final color = disabled || watched && !current
+        ? palette.onSurfaceVariant
+        : current
+        ? palette.accentText
+        : palette.onSurface;
+    final full = _fullEpisodeName(cell);
+    final label = list ? full : cell.label;
+    final progressLine =
+        !disabled && record != null && !record.playbackCompleted && record.positionMs > 0 && record.durationMs > 0;
+    final icon = disabled
+        ? null
+        : current
+        ? CampusIcons.resume
+        : watched
+        ? CampusIcons.check
+        : null;
+
+    return Tooltip(
+      message: full,
+      child: Semantics(
+        selected: current,
+        enabled: !disabled && !widget.busy,
+        label: [if (current) '当前集', if (cached) '已下载', if (watched) '看过'].join('，'),
+        child: Material(
+          color: campusSurfaceFill(context, selected: current, solid: true),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(CampusGap.medium),
+            side: current && _flash ? BorderSide(color: palette.accentText, width: 2) : BorderSide.none,
+          ),
+          child: InkWell(
+            onTap: disabled || widget.busy || current ? null : () => widget.onPlay(_road, episode),
+            borderRadius: BorderRadius.circular(CampusGap.medium),
+            child: Stack(
+              alignment: list
+                  ? Alignment.centerLeft
+                  : disabled
+                  ? Alignment.topCenter
+                  : Alignment.center,
+              children: [
+                Padding(
+                  padding: EdgeInsets.only(
+                    top: !list && disabled ? CampusGap.hairline : 0,
+                    left: list ? CampusGap.medium : CampusGap.hairline,
+                    right: list ? CampusGap.medium : CampusGap.hairline,
+                  ),
+                  child: Row(
+                    mainAxisAlignment: list ? MainAxisAlignment.start : MainAxisAlignment.center,
+                    spacing: CampusGap.tight,
+                    children: [
+                      if (icon != null) CampusIcon(icon, size: 16, color: color),
+                      Flexible(
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: style.copyWith(color: color),
+                        ),
+                      ),
+                      if (list && disabled) Text('未下载', style: style.copyWith(color: palette.onSurfaceVariant)),
+                      if (list && cached) CampusIcon(CampusIcons.download, size: 16, color: palette.onSurfaceVariant),
+                    ],
+                  ),
+                ),
+                if (!list && cached)
+                  Positioned(
+                    right: CampusGap.hairline,
+                    top: CampusGap.hairline,
+                    child: CampusIcon(CampusIcons.download, size: 12, color: palette.onSurfaceVariant),
+                  ),
+                if (!list && disabled)
+                  Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Text('未下载', style: style.copyWith(color: palette.onSurfaceVariant)),
+                  ),
+                if (progressLine)
+                  Positioned(
+                    left: CampusGap.small,
+                    right: CampusGap.small,
+                    bottom: CampusGap.tight,
+                    child: AnimeProgressLine(
+                      value: record.positionMs / record.durationMs,
+                      label: '看到 ${record.positionMs ~/ 60000} 分钟，共 ${record.durationMs ~/ 60000} 分钟',
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
-        CampusToastAnchor(
+      ),
+    );
+  }
+
+  Widget _episodesView(BuildContext context) {
+    final entries = _cells.sublist(_first, _end);
+    final style = Theme.of(context).textTheme.bodyMedium!.copyWith(fontFeatures: const [FontFeature.tabularFigures()]);
+    final long = entries.any((cell) => cell.label.characters.length > 6);
+    final list = _list || long;
+    final gaps =
+        _offline && entries.any((cell) => cell.episode == null || !widget.current.canAutoPlayEpisode(cell.episode!));
+    final minimum = gaps ? math.max(64.0, campusTextWidth(context, '未下载', style: style) + CampusGap.small) : 64.0;
+    final width = list
+        ? minimum
+        : entries.fold(
+            minimum,
+            (size, cell) => math.max(size, campusTextWidth(context, cell.label, style: style) + 24),
+          );
+    final labelHeight = campusTextHeight(context, '未下载', style: style);
+    final height = math.max(
+      gaps && !list ? labelHeight * 2 + CampusGap.small : 48.0,
+      48.0 + campusLineGrowth(context, style: style),
+    );
+    final extent = list ? height + CampusGap.medium : height;
+    return CustomScrollView(
+      controller: _scroll,
+      slivers: [
+        SliverToBoxAdapter(
           child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: CampusGap.small),
-            child: _actions(start, end),
+            padding: const EdgeInsets.only(top: CampusGap.medium, bottom: CampusGap.small),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: CampusGap.small,
+              children: [
+                Builder(builder: _roadCard),
+                _toolbar(long),
+                if (_cells.length > _episodePageSize)
+                  ClipRect(
+                    child: CampusTabs<int>(
+                      values: List.generate((_cells.length + _episodePageSize - 1) ~/ _episodePageSize, (i) => i),
+                      label: (i) =>
+                          '${i * _episodePageSize + 1}–${math.min((i + 1) * _episodePageSize, _cells.length)}',
+                      selected: _page,
+                      onSelected: _selectPage,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        SliverLayoutBuilder(
+          builder: (context, bounds) {
+            final columns = list
+                ? 1
+                : math.max(1, (bounds.crossAxisExtent + CampusGap.small) ~/ (width + CampusGap.small));
+            if (_target case final index?) {
+              _target = null;
+              _revealEpisode(
+                _scroll,
+                bounds,
+                index: index,
+                columns: columns,
+                height: extent,
+                spacing: CampusGap.small,
+                animate: _flash,
+              );
+            }
+            return SliverGrid.builder(
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: columns,
+                mainAxisExtent: extent,
+                crossAxisSpacing: CampusGap.small,
+                mainAxisSpacing: CampusGap.small,
+              ),
+              itemCount: entries.length,
+              itemBuilder: (_, i) => _entry(entries[i], style, list),
+            );
+          },
+        ),
+        SliverToBoxAdapter(
+          child: CampusSurface(
+            padding: EdgeInsets.zero,
+            margin: const EdgeInsets.symmetric(vertical: CampusGap.medium),
+            child: CampusSwitchTile(
+              leading: const CampusIcon(CampusIcons.episodes),
+              title: const BalancedText('自动播放下一集'),
+              value: widget.autoNext,
+              onChanged: widget.onAutoNext,
+            ),
           ),
         ),
       ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return CampusGlassScope(
+      mode: CampusGlassMode.off,
+      capped: false,
+      child: AnimeContent(
+        width: AnimeWidth.list,
+        child: Padding(
+          padding: campusScrollPadding(context, const EdgeInsets.symmetric(horizontal: CampusGap.large)),
+          child: _batch != null
+              ? AnimeSourceEpisodes(
+                  initialBatch: true,
+                  roads: [_batch!.road],
+                  targetIndex: (_) {
+                    final index = _road.episodes.indexWhere(_selected);
+                    return index < 0 ? null : index;
+                  },
+                  onPlay: (_, index) async => widget.onPlay(_road, _road.episodes[index]),
+                  onDownload: _batch!.enqueue,
+                  onBatchEnd: () => setState(() => _batch = null),
+                )
+              : _episodesView(context),
+        ),
+      ),
     );
   }
 }

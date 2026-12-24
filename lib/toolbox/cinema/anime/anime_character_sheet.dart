@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/theme/campus_field_table.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -9,10 +10,15 @@ import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_detail_rating.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart' show AnimeWidth;
+import 'package:superxd/toolbox/toolbox_image.dart';
 
 Future<T?> _read<T>(String action, Future<T> Function() read) async {
   try {
@@ -24,8 +30,9 @@ Future<T?> _read<T>(String action, Future<T> Function() read) async {
 }
 
 class AnimeCharacterSheet extends StatefulWidget {
-  const AnimeCharacterSheet({super.key, required this.port, required this.character});
+  const AnimeCharacterSheet({super.key, required this.service, required this.port, required this.character});
 
+  final AnimeService service;
   final AnimeDetailPort port;
   final AnimeCharacterProfile character;
 
@@ -43,7 +50,48 @@ class _AnimeCharacterSheetState extends State<AnimeCharacterSheet> {
   }
 
   void _loadProfile() {
-    _profile = _read('character', () => widget.port.fetchCharacterDetail(widget.character.id));
+    _profile = _read('character', () {
+      if (!widget.port.browseAllowed) throw StateError('动漫浏览已关闭');
+      return widget.port.fetchCharacterDetail(widget.character.id);
+    });
+  }
+
+  // 只提取整行明确给出的字段。未识别的行原样留在简介，避免从叙述里猜测人物属性。
+  static final _field = RegExp(r'^(性别|性別|生日|誕生日|身高|身長|体重|體重|血型|血液型|星座|年龄|年齡|年齢)\s*[:：]\s*(.+)$');
+
+  static (List<(String, String)>, String) _parseBio(String summary) {
+    final rows = <(String, String)>[];
+    final body = <String>[];
+    for (final line in summary.split('\n')) {
+      final match = _field.firstMatch(line.trim());
+      if (match == null) {
+        body.add(line);
+      } else {
+        rows.add((match[1]!, match[2]!));
+      }
+    }
+    return (rows, body.join('\n').trim());
+  }
+
+  Widget _picture(String image, String name) {
+    if (image.isEmpty) return const AnimePortrait(url: '', size: 88, radius: CampusGap.medium);
+    final port = widget.port;
+    return Semantics(
+      button: true,
+      label: '查看角色大图',
+      child: ToolboxImageButton(
+        onTap: () => widget.service.pushPage<void>(
+          context,
+          CampusPageRoute<void>(
+            builder: (_) => AnimePosterScope(
+              detail: port,
+              child: AnimeCoverViewer(url: image, title: name),
+            ),
+          ),
+        ),
+        child: SizedBox(width: 96, height: 128, child: AnimePosterImage(url: image)),
+      ),
+    );
   }
 
   // 角色接口侧重人物资料，条目接口提供本作声优。资料读取失败也保留条目已有信息。
@@ -55,7 +103,7 @@ class _AnimeCharacterSheetState extends State<AnimeCharacterSheet> {
     final other = prefer(detail?.originalName, original.originalName);
     final image = prefer(detail?.image, original.image);
     final role = prefer(original.relation, detail?.relation ?? '');
-    final summary = prefer(detail?.summary, original.summary);
+    final (fields, summary) = _parseBio(prefer(detail?.summary, original.summary));
     final cast = <int, AnimePerson>{
       if (detail != null)
         for (final actor in detail.actors) actor.id: actor,
@@ -69,25 +117,26 @@ class _AnimeCharacterSheetState extends State<AnimeCharacterSheet> {
         Row(
           spacing: CampusGap.medium,
           children: [
-            AnimePortrait(url: image, size: 72),
+            _picture(image, name),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 spacing: CampusGap.tight,
                 children: [
-                  Text(name, style: text.titleMedium),
-                  if (other.isNotEmpty && other != name) Text(other, style: text.bodyMedium),
-                  if (role.isNotEmpty) Text(role, style: text.bodyMedium),
+                  BalancedText(name, style: text.titleLarge),
+                  if (other.isNotEmpty && other != name) BalancedText(other, style: text.bodyMedium),
+                  if (role.isNotEmpty)
+                    Text(role, style: text.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant)),
                 ],
               ),
             ),
           ],
         ),
-        if (summary.isNotEmpty) Text(summary, style: text.bodyLarge),
         if (snapshot.connectionState != ConnectionState.done)
           const _Reading(icon: CampusIcons.account, label: '正在加载角色资料')
         else if (detail == null)
           CampusLoadError(message: '角色资料加载失败', onRetry: () => setState(_loadProfile)),
+        if (fields.isNotEmpty) CampusFieldTable(rows: fields),
         if (cast.isNotEmpty) ...[
           Text('声优', style: text.titleMedium),
           for (final actor in cast.values)
@@ -99,7 +148,8 @@ class _AnimeCharacterSheetState extends State<AnimeCharacterSheet> {
               ],
             ),
         ],
-        Text('评论', style: text.titleMedium),
+        if (summary.isNotEmpty) Text(summary, style: text.bodyLarge),
+        Text('吐槽', style: text.titleMedium),
       ],
     );
   }
@@ -107,7 +157,14 @@ class _AnimeCharacterSheetState extends State<AnimeCharacterSheet> {
   @override
   Widget build(BuildContext context) => AnimePosterScope(
     detail: widget.port,
-    child: Builder(builder: _content),
+    child: Align(
+      alignment: Alignment.bottomCenter,
+      heightFactor: 1,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: AnimeWidth.list),
+        child: Builder(builder: _content),
+      ),
+    ),
   );
 
   Widget _content(BuildContext context) => CampusSheetPanel(
@@ -142,7 +199,10 @@ class _AnimeCharacterSheetState extends State<AnimeCharacterSheet> {
                   padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
                   sliver: AnimeCommentsSliver(
                     action: 'character_comments',
-                    load: () => widget.port.fetchCharacterComments(widget.character.id),
+                    load: () {
+                      if (!widget.port.browseAllowed) throw StateError('动漫浏览已关闭');
+                      return widget.port.fetchCharacterComments(widget.character.id);
+                    },
                   ),
                 ),
               ],
@@ -156,10 +216,11 @@ class _AnimeCharacterSheetState extends State<AnimeCharacterSheet> {
 
 /// 角色和分集讨论共用按需列表，失败时只重试评论。
 class AnimeCommentsSliver extends StatefulWidget {
-  const AnimeCommentsSliver({super.key, required this.action, required this.load});
+  const AnimeCommentsSliver({super.key, required this.action, required this.load, this.collapsed = false});
 
   final String action;
   final Future<List<AnimeDetailComment>> Function() load;
+  final bool collapsed;
 
   @override
   State<AnimeCommentsSliver> createState() => _AnimeCommentsSliverState();
@@ -174,7 +235,9 @@ class _AnimeCommentsSliverState extends State<AnimeCommentsSliver> {
 
   Widget _discussion(BuildContext context, AsyncSnapshot<List<AnimeDetailComment>?> snapshot) {
     if (snapshot.connectionState != ConnectionState.done) {
-      return const SliverToBoxAdapter(child: _Reading(icon: CampusIcons.messages, label: '正在加载评论'));
+      return const SliverToBoxAdapter(
+        child: _Reading(icon: CampusIcons.messages, label: '正在加载评论'),
+      );
     }
     final comments = snapshot.data;
     if (comments == null) {
@@ -183,6 +246,7 @@ class _AnimeCommentsSliverState extends State<AnimeCommentsSliver> {
       );
     }
     if (comments.isEmpty) return const SliverToBoxAdapter(child: Text('暂无评论'));
+    if (widget.collapsed) return const SliverToBoxAdapter(child: SizedBox.shrink());
     return SliverList.separated(
       itemCount: comments.length,
       itemBuilder: (_, i) => AnimeCommentCard(comment: comments[i]),
@@ -191,10 +255,8 @@ class _AnimeCommentsSliverState extends State<AnimeCommentsSliver> {
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<List<AnimeDetailComment>?>(
-    future: _comments,
-    builder: _discussion,
-  );
+  Widget build(BuildContext context) =>
+      FutureBuilder<List<AnimeDetailComment>?>(future: _comments, builder: _discussion);
 }
 
 class _Reading extends StatelessWidget {
@@ -214,13 +276,15 @@ class _Reading extends StatelessWidget {
 }
 
 class AnimePortrait extends StatelessWidget {
-  const AnimePortrait({super.key, required this.url, required this.size});
+  const AnimePortrait({super.key, required this.url, required this.size, this.radius});
 
   final String url;
   final double size;
+  final double? radius;
 
   @override
-  Widget build(BuildContext context) => ClipOval(
+  Widget build(BuildContext context) => ClipRRect(
+    borderRadius: BorderRadius.circular(radius ?? size / 2),
     child: SizedBox.square(
       dimension: size,
       child: url.isNotEmpty
@@ -266,7 +330,10 @@ class _AnimeCommentCardState extends State<AnimeCommentCard> {
                 children: [
                   Text(entry.nickname.isEmpty ? '匿名' : entry.nickname, style: text.titleMedium),
                   if (meta.isNotEmpty)
-                    DotSeparatedText(meta.join(' · '), style: text.bodyMedium?.copyWith(color: palette.onSurfaceVariant)),
+                    DotSeparatedText(
+                      meta.join(' · '),
+                      style: text.bodyMedium?.copyWith(color: palette.onSurfaceVariant),
+                    ),
                 ],
               ),
             ),

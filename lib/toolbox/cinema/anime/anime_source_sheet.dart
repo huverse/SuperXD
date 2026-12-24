@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/anime_kazumi_rule.dart';
 import 'package:superxd/domain/anime_models.dart' show AnimeEpisode, AnimeSubject;
+import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -13,29 +15,119 @@ import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
-import 'package:superxd/toolbox/cinema/anime/anime_extensions_page.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_downloads_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_routes.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_episodes.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 
-/// 由用户点「搜源选集」触发。片名只交给启用的扩展，选择搜索结果后才加载分集。
+/// 片名只交给启用的扩展，选择搜索结果后才加载分集。
 Future<void> showAnimeSourceSheet(
   BuildContext context, {
   required AnimeService service,
   required AnimeSubject subject,
   AnimeEpisode? target,
-}) => service.pushSheet<void>(
-  context,
-  (_) => AnimeSourceSheet(service: service, subject: subject, target: target),
-);
+}) => _showPicker(context, service, subject, target, false);
+
+/// 下载入口不自动提交。与播放共享同一套授权、来源和线路选择。
+Future<void> showAnimeCacheSheet(
+  BuildContext context, {
+  required AnimeService service,
+  required AnimeSubject subject,
+  AnimeEpisode? target,
+}) => _showPicker(context, service, subject, target, true);
+
+Future<void> _showPicker(
+  BuildContext context,
+  AnimeService service,
+  AnimeSubject subject,
+  AnimeEpisode? target,
+  bool batch,
+) async {
+  final generation = service.dataGeneration;
+  final openDetail = await service.pushSheet<bool>(
+    context,
+    (_) => AnimeSourceSheet(service: service, subject: subject, target: target, initialBatch: batch),
+  );
+  if (openDetail == true && context.mounted && generation == service.dataGeneration) {
+    await openAnimeDetailAfterPlayback(context, service, subject);
+  }
+}
+
+/// 播放器退出后收起本次搜源，已有的同番详情沿用原来的分栏和滚动位置。
+Future<void> openAnimeDetailAfterPlayback(BuildContext context, AnimeService service, AnimeSubject subject) async {
+  T? owner<T extends Widget>() =>
+      context.widget is T ? context.widget as T : context.findAncestorWidgetOfExactType<T>();
+  final picker = owner<AnimeSourceSheet>();
+  if (picker != null && picker.service == service && ModalRoute.of(context) is CampusSheetRoute<bool>) {
+    Navigator.pop(context, true);
+    return;
+  }
+  final detail = owner<AnimeDetailPage>();
+  if (detail?.service == service && detail?.subject.subjectId == subject.subjectId) return;
+  await AnimeRoutes.detail(context, service, subject);
+}
+
+/// 校验路径只用于本次打开。离开页面或清除工作区时丢弃迟到的结果。
+Future<void> playAnimeDownload(BuildContext context, AnimeService service, AnimeDownloadItem item) async {
+  final port = service.ports.downloads;
+  final generation = service.dataGeneration;
+  bool visible() =>
+      context.mounted &&
+      generation == service.dataGeneration &&
+      ModalRoute.isCurrentOf(context) != false &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+  if (port == null || item.state != AnimeDownloadState.completed || !visible()) return;
+  try {
+    final path = await port.offlinePath(item.taskKey);
+    if (!context.mounted || !visible()) return;
+    if (path == null || path.isEmpty) {
+      showCampusToast(context, '离线文件不可用，请重新下载');
+      return;
+    }
+    final progress = service.settings.incognito
+        ? null
+        : await service.workspace.loadProgress(item.subject.subjectId, item.episodeId);
+    if (!context.mounted || !visible()) return;
+    if (!port.downloadTasks.any((row) => row.taskKey == item.taskKey && row.state == AnimeDownloadState.completed)) {
+      showCampusToast(context, '下载记录已变更');
+      return;
+    }
+    await service.openPlayer(
+      context,
+      AnimePlayLaunchRequest(
+        subject: item.subject,
+        offlinePath: path,
+        offlineEpisode: item.episode,
+        episodeId: item.episodeId,
+        sourceId: item.sourceId,
+        roadKey: item.roadKey,
+        progress: progress,
+      ),
+    );
+  } catch (error, stack) {
+    _log('play_download', error, stack);
+    if (context.mounted && visible()) showCampusToast(context, '离线文件校验失败');
+  }
+}
 
 class AnimeSourceSheet extends StatefulWidget {
-  const AnimeSourceSheet({super.key, required this.service, required this.subject, this.target});
+  const AnimeSourceSheet({
+    super.key,
+    required this.service,
+    required this.subject,
+    this.target,
+    this.initialBatch = false,
+  });
 
   final AnimeService service;
   final AnimeSubject subject;
   final AnimeEpisode? target;
+  final bool initialBatch;
 
   @override
   State<AnimeSourceSheet> createState() => _SourceSheetState();
@@ -50,15 +142,56 @@ class _SourceRow {
   List<AnimeRouteMeasurement> routes = const [];
 
   String get id => item.id;
-  List<AnimeRuleSearchItem> get matches => hit?.status == AnimeSourceStatus.ok && hit?.value?.captchaDetected == false
-      ? hit!.value!.items
-      : const [];
+  List<AnimeRuleSearchItem> get matches =>
+      hit?.status == AnimeSourceStatus.ok && hit?.value?.captchaDetected == false ? hit!.value!.items : const [];
 
-  String get status => hit?.label ?? '搜索中';
+  int? elapsedMs;
+  AnimeSourceStatus? get status => switch (hit?.status) {
+    AnimeSourceStatus.ok when hit?.value?.captchaDetected == true => AnimeSourceStatus.needVerify,
+    AnimeSourceStatus.ok when matches.isEmpty => AnimeSourceStatus.noMatch,
+    final status => status,
+  };
+  bool get cooling => hit?.retryAt?.isAfter(DateTime.now().toUtc()) ?? false;
 }
 
 void _log(String action, Object error, StackTrace stack) =>
     campusLog('[Anime] action=$action errorType=${error.runtimeType}\n$stack');
+
+enum _Menu { manage, close }
+
+/// 选集视图和在它之上打开的播放器共用一次选源结果。勿从后续搜索反查来源或线路。
+final class _Selection {
+  _Selection(this.subject, this.sourceId, this.match, this.roads, this.seasonId);
+
+  final AnimeSubject subject;
+  final String sourceId;
+  final AnimeRuleSearchItem match;
+  final List<AnimeRuleRoad> roads;
+  final String? seasonId;
+
+  AnimePlayLaunchRequest request(int road, int index, [Map<String, AnimeEpisode>? known]) => AnimePlayLaunchRequest(
+    subject: subject,
+    seasonId: seasonId,
+    knownEpisodes: known,
+    sourceId: sourceId,
+    sourceRef: match.sourceRef,
+    roadIndex: road,
+    road: roads[road],
+    episodeIndex: index,
+  );
+
+  int? targetIndex(int road, AnimeEpisode target) {
+    if (target.subjectId != subject.subjectId) return null;
+    // 未完整匹配的目录键 bgmep: 可能与另一季、同号分集重合，只允许手选。
+    final local = target.episodeId.startsWith('src:');
+    if (!local && !target.episodeId.startsWith('ep:')) return null;
+    for (final (index, entry) in roads[road].episodes.indexed) {
+      if (!local && entry.number != target.episodeNumber) continue;
+      if (request(road, index).episodeId == target.episodeId) return index;
+    }
+    return null;
+  }
+}
 
 class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObserver {
   final _subscriptions = <StreamSubscription<AnimeSourceHit>>{};
@@ -66,20 +199,32 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
   bool _loading = true;
   String? _error;
   _SourceRow? _selected;
+  bool _autoExpand = true;
+  String? _recommended;
+  String? _offlineOpening;
+  List<AnimeDownloadItem>? _offline;
+  Timer? _unlock;
+  late final int _workspaceGeneration;
   AnimeRuleSearchItem? _match;
   Completer<void>? _fetching;
-  List<AnimeRuleRoad>? _roads;
-  String? _seasonId;
+  _Selection? _selection;
+  Future<void>? _preparation;
   Map<String, AnimeEpisode>? _savedEpisodes;
+  bool _downloadReady = false;
   bool _closed = false;
   int _generation = 0;
 
   AnimeSourcePort get _port => widget.service.ports.sources!;
-  bool get _foreground => !_closed && mounted && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+  bool get _foreground =>
+      !_closed &&
+      mounted &&
+      widget.service.dataGeneration == _workspaceGeneration &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
 
   @override
   void initState() {
     super.initState();
+    _workspaceGeneration = widget.service.dataGeneration;
     WidgetsBinding.instance.addObserver(this);
     unawaited(_load());
   }
@@ -93,12 +238,24 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (_closed || state == AppLifecycleState.resumed) return;
-    setState(_cancelAll);
+    if (_closed) return;
+    if (state == AppLifecycleState.resumed) {
+      setState(_scheduleUnlock);
+    } else {
+      setState(_cancelAll);
+    }
+  }
+
+  void _cancelPreparation() {
+    final pending = _preparation;
+    _preparation = null;
+    if (pending != null && identical(widget.service.cancelPlayback, pending)) widget.service.cancelPreparation();
   }
 
   void _close() {
+    _cancelPreparation();
     _closed = true;
+    _unlock?.cancel();
     _cancelAll();
   }
 
@@ -112,19 +269,29 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
     _cancelChapters();
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool explicit = false}) async {
     final ticket = _generation;
     final ports = widget.service.ports;
-    if (ports.extensions == null || ports.sources == null) {
-      _error = '当前工作区未接入片源服务';
-      _loading = false;
-      return;
-    }
     setState(() {
       _loading = true;
       _error = null;
+      _offline = null;
     });
     try {
+      if (ports.detail?.browseAllowed == false || !explicit && ports.browse?.autoBrowseAllowed == false) {
+        final downloads = ports.downloads;
+        await downloads?.downloadsReady();
+        if (_closed) return;
+        _offline = [
+          for (final item in downloads?.downloadTasks ?? const <AnimeDownloadItem>[])
+            if (item.subject.subjectId == widget.subject.subjectId && item.state == AnimeDownloadState.completed) item,
+        ];
+        return;
+      }
+      if (ports.extensions == null || ports.sources == null) {
+        _error = '当前工作区未接入番源服务';
+        return;
+      }
       final installed = await ports.extensions!.installedSources();
       if (_closed) return;
       final bindings = await widget.service.workspace.listSourceBindings(widget.subject.subjectId);
@@ -136,26 +303,56 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       _sources
         ..clear()
         ..addAll([
-          for (final item in installed)
-            if (item.enabled && item.canEnable) _SourceRow(item)..query = aliases[item.id] ?? widget.subject.displayTitle,
+          // 端口已按用户顺序返回。稳定分区，搜源回执、推荐和测速都不参与排序。
+          for (final pinned in const [true, false])
+            for (final item in installed)
+              if (item.pinned == pinned && item.enabled && item.canEnable)
+                _SourceRow(item)..query = aliases[item.id] ?? widget.subject.displayTitle,
         ]);
+      _recommended = null;
       if (_foreground && ticket == _generation) {
         _searchAll();
+        if (!widget.service.settings.incognito) {
+          final ids = _sources.map((row) => row.id).toSet();
+          final previous = bindings.where((entry) => ids.contains(entry.sourceId)).toList()
+            ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+          if (previous.isNotEmpty) {
+            final binding = previous.first;
+            unawaited(_recommend(binding.sourceId, binding.roadKey, ticket));
+          }
+        }
       } else {
         _stopSearch();
       }
     } catch (error, stack) {
       _log('source_list', error, stack);
-      _error = '读取片源失败';
+      _error = '读取番源失败';
     } finally {
       if (!_closed) setState(() => _loading = false);
     }
   }
 
-  void _searchAll() {
+  // 只核对上次播放的线路，样本不足、失败居多或本次搜不到都不推荐。
+  Future<void> _recommend(String id, String road, int ticket) async {
+    try {
+      final stats = await widget.service.workspace.listRouteStats(id);
+      if (!_foreground || _generation != ticket) return;
+      if (stats.any((s) => s.roadKey == road && s.successes + s.failures >= 3 && s.successes > s.failures)) {
+        setState(() => _recommended = id);
+      }
+    } catch (error, stack) {
+      _log('source_stats', error, stack);
+    }
+  }
+
+  void _searchAll({String? keyword}) {
+    if (_selection != null) return;
+    _cancelChapters();
+    _selected = null;
+    _stopSearch();
     final groups = <String, List<_SourceRow>>{};
     for (final row in _sources) {
-      (groups[row.query] ??= []).add(row);
+      if (!row.cooling) (groups[keyword ?? row.query] ??= []).add(row);
     }
     for (final entry in groups.entries) {
       _search(entry.value, entry.key);
@@ -165,10 +362,12 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
   void _search(List<_SourceRow> rows, String query) {
     if (!_foreground || rows.isEmpty) return;
     final pending = {for (final row in rows) row.id: row};
+    final clock = Stopwatch()..start();
     setState(() {
       for (final row in rows) {
         row.query = query;
         row.hit = null;
+        row.elapsedMs = null;
       }
     });
 
@@ -188,7 +387,16 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       job = stream.listen(
         (hit) {
           final row = pending.remove(hit.sourceId);
-          if (!_closed && row != null) setState(() => row.hit = hit);
+          if (!_foreground || row == null) return;
+          setState(() {
+            row.hit = hit;
+            row.elapsedMs = clock.elapsedMilliseconds;
+            if (row.matches.isNotEmpty && _autoExpand) {
+              _selected = row;
+              _autoExpand = false;
+            }
+          });
+          if (row.cooling) _scheduleUnlock();
         },
         onError: (Object error, StackTrace stack) => _log('source_search', error, stack),
         onDone: () {
@@ -202,6 +410,22 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
     }
   }
 
+  // 只在冷却结束时解禁重试按钮，不自动重发。
+  void _scheduleUnlock() {
+    _unlock?.cancel();
+    final now = DateTime.now().toUtc();
+    final waits = [
+      for (final row in _sources)
+        if (row.hit?.retryAt case final date? when date.isAfter(now)) date,
+    ]..sort();
+    if (waits.isEmpty) return;
+    _unlock = Timer(waits.first.difference(now), () {
+      if (!_foreground) return;
+      setState(() {});
+      _scheduleUnlock();
+    });
+  }
+
   void _stopSearch() {
     for (final job in _subscriptions) {
       unawaited(job.cancel().catchError((Object error, StackTrace stack) => _log('source_stop', error, stack)));
@@ -212,16 +436,49 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
     }
   }
 
-  Future<void> _edit(_SourceRow row) async {
+  Future<void> _edit([_SourceRow? row]) async {
+    _autoExpand = false;
+    if (_fetching != null) setState(_cancelChapters);
     final query = await showCampusDialog<String>(
       context: context,
-      builder: (_) => _KeywordDialog(name: row.item.name, subject: widget.subject, initial: row.query),
+      builder: (_) => _KeywordDialog(
+        name: row?.item.name ?? '换个名字搜',
+        subject: widget.subject,
+        initial: row?.query ?? widget.subject.displayTitle,
+      ),
     );
-    if (_foreground && query != null && row.hit != null) _search([row], query);
+    if (!_foreground || query == null) return;
+    if (row == null) {
+      _searchAll(keyword: query);
+    } else if (row.hit != null && !row.cooling) {
+      _retry(row, query);
+    }
+  }
+
+  void _retry(_SourceRow row, [String? query]) {
+    _autoExpand = false;
+    if (_selected == row) {
+      _cancelChapters();
+      _selected = null;
+    }
+    _search([row], query ?? row.query);
+  }
+
+  Future<void> _verify(_SourceRow row) async {
+    // 搜索端口不交付验证地址或网页会话，不复用仅为播放页授权的观察桥。
+    if (_fetching != null) setState(_cancelChapters);
+    final retry = await showCampusConfirm(
+      context,
+      title: '番源需要验证',
+      message: '当前番源没有提供验证入口。可重新检测，或换一个番源。',
+      action: '重新检测',
+    );
+    if (_foreground && retry && !row.cooling) _retry(row);
   }
 
   Future<void> _probe(_SourceRow row) async {
     if (!_foreground) return;
+    _autoExpand = false;
     if (row.probe case final active?) {
       active.complete();
       setState(() => row.probe = null);
@@ -249,11 +506,16 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
   void _cancelChapters() {
     _fetching?.complete();
     _fetching = null;
-    if (_roads == null) _match = null;
+    _match = null;
   }
 
   Future<void> _chapters(_SourceRow source, AnimeRuleSearchItem match) async {
-    if (!_foreground || _fetching != null) return;
+    if (!_foreground || source != _selected || _selection != null || !source.matches.contains(match)) return;
+    if (_fetching != null) {
+      final cancelled = _match == match;
+      setState(_cancelChapters);
+      if (cancelled) return;
+    }
     final pending = Completer<void>();
     setState(() {
       _match = match;
@@ -268,8 +530,7 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       }
       final seasons = await widget.service.workspace.listSeasons(widget.subject.subjectId);
       if (pending.isCompleted || !mounted) return;
-      _seasonId = seasons.singleOrNull?.seasonId;
-      _roads = result.roads;
+      _selection = _Selection(widget.subject, source.id, match, result.roads, seasons.singleOrNull?.seasonId);
     } catch (error, stack) {
       if (pending.isCompleted) return;
       _log('source_chapters', error, stack);
@@ -278,33 +539,77 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       if (mounted && _fetching == pending) {
         setState(() {
           _fetching = null;
-          if (_roads == null) _match = null;
+          _match = null;
         });
       }
     }
   }
 
-  AnimePlayLaunchRequest _request(int roadIndex, int episodeIndex) => AnimePlayLaunchRequest(
-    subject: widget.subject,
-    seasonId: _seasonId,
-    knownEpisodes: _savedEpisodes,
-    sourceId: _selected!.id,
-    sourceRef: _match!.sourceRef,
-    roadIndex: roadIndex,
-    road: _roads![roadIndex],
-    episodeIndex: episodeIndex,
-  );
+  // 完整目录确认过的统一分集才可补真实编号。无痕、重号或本地已有其他映射时不覆盖。
+  Future<void> _hydrateTarget(_Selection selection, int road, int index, bool Function() current) async {
+    final target = widget.target;
+    final service = widget.service;
+    if (target == null ||
+        !target.episodeId.startsWith('ep:') ||
+        (target.bangumiEpisodeId ?? 0) <= 0 ||
+        service.settings.incognito ||
+        target.subjectId != widget.subject.subjectId ||
+        selection.request(road, index).episodeId != target.episodeId) {
+      return;
+    }
+    final workspace = service.workspace;
+    final episodes =
+        _savedEpisodes ?? {for (final entry in await workspace.listEpisodes(target.subjectId)) entry.episodeId: entry};
+    if (!current() || service.settings.incognito) return;
+    _savedEpisodes = episodes;
+    final existing = episodes[target.episodeId];
+    if (existing != null && (existing.seasonId != target.seasonId || existing.bangumiEpisodeId != null) ||
+        episodes.values.any((item) => item.bangumiEpisodeId == target.bangumiEpisodeId)) {
+      return;
+    }
+    await workspace.upsertEpisode(target);
+    episodes[target.episodeId] = target;
+  }
 
-  Future<bool> _enqueue(int roadIndex, int episodeIndex) async {
+  Future<void> _play(_Selection selection, int road, int index) async {
+    final ticket = _generation;
+    final service = widget.service;
+    bool current() =>
+        _foreground && ticket == _generation && _selection == selection && ModalRoute.isCurrentOf(context) == true;
+    if (!current()) return;
+    try {
+      await _hydrateTarget(selection, road, index, current);
+    } catch (error, stack) {
+      _log('source_episode', error, stack);
+      if (mounted && current()) showCampusToast(context, '分集资料未保存');
+    }
+    if (!mounted || !current()) return;
+    final known = _savedEpisodes;
+    AnimePlayLaunchRequest request(int road, int index) => selection.request(road, index, known);
+    await AnimePlayingRoad.attach(service, request, (road, index) => _enqueue(selection, road, index), () async {
+      // openPlayer 在真正异步准备前建立取消句柄。被互斥挡下时不能撤销别的调用方。
+      final previous = service.cancelPlayback;
+      final playing = service.openPlayer(context, request(road, index));
+      final pending = service.cancelPlayback;
+      if (!identical(previous, pending)) _preparation = pending;
+      try {
+        await playing;
+      } finally {
+        if (identical(_preparation, pending)) _preparation = null;
+      }
+    });
+  }
+
+  Future<bool> _enqueue(_Selection selection, int roadIndex, int episodeIndex) async {
+    final ticket = _generation;
+    bool active() => _foreground && ticket == _generation && _selection == selection;
+    if (!active()) return false;
     final workspace = widget.service.workspace;
     final downloads = widget.service.ports.downloads;
-    final roads = _roads;
-    final ticket = _generation;
-    bool active() => _foreground && ticket == _generation && identical(_roads, roads);
-    if (roads == null || !active() || downloads == null) return false;
+    if (downloads == null) return false;
     final subject = widget.subject;
     // 只补离线列表所需的元数据，不用源给出的集名覆盖已有的 Bangumi 分集编号。
-    if (_savedEpisodes == null) {
+    if (!_downloadReady) {
       final saved = await workspace.loadSubject(subject.subjectId);
       if (!active()) return false;
       if (saved == null) await workspace.upsertSubject(subject);
@@ -312,8 +617,11 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       final episodes = await workspace.listEpisodes(subject.subjectId);
       if (!active()) return false;
       _savedEpisodes = {for (final episode in episodes) episode.episodeId: episode};
+      _downloadReady = true;
     }
-    final request = _request(roadIndex, episodeIndex);
+    await _hydrateTarget(selection, roadIndex, episodeIndex, active);
+    if (!active()) return false;
+    final request = selection.request(roadIndex, episodeIndex, _savedEpisodes);
     if (!_savedEpisodes!.containsKey(request.episodeId)) {
       await workspace.upsertEpisode(request.episode);
       _savedEpisodes![request.episodeId] = request.episode;
@@ -356,287 +664,530 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
   void _back() {
     setState(() {
       _cancelChapters();
-      if (_roads != null) {
-        _generation++;
-        _roads = null;
-        _match = null;
-      } else {
-        _selected = null;
-      }
+      _generation++;
+      _cancelPreparation();
+      _selection = null;
     });
   }
 
-  Widget _sourceList() {
+  Future<void> _manage() async {
+    setState(() {
+      _cancelAll();
+      _selected = null;
+    });
+    await AnimeRoutes.extensions(context, widget.service);
+    if (!_closed && mounted) await _load();
+  }
+
+  Future<void> _menu(BuildContext anchor) async {
+    _autoExpand = false;
+    if (_fetching != null) setState(_cancelChapters);
+    final action = await showCampusMenu<_Menu>(
+      anchor,
+      items: const [
+        CampusMenuItem(value: _Menu.manage, label: '管理番源', icon: CampusIcons.toolbox),
+        CampusMenuItem(value: _Menu.close, label: '关闭选源', icon: CampusIcons.close),
+      ],
+    );
+    if (!mounted || _closed) return;
+    switch (action) {
+      case _Menu.manage:
+        await _manage();
+      case _Menu.close:
+        Navigator.pop(context);
+      case null:
+        break;
+    }
+  }
+
+  void _toggle(_SourceRow row) {
+    setState(() {
+      _autoExpand = false;
+      _cancelChapters();
+      _selected = _selected == row ? null : row;
+    });
+  }
+
+  String get _subtitle {
+    final title = widget.subject.displayTitle;
+    final target = widget.target;
+    if (target == null) return title;
+    final n = target.episodeNumber;
+    final name = n > 0 && n.isFinite ? '第 ${n == n.truncate() ? n.truncate() : n} 集' : target.title;
+    return name.isEmpty ? title : '$title · $name';
+  }
+
+  Widget _summary() {
     final searching = _subscriptions.isNotEmpty;
-    final count = _sources.where((row) => row.hit != null).length;
+    final pending = _sources.where((row) => row.hit == null).length;
+    final total = _sources.length;
+    final available = _sources.where((row) => row.matches.isNotEmpty).length;
+    final description = ['$total 个番源', '$available 个可用', if (pending > 0) '$pending 个还在搜'];
+    final text = Theme.of(context).textTheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(_subtitle, style: text.titleMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: CampusGap.small,
+          runSpacing: CampusGap.tight,
+          children: [
+            DotSeparatedText(
+              description.join(' · '),
+              style: text.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant),
+            ),
+            TextButton.icon(
+              onPressed: searching
+                  ? () => setState(_stopSearch)
+                  : _sources.every((item) => item.cooling)
+                  ? null
+                  : _searchAll,
+              icon: searching
+                  ? CampusProgressRing(
+                      size: 24,
+                      progress: (total - pending) / total,
+                      child: const CampusIcon(CampusIcons.stop, size: 16),
+                    )
+                  : const CampusIcon(CampusIcons.sync, size: 16),
+              label: Text(searching ? '停止搜索' : '搜索全部'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _sourceList() {
+    final selected = _selected;
+    final expandedAt = selected == null ? -1 : _sources.indexOf(selected);
+    final matches = selected?.matches ?? const <AnimeRuleSearchItem>[];
+    final allFailed = _sources.every(
+      (row) => row.hit != null && row.status != AnimeSourceStatus.cancelled && row.matches.isEmpty,
+    );
+    final length = _sources.length + matches.length;
     return ListView.builder(
       key: const PageStorageKey('anime-source-list'),
       padding: const EdgeInsets.only(bottom: CampusGap.large),
-      itemCount: 1 + _sources.length,
+      itemCount: length + 2,
       itemBuilder: (context, index) {
-        if (index == 0) {
-          return Wrap(
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: CampusGap.small,
-            runSpacing: CampusGap.tight,
-            children: [
-              Text('片源 $count / ${_sources.length}'),
-              FilledButton.icon(
-                onPressed: searching
-                    ? () => setState(_stopSearch)
-                    : _searchAll,
-                icon: searching
-                    ? CampusProgressRing(
-                        size: 25,
-                        progress: count / _sources.length,
-                        child: const CampusIcon(CampusIcons.stop, size: 16),
-                      )
-                    : const CampusIcon(CampusIcons.search),
-                label: Text(searching ? '停止搜索' : '搜索全部'),
-              ),
-            ],
+        if (index == 0) return _summary();
+        if (index > length) {
+          return Padding(
+            padding: const EdgeInsets.only(top: CampusGap.medium),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (allFailed) const Text('所有番源都没有搜到'),
+                Wrap(
+                  spacing: CampusGap.small,
+                  runSpacing: CampusGap.tight,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    TextButton.icon(
+                      icon: const CampusIcon(CampusIcons.search),
+                      label: const Text('换个名字搜'),
+                      onPressed: _edit,
+                    ),
+                    if (allFailed)
+                      TextButton.icon(
+                        icon: const CampusIcon(CampusIcons.toolbox),
+                        label: const Text('管理番源'),
+                        onPressed: _manage,
+                      ),
+                  ],
+                ),
+              ],
+            ),
           );
         }
-        final row = _sources[index - 1];
+        final i = index - 1;
+        if (selected != null && i > expandedAt && i <= expandedAt + matches.length) {
+          final match = matches[i - expandedAt - 1];
+          final exact = {
+            widget.subject.displayTitle,
+            widget.subject.title,
+            ...widget.subject.aliases,
+          }.any((alias) => alias.trim().toLowerCase() == match.name.trim().toLowerCase());
+          final busy = _match == match;
+          return _MatchRow(
+            match: match,
+            busy: busy,
+            exact: exact,
+            onTap: () => _chapters(selected, match),
+            last: i == expandedAt + matches.length,
+          );
+        }
+        final row = _sources[i > expandedAt ? i - matches.length : i];
         return _SourceCard(
           key: ValueKey(row.id),
           row: row,
+          selected: row == selected && row.matches.isNotEmpty,
+          recommended: row.id == _recommended && row.matches.isNotEmpty,
           onEdit: () => _edit(row),
+          onRetry: () => _retry(row),
+          onVerify: () => _verify(row),
           onProbe: () => _probe(row),
-          onSelect: () => setState(() => _selected = row),
+          onSelect: () => _toggle(row),
         );
       },
     );
   }
 
-  Widget _matches(_SourceRow source) => ListView.builder(
-    key: PageStorageKey(('matches', source.id, source.query)),
-    padding: const EdgeInsets.only(bottom: CampusGap.large),
-    itemCount: source.matches.length,
-    itemBuilder: (context, index) {
-      final match = source.matches[index];
-      final busy = _match == match;
-      return CampusSurface(
-        margin: const EdgeInsets.only(top: CampusGap.small),
-        onTap: busy
-            ? () => setState(_cancelChapters)
-            : _fetching == null ? () => _chapters(source, match) : null,
-        child: Row(
-          spacing: CampusGap.small,
-          children: [
-            Expanded(child: Text(match.name, maxLines: 3, overflow: TextOverflow.ellipsis)),
-            if (busy)
-              Semantics(
-                label: '停止加载分集',
-                child: const CampusProgressRing(size: 28, child: CampusIcon(CampusIcons.stop, size: 16)),
-              )
-            else
-              CampusIcon(CampusIcons.episodes, color: CampusPalette.of(context).primary),
-          ],
-        ),
-      );
-    },
-  );
+  Future<void> _openOffline(AnimeDownloadItem item) async {
+    if (!_foreground || _offlineOpening != null) return;
+    setState(() => _offlineOpening = item.taskKey);
+    try {
+      await playAnimeDownload(context, widget.service, item);
+    } finally {
+      if (mounted) setState(() => _offlineOpening = null);
+    }
+  }
+
+  Widget _offlineList(List<AnimeDownloadItem> tasks) {
+    final ports = widget.service.ports;
+    return ListView.builder(
+      padding: const EdgeInsets.symmetric(vertical: CampusGap.large),
+      itemCount: 1 + tasks.length,
+      itemBuilder: (context, index) {
+        if (index == 0) {
+          return Column(
+            spacing: CampusGap.small,
+            children: [
+              const Text('仅本机模式未联网'),
+              if (tasks.isEmpty) const Text('还没有下载这部番'),
+              if (ports.sources != null && ports.extensions != null && ports.detail?.browseAllowed != false)
+                FilledButton.icon(
+                  onPressed: () => _load(explicit: true),
+                  icon: const CampusIcon(CampusIcons.search),
+                  label: const Text('联网搜源'),
+                ),
+            ],
+          );
+        }
+        final item = tasks[index - 1];
+        return CampusSurface(
+          margin: const EdgeInsets.only(top: CampusGap.medium),
+          selected: widget.target?.episodeId == item.episodeId,
+          onTap: _offlineOpening == null ? () => _openOffline(item) : null,
+          child: Row(
+            spacing: CampusGap.small,
+            children: [
+              if (_offlineOpening == item.taskKey)
+                const CampusLoader(size: 24)
+              else
+                const CampusIcon(CampusIcons.resume),
+              Expanded(child: Text(item.episodeTitle.isEmpty ? item.subject.displayTitle : item.episodeTitle)),
+            ],
+          ),
+        );
+      },
+    );
+  }
 
   Widget _body() {
-    if (_loading) return const CampusLoading(label: '读取片源');
+    if (_loading) return AnimeSkeleton.rows();
     if (_error case final message?) {
       return widget.service.ports.sources != null && widget.service.ports.extensions != null
-          ? SingleChildScrollView(child: CampusLoadError(message: message, onRetry: _load))
+          ? SingleChildScrollView(
+              child: CampusLoadError(message: message, onRetry: _load),
+            )
           : Center(child: Text(message));
     }
+    if (_offline case final entries?) return _offlineList(entries);
     if (_sources.isEmpty) {
       return SingleChildScrollView(
-        padding: const EdgeInsets.symmetric(vertical: CampusGap.section),
-        child: Column(
-          spacing: CampusGap.medium,
-          children: [
-            const Text('暂无已启用的片源'),
-            FilledButton.icon(
-              onPressed: () async {
-                await widget.service.pushPage(context, CampusPageRoute<void>(
-                  builder: (_) => AnimeExtensionsPage(service: widget.service),
-                ));
-                if (mounted && !_closed) await _load();
-              },
-              icon: const CampusIcon(CampusIcons.toolbox),
-              label: const Text('管理扩展'),
-            ),
-          ],
+        child: CampusActivityEmpty(
+          title: '暂无已启用的番源',
+          icon: CampusIcons.toolbox,
+          action: FilledButton.icon(
+            onPressed: _manage,
+            icon: const CampusIcon(CampusIcons.add),
+            label: const Text('去添加番源'),
+          ),
         ),
       );
     }
-    if (_roads case final roads?) {
+    if (_selection case final selection?) {
+      final target = widget.target;
       return AnimeSourceEpisodes(
-        roads: roads,
-        onPlay: (road, episode) => widget.service.openPlayer(context, _request(road, episode)),
-        onDownload: widget.service.ports.downloads != null ? _enqueue : null,
+        roads: selection.roads,
+        targetIndex: target == null ? null : (road) => selection.targetIndex(road, target),
+        initialBatch: widget.initialBatch,
+        onPlay: (road, index) => _play(selection, road, index),
+        onDownload: widget.service.ports.downloads == null ? null : (road, index) => _enqueue(selection, road, index),
       );
     }
-    if (_selected case final source?) return _matches(source);
     return _sourceList();
   }
 
   @override
-  Widget build(BuildContext context) => PopScope<void>(
-    canPop: _selected == null,
-    onPopInvokedWithResult: (popped, _) {
-      if (popped) {
-        _close();
-      } else if (_selected != null) {
-        _back();
-      }
-    },
-    child: CampusSheetPanel(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
-        child: Column(
-          children: [
-            Row(
+  Widget build(BuildContext context) {
+    final second = _selection != null;
+    return PopScope<void>(
+      canPop: !second,
+      onPopInvokedWithResult: (popped, _) {
+        if (popped) {
+          _close();
+        } else if (second) {
+          _back();
+        }
+      },
+      child: CampusSheetPanel(
+        initialMaxFraction: .88,
+        child: AnimeContent(
+          width: AnimeWidth.list,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+            child: Column(
               children: [
-                if (_selected != null)
-                  IconButton(
-                    tooltip: _roads == null ? '返回片源' : '返回匹配',
-                    onPressed: _back,
-                    icon: const CampusIcon(CampusIcons.back),
-                  ),
-                Expanded(
-                  child: Text(
-                    _roads != null ? _match!.name : _selected?.item.name ?? widget.subject.displayTitle,
-                    style: Theme.of(context).textTheme.titleMedium,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
+                Row(
+                  children: [
+                    if (second) IconButton(tooltip: '返回匹配', onPressed: _back, icon: const CampusIcon(CampusIcons.back)),
+                    Expanded(
+                      child: Text(
+                        _selection?.match.name ?? '选择番源',
+                        style: Theme.of(context).textTheme.titleLarge,
+                        maxLines: second ? 1 : 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    if (!second && _sources.isNotEmpty && _offline == null)
+                      IconButton(tooltip: '改词重搜', onPressed: _edit, icon: const CampusIcon(CampusIcons.search)),
+                    if (!second && widget.service.ports.extensions != null)
+                      CampusMenuButton(label: '番源操作', onOpen: _menu)
+                    else
+                      IconButton(
+                        tooltip: '关闭选源',
+                        onPressed: () => Navigator.pop(context),
+                        icon: const CampusIcon(CampusIcons.close),
+                      ),
+                  ],
                 ),
-                IconButton(
-                  tooltip: '关闭选源',
-                  onPressed: () => Navigator.pop(context),
-                  icon: const CampusIcon(CampusIcons.close),
+                Expanded(
+                  child: Listener(
+                    onPointerDown: (_) => _autoExpand = false,
+                    child: ClipRect(
+                      child: AnimatedSwitcher(
+                        duration: MediaQuery.disableAnimationsOf(context)
+                            ? Duration.zero
+                            : const Duration(milliseconds: 220),
+                        switchInCurve: Curves.easeOutCubic,
+                        switchOutCurve: Curves.easeInCubic,
+                        transitionBuilder: (child, animation) => IgnorePointer(
+                          ignoring: animation.status == AnimationStatus.reverse,
+                          child: FadeTransition(
+                            opacity: animation,
+                            child: SlideTransition(
+                              position: Tween(
+                                begin: Offset(child.key == const ValueKey(true) ? .15 : -.15, 0),
+                                end: Offset.zero,
+                              ).animate(animation),
+                              child: child,
+                            ),
+                          ),
+                        ),
+                        child: KeyedSubtree(key: ValueKey(second), child: _body()),
+                      ),
+                    ),
+                  ),
                 ),
               ],
             ),
-            Expanded(child: _body()),
-          ],
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
+}
+
+class _MatchRow extends StatelessWidget {
+  const _MatchRow({
+    required this.match,
+    required this.busy,
+    required this.exact,
+    required this.last,
+    required this.onTap,
+  });
+  final AnimeRuleSearchItem match;
+  final bool busy, exact, last;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CampusPalette.of(context);
+    return CampusCardRow(
+      first: false,
+      last: last,
+      child: Material(
+        color: campusSurfaceFill(context),
+        child: Semantics(
+          button: true,
+          label: busy ? '停止加载分集' : '选择条目',
+          child: InkWell(
+            onTap: onTap,
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 56),
+              padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.small),
+              child: Row(
+                spacing: CampusGap.small,
+                children: [
+                  if (busy)
+                    const CampusProgressRing(size: 24, child: CampusIcon(CampusIcons.stop, size: 16))
+                  else
+                    CampusIcon(CampusIcons.episodes, color: palette.primary, size: 20),
+                  Expanded(child: Text(match.name, maxLines: 3, overflow: TextOverflow.ellipsis)),
+                  if (exact && !busy)
+                    Text(
+                      '匹配',
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: palette.onSurfaceVariant),
+                    ),
+                  CampusIcon(busy ? CampusIcons.close : CampusIcons.next, size: 20, color: palette.primary),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _SourceCard extends StatelessWidget {
   const _SourceCard({
     super.key,
     required this.row,
+    required this.selected,
+    required this.recommended,
     required this.onEdit,
     required this.onProbe,
     required this.onSelect,
+    required this.onRetry,
+    required this.onVerify,
   });
 
   final _SourceRow row;
-  final VoidCallback onEdit, onProbe, onSelect;
+  final bool selected, recommended;
+  final VoidCallback onEdit, onProbe, onSelect, onRetry, onVerify;
 
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final text = Theme.of(context).textTheme;
+    final secondary = text.bodyMedium?.copyWith(color: palette.onSurfaceVariant);
     final item = row.item;
     final available = row.matches.isNotEmpty;
-    return CampusSurface(
-      onTap: available ? onSelect : null,
-      margin: const EdgeInsets.only(top: CampusGap.small),
-      padding: const EdgeInsets.all(CampusGap.medium),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        spacing: CampusGap.tight,
-        children: [
-          Row(
-            spacing: CampusGap.small,
-            children: [
-              CampusIcon(item.isKazumi ? CampusIcons.sourceCode : CampusIcons.privacy, color: palette.primary),
-              Expanded(child: Text(item.name, style: text.titleMedium, maxLines: 2, overflow: TextOverflow.ellipsis)),
-              if (available) const CampusIcon(CampusIcons.next),
-            ],
-          ),
-          Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+    final status = row.status;
+    final verify = status == AnimeSourceStatus.needVerify;
+    final retry = switch (status) {
+      AnimeSourceStatus.timeout ||
+      AnimeSourceStatus.failed ||
+      AnimeSourceStatus.rateLimited ||
+      AnimeSourceStatus.coolingDown ||
+      AnimeSourceStatus.cancelled => true,
+      _ => false,
+    };
+    return Padding(
+      padding: const EdgeInsets.only(top: CampusGap.medium),
+      child: CampusCardRow(
+        first: true,
+        last: !selected,
+        child: Material(
+          color: campusSurfaceFill(context),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(CampusGap.medium, CampusGap.tight, CampusGap.medium, CampusGap.small),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
                   children: [
-                    Text(row.status, style: text.bodyLarge),
-                    Text(
-                      item.isKazumi ? 'Kazumi' : '签名扩展',
-                      style: text.bodyMedium?.copyWith(color: palette.onSurfaceVariant),
+                    Expanded(
+                      child: Semantics(
+                        button: available,
+                        expanded: available ? selected : null,
+                        child: InkWell(
+                          onTap: available ? onSelect : null,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(minHeight: 48),
+                            child: Row(
+                              spacing: CampusGap.tight,
+                              children: [
+                                if (item.pinned) CampusIcon(CampusIcons.pin, size: 16, color: palette.onSurfaceVariant),
+                                Expanded(child: Text(item.name, style: text.titleMedium)),
+                                if (available)
+                                  CampusIcon(
+                                    selected ? CampusIcons.collapse : CampusIcons.expand,
+                                    size: 20,
+                                    color: palette.primary,
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (item.canProbe)
+                      IconButton(
+                        tooltip: row.probe == null ? '为${item.name}测速' : '停止测速',
+                        onPressed: onProbe,
+                        icon: row.probe == null
+                            ? const CampusIcon(CampusIcons.speed, size: 20)
+                            : const CampusProgressRing(size: 24, child: CampusIcon(CampusIcons.stop, size: 16)),
+                      ),
+                    IconButton(
+                      tooltip: '为${item.name}改词重搜',
+                      onPressed: status == null || row.cooling ? null : onEdit,
+                      icon: const CampusIcon(CampusIcons.edit, size: 20),
                     ),
                   ],
                 ),
-              ),
-              if (item.canProbe)
-                IconButton(
-                  tooltip: row.probe == null ? '为${item.name}测速' : '停止测速',
-                  onPressed: onProbe,
-                  icon: row.probe == null
-                      ? const CampusIcon(CampusIcons.speed)
-                      : const CampusProgressRing(size: 28, child: CampusIcon(CampusIcons.stop, size: 16)),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Wrap(
+                      spacing: CampusGap.small,
+                      runSpacing: CampusGap.tight,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        if (status == null)
+                          const CampusLoader(size: 24)
+                        else
+                          Tooltip(
+                            message: available ? '本次搜索用时，含排队' : row.hit!.label,
+                            child: AnimeSourceStateBadge(state: status, rttMs: available ? row.elapsedMs : null),
+                          ),
+                        if (available) Text('${row.matches.length} 项匹配', style: secondary),
+                        if (recommended) Text('推荐', style: secondary),
+                        if (row.cooling)
+                          Text('${formatCampusClock(row.hit!.retryAt!, seconds: true)} 后重试', style: secondary)
+                        else if (verify || retry)
+                          TextButton.icon(
+                            onPressed: verify ? onVerify : onRetry,
+                            icon: CampusIcon(verify ? CampusIcons.shieldAlert : CampusIcons.sync, size: 16),
+                            label: Text(verify ? '验证' : '重试'),
+                          ),
+                      ],
+                    ),
+                  ),
                 ),
-              IconButton(
-                tooltip: '为${item.name}改词重搜',
-                onPressed: row.hit == null ? null : onEdit,
-                icon: const CampusIcon(CampusIcons.edit),
-              ),
-            ],
-          ),
-          if (row.routes.isNotEmpty)
-            Wrap(
-              spacing: CampusGap.small,
-              runSpacing: CampusGap.small,
-              children: [for (final result in row.routes) _HealthBadge(result)],
+                for (final result in row.routes)
+                  Padding(
+                    padding: const EdgeInsets.only(top: CampusGap.small),
+                    child: Row(
+                      spacing: CampusGap.small,
+                      children: [
+                        Expanded(
+                          child: Text(result.id, style: secondary, maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
+                        Flexible(child: AnimeSourceStateBadge.health(result.health, rttMs: result.rttMs)),
+                      ],
+                    ),
+                  ),
+              ],
             ),
-        ],
-      ),
-    );
-  }
-}
-
-class _HealthBadge extends StatelessWidget {
-  const _HealthBadge(this.result);
-  final AnimeRouteMeasurement result;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = CampusPalette.of(context);
-    final state = switch (result.health) {
-      AnimeRouteHealth.ok => '正常',
-      AnimeRouteHealth.needVerify => '需要验证',
-      AnimeRouteHealth.rateLimited => '限流',
-      AnimeRouteHealth.timeout => '超时',
-      AnimeRouteHealth.unavailable => '不可用',
-      AnimeRouteHealth.restricted => '未获授权',
-    };
-    final tone = switch (result.health) {
-      AnimeRouteHealth.ok => palette.tagColors[2],
-      AnimeRouteHealth.timeout || AnimeRouteHealth.unavailable => palette.danger,
-      _ => palette.attentionText,
-    };
-    return DecoratedBox(
-      decoration: ShapeDecoration(
-        shape: const StadiumBorder(),
-        color: Color.alphaBlend(tone.withValues(alpha: .09), palette.surface),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.tight),
-        child: Wrap(
-          spacing: CampusGap.tight,
-          runSpacing: CampusGap.tight,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            CampusIcon(result.health == AnimeRouteHealth.ok ? CampusIcons.success : CampusIcons.warning,
-                size: 16, color: tone),
-            Text(result.id, maxLines: 1, overflow: TextOverflow.ellipsis),
-            Text(state),
-            if (result.rttMs case final ms?) Text('$ms ms'),
-          ],
+          ),
         ),
       ),
     );

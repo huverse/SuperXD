@@ -8,6 +8,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/domain/anime_danmaku_models.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/danmaku/anime_danmaku_engine.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_danmaku_sheet.dart';
@@ -113,8 +115,138 @@ Future<void> _play(WidgetTester tester, AnimeDanmakuSession session) async {
   await tester.pump();
 }
 
+void main() => registerDanmakuTests();
+
 void registerDanmakuTests() {
   group('播放器弹幕会话', () {
+    testWidgets('T18 未配置时明确禁用弹弹play，抽屉保留本机文件与核心样式', (tester) async {
+      final workspace = _DanmakuWorkspace()..danDanConfigured = false;
+      final session = _session(workspace, tester: tester);
+      await session.initialize();
+      await session.importFile(
+        utf8.encode('{"comments":[{"m":"合成","p":"0,1,255"}]}'),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: Scaffold(
+            body: MediaQuery(
+              data: const MediaQueryData(textScaler: TextScaler.linear(1.3)),
+              child: SizedBox(width: 320, height: 270, child: session.panel()),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('本机文件 1 条'), findsOneWidget);
+      expect(find.text('可导入本机弹幕'), findsOneWidget);
+      expect(find.text('手动选择剧集'), findsNothing);
+      expect(find.byType(CampusSlider), findsNWidgets(4));
+      expect(find.byType(CampusGlassChip), findsNothing);
+      final unavailable = tester.widget<CampusSwitchTile>(
+        find.widgetWithText(CampusSwitchTile, '弹弹play 未配置'),
+      );
+      expect(unavailable.value, isFalse);
+      expect(
+        tester
+            .widget<CampusReloadGuard>(
+              find.ancestor(
+                of: find.text('弹弹play 未配置'),
+                matching: find.byType(CampusReloadGuard),
+              ),
+            )
+            .loading,
+        isTrue,
+      );
+      await tester.tap(find.text('弹弹play 未配置'), warnIfMissed: false);
+      await tester.pumpAndSettle();
+      expect(workspace.requests, isEmpty);
+      final more = find.text('更多弹幕设置');
+      await tester.ensureVisible(more);
+      await tester.pumpAndSettle();
+      await tester.tap(more);
+      await tester.pumpAndSettle();
+      expect(find.text('弹弹play'), findsNothing);
+      expect(find.text('房间弹幕'), findsNothing);
+      expect(find.text('房间聊天'), findsNothing);
+      expect(workspace.requests, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('面板微调与大步偏移即时同步，归零不触发额外请求', (tester) async {
+      final workspace = _DanmakuWorkspace();
+      final session = _session(workspace, tester: tester);
+      await session.initialize();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: Scaffold(body: session.panel()),
+        ),
+      );
+      for (final (control, expected) in [
+        (find.text('−5'), -5000),
+        (find.text('+0.5'), -4500),
+        (find.text('+5'), 500),
+        (find.text('−0.5'), 0),
+        (find.text('−0.5'), -500),
+        (find.byTooltip('偏移归零'), 0),
+      ]) {
+        await tester.ensureVisible(control);
+        await tester.pumpAndSettle();
+        await tester.tap(control);
+        await tester.pumpAndSettle();
+        expect(workspace.mapping?.offsetMs, expected);
+        expect(session.controller.config.offsetSec, expected / 1000);
+      }
+      expect(workspace.requests, [17]);
+    });
+
+    testWidgets('切换会话后弃用旧手选结果，仅展示新分集匹配状态', (tester) async {
+      final workspace = _DanmakuWorkspace()..mapping = null;
+      final pending = Completer<List<AnimeDanDanShow>>();
+      final first = _session(
+        workspace,
+        tester: tester,
+        searchDanDan: (_) => pending.future,
+      );
+      final next = _session(
+        workspace,
+        tester: tester,
+        episode: const AnimeEpisode(
+          subjectId: 'sky',
+          seasonId: 's1',
+          episodeId: 'e2',
+        ),
+        matchDanDan: (_, _) async => null,
+        danmakuAutoAllowed: () => true,
+      );
+      Widget mount(AnimeDanmakuSession s) => MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(body: s.panel()),
+      );
+      await first.initialize();
+      await tester.pumpWidget(mount(first));
+      await tester.tap(find.text('手动选择剧集'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).first, '合成星轨');
+      await tester.tap(find.byTooltip('搜索弹弹play'));
+      await tester.pump();
+      await next.initialize();
+      await tester.pumpWidget(mount(next));
+      pending.complete([
+        (
+          title: '旧分集',
+          description: '',
+          episodes: () async => const <AnimeDanDanChoice>[],
+        ),
+      ]);
+      await tester.pumpAndSettle();
+      expect(find.text('没有匹配到弹幕'), findsOneWidget);
+      expect(find.text('旧分集'), findsNothing);
+      expect(find.text('合成星轨'), findsNothing);
+      expect(workspace.requests, isEmpty);
+    });
+
     testWidgets('未配置弹弹play 时片源弹幕支持手动拉取，换源后不带上旧版时间轴', (tester) async {
       final workspace = _DanmakuWorkspace()..danDanConfigured = false;
       final requests = <bool>[];
@@ -134,10 +266,11 @@ void registerDanmakuTests() {
       );
       final sheet = session.show(tester.element(find.byType(Scaffold)));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('加载片源弹幕'));
+      await tester.tap(find.text('加载线路弹幕'));
       await tester.pumpAndSettle();
       expect(session.count, 1);
       expect(requests, [false]);
+      expect(find.text('线路附带 1 条'), findsOneWidget);
       expect(workspace.requests, isEmpty);
       Navigator.of(tester.element(find.text('显示弹幕'))).pop();
       await tester.pumpAndSettle();
@@ -375,7 +508,7 @@ void registerDanmakuTests() {
       expect(workspace.settings.danmakuEnabled, isTrue);
       expect(workspace.settings.incognito, isTrue);
       expect(session.controller.visible, isTrue);
-      expect(find.text('共 1 条'), findsOneWidget);
+      expect(find.text('弹弹play 1 条'), findsOneWidget);
       Navigator.of(tester.element(find.text('显示弹幕'))).pop();
       await tester.pumpAndSettle();
       await sheet;
@@ -398,7 +531,7 @@ void registerDanmakuTests() {
         await tester.pumpAndSettle();
       }
 
-      await tap('来源与样式');
+      await tap('更多弹幕设置');
       await tap('哔哩哔哩');
       expect(
         session.controller.config.sources,
@@ -526,7 +659,7 @@ void registerDanmakuTests() {
       );
       final sheet = session.show(tester.element(find.byType(Scaffold)));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('选择弹弹play 分集'));
+      await tester.tap(find.text('手动选择剧集'));
       await tester.pumpAndSettle();
       expect(queries, isEmpty);
       final input = find.byWidgetPredicate(

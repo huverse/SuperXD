@@ -2,11 +2,14 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_page.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_syncplay_sheet.dart';
 
 import 'anime_player_flow.dart';
+
+void main() => registerLifecycleTests();
 
 class _Room {
   final events = StreamController<AnimeRoomEvent>.broadcast();
@@ -49,7 +52,7 @@ class _Room {
   void playAt(int ms) =>
       events.add(AnimeRoomEvent(AnimeRoomSignal.playback, identity: current, paused: false, positionMs: ms, doSeek: true));
 
-  Future<void> enter(WidgetTester tester, FlowFixture flow) async {
+  Future<void> enter(WidgetTester tester, FlowFixture flow, {bool create = true}) async {
     addTearDown(events.close);
     await tester.pumpWidget(
       MaterialApp(
@@ -69,9 +72,11 @@ class _Room {
     final fields = find.byType(TextField);
     await tester.enterText(fields.at(0), 'tls://room.example.org');
     await tester.enterText(fields.at(1), '观众甲');
-    await tester.ensureVisible(find.text('创建房间'));
+    if (!create) await tester.enterText(fields.at(3), '合成观影室');
+    final action = find.text(create ? '创建房间' : '加入房间');
+    await tester.ensureVisible(action);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('创建房间'));
+    await tester.tap(action);
     await tester.pumpAndSettle();
     expect(events.hasListener, isTrue);
     Navigator.pop(tester.element(find.text('退出房间')));
@@ -94,21 +99,27 @@ Future<void> _foreground(WidgetTester tester) async {
   await tester.pump(Duration.zero);
 }
 
-Future<void> _setTimer(WidgetTester tester) async {
+Future<void> _closeDrawer(WidgetTester tester) async {
+  await tester.tap(find.byTooltip('关闭抽屉'));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _setTimer(WidgetTester tester, String label) async {
   await tester.tap(find.byTooltip('播放设置'));
   await tester.pumpAndSettle();
-  final minutes = find.text('15 分钟');
-  await tester.ensureVisible(minutes);
+  final timer = find.text(label);
+  await tester.ensureVisible(timer);
   await tester.pumpAndSettle();
-  await tester.tap(minutes);
+  await tester.tap(timer);
   await tester.pumpAndSettle();
+  await _closeDrawer(tester);
 }
 
 void registerLifecycleTests() {
   group('动漫播放器生命周期', () {
     testWidgets('编辑弹幕时切到后台，回前台后收起面板仍保持暂停', (tester) async {
       final flow = FlowFixture();
-      await flow.mount(tester);
+      await flow.mount(tester, size: const Size(390, 844));
       await tester.tap(find.byTooltip('弹幕'));
       await tester.pumpAndSettle();
       expect(flow.engine.state.playing, isFalse);
@@ -207,7 +218,7 @@ void registerLifecycleTests() {
       await tester.tap(find.byTooltip('暂停'));
       await tester.pumpAndSettle();
       final pending = flow.engine.waitForSeek = Completer<void>();
-      await tester.tap(find.byType(Slider));
+      await tester.tapAt(tester.getCenter(find.byType(Slider)));
       await tester.pump();
       expect(flow.engine.seeks, hasLength(1));
       await tester.tap(find.byTooltip('播放'));
@@ -246,6 +257,32 @@ void registerLifecycleTests() {
         await flow.close(tester);
       });
     }
+
+    testWidgets('一起看房主快进 80 秒并广播跳转', (tester) async {
+      final flow = FlowFixture();
+      final room = _Room();
+      await room.enter(tester, flow);
+      await tester.tap(find.byTooltip('快进 80 秒'));
+      await tester.pumpAndSettle();
+      expect(flow.engine.seeks, [const Duration(seconds: 80)]);
+      expect(room.published, [false]);
+      await flow.close(tester);
+    });
+
+    testWidgets('一起看跟随者快进提示房主权限，本机不跳转，仍能跟随远端进度', (tester) async {
+      final flow = FlowFixture();
+      final room = _Room();
+      await room.enter(tester, flow, create: false);
+      await tester.tap(find.byTooltip('快进 80 秒'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('房主'), findsOneWidget);
+      expect(flow.engine.seeks, isEmpty);
+      room.playAt(15723);
+      await tester.pump();
+      expect(flow.engine.seeks, [const Duration(milliseconds: 15723)]);
+      expect(room.published, isEmpty);
+      await flow.close(tester);
+    });
 
     testWidgets('一起看手动倍速生效后立即同步，远端纠偏与缓冲不重发控制', (tester) async {
       final flow = FlowFixture();
@@ -298,10 +335,52 @@ void registerLifecycleTests() {
       expect(room.closed, isTrue);
     });
 
+    testWidgets('定时播完本集只阻止一次连播并释放常亮，重播后恢复原连播偏好', (tester) async {
+      final flow = FlowFixture();
+      await flow.mount(tester, args: flow.args(canAutoNext: true));
+      await _setTimer(tester, '播完本集');
+      flow.engine.completed.add(true);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 9));
+      expect(flow.resolved, ['a/ep1']);
+      expect(flow.engine.state.playing, isFalse);
+      expect(flow.awake.last, isFalse);
+      expect(flow.workspace.settings.readDefault(AnimeDefault.autoNext), isTrue);
+      await tester.tap(find.byTooltip('重看'));
+      await tester.pumpAndSettle();
+      expect(flow.engine.state.playing, isTrue);
+      expect(flow.awake.last, isTrue);
+      flow.engine.completed.add(true);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 9));
+      await tester.pumpAndSettle();
+      expect(flow.resolved, ['a/ep1', 'a/ep2']);
+      await flow.close(tester);
+    });
+
+    testWidgets('定时关闭后内核迟报播放会补停一次，操作按钮仍能重新起播', (tester) async {
+      final flow = FlowFixture();
+      await flow.mount(tester);
+      await _setTimer(tester, '15 分钟');
+      await tester.pump(const Duration(minutes: 15));
+      await tester.pump();
+      expect(flow.engine.state.playing, isFalse);
+      expect(flow.awake.last, isFalse);
+      flow.engine.reportPlaying(true);
+      await tester.pumpAndSettle();
+      expect(flow.engine.toggles, 2);
+      expect(flow.engine.state.playing, isFalse);
+      expect(flow.awake.last, isFalse);
+      await tester.tap(find.byTooltip('播放'));
+      await tester.pump();
+      expect(flow.engine.state.playing, isTrue);
+      await flow.close(tester);
+    });
+
     testWidgets('切源等待时定时到期，交接完毕保持暂停，仍能手动播放', (tester) async {
       final flow = FlowFixture();
       await flow.mount(tester);
-      await _setTimer(tester);
+      await _setTimer(tester, '15 分钟');
       await tester.pump(const Duration(minutes: 14, seconds: 50));
       // 控件已自动收起，先唤起再换源。
       await tester.tapAt(tester.getCenter(find.byType(AnimePlayerPage)));
@@ -315,11 +394,14 @@ void registerLifecycleTests() {
       await tester.pump();
       expect(flow.resolved, ['a/ep1', 'b/ep1']);
       await tester.pump(const Duration(seconds: 12));
+      expect(flow.engines.first.state.playing, isFalse);
+      expect(flow.awake.last, isFalse);
       wait.complete();
       await tester.pumpAndSettle();
       expect(flow.engine.currentUri, endsWith('b/ep1'));
       expect(flow.engine.state.playing, isFalse);
       expect(flow.awake.last, isFalse);
+      await _closeDrawer(tester);
       await tester.tap(find.byTooltip('播放'));
       await tester.pump();
       expect(flow.engine.state.playing, isTrue);

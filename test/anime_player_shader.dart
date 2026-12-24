@@ -107,3 +107,8 @@ void registerShaderTests() {
     });
   });
 }
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  registerShaderTests();
+}
