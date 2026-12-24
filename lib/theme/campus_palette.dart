@@ -63,6 +63,13 @@ class CampusPalette extends ThemeExtension<CampusPalette> {
   // 文字与小标记改用压深的琥珀，八套配色的卡片底与全屏白底都不低于 4.5:1（test/dark_mode_test.dart 守护）；深色沿用 attention。
   // 游戏插画里的 attention 填色（企鹅嘴、球、船）不换。
   Color get attentionText => isDark ? attention : const Color(0xFFB45309);
+  // 排行榜奖牌用实色底，名次数字与底色成对使用，深浅主题共用。
+  Color get medalGold => const Color(0xFFF5C445);
+  Color get medalGoldForeground => const Color(0xFF2A1C00);
+  Color get medalSilver => const Color(0xFFD3DAE2);
+  Color get medalSilverForeground => const Color(0xFF1D232A);
+  Color get medalBronze => const Color(0xFFD9965B);
+  Color get medalBronzeForeground => const Color(0xFF2A1600);
   // 标签色（如学习通的账号标签）：只给标签小图标着色，名字仍用正文色；各套配色共用，浅色深、深色亮，
   // 对卡片底都不低于 3:1（图形元素的对比度要求），由 test/dark_mode_test.dart 守护。顺序即存储里的序号，只能在末尾追加。
   List<Color> get tagColors => isDark ? _darkTagColors : _lightTagColors;
