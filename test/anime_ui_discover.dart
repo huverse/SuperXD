@@ -6,93 +6,41 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/domain/anime_catalog.dart' show AnimeGatewayError;
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
-import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_continue_strip.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_discover_view.dart';
-import 'package:superxd/toolbox/cinema/anime/anime_image_search_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_search_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
-import 'package:superxd/toolbox/cinema/anime/anime_timeline_view.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 
 import 'anime_ui_support.dart';
+import 'anime_ui_timeline.dart' as timeline;
 import 'text_fit_support.dart';
 
-final _monday = DateTime.utc(2026, 5, 3, 17);
-AnimeSubject _entry(int id, String title, {double score = 0, int votes = 0}) => AnimeSubject(
-  subjectId: 'bgm:$id',
-  title: title,
-  bangumiId: id,
-  updatedAt: _monday,
-  ratingScore: score,
-  votes: votes,
-);
+final _now = DateTime.utc(2026, 9, 30, 16);
+AnimeSubject _entry(int id, String title, {double score = 0, int votes = 0}) =>
+    AnimeSubject(subjectId: 'bgm:$id', title: title, bangumiId: id, updatedAt: _now, ratingScore: score, votes: votes);
 
 final _stars = _entry(1, '星轨', score: 9.1, votes: 20);
 final _lake = _entry(2, '湖畔', score: 7.5, votes: 40);
 final _flower = _entry(3, '花开', score: 8.3, votes: 3);
-
-class _Local extends FakeAnimeWorkspace {
-  final subject = AnimeSubject(
-    subjectId: 'local:1',
-    updatedAt: _monday,
-    title: '衣橱历险记',
-    airDate: DateTime.utc(2026, 3, 31, 17),
-    airWeekday: DateTime.monday,
-    tags: const ['日常'],
-    coverUrl: 'https://images.example.invalid/a.jpg',
-  );
-
-  @override
-  Future<AnimeWorkspaceStats> stats() async => const AnimeWorkspaceStats(followCount: 1, watchingCount: 1);
-
-  @override
-  Future<AnimeFollowRecord?> loadFollow(String subjectId) async => AnimeFollowRecord(
-    subjectId: subjectId,
-    status: AnimeFollowStatus.watching,
-    subject: subject,
-    updatedAt: _monday,
-  );
-
-  @override
-  Future<List<AnimeFollowRecord>> listFollows([AnimeFollowQuery query = const AnimeFollowQuery()]) async =>
-      [(await loadFollow(subject.subjectId))!];
-}
-
-class _ManyWatching extends _Local {
-  @override
-  Future<AnimeWorkspaceStats> stats() async => const AnimeWorkspaceStats(followCount: 9, watchingCount: 9);
-
-  @override
-  Future<List<AnimeFollowRecord>> listWatchingForTimeline() async => [
-    for (var i = 0; i < 8; i++)
-      AnimeFollowRecord(subjectId: 'local:${i + 2}', status: AnimeFollowStatus.watching, updatedAt: _monday),
-    (await loadFollow(subject.subjectId))!,
-  ];
-
-  @override
-  Future<List<AnimeFollowRecord>> listFollows([AnimeFollowQuery query = const AnimeFollowQuery()]) async =>
-      (await listWatchingForTimeline()).take(query.limit).toList();
-}
 
 class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
   @override
   bool autoBrowseAllowed = true;
   bool fail = false;
   bool discoverCancelled = false;
-  bool calendarCancelled = false;
-  bool holdSeason = false;
-  bool partial = false;
-  bool? manualCalendar;
-  bool? refreshCalendar;
-  AnimeCatalogFailure? failure;
-  final heldSeason = Completer<AnimeCatalogCalendar<AnimeSubject>>();
   bool recent = false;
+  bool searchFail = false;
   bool completed = false;
   final pending = Completer<AnimeSubjectsPage>();
   final requests = <(String?, int, bool)>[];
-  final calendars = <(int?, int?)>[];
+  final searches = <AnimeBangumiSearchQuery>[];
+  final sources = <AnimeCatalogSource?>[];
+  final manual = <bool>[];
+  int calendars = 0;
   final follows = {
     _stars.subjectId: AnimeFollowStatus.watched,
     _lake.subjectId: AnimeFollowStatus.dropped,
@@ -110,13 +58,13 @@ class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
   Future<List<AnimeFollowRecord>> listFollows([AnimeFollowQuery query = const AnimeFollowQuery()]) async => [
     for (final item in follows.entries)
       if (query.status == null || query.status == item.value)
-        AnimeFollowRecord(subjectId: item.key, status: item.value, updatedAt: _monday),
+        AnimeFollowRecord(subjectId: item.key, status: item.value, updatedAt: _now),
   ];
 
   @override
   Future<AnimeFollowRecord?> loadFollow(String subjectId) async {
     final status = follows[subjectId];
-    return status == null ? null : AnimeFollowRecord(subjectId: subjectId, status: status, updatedAt: _monday);
+    return status == null ? null : AnimeFollowRecord(subjectId: subjectId, status: status, updatedAt: _now);
   }
 
   @override
@@ -128,9 +76,10 @@ class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
       AnimeWatchProgress(
         subject: _flower,
         subjectId: _flower.subjectId,
-        updatedAt: _monday,
+        updatedAt: _now,
         episodeId: 'ep:12',
         episodeTitle: '山海相逢',
+        episodeNumber: 12,
         sourceId: 'source',
         roadKey: 'road:3',
         completed: completed,
@@ -150,16 +99,47 @@ class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
     Future<void>? cancel,
   }) async {
     requests.add((tag, offset, refresh));
-    if (ranked) return AnimeSubjectsPage(items: [_entry(6, '榜单第一')], hasMore: false, nextOffset: 1);
-    if (fail) throw StateError('合成故障');
+    sources.add(source);
+    manual.add(userInitiated);
+    if (ranked) {
+      return AnimeSubjectsPage(
+        items: [for (var i = 1; i <= 4; i++) _entry(10 + i, '榜单第$i')],
+        hasMore: false,
+        nextOffset: 4,
+      );
+    }
+    if (fail) throw const AnimeCatalogFailure(AnimeGatewayError.http, statusCode: 503);
     if (tag == '日常') {
       unawaited(cancel?.then<void>((_) => discoverCancelled = true));
       return pending.future;
     }
+    if (tag == '奇幻' && offset == 0) {
+      return AnimeSubjectsPage(
+        items: [_entry(5, '奇幻 番剧'), for (var i = 1; i < 39; i++) _entry(20 + i, '长列表第$i部')],
+        hasMore: true,
+        nextOffset: 40,
+      );
+    }
     if (tag != null) return AnimeSubjectsPage(items: [_entry(5, '$tag 番剧')], hasMore: false, nextOffset: 1);
     if (refresh) return AnimeSubjectsPage(items: [_entry(4, '更新推荐')], hasMore: false, nextOffset: 1);
     if (offset > 0) return AnimeSubjectsPage(items: [_stars, _flower], hasMore: false, nextOffset: 21);
-    return AnimeSubjectsPage(items: [_stars, _lake], hasMore: true, nextOffset: 18);
+    return AnimeSubjectsPage(items: [_stars, _lake], source: AnimeCatalogSource.next, hasMore: true, nextOffset: 18);
+  }
+
+  @override
+  Future<AnimeSubjectsPage> searchSubjects(
+    String query, {
+    int offset = 0,
+    AnimeBangumiSearchQuery? structured,
+    Future<void>? cancel,
+  }) async {
+    searches.add(structured!);
+    if (searchFail) throw const AnimeCatalogFailure(AnimeGatewayError.timeout);
+    return AnimeSubjectsPage(
+      items: [_entry(7, structured.sort == 'rank' ? '经典番剧' : '当季番剧')],
+      hasMore: false,
+      nextOffset: 1,
+    );
   }
 
   @override
@@ -170,31 +150,15 @@ class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
     bool userInitiated = true,
     Future<void>? cancel,
   }) async {
-    calendars.add((year, quarter));
-    manualCalendar = userInitiated;
-    refreshCalendar = refresh;
-    if (failure case final error?) throw error;
-    if (year != null && holdSeason) {
-      unawaited(cancel?.then<void>((_) => calendarCancelled = true));
-      return heldSeason.future;
-    }
-    if (fail) throw StateError('合成故障');
-    if (year != null) {
-      return AnimeCatalogCalendar(
-        {1: [_entry(6, '季度番剧')]},
-        source: AnimeCatalogSource.api,
-        partial: partial,
-        failure: partial ? const AnimeCatalogFailure(AnimeGatewayError.timeout) : null,
-      );
-    }
-    return AnimeCatalogCalendar({1: [_flower, _stars, _lake], 7: [_entry(7, '周末番剧')]}, source: AnimeCatalogSource.next);
+    calendars++;
+    throw StateError('推荐不应调用时间表');
   }
 }
 
 Future<void> _withBrowse(
   WidgetTester tester,
   Future<void> Function(_Browse workspace, AnimeService service) body, {
-  bool timeline = false,
+  bool fail = false,
   bool manual = false,
   bool recent = false,
   bool completed = false,
@@ -204,19 +168,21 @@ Future<void> _withBrowse(
 }) async {
   final workspace = _Browse()
     ..autoBrowseAllowed = !manual
+    ..fail = fail
     ..recent = recent
     ..completed = completed;
   await workspace.saveSettings(AnimeSettings(incognito: incognito));
-  final service = AnimeService(workspace: workspace, onOpenPlayer: (request) async { workspace.launch = request; });
+  final service = AnimeService(
+    workspace: workspace,
+    onOpenPlayer: (request) async {
+      workspace.launch = request;
+    },
+  );
   try {
     expect(await service.load(), isTrue);
     await animePump(
       tester,
-      Scaffold(
-        body: timeline
-            ? AnimeTimelineView(service: service, now: _monday, onShowWatching: () {})
-            : AnimeDiscoverView(service: service, onShowWatching: () {}),
-      ),
+      AnimeDiscoverView(service: service, now: _now, onShowWatching: () {}),
       width: width,
       scale: scale,
     );
@@ -236,20 +202,27 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
   await tester.pumpAndSettle();
 }
 
-void main() => discoverTests();
-
+// 汇总测试沿用原入口，按文件单跑时只注册本文件的推荐用例。
 void discoverTests() {
-  testWidgets('本机推荐按已有标签过滤，不主动联网取海报', (tester) async {
-    final service = AnimeService(workspace: _Local());
+  group('时间表', timeline.main);
+  main();
+}
+
+void main() {
+  testWidgets('未接入番剧库时不主动联网取海报', (tester) async {
+    final service = AnimeService(workspace: FakeAnimeWorkspace());
     try {
       expect(await service.load(), isTrue);
-      await animePump(tester, Scaffold(body: AnimeDiscoverView(service: service, onShowWatching: () {})));
-      expect(find.text('查看在看'), findsOneWidget);
-      expect(tester.widget<AnimePosterImage>(find.byType(AnimePosterImage)).url, isEmpty);
-      await _tap(tester, find.text('原创'));
+      await animePump(
+        tester,
+        Scaffold(
+          body: AnimeDiscoverView(service: service, onShowWatching: () {}),
+        ),
+      );
       expect(find.text('暂无推荐'), findsOneWidget);
-      await _tap(tester, find.text('日常'));
-      expect(find.text('衣橱历险记'), findsOneWidget);
+      expect(find.text('当前版本尚未接入番剧库'), findsOneWidget);
+      expect(find.byType(AnimePosterImage), findsNothing);
+      expect(find.byTooltip('海报版式'), findsNothing);
       expect(tester.takeException(), isNull);
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
@@ -260,9 +233,13 @@ void discoverTests() {
   testWidgets('推荐 360dp 放大 1.3 倍，海报按 3、5、6 列排布且比例为二比三', (tester) async {
     await _withBrowse(tester, (workspace, service) async {
       expect(find.text('继续观看'), findsNothing);
-      expect(find.text('热门新番'), findsOneWidget);
+      expect(find.text('热门趋势'), findsOneWidget);
       expect(find.text('9.1'), findsOneWidget);
-      expect(find.byType(CampusGlassChip), findsNWidgets(16));
+      expect(tester.widget<AnimeEdgeStrip>(find.byType(AnimeEdgeStrip)).itemCount, kAnimeSuggestedTags.length + 2);
+      expect(
+        tester.widgetList<CampusGlassChip>(find.byType(CampusGlassChip)).every((item) => item.leading == null),
+        isTrue,
+      );
       for (final (width, columns) in [(360.0, 3), (768.0, 5), (1024.0, 6)]) {
         tester.view.physicalSize = Size(width, 800);
         await tester.pumpAndSettle();
@@ -275,20 +252,8 @@ void discoverTests() {
     });
   });
 
-  testWidgets('推荐可按需切到排行榜并返回热门新番', (tester) async {
-    await _withBrowse(tester, (workspace, service) async {
-      await _tap(tester, find.byTooltip('查看排行榜'));
-      expect(find.text('榜单第一'), findsOneWidget);
-      expect(find.text('星轨'), findsNothing);
-      await _tap(tester, find.byTooltip('查看热门新番'));
-      expect(find.text('星轨'), findsOneWidget);
-      expect(find.text('榜单第一'), findsNothing);
-    });
-  });
-
   testWidgets('推荐海报可打开详情并保留标签与分页位置', (tester) async {
     await _withBrowse(tester, (workspace, service) async {
-      await _tap(tester, find.text('加载更多'));
       await _tap(tester, find.byKey(ValueKey(_flower.subjectId)));
       final detail = find.byType(AnimeDetailPage);
       expect(tester.widget<AnimeDetailPage>(detail).subject, _flower);
@@ -299,15 +264,10 @@ void discoverTests() {
     });
   });
 
-  testWidgets('推荐和时间表在 320dp 两倍字号仍可阅读', (tester) async {
+  testWidgets('推荐在 320dp 两倍字号仍可阅读', (tester) async {
     await _withBrowse(tester, recent: true, width: 320, scale: 2, (workspace, service) async {
       expect(find.text('继续观看'), findsOneWidget);
       await tester.ensureVisible(find.text('星轨'));
-      await tester.pumpAndSettle();
-    });
-    await _withBrowse(tester, timeline: true, width: 320, scale: 2, (workspace, service) async {
-      await _tap(tester, find.byKey(const ValueKey('anime-day-7')));
-      await tester.ensureVisible(find.text('周末番剧'));
       await tester.pumpAndSettle();
     });
   });
@@ -316,125 +276,153 @@ void discoverTests() {
     await _withBrowse(tester, recent: true, (workspace, service) async {
       expect(find.text('继续观看'), findsOneWidget);
       expect(tester.widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator)).value, .25);
-      await _tap(tester, find.byKey(ValueKey(_flower.subjectId)));
+      final card = find.byKey(ValueKey(('continue', _flower.subjectId)));
+      await _tap(tester, card);
       expect(workspace.launch?.episodeId, 'ep:12');
       expect(workspace.launch?.resumeMs, 30000);
       expect(workspace.launch?.roadKey, 'road:3');
       expect(workspace.launch?.sourceId, 'source');
+      await tester.longPress(card);
+      await tester.pumpAndSettle();
+      await _tap(tester, find.text('移出继续观看'));
+      expect(find.byType(AnimeContinueStrip), findsNothing);
+      expect(service.history.single.episodeId, 'ep:12');
+      expect(service.history.single.positionMs, 30000);
     });
   });
 
-  testWidgets('本机已看分集无时长时显示满格，读屏提示重播并从头播放', (tester) async {
+  testWidgets('已完播即使没有总时长也不再进入继续观看', (tester) async {
     await _withBrowse(tester, recent: true, completed: true, (workspace, service) async {
-      expect(tester.widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator)).value, 1.0);
-      expect(find.bySemanticsLabel('重新播放，花开，山海相逢'), findsOneWidget);
-      expect(find.bySemanticsLabel(RegExp('已看 0%')), findsNothing);
-      await _tap(tester, find.byKey(ValueKey(_flower.subjectId)));
-      expect(workspace.launch?.episodeId, 'ep:12');
-      expect(workspace.launch?.resumeMs, 0);
+      expect(service.history.single.playbackCompleted, isTrue);
+      expect(find.byType(AnimeContinueStrip), findsNothing);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
     });
   });
 
   testWidgets('仅本机不自动请求，无痕隐藏历史，点按仍能浏览', (tester) async {
     await _withBrowse(tester, manual: true, recent: true, incognito: true, (workspace, service) async {
       expect(workspace.requests, isEmpty);
-      expect(find.text('山海相逢'), findsNothing);
-      await _tap(tester, find.text('加载热门新番'));
+      expect(find.byType(AnimeContinueStrip), findsNothing);
+      expect(find.text('无痕中，不会新增记录'), findsOneWidget);
+      await _tap(tester, find.text('加载'));
       expect(workspace.requests, [(null, 0, false)]);
       expect(tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid)).manualFrom, 0);
       expect(find.text('星轨'), findsOneWidget);
+      await _tap(tester, find.text('本季新番'));
+      expect(workspace.searches, isEmpty);
+      expect(find.text('仅本机模式未联网'), findsOneWidget);
+      await _tap(tester, find.text('加载'));
+      expect(workspace.searches, hasLength(1));
+      expect(find.text('当季番剧'), findsOneWidget);
+      await _tap(tester, find.text('历年经典'));
+      expect(workspace.searches, hasLength(1));
     });
   });
 
-  testWidgets('推荐分页沿用上游偏移，合并重复结果并支持下拉刷新', (tester) async {
+  testWidgets('首屏不足时推荐预取沿用上游偏移与来源，合并重复结果', (tester) async {
     await _withBrowse(tester, (workspace, service) async {
       expect(tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid)).manualFrom, isNull);
-      await _tap(tester, find.text('加载更多'));
-      expect(workspace.requests.last, (null, 18, false));
-      expect(tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid)).manualFrom, 2);
+      expect(workspace.requests, [(null, 0, false), (null, 18, false)]);
+      expect(workspace.sources, [null, AnimeCatalogSource.next]);
+      expect(workspace.manual, [false, false]);
       expect(find.text('星轨'), findsOneWidget);
       expect(find.text('花开'), findsOneWidget);
-      await tester.drag(find.text('热门新番'), const Offset(0, 450));
+    });
+  });
+
+  testWidgets('滚至剩余 1.5 屏才预取下一页，回来仍保留当前分栏的滚动位置', (tester) async {
+    await _withBrowse(tester, (workspace, service) async {
+      await _tap(tester, find.text('奇幻'));
+      final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+      final threshold = scroll.position.maxScrollExtent - 1.5 * scroll.position.viewportDimension;
+      expect(threshold, greaterThan(10));
+      scroll.jumpTo(threshold - 2);
       await tester.pumpAndSettle();
-      expect(workspace.requests.last, (null, 0, true));
-      expect(tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid)).manualFrom, 0);
-      expect(find.text('更新推荐'), findsOneWidget);
-      expect(find.text('星轨'), findsNothing);
+      expect(workspace.requests.last, ('奇幻', 0, false));
+      scroll.jumpTo(threshold + 2);
+      scroll.jumpTo(threshold + 8);
+      await tester.pumpAndSettle();
+      expect(workspace.requests.where((request) => request.$1 == '奇幻'), [('奇幻', 0, false), ('奇幻', 40, false)]);
+      final position = scroll.offset;
+      await _tap(tester, find.text('排行榜'));
+      await _tap(tester, find.text('热门趋势'));
+      expect(scroll.offset, closeTo(position, .01));
+      final view = tester.getRect(find.byType(CustomScrollView));
+      final grid = tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid));
+      final item = grid.subjects
+          .map((s) => find.byKey(ValueKey(s.subjectId)))
+          .firstWhere((row) => row.evaluate().isNotEmpty && tester.getRect(row).overlaps(view));
+      await _tap(tester, find.byTooltip('海报版式'));
+      await _tap(tester, find.text('宽松'));
+      expect(tester.getRect(item).overlaps(view), isTrue);
+      expect(workspace.requests.where((request) => request.$1 == '奇幻'), hasLength(2));
+    });
+  });
+
+  testWidgets('T7 结构化首播日期检索刷新失败后保留旧番剧和标签', (tester) async {
+    await _withBrowse(tester, (workspace, service) async {
+      await _tap(tester, find.text('本季新番'));
+      await _tap(tester, find.text('奇幻'));
+      workspace.searchFail = true;
+      await tester.drag(find.byKey(const ValueKey('bgm:7')), const Offset(0, 450));
+      await tester.pumpAndSettle();
+      expect(find.text('当季番剧'), findsOneWidget);
+      expect(find.byType(AnimeStaleBar), findsOneWidget);
+      workspace.searchFail = false;
+      await _tap(tester, find.text('重试'));
+      expect(workspace.searches, hasLength(4));
+      expect(workspace.searches.last.tags, ['奇幻']);
+      expect(workspace.searches.last.airDate, ['>=2026-10-01', '<2027-01-01']);
+      expect(find.byType(AnimeStaleBar), findsNothing);
     });
   });
 
   testWidgets('互换标签后忽略旧响应，再点当前标签恢复热门', (tester) async {
-    await _withBrowse(tester, (workspace, service) async {
+    await _withBrowse(tester, recent: true, (workspace, service) async {
       await tester.tap(find.text('日常'));
       await tester.pump();
-      expect(find.byType(CampusProgressRing), findsOneWidget);
-      await tester.ensureVisible(find.text('原创'));
+      await tester.pump(const Duration(milliseconds: 180));
+      expect(find.byType(CampusSkeletonBox), findsWidgets);
+      expect(find.byType(AnimeContinueStrip), findsOneWidget);
+      await tester.ensureVisible(find.text('奇幻'));
       await tester.pump();
-      await tester.tap(find.text('原创'));
+      await tester.tap(find.text('奇幻'));
       await tester.pumpAndSettle();
       expect(workspace.discoverCancelled, isTrue);
       workspace.pending.complete(AnimeSubjectsPage(items: [_stars], hasMore: false, nextOffset: 1));
+      await tester.pump(const Duration(milliseconds: 350));
       await tester.pumpAndSettle();
-      expect(find.text('原创 番剧'), findsOneWidget);
+      expect(find.text('奇幻 番剧'), findsOneWidget);
       expect(find.text('星轨'), findsNothing);
-      await _tap(tester, find.text('原创'));
+      await _tap(tester, find.text('奇幻'));
       expect(find.text('星轨'), findsOneWidget);
     });
   });
 
   testWidgets('推荐分页失败后原位重试，保留已有海报', (tester) async {
-    await _withBrowse(tester, (workspace, service) async {
+    await _withBrowse(tester, manual: true, (workspace, service) async {
+      await _tap(tester, find.text('加载'));
       workspace.fail = true;
       await _tap(tester, find.text('加载更多'));
       expect(find.text('星轨'), findsOneWidget);
       workspace.fail = false;
-      await _tap(tester, find.text('重试'));
+      await _tap(tester, find.text('加载失败，点按重试'));
       expect(workspace.requests.last, (null, 18, false));
       expect(find.text('花开'), findsOneWidget);
     });
   });
 
-  testWidgets('推荐入口打开图搜与高级搜索', (tester) async {
+  testWidgets('推荐的搜索按钮和标签尾部「更多」均打开搜索页', (tester) async {
     await _withBrowse(tester, (workspace, service) async {
-      await _tap(tester, find.byTooltip('以图搜番'));
-      expect(find.byType(AnimeImageSearchPage), findsOneWidget);
-      Navigator.pop(tester.element(find.byType(AnimeImageSearchPage)));
+      await _tap(tester, find.byTooltip('搜索番剧'));
+      expect(find.byType(AnimeSearchPage), findsOneWidget);
+      Navigator.pop(tester.element(find.byType(AnimeSearchPage)));
       await tester.pumpAndSettle();
-      await _tap(tester, find.text('搜索番剧'));
+      await tester.fling(find.text('日常'), const Offset(-1000, 0), 6000);
+      await tester.pumpAndSettle();
+      await _tap(tester, find.text('更多'));
       expect(find.byType(AnimeSearchPage), findsOneWidget);
     });
-  });
-
-  testWidgets('未注入浏览端口也可按校园首播季度筛选在看', (tester) async {
-    final service = AnimeService(workspace: _Local());
-    try {
-      expect(await service.load(), isTrue);
-      await animePump(tester, Scaffold(body: AnimeTimelineView(service: service, now: _monday, onShowWatching: () {})));
-      expect(find.text('衣橱历险记'), findsOneWidget);
-      expect(tester.widget<AnimePosterImage>(find.byType(AnimePosterImage)).url, isEmpty);
-      await _tap(tester, find.byTooltip('选择季度'));
-      await _tap(tester, find.text('1 月'));
-      expect(find.text('衣橱历险记'), findsNothing);
-      await _tap(tester, find.byTooltip('选择季度'));
-      await _tap(tester, find.text('4 月'));
-      expect(find.text('衣橱历险记'), findsOneWidget);
-      expect(tester.takeException(), isNull);
-    } finally {
-      await tester.pumpWidget(const SizedBox.shrink());
-      await service.close();
-    }
-  });
-
-  testWidgets('时间表本机降级展示排在推荐摘要第八条以后的在看', (tester) async {
-    final workspace = _ManyWatching();
-    final service = AnimeService(workspace: workspace);
-    addTearDown(service.dispose);
-    expect(await service.load(), isTrue);
-    expect(service.watching, hasLength(8));
-    expect(service.watching.any((row) => row.subjectId == workspace.subject.subjectId), isFalse);
-    await animePump(tester, Scaffold(body: AnimeTimelineView(service: service, now: _monday, onShowWatching: () {})));
-    expect(find.text('衣橱历险记'), findsOneWidget);
-    expect(find.bySemanticsLabel('星期一，放送 1 部，有在看'), findsOneWidget);
   });
 
   testWidgets('隐藏栏目不自动加载，离开动漫模式取消在途请求，重新激活后加载', (tester) async {
@@ -443,16 +431,19 @@ void discoverTests() {
     addTearDown(service.dispose);
     final active = ValueNotifier(false);
     addTearDown(active.dispose);
-    await animePump(tester, Scaffold(
-      body: ValueListenableBuilder(
-        valueListenable: active,
-        builder: (_, value, _) => AnimeDiscoverView(service: service, active: value, onShowWatching: () {}),
+    await animePump(
+      tester,
+      Scaffold(
+        body: ValueListenableBuilder(
+          valueListenable: active,
+          builder: (_, value, _) => AnimeDiscoverView(service: service, active: value, onShowWatching: () {}),
+        ),
       ),
-    ));
+    );
     expect(workspace.requests, isEmpty);
     active.value = true;
     await tester.pumpAndSettle();
-    expect(workspace.requests, hasLength(1));
+    expect(workspace.requests, hasLength(2));
     await tester.tap(find.text('日常'));
     await tester.pump();
     active.value = false;
@@ -462,120 +453,82 @@ void discoverTests() {
     await tester.pump();
     workspace.pending.complete(AnimeSubjectsPage(items: [_stars], hasMore: false, nextOffset: 1));
     await tester.pumpAndSettle();
-    expect(workspace.requests, hasLength(3));
+    expect(workspace.requests, hasLength(4));
     expect(find.text('星轨'), findsOneWidget);
   });
 
-  testWidgets('按校园日进入周一，显示放送数量和在看标记，换日不重取', (tester) async {
-    await _withBrowse(tester, timeline: true, (workspace, service) async {
-      expect(findDotted('周一 · 3 部放送'), findsOneWidget);
-      expect(find.bySemanticsLabel('星期一，放送 3 部，有在看'), findsOneWidget);
-      expect(await service.deleteFollow(_flower.subjectId), isTrue);
-      await tester.pumpAndSettle();
-      expect(find.bySemanticsLabel('星期一，放送 3 部'), findsOneWidget);
-      await _tap(tester, find.byKey(const ValueKey('anime-day-7')));
-      expect(find.text('周末番剧'), findsOneWidget);
-      expect(find.text('星轨'), findsNothing);
-      expect(workspace.calendars, [(null, null)]);
-    });
-  });
-
-  testWidgets('时间表按热度、评分和默认切换，不受追番更新时间影响', (tester) async {
-    await _withBrowse(tester, timeline: true, (workspace, service) async {
-      for (final (sort, first) in [('热度', '湖畔'), ('评分', '星轨'), ('默认', '花开')]) {
-        await _tap(tester, find.byTooltip('放送排序'));
-        await _tap(tester, find.text(sort).last);
-        expect(tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid)).subjects.first.title, first);
+  testWidgets('推荐各栏独立保留标签，排行榜显示名次，历年经典按首播满十年检索', (tester) async {
+    await _withBrowse(tester, (workspace, service) async {
+      await _tap(tester, find.text('原创'));
+      expect(tester.getCenter(find.text('原创')).dx, closeTo(180, 1));
+      await _tap(tester, find.text('排行榜'));
+      expect(workspace.searches, isEmpty);
+      expect(find.text('榜单第1'), findsOneWidget);
+      for (var i = 1; i <= 4; i++) {
+        expect(find.text('#$i'), findsOneWidget);
       }
-      expect(workspace.calendars, hasLength(1));
-    });
-  });
-
-  testWidgets('时间表组合过滤看过与抛弃，并可单独只看在看', (tester) async {
-    await _withBrowse(tester, timeline: true, (workspace, service) async {
-      await _tap(tester, find.text('隐藏看过'));
-      expect(find.text('星轨'), findsNothing);
-      expect(find.text('湖畔'), findsOneWidget);
-      await _tap(tester, find.text('隐藏抛弃'));
-      expect(find.text('湖畔'), findsNothing);
-      expect(find.text('花开'), findsOneWidget);
-      await _tap(tester, find.text('隐藏看过'));
-      await _tap(tester, find.text('隐藏抛弃'));
-      await _tap(tester, find.text('仅看在看'));
-      expect(tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid)).subjects.single, _flower);
-    });
-  });
-
-  testWidgets('时间表选择近 20 年季度，禁止未来季度，返回本周复位', (tester) async {
-    await _withBrowse(tester, timeline: true, (workspace, service) async {
-      await _tap(tester, find.byTooltip('选择季度'));
-      expect(find.text('2007 年'), findsOneWidget);
-      expect(find.text('2006 年'), findsNothing);
-      final july = find.widgetWithText(CampusGlassChip, '7 月');
-      expect(tester.widget<CampusGlassChip>(july).unavailable, isTrue);
-      await _tap(tester, july);
-      expect(workspace.calendars, hasLength(1));
-      await _tap(tester, find.text('2025 年'));
-      expect(tester.widget<CampusGlassChip>(july).unavailable, isFalse);
-      await _tap(tester, july);
-      expect(workspace.calendars.last, (2025, 3));
-      expect(find.text('季度番剧'), findsOneWidget);
-      await _tap(tester, find.text('本周'));
-      expect(workspace.calendars.last, (null, null));
-      expect(find.text('季度番剧'), findsNothing);
-    });
-  });
-
-  testWidgets('时间表切回本周时取消旧季度，并拒收迟到结果', (tester) async {
-    await _withBrowse(tester, timeline: true, (workspace, service) async {
-      expect(workspace.manualCalendar, isFalse);
-      workspace.holdSeason = true;
-      await _tap(tester, find.byTooltip('选择季度'));
-      await tester.tap(find.text('1 月'));
-      await tester.pump();
-      await tester.pump(const Duration(seconds: 1));
-      expect(workspace.manualCalendar, isTrue);
-      await tester.tap(find.text('本周'));
+      expect(tester.widget<CampusGlassChip>(find.widgetWithText(CampusGlassChip, '全部')).selected, isTrue);
+      await tester.drag(find.byKey(const ValueKey('bgm:11')), const Offset(-300, 0));
       await tester.pumpAndSettle();
-      expect(workspace.calendarCancelled, isTrue);
-      workspace.heldSeason.complete(AnimeCatalogCalendar({1: [_entry(9, '过期季度')]}, source: AnimeCatalogSource.api));
-      await tester.pumpAndSettle();
-      expect(find.text('过期季度'), findsNothing);
-      expect(find.text('花开'), findsOneWidget);
+      expect(find.text('首播满 10 年，按番剧库排名'), findsOneWidget);
+      expect(workspace.searches.single.sort, 'rank');
+      expect(workspace.searches.single.rank, ['>=1']);
+      expect(workspace.searches.single.airDate.last, '<=2016-10-01');
+      await _tap(tester, find.text('热门趋势'));
+      expect(find.text('原创 番剧'), findsOneWidget);
+      expect(tester.widget<CampusGlassChip>(find.widgetWithText(CampusGlassChip, '原创')).selected, isTrue);
     });
   });
 
-  testWidgets('时间表保留部分季度，分类提示重试，重试绕过旧缓存', (tester) async {
-    await _withBrowse(tester, timeline: true, (workspace, service) async {
-      workspace.partial = true;
-      await _tap(tester, find.byTooltip('选择季度'));
-      await _tap(tester, find.text('1 月'));
-      expect(find.text('季度番剧'), findsOneWidget);
-      expect(find.text('连接 Bangumi 超时'), findsOneWidget);
-      workspace.failure = const AnimeCatalogFailure(AnimeGatewayError.rateLimited, retryAfter: Duration(seconds: 8));
-      await _tap(tester, find.text('重新加载放送'));
-      expect(workspace.refreshCalendar, isTrue);
-      expect(find.text('请求过于频繁，请在 8 秒后重试'), findsOneWidget);
-      expect(find.text('季度番剧'), findsOneWidget);
-      workspace.partial = false;
-      workspace.failure = null;
-      await _tap(tester, find.text('重新加载放送'));
-      expect(workspace.refreshCalendar, isTrue);
-      expect(find.text('重新加载放送'), findsNothing);
-      expect(find.text('季度番剧'), findsOneWidget);
+  testWidgets('T6 热门失效可分流至本季，按校园时区自然季度检索且不请求时间表', (tester) async {
+    await _withBrowse(tester, fail: true, recent: true, (workspace, service) async {
+      expect(find.byType(AnimeErrorCard), findsOneWidget);
+      expect(find.byType(AnimeContinueStrip), findsOneWidget);
+      expect(find.text('看排行榜'), findsOneWidget);
+      await _tap(tester, find.text('看本季新番'));
+      expect(find.byType(AnimeContinueStrip), findsNothing);
+      expect(find.text('2026 年 10 月新番'), findsOneWidget);
+      expect(find.text('当季番剧'), findsOneWidget);
+      expect(workspace.searches.single.sort, 'heat');
+      expect(workspace.searches.single.airDate, ['>=2026-10-01', '<2027-01-01']);
+      await _tap(tester, find.text('奇幻'));
+      expect(workspace.searches.last.tags, ['奇幻']);
+      expect(workspace.calendars, 0);
+      expect(workspace.requests, hasLength(1));
     });
   });
 
-  testWidgets('时间表仅本机手动加载和失败重试', (tester) async {
-    await _withBrowse(tester, manual: true, timeline: true, (workspace, service) async {
-      expect(workspace.calendars, isEmpty);
+  testWidgets('T7 刷新失败时保留旧推荐，横条重试仍绕过缓存', (tester) async {
+    await _withBrowse(tester, (workspace, service) async {
       workspace.fail = true;
-      await _tap(tester, find.text('加载本周放送'));
-      expect(find.text('未能读取放送时间'), findsOneWidget);
+      await tester.drag(find.byKey(ValueKey(_stars.subjectId)), const Offset(0, 450));
+      await tester.pumpAndSettle();
+      expect(workspace.requests.last, (null, 0, true));
+      expect(find.text('星轨'), findsOneWidget);
+      expect(find.byType(AnimeStaleBar), findsOneWidget);
       workspace.fail = false;
-      await _tap(tester, find.text('重新加载放送'));
-      expect(find.text('花开'), findsOneWidget);
-      expect(workspace.calendars, hasLength(2));
+      await _tap(tester, find.text('重试'));
+      expect(workspace.requests.sublist(2), [(null, 0, true), (null, 0, true)]);
+      expect(find.byType(AnimeStaleBar), findsNothing);
+      expect(find.text('更新推荐'), findsOneWidget);
+      expect(find.text('星轨'), findsNothing);
+    });
+  });
+
+  testWidgets('版式在分栏间共享，紧凑模式长按显示番名和详情入口', (tester) async {
+    await _withBrowse(tester, (workspace, service) async {
+      await _tap(tester, find.byTooltip('海报版式'));
+      await _tap(tester, find.text('宽松'));
+      expect(tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid)).density, AnimePosterDensity.comfortable);
+      await _tap(tester, find.byTooltip('海报版式'));
+      await _tap(tester, find.text('紧凑'));
+      expect(find.text('星轨'), findsNothing);
+      await _tap(tester, find.text('排行榜'));
+      expect(tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid)).density, AnimePosterDensity.cover);
+      await tester.longPress(find.byKey(const ValueKey('bgm:11')));
+      await tester.pumpAndSettle();
+      expect(find.text('榜单第1'), findsOneWidget);
+      expect(find.text('番剧详情'), findsOneWidget);
     });
   });
 }

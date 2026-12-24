@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_switch_source_sheet.dart';
@@ -18,6 +19,28 @@ class _RouteWorkspace extends Fake implements AnimeWorkspacePort {
     calls.add(sourceId);
     return rows.where((row) => row.sourceId == sourceId).toList();
   }
+}
+
+class _ProbePort extends Fake implements AnimeSourcePort {
+  final calls = <String>[];
+  final cancelled = <String>[];
+  final response = Completer<List<AnimeRouteMeasurement>>();
+
+  @override
+  Future<List<AnimeRouteMeasurement>> probeSource(String id, {required Future<void> cancel}) {
+    calls.add(id);
+    unawaited(cancel.then((_) => cancelled.add(id)));
+    return response.future;
+  }
+}
+
+class _Installed extends Fake implements AnimeExtensionsPort {
+  @override
+  Future<List<AnimeExtensionItem>> installedSources() async => const [
+    AnimeExtensionItem(id: '慢源', name: '慢源', enabled: true, pinned: true),
+    AnimeExtensionItem(id: '已停用', name: '已停用', enabled: false),
+    AnimeExtensionItem(id: '快源', name: '快源', enabled: true),
+  ];
 }
 
 AnimePlayerSource _source(
@@ -77,6 +100,9 @@ Future<({_RouteWorkspace workspace, Future<_Choice?> result})> _open(
   } else {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('重新检测'), findsOneWidget);
+    await tester.tap(find.text('重新检测'));
+    await tester.pump();
   }
   return (workspace: workspace, result: result);
 }
@@ -87,8 +113,274 @@ AnimePlayerSourceBatch _batch(List<AnimePlayerSource> sources) => (
   sources: sources,
 );
 
+void main() => registerSourceTests();
+
 void registerSourceTests() {
   group('动漫换源', () {
+    testWidgets('只读已启用清单，检测结果反序到达仍按置顶排序，超时保留已找到线路', (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final current = _source('甲源');
+      final other = _source('快源');
+      final workspace = _RouteWorkspace();
+      final results = StreamController<AnimePlayerSourceBatch>();
+      addTearDown(results.close);
+      final found = <AnimePlayerSource>[];
+      final invalidated = <String>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AnimePlayerSourcesPanel(
+              current: current,
+              episode: current.episodes.single,
+              sources: [current],
+              workspace: workspace,
+              loadSources: () => results.stream,
+              extensions: _Installed(),
+              onInvalidate: invalidated.add,
+              onDiscovered: found.addAll,
+              onSwitch: (_, {automatic = false}) async => false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(results.hasListener, isFalse);
+      expect(find.text('未检测'), findsNWidgets(2));
+      expect(find.text('已停用'), findsNothing);
+      expect(workspace.calls, ['甲源']);
+      await tester.tap(find.text('重新检测'));
+      results.add(_batch([other]));
+      await tester.pump();
+      await tester.pump();
+      expect(tester.getTopLeft(find.text('慢源')).dy, lessThan(tester.getTopLeft(find.text('快源')).dy));
+      expect(found, [other]);
+      expect(invalidated, ['快源']);
+      await tester.pump(const Duration(minutes: 1, seconds: 1));
+      await tester.pumpAndSettle();
+      expect(results.hasListener, isFalse);
+      expect(find.text('检测超时，已保留现有番源'), findsOneWidget);
+      expect(find.text('快源'), findsOneWidget);
+      expect(find.text('重新检测'), findsOneWidget);
+    });
+
+    testWidgets('重检的首个回包只清一次旧线路，错集和已撤权的番源不交给选集栏', (tester) async {
+      final current = _source('甲源');
+      final stale = _source('无效', health: AnimeRouteHealth.ok);
+      final latest = _source('新线路', road: '线路二');
+      final invalidated = <String>[];
+      final added = <AnimePlayerSource>[];
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AnimePlayerSourcesPanel(
+              current: current,
+              episode: current.episodes.single,
+              sources: [current, stale],
+              workspace: _RouteWorkspace(),
+              loadSources: () => Stream.fromIterable([
+                (
+                  name: stale.name,
+                  hit: AnimeSourceHit(sourceId: stale.sourceId, status: AnimeSourceStatus.denied),
+                  sources: [stale],
+                ),
+                _batch([_source('新线路', episode: 'missing')]),
+                _batch([latest]),
+              ]),
+              onInvalidate: invalidated.add,
+              onDiscovered: added.addAll,
+              onSwitch: (_, {automatic = false}) async => false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重新检测'));
+      await tester.pumpAndSettle();
+      expect(invalidated, ['无效', '新线路']);
+      expect(added, [latest]);
+      expect(find.text('未允许访问'), findsOneWidget);
+      expect(find.text('切换'), findsOneWidget);
+    });
+
+    testWidgets('T18 无检测端口时隐藏检测，T17 无痕不读本机线路统计', (tester) async {
+      final current = _source('甲源');
+      final workspace = _RouteWorkspace();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AnimePlayerSourcesPanel(
+              current: current,
+              episode: current.episodes.single,
+              sources: [current, _source('乙源')],
+              workspace: workspace,
+              incognito: true,
+              onSwitch: (_, {automatic = false}) async => false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(workspace.calls, isEmpty);
+      expect(find.text('重新检测'), findsNothing);
+      expect(find.byTooltip('测速'), findsNothing);
+    });
+
+    testWidgets('T15 进入换源栏不发检测请求，手动重新检测明确区分没有目标集、打不开与超时', (tester) async {
+      final current = _source('甲源');
+      var calls = 0;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AnimePlayerSourcesPanel(
+              current: current,
+              episode: current.episodes.single,
+              sources: [current],
+              workspace: _RouteWorkspace(),
+              loadSources: () {
+                calls++;
+                return Stream.fromIterable([
+                  _batch([_source('缺集', episode: 'another')]),
+                  for (final status in [AnimeSourceStatus.failed, AnimeSourceStatus.timeout, AnimeSourceStatus.noMatch])
+                    (
+                      name: status.name,
+                      hit: AnimeSourceHit(sourceId: status.name, status: status),
+                      sources: const <AnimePlayerSource>[],
+                    ),
+                ]);
+              },
+              onSwitch: (_, {automatic = false}) async => fail('不可用条目不能切换'),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(calls, 0);
+      await tester.tap(find.text('重新检测'));
+      await tester.pumpAndSettle();
+      expect(calls, 1);
+      expect(find.text('没有第 1 集'), findsNWidgets(2));
+      expect(find.text('打不开'), findsOneWidget);
+      expect(find.text('超时'), findsOneWidget);
+      expect(find.text('切换'), findsNothing);
+    });
+
+    testWidgets('取消换源不标记失败，真正失败才允许行内重试', (tester) async {
+      final current = _source('甲源');
+      var change = Completer<bool>();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AnimePlayerSourcesPanel(
+              current: current,
+              episode: current.episodes.single,
+              sources: [
+                current,
+                _source('乙源', health: AnimePlayerHealth.ok),
+              ],
+              workspace: _RouteWorkspace(),
+              onSwitch: (_, {automatic = false}) => change.future,
+              onCancel: () => change.complete(false),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('乙源'));
+      await tester.pump();
+      expect(find.text('正在切换'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(find.text('正在切换'), findsNothing);
+      expect(find.text('打不开'), findsNothing);
+      expect(find.text('可用'), findsOneWidget);
+      change = Completer<bool>();
+      await tester.tap(find.text('切换'));
+      await tester.pump();
+      change.complete(false);
+      await tester.pumpAndSettle();
+      expect(find.text('打不开'), findsOneWidget);
+      expect(find.text('重试'), findsOneWidget);
+    });
+
+    testWidgets('窄屏大字下保留真实统计，低延迟不足三次样本不标推荐', (tester) async {
+      final current = _source('当前源', health: AnimePlayerHealth.ok);
+      final workspace = _RouteWorkspace()
+        ..rows.addAll([
+          for (final (name, count) in [('当前源', 9), ('慢源', 3), ('快源', 2)])
+            AnimeRouteStat(
+              sourceId: name,
+              roadKey: '线路一',
+              successes: count,
+              firstFrameMs: 480,
+              updatedAt: DateTime.utc(2026),
+            ),
+        ]);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(textScaler: TextScaler.linear(1.3)),
+            child: Scaffold(
+              body: SizedBox(
+                width: 320,
+                child: AnimePlayerSourcesPanel(
+                  current: current,
+                  episode: current.episodes.single,
+                  sources: [
+                    current,
+                    _source('慢源', health: AnimePlayerHealth.ok, rtt: 520),
+                    _source('快源', health: AnimePlayerHealth.ok, rtt: 20),
+                  ],
+                  workspace: workspace,
+                  onSwitch: (_, {automatic = false}) async => false,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('成功 9 次'), findsOneWidget);
+      expect(find.text('推荐'), findsOneWidget);
+      expect(tester.getTopLeft(find.text('推荐')).dy, greaterThan(tester.getTopLeft(find.text('慢源')).dy));
+      expect(tester.getTopLeft(find.text('推荐')).dy, lessThan(tester.getTopLeft(find.text('快源')).dy));
+    });
+
+    testWidgets('手动测速前不联网，退后台取消测速，不显示晚到结果', (tester) async {
+      final current = _source('甲源');
+      final port = _ProbePort();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AnimePlayerSourcesPanel(
+              current: current,
+              episode: current.episodes.single,
+              sources: [current],
+              workspace: _RouteWorkspace(),
+              port: port,
+              onSwitch: (_, {automatic = false}) async => false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(port.calls, isEmpty);
+      expect(find.text('重新检测'), findsNothing);
+      await tester.tap(find.byTooltip('测速'));
+      await tester.pump();
+      expect(port.calls, ['甲源']);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      port.response.complete([(id: '线路一', health: AnimeRouteHealth.ok, rttMs: 47)]);
+      await tester.pumpAndSettle();
+      expect(port.cancelled, ['甲源']);
+      expect(find.text('47 ms'), findsNothing);
+    });
+
     testWidgets('没有成功候选也逐源展示超时、限流和等待时刻', (tester) async {
       final results = StreamController<AnimePlayerSourceBatch>();
       final sheet = await _open(tester, [], loadSources: () => results.stream);
@@ -108,7 +400,7 @@ void registerSourceTests() {
       expect(find.text('慢源'), findsOneWidget);
       expect(find.text('超时'), findsOneWidget);
       expect(find.text('备用源'), findsOneWidget);
-      expect(find.textContaining('请求受限'), findsOneWidget);
+      expect(find.text('限流'), findsOneWidget);
       expect(find.textContaining('后重试'), findsOneWidget);
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
@@ -118,10 +410,14 @@ void registerSourceTests() {
     testWidgets('其他片源按批追加，同路去重、错集过滤，新增线路参加择优', (tester) async {
       final results = StreamController<AnimePlayerSourceBatch>();
       var loads = 0;
-      final sheet = await _open(tester, [], loadSources: () {
-        loads++;
-        return results.stream;
-      });
+      final sheet = await _open(
+        tester,
+        [],
+        loadSources: () {
+          loads++;
+          return results.stream;
+        },
+      );
       expect(find.text('停止查找'), findsOneWidget);
       final next = _source('乙源', road: '线路二', health: AnimePlayerHealth.ok);
       results.add(_batch([_source('甲源'), _source('特别篇', episode: 'sp'), _source('乙源')]));
@@ -153,8 +449,8 @@ void registerSourceTests() {
       results.add(_batch([next]));
       await results.close();
       await tester.pumpAndSettle();
-      expect(find.text('没有本集'), findsOneWidget);
-      expect(find.text('需要验证'), findsOneWidget);
+      expect(find.text('没有第 1 集'), findsOneWidget);
+      expect(find.text('需验证'), findsOneWidget);
       expect(tester.getTopLeft(find.text('待验证源')).dy, lessThan(tester.getTopLeft(find.text('乙源')).dy));
       await tester.tap(find.text('自动择优'));
       await tester.pumpAndSettle();
@@ -239,12 +535,15 @@ void registerSourceTests() {
         [_source('丙源', health: AnimePlayerHealth.ok, score: .6, rtt: 40), next],
         stats: [
           AnimeRouteStat(
-            sourceId: '乙源', roadKey: '线路一', successes: 1,
-            firstFrameMs: 520, updatedAt: DateTime.utc(2026),
+            sourceId: '乙源',
+            roadKey: '线路一',
+            successes: 1,
+            firstFrameMs: 520,
+            updatedAt: DateTime.utc(2026),
           ),
         ],
       );
-      expect(find.text('RTT 90 ms'), findsOneWidget);
+      expect(find.text('上次 90 ms'), findsOneWidget);
       expect(find.text('首帧 520 ms'), findsOneWidget);
       await tester.tap(find.text('自动择优'));
       await tester.pumpAndSettle();
@@ -258,10 +557,7 @@ void registerSourceTests() {
         [_source('甲源', road: '线路二'), next],
         stats: [
           for (final (key, ms) in [('线路二', 400), ('线路三', 300)])
-            AnimeRouteStat(
-              sourceId: '甲源', roadKey: key, successes: 2,
-              firstFrameMs: ms, updatedAt: DateTime.utc(2026),
-            ),
+            AnimeRouteStat(sourceId: '甲源', roadKey: key, successes: 2, firstFrameMs: ms, updatedAt: DateTime.utc(2026)),
         ],
       );
       expect(find.text('曾播成功'), findsNWidgets(2));
@@ -271,10 +567,7 @@ void registerSourceTests() {
     });
 
     testWidgets('片长差异沿用普通影院阈值，未测速可手选，取消不切换', (tester) async {
-      final sheet = await _open(tester, [
-        _source('乙源', minutes: 26),
-        _source('丙源', minutes: 21),
-      ]);
+      final sheet = await _open(tester, [_source('乙源', minutes: 26), _source('丙源', minutes: 21)]);
       expect(find.text('比当前长 2 分钟'), findsNothing);
       expect(find.text('比当前短 3 分钟'), findsOneWidget);
       expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, '自动择优')).onPressed, isNull);

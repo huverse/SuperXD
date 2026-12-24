@@ -13,6 +13,31 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
 import 'package:superxd/toolbox/cinema/cinema_poster.dart';
 
+/// 工具栏展开时将 OP 紧贴快进钮。撤销和片尾提示留在画面上，不挤占工具栏。
+class AnimeOpEdSlot extends InheritedWidget {
+  const AnimeOpEdSlot({super.key, required this.inline, this.showIntro = true, required super.child});
+
+  final bool inline, showIntro;
+
+  /// 片尾和撤销在画面中央显示时，让出中央播放键，避免窄屏两处点击区域重叠。
+  static Widget unobstructed({required Widget bar, required Widget child}) {
+    if (bar case ListenableBuilder(listenable: final AnimeOpEdController controller)) {
+      return ListenableBuilder(
+        listenable: controller,
+        child: child,
+        builder: (_, child) {
+          final credits = controller._active == _Part.credits && controller.mode != AnimeSkipMode.off;
+          return credits || controller._undo != null ? const SizedBox.shrink() : child!;
+        },
+      );
+    }
+    return child;
+  }
+
+  @override
+  bool updateShouldNotify(AnimeOpEdSlot oldWidget) => oldWidget.inline != inline || oldWidget.showIntro != showIntro;
+}
+
 enum _Part {
   intro('片头'),
   credits('片尾');
@@ -51,7 +76,7 @@ class AnimeOpEdController extends ChangeNotifier {
   Duration _position = Duration.zero, _duration = Duration.zero;
   _Part? _active;
   final _handled = <_Part>{};
-  ({_Part part, Duration from})? _undo;
+  ({_Part part, Duration from, Duration? manualIntroTarget})? _undo;
   Timer? _expiry;
 
   Future<void> initialize() async {
@@ -82,13 +107,20 @@ class AnimeOpEdController extends ChangeNotifier {
 
   _Part? _partAt(int ms) {
     final segment = _segment;
-    if (_mode == AnimeSkipMode.off || segment == null) return null;
+    if (segment == null) return null;
     final opEnd = segment.opEndMs, edStart = segment.edStartMs;
     if (opEnd != null && edStart != null && opEnd > edStart) return null;
     for (final part in _Part.values) {
       final (start, end) = part.bounds(segment);
-      if (start != null && end != null && start >= 0 &&
-          start <= ms && ms < end && end <= _duration.inMilliseconds) {
+      // 可以提前手动跳过片头，但不能提前触发自动跳转或片尾。
+      if (start != null &&
+          end != null &&
+          start >= 0 &&
+          start < end &&
+          (part == _Part.intro || start <= ms) &&
+          ms >= 0 &&
+          ms < end &&
+          end <= _duration.inMilliseconds) {
         return part;
       }
     }
@@ -100,9 +132,15 @@ class AnimeOpEdController extends ChangeNotifier {
     _active = _partAt(_position.inMilliseconds);
     final part = _active;
     // 跳转中播放器可能反复报出原位置。撤销后也只给手动按钮，避免循环跳过。
-    if (part != null && _mode == AnimeSkipMode.automatic && _playing &&
-        !_editing && !_seeking && !_writing && !_handled.contains(part)) {
-      unawaited(_jump(part));
+    if (part != null &&
+        _mode == AnimeSkipMode.automatic &&
+        _playing &&
+        _position.inMilliseconds >= part.bounds(_segment).$1! &&
+        !_editing &&
+        !_seeking &&
+        !_writing &&
+        !_handled.contains(part)) {
+      unawaited(_jump(part, automatic: true));
     } else if (previous != part || refresh) {
       notifyListeners();
     }
@@ -113,8 +151,9 @@ class AnimeOpEdController extends ChangeNotifier {
     _undo = null;
   }
 
-  Future<void> _jump(_Part part, {bool undo = false}) async {
-    if (_disposed || _seeking || _editing || _mode == AnimeSkipMode.off) return;
+  Future<void> _jump(_Part part, {bool undo = false, bool automatic = false}) async {
+    if (_disposed || _seeking || _editing) return;
+    if (_mode == AnimeSkipMode.off && (part != _Part.intro || automatic)) return;
     if (undo ? _undo?.part != part : _active != part) return;
     final from = _position;
     final target = undo ? _undo!.from : Duration(milliseconds: part.bounds(_segment).$2!);
@@ -127,8 +166,9 @@ class AnimeOpEdController extends ChangeNotifier {
       if (_disposed) return;
       _forgetUndo();
       if (!undo) {
-        _undo = (part: part, from: from);
-        _expiry = Timer(const Duration(seconds: 6), () {
+        final manualIntro = !automatic && part == _Part.intro;
+        _undo = (part: part, from: from, manualIntroTarget: manualIntro ? target : null);
+        _expiry = Timer(Duration(seconds: manualIntro ? 2 : 6), () {
           _undo = null;
           notifyListeners();
         });
@@ -141,19 +181,66 @@ class AnimeOpEdController extends ChangeNotifier {
     }
   }
 
-  Widget bar() => ListenableBuilder(
+  Widget bar({bool Function()? canSeek}) => ListenableBuilder(
     listenable: this,
     builder: (context, _) {
       final undo = _undo != null;
       final part = _undo?.part ?? _active;
-      if (part == null || _mode == AnimeSkipMode.off) return const SizedBox.shrink();
+      if (part == null) return const SizedBox.shrink();
+      final slot = context.dependOnInheritedWidgetOfExactType<AnimeOpEdSlot>();
+      final intro = !undo && part == _Part.intro;
+      // 关闭跳过提示时，已校准的工具栏手动键仍可用，不在画面上主动显示提示。
+      if (_mode == AnimeSkipMode.off && !undo && slot?.inline != true) return const SizedBox.shrink();
+      if ((slot?.inline == true && !intro) || (slot?.showIntro == false && intro)) {
+        return const SizedBox.shrink();
+      }
+      void jump() {
+        if (canSeek?.call() == false) {
+          showCampusToast(context, '只有房主可以拖动进度');
+          return;
+        }
+        unawaited(_jump(part, undo: undo));
+      }
+
+      if (slot?.inline == true) {
+        return SizedBox.square(
+          dimension: 48,
+          child: IconButton(
+            tooltip: '跳过片头',
+            onPressed: _seeking ? null : jump,
+            padding: EdgeInsets.zero,
+            icon: _seeking
+                ? const CampusLoader(size: 20)
+                : const FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'OP',
+                          style: TextStyle(color: Colors.white, fontSize: CampusFontSize.secondary),
+                        ),
+                        CampusIcon(CampusIcons.skipNext, size: 16, color: Colors.white),
+                      ],
+                    ),
+                  ),
+          ),
+        );
+      }
+      final target = _undo?.manualIntroTarget;
       return TextButton.icon(
-        style: TextButton.styleFrom(foregroundColor: Colors.white, backgroundColor: Colors.black54),
-        onPressed: _seeking ? null : () => _jump(part, undo: undo),
+        style: TextButton.styleFrom(
+          minimumSize: const Size(48, 48),
+          foregroundColor: Colors.white,
+          backgroundColor: Colors.black54,
+        ),
+        onPressed: _seeking ? null : jump,
         icon: _seeking
             ? const CampusLoader(size: CampusFontSize.body)
             : CampusIcon(undo ? CampusIcons.undo : CampusIcons.skipIntro, size: CampusFontSize.body),
-        label: Text('${undo ? '撤销' : ''}跳过${part.label}'),
+        label: target == null
+            ? Text('${undo ? '撤销' : ''}跳过${part.label}')
+            : FittedBox(fit: BoxFit.scaleDown, child: Text('已跳到 ${formatCinemaDuration(target)} · 撤销', maxLines: 1)),
       );
     },
   );
@@ -226,10 +313,7 @@ class AnimeOpEdController extends ChangeNotifier {
       onPressed: _writing || _duration <= Duration.zero ? null : () => _mark(context, part, start),
       label: Column(
         mainAxisSize: MainAxisSize.min,
-        children: [
-          Text('${part.label}${start ? '起点' : '终点'}'),
-          Text(time),
-        ],
+        children: [Text('${part.label}${start ? '起点' : '终点'}'), Text(time)],
       ),
     );
   }

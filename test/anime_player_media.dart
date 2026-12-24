@@ -2,17 +2,28 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
 
+import 'package:superxd/domain/anime_kazumi_rule.dart' as rule;
 import 'package:superxd/domain/anime_media_resolve.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/gateway/anime/anime_media_gateway.dart';
 import 'package:superxd/local/anime_offline_store.dart';
+import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_downloads_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_source_episodes.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
+
+import 'anime_ui_support.dart';
+
+void main() => registerMediaTests();
 
 const _episode = AnimeEpisode(subjectId: 's', seasonId: 'season', episodeId: 'e');
 const _download = AnimeOfflineId(subjectId: 's', episodeId: 'e', sourceId: 'a', roadKey: 'main');
@@ -26,12 +37,8 @@ const _deadline = Duration(seconds: 3);
 // 只为播放器与本机受控网关间的真实回环连接解除组件测试的 HTTP 替身。
 final class _Loopback extends HttpOverrides {}
 
-AnimeMediaResolveRequest _request(AnimeEpisode episode) => AnimeMediaResolveRequest(
-  episodePageUrl: _page,
-  allowedHosts: _hosts,
-  userAgent: 'test/1',
-  referer: _page,
-);
+AnimeMediaResolveRequest _request(AnimeEpisode episode) =>
+    AnimeMediaResolveRequest(episodePageUrl: _page, allowedHosts: _hosts, userAgent: 'test/1', referer: _page);
 
 AnimeMediaCandidate _video(AnimeEpisode episode) => AnimeMediaCandidate(
   url: _stream,
@@ -90,6 +97,7 @@ Future<AnimePlayerArgs> _open(Directory directory) => AnimePlayerArgs.fromDownlo
 );
 
 void registerMediaTests() {
+  _episodePanelTests();
   group('播放入参与受控媒体租约', () {
     late AnimeMediaGateway gateway;
     late AnimePlayerGateway<AnimeMediaLease> adapter;
@@ -159,19 +167,21 @@ void registerMediaTests() {
       final pending = adapter.observe(observer, _request)(_episode, Completer<void>().future);
       final request = await observer.started.future.timeout(_deadline);
       expect(request.episodePageUrl, _page);
-      observer.outcome.complete(AnimeMediaResolveOutcome(
-        status: AnimeMediaResolveStatus.found,
-        elapsedMs: 1,
-        candidates: [
-          AnimeMediaCandidate(
-            url: Uri.https('media.example.org', '/media/watch'),
-            format: AnimeMediaFormat.hls,
-            httpMethod: 'POST',
-            discoveredBy: 'fetch',
-            manifestBody: _manifest,
-          ),
-        ],
-      ));
+      observer.outcome.complete(
+        AnimeMediaResolveOutcome(
+          status: AnimeMediaResolveStatus.found,
+          elapsedMs: 1,
+          candidates: [
+            AnimeMediaCandidate(
+              url: Uri.https('media.example.org', '/media/watch'),
+              format: AnimeMediaFormat.hls,
+              httpMethod: 'POST',
+              discoveredBy: 'fetch',
+              manifestBody: _manifest,
+            ),
+          ],
+        ),
+      );
       final media = await pending;
       expect(media.playlist, isTrue);
       final playlist = await read(media.url);
@@ -252,7 +262,10 @@ void registerMediaTests() {
       );
       final current = source(_episode);
       final other = source(const AnimeEpisode(subjectId: 'other', seasonId: 'season', episodeId: 'e'));
-      for (final list in [<AnimePlayerSource>[], [current, other]]) {
+      for (final list in [
+        <AnimePlayerSource>[],
+        [current, other],
+      ]) {
         expect(
           () => AnimePlayerArgs.online(subject: _subject, episode: _episode, sources: list, current: current),
           throwsArgumentError,
@@ -314,6 +327,236 @@ void registerMediaTests() {
       final file = p.join(directory.path, 'subtitle.srt');
       expect(utf8.decode(await readAnimeSidecar(file, 6)), '文字');
       await expectLater(readAnimeSidecar(file, 5), throwsFormatException);
+    });
+  });
+}
+
+class _PanelWorkspace extends FakeAnimeWorkspace implements AnimeDownloadsPort {
+  final reads = <Set<String>>[];
+  @override
+  Future<Map<String, AnimeWatchProgress?>> loadTrackingProgress(String subjectId, Set<String> episodeIds) async {
+    reads.add(episodeIds);
+    return {
+      if (episodeIds.contains('ep:main:2'))
+        'ep:main:2': AnimeWatchProgress(
+          subjectId: subjectId,
+          episodeId: 'ep:main:2',
+          positionMs: 30000,
+          durationMs: 60000,
+          updatedAt: DateTime.utc(2026),
+        ),
+    };
+  }
+
+  @override
+  Future<void> downloadsReady({bool retry = false}) async {}
+  @override
+  Stream<void> get downloadChanges => const Stream.empty();
+  @override
+  List<AnimeDownloadItem> get downloadTasks => const [];
+}
+
+void _episodePanelTests() {
+  AnimeEpisode episode(int i) => AnimeEpisode(
+    subjectId: _subject.subjectId,
+    episodeNumber: i.toDouble(),
+    episodeId: 'ep:main:$i',
+    seasonId: 'season',
+  );
+  AnimePlayerSource road(int index, List<AnimeEpisode> episodes) => AnimePlayerSource(
+    sourceId: 'source',
+    name: '番源甲',
+    roadKey: 'road:$index',
+    roadName: index == 0 ? '主线' : '副线',
+    episodes: episodes,
+    resolve: (_, _) => throw StateError('只选集不取流'),
+  );
+  late _PanelWorkspace workspace;
+  late List<(String, String)> plays;
+  late List<bool> toggles;
+
+  Future<void> mount(
+    WidgetTester tester,
+    AnimePlayerArgs args, {
+    AnimeService? service,
+    bool incognito = false,
+    double height = 600,
+  }) async {
+    await animePump(
+      tester,
+      Scaffold(
+        body: AnimePlayerEpisodesPanel(
+          args: args,
+          workspace: workspace,
+          service: service,
+          current: args.current!,
+          episode: args.episode,
+          sources: args.sources,
+          autoNext: true,
+          incognito: incognito,
+          onAutoNext: toggles.add,
+          onPlay: (road, item) => plays.add((road.roadKey, item.episodeId)),
+        ),
+      ),
+      width: 320,
+      height: height,
+    );
+  }
+
+  group('播放器选集面板', () {
+    setUp(() {
+      workspace = _PanelWorkspace();
+      plays = [];
+      toggles = [];
+    });
+
+    testWidgets('切线路只改列表，点击分集才切播，已看进度一次取本段', (tester) async {
+      final first = road(0, [episode(1), episode(2)]);
+      final second = road(1, [episode(1), episode(3)]);
+      await mount(
+        tester,
+        AnimePlayerArgs.online(
+          subject: _subject,
+          episode: first.episodes.first,
+          sources: [first, second],
+          current: first,
+        ),
+      );
+      expect(find.byType(AnimeProgressLine), findsOneWidget);
+      final title = find.text('主线 · 番源甲');
+      if (title.evaluate().isEmpty) expect(find.text('番源甲'), findsOneWidget);
+      await tester.tap(title.evaluate().isEmpty ? find.text('主线') : title);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('副线'));
+      await tester.pumpAndSettle();
+      expect(find.text('3'), findsOneWidget);
+      expect(find.text('2'), findsNothing);
+      expect(plays, isEmpty);
+      await tester.tap(find.text('3'));
+      expect(plays, [('road:1', 'ep:main:3')]);
+      await tester.tap(find.byTooltip('定位当前集'));
+      await tester.pumpAndSettle();
+      expect(find.text('2'), findsOneWidget);
+      await tester.tap(find.text('自动播放下一集'));
+      expect(toggles, [false]);
+    });
+
+    testWidgets('50 集分页自动选中当前段，定位滚到当前集，单线不带箭头，无痕不读取进度', (tester) async {
+      final first = road(0, List.generate(110, (i) => episode(i + 1)));
+      await mount(
+        tester,
+        AnimePlayerArgs.online(subject: _subject, episode: first.episodes[98], sources: [first], current: first),
+        incognito: true,
+        height: 284,
+      );
+      expect(find.text('99').hitTestable(), findsOneWidget);
+      expect(find.text('1'), findsNothing);
+      expect(find.byWidgetPredicate((w) => w is CampusIcon && w.icon == CampusIcons.next), findsNothing);
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, 1600));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('1–50'));
+      await tester.pumpAndSettle();
+      expect(find.text('1'), findsOneWidget);
+      await tester.tap(find.byTooltip('切换为列表'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('定位当前集'));
+      await tester.pumpAndSettle();
+      expect(find.text('第 99 集').hitTestable(), findsOneWidget);
+      expect(workspace.reads, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('带完整标题的正片，网格按集号排版，列表补齐标题', (tester) async {
+      final first = road(0, [
+        for (int n = 1; n <= 8; n++)
+          AnimeEpisode(
+            subjectId: _subject.subjectId,
+            seasonId: 'season',
+            episodeId: 'ep:main:$n',
+            episodeNumber: n.toDouble(),
+            titleCn: '很长的合成分集标题$n',
+          ),
+      ]);
+      await mount(
+        tester,
+        AnimePlayerArgs.online(subject: _subject, episode: first.episodes.first, sources: [first], current: first),
+      );
+      expect(tester.getCenter(find.text('1')).dy, tester.getCenter(find.text('4')).dy);
+      expect(find.byTooltip('第 2 集 · 很长的合成分集标题2'), findsOneWidget);
+      await tester.tap(find.byTooltip('切换为列表'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('第 2 集 · 很长的合成分集标题2'));
+      expect(plays, [('road:0', 'ep:main:2')]);
+    });
+
+    testWidgets('离线缺集标未下载且不可播，不展示批量缓存', (tester) async {
+      AnimePlayerDownload file(int n) =>
+          AnimePlayerDownload(taskKey: 'task$n', sourceId: 'a', roadKey: 'road:0', path: '/private/$n/video.mp4');
+      final args = AnimePlayerArgs.offline(
+        subject: _subject,
+        episode: episode(1),
+        download: file(1),
+        otherDownloads: {episode(3): file(3)},
+      );
+      await mount(tester, args);
+      expect(animeOfflineGap(episode(1), episode(3)), isTrue);
+      expect(animeOfflineGap(episode(1), episode(2)), isFalse);
+      expect(find.text('未下载'), findsOneWidget);
+      expect(find.byTooltip('批量缓存'), findsNothing);
+      await tester.tap(find.text('2'));
+      expect(plays, isEmpty);
+      await tester.tap(find.text('3'));
+      expect(plays, [('road:0', 'ep:main:3')]);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('批量缓存只提交搜源时授权的原始线路和集号，播放退出后释放入口', (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final service = AnimeService(workspace: workspace);
+      addTearDown(service.dispose);
+      final second = road(1, [episode(1), episode(2)]);
+      final args = AnimePlayerArgs.online(
+        subject: _subject,
+        episode: second.episodes.first,
+        sources: [second],
+        current: second,
+      );
+      final submitted = <(int, int)>[];
+      const original = rule.AnimeRuleRoad('副线', [
+        rule.AnimeRuleEpisode('正片甲', '', 1, rule.AnimeEpisodeKind.regular),
+        rule.AnimeRuleEpisode('正片乙', '', 2, rule.AnimeEpisodeKind.regular),
+      ]);
+      await AnimePlayingRoad.attach(
+        service,
+        (index, item) => AnimePlayLaunchRequest(
+          subject: _subject,
+          sourceId: second.sourceId,
+          seasonId: 'season',
+          sourceRef: 'selected',
+          roadIndex: index,
+          episodeIndex: item,
+          road: original,
+        ),
+        (road, index) async {
+          submitted.add((road, index));
+          return true;
+        },
+        () async {
+          await mount(tester, args, service: service);
+          await tester.tap(find.byTooltip('批量缓存'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('正片乙'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.textContaining('加入下载'));
+          await tester.pumpAndSettle();
+          expect(submitted, [(1, 0), (1, 1)]);
+          expect(plays, isEmpty);
+          expect(find.byTooltip('批量缓存'), findsOneWidget);
+          await tester.pumpWidget(const SizedBox.shrink());
+        },
+      );
+      await mount(tester, args, service: service);
+      expect(find.byTooltip('批量缓存'), findsNothing);
     });
   });
 }

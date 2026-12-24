@@ -1,9 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/anime_kazumi_rule.dart';
+import 'package:superxd/domain/anime_media_resolve.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -39,6 +41,8 @@ class _Online extends FakeAnimeWorkspace implements AnimeRuleTestPort {
   final testedRules = <AnimeKazumiRule>[];
   Completer<AnimeRuleSearchResult>? pending;
   bool cancelled = false;
+  String hitName = '合成春日';
+  String episode = '/play/1';
 
   @override
   Future<AnimeRuleSearchResult> testSearch(AnimeKazumiRule rule, String keyword, Future<void> cancel) async {
@@ -50,7 +54,7 @@ class _Online extends FakeAnimeWorkspace implements AnimeRuleTestPort {
     }
     return parseSearchResponse(
       rule,
-      '<article><a href="/item/42">合成春日</a></article>',
+      '<article><a href="/item/42">$hitName</a></article>',
       buildSearchRequest(rule, keyword).url,
     );
   }
@@ -60,9 +64,42 @@ class _Online extends FakeAnimeWorkspace implements AnimeRuleTestPort {
     chapters.add(sourceRef);
     return parseChaptersResponse(
       rule,
-      '<section><a href="/play/1">第1集</a></section>',
+      '<section><a href="$episode">第1集</a></section>',
       buildChaptersRequest(rule, sourceRef).url,
       sourceRef: sourceRef,
+    );
+  }
+}
+
+class _WithResolver extends _Online implements AnimeGatewayPort, AnimeMediaResolvePort {
+  final requests = <AnimeMediaResolveRequest>[];
+  final stops = <String>[];
+  Completer<AnimeMediaResolveOutcome>? resolving;
+
+  @override
+  AnimeMediaResolvePort get mediaResolver => this;
+
+  @override
+  bool get isSupported => true;
+
+  @override
+  Future<void> cancel(String sessionId) async => stops.add(sessionId);
+
+  @override
+  Future<AnimeMediaResolveOutcome> resolve(AnimeMediaResolveRequest request) async {
+    requests.add(request);
+    if (resolving case final gate?) return gate.future;
+    return AnimeMediaResolveOutcome(
+      status: AnimeMediaResolveStatus.found,
+      elapsedMs: 14,
+      candidates: [
+        AnimeMediaCandidate(
+          url: Uri.parse('$_site/media/video.mp4?token=secret'),
+          format: AnimeMediaFormat.mp4,
+          httpMethod: 'GET',
+          discoveredBy: 'dom',
+        ),
+      ],
     );
   }
 }
@@ -75,7 +112,13 @@ class _Editor {
   Completer<bool>? pending;
   bool? result;
 
-  Future<void> open({AnimeKazumiRule? rule = _rule, AnimeWorkspacePort? workspace}) async {
+  Future<void> open({
+    AnimeKazumiRule? rule = _rule,
+    AnimeWorkspacePort? workspace,
+    bool diagnostics = false,
+    double width = 360,
+    double scale = 1.3,
+  }) async {
     final service = AnimeService(workspace: workspace ?? FakeAnimeWorkspace());
     addTearDown(service.dispose);
     await animePump(
@@ -84,22 +127,28 @@ class _Editor {
         body: Builder(
           builder: (context) => FilledButton(
             onPressed: () async {
-              result = await Navigator.push(context, CampusPageRoute<bool>(
-                builder: (context) => AnimeRuleEditorPage(
-                  service: service,
-                  initialRule: rule,
-                  onSave: (_, draft) async {
-                    saves.add(draft);
-                    return await pending?.future ?? true;
-                  },
+              result = await Navigator.push(
+                context,
+                CampusPageRoute<bool>(
+                  builder: (context) => AnimeRuleEditorPage(
+                    service: service,
+                    initialRule: rule,
+                    initialDiagnostics: diagnostics,
+                    onSave: (_, draft) async {
+                      saves.add(draft);
+                      return await pending?.future ?? true;
+                    },
+                  ),
                 ),
-              ));
+              );
             },
             child: const Text('编辑'),
           ),
         ),
       ),
       height: 740,
+      width: width,
+      scale: scale,
     );
     await tap('编辑');
   }
@@ -131,10 +180,19 @@ class _Editor {
 
   Future<void> samples(String search, {String? chapters}) async {
     await tap('测试');
-    await tap('样本');
+    if (find.text('样本').evaluate().isNotEmpty) await tap('样本');
     await type('keyword', '合成搜索词');
     await type('searchSample', search);
     if (chapters != null) await type('chaptersSample', chapters);
+  }
+
+  Future<void> onlineResults(_Online online) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await open(workspace: online, diagnostics: true, width: 320);
+    await type('keyword', '星空');
+    await tap('联测首条');
+    await tap('允许这次');
+    await tap('允许这次');
   }
 
   Future<void> save() async {
@@ -160,9 +218,10 @@ void editorTests() {
         } else {
           await page.type('searchList', '//main');
         }
-        await page.tap('分集');
+        await page.tap('选集');
         await page.tap(chapters);
         if (chapters == 'API') {
+          await page.tap('播放');
           await page.type('chapterApiConfig.episodePage.url', '$_site/item/@episodeNumber');
         } else {
           await page.type('chapterRoads', '//nav');
@@ -193,25 +252,21 @@ void editorTests() {
   testWidgets('分隔格式修改三种分隔符，切回嵌套再切换时保留草稿', (tester) async {
     final page = _Editor(tester);
     await page.open();
-    await page.tap('分集');
+    await page.tap('选集');
     await page.tap('API');
-    await page.tap('delimited');
+    await page.tap('分隔');
     await page.type('chapterApiConfig.roadNamesPath', r'$.lines');
     await page.type('chapterApiConfig.roadEpisodesPath', r'$.items');
     await page.type('chapterApiConfig.roadSeparator', '||');
     await page.type('chapterApiConfig.episodeSeparator', ';');
     await page.type('chapterApiConfig.fieldSeparator', '=');
-    await page.tap('nested');
+    await page.tap('嵌套');
     expect(page.field('chapterApiConfig.roadSeparator'), findsNothing);
-    await page.tap('delimited');
+    await page.tap('分隔');
     await page.save();
     final saved = page.saves.single;
     expect(saved.chapterApiConfig.format, 'delimited');
-    final parsed = parseChaptersResponse(
-      saved,
-      '{"lines":"甲||乙","items":"1=/a;2=/b||3=/c"}',
-      Uri.parse(_site),
-    );
+    final parsed = parseChaptersResponse(saved, '{"lines":"甲||乙","items":"1=/a;2=/b||3=/c"}', Uri.parse(_site));
     expect(parsed.roads.map((road) => road.name), ['甲', '乙']);
     expect(parsed.roads.first.episodes.map((e) => e.url), ['$_site/a', '$_site/b']);
   });
@@ -222,7 +277,7 @@ void editorTests() {
     await page.type('name', '   ');
     await page.save();
     expect(page.saves, isEmpty);
-    expect(find.text('请填写规则名称'), findsOneWidget);
+    expect(find.text('填写规则名称'), findsOneWidget);
     expect(find.byType(AnimeRuleEditorPage), findsOneWidget);
   });
 
@@ -301,7 +356,9 @@ void editorTests() {
     final request = buildSearchRequest(page.saves.single, '合成夏日');
     expect(request.method, 'POST');
     expect(request.bodyType, 'json');
-    expect(request.body, {'list': ['合成夏日', false, 3]});
+    expect(request.body, {
+      'list': ['合成夏日', false, 3],
+    });
   });
 
   testWidgets('样本联测用未保存的搜索路径和分集路径，诊断不显示原始地址', (tester) async {
@@ -309,7 +366,7 @@ void editorTests() {
     await page.open();
     await page.tap('搜索');
     await page.type('searchList', '//main');
-    await page.tap('分集');
+    await page.tap('选集');
     await page.type('chapterRoads', '//nav');
     await page.samples(
       '<main><a href="/show/private">样本星海</a></main>',
@@ -325,22 +382,24 @@ void editorTests() {
 
   testWidgets('验证码样本展示人工验证且不执行或回显第三方脚本', (tester) async {
     final page = _Editor(tester);
-    await page.open(rule: AnimeKazumiRule.fromJson({
-      ..._rule.toJson(),
-      'antiCrawlerConfig': {
-        'enabled': true,
-        'captchaDetectType': 2,
-        'captchaDetectValue': '样本验证',
-        'captchaScript': 'disabledSample()',
-      },
-    }));
-    await page.tap('验证');
+    await page.open(
+      rule: AnimeKazumiRule.fromJson({
+        ..._rule.toJson(),
+        'antiCrawlerConfig': {
+          'enabled': true,
+          'captchaDetectType': 2,
+          'captchaDetectValue': '样本验证',
+          'captchaScript': 'disabledSample()',
+        },
+      }),
+    );
+    await page.tap('高级');
     expect(find.text('captchaScript 已按安全策略禁用'), findsOneWidget);
     expect(find.textContaining('disabledSample'), findsNothing);
     await page.samples('<p>样本验证</p><article><a href="/item">隐藏结果</a></article>');
     await page.tap('测试搜索');
     expect(find.textContaining('需要手动验证'), findsWidgets);
-    expect(find.text('测试分集'), findsNothing);
+    expect(find.text('测试选集'), findsNothing);
     expect(find.textContaining('disabledSample'), findsNothing);
     expect(page.saves, isEmpty);
   });
@@ -350,7 +409,7 @@ void editorTests() {
     await page.open();
     await page.tap('搜索');
     await page.tap('API');
-    await page.tap('分集');
+    await page.tap('选集');
     await page.tap('API');
     await page.samples(
       '{"data":[{"name":"合成银河","url":"7"}]}',
@@ -359,10 +418,10 @@ void editorTests() {
     await page.tap('测试搜索');
     expect(find.textContaining('合成银河'), findsWidgets);
     expect(find.textContaining('有效分集'), findsNothing);
-    await page.tap('测试分集');
+    await page.tap('测试选集');
     expect(find.textContaining('有效分集'), findsOneWidget);
     await page.type('keyword', '不同的合成词');
-    expect(find.text('测试分集'), findsNothing);
+    expect(find.text('测试选集'), findsNothing);
     expect(find.textContaining('有效分集'), findsNothing);
     expect(page.saves, isEmpty);
   });
@@ -394,22 +453,25 @@ void editorTests() {
   testWidgets('联网测试交给端口的临时规则已移除两端凭据头及验证脚本', (tester) async {
     final online = _Online();
     final page = _Editor(tester);
-    await page.open(workspace: online, rule: AnimeKazumiRule.fromJson({
-      ..._rule.toJson(),
-      'antiCrawlerConfig': {'captchaScript': 'disabledSample()'},
-      'searchApiConfig': {
-        'request': {
-          'url': '$_site/search',
-          'headers': {'Authorization': 'sample', 'Accept': 'application/json'},
+    await page.open(
+      workspace: online,
+      rule: AnimeKazumiRule.fromJson({
+        ..._rule.toJson(),
+        'antiCrawlerConfig': {'captchaScript': 'disabledSample()'},
+        'searchApiConfig': {
+          'request': {
+            'url': '$_site/search',
+            'headers': {'Authorization': 'sample', 'Accept': 'application/json'},
+          },
         },
-      },
-      'chapterApiConfig': {
-        'request': {
-          'url': '$_site/detail',
-          'headers': {'Cookie': 'sample'},
+        'chapterApiConfig': {
+          'request': {
+            'url': '$_site/detail',
+            'headers': {'Cookie': 'sample'},
+          },
         },
-      },
-    }));
+      }),
+    );
     await page.tap('测试');
     await page.type('keyword', '星空');
     await page.tap('测试搜索');
@@ -464,8 +526,161 @@ void editorTests() {
     expect(online.cancelled, isTrue);
     gate.complete(const AnimeRuleSearchResult([AnimeRuleSearchItem('迟到的结果', '42')], []));
     await tester.pumpAndSettle();
-    expect(find.text('测试分集'), findsNothing);
+    expect(find.text('测试选集'), findsNothing);
     expect(find.text('停止测试'), findsNothing);
     expect(online.chapters, isEmpty);
+  });
+
+  testWidgets('从扩展测试直达诊断台，五步默认不发请求，结果为空可返回修改字段', (tester) async {
+    final page = _Editor(tester);
+    await page.open(diagnostics: true, width: 320);
+    for (final stage in ['搜索请求', '解析结果', '选集请求', '解析线路', '取流']) {
+      expect(find.text(stage), findsOneWidget);
+    }
+    expect(find.text('联网'), findsNothing);
+    await page.type('keyword', '星空');
+    await page.type('searchSample', '<main>无条目</main>');
+    await page.tap('测试搜索');
+    await page.tap('检查 searchList');
+    expect(tester.widget<TextField>(page.field('searchList')).focusNode!.hasFocus, isTrue);
+    expect(page.saves, isEmpty);
+  });
+
+  testWidgets('诊断隐去含凭据的片名，复制不含名称、路径、查询、媒体地址', (tester) async {
+    final page = _Editor(tester);
+    final online = _WithResolver()..hitName = 'Cookie:session=secret';
+    await page.onlineResults(online);
+    expect(find.textContaining('Cookie'), findsNothing);
+    expect(find.textContaining('secret'), findsNothing);
+    expect(online.requests, isEmpty);
+    await page.tap('测试首集取流');
+    expect(online.requests, isEmpty);
+    await page.tap('取消');
+    expect(online.requests, isEmpty);
+    await page.tap('测试首集取流');
+    await page.tap('允许这次');
+    expect(find.text('停止测试'), findsNothing);
+    expect(online.requests.single.allowedHosts, {'anime.example.test'});
+    expect(find.textContaining('找到 1 个媒体地址'), findsOneWidget);
+    expect(find.textContaining('.mp4'), findsNothing);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    String? copied;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied = (call.arguments as Map<Object?, Object?>)['text'] as String;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    final copy = find.byTooltip('复制脱敏诊断');
+    await tester.ensureVisible(copy);
+    await tester.pump();
+    await tester.tap(copy);
+    await tester.pumpAndSettle();
+    expect(copied, contains('解析线路'));
+    expect(copied, contains('找到 1 个媒体地址'));
+    expect(copied, isNot(contains(RegExp('星空|Cookie|secret|example|/|token|[?]'))));
+  });
+
+  testWidgets('返回的播放页超出草稿来源时阻止取流，不能扩展授权范围', (tester) async {
+    final page = _Editor(tester);
+    final online = _WithResolver()..episode = 'https://other.example.test/player?token=secret';
+    await page.onlineResults(online);
+    await page.tap('测试首集取流');
+    expect(find.textContaining('播放地址不在规则声明的来源内'), findsOneWidget);
+    expect(find.textContaining('secret'), findsNothing);
+    expect(online.requests, isEmpty);
+  });
+
+  testWidgets('取流中切后台通知工作区，只撤回当前会话且不接受迟到结果', (tester) async {
+    final page = _Editor(tester);
+    final online = _WithResolver();
+    final gate = online.resolving = Completer<AnimeMediaResolveOutcome>();
+    await page.onlineResults(online);
+    await page.tap('测试首集取流');
+    await tester.tap(find.text('允许这次'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 550));
+    await tester.pump();
+    expect(online.requests, hasLength(1));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(online.stops, [online.requests.single.sessionId]);
+    gate.complete(const AnimeMediaResolveOutcome(status: AnimeMediaResolveStatus.error, elapsedMs: 3));
+    await tester.pumpAndSettle();
+    expect(find.text('已停止'), findsOneWidget);
+    expect(find.textContaining('未发现可用媒体地址'), findsNothing);
+  });
+
+  testWidgets('直链只辨识格式，样本不发请求也不调用隔离观察', (tester) async {
+    final online = _WithResolver();
+    final page = _Editor(tester);
+    await page.open(workspace: online);
+    await page.samples(
+      '<article><a href="/show">样本</a></article>',
+      chapters: '<section><a href="/play/main.m3u8?token=sample">第1集</a></section>',
+    );
+    await page.tap('联测首条');
+    await page.tap('检查首集入口');
+    expect(find.textContaining('HLS 直链，未试播'), findsOneWidget);
+    expect(online.searches, isEmpty);
+    expect(online.requests, isEmpty);
+  });
+
+  testWidgets('诊断定位 API 路径错误，不泄露原文且修正后可继续编辑', (tester) async {
+    final page = _Editor(tester);
+    await page.open(width: 320);
+    await page.tap('搜索');
+    await page.tap('API');
+    await page.type('searchApiConfig.listPath', 'broken.token.secret');
+    await page.samples('{"data":[]}');
+    await page.tap('测试搜索');
+    expect(find.textContaining('broken.token.secret'), findsNothing);
+    await page.tap('检查 listPath');
+    final field = tester.widget<TextField>(page.field('searchApiConfig.listPath'));
+    expect(field.focusNode!.hasFocus, isTrue);
+    await page.type('searchApiConfig.listPath', r'$.data[*]');
+    await page.save();
+    expect(page.saves.single.searchApiConfig.listPath, r'$.data[*]');
+  });
+
+  testWidgets('大字号横滑分段保留草稿，顶栏返回必须确认放弃', (tester) async {
+    final page = _Editor(tester);
+    await page.open(scale: 2);
+    await page.type('name', '合成名字');
+    await tester.dragFrom(const Offset(332, 370), const Offset(-286, 0));
+    await tester.pumpAndSettle();
+    expect(page.field('searchList'), findsOneWidget);
+    await page.tap('API');
+    await page.tap('选集');
+    await page.tap('API');
+    await page.tap('播放');
+    await page.tap('高级');
+    await page.tap('测试');
+    await page.tap('基本');
+    expect(find.text('合成名字'), findsOneWidget);
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    await page.tap('放弃修改');
+    expect(page.saves, isEmpty);
+    expect(find.byType(AnimeRuleEditorPage), findsNothing);
+  });
+
+  testWidgets('XPath 模式可修正 API 的隐藏请求头，不自动切换请求方式', (tester) async {
+    final page = _Editor(tester);
+    await page.open();
+    await page.tap('搜索');
+    await page.tap('API');
+    const field = 'searchApiConfig.request.headers';
+    await page.type(field, '{');
+    await page.tap('XPath');
+    await page.save();
+    expect(find.text('修正未启用的字段'), findsOneWidget);
+    expect(tester.widget<TextField>(page.field(field)).obscureText, isTrue);
+    await page.type(field, '{"Accept":"application/json"}');
+    await page.save();
+    expect(page.saves.single.searchMode, 'xpath');
+    expect(page.saves.single.searchApiConfig.request.headers, {'Accept': 'application/json'});
   });
 }

@@ -144,6 +144,8 @@ class _PlayingRoom {
   }
 }
 
+void main() => registerSyncplayTests();
+
 void registerSyncplayTests() {
   group('播放页一起看', () {
     late _PlayingRoom fixture;

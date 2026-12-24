@@ -1,23 +1,27 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:image_picker/image_picker.dart';
 
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/gateway/anime/anime_bangumi_client.dart';
 import 'package:superxd/gateway/anime/anime_trace_moe_client.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_image_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_image_search_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_search_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 import 'anime_ui_search.dart' show awaitAnimeSearchResult, searchBangumiPage;
@@ -26,8 +30,35 @@ import 'text_fit_support.dart';
 
 const _url = 'https://images.example.org/query.jpg';
 
-class _Images extends FakeAnimeWorkspace implements AnimeImagePort, AnimeBrowsePort {
+class _ClipEngine extends Fake with CinemaEngineExtras implements CinemaEngine {
+  final actions = <String>[];
+  late String path;
+  @override
+  Future<void> setVolume(double volume) async => actions.add('音量$volume');
+  @override
+  Future<void> openLocal(String file, {Duration start = Duration.zero}) async {
+    path = file;
+    actions.add('打开');
+  }
+
+  @override
+  Widget view({required BoxFit fit, double? ratio}) => const Text('合成片段画面');
+  @override
+  Future<void> dispose() async => actions.add('释放');
+  @override
+  CinemaEngineCapabilities get capabilities => const CinemaEngineCapabilities(local: true);
+}
+
+class _Images extends FakeAnimeWorkspace implements AnimeImagePort, AnimeBrowsePort, AnimeDetailPort {
+  @override
+  bool get autoBrowseAllowed => true;
+
+  @override
+  bool browseAllowed = true;
+
   final urls = <String>[];
+  final fetched = <http.Request>[];
+  List<AnimeSubject> subjects = const [];
   final uploaded = <Uint8List>[];
   final searches = <String>[];
   final actions = <String>[];
@@ -49,7 +80,7 @@ class _Images extends FakeAnimeWorkspace implements AnimeImagePort, AnimeBrowseP
     Future<void>? cancel,
   }) async {
     searches.add(query);
-    return AnimeSubjectsPage(items: const <AnimeSubject>[], nextOffset: 0, hasMore: false);
+    return AnimeSubjectsPage(items: subjects, nextOffset: 0, hasMore: false);
   }
 
   @override
@@ -57,7 +88,7 @@ class _Images extends FakeAnimeWorkspace implements AnimeImagePort, AnimeBrowseP
     cancellation = cancel;
     actions.add('识别');
     uploaded.add(bytes);
-    return matches;
+    return pending?.future ?? matches;
   }
 
   @override
@@ -93,39 +124,91 @@ class _ImageClients extends _Images {
     int offset = 0,
     AnimeBangumiSearchQuery? structured,
     Future<void>? cancel,
-  }) =>
-      searchBangumiPage(bangumi, structured ?? AnimeBangumiSearchQuery.parse(query), offset);
+  }) => searchBangumiPage(bangumi, structured ?? AnimeBangumiSearchQuery.parse(query), offset);
 }
 
-Future<_Images> _open(WidgetTester tester, {ToolboxImagePick? pickImage}) async {
+final _png = base64Decode(
+  'iVBORw0KGgoAAAANSUhEUgAAAAoAAAAICAIAAABPmPnhAAAADElEQVR4nGNgGJkAAAD4AAHEmkfOAAAAAElFTkSuQmCC',
+);
+
+CampusHttp _client(_Images workspace, [Future<http.Response> Function(http.Request)? load]) {
+  final client = CampusHttp(
+    'AnimeImage',
+    client: MockClient((request) async {
+      workspace.fetched.add(request);
+      return load == null ? http.Response.bytes(_png, 200) : await load(request);
+    }),
+  );
+  addTearDown(client.close);
+  return client;
+}
+
+Future<_Images> _open(
+  WidgetTester tester, {
+  ToolboxImagePick? pickImage,
+  Future<http.Response> Function(http.Request)? load,
+  void Function(BuildContext, AnimeSubject)? onOpen,
+  double width = 360,
+}) async {
   final workspace = _Images();
   final service = AnimeService(workspace: workspace, pickImage: pickImage);
   addTearDown(service.dispose);
-  await animePump(tester, AnimeImageSearchPage(service: service, onOpen: (_, _) {}));
+  await animePump(
+    tester,
+    AnimeImageSearchPage(service: service, previewClient: _client(workspace, load), onOpen: onOpen ?? (_, _) {}),
+    width: width,
+  );
   return workspace;
 }
 
-Future<void> _submit(WidgetTester tester, [String url = _url]) async {
+Future<void> _preview(WidgetTester tester, [String url = _url]) async {
+  if (find.byType(TextField).evaluate().isEmpty) {
+    await tester.tap(find.text('用图片链接'));
+    await tester.pumpAndSettle();
+  }
   await tester.enterText(find.byType(TextField), url);
-  await tester.tap(find.text('识别链接'));
+  await tester.ensureVisible(find.text('预览图片'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('预览图片'));
   await tester.pump();
+}
+
+Future<void> _send(WidgetTester tester) async {
+  await tester.ensureVisible(find.text('开始识别'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('开始识别'));
+  await tester.pump();
+}
+
+Future<void> _submit(WidgetTester tester, [String url = _url]) async {
+  await _preview(tester, url);
+  await awaitAnimeSearchResult(tester, '开始识别');
+  await _send(tester);
 }
 
 void main() => imageTests();
 
 void imageTests() {
   testWidgets('窄屏键盘未收起时图搜主动露出第一条匹配，并向读屏报告结果', (tester) async {
-    final images = await _open(tester, pickImage: ({required source, required maxSide, required quality}) async => null);
+    final images = await _open(
+      tester,
+      pickImage: ({required source, required maxSide, required quality}) async => null,
+    );
     images.matches = [
       // 保留 16:9 预览占位模拟首卡高于键盘上方空间，测试不发图像请求。
       AnimeImageMatch(title: '晚风合成', similarity: .95, episodes: [1], from: 100, image: Uri()),
       const AnimeImageMatch(title: '合成灯塔', similarity: .84),
     ];
+    await tester.tap(find.text('用图片链接'));
+    await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), _url);
     tester.view.viewInsets = const FakeViewPadding(bottom: 440);
     addTearDown(tester.view.resetViewInsets);
     await tester.pumpAndSettle();
-    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await awaitAnimeSearchResult(tester, '开始识别');
+    expect(images.urls, isEmpty);
+    await _send(tester);
     await tester.pumpAndSettle();
     expect(images.urls, [_url]);
     expect(find.text('晚风合成').hitTestable(), findsOneWidget);
@@ -135,13 +218,17 @@ void imageTests() {
   });
 
   testWidgets('窄屏键盘展开时图搜错误及空结果在视口内可读', (tester) async {
-    await _open(tester, pickImage: ({required source, required maxSide, required quality}) async => null);
+    await _open(tester);
     tester.view.viewInsets = const FakeViewPadding(bottom: 440);
     addTearDown(tester.view.resetViewInsets);
-    for (final (url, message) in [('http://localhost/image', '请输入公网 HTTPS 图片链接'), (_url, '暂无匹配，换张画面试试')]) {
+    for (final (url, message) in [('http://localhost/image', '输入公网 HTTPS 图片链接'), (_url, '没认出来')]) {
       await tester.enterText(find.byType(TextField), url);
       await tester.pumpAndSettle();
-      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      if (url == _url) {
+        await awaitAnimeSearchResult(tester, '开始识别');
+        await _send(tester);
+      }
       await tester.pumpAndSettle();
       expect(find.text(message).hitTestable(), findsOneWidget);
       expect(tester.getSemantics(find.bySemanticsLabel(message)), isSemantics(isLiveRegion: true));
@@ -157,7 +244,10 @@ void imageTests() {
           ? {
               'result': [
                 {
-                  'anilist': {'id': 101, 'title': {'chinese': '合成夜航 id:1', 'native': '合成原名'}},
+                  'anilist': {
+                    'id': 101,
+                    'title': {'chinese': '合成夜航 id:1', 'native': '合成原名'},
+                  },
                   'episode': 3,
                   'from': 102.1,
                   'to': 109.2,
@@ -176,13 +266,29 @@ void imageTests() {
     final bangumi = AnimeBangumiClient(client: client);
     addTearDown(trace.close);
     addTearDown(bangumi.close);
-    final service = AnimeService(workspace: _ImageClients(trace, bangumi));
+    final workspace = _ImageClients(trace, bangumi);
+    final service = AnimeService(workspace: workspace);
     addTearDown(service.dispose);
     AnimeSubject? opened;
-    await animePump(tester, AnimeImageSearchPage(service: service, onOpen: (_, subject) => opened = subject));
+    await animePump(
+      tester,
+      AnimeImageSearchPage(
+        service: service,
+        onOpen: (_, subject) => opened = subject,
+        previewClient: _client(workspace),
+      ),
+    );
     const url = '$_url?frame=15&size=small';
-    await _submit(tester, url);
-    await awaitAnimeSearchResult(tester, '合成夜航 id:1');
+    await _preview(tester, url);
+    await awaitAnimeSearchResult(tester, '开始识别');
+    expect(requests, isEmpty);
+    expect(workspace.fetched.single.url.toString(), url);
+    expect(workspace.fetched.single.method, 'GET');
+    await _send(tester);
+    await awaitAnimeSearchResult(tester, '可能不准的 1 个结果');
+    expect(find.text('合成夜航 id:1'), findsNothing);
+    await tester.tap(find.text('可能不准的 1 个结果'));
+    await tester.pumpAndSettle();
     final traceRequest = requests.single;
     expect(traceRequest.method, 'POST');
     expect(traceRequest.url.origin, 'https://api.trace.moe');
@@ -190,7 +296,6 @@ void imageTests() {
     expect(traceRequest.url.queryParameters, {'anilistInfo': '2', 'url': url});
     expect(traceRequest.bodyBytes, isEmpty);
     expect(findDotted('第 3 集 · 01:42–01:49'), findsOneWidget);
-    expect(find.text('低置信度'), findsOneWidget);
     await tester.tap(find.text('合成夜航 id:1'));
     await awaitAnimeSearchResult(tester, '合成夜航 第二季');
     expect(requests, hasLength(2));
@@ -213,12 +318,16 @@ void imageTests() {
     await _submit(tester, ' $_url ');
     await tester.pumpAndSettle();
     expect(images.urls, [_url]);
+    expect(find.text('合成风铃'), findsOneWidget);
+    expect(find.text('相似度 87.0%'), findsOneWidget);
+    expect(find.text('远山夜雨'), findsNothing);
+    await tester.tap(find.text('可能不准的 1 个结果'));
+    await tester.pumpAndSettle();
     expect(tester.getTopLeft(find.text('合成风铃')).dy, lessThan(tester.getTopLeft(find.text('远山夜雨')).dy));
     expect(find.text('相似度 86.9%'), findsOneWidget);
-    expect(find.text('低置信度'), findsOneWidget);
     expect(findDotted('第 1、2 集 · 01:30–01:34'), findsOneWidget);
     expect(findDotted('第 8 集 · 1:01:29'), findsOneWidget);
-    await tester.ensureVisible(find.text('低置信度'));
+    await tester.ensureVisible(find.text('相似度 86.9%'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(scanTexts(tester).where((issue) => issue.kind.contains('clip')), isEmpty);
@@ -240,15 +349,16 @@ void imageTests() {
   testWidgets('图搜拦截本机和非 HTTPS 链接，重新输入公网地址后可识别', (tester) async {
     final images = await _open(tester);
     for (final url in ['https://127.0.0.1/a.jpg', 'http://images.example.org/a.jpg', 'https://private.local/a.jpg']) {
-      await _submit(tester, url);
+      await _preview(tester, url);
       await tester.pumpAndSettle();
-      expect(find.text('请输入公网 HTTPS 图片链接'), findsOneWidget);
+      expect(find.text('输入公网 HTTPS 图片链接'), findsOneWidget);
     }
     expect(images.urls, isEmpty);
+    expect(images.fetched, isEmpty);
     await _submit(tester);
     await tester.pumpAndSettle();
     expect(images.urls, [_url]);
-    expect(find.text('暂无匹配，换张画面试试'), findsOneWidget);
+    expect(find.text('没认出来'), findsOneWidget);
   });
 
   testWidgets('图搜识别时锁住重复提交，页面退出后迟到结果不再更新', (tester) async {
@@ -256,7 +366,7 @@ void imageTests() {
     final pending = images.pending = Completer<List<AnimeImageMatch>>();
     await _submit(tester);
     expect(find.byType(CampusProgressRing), findsOneWidget);
-    expect(tester.widget<TextField>(find.byType(TextField)).enabled, isFalse);
+    expect(find.text('取消'), findsOneWidget);
     await tester.tap(find.text('识别中'));
     await tester.pump();
     expect(images.urls, [_url]);
@@ -272,12 +382,14 @@ void imageTests() {
     final old = images.pending = Completer<List<AnimeImageMatch>>();
     await _submit(tester);
     final cancelled = images.cancellation!;
-    await tester.tap(find.text('取消识别'));
+    await tester.tap(find.text('取消'));
     await tester.pump();
     await cancelled;
     images.pending = null;
     images.matches = const [AnimeImageMatch(title: '合成新图', similarity: .95)];
-    await _submit(tester);
+    expect(find.bySemanticsLabel('截图预览'), findsOneWidget);
+    await _send(tester);
+    expect(images.fetched, hasLength(1));
     await tester.pumpAndSettle();
     old.completeError(StateError('已撤销'));
     await tester.pumpAndSettle();
@@ -292,9 +404,14 @@ void imageTests() {
     addTearDown(service.dispose);
     await animePump(tester, const Scaffold());
     final navigator = tester.state<NavigatorState>(find.byType(Navigator));
-    unawaited(navigator.push(CampusPageRoute<void>(
-      builder: (_) => AnimeImageSearchPage(service: service, onOpen: (_, _) {}),
-    )));
+    final preview = _client(images);
+    unawaited(
+      navigator.push(
+        CampusPageRoute<void>(
+          builder: (_) => AnimeImageSearchPage(service: service, onOpen: (_, _) {}, previewClient: preview),
+        ),
+      ),
+    );
     await tester.pumpAndSettle();
     final slow = images.pending = Completer<List<AnimeImageMatch>>();
     await _submit(tester);
@@ -311,16 +428,18 @@ void imageTests() {
 
   testWidgets('图搜从系统相册取图，选择前披露压缩脱敏，取消不上传', (tester) async {
     var selected = false;
-    final images = await _open(tester, pickImage: ({required source, required maxSide, required quality}) async {
-      expect(source, ImageSource.gallery);
-      expect(maxSide, 1280);
-      selected = true;
-      return null;
-    });
+    final images = await _open(
+      tester,
+      pickImage: ({required source, required maxSide, required quality}) async {
+        expect(source, ImageSource.gallery);
+        expect(maxSide, 1280);
+        selected = true;
+        return null;
+      },
+    );
     expect(find.textContaining('移除定位'), findsOneWidget);
     expect(find.textContaining('JPEG'), findsOneWidget);
-    expect(find.textContaining('私密链接'), findsOneWidget);
-    await tester.tap(find.text('从相册选图'));
+    await tester.tap(find.text('从相册选'));
     await tester.pumpAndSettle();
     expect(selected, isTrue);
     expect(images.uploaded, isEmpty);
@@ -328,15 +447,153 @@ void imageTests() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('图搜先归还相册临时副本，再把图片交给图搜端口', (tester) async {
+  testWidgets('T11 相册预览先归还临时副本，确认前没有上传或预览网络请求', (tester) async {
     late final _Images images;
-    images = await _open(tester, pickImage: ({required source, required maxSide, required quality}) async {
-      return (path: 'assets/app_icon.webp', discard: () async { images.actions.add('归还'); });
-    });
-    await tester.tap(find.text('从相册选图'));
-    await awaitAnimeSearchResult(tester, '暂无匹配，换张画面试试');
+    images = await _open(
+      tester,
+      pickImage: ({required source, required maxSide, required quality}) async {
+        return (
+          path: 'assets/app_icon.webp',
+          discard: () async {
+            images.actions.add('归还');
+          },
+        );
+      },
+    );
+    await tester.tap(find.text('从相册选'));
+    await awaitAnimeSearchResult(tester, '开始识别');
+    await tester.pump(const Duration(seconds: 3));
+    expect(images.actions, ['归还']);
+    expect(images.fetched, isEmpty);
+    expect(images.urls, isEmpty);
+    expect(images.uploaded, isEmpty);
+    expect(find.textContaining('trace.moe'), findsOneWidget);
+    expect(find.textContaining('KB'), findsOneWidget);
+    await _send(tester);
+    await tester.pumpAndSettle();
     expect(images.actions, ['归还', '识别']);
     expect(images.uploaded.single, isNotEmpty);
-    expect(find.text('暂无匹配，换张画面试试'), findsOneWidget);
+    expect(find.text('没认出来'), findsOneWidget);
+  });
+
+  testWidgets('T11 链接预览拒绝跳转到内网，识别端没有收到链接', (tester) async {
+    final images = await _open(
+      tester,
+      load: (_) async => http.Response('', 302, headers: {'location': 'https://10.0.0.1/a.png'}, isRedirect: true),
+    );
+    await _preview(tester);
+    await awaitAnimeSearchResult(tester, '输入公网 HTTPS 图片链接');
+    expect(images.fetched.single.url, Uri.parse(_url));
+    expect(images.urls, isEmpty);
+    expect(images.uploaded, isEmpty);
+    expect(find.text('开始识别'), findsNothing);
+  });
+
+  testWidgets('T11 拍照后直接换图，从未提交识别并释放截图', (tester) async {
+    var discarded = 0;
+    final images = await _open(
+      tester,
+      width: 320,
+      pickImage: ({required source, required maxSide, required quality}) async {
+        expect(source, ImageSource.camera);
+        return (
+          path: 'assets/app_icon.webp',
+          discard: () async {
+            discarded++;
+          },
+        );
+      },
+    );
+    await tester.tap(find.text('拍照'));
+    await awaitAnimeSearchResult(tester, '开始识别');
+    expect(discarded, 1);
+    expect(find.bySemanticsLabel('截图预览'), findsOneWidget);
+    expect(scanTexts(tester).where((issue) => issue.kind.contains('clip')), isEmpty);
+    await tester.tap(find.text('换一张'));
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel('截图预览'), findsNothing);
+    expect(images.uploaded, isEmpty);
+    expect(images.urls, isEmpty);
+    expect(images.fetched, isEmpty);
+  });
+
+  testWidgets('识别限流保留截图且倒计时结束不会自动重试', (tester) async {
+    final images = await _open(tester);
+    final pending = images.pending = Completer<List<AnimeImageMatch>>();
+    await _submit(tester);
+    pending.completeError(const AnimeCatalogFailure(AnimeGatewayError.rateLimited, retryAfter: Duration(seconds: 3)));
+    await tester.pumpAndSettle();
+    expect(find.text('3 秒后重试'), findsOneWidget);
+    expect(find.bySemanticsLabel('截图预览'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 4));
+    expect(images.urls, [_url]);
+    expect(find.text('开始识别'), findsOneWidget);
+  });
+
+  testWidgets('详情按字面片名唯一匹配 Bangumi，绝不套用 AniList 编号', (tester) async {
+    AnimeSubject? opened;
+    final images = await _open(tester, onOpen: (_, subject) => opened = subject);
+    const title = '合成夜航 id:1';
+    images.matches = const [AnimeImageMatch(title: title, similarity: .99, anilistId: 1)];
+    images.subjects = [AnimeSubject(subjectId: 'bgm:202', bangumiId: 202, title: title, updatedAt: DateTime.utc(2026))];
+    await _submit(tester);
+    await tester.pumpAndSettle();
+    expect(find.text('预览片段'), findsNothing);
+    await tester.tap(find.text('详情'));
+    await tester.pumpAndSettle();
+    expect(images.searches.single, title);
+    expect(opened?.bangumiId, 202);
+  });
+
+  testWidgets('片段只在点按后加载，静音后播放，关闭后释放引擎与临时副本', (tester) async {
+    const paths = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(paths, (_) async => Directory.systemTemp.path);
+    addTearDown(() => messenger.setMockMethodCallHandler(paths, null));
+    final engine = _ClipEngine();
+    debugCinemaEngineFactory = (_) => engine;
+    addTearDown(() => debugCinemaEngineFactory = null);
+    final clip = Uri.parse('https://cdn.example.org/video.mp4');
+    final images = await _open(
+      tester,
+      width: 320,
+      load: (request) async =>
+          http.Response.bytes(request.url == clip ? [0, 0, 0, 12, ...ascii.encode('ftypisom')] : _png, 200),
+    );
+    images.matches = [AnimeImageMatch(title: '演示番剧', similarity: 1, videoUrl: clip)];
+    await _submit(tester);
+    await tester.pumpAndSettle();
+    expect(images.fetched.single.url, Uri.parse(_url));
+    expect(engine.actions, isEmpty);
+    await tester.tap(find.text('预览片段'));
+    await awaitAnimeSearchResult(tester, '合成片段画面');
+    expect(images.fetched.last.url, clip);
+    expect(engine.actions, ['音量0.0', '打开']);
+    expect(File(engine.path).existsSync(), isTrue);
+    await tester.tap(find.byTooltip('关闭预览'));
+    await tester.pumpAndSettle();
+    for (var i = 0; i < 100 && File(engine.path).existsSync(); i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 8)));
+      await tester.pump();
+    }
+    expect(File(engine.path).existsSync(), isFalse);
+    expect(engine.actions.last, '释放');
+    expect(find.text('合成片段画面'), findsNothing);
+  });
+
+  testWidgets('取图途中撤回浏览权限，响应不进入预览也不会跟随跳转', (tester) async {
+    late final _Images images;
+    images = await _open(
+      tester,
+      load: (_) async {
+        images.browseAllowed = false;
+        return http.Response('', 302, headers: {'location': '/second.png'}, isRedirect: true);
+      },
+    );
+    await _preview(tester);
+    await awaitAnimeSearchResult(tester, '仅本机模式未联网');
+    expect(images.fetched.single.url, Uri.parse(_url));
+    expect(find.text('开始识别'), findsNothing);
+    expect(images.urls, isEmpty);
   });
 }

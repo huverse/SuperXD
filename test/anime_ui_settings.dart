@@ -3,17 +3,25 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:superxd/domain/anime_maintenance_models.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
+import 'package:superxd/theme/campus_search_field.dart';
+import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_settings_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_settings_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_settings_shield.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_port.dart';
 
 import 'anime_ui_settings_shield.dart' show shieldTests;
+import 'anime_ui_support.dart';
+import 'form_layout_support.dart';
 import 'text_fit_support.dart';
 
 class _Store extends Fake implements AnimeGatewayPort, CinemaModePrefStore, AnimeDefaultsPort {
@@ -38,8 +46,17 @@ class _Store extends Fake implements AnimeGatewayPort, CinemaModePrefStore, Anim
   Completer<void>? pending;
   bool reject = false;
   int writes = 0;
-  int clears = 0;
+  int clears = 0, historyClears = 0, searchClears = 0;
   AnimeFollowSort? sorted;
+
+  @override
+  Future<void> clearHistory() async => historyClears++;
+
+  @override
+  Future<void> clearSearchHistory() async => searchClears++;
+
+  @override
+  Future<AnimeWorkspaceStats> stats() async => const AnimeWorkspaceStats();
 
   @override
   Future<void> saveStartupMode(CinemaStartupMode mode) async => startup = mode;
@@ -75,6 +92,49 @@ class _Store extends Fake implements AnimeGatewayPort, CinemaModePrefStore, Anim
   Future<void> close() async {}
 }
 
+class _ClearingStore extends _Store {
+  final clearing = Completer<void>();
+  bool inProgress = false;
+  int reads = 0;
+
+  @override
+  bool get danDanConfigured {
+    reads++;
+    if (inProgress) throw StateError('清除中不能访问引擎');
+    return true;
+  }
+
+  @override
+  Future<void> clearAll() async {
+    inProgress = true;
+    await clearing.future;
+    await super.clearAll();
+    inProgress = false;
+  }
+}
+
+class _AutoTracker extends Fake implements AnimeAutoTrackingPort {
+  @override
+  bool autoPushEnabled = false;
+  String? owner;
+
+  @override
+  Future<AnimeTrackingAccount?> trackingAccount() async => (
+    nickname: '测试账号',
+    username: 'test-account',
+    pkce: false,
+    linkedFromShared: false,
+    needsReauth: false,
+    pending: null,
+  );
+
+  @override
+  Future<void> setAutoPush(bool enabled, {required String username}) async {
+    owner = username;
+    autoPushEnabled = enabled;
+  }
+}
+
 class _CoverService extends AnimeService {
   _CoverService({required super.workspace});
   int clears = 0;
@@ -94,21 +154,23 @@ Future<_Store> _open(WidgetTester tester, {bool dark = false}) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(360, 720);
   addTearDown(tester.view.reset);
-  await tester.pumpWidget(MaterialApp(
-    theme: campusTheme(palette: dark ? CampusPalette.darkValues.last : CampusPalette.values.first),
-    builder: (context, child) => MediaQuery(
-      data: MediaQuery.of(context).copyWith(textScaler: const TextScaler.linear(1.3)),
-      child: child!,
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: campusTheme(palette: dark ? CampusPalette.darkValues.last : CampusPalette.values.first),
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(textScaler: const TextScaler.linear(1.3)),
+        child: child!,
+      ),
+      home: AnimeSettingsPage(service: store.service),
     ),
-    home: AnimeSettingsPage(service: store.service),
-  ));
+  );
   await tester.pumpAndSettle();
   return store;
 }
 
 Future<void> _select(WidgetTester tester, String label, [String? option]) async {
   final field = find.text(label);
-  await tester.scrollUntilVisible(field, 180, scrollable: find.byType(Scrollable).first);
+  await tester.ensureVisible(field);
   await tester.pumpAndSettle();
   await tester.tap(field);
   await tester.pumpAndSettle();
@@ -123,7 +185,16 @@ Future<void> _select(WidgetTester tester, String label, [String? option]) async 
   expect(scanTexts(tester).where((issue) => issue.kind.startsWith('clip-') || issue.kind == 'parent-clip'), isEmpty);
 }
 
-void _settingsTest(String name, Future<void> Function(WidgetTester tester, _Store store) exercise, {bool dark = false}) {
+Future<void> _back(WidgetTester tester) async {
+  await tester.binding.handlePopRoute();
+  await tester.pumpAndSettle();
+}
+
+void _settingsTest(
+  String name,
+  Future<void> Function(WidgetTester tester, _Store store) exercise, {
+  bool dark = false,
+}) {
   testWidgets(name, (tester) async {
     final store = await _open(tester, dark: dark);
     try {
@@ -141,7 +212,220 @@ void main() => settingsTests();
 void settingsTests() {
   shieldTests();
 
+  testWidgets('T18 端口缺失时目录和搜索均不展示无法生效的开关', (tester) async {
+    final service = AnimeService(workspace: FakeAnimeWorkspace());
+    try {
+      await animePump(tester, AnimeSettingsPage(service: service));
+      expect(find.byType(CampusSearchField), findsOneWidget);
+      expect(find.text('账号与同步'), findsNothing);
+      expect(find.text('追番提醒'), findsNothing);
+      expect(find.text('番源与网络'), findsNothing);
+      for (final missing in ['自动连播', '字幕字号', '公共目录镜像', '硬件解码', '后台播放', '画中画', '同时下载']) {
+        await tester.enterText(find.byType(TextField), missing);
+        await tester.pumpAndSettle();
+        expect(find.text('没有匹配的设置'), findsOneWidget, reason: missing);
+      }
+      await tester.tap(find.byTooltip('清空搜索'));
+      await tester.pumpAndSettle();
+      await _select(tester, '播放器与手势');
+      expect(find.text('跳过片头片尾'), findsOneWidget);
+      expect(find.text('默认倍速'), findsNothing);
+      expect(find.text('未接入'), findsNothing);
+      expect(find.byType(CampusSwitchTile), findsNothing);
+      await _back(tester);
+      await _select(tester, '画面与解码');
+      expect(find.byType(CampusSwitchTile), findsNothing);
+      expect(find.text('未接入'), findsNothing);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await service.close();
+    }
+  });
+
+  _settingsTest('按别名命中深处设置，滚到该行并高亮 1.2 秒，返回保留搜索词', (tester, store) async {
+    await tester.enterText(find.byType(TextField), '去重');
+    await tester.pumpAndSettle();
+    expect(find.text('合并重复弹幕'), findsOneWidget);
+    await tester.tap(find.text('合并重复弹幕'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    final target = find.byKey(const ValueKey('setting-deduplication'));
+    final highlighted = find.descendant(of: target, matching: find.byType(Ink)).first;
+    expect(tester.widget<Ink>(highlighted).decoration, isNotNull);
+    expect(find.text('合并重复弹幕').hitTestable(), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 599));
+    expect(tester.widget<Ink>(highlighted).decoration, isNotNull);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(tester.widget<Ink>(highlighted).decoration, isNull);
+    await _select(tester, '合并重复弹幕');
+    expect(store.currentDefault(AnimeDefault.deduplication), isTrue);
+    await _back(tester);
+    expect(tester.widget<CampusSearchField>(find.byType(CampusSearchField)).controller.text, '去重');
+    await tester.enterText(find.byType(TextField), '浏览与追番');
+    await tester.pumpAndSettle();
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    expect(find.text('追番布局'), findsOneWidget);
+  });
+
+  testWidgets('840dp 左目录右详情，九区直达，完播同步按刚读取的授权写入', (tester) async {
+    final store = _Store();
+    final tracker = _AutoTracker();
+    final service = AnimeService(
+      workspace: store,
+      bindUi: (_) => AnimeUiPorts(
+        defaults: store,
+        tracking: tracker,
+        maintenance: AnimeMaintenancePort(load: () async => const AnimeMaintenancePreferences(), save: (_) async {}),
+      ),
+    );
+    try {
+      await animePump(
+        tester,
+        AnimeSettingsPage(service: service, initialSection: AnimeSettingsSection.sync),
+        width: 840,
+      );
+      expect(find.byType(VerticalDivider), findsOneWidget);
+      final menu = find.descendant(of: find.byType(ListView), matching: find.byType(CampusSettingRow));
+      expect(menu, findsNWidgets(9));
+      expect(tester.getCenter(menu.first).dx, lessThan(tester.getCenter(find.text('看完自动同步')).dx));
+      await _select(tester, '看完自动同步');
+      expect(tracker.autoPushEnabled, isTrue);
+      expect(tracker.owner, 'test-account');
+      await _select(tester, '浏览与追番');
+      expect(find.byType(CampusSearchField), findsOneWidget);
+      await _select(tester, '纯封面');
+      expect(store.saved.followLayout, AnimeFollowLayout.cover);
+      await _select(tester, '推荐海报密度', '宽松');
+      expect(service.discoverDensity, AnimePosterDensity.comfortable);
+      await tester.enterText(find.byType(TextField), '每集并发');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('setting-hit-segmentConcurrency')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('setting-segmentConcurrency')), findsOneWidget);
+      expect(find.text('离线配额'), findsOneWidget);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await service.close();
+    }
+  });
+
+  testWidgets('直达配额不读追番提醒，清除前的慢读取不覆盖重绑后的摘要', (tester) async {
+    final store = _Store();
+    final delayed = Completer<AnimeMaintenancePreferences>();
+    var reads = 0;
+    // 清库后仍可复用同一组端口，只有工作区代次会变化。
+    final ports = AnimeUiPorts(
+      defaults: store,
+      maintenance: AnimeMaintenancePort(
+        load: () async => ++reads == 1 ? delayed.future : const AnimeMaintenancePreferences(),
+        save: (_) async {},
+      ),
+    );
+    final service = AnimeService(workspace: store, bindUi: (_) => ports);
+    try {
+      await animePump(tester, AnimeSettingsPage(service: service, initialSection: AnimeSettingsSection.downloads));
+      expect(find.text('离线配额'), findsOneWidget);
+      expect(reads, 0);
+      await animePump(tester, AnimeSettingsPage(service: service));
+      expect(reads, 1);
+      expect(await service.clearAll(), isTrue);
+      await tester.pumpAndSettle();
+      expect(reads, 2);
+      delayed.complete(const AnimeMaintenancePreferences(enabled: true, intervalHours: 24));
+      await tester.pumpAndSettle();
+      expect(find.text('已关闭'), findsOneWidget);
+      expect(find.text('每 24 小时'), findsNothing);
+      await _select(tester, '追番提醒');
+      expect(find.text('每 12 小时'), findsOneWidget);
+    } finally {
+      if (!delayed.isCompleted) delayed.complete(const AnimeMaintenancePreferences());
+      await tester.pumpWidget(const SizedBox.shrink());
+      await service.close();
+    }
+  });
+
+  testWidgets('清库中首次搜索弹幕能力不访问旧引擎，重绑后显示最新来源', (tester) async {
+    final store = _ClearingStore();
+    try {
+      await animePump(tester, AnimeSettingsPage(service: store.service));
+      final clearing = store.service.clearAll();
+      await tester.pump();
+      expect(store.inProgress, isTrue);
+      await tester.enterText(find.byType(TextField), '弹弹');
+      await tester.pump();
+      expect(store.reads, 0);
+      expect(find.text('弹弹play'), findsNothing);
+      store.clearing.complete();
+      expect(await clearing, isTrue);
+      await tester.pumpAndSettle();
+      expect(store.reads, 1);
+      expect(find.text('弹弹play'), findsOneWidget);
+    } finally {
+      if (!store.clearing.isCompleted) store.clearing.complete();
+      await tester.pumpWidget(const SizedBox.shrink());
+      await store.service.close();
+    }
+  });
+
+  _settingsTest('弹幕滑杆覆盖播放器所有档位，非精确值就近显示且不改写', (tester, store) async {
+    await store.service.updateSettings(
+      (s) => s.copyWith(danmakuOpacity: .85, danmakuFontSize: 21, danmakuSpeed: 2.25, danmakuArea: .625),
+    );
+    await _select(tester, '弹幕与字幕');
+    double position(String label) =>
+        tester.widget<CampusSlider>(find.byWidgetPredicate((w) => w is CampusSlider && w.label == label)).value;
+    expect(position('不透明度'), 15 / 18);
+    expect(position('弹幕字号'), 7 / 34);
+    expect(position('滚动速度'), 7 / 14);
+    expect(position('显示区域'), 4 / 7);
+    await store.service.updateSettings(
+      (s) => s.copyWith(danmakuOpacity: .851, danmakuFontSize: 21.01, danmakuSpeed: 3.75, danmakuArea: .626),
+    );
+    await tester.pumpAndSettle();
+    expect(position('不透明度'), 15 / 18);
+    expect(position('弹幕字号'), 7 / 34);
+    expect(position('滚动速度'), 13 / 14);
+    expect(position('显示区域'), 4 / 7);
+    expect(store.writes, 2);
+    expect(store.saved.danmakuOpacity, .851);
+  });
+
+  _settingsTest('滑杆拖动只预览，松手保存一次，失败回到已提交档位', (tester, store) async {
+    await _select(tester, '弹幕与字幕');
+    final slider = find.byType(CampusSlider).first;
+    final gesture = await tester.startGesture(tester.getCenter(slider));
+    await gesture.moveBy(const Offset(-100, 0));
+    await tester.pump();
+    expect(store.writes, 0);
+    expect(find.text('80%'), findsNothing);
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(store.writes, 1);
+    final saved = store.saved.danmakuOpacity;
+    expect(saved, lessThan(.8));
+    store.reject = true;
+    await tester.tapAt(tester.getCenter(slider) + const Offset(100, 0));
+    await tester.pumpAndSettle();
+    expect(store.writes, 2);
+    expect(store.saved.danmakuOpacity, saved);
+    expect(find.text('${(saved * 100).round()}%'), findsOneWidget);
+    expect(find.text('设置未保存，请重试'), findsOneWidget);
+  });
+
+  _settingsTest('清空观看与搜索记录各自确认，取消和清除均不影响另一项', (tester, store) async {
+    await _select(tester, '隐私与高级');
+    await _select(tester, '清空观看历史', '取消');
+    expect((store.historyClears, store.searchClears), (0, 0));
+    await _select(tester, '清空搜索记录', '清空');
+    expect((store.historyClears, store.searchClears), (0, 1));
+    await _select(tester, '清空观看历史', '清空');
+    expect((store.historyClears, store.searchClears), (1, 1));
+    expect(store.clears, 0);
+  });
+
   _settingsTest('公共目录按设备选择访问方式，无效镜像不写入', (tester, store) async {
+    await _select(tester, '番源与网络');
     await _select(tester, '访问方式', 'API 优先');
     expect(store.saved.bangumiHostMode, AnimeBangumiHostMode.apiFirst);
     await _select(tester, '公共目录镜像');
@@ -157,10 +441,19 @@ void settingsTests() {
   });
 
   _settingsTest('动漫设置在 360dp 大字号下同步启动偏好及三个跳过策略', (tester, store) async {
+    await _select(tester, '浏览与追番');
     await _select(tester, '记住上次');
-    expect((store.saved.startupMode, store.startup, store.last),
-        (CinemaStartupMode.rememberLast, CinemaStartupMode.rememberLast, CinemaMode.anime));
-    for (final (label, mode) in [('询问', AnimeSkipMode.ask), ('自动', AnimeSkipMode.automatic), ('关闭', AnimeSkipMode.off)]) {
+    expect(
+      (store.saved.startupMode, store.startup, store.last),
+      (CinemaStartupMode.rememberLast, CinemaStartupMode.rememberLast, CinemaMode.anime),
+    );
+    await _back(tester);
+    await _select(tester, '播放器与手势');
+    for (final (label, mode) in [
+      ('询问', AnimeSkipMode.ask),
+      ('自动', AnimeSkipMode.automatic),
+      ('关闭', AnimeSkipMode.off),
+    ]) {
       await _select(tester, label);
       expect(store.saved.skipMode, mode);
       expect(store.saved.startupMode, CinemaStartupMode.rememberLast);
@@ -168,8 +461,14 @@ void settingsTests() {
   });
 
   _settingsTest('默认倍速与自动连播独立于普通影院，下载并发分开调节', (tester, store) async {
+    await _select(tester, '播放器与手势');
+    // 短分区也从顶栏下方开始，不能在整页垂直居中。
+    final top = tester.getBottomLeft(find.byType(AppBar)).dy;
+    expect(tester.getTopLeft(find.text('默认倍速')).dy - top, inInclusiveRange(0, 80));
     await _select(tester, '默认倍速', '1.5×');
     await _select(tester, '自动连播');
+    await _back(tester);
+    await _select(tester, '下载与存储');
     await _select(tester, '同时下载', '4 集');
     await _select(tester, '分片并发', '6 路');
     expect(store.currentDefault(AnimeDefault.playbackSpeed), 1.5);
@@ -179,14 +478,14 @@ void settingsTests() {
   });
 
   _settingsTest('弹幕高级设置覆盖位置、避让、播放与密度、分来源过滤', (tester, store) async {
-    await _select(tester, '弹幕高级设置');
+    await _select(tester, '弹幕与字幕');
     expect(store.service.danDanConfigured, isFalse);
     await _select(tester, '底部弹幕');
     await _select(tester, '底部避让', '20%');
     await _select(tester, '合并重复弹幕');
     await _select(tester, '同屏上限', '75 条');
     await _select(tester, '本地导入');
-    expect(find.text('弹弹play 未配置'), findsOneWidget);
+    expect(find.text('简繁转换'), findsNothing);
     expect(find.text('弹弹play'), findsNothing);
     expect(store.currentDefault(AnimeDefault.bottom), isTrue);
     expect(store.currentDefault(AnimeDefault.avoidBottomFraction), .2);
@@ -197,13 +496,14 @@ void settingsTests() {
 
   _settingsTest('已配置的构建可在高级设置开关弹弹play', (tester, store) async {
     store.danDanConfigured = true;
-    await _select(tester, '弹幕高级设置');
+    await _select(tester, '弹幕与字幕');
     expect(store.service.danDanConfigured, isTrue);
     await _select(tester, '弹弹play');
     expect(store.currentDefault(AnimeDefault.danDan), isFalse);
   });
 
   _settingsTest('默认弹幕、透明度、速度、字号和区域逐项保存，屏蔽词入口可达', (tester, store) async {
+    await _select(tester, '弹幕与字幕');
     await _select(tester, '默认开启弹幕');
     await _select(tester, '不透明度', '70%');
     await _select(tester, '滚动速度', '1.25×');
@@ -211,18 +511,25 @@ void settingsTests() {
     await _select(tester, '显示区域', '75%');
     final settings = store.saved;
     expect(settings.danmakuEnabled, isTrue);
-    expect((settings.danmakuOpacity, settings.danmakuSpeed, settings.danmakuFontSize, settings.danmakuArea),
-        (.7, 1.25, 22.0, .75));
+    expect(
+      (settings.danmakuOpacity, settings.danmakuSpeed, settings.danmakuFontSize, settings.danmakuArea),
+      (.7, 1.25, 22.0, .75),
+    );
     await _select(tester, '屏蔽词管理');
     expect(find.byType(AnimeShieldPage), findsOneWidget);
   }, dark: true);
 
   _settingsTest('下载配额与设置共用写入，外观和隐私切换保留已选配额', (tester, store) async {
+    await _select(tester, '下载与存储');
     await _select(tester, '离线配额', '16 GiB');
     expect(store.saved.offlineQuotaBytes, 16 << 30);
     expect(find.text('16 GiB'), findsOneWidget);
+    await _back(tester);
+    await _select(tester, '浏览与追番');
     await _select(tester, '列表');
     await _select(tester, '追番排序', '评分');
+    await _back(tester);
+    await _select(tester, '隐私与高级');
     await _select(tester, '无痕模式');
     expect(store.saved.incognito, isTrue);
     expect(store.saved.followLayout, AnimeFollowLayout.list);
@@ -231,6 +538,7 @@ void settingsTests() {
   });
 
   _settingsTest('设置写入期间保留原值、原地指示，失败后可以重试', (tester, store) async {
+    await _select(tester, '播放器与手势');
     final pending = store.pending = Completer<void>();
     store.reject = true;
     await tester.tap(find.text('自动'));
@@ -264,10 +572,14 @@ void settingsTests() {
     final store = _Store();
     final service = _CoverService(workspace: store);
     try {
-      await tester.pumpWidget(MaterialApp(
-        theme: campusTheme(palette: CampusPalette.values.first),
-        home: Scaffold(body: Center(child: AnimeDataMenu(service: service))),
-      ));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(palette: CampusPalette.values.first),
+          home: Scaffold(
+            body: Center(child: AnimeDataMenu(service: service)),
+          ),
+        ),
+      );
       for (final label in ['取消', '清除']) {
         await tester.tap(find.byTooltip('数据管理'));
         await tester.pumpAndSettle();
@@ -288,7 +600,9 @@ void settingsTests() {
   });
 
   _settingsTest('动漫设置清除数据须二次确认，取消后保留原设置', (tester, store) async {
+    await _select(tester, '浏览与追番');
     await _select(tester, '动漫');
+    await _back(tester);
     for (final action in ['取消', '确认清除']) {
       await tester.tap(find.byTooltip('数据管理'));
       await tester.pumpAndSettle();
@@ -303,5 +617,51 @@ void settingsTests() {
     expect(store.saved.startupMode, CinemaStartupMode.normal);
     expect(store.startup, CinemaStartupMode.normal);
     expect(store.last, CinemaMode.normal);
+  });
+
+  testWidgets('九区在窄屏和系统最大粗体字号下不截断设置文字', (tester) async {
+    await loadCampusFonts(tester);
+    final store = _Store()..danDanConfigured = true;
+    final tracker = _AutoTracker();
+    final service = AnimeService(
+      workspace: store,
+      bindUi: (_) => AnimeUiPorts(
+        defaults: store,
+        tracking: tracker,
+        maintenance: AnimeMaintenancePort(load: () async => const AnimeMaintenancePreferences(), save: (_) async {}),
+      ),
+    );
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    try {
+      for (final (width, scale, palette) in [
+        (320.0, 1.3, CampusPalette.values.first),
+        (360.0, 2.0, CampusPalette.darkValues.first),
+      ]) {
+        tester.view.physicalSize = Size(width, 800);
+        for (final section in AnimeSettingsSection.values) {
+          final scene = '$width / $scale / $section';
+          await tester.pumpWidget(
+            MaterialApp(
+              key: ValueKey(scene),
+              theme: campusTheme(palette: palette),
+              builder: (context, child) => MediaQuery(
+                data: MediaQuery.of(context)
+                    .copyWith(textScaler: TextScaler.linear(scale), boldText: scale == 2, highContrast: scale == 2),
+                child: child!,
+              ),
+              home: AnimeSettingsPage(service: service, initialSection: section),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull, reason: scene);
+          final clipped = scanTexts(tester).where((row) => row.kind.contains('clip') || row.kind == 'truncate');
+          expect(clipped, isEmpty, reason: scene);
+        }
+      }
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await service.close();
+    }
   });
 }

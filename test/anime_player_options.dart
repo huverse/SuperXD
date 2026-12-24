@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/campus_platform.dart';
@@ -12,7 +12,9 @@ import 'package:superxd/toolbox/cinema/anime/player/anime_player_options.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_shader_assets.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 
-class _OptionsEngine extends Fake implements CinemaEngine, CinemaEngineExtras {
+void main() => registerOptionsTests();
+
+class _OptionsEngine extends Fake implements CinemaMpvEngine {
   _OptionsEngine(this.kind);
   @override
   final CinemaEngineKind kind;
@@ -24,7 +26,20 @@ class _OptionsEngine extends Fake implements CinemaEngine, CinemaEngineExtras {
     shaders: kind == CinemaEngineKind.mpv,
   );
   @override
-  CinemaEngineState get state => const CinemaEngineState(width: 1920, height: 1080, duration: Duration(minutes: 24));
+  CinemaEngineState get state => const CinemaEngineState(
+    width: 1920,
+    height: 1080,
+    duration: Duration(minutes: 24),
+    position: Duration(seconds: 30),
+    buffer: Duration(milliseconds: 32500),
+  );
+  @override
+  int? get inputRate => kind == CinemaEngineKind.mpv ? 1536 : null;
+  @override
+  String get currentUri => 'https://media.example.org/file?key=secret';
+  @override
+  Future<String> describe() async =>
+      'engine=mpv hwdec=mediacodec-copy title=示例番剧 source=示例番源 path=/private/local.mp4 Authorization=token Cookie=session url=$currentUri';
   final video = <String?>[];
   final audio = <String>[];
   final captures = <Uint8List>[];
@@ -50,7 +65,9 @@ class _OptionsEngine extends Fake implements CinemaEngine, CinemaEngineExtras {
   Future<void> selectAudioTrack(String id) async => audio.add(id);
   @override
   Future<Uint8List?> capturePng() async {
-    final bytes = base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=');
+    final bytes = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    );
     captures.add(bytes);
     return bytes;
   }
@@ -62,36 +79,45 @@ Future<_OptionsEngine> _open(
   Future<bool>? shaderResult,
   ValueNotifier<AnimeShaderPreset>? activePreset,
   DateTime? sleepUntil,
+  VoidCallback? onSleepAtEnd,
 }) async {
   final engine = _OptionsEngine(kind);
-  await tester.pumpWidget(MaterialApp(
-    theme: campusTheme(),
-    home: Scaffold(
-      body: Builder(builder: (context) => TextButton(
-        onPressed: () => showAnimePlayerOptions(
-          context,
-          player: engine,
-          preset: AnimeShaderPreset.off,
-          activePreset: activePreset,
-          sleepUntil: sleepUntil,
-          onSleep: engine.timers.add,
-          onEngine: engine.engines.add,
-          onPreset: (preset) async {
-            engine.presets.add(preset);
-            final ok = await shaderResult ?? true;
-            if (ok) activePreset?.value = preset;
-            return ok;
-          },
-          onExternal: () async { engine.external++; },
-          savePng: (bytes) async {
-            engine.saves.add(bytes);
-            return true;
-          },
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(
+        body: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => showAnimePlayerOptions(
+              context,
+              player: engine,
+              preset: AnimeShaderPreset.off,
+              activePreset: activePreset,
+              sleepUntil: sleepUntil,
+              onSleepAtEnd: onSleepAtEnd,
+              sourceNumber: 1,
+              onSleep: engine.timers.add,
+              onEngine: engine.engines.add,
+              onPreset: (preset) async {
+                engine.presets.add(preset);
+                final ok = await shaderResult ?? true;
+                if (ok) activePreset?.value = preset;
+                return ok;
+              },
+              onExternal: () async {
+                engine.external++;
+              },
+              savePng: (bytes) async {
+                engine.saves.add(bytes);
+                return true;
+              },
+            ),
+            child: const Text('打开'),
+          ),
         ),
-        child: const Text('打开'),
-      )),
+      ),
     ),
-  ));
+  );
   await tester.tap(find.text('打开'));
   await tester.pumpAndSettle();
   return engine;
@@ -157,7 +183,7 @@ void registerOptionsTests() {
       expect(find.text('播放内核'), findsNothing);
     });
 
-    testWidgets('鸿蒙隐藏 mpv 和 Anime4K，仍展示视频详情', (tester) async {
+    testWidgets('T18 鸿蒙隐藏 mpv 和 Anime4K，不展示缺失的功能与指标', (tester) async {
       final original = debugCampusOsOverride;
       debugCampusOsOverride = CampusOs.ohos;
       addTearDown(() => debugCampusOsOverride = original);
@@ -165,7 +191,27 @@ void registerOptionsTests() {
       expect(find.textContaining('mpv'), findsNothing);
       expect(find.text('Anime4K'), findsNothing);
       expect(find.text('1920 × 1080'), findsOneWidget);
-      expect(find.text('片长 24:00'), findsOneWidget);
+      expect(find.textContaining('片长'), findsNothing);
+      for (final label in ['下载速率', '硬解', '投屏 / 外播', '一起看', '画面镜像', '播完本集', '自动播放下一集']) {
+        expect(find.text(label), findsNothing);
+      }
+    });
+
+    testWidgets('T16 复制诊断只输出番源序号、内核与测量值，屏蔽地址、域名、配置、请求头、番名和路径', (tester) async {
+      final engine = await _open(tester);
+      String? copied;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') copied = (call.arguments as Map<Object?, Object?>)['text'] as String;
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+      await _tap(tester, '复制诊断');
+      expect(copied, '番源 1\n分辨率 1920 × 1080\n内核 mpv\n硬解 是\n缓冲 2.5 秒\n下载速率 1.5 KiB/s');
+      expect(find.text('已复制诊断'), findsOneWidget);
+      expect(AnimePlayerDiagnostics.hardwareDecoding('engine=mpv hwdec=mediacodec.host.example'), isNull);
+      expect(AnimePlayerDiagnostics.hardwareDecoding('engine=mpv hwdec=no'), isFalse);
+      expect(AnimePlayerDiagnostics.capture(engine).text, isNot(contains('番源')));
     });
 
     testWidgets('切换画质与音轨使用内核轨道编号，可改回自动', (tester) async {
@@ -190,6 +236,68 @@ void registerOptionsTests() {
       final engine = await _open(tester, sleepUntil: DateTime.now().toUtc().add(const Duration(minutes: 1)));
       await _tap(tester, '取消定时');
       expect(engine.timers.single, isNull);
+    });
+
+    testWidgets('播完本集走独立动作，收起设置弹层', (tester) async {
+      var selected = 0;
+      final engine = await _open(tester, onSleepAtEnd: () => selected++);
+      await _tap(tester, '播完本集');
+      expect(engine.timers, isEmpty);
+      expect(selected, 1);
+      expect(find.text('定时关闭'), findsNothing);
+    });
+
+    testWidgets('自定义分钟拒绝无效时长，不会误关设置弹层', (tester) async {
+      final engine = await _open(tester);
+      await _tap(tester, '自定义分钟');
+      await tester.enterText(find.byType(TextField), '0');
+      await _tap(tester, '开始定时');
+      expect(find.text('输入 1 到 1440 分钟'), findsOneWidget);
+      expect(engine.timers, isEmpty);
+      await tester.enterText(find.byType(TextField), '23');
+      await _tap(tester, '开始定时');
+      expect(engine.timers.single, const Duration(minutes: 23));
+      expect(find.text('定时关闭'), findsNothing);
+    });
+
+    testWidgets('窄抽屉改定时与内核不退出页面，连播写入失败保留原值', (tester) async {
+      final engine = _OptionsEngine(CinemaEngineKind.mpv);
+      var saved = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: Scaffold(
+            body: MediaQuery(
+              data: const MediaQueryData(textScaler: TextScaler.linear(1.3)),
+              child: SizedBox(
+                width: 320,
+                height: 360,
+                child: AnimePlayerOptionsPanel(
+                  player: engine,
+                  preset: AnimeShaderPreset.off,
+                  onPreset: (_) async => true,
+                  onEngine: engine.engines.add,
+                  onSleep: engine.timers.add,
+                  sleepUntil: null,
+                  autoNext: false,
+                  onAutoNext: (_) async => saved,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await _tap(tester, '15 分钟');
+      expect(engine.timers.single, const Duration(minutes: 15));
+      await _tap(tester, CinemaEngineKind.system.label);
+      expect(engine.engines.single, CinemaEngineKind.system);
+      await _tap(tester, '自动播放下一集');
+      expect(tester.widget<CampusSwitchTile>(find.byType(CampusSwitchTile)).value, isFalse);
+      saved = true;
+      await _tap(tester, '自动播放下一集');
+      expect(tester.widget<CampusSwitchTile>(find.byType(CampusSwitchTile)).value, isTrue);
+      expect(find.byType(AnimePlayerOptionsPanel), findsOneWidget);
     });
 
     testWidgets('外部播放仅在点击后调用', (tester) async {

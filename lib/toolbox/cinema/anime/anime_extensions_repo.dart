@@ -3,11 +3,14 @@ import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/anime_plugin_models.dart';
 import 'package:superxd/domain/campus_crypto.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 
 final class AnimeRepoSubmission {
   const AnimeRepoSubmission({required this.repo, required this.keyId});
@@ -24,8 +27,72 @@ String animeRepoFingerprint(String publicKey) {
   return [for (var i = 0; i < digest.length; i += 8) digest.substring(i, i + 8)].join(' ');
 }
 
-Future<AnimeRepoSubmission?> showAnimeAddRepoSheet(BuildContext context, {AnimeAddRepoLink? link}) =>
-    showCampusSheet<AnimeRepoSubmission>(context: context, builder: (_) => _AddRepoSheet(link));
+Future<AnimeRepoSubmission?> showAnimeAddRepoSheet(
+  BuildContext context,
+  AnimeService service, {
+  AnimeAddRepoLink? link,
+}) => service.pushSheet<AnimeRepoSubmission>(context, (_) => _AddRepoSheet(link));
+
+/// 移除时引擎默认保留、停用并分离已安装版本。连带卸载需要用户单独选中。
+Future<bool?> confirmAnimeRepoRemoval(
+  BuildContext context,
+  AnimeService service,
+  AnimePluginRepo repo,
+  List<String> names,
+) async {
+  if (repo.trust == AnimeExtensionTrust.officialSigned) return null;
+  if (names.isEmpty) {
+    final confirmed = await showCampusConfirm(
+      context,
+      title: '移除${repo.name}？',
+      message: '此后不再检查这个仓库的更新。',
+      action: '移除',
+      destructive: true,
+    );
+    return confirmed ? false : null;
+  }
+  var uninstall = false;
+  return service.pushSheet<bool>(
+    context,
+    (sheet) => CampusSheetPanel(
+      child: AnimeContent(
+        width: AnimeWidth.list,
+        child: StatefulBuilder(
+          builder: (context, change) => SingleChildScrollView(
+            padding: const EdgeInsets.all(CampusGap.large),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: CampusGap.medium,
+              children: [
+                Text('移除${repo.name}？', style: Theme.of(context).textTheme.titleLarge),
+                Text('影响 ${names.length} 个番源'),
+                Text(names.join('、')),
+                CampusSegmented<bool>(
+                  values: const [false, true],
+                  label: (remove) => remove ? '一起卸载' : '保留番源',
+                  selected: uninstall,
+                  onSelected: (value) => change(() => uninstall = value),
+                ),
+                Text(uninstall ? '卸载以上番源，删除本机版本和授权。' : '番源会停用，不再更新，待审版本会移除。'),
+                FilledButton.icon(
+                  style: campusDestructive,
+                  onPressed: () => Navigator.pop(sheet, uninstall),
+                  icon: const CampusIcon(CampusIcons.delete),
+                  label: Text(uninstall ? '移除并卸载' : '移除'),
+                ),
+                TextButton.icon(
+                  onPressed: () => Navigator.maybePop(sheet),
+                  icon: const CampusIcon(CampusIcons.close),
+                  label: const Text('取消'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
 
 class _AddRepoSheet extends StatefulWidget {
   const _AddRepoSheet(this.link);
@@ -72,8 +139,7 @@ class _AddRepoSheetState extends State<_AddRepoSheet> {
       return;
     }
     final expected = widget.link?.fingerprint;
-    if (expected != null &&
-        (key == null || animeRepoFingerprint(key).replaceAll(' ', '').toUpperCase() != expected)) {
+    if (expected != null && (key == null || animeRepoFingerprint(key).replaceAll(' ', '').toUpperCase() != expected)) {
       showCampusToast(context, '公钥指纹与链接不符');
       return;
     }
@@ -121,73 +187,75 @@ class _AddRepoSheetState extends State<_AddRepoSheet> {
     }
   }
 
-  Widget _field(TextEditingController controller, String label, {String? hint, bool last = false}) =>
-      Padding(
-        padding: EdgeInsets.only(top: campusFieldGap(context)),
-        child: TextField(
-          controller: controller,
-          readOnly: controller == _url && widget.link != null,
-          textDirection: TextDirection.ltr,
-          autocorrect: false,
-          enableSuggestions: false,
-          keyboardType: controller == _url ? TextInputType.url : TextInputType.text,
-          textInputAction: last ? TextInputAction.done : TextInputAction.next,
-          decoration: InputDecoration(labelText: label, hintText: hint),
-        ),
-      );
+  Widget _field(TextEditingController controller, String label, {String? hint, bool last = false}) => Padding(
+    padding: EdgeInsets.only(top: campusFieldGap(context)),
+    child: TextField(
+      controller: controller,
+      readOnly: controller == _url && widget.link != null,
+      textDirection: TextDirection.ltr,
+      autocorrect: false,
+      enableSuggestions: false,
+      keyboardType: controller == _url ? TextInputType.url : TextInputType.text,
+      textInputAction: last ? TextInputAction.done : TextInputAction.next,
+      decoration: InputDecoration(labelText: label, hintText: hint),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) => CampusSheetPanel(
     initialMaxFraction: .78,
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.tight, CampusGap.small, CampusGap.small),
-          child: Row(
-            children: [
-              Expanded(child: Text('添加签名仓库', style: Theme.of(context).textTheme.titleLarge)),
-              IconButton(
-                tooltip: '关闭',
-                onPressed: () => Navigator.maybePop(context),
-                icon: const CampusIcon(CampusIcons.close),
-              ),
-            ],
-          ),
-        ),
-        Flexible(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+    child: AnimeContent(
+      width: AnimeWidth.form,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.tight, CampusGap.small, CampusGap.small),
+            child: Row(
               children: [
-                if (widget.link?.fingerprint case final fingerprint?)
-                  Text('链接中的 SHA-256 指纹\n$fingerprint')
-                else
-                  CampusSegmented<bool>(
-                    values: const [true, false],
-                    label: (thirdParty) => thirdParty ? '第三方' : '官方',
-                    selected: _thirdParty,
-                    onSelected: (thirdParty) => setState(() => _thirdParty = thirdParty),
-                  ),
-                _field(_id, '仓库 ID'),
-                _field(_url, '目录 URL', hint: 'https://', last: !_thirdParty),
-                if (_thirdParty) ...[
-                  _field(_keyId, '密钥 ID'),
-                  _field(_key, 'Ed25519 公钥', hint: 'Base64url 无填充', last: true),
-                ],
-                const SizedBox(height: CampusGap.large),
-                FilledButton.icon(
-                  onPressed: _submit,
-                  icon: const CampusIcon(CampusIcons.privacy),
-                  label: Text(_thirdParty ? '核对指纹' : '核对仓库'),
+                Expanded(child: Text('添加签名仓库', style: Theme.of(context).textTheme.titleLarge)),
+                IconButton(
+                  tooltip: '关闭',
+                  onPressed: () => Navigator.maybePop(context),
+                  icon: const CampusIcon(CampusIcons.close),
                 ),
               ],
             ),
           ),
-        ),
-      ],
+          Flexible(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (widget.link?.fingerprint case final fingerprint?)
+                    Text('链接中的 SHA-256 指纹\n$fingerprint')
+                  else
+                    CampusSegmented<bool>(
+                      values: const [true, false],
+                      label: (thirdParty) => thirdParty ? '第三方' : '官方',
+                      selected: _thirdParty,
+                      onSelected: (thirdParty) => setState(() => _thirdParty = thirdParty),
+                    ),
+                  _field(_id, '仓库 ID'),
+                  _field(_url, '目录 URL', hint: 'https://', last: !_thirdParty),
+                  if (_thirdParty) ...[
+                    _field(_keyId, '密钥 ID'),
+                    _field(_key, 'Ed25519 公钥', hint: 'Base64url 无填充', last: true),
+                  ],
+                  const SizedBox(height: CampusGap.large),
+                  FilledButton.icon(
+                    onPressed: _submit,
+                    icon: const CampusIcon(CampusIcons.privacy),
+                    label: Text(_thirdParty ? '核对指纹' : '核对仓库'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
     ),
   );
 }

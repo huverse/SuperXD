@@ -74,6 +74,7 @@ void main() {
       expect(request.url.queryParameters['offset'], '24');
       final body = jsonDecode(utf8.decode(request.bodyBytes));
       expect(body['sort'], 'rank');
+      expect(body['filter']['rank'], ['>=1']);
       expect(body['filter']['tag'], tag == null ? null : [tag]);
     }
   });

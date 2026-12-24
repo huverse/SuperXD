@@ -4,7 +4,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/domain/anime_danmaku_models.dart';
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/theme/campus_glass_surface.dart';
+import 'package:superxd/theme/campus_glass_tier.dart';
+import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_tabs.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_follow_sheet.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_source_episodes.dart';
 import 'package:superxd/toolbox/cinema/anime/danmaku/anime_danmaku_engine.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_page.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_shader_assets.dart';
@@ -22,8 +30,10 @@ import 'anime_player_shader.dart';
 import 'anime_player_source.dart';
 import 'anime_player_subtitle.dart';
 import 'anime_player_syncplay.dart';
+import 'anime_ui_support.dart';
 
 void main() {
+  _layoutTests();
   _livePlayerTests();
   _handoverTests();
   registerEngineTests();
@@ -234,6 +244,7 @@ void _handoverTests() {
 
   testWidgets('恢复字幕期间候选解码失败，停掉候选并恢复原路，不等字幕超时', (tester) async {
     final flow = FlowFixture();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     final first = _Mpv(), second = _DelayedTrack();
     var initial = true;
     await tester.pumpWidget(
@@ -257,7 +268,7 @@ void _handoverTests() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('关闭字幕'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('关闭面板'));
+    await tester.tap(find.byTooltip('关闭抽屉'));
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('换源'));
     await tester.pumpAndSettle();
@@ -310,6 +321,194 @@ void _handoverTests() {
     flow.engine.correctDuration(const Duration(minutes: 24));
     await tester.pump();
     expect(flow.engine.seeks, [const Duration(seconds: 90)]);
+    await flow.close(tester);
+  });
+}
+
+class _PlaybackLibrary extends FakeAnimeWorkspace {
+  _PlaybackLibrary(this.flow);
+  final FlowFixture flow;
+
+  @override
+  Future<List<AnimeWatchProgress>> listContinueWatching(int limit) async => [?flow.workspace.saved];
+}
+
+void _layoutTests() {
+  testWidgets('分屏与抽屉共用面板，换栏不暂停、不缩画面', (tester) async {
+    final flow = FlowFixture();
+    await flow.mount(tester, size: const Size(360, 800));
+    final stage = find.byType(AnimePlayerStage);
+    final element = tester.element(stage);
+    expect(tester.getSize(stage), const Size(360, 202.5));
+    expect(find.byType(AnimePlayerEpisodesPanel), findsOneWidget);
+    expect(find.byType(PageView), findsOneWidget);
+    for (final label in ['选集', '简介', '评论', '换源']) {
+      expect(find.text(label), findsOneWidget);
+    }
+    await tester.tap(find.text('评论'));
+    await tester.pumpAndSettle();
+    expect(find.text('这一集没有对应的讨论'), findsOneWidget);
+    tester.view.physicalSize = const Size(800, 360);
+    await tester.pumpAndSettle();
+    expect(tester.element(stage), same(element));
+    expect(find.byType(PageView), findsNothing);
+    final engine = flow.engine;
+    await tester.tap(find.byTooltip('选集'));
+    await tester.pumpAndSettle();
+    final drawer = find.byType(AnimePlayerDrawer);
+    final original = tester.element(drawer);
+    expect(find.byType(AnimePlayerEpisodesPanel), findsOneWidget);
+    expect(tester.getSize(stage), const Size(800, 360));
+    final overlay = find.descendant(of: drawer, matching: find.byType(CampusOverlayGlass));
+    expect(tester.getSize(overlay), const Size(336, 360));
+    final scope = tester.widget<CampusGlassScope>(
+      find.ancestor(of: overlay, matching: find.byType(CampusGlassScope)).first,
+    );
+    expect(scope.mode, CampusGlassMode.reduced);
+    expect(scope.capped, isTrue);
+    for (final label in ['换源', '评论', '弹幕', '字幕', '设置', '简介', '选集']) {
+      final target = find.descendant(of: find.byType(CampusTabs<AnimePlayerTab>), matching: find.text(label));
+      await tester.ensureVisible(target);
+      await tester.pumpAndSettle();
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+      expect(tester.element(drawer), same(original));
+      expect(tester.widget<AnimePlayerDrawer>(drawer).selected.label, label);
+      expect(tester.getSize(stage), const Size(800, 360));
+      expect(flow.engines.single, same(engine));
+      expect(engine.toggles, 0);
+      expect(engine.state.playing, isTrue);
+      expect(tester.takeException(), isNull);
+    }
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(drawer, findsNothing);
+    expect(engine.disposed, isFalse);
+    tester.view.physicalSize = const Size(360, 800);
+    await tester.pumpAndSettle();
+    expect(find.text('这一集没有对应的讨论'), findsOneWidget);
+    expect(tester.element(stage), same(element));
+    await flow.close(tester);
+  });
+
+  testWidgets('T18 竖屏各档字号和窄分屏不溢出，缺失端口和离线换源不留假入口', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final flow = FlowFixture();
+    final page = AnimePlayerPage(
+      args: AnimePlayerArgs.offline(
+        subject: flowSubject,
+        episode: flowEpisode,
+        download: const AnimePlayerDownload(taskKey: 'task', path: '/sample/video.mp4', sourceId: 'a', roadKey: 'a1'),
+      ),
+      workspace: flow.workspace,
+      createEngine: flow.createEngine,
+      setAwake: flow.setAwake,
+    );
+    for (final dark in [false, true]) {
+      for (final scale in [1.0, 1.3, 2.0]) {
+        for (final width in [320.0, 360.0, 390.0, 411.0, 600.0, 720.0, 900.0]) {
+          if (scale == 2.0 && width != 360) continue;
+          tester.view.physicalSize = Size(width, width >= 600 ? 1120 : 740);
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: campusTheme(palette: dark ? CampusPalette.darkValues.first : CampusPalette.values.first),
+              builder: (context, child) => MediaQuery(
+                data: MediaQuery.of(context)
+                    .copyWith(textScaler: TextScaler.linear(scale), boldText: scale == 2, highContrast: scale == 2),
+                child: child!,
+              ),
+              home: page,
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull, reason: '屏宽 $width 字号 $scale');
+          expect(find.byType(AnimePlayerEpisodesPanel), findsOneWidget);
+          expect(find.text('换源'), findsNothing);
+          expect(find.byTooltip('一起看'), findsNothing);
+          expect(find.byTooltip('画中画'), findsNothing);
+          expect(find.byType(AnimeFollowPill), findsNothing);
+          expect(find.byTooltip('批量缓存'), findsNothing);
+        }
+      }
+    }
+    tester.view.physicalSize = const Size(360, 395);
+    await tester.pumpAndSettle();
+    expect(find.byType(PageView), findsNothing);
+    expect(tester.getSize(find.byType(AnimePlayerStage)), const Size(360, 395));
+    await tester.tap(find.byTooltip('选集'));
+    await tester.pumpAndSettle();
+    final panel = find.descendant(of: find.byType(AnimePlayerDrawer), matching: find.byType(CampusOverlayGlass));
+    expect(tester.widget<CampusOverlayGlass>(panel).solid, isTrue);
+    expect(tester.getSize(panel).width, 320);
+    expect(flow.engines, hasLength(1));
+    await flow.close(tester);
+  });
+
+  testWidgets('简介回番剧详情先归还播放会话，能立即续播而不重复打开详情', (tester) async {
+    final flow = FlowFixture();
+    final service = AnimeService(
+      workspace: _PlaybackLibrary(flow),
+      launcher: (context, service, request) => AnimePlayerPage(
+        service: service,
+        workspace: flow.workspace,
+        args: flow.args(),
+        createEngine: flow.createEngine,
+        setAwake: flow.setAwake,
+      ).push(context, trackRoute: service.trackRoute),
+    );
+    addTearDown(service.dispose);
+    await animePump(tester, const Scaffold(body: Text('合成入口')), scale: 1);
+    unawaited(
+      service.openPlayer(
+        tester.element(find.text('合成入口')),
+        AnimePlayLaunchRequest(subject: flowSubject, sourceId: 'a', episodeId: flowEpisode.episodeId),
+      ),
+    );
+    await tester.pumpAndSettle();
+    for (var i = 1; i <= 2; i++) {
+      expect(flow.engines, hasLength(i));
+      final current = flow.engine;
+      current.move(const Duration(seconds: 63));
+      await tester.pump();
+      await tester.tap(find.text('简介'));
+      await tester.pumpAndSettle();
+      expect(find.text('加入追番'), findsOneWidget);
+      await tester.tap(find.text('打开番剧详情'));
+      await tester.pumpAndSettle();
+      expect(current.disposed, isTrue);
+      expect(find.byType(AnimePlayerPage, skipOffstage: false), findsNothing);
+      expect(find.byType(AnimeDetailPage, skipOffstage: false), findsOneWidget);
+      if (i == 1) {
+        await tester.tap(find.textContaining('续播'));
+        await tester.pumpAndSettle();
+      }
+    }
+    await flow.close(tester);
+  });
+
+  testWidgets('T14 首次打开缓慢可立即换源，失败后再次切换仍可取消', (tester) async {
+    final flow = FlowFixture();
+    final wait = flow.waitForSource = Completer<void>();
+    await flow.mount(tester);
+    await tester.pump(const Duration(seconds: 9));
+    await tester.tap(find.byTooltip('换番源'));
+    await tester.pumpAndSettle();
+    expect(flow.cancelled, ['a/ep1']);
+    expect(flow.playback, isEmpty);
+    await tester.ensureVisible(find.text('乙源'));
+    await tester.tap(find.text('乙源'));
+    await tester.pump();
+    await tester.ensureVisible(find.text('取消'));
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(flow.cancelled, ['a/ep1', 'b/ep1']);
+    wait.complete();
+    await tester.pumpAndSettle();
+    expect(flow.released, unorderedEquals(['a/ep1', 'b/ep1']));
+    expect(flow.playback, isEmpty);
+    expect(flow.confirmed, isEmpty);
     await flow.close(tester);
   });
 }

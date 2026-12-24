@@ -5,7 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:superxd/domain/anime_export.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
+import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -16,9 +18,10 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_downloads_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_routes.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
-import 'package:superxd/toolbox/cinema/anime/anime_settings_page.dart';
-import 'package:superxd/toolbox/cinema/anime/anime_source_sheet.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 
 class AnimeDownloadsPage extends StatelessWidget {
   const AnimeDownloadsPage({super.key, required this.service});
@@ -26,95 +29,280 @@ class AnimeDownloadsPage extends StatelessWidget {
   final AnimeService service;
 
   @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: service,
+    builder: (_, _) => _Queue(
+      key: ValueKey((service, service.dataGeneration, service.ports.downloads)),
+      service: service,
+      port: service.ports.downloads,
+    ),
+  );
+}
+
+void _downloadSettings(BuildContext context, AnimeService service) =>
+    unawaited(AnimeRoutes.settings(context, service, section: AnimeSettingsSection.downloads));
+
+class AnimeDownloadUsage extends StatelessWidget {
+  const AnimeDownloadUsage({super.key, required this.service, required this.used, this.tasks = const []});
+
+  final AnimeService service;
+  final int used;
+  final Iterable<AnimeDownloadItem> tasks;
+
+  @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        leading: IconButton(
-          tooltip: '返回',
-          icon: const CampusIcon(CampusIcons.back),
-          onPressed: () => Navigator.maybePop(context),
-        ),
-        title: const Text('离线下载'),
-      ),
-      body: SafeArea(
-        bottom: false,
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 720),
-            child: CampusScrollFade(
-              child: _Queue(
-                key: ObjectKey(service),
-                service: service,
-                port: service.ports.downloads,
+    final palette = CampusPalette.of(context);
+    final text = Theme.of(context).textTheme;
+    final quota = service.settings.offlineQuotaBytes;
+    final full = used * 10 >= quota * 9;
+    final running = tasks.where((task) => task.state == AnimeDownloadState.running).length;
+    final queued = tasks.where((task) => task.state == AnimeDownloadState.queued).length;
+    final pending = tasks.where((task) => task.sidecarStatus.containsValue(AnimeSidecarStatus.pending)).length;
+    final summary = [
+      if (running > 0) '正在下载 $running 集',
+      if (queued > 0) '$queued 集排队中',
+      if (pending > 0) '$pending 集正在下载附件',
+    ];
+    return CampusSurface(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: CampusGap.small,
+        children: [
+          Row(
+            spacing: CampusGap.small,
+            children: [
+              CampusIcon(
+                full ? CampusIcons.warning : CampusIcons.folder,
+                size: 20,
+                color: full ? palette.attentionText : palette.onSurfaceVariant,
               ),
+              Expanded(
+                child: Text(
+                  '${animeBytes(used)} / ${animeBytes(quota)}',
+                  style: text.titleMedium?.copyWith(
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: full ? palette.attentionText : null,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          LinearProgressIndicator(
+            semanticsLabel: '离线空间用量',
+            value: (used / quota).clamp(0.0, 1.0),
+            borderRadius: BorderRadius.circular(CampusGap.small),
+            minHeight: CampusGap.small,
+            color: full ? palette.attention : palette.accent,
+            backgroundColor: palette.outlineSubtle,
+            trackGap: 0,
+            stopIndicatorRadius: 0,
+          ),
+          if (full)
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: CampusGap.small,
+              runSpacing: CampusGap.small,
+              children: [
+                Text(used >= quota ? '配额已满' : '配额即将用完', style: text.bodyMedium?.copyWith(color: palette.attentionText)),
+                FilledButton.tonalIcon(
+                  onPressed: () => _downloadSettings(context, service),
+                  icon: const CampusIcon(CampusIcons.settings),
+                  label: const Text('调整上限'),
+                ),
+              ],
+            ),
+          if (summary.isNotEmpty)
+            DotSeparatedText(
+              summary.join(' · '),
+              style: text.bodyMedium?.copyWith(
+                color: palette.onSurfaceVariant,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 核验只在用户打开弹层后开始。底层没有中断接口，取消后丢弃结果，不执行清理。
+class AnimeDownloadAuditSheet extends StatefulWidget {
+  const AnimeDownloadAuditSheet({super.key, required this.service, this.onScanned});
+
+  final AnimeService service;
+  final ValueChanged<int>? onScanned;
+
+  static Future<void> show(BuildContext context, AnimeService service, {ValueChanged<int>? onScanned}) async {
+    final item = await service.pushSheet<AnimeDownloadItem>(
+      context,
+      (_) => AnimeDownloadAuditSheet(service: service, onScanned: onScanned),
+    );
+    if (item == null || !context.mounted || ModalRoute.isCurrentOf(context) == false) return;
+    await AnimeRoutes.sources(context, service, item.subject, target: item.episode);
+  }
+
+  @override
+  State<AnimeDownloadAuditSheet> createState() => _DownloadAuditState();
+}
+
+class _DownloadAuditState extends State<AnimeDownloadAuditSheet> {
+  late final _port = widget.service.ports.downloads!;
+  List<AnimeCorruptArtifact>? _artifacts;
+  Map<String, AnimeDownloadItem> _known = const {};
+  bool _failed = false;
+  bool _cleaning = false;
+
+  bool get _current => ModalRoute.isCurrentOf(context) != false && identical(widget.service.ports.downloads, _port);
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_scan());
+  }
+
+  Future<void> _scan() async {
+    setState(() {
+      _artifacts = null;
+      _failed = false;
+    });
+    try {
+      final result = await _port.listCorruptArtifacts();
+      if (!mounted || !_current) return;
+      final keys = {for (final item in result) item.taskKey};
+      final known = {
+        for (final task in _port.downloadTasks)
+          if (keys.contains(task.taskKey) && task.state == AnimeDownloadState.completed) task.taskKey: task,
+      };
+      _update(result, known);
+    } catch (error, stack) {
+      campusLog('[Anime] action=scan_offline errorType=${error.runtimeType}\n$stack');
+      if (mounted) setState(() => _failed = true);
+    }
+  }
+
+  void _update(List<AnimeCorruptArtifact> artifacts, Map<String, AnimeDownloadItem> known) {
+    setState(() {
+      _artifacts = artifacts;
+      _known = known;
+    });
+    widget.onScanned?.call(artifacts.fold<int>(0, (sum, artifact) => sum + artifact.bytes));
+  }
+
+  Future<void> _clean({AnimeDownloadItem? retry}) async {
+    if (_cleaning || _artifacts == null) return;
+    final affected = _artifacts!.where((row) => retry == null || retry.taskKey == row.taskKey).toList();
+    final keys = {for (final row in affected) row.taskKey};
+    final size = affected.fold<int>(0, (sum, row) => sum + row.bytes);
+    final confirm = await showCampusConfirm(
+      context,
+      title: retry == null ? '清理残留？' : '清理后重新下载？',
+      message: retry == null
+          ? '将复核 ${keys.length} 份文件，只删除仍损坏的部分，最多可释放 ${animeBytes(size)}。'
+          : '将删除「${retry.episodeTitle}」的损坏文件，重新选择番源和分集。',
+      action: retry == null ? '清理' : '清理并选源',
+      destructive: true,
+    );
+    if (!confirm || !mounted || !_current) return;
+    setState(() => _cleaning = true);
+    try {
+      final removed = await _port.cleanCorruptArtifacts(taskKeys: keys);
+      if (!mounted || !_current) return;
+      if (removed != keys.length) {
+        showCampusToast(context, '已清理 $removed 份，正在重新检查');
+        await _scan();
+        return;
+      }
+      _update(
+        _artifacts!.where((row) => !keys.contains(row.taskKey)).toList(),
+        Map.of(_known)..removeWhere((key, _) => keys.contains(key)),
+      );
+      Navigator.pop(context, retry);
+      if (retry == null) showCampusToast(context, '已清理 $removed 份残留文件');
+    } catch (error, stack) {
+      campusLog('[Anime] action=clean_offline errorType=${error.runtimeType}\n$stack');
+      if (mounted && _current) {
+        showCampusToast(context, '清理未完成，正在重新检查');
+        await _scan();
+      }
+    } finally {
+      if (mounted) setState(() => _cleaning = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final rows = _artifacts;
+    final text = Theme.of(context).textTheme;
+    final palette = CampusPalette.of(context);
+    final ports = widget.service.ports;
+    final canSearch = ports.sources != null && ports.extensions != null;
+    return PopScope<AnimeDownloadItem>(
+      canPop: !_cleaning,
+      child: CampusSheetPanel(
+        child: Align(
+          heightFactor: 1,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: AnimeWidth.list),
+            child: ListView(
+              shrinkWrap: true,
+              padding: const EdgeInsets.all(CampusGap.large),
+              children: [
+                Text('检查离线文件', style: text.titleLarge),
+                const SizedBox(height: CampusGap.medium),
+                if (_failed)
+                  CampusLoadError(message: '读不到离线目录', onRetry: _scan)
+                else if (rows == null)
+                  const CampusLoading(label: '正在检查离线文件')
+                else if (rows.isEmpty)
+                  const Text('未发现损坏文件')
+                else ...[
+                  DotSeparatedText(
+                    [
+                      if (_known.isNotEmpty) '${_known.length} 集不完整',
+                      if (rows.length > _known.length) '${rows.length - _known.length} 份残留文件',
+                      '可回收 ${animeBytes(rows.fold<int>(0, (sum, item) => sum + item.bytes))}',
+                    ].join(' · '),
+                    style: text.bodyLarge?.copyWith(color: palette.attentionText),
+                  ),
+                  const SizedBox(height: CampusGap.medium),
+                  FilledButton.icon(
+                    style: campusDestructive,
+                    onPressed: _cleaning ? null : () => _clean(),
+                    icon: _cleaning ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.delete),
+                    label: const Text('清理残留'),
+                  ),
+                  for (final row in rows)
+                    if (_known[row.taskKey] case final task?)
+                      Padding(
+                        padding: const EdgeInsets.only(top: CampusGap.medium),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(task.subject.displayTitle, style: text.titleMedium),
+                            DotSeparatedText('${task.episodeTitle} · ${animeBytes(row.bytes)}'),
+                            if (canSearch)
+                              TextButton.icon(
+                                onPressed: _cleaning ? null : () => _clean(retry: task),
+                                icon: const CampusIcon(CampusIcons.download),
+                                label: const Text('重新下载'),
+                              ),
+                          ],
+                        ),
+                      ),
+                ],
+                TextButton.icon(
+                  onPressed: _cleaning ? null : () => Navigator.maybePop(context),
+                  icon: const CampusIcon(CampusIcons.close),
+                  label: Text(rows == null && !_failed ? '取消' : '关闭'),
+                ),
+              ],
             ),
           ),
         ),
       ),
     );
   }
-}
-
-class _Quota extends StatelessWidget {
-  const _Quota({required this.service, required this.used, required this.busy, this.onMenu});
-
-  final AnimeService service;
-  final int? used;
-  final bool busy;
-  final ValueChanged<BuildContext>? onMenu;
-
-  @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: service,
-    child: AnimeQuotaControl(service: service),
-    builder: (context, control) {
-      final palette = CampusPalette.of(context);
-      final quota = service.settings.offlineQuotaBytes;
-      return CampusSurface(
-        padding: EdgeInsets.zero,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            control!,
-            if (used case final bytes?)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  spacing: CampusGap.small,
-                  children: [
-                    LinearProgressIndicator(
-                      semanticsLabel: '离线空间用量',
-                      value: (bytes / quota).clamp(0.0, 1.0),
-                      borderRadius: BorderRadius.circular(CampusGap.small),
-                      minHeight: CampusGap.small,
-                      color: bytes >= quota ? palette.attentionText : null,
-                    ),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: DotSeparatedText(
-                            '已用 ${animeStorageSize(bytes)} · ${bytes >= quota ? '配额已满' : '剩余 ${animeStorageSize(quota - bytes)}'}',
-                            style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: palette.onSurfaceVariant),
-                          ),
-                        ),
-                        Builder(
-                          builder: (anchor) => IconButton(
-                            tooltip: '队列操作',
-                            icon: busy ? const CampusLoader(size: 22) : const CampusIcon(CampusIcons.manage),
-                            onPressed: onMenu == null ? null : () => onMenu!(anchor),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-          ],
-        ),
-      );
-    },
-  );
 }
 
 class _Queue extends StatefulWidget {
@@ -129,12 +317,28 @@ class _Queue extends StatefulWidget {
 
 enum _Menu { priority, export, retryDanmaku, retrySubtitle, delete }
 
-enum _Batch { pause, resume, completed, restore, failed, inspect }
+enum _Batch {
+  select,
+  pause,
+  resume,
+  completed,
+  restore,
+  failed,
+  inspect,
+  watched,
+  settings,
+  pauseSelected,
+  resumeSelected,
+  delete,
+}
 
 class _QueueState extends State<_Queue> with WidgetsBindingObserver {
   final _tasks = <String, AnimeDownloadItem>{};
   final _busy = <String, _Menu?>{};
   final _deleting = <String>{};
+  final _collapsed = <String>{};
+  final _selected = <String>{};
+  bool _selecting = false;
   StreamSubscription<void>? _subscription;
   int? _used;
   bool _failed = false;
@@ -213,7 +417,10 @@ class _QueueState extends State<_Queue> with WidgetsBindingObserver {
     _cancelRecovery();
     _cancelRefresh();
     unawaited(_subscription?.cancel().catchError(_log));
-    setState(() => _failed = true);
+    setState(() {
+      _failed = true;
+      _clearSelection();
+    });
   }
 
   // 批量指令逐集发回事件。页面每帧只重建一次快照，避免满队列产生平方级拷贝。
@@ -240,6 +447,9 @@ class _QueueState extends State<_Queue> with WidgetsBindingObserver {
         // 保留首次展示的顺序。优先操作只调整调度顺序，不让后续分集在手指下移位。
         _tasks.removeWhere((key, _) => !tasks.containsKey(key));
         _tasks.addAll(tasks);
+        _selected.retainAll(tasks.keys);
+        _collapsed.retainAll(tasks.values.map((item) => item.subject.subjectId));
+        if (tasks.isEmpty) _clearSelection();
         _used = used;
       });
     } catch (error, stack) {
@@ -247,26 +457,34 @@ class _QueueState extends State<_Queue> with WidgetsBindingObserver {
     }
   }
 
+  bool get _canBatch => !_failed && _batch == null && _busy.isEmpty && _deleting.isEmpty;
+
   Future<void> _batchMenu(BuildContext anchor) async {
-    final states = _tasks.values.map((item) => item.state).toSet();
     final action = await showCampusMenu<_Batch>(
       anchor,
       items: [
-        if (states.contains(AnimeDownloadState.running) || states.contains(AnimeDownloadState.queued))
-          const CampusMenuItem(value: _Batch.pause, label: '全部暂停', icon: CampusIcons.pause),
-        if (states.contains(AnimeDownloadState.paused))
-          const CampusMenuItem(value: _Batch.resume, label: '全部继续', icon: CampusIcons.resume),
-        if (_tasks.values.any((item) =>
-            item.state == AnimeDownloadState.completed &&
-            item.sidecarStatus.values.every((status) => status == AnimeSidecarStatus.completed)))
-          const CampusMenuItem(value: _Batch.completed, label: '清除已完成记录', icon: CampusIcons.delete, destructive: true),
-        if (states.contains(AnimeDownloadState.failed))
+        if (_tasks.isNotEmpty)
+          const CampusMenuItem(value: _Batch.select, label: '选择', icon: CampusIcons.selectMultiple),
+        const CampusMenuItem(value: _Batch.inspect, label: '检查离线文件', icon: CampusIcons.search),
+        if (_tasks.values.any(
+          (item) =>
+              item.state == AnimeDownloadState.completed &&
+              item.sidecarStatus.values.every((status) => status == AnimeSidecarStatus.completed),
+        ))
+          const CampusMenuItem(value: _Batch.completed, label: '清理完成记录', icon: CampusIcons.history),
+        if (_tasks.values.any((item) => item.state == AnimeDownloadState.completed))
+          const CampusMenuItem(value: _Batch.watched, label: '删除已看完', icon: CampusIcons.delete, destructive: true),
+        if (_tasks.values.any((item) => item.state == AnimeDownloadState.failed))
           const CampusMenuItem(value: _Batch.failed, label: '清除失败任务', icon: CampusIcons.delete, destructive: true),
-        const CampusMenuItem(value: _Batch.restore, label: '恢复离线记录', icon: CampusIcons.sync),
-        const CampusMenuItem(value: _Batch.inspect, label: '检查损坏文件', icon: CampusIcons.search),
+        const CampusMenuItem(value: _Batch.restore, label: '恢复离线记录', icon: CampusIcons.restore),
+        const CampusMenuItem(value: _Batch.settings, label: '下载设置', icon: CampusIcons.settings),
       ],
     );
-    if (action == null || !mounted || _batch != null || _failed || _busy.isNotEmpty || _deleting.isNotEmpty) return;
+    if (action != null && mounted && _canBatch) await _apply(action);
+  }
+
+  Future<void> _apply(_Batch action) async {
+    if (!_canBatch) return;
     setState(() => _batch = action);
     try {
       switch (action) {
@@ -279,7 +497,8 @@ class _QueueState extends State<_Queue> with WidgetsBindingObserver {
           } finally {
             _finishRecovery(cancel);
           }
-          if (mounted && !cancel.isCompleted &&
+          if (mounted &&
+              !cancel.isCompleted &&
               _port.downloadTasks.any((item) => item.state == AnimeDownloadState.paused && item.needsSource)) {
             showCampusToast(context, '部分任务需重新选源');
           }
@@ -288,19 +507,36 @@ class _QueueState extends State<_Queue> with WidgetsBindingObserver {
           final completed = action == _Batch.completed;
           final confirm = await showCampusConfirm(
             context,
-            title: completed ? '清除已完成记录？' : '清除失败任务？',
-            message: completed ? '保留离线文件，可在队列菜单恢复记录。' : '将删除失败任务和对应的暂存文件。',
-            action: '清除',
+            title: completed ? '清理完成记录？' : '清除失败任务？',
+            message: completed ? '只移除队列记录，离线视频仍占用空间，可在菜单恢复。' : '将删除失败任务和对应的暂存文件。',
+            action: completed ? '清理' : '清除',
             destructive: true,
           );
           if (!confirm || !mounted || _failed) return;
           await (completed ? _port.clearCompleted() : _port.clearFailed());
+          if (mounted && completed) showCampusToast(context, '已清理记录，离线视频已保留');
         case _Batch.restore:
           final count = _tasks.length;
           await _port.restoreCompleted();
           if (mounted && _port.downloadTasks.length == count) showCampusToast(context, '没有可恢复的空位或记录');
         case _Batch.inspect:
-          await _inspect();
+          await AnimeDownloadAuditSheet.show(context, widget.service);
+        case _Batch.settings:
+          _downloadSettings(context, widget.service);
+        case _Batch.select:
+          _selecting = _tasks.isNotEmpty;
+        case _Batch.watched:
+          final watched = await _watched();
+          if (!mounted || _failed || ModalRoute.isCurrentOf(context) == false) return;
+          if (watched.isEmpty) {
+            showCampusToast(context, '没有已看完的离线分集');
+            return;
+          }
+          await _applySelected(_Batch.delete, watched, watchedOnly: true);
+        case _Batch.delete:
+        case _Batch.pauseSelected:
+        case _Batch.resumeSelected:
+          await _applySelected(action, _selected.map((key) => _tasks[key]).nonNulls.toList());
       }
     } catch (error, stack) {
       _log(error, stack);
@@ -311,33 +547,139 @@ class _QueueState extends State<_Queue> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _inspect() async {
-    final artifacts = await _port.listCorruptArtifacts();
-    if (!mounted || _failed || ModalRoute.isCurrentOf(context) == false) return;
-    if (artifacts.isEmpty) {
-      showCampusToast(context, '未发现损坏文件');
-      return;
+  // 只对当前队列按番读一次分集进度。远端「已看」不代表本机已播完，换版也不能代删。
+  Future<List<AnimeDownloadItem>> _watched() async {
+    final groups = <String, List<AnimeDownloadItem>>{};
+    for (final task in _tasks.values) {
+      if (task.state == AnimeDownloadState.completed && !task.sidecarStatus.containsValue(AnimeSidecarStatus.pending)) {
+        (groups[task.subject.subjectId] ??= []).add(task);
+      }
     }
-    final size = artifacts.fold<int>(0, (sum, artifact) => sum + artifact.bytes);
-    final confirm = await showCampusConfirm(
-      context,
-      title: '清理损坏文件？',
-      message: '发现 ${artifacts.length} 份损坏的离线文件，占用 ${animeStorageSize(size)}。将删除仍损坏的文件。',
-      action: '清理',
-      destructive: true,
-    );
-    if (!confirm || !mounted || _failed) return;
-    final removed = await _port.cleanCorruptArtifacts(taskKeys: {for (final item in artifacts) item.taskKey});
-    if (mounted) showCampusToast(context, '已清理 $removed 份损坏文件');
+    final watched = <AnimeDownloadItem>[];
+    for (final entry in groups.entries) {
+      if (!mounted || _failed) return [];
+      final progress = await widget.service.workspace.loadTrackingProgress(entry.key, {
+        for (final task in entry.value) task.episodeId,
+      });
+      for (final task in entry.value) {
+        final row = progress[task.episodeId];
+        if (row == null ||
+            !row.playbackCompleted ||
+            row.lastPlayedAt == null ||
+            row.sourceDigest != task.sourceDigest ||
+            row.sourceId.isEmpty ||
+            row.sourceId != task.sourceId ||
+            row.roadKey.isEmpty ||
+            row.roadKey != task.roadKey) {
+          continue;
+        }
+        watched.add(task);
+      }
+    }
+    return watched;
+  }
+
+  Future<void> _applySelected(_Batch action, List<AnimeDownloadItem> selected, {bool watchedOnly = false}) async {
+    if (action == _Batch.delete) {
+      final confirmed = await showCampusConfirm(
+        context,
+        title: watchedOnly ? '删除已看完的分集？' : '删除所选下载？',
+        message: [
+          '将删除 ${selected.length} 集的任务和离线文件，${_sizeLabel(selected)}。',
+          for (final item in selected)
+            [
+              item.subject.displayTitle,
+              item.episodeTitle,
+              _sizeLabel([item]),
+              item.sourceName,
+              item.roadName,
+            ].where((label) => label.isNotEmpty).join(' · '),
+        ].join('\n'),
+        action: '删除',
+        destructive: true,
+      );
+      if (!confirmed || !mounted || _failed) return;
+      // 若确认和事件同帧返回，先拉取最新快照，不能删掉确认后已变化的任务。
+      _refresh();
+      if (_failed) return;
+    }
+    var failed = 0;
+    var skipped = 0;
+    final cancel = _startRecovery();
+    try {
+      for (final item in selected) {
+        if (!mounted || _failed || cancel.isCompleted) break;
+        final key = item.taskKey;
+        final task = _tasks[key];
+        if (task == null ||
+            task.state != item.state ||
+            task.sourceDigest != item.sourceDigest ||
+            task.sourceId != item.sourceId ||
+            task.roadKey != item.roadKey ||
+            task.subject.subjectId != item.subject.subjectId ||
+            task.episodeId != item.episodeId) {
+          skipped++;
+          continue;
+        }
+        try {
+          if (action == _Batch.delete) {
+            if (watchedOnly && task.sidecarStatus.containsValue(AnimeSidecarStatus.pending)) {
+              skipped++;
+              continue;
+            }
+            await _port.deleteDownload(key);
+          } else if (action == _Batch.pauseSelected && _active(task)) {
+            await _port.pauseDownload(key);
+          } else if (action == _Batch.resumeSelected && _resumable(task)) {
+            if (task.needsSource) {
+              if (task.sourceDigest == null || !await _port.recoverDownload(key, cancel: cancel.future)) {
+                failed++;
+              }
+            } else if (task.state == AnimeDownloadState.paused) {
+              await _port.resumeDownload(key);
+            } else {
+              await _port.retryDownload(key);
+            }
+          }
+        } catch (error, stack) {
+          _log(error, stack);
+          failed++;
+        }
+      }
+    } finally {
+      _finishRecovery(cancel);
+    }
+    if (!mounted || _failed) return;
+    if (cancel.isCompleted) {
+      showCampusToast(context, '已停止批量操作');
+    } else if (failed > 0 || skipped > 0) {
+      showCampusToast(
+        context,
+        [if (skipped > 0) '$skipped 集已变化，已跳过', if (failed > 0) '$failed 集操作未完成，可单独重试'].join(' · '),
+      );
+    } else {
+      _clearSelection();
+    }
+  }
+
+  void _clearSelection() {
+    _selected.clear();
+    _selecting = false;
+  }
+
+  void _toggle(String taskKey) {
+    if (!_canBatch) return;
+    setState(() {
+      _selecting = true;
+      if (!_selected.add(taskKey)) _selected.remove(taskKey);
+    });
   }
 
   Future<void> _deleteGroup(BuildContext anchor, AnimeSubject subject) async {
     final id = subject.subjectId;
     final delete = await showCampusMenu<bool>(
       anchor,
-      items: const [
-        CampusMenuItem(value: true, label: '删除整部', icon: CampusIcons.delete, destructive: true),
-      ],
+      items: const [CampusMenuItem(value: true, label: '删除整部', icon: CampusIcons.delete, destructive: true)],
     );
     if (delete != true || !mounted || _locked(id)) return;
     final confirmed = await showCampusConfirm(
@@ -372,8 +714,7 @@ class _QueueState extends State<_Queue> with WidgetsBindingObserver {
       items: [
         if (item.state == AnimeDownloadState.queued)
           const CampusMenuItem(value: _Menu.priority, label: '优先下载', icon: CampusIcons.arrowUp),
-        if (item.state == AnimeDownloadState.completed &&
-            !item.sidecarStatus.containsValue(AnimeSidecarStatus.pending))
+        if (item.state == AnimeDownloadState.completed && !item.sidecarStatus.containsValue(AnimeSidecarStatus.pending))
           for (final kind in AnimeSidecarKind.values)
             if (item.sidecarStatus[kind] == AnimeSidecarStatus.failed)
               CampusMenuItem(
@@ -467,7 +808,9 @@ class _QueueState extends State<_Queue> with WidgetsBindingObserver {
       final cancel = _startRecovery();
       try {
         if (await _port.recoverDownload(item.taskKey, cancel: cancel.future, sidecar: sidecar)) return;
-        if (!mounted || cancel.isCompleted || _tasks[item.taskKey]?.state != item.state ||
+        if (!mounted ||
+            cancel.isCompleted ||
+            _tasks[item.taskKey]?.state != item.state ||
             ModalRoute.isCurrentOf(context) == false) {
           return;
         }
@@ -482,12 +825,14 @@ class _QueueState extends State<_Queue> with WidgetsBindingObserver {
         _finishRecovery(cancel);
       }
     }
-    if (mounted) await showAnimeSourceSheet(context, service: widget.service, subject: item.subject);
+    if (mounted) await AnimeRoutes.sources(context, widget.service, item.subject, target: item.episode);
   }
 
   Future<void> _run(AnimeDownloadItem item, {_Menu? menu, BuildContext? anchor}) async {
     final key = item.taskKey;
-    if (_failed || _busy.containsKey(key) || _deleting.contains(item.subject.subjectId) || !_tasks.containsKey(key)) return;
+    if (_failed || _busy.containsKey(key) || _deleting.contains(item.subject.subjectId) || !_tasks.containsKey(key)) {
+      return;
+    }
     if (menu == _Menu.priority && _tasks[key]?.state != AnimeDownloadState.queued) return;
     final opening = menu == null && item.state == AnimeDownloadState.completed;
     if (opening && _opening) return;
@@ -542,116 +887,383 @@ class _QueueState extends State<_Queue> with WidgetsBindingObserver {
     }
   }
 
-  Widget _heading(AnimeSubject subject, int count) {
-    final id = subject.subjectId;
-    return Padding(
-      padding: const EdgeInsets.only(top: CampusGap.medium, left: CampusGap.small),
-      child: Row(
-        spacing: CampusGap.small,
-        children: [
-          Expanded(
-            child: Semantics(
-              header: true,
-              child: Text(
-                subject.displayTitle,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-            ),
+  CampusModuleBar _bar() {
+    if (_selecting) {
+      final allSelected = _selected.length == _tasks.length;
+      return CampusModuleBar(
+        title: Text('已选 ${_selected.length} 集'),
+        closing: true,
+        onBack: _leaveSelection,
+        actions: [
+          CampusGlassCircleButton(
+            icon: const CampusIcon(CampusIcons.selectMultiple),
+            size: 44,
+            active: allSelected,
+            label: allSelected ? '取消全选' : '全选',
+            onPressed: !_canBatch
+                ? null
+                : () => setState(() {
+                    if (allSelected) {
+                      _selected.clear();
+                    } else {
+                      _selected.addAll(_tasks.keys);
+                    }
+                  }),
           ),
-          Text('$count 集', style: Theme.of(context).textTheme.bodyMedium),
+        ],
+      );
+    }
+    final running = _batch == _Batch.pause || _batch != _Batch.resume && _tasks.values.any(_active);
+    final canControl = running || _tasks.values.any((item) => item.state == AnimeDownloadState.paused);
+    final controlling = _batch == _Batch.pause || _batch == _Batch.resume;
+    return CampusModuleBar(
+      title: const Text('离线下载'),
+      actions: [
+        if (!_failed && _used != null) ...[
+          if (_tasks.isNotEmpty || controlling)
+            CampusGlassCircleButton(
+              size: 44,
+              icon: CampusIcon(running ? CampusIcons.pause : CampusIcons.resume),
+              label: running ? '全部暂停' : '全部继续',
+              busy: controlling,
+              onPressed: _canBatch && canControl ? () => _apply(running ? _Batch.pause : _Batch.resume) : null,
+            ),
           Builder(
-            builder: (anchor) => IconButton(
-              tooltip: '番剧操作',
-              onPressed: _locked(id) ? null : () => _deleteGroup(anchor, subject),
-              icon: _deleting.contains(id) ? const CampusLoader(size: 22) : const CampusIcon(CampusIcons.manage),
+            builder: (anchor) => CampusGlassCircleButton(
+              size: 44,
+              label: '队列操作',
+              busy: _batch != null && !controlling && _batch != _Batch.inspect,
+              icon: const CampusIcon(CampusIcons.manage),
+              onPressed: _canBatch ? () => _batchMenu(anchor) : null,
             ),
           ),
         ],
+      ],
+    );
+  }
+
+  void _leaveSelection() {
+    if (_batch != null) {
+      _cancelRecovery();
+    } else {
+      setState(_clearSelection);
+    }
+  }
+
+  Widget _batchBar() {
+    final selected = _selected.map((key) => _tasks[key]).nonNulls;
+    CampusBatchButton button(String label, IconData icon, _Batch action, bool enabled) => CampusBatchButton(
+      icon: icon,
+      label: label,
+      destructive: action == _Batch.delete,
+      busy: _batch == action,
+      onTap: _canBatch && enabled ? () => _apply(action) : null,
+    );
+    return SafeArea(
+      top: false,
+      minimum: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.small),
+      child: Center(
+        heightFactor: 1,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: AnimeWidth.form),
+          child: CampusToastAnchor(
+            child: CampusOverlayGlass(
+              floating: true,
+              radius: CampusGap.section,
+              child: CampusBatchBar(
+                count: _selected.length,
+                actions: [
+                  button('暂停', CampusIcons.pause, _Batch.pauseSelected, selected.any(_active)),
+                  button('继续', CampusIcons.resume, _Batch.resumeSelected, selected.any(_resumable)),
+                  button('删除', CampusIcons.delete, _Batch.delete, selected.isNotEmpty),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
 
   @override
-  Widget build(BuildContext context) {
-    if (_failed) return CampusLoadError(message: '读取下载任务失败', onRetry: _listen);
-    if (widget.port != null && _used == null) return const CampusLoading(label: '正在核对离线文件');
+  Widget build(BuildContext context) => PopScope<Object?>(
+    canPop: !_selecting,
+    onPopInvokedWithResult: (didPop, _) {
+      if (!didPop && _selecting) _leaveSelection();
+    },
+    child: Scaffold(
+      appBar: _bar(),
+      body: CampusScrollFade(
+        child: SafeArea(
+          bottom: false,
+          child: AnimePosterScope(
+            detail: widget.service.ports.detail,
+            automatic: widget.service.ports.browse,
+            active: widget.service.ports.browse?.autoBrowseAllowed == true,
+            child: AnimeContent(width: AnimeWidth.list, child: _body()),
+          ),
+        ),
+      ),
+      bottomNavigationBar: _selecting ? _batchBar() : null,
+    ),
+  );
+
+  Widget _body() {
+    if (_failed) {
+      return SingleChildScrollView(
+        padding: const EdgeInsets.all(CampusGap.large),
+        child: CampusSurface(
+          child: CampusLoadError(message: '读不到离线目录', onRetry: _listen),
+        ),
+      );
+    }
+    if (widget.port == null) {
+      return const CampusIllustratedEmpty(icon: CampusIcons.download, title: '当前工作区不支持离线下载');
+    }
+    return AnimeSkeleton.episodes(loading: _used == null, child: _used == null ? const SizedBox.shrink() : _list());
+  }
+
+  Widget _list() {
     final groups = <String, List<AnimeDownloadItem>>{};
     for (final item in _tasks.values) {
       (groups[item.subject.subjectId] ??= []).add(item);
     }
-    // 合并到一个惰性列表，避免为每部番剧一次构造一个分组及其首行。
-    final rows = [
-      for (final group in groups.values)
-        for (final (index, item) in group.indexed) (item, index == 0 ? group.length : 0),
-    ];
+    // 所有分组共用一份惰性列表，长番不会一次构建几百行，也不提前创建屏外组头。
+    final rows = <({List<AnimeDownloadItem> group, int index})>[];
+    for (final group in groups.values) {
+      rows.add((group: group, index: -1));
+      if (_collapsed.contains(group.first.subject.subjectId)) continue;
+      group.sort(_episodeOrder);
+      for (var i = 0; i < group.length; i++) {
+        rows.add((group: group, index: i));
+      }
+    }
     return ListView.builder(
       padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
       itemCount: rows.isEmpty ? 2 : rows.length + 1,
       itemBuilder: (context, index) {
-        if (index == 0) {
-          return _Quota(
-            service: widget.service,
-            used: _used,
-            busy: _batch != null,
-            onMenu: _batch == null && _busy.isEmpty && _deleting.isEmpty ? _batchMenu : null,
-          );
-        }
+        if (index == 0) return AnimeDownloadUsage(service: widget.service, used: _used!, tasks: _tasks.values);
         if (rows.isEmpty) {
-          final palette = CampusPalette.of(context);
-          return Padding(
-            padding: const EdgeInsets.only(top: CampusGap.section),
-            child: Column(
-              spacing: CampusGap.medium,
-              children: [
-                CampusIcon(CampusIcons.download, color: palette.onSurfaceVariant, size: 36),
-                Text(widget.port == null ? '当前工作区不支持离线下载' : '还没有离线任务'),
-              ],
+          return CampusIllustratedEmpty(
+            icon: CampusIcons.download,
+            title: '还没有离线番剧',
+            subtitle: '选好番源后可以把剧集存到本机',
+            action: FilledButton.tonalIcon(
+              onPressed: () => AnimeRoutes.search(context, widget.service),
+              icon: const CampusIcon(CampusIcons.search),
+              label: const Text('去找番'),
             ),
           );
         }
-        final (item, count) = rows[index - 1];
-        final subject = item.subject;
-        final busy = _busy.containsKey(item.taskKey);
-        final disabled = busy || _deleting.contains(subject.subjectId);
+        final row = rows[index - 1];
+        final group = row.group;
+        final subject = group.first.subject;
+        final id = subject.subjectId;
+        if (row.index < 0) {
+          return AnimeDownloadGroup(
+            key: ValueKey('group:$id'),
+            items: group,
+            expanded: !_collapsed.contains(id),
+            busy: _deleting.contains(id),
+            selecting: _selecting,
+            onToggle: () => setState(() {
+              if (!_collapsed.add(id)) _collapsed.remove(id);
+            }),
+            onMenu: _batch != null || _locked(id) ? null : (anchor) => _deleteGroup(anchor, subject),
+          );
+        }
+        final item = group[row.index];
+        final key = item.taskKey;
+        final busy = _busy.containsKey(key);
+        final disabled = busy || _deleting.contains(id) || _batch != null;
         final canOpen = !_opening || item.state != AnimeDownloadState.completed;
-        return Column(
-          key: ValueKey(item.taskKey),
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (count > 0) _heading(subject, count),
-            _Episode(
-              item: item,
-              busy: busy,
-              menuBusy: _busy[item.taskKey] != null,
-              onPressed: disabled || !canOpen ? null : () => _run(item),
-              onMenu: disabled ? null : (anchor) => _menu(anchor, item),
-            ),
-          ],
+        return _Episode(
+          key: ValueKey(key),
+          item: item,
+          last: row.index + 1 == group.length,
+          busy: busy,
+          menuBusy: _busy[key] != null,
+          retrying: switch (_busy[key]) {
+            _Menu.retryDanmaku => AnimeSidecarKind.danmaku,
+            _Menu.retrySubtitle => AnimeSidecarKind.subtitle,
+            _ => null,
+          },
+          localOnly: widget.service.ports.browse?.autoBrowseAllowed == false,
+          selected: _selecting ? _selected.contains(key) : null,
+          onToggle: () => _toggle(key),
+          onPressed: disabled || !canOpen ? null : () => _run(item),
+          onMenu: disabled ? null : (anchor) => _menu(anchor, item),
+          onRetry: disabled || item.sidecarStatus.containsValue(AnimeSidecarStatus.pending)
+              ? null
+              : (kind) => _run(item, menu: kind == AnimeSidecarKind.danmaku ? _Menu.retryDanmaku : _Menu.retrySubtitle),
+          onSettings: () => _downloadSettings(context, widget.service),
         );
       },
     );
   }
 }
 
+bool _active(AnimeDownloadItem item) =>
+    item.state == AnimeDownloadState.running ||
+    item.state == AnimeDownloadState.queued ||
+    item.sidecarStatus.containsValue(AnimeSidecarStatus.pending);
+
+bool _resumable(AnimeDownloadItem item) =>
+    item.state == AnimeDownloadState.paused || item.state == AnimeDownloadState.failed;
+
+int _episodeOrder(AnimeDownloadItem a, AnimeDownloadItem b) {
+  final number = (a.episode?.episodeNumber ?? double.infinity).compareTo(b.episode?.episodeNumber ?? double.infinity);
+  if (number != 0) return number;
+  final order = (a.episode?.sortOrder ?? 0).compareTo(b.episode?.sortOrder ?? 0);
+  if (order != 0) return order;
+  return a.taskKey.compareTo(b.taskKey);
+}
+
+// 工作区重开后任务元数据可能没有文件大小，不用 0 B 代表整集视频。
+String _sizeLabel(List<AnimeDownloadItem> items) {
+  final known = items.fold<int>(0, (sum, item) => sum + item.receivedBytes);
+  final unknown = items.any((item) => item.state == AnimeDownloadState.completed && item.receivedBytes == 0);
+  if (!unknown) return animeBytes(known);
+  return known > 0 ? '至少 ${animeBytes(known)}' : '大小未知';
+}
+
+/// 可收起的番剧组头。展开时分集由同一列表按需创建，首尾共同构成一张卡片。
+class AnimeDownloadGroup extends StatelessWidget {
+  const AnimeDownloadGroup({
+    super.key,
+    required this.items,
+    required this.expanded,
+    required this.busy,
+    required this.selecting,
+    required this.onToggle,
+    this.onMenu,
+  });
+
+  final List<AnimeDownloadItem> items;
+  final bool expanded;
+  final bool busy;
+  final bool selecting;
+  final VoidCallback onToggle;
+  final ValueChanged<BuildContext>? onMenu;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CampusPalette.of(context);
+    final text = Theme.of(context).textTheme;
+    final subject = items.first.subject;
+    return Padding(
+      padding: const EdgeInsets.only(top: CampusGap.medium),
+      child: CampusCardRow(
+        first: true,
+        last: !expanded,
+        child: Material(
+          color: campusSurfaceFill(context),
+          child: Row(
+            children: [
+              Expanded(
+                child: Semantics(
+                  header: true,
+                  button: true,
+                  expanded: expanded,
+                  child: InkWell(
+                    onTap: onToggle,
+                    child: Padding(
+                      padding: const EdgeInsets.all(CampusGap.medium),
+                      child: Row(
+                        spacing: CampusGap.small,
+                        children: [
+                          if (subject.coverUrl.isNotEmpty ||
+                              subject.coverMediumUrl.isNotEmpty ||
+                              subject.coverLargeUrl.isNotEmpty)
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(CampusGap.small),
+                              child: SizedBox(width: 40, height: 60, child: AnimePosterImage.cover(subject)),
+                            ),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  subject.displayTitle,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: text.titleMedium,
+                                ),
+                                DotSeparatedText(
+                                  '${items.length} 集 · ${_sizeLabel(items)}',
+                                  style: text.bodyMedium?.copyWith(
+                                    color: palette.onSurfaceVariant,
+                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          CampusIcon(
+                            expanded ? CampusIcons.collapse : CampusIcons.expand,
+                            size: 20,
+                            color: palette.onSurfaceVariant,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              if (!selecting)
+                Builder(
+                  builder: (anchor) => IconButton(
+                    tooltip: '番剧操作',
+                    onPressed: onMenu == null ? null : () => onMenu!(anchor),
+                    icon: busy ? const CampusLoader(size: 22) : const CampusIcon(CampusIcons.manage),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _Episode extends StatelessWidget {
-  const _Episode({required this.item, required this.busy, required this.menuBusy, this.onPressed, this.onMenu});
+  const _Episode({
+    super.key,
+    required this.item,
+    required this.busy,
+    required this.menuBusy,
+    required this.retrying,
+    required this.localOnly,
+    required this.last,
+    required this.selected,
+    required this.onToggle,
+    required this.onSettings,
+    this.onPressed,
+    this.onMenu,
+    this.onRetry,
+  });
 
   final AnimeDownloadItem item;
   final bool busy;
   final bool menuBusy;
+  final AnimeSidecarKind? retrying;
+  final bool localOnly;
+  final bool last;
+  final bool? selected;
+  final VoidCallback onToggle;
+  final VoidCallback onSettings;
   final VoidCallback? onPressed;
   final ValueChanged<BuildContext>? onMenu;
+  final ValueChanged<AnimeSidecarKind>? onRetry;
 
   String? get _failure => switch (item.failure) {
     AnimeDownloadFailure.restricted => '未获下载授权',
     AnimeDownloadFailure.quota => '离线配额已满',
-    AnimeDownloadFailure.network => '网络异常',
+    AnimeDownloadFailure.network => localOnly ? '等待联网' : '网络异常',
     AnimeDownloadFailure.timeout => '请求超时',
     AnimeDownloadFailure.http => '来源响应异常',
-    AnimeDownloadFailure.invalidMedia => '媒体格式异常',
-    AnimeDownloadFailure.storage => '存储异常',
+    AnimeDownloadFailure.invalidMedia => '视频无效',
+    AnimeDownloadFailure.storage => '检查存储空间',
     null => null,
   };
 
@@ -659,92 +1271,154 @@ class _Episode extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = CampusPalette.of(context);
     final text = Theme.of(context).textTheme;
+    final muted = text.bodyMedium?.copyWith(
+      color: colors.onSurfaceVariant,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
     final state = item.state;
     final complete = state == AnimeDownloadState.completed;
     final (status, action, icon) = switch (state) {
       AnimeDownloadState.queued => ('排队中', '暂停下载', CampusIcons.pause),
       AnimeDownloadState.running => ('下载中', '暂停下载', CampusIcons.pause),
-      AnimeDownloadState.paused => ('已暂停', '继续下载', CampusIcons.download),
+      AnimeDownloadState.paused => (localOnly ? '等待联网' : '已暂停', '继续下载', CampusIcons.download),
       AnimeDownloadState.failed => ('下载失败', '重试下载', CampusIcons.sync),
-      AnimeDownloadState.completed => ('已完成', '离线播放', CampusIcons.resume),
+      AnimeDownloadState.completed => ('可播放', '离线播放', CampusIcons.resume),
     };
-    final segments = item.totalSegments;
-    final total = segments ?? item.totalBytes;
-    final completed = segments == null ? item.receivedBytes : item.completedSegments;
+    final bytesKnown = (item.totalBytes ?? 0) > 0;
+    final segmentsKnown = !bytesKnown && (item.totalSegments ?? 0) > 0;
+    final total = bytesKnown ? item.totalBytes : item.totalSegments;
+    final completed = bytesKnown ? item.receivedBytes : item.completedSegments;
     final progress = total == null || total <= 0 ? null : (completed / total).clamp(0.0, 1.0);
-    final selectSource = item.needsSource && item.sourceDigest == null &&
-        (state == AnimeDownloadState.paused || state == AnimeDownloadState.failed);
+    final selectSource = item.needsSource && item.sourceDigest == null && _resumable(item);
     final info = [
       status,
       if (state == AnimeDownloadState.failed && _failure != null) _failure!,
       if (selectSource) '需重新选择原线路和分集',
-      if (complete)
-        for (final entry in item.sidecarStatus.entries)
-          switch (entry.value) {
-            AnimeSidecarStatus.pending => entry.key == AnimeSidecarKind.danmaku ? '弹幕下载中' : '字幕下载中',
-            AnimeSidecarStatus.failed => entry.key == AnimeSidecarKind.danmaku ? '弹幕失败' : '字幕失败',
-            AnimeSidecarStatus.completed => entry.key == AnimeSidecarKind.danmaku ? '已有弹幕' : '已有字幕',
-          },
-      if (item.receivedBytes > 0 && !complete) animeStorageSize(item.receivedBytes),
-      if (segments != null && !complete) '${item.completedSegments}/$segments 片',
-      if (progress != null && !complete) '${(progress * 100).floor()}%',
+      if (item.receivedBytes > 0 || state == AnimeDownloadState.running && progress == null)
+        animeBytes(item.receivedBytes),
+      if (segmentsKnown && !complete) '${item.completedSegments}/$total 片',
+      if (total != null && total > 0 && !complete) '${(completed * 100 ~/ total).clamp(0, 100)}%',
     ];
     final glyph = CampusIcon(selectSource ? CampusIcons.search : icon, size: 20);
-    return CampusSurface(
-      padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.small),
-      margin: const EdgeInsets.only(bottom: CampusGap.small),
-      // 异步读取导出选项时，保留已完成行的 InkWell 和菜单锚点。忙碌时 onPressed 为空。
-      onTap: complete ? () => onPressed?.call() : null,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: CampusGap.tight,
-        children: [
-          Row(
+    return CampusCardRow(
+      first: false,
+      last: last,
+      child: Material(
+        color: campusSurfaceFill(context, selected: selected == true),
+        child: InkWell(
+          // 保持菜单锚点挂载，以便导出选项跨帧返回后仍从原按钮弹出。
+          onTap: selected != null
+              ? onToggle
+              : complete
+              ? onPressed
+              : null,
+          onLongPress: selected == null ? onToggle : null,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Expanded(
+              Divider(height: 1, indent: CampusGap.medium, endIndent: CampusGap.medium, color: colors.outlineSubtle),
+              Padding(
+                padding: const EdgeInsets.all(CampusGap.medium),
                 child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   spacing: CampusGap.tight,
                   children: [
-                    Text(item.episodeTitle, maxLines: 2, overflow: TextOverflow.ellipsis, style: text.bodyLarge),
-                    if (item.sourceName.isNotEmpty || item.roadName.isNotEmpty)
-                      Text(
-                        [item.sourceName, item.roadName].where((s) => s.isNotEmpty).join(' · '),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: text.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            spacing: CampusGap.tight,
+                            children: [
+                              Text(item.episodeTitle, style: text.bodyLarge),
+                              if (item.sourceName.isNotEmpty || item.roadName.isNotEmpty)
+                                DotSeparatedText(
+                                  [item.sourceName, item.roadName].where((s) => s.isNotEmpty).join(' · '),
+                                  style: muted,
+                                ),
+                            ],
+                          ),
+                        ),
+                        if (selected != null)
+                          Checkbox(
+                            semanticLabel: '选择${item.episodeTitle}',
+                            value: selected,
+                            onChanged: (_) => onToggle(),
+                          )
+                        else ...[
+                          IconButton.filledTonal(
+                            tooltip: selectSource ? '重新选源' : action,
+                            onPressed: onPressed,
+                            icon: busy && !menuBusy ? CampusProgressRing(size: 28, child: glyph) : glyph,
+                          ),
+                          Builder(
+                            builder: (anchor) => IconButton(
+                              tooltip: '分集操作',
+                              icon: menuBusy && retrying == null
+                                  ? const CampusLoader(size: 22)
+                                  : const CampusIcon(CampusIcons.manage),
+                              onPressed: onMenu == null ? null : () => onMenu!(anchor),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    if (state == AnimeDownloadState.running || progress != null && !complete)
+                      LinearProgressIndicator(
+                        semanticsLabel: '本集下载进度',
+                        value: progress,
+                        borderRadius: BorderRadius.circular(CampusGap.small),
+                        color: colors.accent,
+                        trackGap: 0,
+                        stopIndicatorRadius: 0,
                       ),
+                    DotSeparatedText(
+                      info.join(' · '),
+                      style: state == AnimeDownloadState.failed ? muted?.copyWith(color: colors.danger) : muted,
+                    ),
+                    if (item.failure == AnimeDownloadFailure.quota && selected == null)
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton.icon(
+                          onPressed: onSettings,
+                          icon: const CampusIcon(CampusIcons.settings),
+                          label: const Text('调整上限'),
+                        ),
+                      ),
+                    if (complete)
+                      for (final entry in item.sidecarStatus.entries)
+                        if (entry.value != AnimeSidecarStatus.completed) _sidecar(context, entry.key, entry.value),
                   ],
-                ),
-              ),
-              IconButton.filledTonal(
-                tooltip: selectSource ? '重新选源' : action,
-                onPressed: onPressed,
-                icon: busy && !menuBusy ? CampusProgressRing(size: 28, child: glyph) : glyph,
-              ),
-              Builder(
-                builder: (anchor) => IconButton(
-                  tooltip: '分集操作',
-                  icon: menuBusy ? const CampusLoader(size: 22) : const CampusIcon(CampusIcons.manage),
-                  onPressed: onMenu == null ? null : () => onMenu!(anchor),
                 ),
               ),
             ],
           ),
-          if (state == AnimeDownloadState.running || progress != null && !complete)
-            LinearProgressIndicator(
-              semanticsLabel: '本集下载进度',
-              value: progress,
-              borderRadius: BorderRadius.circular(CampusGap.small),
-            ),
-          DotSeparatedText(
-            info.join(' · '),
-            style: text.bodyMedium?.copyWith(
-              color: state == AnimeDownloadState.failed ? colors.attentionText : colors.onSurfaceVariant,
-            ),
-          ),
-        ],
+        ),
       ),
+    );
+  }
+
+  Widget _sidecar(BuildContext context, AnimeSidecarKind kind, AnimeSidecarStatus state) {
+    final label = kind == AnimeSidecarKind.danmaku ? '弹幕' : '字幕';
+    final failed = state == AnimeSidecarStatus.failed;
+    final palette = CampusPalette.of(context);
+    return Wrap(
+      spacing: CampusGap.small,
+      runSpacing: CampusGap.tight,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Text(
+          failed ? '$label失败' : '$label下载中',
+          style: Theme.of(context).textTheme.bodyMedium
+              ?.copyWith(color: failed ? palette.attentionText : palette.onSurfaceVariant),
+        ),
+        if (failed && selected == null)
+          TextButton.icon(
+            onPressed: onRetry == null ? null : () => onRetry!(kind),
+            icon: retrying == kind ? const CampusLoader(size: 18) : const CampusIcon(CampusIcons.sync, size: 18),
+            label: const Text('重试'),
+          ),
+      ],
     );
   }
 }

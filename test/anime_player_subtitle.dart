@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/danmaku/anime_danmaku_engine.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
@@ -13,6 +14,8 @@ import 'package:superxd/toolbox/cinema/anime/player/anime_subtitle_sheet.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 
 const _srt = '1\n00:00:01,000 --> 00:00:02,000\n合成字幕\n';
+
+void main() => registerSubtitleTests();
 
 class _SubtitleEngine extends Fake implements CinemaEngine, CinemaEngineExtras {
   final captions = StreamController<String>.broadcast(sync: true);
@@ -23,8 +26,7 @@ class _SubtitleEngine extends Fake implements CinemaEngine, CinemaEngineExtras {
   CinemaEngineKind get kind => CinemaEngineKind.mpv;
 
   @override
-  CinemaEngineCapabilities get capabilities =>
-      const CinemaEngineCapabilities(subtitleTracks: true, subtitleText: true);
+  CinemaEngineCapabilities get capabilities => const CinemaEngineCapabilities(subtitleTracks: true, subtitleText: true);
 
   @override
   Stream<String> takeSubtitleText() => captions.stream;
@@ -41,20 +43,22 @@ class _SubtitleEngine extends Fake implements CinemaEngine, CinemaEngineExtras {
   Future<void> setSubtitleDelay(Duration delay) async => this.delay = delay;
 }
 
+class _NoSubtitleEngine extends Fake implements CinemaEngine, CinemaEngineExtras {
+  @override
+  CinemaEngineKind get kind => CinemaEngineKind.system;
+
+  @override
+  CinemaEngineCapabilities get capabilities => const CinemaEngineCapabilities();
+}
+
 Future<(_SubtitleEngine, AnimeMediaClock, AnimeSubtitleController)> _mount(
   WidgetTester tester, {
   AnimePlayerSidecar? sidecar,
 }) async {
   final origin = tester.binding.clock.now();
-  final clock = AnimeMediaClock(
-    now: () => tester.binding.clock.now().difference(origin),
-  );
+  final clock = AnimeMediaClock(now: () => tester.binding.clock.now().difference(origin));
   final engine = _SubtitleEngine();
-  final subtitles = AnimeSubtitleController(
-    clock: clock,
-    engine: engine,
-    sidecar: () => sidecar,
-  );
+  final subtitles = AnimeSubtitleController(clock: clock, engine: engine, sidecar: () => sidecar);
   addTearDown(() async {
     subtitles.dispose();
     clock.dispose();
@@ -73,7 +77,7 @@ Future<(_SubtitleEngine, AnimeMediaClock, AnimeSubtitleController)> _mount(
 
 void registerSubtitleTests() {
   group('动漫播放器字幕', () {
-    testWidgets('自动请求被拒时可以手动取片源字幕，换源时不继承旧租约字幕', (tester) async {
+    testWidgets('自动请求被拒时可以手动取线路字幕，换源时不继承旧租约字幕', (tester) async {
       final requests = <bool>[];
       final (_, clock, subtitles) = await _mount(
         tester,
@@ -86,12 +90,13 @@ void registerSubtitleTests() {
       expect(subtitles.hasExternalTrack, isFalse);
       final closed = subtitles.show(tester.element(find.byType(Scaffold)));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text('片源字幕'));
-      await tester.tap(find.text('片源字幕'));
+      await tester.ensureVisible(find.text('读取线路字幕'));
+      await tester.tap(find.text('读取线路字幕'));
       await tester.pumpAndSettle();
       expect(requests, [true, false]);
       expect(subtitles.hasExternalTrack, isTrue);
-      expect(find.text('片源字幕'), findsNothing);
+      expect(find.text('读取线路字幕'), findsNothing);
+      expect(find.text('线路附带'), findsOneWidget);
       await tester.tap(find.byTooltip('关闭面板'));
       await tester.pumpAndSettle();
       await closed;
@@ -101,6 +106,108 @@ void registerSubtitleTests() {
       final (_, _, next) = await _mount(tester);
       await next.restoreFrom(subtitles);
       expect(next.hasExternalTrack, isFalse);
+    });
+
+    testWidgets('窄抽屉切换内封、线路附带和本机文件，不重复读取线路字幕', (tester) async {
+      var requests = 0;
+      final (engine, clock, subtitles) = await _mount(
+        tester,
+        sidecar: (stop, {required automatic}) async {
+          requests++;
+          return utf8.encode(_srt);
+        },
+      );
+      await subtitles.loadSidecar();
+      await subtitles.loadText(_srt.replaceFirst('合成字幕', '本机字幕'));
+      clock.update(position: const Duration(seconds: 1));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: Scaffold(
+            body: Row(
+              children: [
+                Expanded(child: subtitles.overlay()),
+                SizedBox(
+                  width: 320,
+                  height: 280,
+                  child: MediaQuery(
+                    data: const MediaQueryData(textScaler: TextScaler.linear(1.3)),
+                    child: subtitles.panel(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('本机字幕'), findsWidgets);
+      expect(find.text('内封'), findsOneWidget);
+      expect(find.byTooltip('关闭面板'), findsNothing);
+      Future<void> choose(String title) async {
+        final item = find.text(title);
+        await tester.ensureVisible(item);
+        await tester.pumpAndSettle();
+        await tester.tap(item);
+        await tester.pumpAndSettle();
+      }
+
+      await choose('线路附带');
+      expect(find.text('合成字幕'), findsWidgets);
+      await choose('轨道甲');
+      engine.captions.add('内封字幕');
+      await tester.pump();
+      expect(find.text('内封字幕'), findsWidgets);
+      await choose('本机文件');
+      expect(find.text('本机字幕'), findsWidgets);
+      expect(requests, 1);
+      final slider = find.byType(CampusSlider).last;
+      await tester.ensureVisible(slider);
+      await tester.pumpAndSettle();
+      final previous = subtitles.avoidBottomFraction.value;
+      await tester.tap(slider);
+      await tester.pumpAndSettle();
+      expect(find.text('背景 50%'), findsOneWidget);
+      expect(subtitles.avoidBottomFraction.value, greaterThan(previous));
+      final (_, newClock, next) = await _mount(tester);
+      await next.restoreFrom(subtitles);
+      newClock.update(position: const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('本机字幕'), findsWidgets);
+      final closed = next.show(tester.element(find.byType(Scaffold)));
+      await tester.pumpAndSettle();
+      expect(find.text('线路附带'), findsNothing);
+      expect(find.text('背景 50%'), findsOneWidget);
+      await tester.tap(find.byTooltip('关闭面板'));
+      await tester.pumpAndSettle();
+      await closed;
+    });
+
+    testWidgets('内核没有字幕端口时不显示伪造的内封和线路开关', (tester) async {
+      final origin = tester.binding.clock.now();
+      final clock = AnimeMediaClock(now: () => tester.binding.clock.now().difference(origin));
+      final subtitles = AnimeSubtitleController(clock: clock, engine: _NoSubtitleEngine());
+      addTearDown(() {
+        subtitles.dispose();
+        clock.dispose();
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: Scaffold(body: SizedBox(width: 320, height: 280, child: subtitles.panel())),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('内封'), findsNothing);
+      expect(find.text('线路附带'), findsNothing);
+      expect(find.text('关闭字幕'), findsNothing);
+      expect(find.text('字幕样式'), findsNothing);
+      expect(find.text('导入字幕'), findsOneWidget);
+      await subtitles.loadText(_srt);
+      await tester.pumpAndSettle();
+      expect(find.text('本机文件'), findsOneWidget);
+      expect(find.text('字幕样式'), findsOneWidget);
+      expect(find.text('关闭字幕'), findsOneWidget);
     });
 
     testWidgets('切回内嵌轨会取消在途片源字幕，迟到的内容不覆盖用户选择', (tester) async {
@@ -130,19 +237,14 @@ void registerSubtitleTests() {
         await tester.pump();
         final active = ms >= 1000 && ms < 2000;
         expect(find.text('合成字幕'), active ? findsWidgets : findsNothing);
-        expect(
-          subtitles.avoidBottomFraction.value,
-          active ? greaterThan(0) : equals(0),
-        );
+        expect(subtitles.avoidBottomFraction.value, active ? greaterThan(0) : equals(0));
       }
       expect(clock.playing, isFalse);
     });
 
     testWidgets('WebVTT 在两次位置回报之间跟随倍速和缓冲', (tester) async {
       final (_, clock, subtitles) = await _mount(tester);
-      await subtitles.loadText(
-        'WEBVTT\n\n00:00.100 --> 00:00.300\n<b>短句</b>\n',
-      );
+      await subtitles.loadText('WEBVTT\n\n00:00.100 --> 00:00.300\n<b>短句</b>\n');
       clock.update(playing: true, playbackRate: 2);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
@@ -179,9 +281,7 @@ Dialogue: 0:00:01.00,0:00:02.00,{\an2}上行\N下行''');
 
     testWidgets('字幕偏移受解析器上限约束，重叠双语按原顺序显示', (tester) async {
       final (_, clock, subtitles) = await _mount(tester);
-      await subtitles.loadText(
-        '$_srt\n2\n00:00:01,000 --> 00:00:02,500\nSecond\n',
-      );
+      await subtitles.loadText('$_srt\n2\n00:00:01,000 --> 00:00:02,500\nSecond\n');
       await subtitles.setOffsetMs(40001);
       expect(subtitles.offsetMs, 30000);
       clock.update(position: const Duration(seconds: 31));
@@ -199,8 +299,7 @@ Dialogue: 0:00:01.00,0:00:02.00,{\an2}上行\N下行''');
       await tester.runAsync(() async {
         final dir = await Directory.systemTemp.createTemp('anime_subtitles_');
         try {
-          final file = await File('${dir.path}/subtitle.srt')
-              .writeAsString(_srt);
+          final file = await File('${dir.path}/subtitle.srt').writeAsString(_srt);
           await subtitles.loadFile(file.path);
         } finally {
           await dir.delete(recursive: true);

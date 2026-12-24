@@ -6,9 +6,13 @@ import 'package:superxd/domain/anime_danmaku_models.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/display_orientation.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_controls.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
+
+void main() => registerFlowTests();
 
 final flowSubject = AnimeSubject(subjectId: 'series', title: '合成星空', updatedAt: DateTime.utc(2026));
 const flowEpisode = AnimeEpisode(subjectId: 'series', seasonId: 'season', episodeId: 'ep1', episodeNumber: 1, title: '第一集');
@@ -39,6 +43,12 @@ class FlowWorkspace extends Fake implements AnimeGatewayPort {
     reads.add((subjectId, episodeId));
     return saved?.subjectId == subjectId && saved?.episodeId == episodeId ? saved : null;
   }
+
+  @override
+  Future<Map<String, AnimeWatchProgress?>> loadTrackingProgress(String subjectId, Set<String> episodeIds) async => {
+    if (saved case final progress? when progress.subjectId == subjectId && episodeIds.contains(progress.episodeId))
+      progress.episodeId: progress,
+  };
 
   @override
   Future<void> saveProgress(AnimeWatchProgress progress) async {
@@ -225,18 +235,20 @@ class FlowFixture {
   final cancelled = <String>[];
   final confirmed = <String>[];
   final playback = <(String, bool)>[];
+  final synced = <AnimeWatchProgress>[];
   bool waitForFrame = false;
   Duration otherDuration = const Duration(minutes: 24);
   Completer<void>? waitForSource;
   bool reject = false;
 
-  AnimePlayerSource _source(String id, String name) => AnimePlayerSource(
+  AnimePlayerSource _source(String id, String name, {bool canAutoNext = false}) => AnimePlayerSource(
     sourceId: id,
     name: name,
     roadKey: 'road-$id',
     roadName: '线路$id',
     ruleName: '规则$id',
     cutKey: 'cut-$id',
+    canAutoNext: canAutoNext,
     // 乙源中目标集排在第二，按序号切源会误播。
     episodes: id == 'a' ? [flowEpisode, _second] : [_second, flowEpisode],
     health: AnimePlayerHealth.ok,
@@ -257,8 +269,8 @@ class FlowFixture {
     },
   );
 
-  AnimePlayerArgs args({Duration? start}) {
-    final first = _source('a', '甲源');
+  AnimePlayerArgs args({Duration? start, bool canAutoNext = false}) {
+    final first = _source('a', '甲源', canAutoNext: canAutoNext);
     return AnimePlayerArgs.online(
       subject: flowSubject,
       episode: flowEpisode,
@@ -279,6 +291,7 @@ class FlowFixture {
   Future<void> setAwake(bool enable) async => awake.add(enable);
 
   Future<void> mount(WidgetTester tester, {AnimePlayerArgs? args, Size size = const Size(840, 480)}) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = size;
     addTearDown(tester.view.resetPhysicalSize);
@@ -292,6 +305,7 @@ class FlowFixture {
           displayOrientation: _display,
           createEngine: createEngine,
           setAwake: setAwake,
+          onCompleted: (record) async => synced.add(record),
         ),
       ),
     );
@@ -312,13 +326,18 @@ Future<void> _tap(WidgetTester tester, String tip) async {
   await tester.pump(const Duration(milliseconds: 300));
 }
 
-Future<void> _choose(WidgetTester tester, String name) async {
+Future<void> _choose(WidgetTester tester, String name, {bool waitForFrame = true}) async {
   await _tap(tester, '换源');
   await tester.pumpAndSettle();
   final label = find.text(name);
   await tester.ensureVisible(label);
   await tester.tap(label);
-  await tester.pumpAndSettle();
+  if (waitForFrame) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+  }
 }
 
 void registerFlowTests() {
@@ -331,14 +350,12 @@ void registerFlowTests() {
       flow.engine.move(position);
       await tester.pump();
       if (paused) await _tap(tester, '暂停');
-      await _tap(tester, '换源');
-      await tester.pumpAndSettle();
-      final label = find.text('乙源');
-      await tester.ensureVisible(label);
-      await tester.tap(label);
-      await tester.pump();
-      await tester.pump(const Duration(seconds: 1));
+      await _choose(tester, '乙源', waitForFrame: false);
       expect(flow.engine.start, position);
+      expect(find.text('正在切换'), findsOneWidget);
+      expect(flow.engines.first.state.playing, !paused);
+      expect(flow.engines.first.toggles, paused ? 1 : 0);
+      expect(flow.engine.state.volume, 0);
       flow.engine.correctDuration(const Duration(minutes: 25));
       await tester.pump();
       expect(flow.engines.first.disposed, isFalse);
@@ -346,7 +363,7 @@ void registerFlowTests() {
       expect(flow.confirmed, ['a']);
     }
 
-    testWidgets('切源取得片长和起点后首帧失败，旧租约和绑定保留，恢复播放', (tester) async {
+    testWidgets('T14 换源取得片长和起点后首帧失败，旧线路全程播放且保留租约和绑定', (tester) async {
       final flow = FlowFixture();
       await pendingSwitch(tester, flow);
       flow.engine.fail();
@@ -355,8 +372,76 @@ void registerFlowTests() {
       expect(flow.playback, [('a', true), ('b', false)]);
       expect(flow.released, ['b/ep1']);
       expect(flow.engines.first.state.playing, isTrue);
+      expect(flow.engines.first.toggles, 0);
       expect(flow.engines.first.state.position, position);
       await flow.close(tester);
+    });
+
+    testWidgets('T14 等待新首帧时取消换源，只释放候选，旧线路播放时钟继续推进', (tester) async {
+      final flow = FlowFixture();
+      await pendingSwitch(tester, flow);
+      final old = flow.engines.first;
+      final next = flow.engine;
+      old.move(position + const Duration(seconds: 2));
+      await tester.pump();
+      await tester.ensureVisible(find.text('取消'));
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(find.text('正在切换'), findsNothing);
+      expect(old.state.playing, isTrue);
+      expect(old.disposed, isFalse);
+      expect(next.disposed, isTrue);
+      expect(flow.cancelled, ['b/ep1']);
+      expect(flow.released, ['b/ep1']);
+      expect(flow.confirmed, ['a']);
+      expect(flow.playback, [('a', true)]);
+      await flow.close(tester);
+      expect(flow.released, ['b/ep1', 'a/ep1']);
+      expect(flow.workspace.history.last.positionMs, old.state.position.inMilliseconds);
+    });
+
+    testWidgets('T14 等待期间旧线路继续播放，新首帧交接对齐最新进度并还原音量', (tester) async {
+      final flow = FlowFixture();
+      await pendingSwitch(tester, flow);
+      final old = flow.engines.first;
+      final next = flow.engine;
+      final latest = position + const Duration(milliseconds: 3750);
+      final volume = old.state.volume;
+      old.move(latest);
+      await tester.pump();
+      expect(flow.released, isEmpty);
+      next.reportWidth(1280);
+      next.reportHeight(720);
+      await tester.pumpAndSettle();
+      expect(flow.confirmed, ['a', 'b']);
+      expect(flow.released, ['a/ep1']);
+      expect(next.state.position, latest);
+      expect(next.state.playing, isTrue);
+      expect(next.state.volume, volume);
+      await flow.close(tester);
+    });
+
+    testWidgets('T14 解析中取消换源，迟到的媒体租约只归还一次，不提交到内核', (tester) async {
+      final flow = FlowFixture();
+      await flow.mount(tester);
+      final old = flow.engine;
+      final wait = flow.waitForSource = Completer<void>();
+      await _choose(tester, '乙源', waitForFrame: false);
+      expect(old.state.playing, isTrue);
+      expect(flow.resolved, ['a/ep1', 'b/ep1']);
+      await tester.ensureVisible(find.text('取消'));
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(flow.cancelled, ['b/ep1']);
+      expect(flow.released, isEmpty);
+      wait.complete();
+      await tester.pumpAndSettle();
+      expect(flow.released, ['b/ep1']);
+      expect(flow.engine.currentUri, isNull);
+      expect(flow.confirmed, ['a']);
+      expect(old.state.playing, isTrue);
+      await flow.close(tester);
+      expect(flow.released, ['b/ep1', 'a/ep1']);
     });
 
     testWidgets('首次播放只有片长未出画，超时后释放租约且不记住失败来源', (tester) async {
@@ -415,6 +500,7 @@ void registerFlowTests() {
       await tester.pump();
       expect(flow.confirmed, ['a', 'b']);
       expect(flow.released, ['a/ep1']);
+      expect(flow.engine.state.volume, 100);
       expect(flow.playback, [('a', true), ('b', true)]);
       await flow.close(tester);
     });
@@ -458,7 +544,7 @@ void registerFlowTests() {
     testWidgets('默认倍速用于首次播放，编辑弹幕时暂停并在关闭后恢复', (tester) async {
       final flow = FlowFixture();
       flow.workspace.settings = flow.workspace.settings.withDefault(AnimeDefault.playbackSpeed, 1.5);
-      await flow.mount(tester);
+      await flow.mount(tester, size: const Size(390, 844));
       expect(flow.engine.state.rate, 1.5);
       expect(flow.engine.state.playing, isTrue);
       await _tap(tester, '弹幕');
@@ -610,18 +696,23 @@ void registerFlowTests() {
       expect(flow.workspace.history.last.positionMs, position.inMilliseconds);
     });
 
-    testWidgets('无痕在定时保存、暂停、跳转和离开时都不写历史', (tester) async {
+    testWidgets('T17 无痕在定时保存、暂停、跳转、完播和离开时不写历史，不回写 Bangumi', (tester) async {
       final flow = FlowFixture();
       flow.workspace.settings = const AnimeSettings(incognito: true);
       await flow.mount(tester);
       flow.engine.move(position);
       await tester.pump();
       await _tap(tester, '暂停');
-      await tester.tap(find.byType(Slider));
+      await tester.tapAt(tester.getCenter(find.byType(Slider)));
       await tester.pump(const Duration(seconds: 2));
       await _tap(tester, '播放');
       await tester.pump(const Duration(seconds: 11));
+      flow.engine.move(flow.engine.duration);
+      flow.engine.completed.add(true);
+      await tester.pump();
       await flow.close(tester);
+      expect(flow.synced, isEmpty);
+      expect(flow.workspace.reads, isEmpty);
       expect(flow.workspace.history, isEmpty);
       expect(flow.workspace.routeStats, isEmpty);
       expect(flow.confirmed, isEmpty);
@@ -644,8 +735,24 @@ void registerFlowTests() {
       final row = flow.workspace.history.first;
       expect((row.sourceId, row.positionMs), ('a', position.inMilliseconds));
       expect(find.textContaining('剪辑'), findsOneWidget);
+      await tester.tap(find.text('按比例'));
+      await tester.pumpAndSettle();
+      final fraction = position.inMilliseconds / old.duration.inMilliseconds;
+      expect(flow.engine.seeks.single.inMilliseconds, (fraction * flow.engine.duration.inMilliseconds).round());
       await flow.close(tester);
       expect(flow.released, ['a/ep1', 'b/ep1']);
+    });
+
+    testWidgets('短剪辑按比例续播使用原视频进度，不以已截短的目标位置换算', (tester) async {
+      final flow = FlowFixture()..otherDuration = const Duration(minutes: 12);
+      await flow.mount(tester);
+      flow.engine.move(const Duration(minutes: 18));
+      await tester.pump();
+      await _choose(tester, '乙源');
+      await tester.tap(find.text('按比例'));
+      await tester.pumpAndSettle();
+      expect(flow.engine.seeks.last, const Duration(minutes: 9));
+      await flow.close(tester);
     });
 
     testWidgets('暂停时换源保留位置和暂停状态', (tester) async {
@@ -671,7 +778,9 @@ void registerFlowTests() {
       final next = CinemaEngineKind.values.firstWhere((kind) => kind != old.kind);
       await _tap(tester, '播放设置');
       await tester.pumpAndSettle();
-      await tester.tap(find.text(next.label));
+      final engine = find.widgetWithText(CampusGlassChip, next.label);
+      await tester.ensureVisible(engine);
+      await tester.tap(engine);
       await tester.pumpAndSettle();
       expect(flow.resolved, ['a/ep1']);
       expect(flow.released, isEmpty);
@@ -709,6 +818,7 @@ void registerFlowTests() {
       expect(progress.seasonId, flowEpisode.seasonId);
       expect(progress.nextEpisode?.episodeId, 'ep2');
       expect(progress.lastPlayedAt, progress.updatedAt);
+      expect(flow.synced, [progress]);
     });
 
     testWidgets('竖屏选集保存前一集，下一集单独查进度', (tester) async {
@@ -716,10 +826,8 @@ void registerFlowTests() {
       await flow.mount(tester, size: const Size(390, 844));
       flow.engine.move(position);
       await tester.pump();
-      expect(find.text('第二集'), findsOneWidget);
-      await _tap(tester, '选集');
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('第二集').last);
+      expect(find.byTooltip('第 2 集 · 第二集'), findsOneWidget);
+      await tester.tap(find.byTooltip('第 2 集 · 第二集'));
       await tester.pumpAndSettle();
       expect(flow.resolved, ['a/ep1', 'a/ep2']);
       expect(flow.workspace.history.single.episodeId, 'ep1');
@@ -779,6 +887,7 @@ void registerFlowTests() {
       await tester.pump();
       flow.reject = true;
       await _choose(tester, '乙源');
+      expect(flow.resolved, ['a/ep1', 'b/ep1']);
       expect(flow.released, isEmpty);
       expect(old.disposed, isFalse);
       expect(old.state.playing, isTrue);
@@ -793,13 +902,7 @@ void registerFlowTests() {
       final old = flow.engine;
       old.move(position);
       await tester.pump();
-      await _tap(tester, '换源');
-      await tester.pumpAndSettle();
-      final label = find.text('乙源');
-      await tester.ensureVisible(label);
-      await tester.tap(label);
-      await tester.pump();
-      await tester.pump(const Duration(seconds: 1));
+      await _choose(tester, '乙源', waitForFrame: false);
       final candidate = flow.engine;
       expect(candidate.currentUri, 'http://127.0.0.1:10240/b/ep1');
       expect(candidate.state.position, Duration.zero);
@@ -861,16 +964,70 @@ void registerFlowTests() {
       expect(flow.workspace.history.any((row) => row.positionMs == 1260000), isFalse);
     });
 
-    testWidgets('横屏租约由全屏持有，退出全屏或销毁各只释放一次', (tester) async {
+    testWidgets('全屏抽屉切换方向租约和手势，保留内核，退出逐一交还租约', (tester) async {
       final flow = FlowFixture();
       await flow.mount(tester);
+      final display = flow._display;
+      final engine = flow.engine;
+      await _tap(tester, '全屏');
+      await _tap(tester, '播放设置');
+      await tester.pumpAndSettle();
+      Future<void> choose(Finder target) async {
+        await tester.ensureVisible(target);
+        await tester.pumpAndSettle();
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+      await choose(find.text('锁定全屏方向'));
+      expect(display.requests.last, (DisplayOrientationRequest.free, DisplayUiChrome.immersiveSticky));
+      expect(display.leases.map((item) => item.releases), [1, 0]);
+      await choose(find.text('锁定全屏方向'));
+      expect(display.requests.last, (DisplayOrientationRequest.landscape, DisplayUiChrome.immersiveSticky));
+      await choose(find.text('左侧音量，右侧亮度'));
+      await choose(find.text('双击播放或暂停'));
+      await choose(find.text('3×').last);
+      await _tap(tester, '关闭抽屉');
+      await tester.pumpAndSettle();
+      final controls = tester.widget<AnimePlayerControls>(find.byType(AnimePlayerControls));
+      expect(controls.gestures, (volumeOnLeft: true, doubleTapPlayback: false, holdSpeed: 3.0));
+      const point = Offset(220, 216);
+      final finger = await tester.startGesture(point);
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(engine.state.rate, 3);
+      await finger.up();
+      await tester.pump();
+      expect(engine.state.rate, 1);
+      await tester.dragFrom(point, const Offset(0, 88));
+      await tester.pumpAndSettle();
+      expect(engine.state.volume, lessThan(100));
+      expect(flow.engines.single, same(engine));
+      await flow.close(tester);
+      expect(display.leases.map((item) => item.releases), [1, 1, 1]);
+    });
+
+    testWidgets('横屏租约由全屏持有，退出全屏或销毁各只释放一次', (tester) async {
+      final flow = FlowFixture();
+      const portrait = Size(390, 844);
+      await flow.mount(tester, size: portrait);
+      final controls = tester.state(find.byType(AnimePlayerControls));
+      final engine = flow.engine;
       final display = flow._display;
       expect(display.requests, isEmpty);
       await _tap(tester, '全屏');
       expect(display.requests.single, (DisplayOrientationRequest.landscape, DisplayUiChrome.immersiveSticky));
       expect(display.leases.single.releases, 0);
+      tester.view.physicalSize = const Size(844, 390);
+      await tester.pumpAndSettle();
+      expect(tester.state(find.byType(AnimePlayerControls)), same(controls));
+      expect(flow.engines.single, same(engine));
+      expect(flow.released, isEmpty);
       await _tap(tester, '退出全屏');
       expect(display.leases.single.releases, 1);
+      tester.view.physicalSize = portrait;
+      await tester.pumpAndSettle();
+      expect(tester.state(find.byType(AnimePlayerControls)), same(controls));
+      expect(flow.engines.single, same(engine));
+      expect(engine.state.playing, isTrue);
       await _tap(tester, '全屏');
       await flow.close(tester);
       expect(display.leases.map((e) => e.releases), [1, 1]);
