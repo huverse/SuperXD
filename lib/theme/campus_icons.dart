@@ -48,6 +48,9 @@ abstract final class CampusIcons {
   static const episodes = LucideIcons.listVideo;
   static const manga = LucideIcons.bookMarked;
   static const bookmark = LucideIcons.bookmark;
+  static const follow = LucideIcons.heart;
+  static const gridView = services;
+  static const coverView = LucideIcons.galleryVertical;
   static const library = LucideIcons.library;
   static const compass = LucideIcons.compass;
   static const folder = LucideIcons.folder;
@@ -216,6 +219,11 @@ abstract final class CampusIcons {
   static const volume = LucideIcons.volume2;
   static const mute = LucideIcons.volumeX;
   static const skipIntro = LucideIcons.chevronsRight;
+  static const captions = LucideIcons.captions;
+  static const pictureInPicture = LucideIcons.pictureInPicture2;
+  static const mirror = LucideIcons.flipHorizontal2;
+  static const route = LucideIcons.route;
+  static const fastForward = LucideIcons.fastForward;
 }
 
 void configureCampusIcons() =>

@@ -7,7 +7,7 @@ import 'package:superxd/theme/campus_icons.dart';
 final Map<IconData, String> _symbols = {
   CampusIcons.today: 'calendar',
   CampusIcons.todaySelected: 'calendar',
-  CampusIcons.services: 'square.grid.2x2',
+  CampusIcons.services: 'square.grid.2x2', // 与 gridView 共用。
   CampusIcons.servicesSelected: 'square.grid.2x2.fill',
   CampusIcons.messages: 'message',
   CampusIcons.messagesSelected: 'message.fill',
@@ -42,6 +42,14 @@ final Map<IconData, String> _symbols = {
   CampusIcons.video: 'video',
   CampusIcons.manga: 'books.vertical',
   CampusIcons.bookmark: 'bookmark',
+  CampusIcons.follow: 'heart',
+  CampusIcons.coverView: 'rectangle.stack',
+  CampusIcons.captions: 'captions.bubble',
+  CampusIcons.pictureInPicture: 'pip',
+  CampusIcons.mirror:
+      'arrow.left.and.right.righttriangle.left.righttriangle.right',
+  CampusIcons.route: 'point.topleft.down.curvedto.point.bottomright.up',
+  CampusIcons.fastForward: 'forward.fill',
   CampusIcons.library: 'books.vertical',
   CampusIcons.compass: 'safari',
   CampusIcons.folder: 'folder',

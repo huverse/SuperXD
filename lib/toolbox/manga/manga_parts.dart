@@ -8,9 +8,11 @@ import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_animated_list.dart';
+import 'package:superxd/theme/campus_empty.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
+import 'package:superxd/theme/campus_section_header.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
@@ -121,13 +123,7 @@ class MangaDateHeader extends StatelessWidget {
   final String label;
 
   @override
-  Widget build(BuildContext context) => Semantics(
-    header: true,
-    child: Padding(
-      padding: const EdgeInsets.only(top: CampusGap.section, bottom: CampusGap.small),
-      child: Text(label, style: Theme.of(context).textTheme.titleMedium),
-    ),
-  );
+  Widget build(BuildContext context) => CampusSectionHeader(title: label);
 }
 
 class MangaSettingRow extends StatelessWidget {
@@ -510,17 +506,6 @@ class MangaLibraryEmpty extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final text = Theme.of(context).textTheme;
-    Widget book(Color color, {bool center = false}) => Container(
-      width: 72,
-      height: 108,
-      decoration: BoxDecoration(
-        color: color,
-        border: center ? Border.all(color: palette.outlineSubtle) : null,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: center ? CampusIcon(CampusIcons.manga, size: 28, color: palette.onSurfaceVariant) : null,
-    );
-
     Widget action(IconData icon, String label, String summary, VoidCallback onTap) => CampusSurface(
       onTap: onTap,
       padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
@@ -554,24 +539,7 @@ class MangaLibraryEmpty extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            SizedBox(
-              width: 168,
-              height: 132,
-              child: Stack(
-                alignment: Alignment.center,
-                children: [
-                  for (final sign in [-1, 1])
-                    Transform.translate(
-                      offset: Offset(38.0 * sign, CampusGap.tight),
-                      child: Transform.rotate(
-                        angle: sign * math.pi / 18,
-                        child: book(Color.lerp(palette.surface, sign < 0 ? palette.fogSage : palette.fogChampagne, .55)!),
-                      ),
-                    ),
-                  book(palette.surface, center: true),
-                ],
-              ),
-            ),
+            CampusIllustratedEmpty.illustration(icon: CampusIcons.manga),
             const SizedBox(height: CampusGap.large),
             Text('书架还是空的', style: text.titleLarge),
             const SizedBox(height: CampusGap.section),
