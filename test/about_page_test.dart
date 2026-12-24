@@ -11,9 +11,13 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:superxd/page/about_page.dart';
 import 'package:superxd/page/legal_page.dart';
 import 'package:superxd/page/third_party_page.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/third_party_licenses.dart';
+
+import 'form_layout_support.dart';
+import 'text_fit_support.dart';
 
 void main() {
   final info = PackageInfo(appName: 'SuperXD Alpha', packageName: 'com.superxd.superxd.alpha', version: '1.0.0-alpha.2', buildNumber: '3');
@@ -49,6 +53,27 @@ void main() {
     await tester.tap(find.text('反馈问题')); await tester.pumpAndSettle();
     expect(opened, [Uri.parse('https://github.com/huverse/SuperXD'), Uri.parse('https://github.com/huverse/SuperXD/issues')]);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('窄屏放大字号时各套明暗配色保留品牌图标和随主题变色的应用名', (tester) async {
+    await loadCampusFonts(tester);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 760);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+    addTearDown(tester.view.reset);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final spring = PackageInfo(appName: 'SuperXD Spring', packageName: info.packageName, version: '2.0.0-spring.1', buildNumber: '20001');
+    final about = AboutPage(packageInfo: SynchronousFuture(spring));
+    for (final palette in [...CampusPalette.values, ...CampusPalette.darkValues]) {
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(palette: palette), home: about));
+      await tester.pumpAndSettle();
+      final name = find.text(spring.appName);
+      final icon = find.bySemanticsLabel('应用图标');
+      expect(tester.widget<Text>(name).style?.color, palette.onSurface);
+      expect(tester.getBottomLeft(icon).dy, lessThan(tester.getTopLeft(name).dy));
+      expect(scanTexts(tester).where((issue) => issue.text == spring.appName || issue.text.startsWith('版本 ')), isEmpty);
+      expect(tester.takeException(), isNull);
+    }
   });
 
   testWidgets('没有浏览器时原地提示链接，不静默失败', (tester) async {
@@ -116,6 +141,7 @@ void main() {
     expect(textOf('Maple Mono NF CN'), contains('SIL Open Font License'));
     expect(textOf('Noto Serif SC'), contains('SIL OPEN FONT LICENSE'));
     final notices = textOf('SuperXD 第三方组件与改编来源');
+    expect(notices, contains('SuperXD 原创品牌形象'));
     expect(notices, contains('liquid_glass_widgets 1.25.2'));
     expect(notices, allOf(contains('@yidun/captcha'), contains('Microsoft Corporation')));
     final manifest = jsonDecode(File('packages/superxd_manga_native/SOURCES_UPSTREAM.json').readAsStringSync()) as Map<String, dynamic>;

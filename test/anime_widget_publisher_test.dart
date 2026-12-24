@@ -164,19 +164,21 @@ void main() {
     return lifecycle;
   }
 
-  test('未接入灰度服务时启动和恢复前台都不改写快照', () async {
+  test('未接入灰度服务时默认开启，启动和恢复前台都不改写快照', () async {
     final lifecycle = AnimeWidgetLifecycle();
     addTearDown(lifecycle.dispose);
     lifecycle.start();
     lifecycle.resume();
-    expect(lifecycle.enabled, isFalse);
+    expect(lifecycle.enabled, isTrue);
     expect(calls, isEmpty);
   });
+
+  final targetedOnly = RolloutRule(id: animeFlag.id, percent: 0);
 
   test('灰度先等应用账号加载，退出点名账号立即撤卡且旧发布不可复活', () async {
     final accounts = AppAccounts(client: _Accounts());
     addTearDown(accounts.dispose);
-    final lifecycle = await watch(accounts: accounts);
+    final lifecycle = await watch(accounts: accounts, rule: targetedOnly);
     lifecycle.resume();
     expect(calls, isEmpty);
     await accounts.load();
@@ -241,7 +243,7 @@ void main() {
   testWidgets('点名到期时无配置变更也自动撤卡', (tester) async {
     final until = date.add(const Duration(seconds: 3));
     var now = date;
-    final lifecycle = await watch(until: until, now: () => now);
+    final lifecycle = await watch(until: until, now: () => now, rule: targetedOnly);
     await lifecycle.publish(progress, const []);
     expect(snapshot()['targetUntilMs'], until.millisecondsSinceEpoch);
     await tester.pump(const Duration(seconds: 2));
@@ -255,7 +257,7 @@ void main() {
   test('发布前点名恰好到期时不能发成无期限快照', () async {
     var now = date;
     final until = date.add(const Duration(days: 1));
-    final lifecycle = await watch(until: until, now: () => now);
+    final lifecycle = await watch(until: until, now: () => now, rule: targetedOnly);
     expect(lifecycle.enabled, isTrue);
     now = until;
     await lifecycle.publish(progress, const []);
@@ -267,6 +269,7 @@ void main() {
     final lifecycle = await watch(
       until: date.add(const Duration(days: 1)),
       now: () => now,
+      rule: targetedOnly,
     );
     await lifecycle.publish(progress, const []);
     now = date.add(const Duration(days: 2));

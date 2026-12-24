@@ -81,10 +81,10 @@ void main() {
     return workspace;
   }
 
-  test('默认灰度、协议版本和普通影院系统内核保持独立', () async {
+  test('动漫模式默认开启并更新协议，鸿蒙普通影院仍使用系统内核', () async {
     debugCampusOsOverride = CampusOs.ohos;
-    expect(animeFlag.fallback, isFalse);
-    expect(legalRevision, 26);
+    expect(animeFlag.fallback, isTrue);
+    expect(legalRevision, 27);
     expect(cinemaSupportsMpv, isFalse);
     final normal = createCinemaEngine(cinemaDefaultEngine);
     expect(normal, isA<CinemaSystemEngine>());

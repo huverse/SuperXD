@@ -171,7 +171,7 @@ class _PaintingsPageState extends State<PaintingsPage> {
                               child: Padding(
                                 padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.small),
                                 child: Text(
-                                  '限时 7 天 · 剩余 ${limited.remainingDaysAt(now)} 天',
+                                  '限时 ${limited.totalDays} 天 · 剩余 ${limited.remainingDaysAt(now)} 天',
                                   maxLines: 1,
                                   style: const TextStyle(color: Colors.white, fontSize: CampusFontSize.secondary, fontWeight: FontWeight.w600),
                                 ),
@@ -340,7 +340,7 @@ class _PaintingOrderPageState extends State<PaintingOrderPage> {
                 child: CampusSwitchTile(
                   title: Text('《${limited.title}》'),
                   subtitle: DotSeparatedText(
-                    '限时 7 天动态开屏 · ${widget.gallery.limitedSplashEnabled ? '优先于下方轮换' : '已关闭'}',
+                    '限时 ${limited.totalDays} 天动态开屏 · ${widget.gallery.limitedSplashEnabled ? '优先于下方轮换' : '已关闭'}',
                     style: TextStyle(fontSize: CampusFontSize.secondary, color: palette.onSurfaceVariant),
                   ),
                   value: widget.gallery.limitedSplashEnabled,

@@ -45,7 +45,7 @@
 
 # 组合根与路由门禁
 
-- app_shell.dart 经 ToolboxRuntime 注入独立的电影院模式偏好与 openAnimeGatewayWorkspace。动漫快捷入口、侧栏和搜索共用 animeFlag，关闭时直达回普通影院。鸿蒙静态长按菜单不打包灰度入口。见 lib/toolbox/cinema/CLAUDE.md。
+- app_shell.dart 经 ToolboxRuntime 注入独立的电影院模式偏好与 openAnimeGatewayWorkspace。动漫快捷入口、侧栏和搜索共用 animeFlag，默认开放，远程关闭时直达回普通影院。鸿蒙静态长按菜单不打包灰度入口。见 lib/toolbox/cinema/CLAUDE.md。
 - app_shell.dart 向动漫工作区注入联网策略、DeviceAnimeMediaResolver 与 DeviceAnimeSignedVerifier。三端隔离观察桥见 lib/device/CLAUDE.md。协议、扩展、独立下载与同步见 lib/gateway/CLAUDE.md。组合根回归见 anime_integration_wiring_test.dart。
 - app_anime_binding.dart 用 bindAnimeGatewayUi 把当前工作区接到五栏界面。工具层只持有端口，见 lib/toolbox/cinema/CLAUDE.md。
 - app_anime_player.dart 绑定搜源、取流、独立下载、弹幕与一起看。openAnimePlayer 复用当前句柄，保存本机完播进度后异步回写 Bangumi。
@@ -56,6 +56,7 @@
 - anime_tracking_binding_test.dart 覆盖换号、完播回写与待办。anime_webdav_binding_test.dart 覆盖凭据隔离、快照冲突、加密备份和恢复。
 - app_background_sync.dart 按用途过滤维护任务，教务先执行，单项失败继续下一项。动漫维护默认关闭，由 bindAnimeMaintenance 登记。动漫目录、鸿蒙 RDB 与凭据的备份排除见 legal_page_test.dart、test_backup.mjs 和 test_vault.mjs。
 
+- 三端桌面图标与关于页使用 SuperXD 原创形象。Android 12 及以上与鸿蒙的系统启动图标保持透明，见 painting_ui_test.dart。README 横标在 assets/superxd，仅用于文档。
 - main.dart 阶段 A 显示 page/painting_splash.dart，快捷入口不展示或轮换画作。阶段 B 并行本机初始化，前台先交接再开库，恢复会话后挂应用，失败可回滚重试。启动不访问教务，同意前不联网。见 local/painting_library.dart、local/font_packs.dart、ResumeSurfaceGuard.kt。
 - app_services.dart 创建 AppServices。前后台用 openEduSchools 加载学校，删除和登录绑定共用锁。签名客户端经 RelayWiring.transportFor 按 domain/network_policy.dart 限制联网。清理、时长券和节日见 leisure.dart、pass.dart、festival_catalog.dart。
 - app_lifecycle.dart 的 AppHooks 登记同意、前后台及开屏后任务，联网任务注明服务。接线见 main.dart，健康回报见 app_health.dart。接线变更同步 app_lifecycle_test.dart、composition_root_test.dart。
