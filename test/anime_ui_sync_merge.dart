@@ -16,12 +16,7 @@ import 'anime_ui_support.dart';
 
 final _date = DateTime.utc(2026, 6);
 
-AnimeSubject _subject(int id) => AnimeSubject(
-  subjectId: 'bgm:$id',
-  bangumiId: id,
-  title: '合成番剧 $id',
-  updatedAt: _date,
-);
+AnimeSubject _subject(int id) => AnimeSubject(subjectId: 'bgm:$id', bangumiId: id, title: '合成番剧 $id', updatedAt: _date);
 
 AnimeFollowRecord _follow(int id) => AnimeFollowRecord(
   subjectId: 'bgm:$id',
@@ -111,8 +106,10 @@ class _Merge extends FakeAnimeWorkspace with AnimeTrackingMerge {
   Future<AnimeWatchProgress?> loadProgress(String subjectId, String episodeId) async => progress[episodeId];
 
   @override
-  Future<Map<String, AnimeWatchProgress?>> loadTrackingProgress(String subjectId, Set<String> episodeIds) async =>
-      {for (final id in episodeIds) if (progress.containsKey(id)) id: progress[id]};
+  Future<Map<String, AnimeWatchProgress?>> loadTrackingProgress(String subjectId, Set<String> episodeIds) async => {
+    for (final id in episodeIds)
+      if (progress.containsKey(id)) id: progress[id],
+  };
 
   @override
   Future<void> saveProgress(AnimeWatchProgress value) async => progress[value.episodeId] = value;
@@ -179,7 +176,9 @@ class _TrackerEngine extends _Merge {
   }) async {
     final session = generation;
     final report = await engine.planCollections(
-      local, strategy: AnimeCollectionStrategy.values.byName(strategy.name), layer: layer,
+      local,
+      strategy: AnimeCollectionStrategy.values.byName(strategy.name),
+      layer: layer,
     );
     final changes = <AnimeTrackingChange>[
       for (final row in report.changes)
@@ -198,7 +197,8 @@ class _TrackerEngine extends _Merge {
     return (
       changes: changes,
       sessionCurrent: () => generation == session,
-      currentCollection: (int id) async => (await engine.pullCollections()).where((row) => row.subjectId == id).firstOrNull,
+      currentCollection: (int id) async =>
+          (await engine.pullCollections()).where((row) => row.subjectId == id).firstOrNull,
       pushPlanned: (int id, AnimeSyncCollection? confirmedReview) async {
         await engine.pushPlanned(report, id, confirmedReview: confirmedReview);
       },
@@ -218,15 +218,77 @@ class _TrackerEngine extends _Merge {
   }
 }
 
+void main() => syncMergeTests();
+
 void syncMergeTests() {
+  test('T13 关闭我的评价后，真实引擎只更新状态，远端评分、吐槽、标签不变', () async {
+    final writes = <Map<String, dynamic>>[];
+    const remote = {
+      'subject_id': 42,
+      'updated_at': '2026-12-23T00:00:00Z',
+      'type': 2,
+      'private': true,
+      'rate': 9,
+      'comment': '远端短评',
+      'tags': ['校园', '原创'],
+    };
+    final vault = MemoryAnimeTrackerVault();
+    await vault.save(
+      const AnimeTrackerTokenRecord(
+        username: 'demo',
+        nickname: '账号甲',
+        accessToken: 'synthetic-demo-token',
+        authMode: AnimeTrackerAuthMode.pat,
+      ),
+    );
+    final engine = AnimeBangumiSync(
+      vault: vault,
+      onBeforeRequest: () => true,
+      client: MockClient((request) async {
+        http.Response reply(Object data) => http.Response.bytes(utf8.encode(jsonEncode(data)), 200);
+        return switch ((request.method, request.url.path)) {
+          ('GET', '/v0/users/demo/collections') => reply({
+            'data': [remote],
+          }),
+          ('GET', '/v0/users/demo/collections/42') => reply(remote),
+          ('POST', '/v0/users/-/collections/42') => () {
+            writes.add(jsonDecode(utf8.decode(request.bodyBytes)) as Map<String, dynamic>);
+            return http.Response('', 204);
+          }(),
+          _ => fail('意外的追踪请求'),
+        };
+      }),
+    );
+    addTearDown(engine.close);
+    final tracker = _TrackerEngine(engine);
+    tracker.follows
+      ..clear()
+      ..add(_follow(42).copyWith(score: 5, comment: '本机短评', tags: ['冒险']));
+    final preview = await tracker.previewTracking(AnimeTrackingStrategy.localFirst);
+    expect(preview.reviewOverwrites, isEmpty);
+    expect(preview.changes.single.direction, AnimeTrackingDirection.push);
+    expect(writes, isEmpty);
+    await preview.apply({42}, (_) {}, () => false);
+    expect(writes.single, {
+      'type': AnimeFollowStatus.watching.bangumiId,
+      'private': true,
+      'rate': remote['rate'],
+      'comment': remote['comment'],
+      'tags': remote['tags'],
+    });
+    expect(await engine.pendingWrite(), isNull);
+  });
+
   test('追踪正在等待下一次请求窗口时退出，取消限频计时器', () async {
     final vault = MemoryAnimeTrackerVault();
-    await vault.save(const AnimeTrackerTokenRecord(
-      username: 'demo',
-      nickname: '账号甲',
-      accessToken: 'synthetic-demo-token',
-      authMode: AnimeTrackerAuthMode.pat,
-    ));
+    await vault.save(
+      const AnimeTrackerTokenRecord(
+        username: 'demo',
+        nickname: '账号甲',
+        accessToken: 'synthetic-demo-token',
+        authMode: AnimeTrackerAuthMode.pat,
+      ),
+    );
     var sent = 0;
     final engine = AnimeBangumiSync(
       vault: vault,
@@ -317,7 +379,10 @@ void syncMergeTests() {
     expect(tracker.progress['ep:main:2']?.completed, isTrue);
     expect(sent.last.method, 'PATCH');
     expect(sent.last.url.path, '/v0/users/-/collections/42/episodes');
-    expect(jsonDecode(sent.last.body), {'episode_id': [35001], 'type': 2});
+    expect(jsonDecode(sent.last.body), {
+      'episode_id': [35001],
+      'type': 2,
+    });
     expect(await engine.pendingWrite(), isNull);
   });
 
@@ -367,11 +432,9 @@ void syncMergeTests() {
 
   test('手填收藏无编号不推送，翻页超过 200 部仍包含末条', () async {
     final tracker = _Merge();
-    tracker.follows.add(AnimeFollowRecord(
-      subjectId: 'local:unbound',
-      status: AnimeFollowStatus.watching,
-      updatedAt: _date,
-    ));
+    tracker.follows.add(
+      AnimeFollowRecord(subjectId: 'local:unbound', status: AnimeFollowStatus.watching, updatedAt: _date),
+    );
     tracker.follows.addAll(List.generate(203, (i) => _follow(1000 + i)));
     final preview = await tracker.plan();
     expect(preview.changes.length, 205);

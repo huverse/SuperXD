@@ -13,7 +13,10 @@ import 'package:superxd/local/anime_sync_vault.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_restore_guide.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_sync_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav_port.dart';
 
@@ -27,6 +30,8 @@ final _candidate = 'SXDA${'-TEST' * 12}';
 class _Dav extends FakeAnimeWorkspace implements AnimeWebDavPort {
   String fingerprint = _fingerprint;
   String endpoint = _endpoint;
+  String account = 'fixture';
+  bool failSave = false;
   int saves = 0;
   String? savedPassword;
   String? lanOrigin;
@@ -34,6 +39,7 @@ class _Dav extends FakeAnimeWorkspace implements AnimeWebDavPort {
   bool syncAllowed = true;
   int requests = 0;
   bool canDownload = true;
+  bool mergeBlocked = false;
   AnimeWebDavStatus? status;
   AnimeSyncTitleException? titleError;
   Completer<void>? gate;
@@ -47,7 +53,7 @@ class _Dav extends FakeAnimeWorkspace implements AnimeWebDavPort {
   @override
   Future<AnimeWebDavProfile> readWebDavProfile() async => AnimeWebDavProfile(
     endpointUrl: endpoint,
-    username: 'fixture',
+    username: account,
     keyFingerprint: fingerprint,
     allowWeakEtag: weakEtag,
     lanConsentOrigin: lanOrigin,
@@ -63,7 +69,9 @@ class _Dav extends FakeAnimeWorkspace implements AnimeWebDavPort {
     required String? lanConsentOrigin,
   }) async {
     saves++;
+    if (failSave) throw StateError('合成保存失败');
     endpoint = endpointUrl;
+    account = username;
     savedPassword = password;
     weakEtag = allowWeakEtag;
     lanOrigin = lanConsentOrigin;
@@ -85,6 +93,7 @@ class _Dav extends FakeAnimeWorkspace implements AnimeWebDavPort {
     return AnimeWebDavConflict(
       canDownload: canDownload,
       preview: preview,
+      mergeBlocked: mergeBlocked,
       skippedFollows: skippedFollows,
       reason: canDownload ? AnimeWebDavReason.diverged : AnimeWebDavReason.remoteDeleted,
       resolve: (choice) async {
@@ -106,6 +115,26 @@ class _Dav extends FakeAnimeWorkspace implements AnimeWebDavPort {
   Future<void> importWebDavCode(String code, {required String expectedFingerprint}) async {
     imported.add((code, expectedFingerprint));
     fingerprint = 'fedcba9876543210';
+  }
+}
+
+class _BackupDav extends _Dav implements AnimeBackupPort {
+  int probes = 0;
+  int exports = 0;
+
+  @override
+  Future<void> testWebDavConnection() async => probes++;
+
+  @override
+  Future<bool> exportBackupToFile(
+    String expectedFingerprint, {
+    required bool Function() current,
+    void Function(Set<String>)? onSkipped,
+  }) async {
+    expect(current(), isTrue);
+    expect(expectedFingerprint, fingerprint);
+    exports++;
+    return true;
   }
 }
 
@@ -143,7 +172,8 @@ class _EngineDav extends _Dav {
   engine.AnimeSyncCheckpoint? checkpoint;
 
   @override
-  Future<AnimeWebDavResult> syncWebDav() async => _wrap(await sync.sync(snapshot, previous: checkpoint));
+  Future<AnimeWebDavResult> syncWebDav() async =>
+      _wrap(await sync.sync(snapshot, previous: checkpoint, includeConflictPreview: true));
 
   AnimeWebDavResult _wrap(engine.AnimeSyncResult result) {
     if (result is engine.AnimeSyncSuccess) {
@@ -159,12 +189,17 @@ class _EngineDav extends _Dav {
     return AnimeWebDavConflict(
       reason: AnimeWebDavReason.values.byName(conflict.reason.name),
       canDownload: conflict.canDownload,
-      resolve: (choice) async => _wrap(await sync.sync(
-        snapshot,
-        previous: checkpoint,
-        confirmedConflict: conflict,
-        resolution: engine.AnimeSyncResolution.values.byName(choice.name),
-      )),
+      preview: conflict.preview,
+      mergeBlocked: conflict.mergeBlocked,
+      resolve: (choice) async => _wrap(
+        await sync.sync(
+          snapshot,
+          previous: checkpoint,
+          includeConflictPreview: true,
+          confirmedConflict: conflict,
+          resolution: engine.AnimeSyncResolution.values.byName(choice.name),
+        ),
+      ),
     );
   }
 }
@@ -173,10 +208,8 @@ class _VaultDav extends _Dav {
   final keys = MemoryAnimeSyncKeyVault();
 
   @override
-  Future<AnimeWebDavProfile> readWebDavProfile() async => AnimeWebDavProfile(
-    endpointUrl: _endpoint,
-    keyFingerprint: (await keys.read())?.fingerprint ?? '',
-  );
+  Future<AnimeWebDavProfile> readWebDavProfile() async =>
+      AnimeWebDavProfile(endpointUrl: _endpoint, keyFingerprint: (await keys.read())?.fingerprint ?? '');
 
   @override
   Future<String> generateWebDavCode() async => AnimeSyncKey.generate().recoveryCode;
@@ -202,7 +235,13 @@ Future<void> _awaitEngine(WidgetTester tester, String text) async {
 Future<void> _open(WidgetTester tester, _Dav dav) async {
   final service = AnimeService(workspace: dav);
   addTearDown(service.dispose);
-  await animePump(tester, Scaffold(body: AnimeWebDavPanel(service: service, onBusy: dav.busy.add)), height: 760);
+  await animePump(
+    tester,
+    Scaffold(
+      body: AnimeWebDavPanel(service: service, onBusy: dav.busy.add),
+    ),
+    height: 760,
+  );
   expect(dav.busy, isEmpty);
 }
 
@@ -215,6 +254,19 @@ Future<void> _tap(WidgetTester tester, String label) async {
 }
 
 Finder _field(String label) => find.byWidgetPredicate((w) => w is TextField && w.decoration?.labelText == label);
+
+Future<void> _edit(WidgetTester tester) async {
+  await Scrollable.ensureVisible(tester.element(find.byTooltip('配置操作')));
+  await tester.pumpAndSettle();
+  await tester.tap(find.byTooltip('配置操作'));
+  await tester.pumpAndSettle();
+  await _tap(tester, '修改配置');
+}
+
+void _checkFingerprint(String fingerprint) {
+  expect(find.textContaining(fingerprint), findsNothing);
+  expect(find.textContaining(fingerprint.substring(fingerprint.length - 8)), findsOneWidget);
+}
 
 void _checkLayout(WidgetTester tester) {
   expect(tester.takeException(), isNull);
@@ -242,6 +294,33 @@ void webdavTests() {
     expect(dav.requests, 0);
     _checkLayout(tester);
   });
+  testWidgets('补全游标在向导和手动补齐间共享，只有恢复新快照才重置关闭状态与游标', (tester) async {
+    final dav = _RestoredDav();
+    final service = AnimeService(workspace: dav);
+    addTearDown(service.dispose);
+    await animePump(tester, AnimeSyncPage(service: service, initialTab: AnimeSyncTab.webDav));
+    await _tap(tester, '补齐番剧资料');
+    expect(AnimeRestoreGuide.cursorOf(service), 'bgm:42');
+    await _tap(tester, '继续补全');
+    expect(dav.cursors, ['', 'bgm:42']);
+    expect(AnimeRestoreGuide.cursorOf(service), isNull);
+    for (final status in [AnimeWebDavStatus.downloaded, AnimeWebDavStatus.merged]) {
+      await _tap(tester, '补齐番剧资料');
+      await tester.tap(find.byTooltip('关闭恢复向导'));
+      await tester.pumpAndSettle();
+      dav.status = AnimeWebDavStatus.uploaded;
+      await _tap(tester, '立即同步');
+      expect(AnimeRestoreGuide.cursorOf(service), 'bgm:42');
+      expect(find.byTooltip('关闭恢复向导'), findsNothing);
+      dav.status = status;
+      await _tap(tester, '立即同步');
+      expect(AnimeRestoreGuide.cursorOf(service), isNull);
+      expect(find.byTooltip('关闭恢复向导'), findsOneWidget);
+    }
+    expect(dav.cursors, ['', 'bgm:42', '', '']);
+    _checkLayout(tester);
+  });
+
   testWidgets('WebDAV 同步遇旧番单坏标题时提示追番检索词', (tester) async {
     final dav = _Dav()..titleError = AnimeSyncTitleException('local:shared:1a2b3c4d${'e' * 40}');
     await _open(tester, dav);
@@ -256,12 +335,12 @@ void webdavTests() {
     addTearDown(dav.keys.dispose);
     await _open(tester, dav);
     await _tap(tester, '生成恢复码');
-    final candidate = tester.widget<Text>(find.textContaining('SXDA-')).data!;
+    final candidate = tester.widget<Text>(find.textContaining(RegExp(r'^SXDA-.{59}$'))).data!;
     final key = AnimeSyncKey.parse(candidate);
     expect(await dav.keys.read(), isNull);
     await _tap(tester, '我已保存');
     expect((await dav.keys.read())!.fingerprint, key.fingerprint);
-    expect(find.textContaining(key.fingerprint), findsOneWidget);
+    _checkFingerprint(key.fingerprint);
     await _tap(tester, '导入恢复码');
     await tester.enterText(_field('恢复码'), _candidate);
     await _tap(tester, '导入');
@@ -271,13 +350,13 @@ void webdavTests() {
     expect(find.textContaining('SXDA-'), findsNothing);
   });
 
-  testWidgets('WebDAV 真引擎从弹窗合并 SXDW1 快照，条件写入并复用检查点', (tester) async {
+  testWidgets('T12 旧版 SXDW1 无删除记录，勾选并合并前不带回本机已删条目', (tester) async {
     const path = '/files/SuperXD/anime/snapshot.sxdw';
     final key = AnimeSyncKey.generate();
     final now = DateTime.utc(2026, 12, 23);
-    final other = AnimeSyncSnapshot(collections: [
-      AnimeSyncCollection(subjectId: 12, status: AnimeSyncStatus.watching, updatedAt: now),
-    ]);
+    final other = AnimeSyncSnapshot(
+      collections: [AnimeSyncCollection(subjectId: 12, status: AnimeSyncStatus.watching, updatedAt: now)],
+    );
     var bytes = (await tester.runAsync(() => engine.AnimeWebDavCodec.encode(other, key: key, remotePath: path)))!;
     var etag = '"original"';
     final transfers = <http.Request>[];
@@ -301,20 +380,39 @@ void webdavTests() {
       }),
     );
     addTearDown(sync.close);
-    final local = AnimeSyncSnapshot(progress: [
-      AnimeSyncProgress(
-        subjectId: 'bgm:12', episodeId: 'bgm:29', bangumiEpisodeId: 29, updatedAt: now,
-        positionMs: 1000, durationMs: 2000,
-      ),
-    ]);
+    final local = AnimeSyncSnapshot(
+      progress: [
+        AnimeSyncProgress(
+          subjectId: 'bgm:12',
+          episodeId: 'bgm:29',
+          bangumiEpisodeId: 29,
+          updatedAt: now,
+          positionMs: 1000,
+          durationMs: 2000,
+        ),
+      ],
+    );
     final dav = _EngineDav(sync, local)..fingerprint = key.fingerprint;
     await _open(tester, dav);
     await tester.tap(find.text('立即同步'));
     await _awaitEngine(tester, '快照冲突');
-    expect(transfers, isEmpty);
+    expect(transfers.map((request) => request.method), ['GET']);
+    expect(other.tombstones, isEmpty);
+    expect(other.toJson()['version'], 1);
+    expect(find.text('只在本机 1'), findsOneWidget);
+    expect(find.text('只在远端 1'), findsOneWidget);
+    expect(find.textContaining('旧版备份没有删除记录'), findsOneWidget);
+    expect(tester.widget<CheckboxListTile>(find.byType(CheckboxListTile)).value, isFalse);
+    await _tap(tester, '合并两端');
+    expect(dav.snapshot.collections, isEmpty);
+    expect(dav.checkpoint, isNull);
+    expect(transfers, hasLength(1));
+    await _tap(tester, '允许带回本机缺少的 1 条记录');
+    await Scrollable.ensureVisible(tester.element(find.text('合并两端')));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('合并两端'));
     await _awaitEngine(tester, '已合并两端快照');
-    expect(transfers.map((request) => request.method), ['GET', 'PUT']);
+    expect(transfers.map((request) => request.method), ['GET', 'GET', 'PUT']);
     expect(ascii.decode(bytes.take(5).toList()), 'SXDW1');
     final restored = await tester.runAsync(() => engine.AnimeWebDavCodec.decode(bytes, key: key, remotePath: path));
     expect(restored!.toJson(), local.merge(other).toJson());
@@ -322,13 +420,176 @@ void webdavTests() {
     expect(dav.checkpoint!.etag, '"merged"');
     await tester.tap(find.text('立即同步'));
     await _awaitEngine(tester, '已是最新');
-    expect(transfers, hasLength(2));
+    expect(transfers, hasLength(3));
+  });
+
+  testWidgets('未配置时分步保存服务器与恢复码，无确认不会同步，导出只用本机密钥', (tester) async {
+    final dav = _BackupDav()
+      ..endpoint = ''
+      ..fingerprint = '';
+    await _open(tester, dav);
+    for (final label in ['WebDAV 地址', '用户名', '密码', '恢复码']) {
+      expect(_field(label), findsOneWidget);
+    }
+    expect(tester.widget<TextField>(_field('恢复码')).obscureText, isTrue);
+    expect(find.text('立即同步'), findsNothing);
+    expect(find.text('导出加密备份'), findsNothing);
+    await tester.enterText(_field('WebDAV 地址'), _endpoint);
+    await tester.enterText(_field('密码'), 'fixture');
+    await tester.enterText(_field('恢复码'), _candidate);
+    await _tap(tester, '保存配置');
+    expect(dav.saves, 1);
+    expect(dav.imported, isEmpty);
+    expect(find.text('dav.example.org'), findsOneWidget);
+    expect(find.textContaining('/files/'), findsNothing);
+    await _tap(tester, '导入恢复码');
+    expect(dav.imported, [(_candidate, '')]);
+    expect(_field('恢复码'), findsNothing);
+    expect(find.text('恢复备份'), findsOneWidget);
+    await _tap(tester, '导出加密备份');
+    expect(dav.exports, 1);
+    expect(dav.requests, 0);
+    expect(dav.probes, 0);
+    _checkLayout(tester);
+  });
+
+  testWidgets('T12 双端删除标记按真实合并结果展示，覆盖先说明独有条数，取消不修改', (tester) async {
+    final now = DateTime.utc(2026);
+    AnimeSyncCollection entry(int id) =>
+        AnimeSyncCollection(subjectId: id, status: AnimeSyncStatus.watching, updatedAt: now);
+    AnimeSyncTombstone deleted(int id) =>
+        AnimeSyncTombstone(kind: AnimeSyncTombstone.follow, subjectId: 'bgm:$id', updatedAt: now);
+    final local = AnimeSyncSnapshot(collections: [entry(1), entry(2)], tombstones: [deleted(3)]);
+    final remote = AnimeSyncSnapshot(collections: [entry(3)], tombstones: [deleted(1)]);
+    final merged = local.merge(remote);
+    expect(merged.collections.single.subjectId, 2);
+    final dav = _Dav()..preview = (local: merged.changesFrom(local), remote: merged.changesFrom(remote));
+    await _open(tester, dav);
+    await _tap(tester, '立即同步');
+    expect(find.text('只在本机 2'), findsOneWidget);
+    expect(find.text('只在远端 1'), findsOneWidget);
+    expect(find.text('允许补回远端缺少的 1 条记录'), findsOneWidget);
+    await _tap(tester, '只用本机');
+    expect(find.textContaining('仅在远端的 1 条记录会丢失'), findsOneWidget);
+    await _tap(tester, '取消');
+    expect(dav.resolved, isEmpty);
+    await _tap(tester, '立即同步');
+    await _tap(tester, '只用远端');
+    expect(find.textContaining('仅在本机的 2 条记录会丢失'), findsOneWidget);
+    await _tap(tester, '取消');
+    expect(dav.resolved, isEmpty);
+    await _tap(tester, '立即同步');
+    await _tap(tester, '合并两端');
+    expect(dav.resolved, isEmpty);
+    await _tap(tester, '允许补回远端缺少的 1 条记录');
+    await _tap(tester, '合并两端');
+    expect(dav.resolved, [AnimeWebDavChoice.merge]);
+  });
+
+  for (final canDownload in [true, false]) {
+    testWidgets('分集关联冲突不显示合并，远端可下载 $canDownload', (tester) async {
+      final dav = _Dav()
+        ..canDownload = canDownload
+        ..mergeBlocked = true;
+      await _open(tester, dav);
+      await _tap(tester, '立即同步');
+      expect(find.text('合并两端'), findsNothing);
+      expect(find.text('只用远端'), canDownload ? findsOneWidget : findsNothing);
+      expect(find.text('只用本机'), findsOneWidget);
+      expect(find.textContaining('无法合并'), findsOneWidget);
+      await _tap(tester, '取消');
+      expect(dav.resolved, isEmpty);
+      _checkLayout(tester);
+    });
+  }
+
+  testWidgets('两边都没有新增或恢复时可直接合并，不重复询问', (tester) async {
+    final dav = _Dav()
+      ..preview = (
+        local: (added: 0, updated: 2, deleted: 1, resurrected: 0),
+        remote: (added: 0, updated: 2, deleted: 0, resurrected: 0),
+      );
+    await _open(tester, dav);
+    await _tap(tester, '立即同步');
+    expect(find.byType(CheckboxListTile), findsNothing);
+    expect(find.textContaining('旧版备份'), findsNothing);
+    await _tap(tester, '合并两端');
+    expect(dav.resolved, [AnimeWebDavChoice.merge]);
+    expect(find.textContaining('上次同步'), findsOneWidget);
+  });
+
+  testWidgets('T12 重新分叉后不沿用前一次恢复授权', (tester) async {
+    final latest = <AnimeWebDavChoice>[];
+    const preview = (
+      local: (added: 0, updated: 0, deleted: 0, resurrected: 1),
+      remote: (added: 0, updated: 0, deleted: 0, resurrected: 0),
+    );
+    final dav = _Dav()
+      ..preview = preview
+      ..changed = AnimeWebDavConflict(
+        reason: AnimeWebDavReason.staleConfirmation,
+        canDownload: true,
+        preview: preview,
+        resolve: (choice) async {
+          latest.add(choice);
+          return const AnimeWebDavReport(AnimeWebDavStatus.merged);
+        },
+      );
+    await _open(tester, dav);
+    await _tap(tester, '立即同步');
+    await _tap(tester, '允许带回本机缺少的 1 条记录');
+    await _tap(tester, '合并两端');
+    expect(dav.resolved, [AnimeWebDavChoice.merge]);
+    expect(tester.widget<CheckboxListTile>(find.byType(CheckboxListTile)).value, isFalse);
+    await _tap(tester, '合并两端');
+    await _tap(tester, '取消');
+    expect(latest, isEmpty);
+    _checkLayout(tester);
+  });
+
+  testWidgets('320dp 加大字号下，WebDAV 表单与长冲突明细都可以滚动和取消', (tester) async {
+    final dav = _Dav()
+      ..preview = (
+        local: (added: 60000, updated: 0, deleted: 0, resurrected: 0),
+        remote: (added: 0, updated: 0, deleted: 10000, resurrected: 0),
+      );
+    final service = AnimeService(workspace: dav);
+    addTearDown(service.dispose);
+    await animePump(
+      tester,
+      Scaffold(
+        body: AnimeWebDavPanel(service: service, onBusy: dav.busy.add),
+      ),
+      width: 320,
+      height: 540,
+      scale: 2,
+    );
+    _checkLayout(tester);
+    await _edit(tester);
+    _checkLayout(tester);
+    await tester.ensureVisible(find.byTooltip('取消修改'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('取消修改'));
+    await tester.pumpAndSettle();
+    await _tap(tester, '立即同步');
+    _checkLayout(tester);
+    await _tap(tester, '合并两端');
+    expect(dav.resolved, isEmpty);
+    _checkLayout(tester);
+    await _tap(tester, '取消');
+    expect(dav.resolved, isEmpty);
+    _checkLayout(tester);
   });
 
   testWidgets('WebDAV 工作区未接入时不索取密钥或凭据', (tester) async {
     final service = AnimeService(workspace: FakeAnimeWorkspace());
     addTearDown(service.dispose);
-    await animePump(tester, Scaffold(body: AnimeWebDavPanel(service: service, onBusy: (_) {})));
+    await animePump(
+      tester,
+      Scaffold(
+        body: AnimeWebDavPanel(service: service, onBusy: (_) {}),
+      ),
+    );
     expect(find.text('当前工作区未接入 WebDAV'), findsOneWidget);
     expect(find.byType(TextField), findsNothing);
     _checkLayout(tester);
@@ -339,20 +600,20 @@ void webdavTests() {
     await _open(tester, dav);
     await tester.tap(find.byTooltip('配置操作'));
     await tester.pumpAndSettle();
-    await _tap(tester, '移除配置');
+    await _tap(tester, '忘记配置');
     expect(dav.endpoint, _endpoint);
     await _tap(tester, '移除');
     expect(dav.endpoint, isEmpty);
     expect(dav.requests, 0);
-    expect(find.textContaining(_fingerprint), findsOneWidget);
+    _checkFingerprint(_fingerprint);
     expect(find.byTooltip('配置操作'), findsNothing);
     _checkLayout(tester);
   });
 
   for (final (choice, label, confirm) in [
     (AnimeWebDavChoice.merge, '合并两端', null),
-    (AnimeWebDavChoice.useLocal, '使用本机', '覆盖远端'),
-    (AnimeWebDavChoice.useRemote, '使用远端', '覆盖本机'),
+    (AnimeWebDavChoice.useLocal, '只用本机', '覆盖远端'),
+    (AnimeWebDavChoice.useRemote, '只用远端', '覆盖本机'),
   ]) {
     testWidgets('WebDAV 分叉选择「$label」，覆盖需二次确认且只交付本次冲突', (tester) async {
       final dav = _Dav();
@@ -361,6 +622,11 @@ void webdavTests() {
       expect(find.text('快照冲突'), findsOneWidget);
       expect(dav.resolved, isEmpty);
       _checkLayout(tester);
+      if (choice == AnimeWebDavChoice.merge) {
+        await _tap(tester, label);
+        expect(dav.resolved, isEmpty);
+        await _tap(tester, '无法预览，仍允许带回全部记录');
+      }
       await _tap(tester, label);
       if (confirm != null) {
         expect(dav.resolved, isEmpty);
@@ -381,8 +647,14 @@ void webdavTests() {
       ..skippedFollows = 2;
     await _open(tester, dav);
     await _tap(tester, '立即同步');
-    expect(find.textContaining('本机新增 1，更新 2，移除 3，恢复 4'), findsOneWidget);
-    expect(find.textContaining('远端新增 5，更新 6，移除 7，恢复 8'), findsOneWidget);
+    for (final label in ['新增', '更新', '移除', '恢复']) {
+      expect(find.text(label), findsOneWidget);
+    }
+    for (var count = 1; count <= 8; count++) {
+      expect(find.text('$count'), findsOneWidget);
+    }
+    expect(find.text('允许带回本机缺少的 5 条记录'), findsOneWidget);
+    expect(find.textContaining('只在本机'), findsNothing);
     expect(find.textContaining('2 条追番待修复'), findsOneWidget);
     _checkLayout(tester);
     await _tap(tester, '取消');
@@ -402,10 +674,11 @@ void webdavTests() {
       );
     await _open(tester, dav);
     await _tap(tester, '立即同步');
-    await _tap(tester, '使用本机');
+    await _tap(tester, '只用本机');
     await _tap(tester, '覆盖远端');
     expect(find.text('快照冲突'), findsOneWidget);
     expect(chosenAgain, isEmpty);
+    await _tap(tester, '无法预览，仍允许带回全部记录');
     await _tap(tester, '合并两端');
     expect(dav.requests, 1);
     expect(dav.resolved, [AnimeWebDavChoice.useLocal]);
@@ -417,8 +690,8 @@ void webdavTests() {
     await _open(tester, dav);
     await _tap(tester, '立即同步');
     expect(find.text('合并两端'), findsNothing);
-    expect(find.text('使用远端'), findsNothing);
-    expect(find.text('使用本机'), findsOneWidget);
+    expect(find.text('只用远端'), findsNothing);
+    expect(find.text('只用本机'), findsOneWidget);
     await _tap(tester, '取消');
     expect(dav.requests, 1);
     expect(dav.resolved, isEmpty);
@@ -427,7 +700,7 @@ void webdavTests() {
 
   testWidgets('WebDAV 同步中原位反馈并锁定切换，写入未知时不重发也不提示覆盖', (tester) async {
     final gate = Completer<void>();
-    final dav = _Dav()
+    final dav = _BackupDav()
       ..gate = gate
       ..status = AnimeWebDavStatus.writeUnknown;
     await _open(tester, dav);
@@ -439,17 +712,32 @@ void webdavTests() {
     await tester.tapAt(tester.getCenter(find.byType(CampusProgressRing)));
     gate.complete();
     await tester.pumpAndSettle();
-    expect(find.text('写入结果未知，请先核对远端'), findsWidgets);
+    expect(find.text('没能确认是否写入'), findsWidgets);
     expect(find.text('快照冲突'), findsNothing);
     expect(dav.requests, 1);
     expect(dav.busy, [true, false]);
+    expect(find.text('立即同步'), findsNothing);
+    expect(dav.probes, 0);
+    await _tap(tester, '检查远端');
+    expect(dav.probes, 1);
+    expect(dav.requests, 1);
+    expect(find.textContaining('远端目录可访问，没能确认是否写入'), findsOneWidget);
+    await _tap(tester, '稍后检查');
+    expect(find.text('检查远端'), findsOneWidget);
+    await _tap(tester, '检查远端');
+    await _tap(tester, '已核对');
+    expect(dav.probes, 2);
+    expect(dav.requests, 1);
+    expect(find.textContaining('上次同步'), findsNothing);
+    expect(find.text('上次写入结果未知'), findsOneWidget);
+    expect(find.text('立即同步'), findsOneWidget);
     _checkLayout(tester);
   });
 
   testWidgets('WebDAV 360dp 大字号下密码不回显，切换地址清空输入并要求重新授权', (tester) async {
     final dav = _Dav();
     await _open(tester, dav);
-    await _tap(tester, '服务器配置');
+    await _edit(tester);
     final password = _field('密码');
     final input = tester.widget<TextField>(password);
     expect(input.obscureText, isTrue);
@@ -476,14 +764,40 @@ void webdavTests() {
     expect(find.text('当前联网设置不允许同步'), findsOneWidget);
     await _tap(tester, '立即同步');
     expect(dav.requests, 0);
-    await _tap(tester, '服务器配置');
+    await _edit(tester);
     expect(tester.widget<TextField>(_field('WebDAV 地址')).controller!.text, _endpoint);
   });
+
+  for (final changed in ['账号', '地址', '无变化']) {
+    testWidgets('保存失败回读服务器配置，$changed时核对密码草稿与目标', (tester) async {
+      final dav = _Dav()..failSave = true;
+      await _open(tester, dav);
+      await _edit(tester);
+      await tester.enterText(_field('密码'), 'draft');
+      if (changed == '账号') dav.account = 'other';
+      if (changed == '地址') dav.endpoint = 'https://other.example.org/files/';
+      await _tap(tester, '保存配置');
+      expect(dav.saves, 1);
+      expect(tester.widget<TextField>(_field('WebDAV 地址')).controller!.text, dav.endpoint);
+      expect(tester.widget<TextField>(_field('用户名')).controller!.text, dav.account);
+      final password = tester.widget<TextField>(_field('密码')).controller!.text;
+      if (changed == '无变化') {
+        expect(password, 'draft');
+        expect(find.textContaining('未确认保存'), findsOneWidget);
+      } else {
+        expect(password, isEmpty);
+        expect(find.text('服务器配置已变化，重新确认'), findsOneWidget);
+        await _tap(tester, '保存配置');
+        expect(dav.saves, 1);
+      }
+      expect(dav.requests, 0);
+    });
+  }
 
   testWidgets('WebDAV 弱校验需确认，同一目标才沿用原密码，改地址即撤销兼容', (tester) async {
     final dav = _Dav();
     await _open(tester, dav);
-    await _tap(tester, '服务器配置');
+    await _edit(tester);
     await _tap(tester, '兼容弱 ETag');
     expect(find.textContaining('同时写入'), findsOneWidget);
     await _tap(tester, '开启兼容');
@@ -492,7 +806,7 @@ void webdavTests() {
     expect(dav.weakEtag, isTrue);
     expect(dav.savedPassword, isNull);
     await tester.pump(const Duration(seconds: 5));
-    await _tap(tester, '服务器配置');
+    await _edit(tester);
     await tester.enterText(_field('WebDAV 地址'), 'https://dav.example.org/other/');
     await tester.enterText(_field('密码'), 'replacement');
     await _tap(tester, '保存配置');
@@ -503,7 +817,7 @@ void webdavTests() {
   testWidgets('WebDAV 局域网明文访问须明确授权，授权不随地址迁移', (tester) async {
     final dav = _Dav();
     await _open(tester, dav);
-    await _tap(tester, '服务器配置');
+    await _edit(tester);
     const origin = 'http://192.168.1.2:8090';
     await tester.enterText(_field('WebDAV 地址'), '$origin/files/');
     await tester.enterText(_field('密码'), 'fixture');
@@ -516,7 +830,7 @@ void webdavTests() {
     expect(dav.saves, 1);
     expect(dav.lanOrigin, origin);
     await tester.pump(const Duration(seconds: 5));
-    await _tap(tester, '服务器配置');
+    await _edit(tester);
     await tester.enterText(_field('WebDAV 地址'), 'https://dav.example.org/new/');
     await tester.enterText(_field('密码'), 'replacement');
     await _tap(tester, '保存配置');
@@ -535,7 +849,26 @@ void webdavTests() {
     await _tap(tester, '我已保存');
     expect(dav.imported, [(_candidate, '')]);
     expect(find.text(_candidate), findsNothing);
-    expect(find.textContaining(dav.fingerprint), findsOneWidget);
+    _checkFingerprint(dav.fingerprint);
+  });
+
+  testWidgets('收回动漫功能时同步撤下恢复码，未确认不安装', (tester) async {
+    final dav = _Dav()..fingerprint = '';
+    final service = AnimeService(workspace: dav);
+    addTearDown(service.dispose);
+    await animePump(
+      tester,
+      Scaffold(
+        body: AnimeWebDavPanel(service: service, onBusy: dav.busy.add),
+      ),
+    );
+    await _tap(tester, '生成恢复码');
+    expect(find.text(_candidate), findsOneWidget);
+    service.dismissPages();
+    await tester.pumpAndSettle();
+    expect(find.text(_candidate), findsNothing);
+    expect(dav.imported, isEmpty);
+    expect(dav.busy, [true, false]);
   });
 
   testWidgets('WebDAV 一次性恢复码遮罩不可关闭，系统返回需明确放弃且不安装', (tester) async {
@@ -569,6 +902,6 @@ void webdavTests() {
     await _tap(tester, '确认替换');
     expect(dav.imported, [(_candidate, _fingerprint)]);
     expect(find.text(_candidate), findsNothing);
-    expect(find.textContaining(dav.fingerprint), findsOneWidget);
+    _checkFingerprint(dav.fingerprint);
   });
 }

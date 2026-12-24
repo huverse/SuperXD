@@ -6,7 +6,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
+import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_auth.dart';
@@ -21,10 +24,16 @@ class _Tracker extends FakeAnimeWorkspace implements AnimeTrackingPort {
   bool connected = true;
   bool patFailed = false;
   bool episodeTimeout = false;
+  bool readFailed = false;
+  String username = 'demo';
+  int accountReads = 0;
+  bool addUnchanged = false;
+  bool emptyReview = false;
   bool pkce = false;
   bool shared = false;
   String? expectedUser;
   bool pending = false;
+  AnimeSyncCollection? pendingReview;
   bool needsReauth = false;
   int disconnects = 0;
   List<int> outgoingEpisodes = [15342];
@@ -73,20 +82,22 @@ class _Tracker extends FakeAnimeWorkspace implements AnimeTrackingPort {
 
   @override
   Future<AnimeTrackingAccount?> trackingAccount() async {
+    accountReads++;
     if (!connected) return null;
     return (
-      nickname: '合成账号甲',
-      username: 'demo',
+      nickname: username == 'demo' ? '合成账号甲' : '合成账号乙',
+      username: username,
       pkce: pkce,
       linkedFromShared: shared,
       needsReauth: needsReauth,
       pending: pending
           ? (
               subjectId: 42,
-              collection: null,
-              overwritesReview: false,
-              episodeIds: [15342, 15433],
+              collection: pendingReview,
+              overwritesReview: pendingReview != null,
+              episodeIds: pendingReview == null ? [15342, 15433] : <int>[],
               retry: ({bool confirmReviewOverwrite = false}) async {
+                expect(confirmReviewOverwrite, pendingReview != null);
                 retries++;
                 pending = false;
               },
@@ -106,18 +117,21 @@ class _Tracker extends FakeAnimeWorkspace implements AnimeTrackingPort {
   }) async {
     plans.add(strategy);
     layers.add(layer);
+    if (readFailed) throw TimeoutException('预览中断');
     final local = AnimeSyncCollection(
       subjectId: 42,
       status: AnimeSyncStatus.watching,
       updatedAt: DateTime.utc(2026, 12, 2),
-      rate: 8,
-      comment: '合成短评',
-      tags: ['日常'],
+      rate: emptyReview ? 0 : 8,
+      comment: emptyReview ? '' : '合成短评',
+      tags: emptyReview ? [] : ['日常'],
     );
     final remote = AnimeSyncCollection(
       subjectId: 42,
       status: AnimeSyncStatus.wish,
       rate: 9,
+      comment: '旧评价',
+      tags: ['冒险'],
       updatedAt: DateTime.utc(2026, 12),
     );
     final additional = AnimeSyncCollection(
@@ -137,32 +151,37 @@ class _Tracker extends FakeAnimeWorkspace implements AnimeTrackingPort {
           merged: pull ? remote : local,
           direction: pull ? AnimeTrackingDirection.pull : AnimeTrackingDirection.push,
         ),
-        (
-          title: '合成归航',
-          local: null,
-          remote: additional,
-          merged: additional,
-          direction: AnimeTrackingDirection.pull,
-        ),
+        if (layer != AnimeCollectionLayer.review)
+          (title: '合成归航', local: null, remote: additional, merged: additional, direction: AnimeTrackingDirection.pull),
+        if (addUnchanged && layer == AnimeCollectionLayer.review)
+          (
+            title: '合成原野',
+            local: additional,
+            remote: additional,
+            merged: additional,
+            direction: AnimeTrackingDirection.unchanged,
+          ),
       ],
-      apply: (
-        Set<int> selected,
-        void Function(int) progress,
-        bool Function() stopped, {
-        Set<int> confirmedReviewOverwrites = const {},
-      }) async {
-        if (overwrites && selected.contains(42)) expect(confirmedReviewOverwrites, {42});
-        final written = <int>{};
-        writes.add(written);
-        for (final id in selected) {
-          if (stopped()) break;
-          written.add(id);
-          progress(written.length);
-          await gate?.future;
-        }
-      },
+      apply:
+          (
+            Set<int> selected,
+            void Function(int) progress,
+            bool Function() stopped, {
+            Set<int> confirmedReviewOverwrites = const {},
+          }) async {
+            if (overwrites && selected.contains(42)) expect(confirmedReviewOverwrites, {42});
+            final written = <int>{};
+            writes.add(written);
+            for (final id in selected) {
+              if (stopped()) break;
+              written.add(id);
+              progress(written.length);
+              await gate?.future;
+            }
+          },
       episodes: (int id) async {
         requests.add(id);
+        if (readFailed) throw TimeoutException('分集读取中断');
         return (
           push: outgoingEpisodes,
           pull: [15433],
@@ -218,8 +237,8 @@ class _Scene {
   }
 
   Future<void> startBatch() async {
-    await tap('预览合并');
-    await tap('合并收藏');
+    await tap('预览变更');
+    await press(find.textContaining('合并收藏'));
     tracker.gate = Completer<void>();
     await tester.tap(find.text('确认合并'));
     for (var frame = 0; frame < 20 && find.byType(CampusGlassDialog).evaluate().isNotEmpty; frame++) {
@@ -250,6 +269,19 @@ void _syncTest(String name, Future<void> Function(WidgetTester tester, _Scene sc
   });
 }
 
+void _failedReadTest(String name, Future<void> Function(WidgetTester tester, _Scene scene) run) {
+  _syncTest(name, (tester, scene) async {
+    final original = campusLog;
+    final logs = <String>[];
+    campusLog = logs.add;
+    addTearDown(() => campusLog = original);
+    await run(tester, scene);
+    expect(logs.any((line) => line.contains('errorType=TimeoutException')), isTrue);
+    expect(logs.join(), isNot(contains('预览中断')));
+    expect(logs.join(), isNot(contains('分集读取中断')));
+  });
+}
+
 void main() => syncTests();
 
 void syncTests() {
@@ -261,7 +293,7 @@ void syncTests() {
     try {
       await scene.open();
       for (final enabled in [true, false]) {
-        await scene.tap('完播后自动标为 Bangumi 已看');
+        await scene.tap('看完自动同步');
         expect(tracker.autoPushEnabled, enabled);
       }
     } finally {
@@ -272,18 +304,22 @@ void syncTests() {
 
   _syncTest('PAT 空输入不消耗授权，验证后显示同步入口', (tester, scene) async {
     await scene.open(connected: false);
+    expect(find.text('用系统浏览器登录'), findsOneWidget);
+    expect(find.text('个人访问令牌'), findsNothing);
+    await scene.tap('其他方式');
     await scene.tap('验证并绑定');
     expect(find.text('请填写个人访问令牌'), findsOneWidget);
     expect(scene.tracker.tokens, isEmpty);
     await tester.enterText(find.byType(TextField), '  synthetic-token  ');
     await scene.tap('验证并绑定');
     expect(scene.tracker.tokens, ['synthetic-token']);
-    expect(find.text('预览合并'), findsOneWidget);
+    expect(find.text('预览变更'), findsOneWidget);
     expect(find.byType(TextField), findsNothing);
   });
 
   _syncTest('联合追踪需另填同账号用户名，授权后展示联合标志', (tester, scene) async {
     await scene.open(connected: false);
+    await scene.tap('其他方式');
     await scene.tap('与漫画同账号联合追踪');
     final fields = find.byType(TextField);
     expect(fields, findsNWidgets(2));
@@ -298,37 +334,219 @@ void syncTests() {
     expect(find.text('漫画同账号联合追踪'), findsOneWidget);
   });
 
+  _syncTest('T13 默认只勾状态与已看，关闭评价后重做预览，不提交旧评价', (tester, scene) async {
+    await scene.open();
+    bool toggled(String title) => tester
+        .widget<CampusSwitchTile>(find.ancestor(of: find.text(title), matching: find.byType(CampusSwitchTile)))
+        .value;
+    expect(toggled('我的评价'), isFalse);
+    expect(toggled('追番状态'), isTrue);
+    expect(toggled('已看分集'), isTrue);
+    await scene.tap('我的评价');
+    await scene.tap('预览变更');
+    expect(scene.tracker.layers.single, AnimeCollectionLayer.all);
+    await scene.tap('我的评价');
+    expect(find.textContaining('合并收藏'), findsNothing);
+    await scene.tap('预览变更');
+    expect(scene.tracker.layers.last, AnimeCollectionLayer.status);
+    await scene.press(find.byKey(const ValueKey('tracker-select-42')));
+    expect(find.text('上传到 Bangumi'), findsOneWidget);
+    expect(find.text('追番状态  想看 → 在看'), findsOneWidget);
+    expect(find.textContaining('旧评价'), findsNothing);
+    expect(find.textContaining('合成短评'), findsNothing);
+    await scene.press(find.byKey(const ValueKey('tracker-select-42')));
+    await scene.press(find.textContaining('合并收藏'));
+    await scene.tap('确认合并');
+    expect(scene.tracker.writes.single, {42, 91});
+    expect(scene.tracker.episodeCommits, 0);
+  });
+
+  _syncTest('仅同步分集时只展示远端番剧，不提交收藏或自动拉取分集', (tester, scene) async {
+    await scene.open();
+    await scene.tap('追番状态');
+    await scene.tap('预览变更');
+    expect(find.text('逐部核对已看分集'), findsOneWidget);
+    expect(scene.tracker.requests, isEmpty);
+    expect(find.textContaining('合并收藏'), findsNothing);
+    await scene.tap('分集进度');
+    await scene.tap('同步分集');
+    await scene.tap('确认同步');
+    expect(scene.tracker.episodeCommits, 1);
+    expect(scene.tracker.writes, isEmpty);
+    expect(scene.tracker.requests, [42]);
+  });
+
+  _syncTest('只同步评价时无变化独立分组，关闭分集后无分集操作', (tester, scene) async {
+    scene.tracker.addUnchanged = true;
+    await scene.open();
+    await scene.tap('追番状态');
+    await scene.tap('我的评价');
+    await scene.tap('已看分集');
+    await scene.tap('预览变更');
+    await scene.press(find.byKey(const ValueKey('tracker-select-42')));
+    expect(find.text('无变化'), findsOneWidget);
+    expect(find.text('合成原野'), findsOneWidget);
+    expect(find.text('分集进度'), findsNothing);
+    expect(scene.tracker.requests, isEmpty);
+  });
+
   _syncTest('更换收藏层级撤回原预览，覆盖已有远端评价须单独确认', (tester, scene) async {
     await scene.open();
-    await scene.tap('预览合并');
+    await scene.tap('预览变更');
     expect(scene.tracker.layers, [AnimeCollectionLayer.status]);
-    await scene.tap('仅评价');
-    expect(find.text('合并收藏'), findsNothing);
-    await scene.tap('预览合并');
+    await scene.tap('我的评价');
+    await scene.tap('追番状态');
+    expect(find.textContaining('合并收藏'), findsNothing);
+    await scene.tap('预览变更');
     expect(scene.tracker.layers.last, AnimeCollectionLayer.review);
-    await scene.tap('状态和评价');
-    await scene.tap('预览合并');
+    await scene.tap('追番状态');
+    await scene.tap('预览变更');
     expect(scene.tracker.layers.last, AnimeCollectionLayer.all);
-    await scene.tap('合并收藏');
+    const checkbox = ValueKey('tracker-select-42');
+    expect(find.text('会清空或覆盖远端评价'), findsOneWidget);
+    expect(tester.widget<Checkbox>(find.byKey(checkbox)).value, isFalse);
+    await scene.press(find.byTooltip('批量选择收藏'));
+    await scene.tap('选择不覆盖评价的条目');
+    expect(tester.widget<Checkbox>(find.byKey(checkbox)).value, isFalse);
+    await scene.press(find.byKey(checkbox));
+    expect(find.text('评分  9 分 → 8 分'), findsOneWidget);
+    expect(find.text('吐槽  旧评价 → 合成短评'), findsOneWidget);
+    expect(find.text('标签  冒险 → 日常'), findsOneWidget);
+    await scene.press(find.textContaining('合并收藏'));
     await scene.tap('确认合并');
     expect(scene.tracker.writes, isEmpty);
     await scene.tap('取消');
     expect(scene.tracker.writes, isEmpty);
-    await scene.tap('合并收藏');
+    await scene.press(find.textContaining('合并收藏'));
     await scene.tap('确认合并');
     await scene.tap('确认覆盖');
-    expect(scene.tracker.writes, [{42, 91}]);
+    expect(scene.tracker.writes, [
+      {42, 91},
+    ]);
+  });
+
+  _syncTest('仅评价预览列明清空字段，无安全差异时不提供直接提交', (tester, scene) async {
+    scene.tracker.emptyReview = true;
+    await scene.open();
+    await scene.tap('追番状态');
+    await scene.tap('我的评价');
+    await scene.tap('预览变更');
+    expect(find.text('会清空远端评分、吐槽、标签'), findsOneWidget);
+    expect(find.text('评分  9 分 → 未评分'), findsOneWidget);
+    expect(find.text('吐槽  旧评价 → 无'), findsOneWidget);
+    expect(find.text('标签  冒险 → 无'), findsOneWidget);
+    expect(find.textContaining('合并收藏'), findsNothing);
+    expect(scene.tracker.writes, isEmpty);
+  });
+
+  _failedReadTest('预览失败回读到授权过期，撤回过期预览并提供系统登录', (tester, scene) async {
+    await scene.open();
+    await scene.tap('预览变更');
+    expect(find.textContaining('合并收藏'), findsOneWidget);
+    scene.tracker
+      ..needsReauth = true
+      ..readFailed = true;
+    await scene.tap('预览变更');
+    expect(scene.tracker.accountReads, 2);
+    expect(find.textContaining('合并收藏'), findsNothing);
+    expect(find.text('授权已失效，请重新绑定'), findsOneWidget);
+    expect(find.text('用系统浏览器登录'), findsOneWidget);
+    expect(scene.tracker.writes, isEmpty);
+  });
+
+  _failedReadTest('分集读取失败回读到待办，先展示待办且不自动重试', (tester, scene) async {
+    await scene.open();
+    await scene.tap('预览变更');
+    scene.tracker
+      ..pending = true
+      ..readFailed = true;
+    await scene.tap('分集进度');
+    expect(scene.tracker.accountReads, 2);
+    expect(find.text('1 项同步待核对'), findsOneWidget);
+    expect(find.textContaining('合并收藏'), findsNothing);
+    expect(find.text('预览变更'), findsNothing);
+    expect(scene.tracker.retries, 0);
+    expect(scene.tracker.episodeCommits, 0);
+  });
+
+  _failedReadTest('分集读取失败发现换号，旧预览和旧账号的评价选择都失效', (tester, scene) async {
+    await scene.open();
+    await scene.tap('我的评价');
+    await scene.tap('预览变更');
+    scene.tracker
+      ..username = 'demo2'
+      ..readFailed = true;
+    await scene.tap('分集进度');
+    expect(find.text('合成账号乙'), findsOneWidget);
+    expect(find.text('账号已切换，请重新预览'), findsOneWidget);
+    expect(find.textContaining('合并收藏'), findsNothing);
+    scene.tracker.readFailed = false;
+    await scene.tap('预览变更');
+    expect(scene.tracker.layers, [AnimeCollectionLayer.all, AnimeCollectionLayer.status]);
+    expect(scene.tracker.writes, isEmpty);
+  });
+
+  _failedReadTest('网络波动且授权未变保留收藏勾选和分集预览，不重放请求', (tester, scene) async {
+    await scene.open();
+    await scene.tap('预览变更');
+    await scene.press(find.byKey(const ValueKey('tracker-select-42')));
+    await scene.tap('分集进度');
+    scene.tracker.readFailed = true;
+    await scene.tap('分集进度');
+    expect(find.text('读取失败，保留上次预览'), findsOneWidget);
+    expect(find.text('推送已看 #15342'), findsOneWidget);
+    expect(scene.tracker.requests, [42, 42]);
+    await scene.tap('预览变更');
+    expect(scene.tracker.accountReads, 3);
+    expect(scene.tracker.plans, hasLength(2));
+    expect(find.text('合并收藏（1）'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const ValueKey('tracker-select-42')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Checkbox>(find.byKey(const ValueKey('tracker-select-42'))).value, isFalse);
+    expect(find.text('推送已看 #15342'), findsOneWidget);
+    expect(scene.tracker.episodeCommits, 0);
+    expect(scene.tracker.writes, isEmpty);
+  });
+
+  _syncTest('同步预览与分层开关在窄屏、大字号和宽屏下可读可操作', (tester, scene) async {
+    expect(await scene.service.load(), isTrue);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    for (final (width, scale) in [(320, 1.3), (360, 2.0), (411, 1.0), (900, 1.3)]) {
+      tester.view.physicalSize = Size(width.toDouble(), 800);
+      await tester.pumpWidget(
+        MaterialApp(
+          key: ValueKey(width),
+          theme: campusTheme(
+            palette: width == 360 || width == 900 ? CampusPalette.darkValues.first : CampusPalette.values.first,
+          ),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale), boldText: scale > 1.3),
+            child: child!,
+          ),
+          home: AnimeSyncPage(service: scene.service),
+        ),
+      );
+      await tester.pumpAndSettle();
+      scene.checkLayout();
+      await scene.tap('我的评价');
+      await scene.tap('预览变更');
+      await scene.press(find.byKey(const ValueKey('tracker-select-42')));
+      expect(find.text('合并收藏（2）').hitTestable(), findsOneWidget);
+      expect(scene.tracker.writes, isEmpty);
+    }
   });
 
   _syncTest('PAT 验证中显示原地进度并禁用授权切换', (tester, scene) async {
     await scene.open(connected: false);
+    await scene.tap('其他方式');
     final gate = scene.tracker.gate = Completer<void>();
     await tester.enterText(find.byType(TextField), 'synthetic-token');
     await tester.tap(find.text('验证并绑定'));
     await tester.pump();
     expect(find.text('正在验证'), findsOneWidget);
     expect(find.byType(CampusProgressRing), findsOneWidget);
-    await tester.tap(find.text('PKCE'));
+    await tester.tap(find.text('返回系统登录'));
     await tester.pump();
     expect(find.text('客户端 ID'), findsNothing);
     await tester.tap(find.text('WebDAV'));
@@ -336,7 +554,7 @@ void syncTests() {
     expect(find.text('正在验证'), findsOneWidget);
     gate.complete();
     await tester.pumpAndSettle();
-    expect(find.text('预览合并'), findsOneWidget);
+    expect(find.text('预览变更'), findsOneWidget);
     expect(scene.tracker.tokens, hasLength(1));
   });
 
@@ -347,6 +565,7 @@ void syncTests() {
     campusLog = logs.add;
     addTearDown(() => campusLog = original);
     await scene.open(connected: false);
+    await scene.tap('其他方式');
     const value = 'synthetic-token-invalid';
     final field = find.byType(TextField);
     expect(tester.widget<TextField>(field).obscureText, isTrue);
@@ -367,28 +586,33 @@ void syncTests() {
     campusLog = logs.add;
     addTearDown(() => campusLog = original);
     final approved = Uri.https('bgm.tv', '/oauth/authorize', {'state': 'example'});
-    await animePump(tester, Scaffold(
-      body: ListView(children: [
-        AnimeBangumiAuth(
-          onConnect: scene.tracker.connectPat,
-          onComplete: scene.tracker.completeOAuth,
-          onBegin: (id) async => id == 'valid' ? approved : Uri.https('example.test', '/oauth/authorize'),
-          onBusy: busy.add,
-          openBrowser: (uri) async {
-            opened.add(uri);
-            return true;
-          },
+    await animePump(
+      tester,
+      Scaffold(
+        body: ListView(
+          children: [
+            AnimeBangumiAuth(
+              onConnect: scene.tracker.connectPat,
+              onComplete: scene.tracker.completeOAuth,
+              onBegin: (id) async => id == 'valid' ? approved : Uri.https('example.test', '/oauth/authorize'),
+              onBusy: busy.add,
+              openBrowser: (uri) async {
+                opened.add(uri);
+                return true;
+              },
+            ),
+          ],
         ),
-      ]),
-    ));
-    await scene.tap('PKCE');
+      ),
+    );
+    expect(find.text('个人访问令牌'), findsNothing);
     final client = find.byType(TextField).first;
     await tester.enterText(client, 'invalid');
-    await scene.tap('浏览器授权');
+    await scene.tap('用系统浏览器登录');
     expect(opened, isEmpty);
     expect(find.text('请检查客户端 ID、网络和浏览器'), findsOneWidget);
     await tester.enterText(client, 'valid');
-    await scene.tap('浏览器授权');
+    await scene.tap('用系统浏览器登录');
     expect(opened, [approved]);
     expect(busy, [true, false, true, false]);
     expect(find.text('重新授权'), findsOneWidget);
@@ -396,7 +620,7 @@ void syncTests() {
 
   _syncTest('PKCE 拒绝错误回调来源，完整回调只交给授权端口一次', (tester, scene) async {
     await scene.open(connected: false);
-    await scene.tap('PKCE');
+    await scene.tap('未自动返回');
     final field = find.byType(TextField).last;
     await tester.enterText(field, 'https://example.test/oauth');
     await scene.tap('完成授权');
@@ -406,7 +630,7 @@ void syncTests() {
     await tester.enterText(field, callback);
     await scene.tap('完成授权');
     expect(scene.tracker.callbacks, [Uri.parse(callback)]);
-    expect(find.text('预览合并'), findsOneWidget);
+    expect(find.text('预览变更'), findsOneWidget);
   });
 
   _syncTest('解除绑定需要确认，完成后显示新的绑定表单', (tester, scene) async {
@@ -416,12 +640,13 @@ void syncTests() {
     expect(scene.tracker.connected, isTrue);
     await scene.tap('解除绑定');
     expect(scene.tracker.connected, isFalse);
-    expect(find.text('验证并绑定'), findsOneWidget);
+    expect(find.text('用系统浏览器登录'), findsOneWidget);
   });
 
   _syncTest('授权过期后 PAT 验证与解绑互斥', (tester, scene) async {
     scene.tracker.needsReauth = true;
     await scene.open();
+    await scene.tap('其他方式');
     final bind = find.text('验证并绑定');
     final manage = find.byTooltip('授权管理');
     final verify = scene.tracker.gate = Completer<void>();
@@ -465,12 +690,14 @@ void syncTests() {
 
   _syncTest('三种策略各自预览，改选后旧方案不可提交', (tester, scene) async {
     await scene.open();
-    await scene.tap('预览合并');
+    await scene.tap('预览变更');
+    await scene.tap('不一致时');
     await scene.tap('本机优先');
-    expect(find.text('合并收藏'), findsNothing);
-    await scene.tap('预览合并');
+    expect(find.textContaining('合并收藏'), findsNothing);
+    await scene.tap('预览变更');
+    await scene.tap('不一致时');
     await scene.tap('远端优先');
-    await scene.tap('预览合并');
+    await scene.tap('预览变更');
     expect(scene.tracker.plans, [
       AnimeTrackingStrategy.newestFirst,
       AnimeTrackingStrategy.localFirst,
@@ -481,15 +708,17 @@ void syncTests() {
 
   _syncTest('收藏取消确认不写，勾选变化只提交选中条目', (tester, scene) async {
     await scene.open();
-    await scene.tap('预览合并');
+    await scene.tap('预览变更');
     await scene.press(find.byKey(const ValueKey('tracker-select-42')));
-    expect(find.text('选择合并'), findsOneWidget);
-    await scene.tap('合并收藏');
+    expect(tester.widget<Checkbox>(find.byKey(const ValueKey('tracker-select-42'))).value, isFalse);
+    await scene.press(find.textContaining('合并收藏'));
     await scene.tap('取消');
     expect(scene.tracker.writes, isEmpty);
-    await scene.tap('合并收藏');
+    await scene.press(find.textContaining('合并收藏'));
     await scene.tap('确认合并');
-    expect(scene.tracker.writes, [{91}]);
+    expect(scene.tracker.writes, [
+      {91},
+    ]);
     expect(scene.tracker.reloads, 2);
     expect(scene.tracker.episodeCommits, 0);
   });
@@ -497,7 +726,7 @@ void syncTests() {
   _syncTest('批量收藏合并可在当前条目结束后停止', (tester, scene) async {
     await scene.open();
     await scene.startBatch();
-    final stop = find.text('处理完当前条目后停止');
+    final stop = find.text('停止');
     await tester.ensureVisible(stop);
     await tester.pump();
     await tester.tap(stop);
@@ -505,7 +734,9 @@ void syncTests() {
     expect(find.text('正在收尾'), findsOneWidget);
     scene.tracker.gate!.complete();
     await tester.pumpAndSettle();
-    expect(scene.tracker.writes, [{42}]);
+    expect(scene.tracker.writes, [
+      {42},
+    ]);
     expect(find.text('已停止，已处理 1 部'), findsOneWidget);
   });
 
@@ -515,13 +746,15 @@ void syncTests() {
     await tester.pumpWidget(const SizedBox.shrink());
     scene.tracker.gate!.complete();
     await tester.pumpAndSettle();
-    expect(scene.tracker.writes, [{42}]);
+    expect(scene.tracker.writes, [
+      {42},
+    ]);
     expect(tester.takeException(), isNull);
   });
 
   _syncTest('分集预览分开列真实推送与拉取编号，确认后单独回写', (tester, scene) async {
     await scene.open();
-    await scene.tap('预览合并');
+    await scene.tap('预览变更');
     await scene.tap('分集进度');
     expect(scene.tracker.requests, [42]);
     expect(find.text('推送已看 #15342'), findsOneWidget);
@@ -541,14 +774,14 @@ void syncTests() {
     campusLog = logs.add;
     addTearDown(() => campusLog = original);
     await scene.open();
-    await scene.tap('预览合并');
+    await scene.tap('预览变更');
     await scene.tap('分集进度');
     await scene.tap('同步分集');
     await scene.tap('确认同步');
     expect(scene.tracker.episodeCommits, 1);
     expect(scene.tracker.retries, 0);
-    expect(find.text('核对并重试'), findsOneWidget);
-    expect(find.text('预览合并'), findsNothing);
+    expect(find.text('重试'), findsOneWidget);
+    expect(find.text('预览变更'), findsNothing);
     expect(find.textContaining('合成错误信息'), findsNothing);
     expect(logs.join(), isNot(contains('合成错误信息')));
   });
@@ -556,7 +789,7 @@ void syncTests() {
   _syncTest('长篇分集通过明细查看真实编号，首屏不展开所有编号', (tester, scene) async {
     scene.tracker.outgoingEpisodes = List.generate(500, (index) => 25000 + index);
     await scene.open();
-    await scene.tap('预览合并');
+    await scene.tap('预览变更');
     await scene.tap('分集进度');
     expect(find.text('#25000'), findsNothing);
     await scene.tap('推送已看 500 集');
@@ -567,29 +800,29 @@ void syncTests() {
 
   _syncTest('WebDAV 还原后切回 Bangumi 撤回旧合并预览', (tester, scene) async {
     await scene.open();
-    await scene.tap('预览合并');
-    expect(find.text('合并收藏'), findsOneWidget);
+    await scene.tap('预览变更');
+    expect(find.textContaining('合并收藏'), findsOneWidget);
     await scene.tap('WebDAV');
     expect(await scene.service.load(), isTrue);
     await scene.tap('Bangumi');
-    expect(find.text('合并收藏'), findsNothing);
-    expect(find.text('预览合并'), findsOneWidget);
+    expect(find.textContaining('合并收藏'), findsNothing);
+    expect(find.text('预览变更'), findsOneWidget);
   });
 
   _syncTest('无痕可以预览收藏，隐藏分集进度操作', (tester, scene) async {
     scene.tracker.incognito = true;
     await scene.open();
-    await scene.tap('预览合并');
+    await scene.tap('预览变更');
     expect(find.text('无痕模式下暂停分集同步'), findsOneWidget);
     await scene.press(find.byKey(const ValueKey('tracker-select-42')));
-    expect(find.text('选择合并'), findsOneWidget);
+    expect(tester.widget<Checkbox>(find.byKey(const ValueKey('tracker-select-42'))).value, isFalse);
     expect(find.text('分集进度'), findsNothing);
     expect(scene.tracker.requests, isEmpty);
   });
 
   _syncTest('取消分集确认不影响本机与远端收藏', (tester, scene) async {
     await scene.open();
-    await scene.tap('预览合并');
+    await scene.tap('预览变更');
     await scene.tap('分集进度');
     await scene.tap('同步分集');
     await scene.tap('取消');
@@ -599,19 +832,41 @@ void syncTests() {
 
   _syncTest('未确认写入通过待办核对，不开启新预览', (tester, scene) async {
     await scene.open(pending: true);
-    await scene.tap('核对并重试');
+    await scene.tap('重试');
     expect(scene.tracker.retries, 1);
     expect(scene.tracker.discards, 0);
     expect(scene.tracker.plans, isEmpty);
-    expect(find.text('核对并重试'), findsNothing);
-    expect(find.text('预览合并'), findsOneWidget);
+    expect(find.text('重试'), findsNothing);
+    expect(find.text('预览变更'), findsOneWidget);
+  });
+
+  _syncTest('旧待办重试会改写评价时，取消不写，确认后才核对并重试', (tester, scene) async {
+    scene.tracker.pendingReview = AnimeSyncCollection(
+      subjectId: 42,
+      status: AnimeSyncStatus.watching,
+      updatedAt: DateTime.utc(2026),
+      rate: 6,
+      comment: '合成短评',
+    );
+    await scene.open(pending: true);
+    expect(find.text('会清空或覆盖远端评价'), findsOneWidget);
+    expect(find.text('合成短评'), findsOneWidget);
+    await scene.tap('重试');
+    await scene.tap('取消');
+    expect(scene.tracker.retries, 0);
+    expect(scene.tracker.pending, isTrue);
+    await scene.tap('重试');
+    await scene.tap('确认覆盖');
+    expect(scene.tracker.retries, 1);
+    expect(scene.tracker.pending, isFalse);
+    expect(find.text('预览变更'), findsOneWidget);
   });
 
   _syncTest('无痕隐藏分集待办重试，仍可确认放弃', (tester, scene) async {
     scene.tracker.incognito = true;
     await scene.open(pending: true);
-    expect(find.text('核对并重试'), findsNothing);
-    await scene.tap('放弃待办');
+    expect(find.text('重试'), findsNothing);
+    await scene.tap('放弃');
     await scene.tap('确认放弃');
     expect(scene.tracker.discards, 1);
     expect(scene.tracker.retries, 0);
@@ -621,23 +876,23 @@ void syncTests() {
     await scene.open(pending: true);
     scene.tracker.incognito = true;
     expect(scene.service.settings.incognito, isFalse);
-    await scene.tap('核对并重试');
+    await scene.tap('重试');
     expect(scene.tracker.retries, 0);
     expect(scene.tracker.discards, 0);
     expect(scene.tracker.pending, isTrue);
-    expect(find.text('放弃待办'), findsOneWidget);
+    expect(find.text('放弃'), findsOneWidget);
   });
 
   _syncTest('放弃待办二次确认，可取消且不触发重试', (tester, scene) async {
     await scene.open(pending: true);
-    await scene.tap('放弃待办');
+    await scene.tap('放弃');
     await scene.tap('取消');
     expect(scene.tracker.discards, 0);
-    await scene.tap('放弃待办');
+    await scene.tap('放弃');
     await scene.tap('确认放弃');
     expect(scene.tracker.discards, 1);
     expect(scene.tracker.retries, 0);
-    expect(find.text('放弃待办'), findsNothing);
-    expect(find.text('预览合并'), findsOneWidget);
+    expect(find.text('放弃'), findsNothing);
+    expect(find.text('预览变更'), findsOneWidget);
   });
 }

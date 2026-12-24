@@ -3,16 +3,18 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'package:superxd/domain/anime_plugin_models.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
-import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 
 /// 令牌和回调地址只在本次输入期间保留，授权事务由动漫工作区管理。
 class AnimeBangumiAuth extends StatefulWidget {
@@ -39,8 +41,6 @@ class AnimeBangumiAuth extends StatefulWidget {
   State<AnimeBangumiAuth> createState() => _AnimeBangumiAuthState();
 }
 
-enum _Method { pat, pkce }
-
 enum _Action { connect, begin, complete }
 
 class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
@@ -48,7 +48,8 @@ class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
   final _username = TextEditingController();
   final _clientId = TextEditingController();
   final _callback = TextEditingController();
-  _Method _method = _Method.pat;
+  bool _useToken = false;
+  bool _manualCallback = false;
   _Action? _busy;
   bool _started = false;
   bool _linked = false;
@@ -62,14 +63,14 @@ class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
     super.dispose();
   }
 
-  void _switch(_Method next) {
-    if (!widget.enabled || _busy != null || next == _method) return;
+  void _switch() {
+    if (!widget.enabled || _busy != null) return;
     FocusScope.of(context).unfocus();
     _token.clear();
     _username.clear();
     _linked = false;
     _callback.clear();
-    setState(() => _method = next);
+    setState(() => _useToken = !_useToken);
   }
 
   Future<void> _submit(_Action action) async {
@@ -158,6 +159,9 @@ class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
   Widget _button(_Action action, IconData icon, String label) {
     final busy = _busy == action;
     return FilledButton.icon(
+      style: action == _Action.complete
+          ? null
+          : campusProminent.copyWith(minimumSize: const WidgetStatePropertyAll(Size(48, 52))),
       onPressed: widget.enabled && _busy == null ? () => _submit(action) : null,
       icon: busy ? CampusProgressRing(size: 22, child: CampusIcon(icon, size: 14)) : CampusIcon(icon),
       label: Text(busy ? (action == _Action.begin ? '正在打开' : '正在验证') : label),
@@ -174,25 +178,19 @@ class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
         children: [
           Text('绑定 Bangumi', style: text.titleMedium),
           const SizedBox(height: CampusGap.small),
-          Text('仅向 Bangumi 验证，凭据保存在本机安全存储中。', style: secondary),
+          BalancedText('仅向 Bangumi 验证，凭据保存在本机安全存储中。', style: secondary),
           const SizedBox(height: CampusGap.medium),
-          CampusSegmented<_Method>(
-            values: _Method.values,
-            label: (method) => method == _Method.pat ? 'PAT' : 'PKCE',
-            selected: _method,
-            onSelected: widget.enabled && _busy == null ? _switch : null,
-          ),
-          if (_method == _Method.pat) ...[
+          if (_useToken) ...[
             if (widget.onConnectShared != null)
               CampusGlassScope(
                 mode: CampusGlassMode.off,
                 capped: false,
-                child: IgnorePointer(
-                  ignoring: !widget.enabled || _busy != null,
+                child: CampusReloadGuard(
+                  loading: !widget.enabled || _busy != null,
                   child: CampusSwitchTile(
                     contentPadding: EdgeInsets.zero,
                     leading: const CampusIcon(CampusIcons.sync),
-                    title: const Text('与漫画同账号联合追踪'),
+                    title: const BalancedText('与漫画同账号联合追踪'),
                     value: _linked,
                     onChanged: (linked) => setState(() {
                       _username.clear();
@@ -202,22 +200,38 @@ class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
                 ),
               ),
             if (_linked) ...[
-              Text('用漫画的 Bangumi 账号单独授权，凭据和同步范围各自独立。', style: secondary),
+              BalancedText('用漫画的 Bangumi 账号单独授权，凭据和同步范围各自独立。', style: secondary),
               _field('Bangumi 用户名', _username, _Action.connect),
             ],
             _field('个人访问令牌', _token, _Action.connect),
             _button(_Action.connect, CampusIcons.key, '验证并绑定'),
           ] else ...[
-            const SizedBox(height: CampusGap.medium),
             Text('应用注册时的回调地址', style: secondary),
             SelectableText(animeBangumiRedirect, style: secondary),
             _field('客户端 ID', _clientId, _Action.begin),
-            _button(_Action.begin, CampusIcons.open, _started ? '重新授权' : '浏览器授权'),
-            const SizedBox(height: CampusGap.large),
-            Text('未自动返回时，请在 10 分钟内粘贴完整回调地址。', style: secondary),
-            _field('回调地址', _callback, _Action.complete),
-            _button(_Action.complete, CampusIcons.check, '完成授权'),
+            _button(_Action.begin, CampusIcons.open, _started ? '重新授权' : '用系统浏览器登录'),
+            TextButton.icon(
+              icon: CampusIcon(_manualCallback ? CampusIcons.collapse : CampusIcons.expand),
+              label: const Text('未自动返回'),
+              onPressed: !widget.enabled || _busy != null
+                  ? null
+                  : () => setState(() {
+                      _callback.clear();
+                      _manualCallback = !_manualCallback;
+                    }),
+            ),
+            if (_manualCallback) ...[
+              BalancedText('在 10 分钟内粘贴完整回调地址。', style: secondary),
+              _field('回调地址', _callback, _Action.complete),
+              _button(_Action.complete, CampusIcons.check, '完成授权'),
+            ],
           ],
+          const SizedBox(height: CampusGap.small),
+          OutlinedButton.icon(
+            onPressed: widget.enabled && _busy == null ? _switch : null,
+            icon: CampusIcon(_useToken ? CampusIcons.back : CampusIcons.key),
+            label: Text(_useToken ? '返回系统登录' : '其他方式'),
+          ),
         ],
       ),
     );
