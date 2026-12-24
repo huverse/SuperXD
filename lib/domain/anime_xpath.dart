@@ -141,7 +141,17 @@ final class AnimeXPath {
   static const maxExprLength = 512;
   static const maxAstDepth = 32;
   static const maxVisitedNodes = 50000;
-  static const maxResults = 2000;
+  // [人工决策-2026-12-24 17:20:00] 每次查询最多一万项。分集页常需跨线路
+  // 反复遍历同一批节点，单独放宽全页索引和访问量，解析和字符串仍共用原预算。
+  static const maxResults = 10000;
+
+  AnimeXPath() : _indexLimit = maxVisitedNodes, _visitLimit = maxVisitedNodes;
+
+  AnimeXPath.chapters()
+    : _indexLimit = 2 * maxVisitedNodes,
+      _visitLimit = 100 * maxResults;
+
+  final int _indexLimit, _visitLimit;
 
   int _visits = 0;
   int _characters = 0;
@@ -150,7 +160,7 @@ final class AnimeXPath {
   final _attributes = <(Node, String), AnimeXPathAttribute>{};
 
   void _visit() {
-    if (++_visits > maxVisitedNodes) {
+    if (++_visits > _visitLimit) {
       throw const AnimeXPathBudgetException('maxVisitedNodes');
     }
   }
@@ -177,7 +187,7 @@ final class AnimeXPath {
     // 在已有 DOM 上也限制索引。迭代遍历避免深层 HTML 引发栈溢出。
     var sibling = 0;
     while (true) {
-      if (_nodes.length >= maxVisitedNodes || _index.containsKey(node)) {
+      if (_nodes.length >= _indexLimit || _index.containsKey(node)) {
         throw const AnimeXPathBudgetException('maxVisitedNodes');
       }
       _index[node] = _Interval(_nodes.length, sibling);

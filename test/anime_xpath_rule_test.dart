@@ -283,9 +283,9 @@ void main() {
       expect(queryNodes(page, '//a'), isEmpty);
     });
 
-    test('允许恰好 2000 项，联合去重后超限不能静默截断', () {
-      final page = parseAnimeHtml('${'<br>' * 2000}<hr>');
-      expect(queryNodes(page, '//br | //br'), hasLength(2000));
+    test('允许恰好 10000 项，联合去重后超限不能静默截断', () {
+      final page = parseAnimeHtml('${'<br>' * 10000}<hr>');
+      expect(queryNodes(page, '//br | //br'), hasLength(10000));
       expect(() => queryNodes(page, '//br | //hr'), overBudget);
     });
 
@@ -480,6 +480,28 @@ void _ruleTests() {
       );
     });
 
+    test('验证码检测支持常用分组和量词，错误和超长表达式仅告警', () {
+      AnimeRuleSearchResult detect(String expression) => parseSearchResponse(
+        _rule({
+          'antiCrawlerConfig': {
+            'enabled': true,
+            'captchaDetectType': 3,
+            'captchaDetectValue': expression,
+          },
+        }),
+        '<div id="verify_2026">请手动验证</div>',
+        Uri.parse(_base),
+      );
+      expect(detect(r'(captcha|verify)_\d{4}').captchaDetected, isTrue);
+      expect(detect(r'请\s*(?:手动)?验证').captchaDetected, isTrue);
+      expect(detect(r'code\d+').captchaDetected, isFalse);
+      for (final pattern in ['(', 'x' * 513, r'(a+)+$']) {
+        final result = detect(pattern);
+        expect(result.captchaDetected, isFalse);
+        expect(result.trace.any((trace) => trace.step == 'warning'), isTrue);
+      }
+    });
+
     test('禁用或启用验证时第三方脚本均只保留警告和检测状态', () {
       for (final enabled in [false, true]) {
         final rule = _rule({
@@ -542,6 +564,77 @@ void _ruleTests() {
           }),
           throwsFormatException,
           reason: path,
+        );
+      }
+    });
+  });
+
+  group('长篇分集按线路限制', () {
+    final url = Uri.parse('$_base/series');
+    test('HTML 多线路逐条定位首集及兄弟节点，保留全部过万分集', () {
+      final rule = _rule({
+        'chapterResult': "//a[text()='1']/parent::li/a | //a[text()='1']/parent::li/following-sibling::li/a | //li/a",
+      });
+      final list = List.generate(
+        2568,
+        (index) => '<li><a href="/p/${index + 1}">${index + 1}</a></li>',
+      ).join();
+      final result = parseChaptersResponse(
+        rule,
+        '<section>$list</section>' * 4,
+        url,
+      );
+      expect(result.roads, hasLength(4));
+      for (final road in result.roads) {
+        expect(road.episodes, hasLength(2568));
+        expect(road.episodes.last.number, 2568);
+      }
+      expect(
+        result.trace.firstWhere((trace) => trace.step == 'episodes').count,
+        10272,
+      );
+    });
+
+    test('nested 和 delimited 允许单线一万集，下一条线路单独计数', () {
+      for (final format in ['nested', 'delimited']) {
+        final nested = format == 'nested';
+        final rule = _rule({
+          'chapterMode': 'api',
+          'chapterApiConfig': {
+            'format': format,
+            'roadNamesPath': r'$.names',
+            'roadEpisodesPath': r'$.list',
+          },
+        });
+        String payload(int count) => jsonEncode(
+          nested
+              ? {
+                  'data': {
+                    'roads': [
+                      {
+                        'episodes': List.filled(count, {
+                          'name': '1',
+                          'url': '/p',
+                        }),
+                      },
+                      {
+                        'episodes': [
+                          {'name': '2', 'url': '/q'},
+                        ],
+                      },
+                    ],
+                  },
+                }
+              : {
+                  'names': r'A$$$B',
+                  'list': List.filled(count, r'1$/p').join('#') + r'$$$2$/q',
+                },
+        );
+        final result = parseChaptersResponse(rule, payload(10000), url);
+        expect(result.roads.map((road) => road.episodes.length), [10000, 1]);
+        expect(
+          () => parseChaptersResponse(rule, payload(10001), url),
+          throwsFormatException,
         );
       }
     });
@@ -1157,12 +1250,12 @@ void _importTests() {
       );
     });
 
-    test('批量计数先于同名去重，两个入口均拒绝第 101 项', () {
+    test('批量计数先于同名去重，两个入口均拒绝第 501 项', () {
       String batch(int count) => jsonEncode(List.filled(count, {'name': '重复'}));
-      expect(importKazumiRules(batch(100)), hasLength(1));
-      expect(() => importKazumiRules(batch(101)), throwsFormatException);
+      expect(importKazumiRules(batch(500)), hasLength(1));
+      expect(() => importKazumiRules(batch(501)), throwsFormatException);
       expect(
-        () => importKazumiRules('kazumi://${encoded('重复')}\n' * 101),
+        () => importKazumiRules('kazumi://${encoded('重复')}\n' * 501),
         throwsFormatException,
       );
     });
@@ -1178,6 +1271,27 @@ void _importTests() {
         ),
         throwsFormatException,
       );
+    });
+
+    test('两阶段公开请求头导入、分享和再次导入不丢失', () {
+      const headers = {
+        'Referer': '$_base/',
+        'Origin': _base,
+        'X-Requested-With': 'XMLHttpRequest',
+        'X-Bangumi-App': 'client',
+        'Connect-Protocol-Version': '1',
+        'apikey': 'sb_publishable_abcdefghijklmnopqrst',
+        'Authorization': 'Bearer sb_publishable_abcdefghijklmnopqrst',
+      };
+      final rule = _rule({
+        for (final key in ['searchApiConfig', 'chapterApiConfig'])
+          key: {
+            'request': {'url': '$_base/find', 'headers': headers},
+          },
+      });
+      final imported = importKazumiRules(exportRuleForShare(rule).link).single;
+      expect(imported.searchApiConfig.request.headers, headers);
+      expect(imported.chapterApiConfig.request.headers, headers);
     });
 
     test('两阶段凭据大小写和分隔符变体均脱敏，不修改本机配置', () {

@@ -29,10 +29,7 @@ final _unsafePath = RegExp(
   r'%(?![a-f0-9]{2})|%(?:0[\da-f]|1[\da-f]|25|2e|2f|3b|3f|5c|7f)|(?:^|/)\.{1,2}(?:/|$)|[;\\]|//',
   caseSensitive: false,
 );
-final _headerName = RegExp(r'^[a-z0-9][a-z0-9-]{0,47}$');
-final _credentialField = RegExp(
-  r'authorization|cookie|password|token|secret|session|(?:^|[-_])(?:auth|pwd|(?:api[-_]?)?key|signature)(?:$|[-_])',
-);
+final _headerName = RegExp(r'^[a-z0-9][a-z0-9_-]{0,47}$');
 const _overrides = {
   '_method',
   'x-http-method-override',
@@ -47,7 +44,7 @@ bool _safeQuery(Uri uri, {bool probe = false}) {
   try {
     for (final key in uri.queryParameters.keys) {
       final field = key.toLowerCase();
-      if (_overrides.contains(field) || probe && _credentialField.hasMatch(field)) return false;
+      if (_overrides.contains(field) || probe && animeSensitiveHeader(field)) return false;
     }
     return true;
   } on FormatException {
@@ -69,12 +66,21 @@ const _forbiddenHeaders = {
   'forwarded',
   'via',
   'accept-encoding',
-  'origin',
-  'referer',
   'x-real-ip',
   'true-client-ip',
   'cf-connecting-ip',
 };
+
+/// [人工决策-2026-12-24 17:20:00] 两轨允许公开头与本站 Cookie。
+/// 入参为小写头名，签名扩展还须逐跳命中清单声明的头、方法和路径。
+bool animePluginHeaderAllowed(String name, [Object? value]) =>
+    animePublishableHeader(name, value) ||
+    _headerName.hasMatch(name) &&
+        (name == 'cookie' || !animeSensitiveHeader(name)) &&
+        !_forbiddenHeaders.contains(name) &&
+        !name.startsWith('proxy-') &&
+        !name.startsWith('sec-') &&
+        !name.startsWith('x-forwarded-');
 
 bool validAnimePluginId(String id) => id.length <= 96 && _id.hasMatch(id);
 
@@ -111,11 +117,9 @@ Set<String> _set(Object? value, int max, {int min = 1}) {
   return Set.unmodifiable(items);
 }
 
-// 公共后缀和直接租户均不能作为通配根。额外保留漫画的共享托管限制，
-// 以及国家和地区后缀下的最小层数限制，防止离线快照落后于注册规则。
+// [人工决策-2026-12-24 17:20:00] 按实际公共后缀和共享平台判定通配根，
+// 允许 example.tv 等单段国家及地区顶级域下的独立站点。
 bool _wildcardHost(String host) {
-  final labels = host.split('.');
-  if ((labels.last.length == 2 || labels.last.startsWith('xn--')) && labels.length < 4) return false;
   const shared = {'amazonaws.com', 'wordpress.com', 'windows.net', 'tumblr.com', 'readthedocs.org', 'railway.app'};
   return !shared.contains(host) && !shared.contains(host.substring(host.indexOf('.') + 1)) && !animeSharedDomain(host);
 }
@@ -146,7 +150,8 @@ final class AnimePluginNetworkRule {
     final wildcard = data['includeSubdomains'] ?? false;
     final prefix = _text(data['pathPrefix'], 512);
     final methods = _set(data['methods'], 2);
-    final headers = _set(data['allowedHeaders'] ?? const [], 16, min: 0);
+    final declared = _set(data['allowedHeaders'] ?? const [], 16, min: 0);
+    final headers = Set<String>.unmodifiable(declared.map((name) => name.toLowerCase()));
     if (origin == null ||
         !origin.isScheme('https') ||
         !_validHost(origin.host) ||
@@ -161,16 +166,7 @@ final class AnimePluginNetworkRule {
         !const {'GET', 'POST'}.containsAll(methods)) {
       throw _invalid;
     }
-    for (final name in headers) {
-      if (!_headerName.hasMatch(name) ||
-          _credentialField.hasMatch(name) ||
-          _forbiddenHeaders.contains(name) ||
-          name.startsWith('proxy-') ||
-          name.startsWith('sec-') ||
-          name.startsWith('x-forwarded-')) {
-        throw _invalid;
-      }
-    }
+    if (headers.length != declared.length || !headers.every(animePluginHeaderAllowed)) throw _invalid;
     return AnimePluginNetworkRule._(Uri.parse(origin.origin), prefix, methods, headers, wildcard);
   }
 
@@ -310,7 +306,7 @@ final class AnimePluginManifest {
       final key = entry.key.toLowerCase();
       if (!seen.add(key) ||
           !rules.any((rule) => rule.allowedHeaders.contains(key)) ||
-          entry.value.length > 1024 ||
+          entry.value.length > (key == 'cookie' ? 8192 : 2048) ||
           _unsafe.hasMatch(entry.value)) {
         return false;
       }

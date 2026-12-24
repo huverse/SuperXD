@@ -67,6 +67,11 @@ void animePackageTests() {
       expect(package.license, 'MIT');
     });
 
+    test('LICENSE 可为其他许可标识或完整正文', () {
+      const license = 'LicenseRef-custom\nexample terms';
+      expect(parseAnimePluginPackage(zip(files: {'LICENSE': utf8.encode(license)})).license, license);
+    });
+
     test('兼容 DEFLATE 与流式数据描述符，损坏的描述符无法通过', () {
       expect(parseAnimePluginPackage(zip()).manifest.id, 'sample');
       final streamed = zip(stream: true);
@@ -315,8 +320,8 @@ void animePackageTests() {
         'co.uk',
         'school.nz',
         'museum.no',
-        'school.example.jp',
-        'city.example.cn',
+        'example.co.jp',
+        'example.com.cn',
         'bj.cn',
         'id.au',
         'pages.dev',
@@ -340,6 +345,14 @@ void animePackageTests() {
           throwsFormatException,
           reason: host,
         );
+      }
+    });
+
+    test('国家和地区顶级域依据真实后缀区分独立站点和共享平台', () {
+      for (final suffix in ['tv', 'me', 'cc', 'io', 'to', 'la', 'ac', 'gg', 'ai', 'cn', 'jp', 'com.cn', 'co.jp']) {
+        final root = suffix.contains('.') ? 'player.example.$suffix' : 'example.$suffix';
+        final manifest = decode({'origin': 'https://$root', 'includeSubdomains': true});
+        expect(manifest.allows(Uri.parse('https://media.$root/api'), 'GET'), isTrue, reason: root);
       }
     });
 
@@ -369,11 +382,27 @@ void animePackageTests() {
       }
     });
 
-    test('禁用凭据、代理、跳点和方法改写头', () {
+    test('源站声明 Referer、Origin 和 Cookie 后仅在指定范围内生效', () {
+      final manifest = decode({
+        'allowedHeaders': ['Referer', 'origin', 'Cookie', 'x-requested-with', 'x-custom'],
+      });
+      const headers = {
+        'referer': origin,
+        'Origin': origin,
+        'Cookie': 'theme=dark',
+        'X-Requested-With': 'XMLHttpRequest',
+        'X-Custom': 'public',
+      };
+      expect(manifest.allows(Uri.parse('$origin/api'), 'GET', headers), isTrue);
+      expect(manifest.allows(Uri.parse('$origin/other'), 'GET', headers), isFalse);
+      expect(manifest.allows(Uri.parse('$origin/api'), 'GET', {'cookie': 'a', 'Cookie': 'b'}), isFalse);
+    });
+
+    test('禁用其他凭据、代理、跳点和方法改写头', () {
       for (final header in [
         'host',
         'connection',
-        'cookie',
+        'set-cookie',
         'authorization',
         'x-api-key',
         'proxy-authorization',
@@ -382,8 +411,6 @@ void animePackageTests() {
         'x-http-method-override',
         'content-length',
         'transfer-encoding',
-        'origin',
-        'referer',
         'x-header\n',
       ]) {
         expect(
