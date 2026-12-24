@@ -6,12 +6,17 @@ import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/share_card.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 /// 预览只展示卡片内的文本，主动导入时才短暂借用动漫工作区。
@@ -87,42 +92,43 @@ class _AnimeSharedListPageState extends State<AnimeSharedListPage> {
   @override
   Widget build(BuildContext context) {
     final text = Theme.of(context).textTheme;
+    final meta = text.bodyMedium?.copyWith(
+      color: CampusPalette.of(context).onSurfaceVariant,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
     return Scaffold(
-      appBar: AppBar(title: const Text('公开番单')),
+      appBar: const CampusModuleBar(title: Text('公开番单')),
       body: CampusScrollFade(
         child: SafeArea(
           bottom: false,
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 720),
-              child: ListView.builder(
-                padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
-                itemCount: widget.card.items.length,
-                itemBuilder: (context, index) {
-                  final item = widget.card.items[index];
-                  final total = item.totalEpisodes == 0 ? '' : '/${item.totalEpisodes}';
-                  return CampusSurface(
-                    margin: const EdgeInsets.only(bottom: CampusGap.medium),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      spacing: CampusGap.tight,
-                      children: [
-                        Text(item.title, style: text.titleMedium),
-                        Wrap(
-                          spacing: CampusGap.medium,
-                          runSpacing: CampusGap.tight,
-                          children: [
-                            Text(item.status.label),
-                            Text('已看 ${item.watchedEpisodes}$total 集'),
-                            if (item.bangumiId case final id?) Text('Bangumi $id'),
-                          ],
-                        ),
-                        if (item.referenceUrl case final url?) Text(url, style: text.bodyMedium),
-                      ],
-                    ),
-                  );
-                },
-              ),
+          child: AnimeContent(
+            width: AnimeWidth.list,
+            child: ListView.builder(
+              padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
+              itemCount: widget.card.items.length,
+              itemBuilder: (context, index) {
+                final item = widget.card.items[index];
+                final total = item.totalEpisodes == 0 ? '' : '/${item.totalEpisodes}';
+                return CampusSurface(
+                  margin: const EdgeInsets.only(bottom: CampusGap.medium),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: CampusGap.tight,
+                    children: [
+                      BalancedText(item.title, style: text.titleMedium),
+                      DotSeparatedText(
+                        [
+                          item.status.label,
+                          if (item.bangumiId case final id?) 'Bangumi $id',
+                          '已看 ${item.watchedEpisodes}$total 集',
+                        ].join(' · '),
+                        style: meta,
+                      ),
+                      if (item.referenceUrl case final url?) Text(url, style: meta),
+                    ],
+                  ),
+                );
+              },
             ),
           ),
         ),
@@ -136,18 +142,19 @@ class _AnimeSharedListPageState extends State<AnimeSharedListPage> {
             spacing: CampusGap.small,
             children: [
               if (widget.runtime.openAnimeGatewayWorkspace != null && _enabled) ...[
-                const Text('新条目加入「在看」，保留已有追番和进度。'),
+                BalancedText('新条目加入「在看」，保留已有追番和进度。', style: meta, textAlign: TextAlign.center),
                 FilledButton(
+                  style: campusProminent.copyWith(minimumSize: const WidgetStatePropertyAll(Size(0, 52))),
                   onPressed: _busy || _added != null ? null : _import,
                   child: CampusBusyContent(
                     busy: _busy && _added == null,
                     label: _added == null ? '导入追番' : '已导入',
                     busyLabel: '正在导入',
-                    icon: CampusIcon(_added == null ? CampusIcons.bookmark : CampusIcons.success),
+                    icon: CampusIcon(_added == null ? CampusIcons.follow : CampusIcons.success),
                   ),
                 ),
               ] else
-                const Text('当前环境无法导入番单'),
+                BalancedText('当前环境无法导入番单', style: meta, textAlign: TextAlign.center),
             ],
           ),
         ),

@@ -1,36 +1,49 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:go_router/go_router.dart';
 
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
+import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/animated_branches.dart';
-import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
-import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_collection.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_discover_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_follow_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_history_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_more_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
-import 'package:superxd/toolbox/cinema/anime/anime_search_page.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_routes.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_timeline_view.dart';
-import 'package:superxd/toolbox/cinema/cinema_page.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
-enum _Section { discover, timeline, follow, history, more }
+/// 再次从指标点入同一状态时，追番栏可能已经滑到其他分栏。
+class _FollowTarget extends ChangeNotifier implements ValueListenable<AnimeFollowStatus?> {
+  @override
+  AnimeFollowStatus? value;
+
+  void show(AnimeFollowStatus? status) {
+    value = status;
+    notifyListeners();
+  }
+}
 
 class AnimeShellPage extends StatefulWidget {
   const AnimeShellPage({
@@ -55,18 +68,17 @@ class AnimeShellPage extends StatefulWidget {
   State<AnimeShellPage> createState() => _AnimeShellPageState();
 }
 
-class _AnimeShellPageState extends State<AnimeShellPage> {
-  static const _items = [
-    CampusNavItem(label: '推荐', icon: CampusIcons.compass),
-    CampusNavItem(label: '时间表', icon: CampusIcons.today),
-    CampusNavItem(label: '追番', icon: CampusIcons.bookmark),
-    CampusNavItem(label: '历史', icon: CampusIcons.history),
-    CampusNavItem(label: '更多', icon: CampusIcons.manage),
-  ];
-
-  final _search = FocusNode();
-  final _visited = {_Section.discover};
-  _Section _section = _Section.discover;
+class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSectionHost {
+  final _visited = {AnimeSection.discover};
+  final _target = _FollowTarget();
+  final _downloaded = ValueNotifier(false);
+  final _keys = {for (final section in AnimeSection.values) section: GlobalKey()};
+  AnimeSection _section = AnimeSection.discover;
+  AnimeSectionHandle? get _handle => _keys[_section]?.currentState as AnimeSectionHandle?;
+  Widget? _batch;
+  bool _selecting = false;
+  int _generation = 0;
+  (AnimeBangumiHostMode, String)? _catalog;
   AnimeService? _service;
   bool _loading = true;
   StreamSubscription<void>? _features, _externalClears;
@@ -105,8 +117,13 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
     try {
       final open = runtime.openAnimeGatewayWorkspace;
       if (open == null) throw StateError('动漫库未配置');
+      final workspace = await open();
+      if (!mounted) {
+        await workspace.close();
+        return;
+      }
       service = AnimeService(
-        workspace: await open(),
+        workspace: workspace,
         modePrefStore: runtime.cinemaModePrefStore,
         onOpenPlayer: widget.onOpenPlayer,
         launcher: runtime.openAnimePlayer,
@@ -123,7 +140,9 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
             if (!mounted || _service != service) return;
             _dismiss();
             unawaited(_externalClears?.cancel());
-            unawaited(service!.close());
+            service!.removeListener(_changed);
+            unawaited(service.close());
+            _resetSections();
             setState(() {
               _service = null;
               _loading = true;
@@ -133,6 +152,9 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
         }
         setState(() {
           _service = service;
+          _generation = service!.dataGeneration;
+          _catalog = (service.settings.bangumiHostMode, service.settings.bangumiMirror);
+          service.addListener(_changed);
           _loading = false;
         });
         return;
@@ -149,13 +171,65 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
   void dispose() {
     unawaited(_features?.cancel());
     unawaited(_externalClears?.cancel());
+    _service?.removeListener(_changed);
     unawaited(_service?.close());
-    _search.dispose();
+    _downloaded.dispose();
+    _target.dispose();
     super.dispose();
   }
 
-  void _select(_Section section) {
-    if (section == _section) return;
+  void _resetSections() {
+    _batch = null;
+    _selecting = false;
+    _target.value = null;
+    _downloaded.value = false;
+    for (final section in AnimeSection.values) {
+      _keys[section] = GlobalKey();
+    }
+  }
+
+  void _changed() {
+    final service = _service!;
+    if (_generation != service.dataGeneration) {
+      _generation = service.dataGeneration;
+      _resetSections();
+    }
+    final catalog = (service.settings.bangumiHostMode, service.settings.bangumiMirror);
+    // 改目录来源后旧游标不能继续使用。隐藏的页面在下一次进入时取新数据。
+    if (catalog != _catalog) {
+      _catalog = catalog;
+      _keys[AnimeSection.discover] = GlobalKey();
+      _keys[AnimeSection.timeline] = GlobalKey();
+    }
+    _downloaded.value = service.onlyDownloaded;
+  }
+
+  @override
+  ValueListenable<bool> get onlyDownloaded => _downloaded;
+
+  // [人工决策-2026-12-24 15:04:09] 只筛追番和历史，切回普通影院即结束本次筛选。
+  @override
+  void setOnlyDownloaded(bool value) => _service?.setOnlyDownloaded(value);
+
+  @override
+  VoidCallback get switchToNormal => () {
+    setOnlyDownloaded(false);
+    widget.onSwitchToNormal?.call();
+  };
+
+  @override
+  void setReplacement(Widget? bar) {
+    if (!mounted || (!_selecting && bar == null)) return;
+    setState(() {
+      _selecting = bar != null;
+      // 导航和操作共用同一块玻璃。保留上一个操作条，交给导航组件完成淡出。
+      _batch = bar ?? _batch;
+    });
+  }
+
+  @override
+  void select(AnimeSection section) {
+    if (_section == section || _selecting) return;
     _service?.cancelPreparation();
     FocusScope.of(context).unfocus();
     setState(() {
@@ -164,51 +238,49 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
     });
   }
 
-  void _searchFollows() {
-    _select(_Section.follow);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && widget.active && _section == _Section.follow) _search.requestFocus();
-    });
+  void _showFollows(AnimeFollowStatus? status) {
+    _target.show(status);
+    select(AnimeSection.follow);
   }
 
-  Future<void> _showWatching() async {
-    _select(_Section.follow);
-    if (!await _service!.showWatching() && mounted && _section == _Section.follow) {
-      showCampusToast(context, '读取在看列表失败');
-    }
-  }
-
-  Widget _panel(_Section section, AnimeService service) {
+  Widget _panel(AnimeSection section, AnimeService service) {
     if (!_visited.contains(section)) return const SizedBox.shrink();
-    // 切换目录模式或镜像后丢弃旧来源的分页偏移；隐藏栏等重新显示后再取数据。
-    final settings = service.settings;
-    final catalogKey = ValueKey((service.dataGeneration, settings.bangumiHostMode, settings.bangumiMirror));
-    // 只暂停隐藏栏的内容。让 AnimatedBranches 正常收尾并释放全局交互标记。
+    final active = widget.active && section == _section;
+    final key = _keys[section]!;
+    void watching() => _showFollows(AnimeFollowStatus.watching);
     return TickerMode(
-      enabled: widget.active,
+      enabled: active,
       child: ExcludeFocus(
-        excluding: section != _section,
+        excluding: !active,
         child: AnimePosterScope(
           key: ObjectKey(service.ports),
           detail: service.ports.detail,
           automatic: service.ports.browse,
-          active: widget.active && section == _section,
+          active: active,
           child: switch (section) {
-            _Section.discover => AnimeDiscoverView(
-              key: catalogKey,
+            AnimeSection.discover => AnimeDiscoverView(
+              key: key,
               service: service,
-              active: widget.active && section == _section,
-              onShowWatching: _showWatching,
+              host: this,
+              active: active,
+              onShowWatching: watching,
             ),
-            _Section.timeline => AnimeTimelineView(
-              key: catalogKey,
+            AnimeSection.timeline => AnimeTimelineView(
+              key: key,
               service: service,
-              active: widget.active && section == _section,
-              onShowWatching: _showWatching,
+              host: this,
+              active: active,
+              onShowWatching: watching,
             ),
-            _Section.follow => AnimeFollowView(service: service, searchFocusNode: _search),
-            _Section.history => AnimeHistoryView(service: service),
-            _Section.more => AnimeMoreView(service: service),
+            AnimeSection.follow => AnimeFollowView(key: key, service: service, host: this, target: _target),
+            AnimeSection.history => AnimeHistoryView(key: key, service: service, host: this, active: active),
+            AnimeSection.more => AnimeMoreView(
+              key: key,
+              service: service,
+              host: this,
+              active: active,
+              onShowFollows: _showFollows,
+            ),
           },
         ),
       ),
@@ -216,44 +288,62 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
   }
 
   Widget _body(BuildContext context, AnimeService service, bool keyboard, double reserved) {
-    final changes = Listenable.merge([
-      service,
-      if (widget.runtime.network case final Listenable network) network,
-    ]);
     if (widget.invitation case final invitation?) {
-      return ListenableBuilder(
-        listenable: changes,
-        builder: (context, _) => CampusScrollFade(child: _invitation(context, service, invitation)),
+      return CampusScrollFade(
+        child: AnimeContent(width: AnimeWidth.list, child: _invitation(context, service, invitation)),
       );
     }
+    final hidden = service.settings.incognito;
     final media = MediaQuery.of(context);
-    return Stack(
-      children: [
-        Positioned.fill(
-          child: MediaQuery(
-            data: keyboard ? media : media.copyWith(
-              padding: media.padding.copyWith(bottom: reserved),
-              viewPadding: media.viewPadding.copyWith(bottom: reserved),
-            ),
-            child: ListenableBuilder(
-              listenable: changes,
-              builder: (context, _) => AnimatedBranches(
+    return PopScope<Object?>(
+      // 原地搜索由 CampusBarSearch 按当前分支的 TickerMode 接管。多选时搜索框暂时撤下。
+      canPop: !widget.active || !_selecting,
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped && widget.active && _selecting) _handle?.handleBack();
+      },
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: MediaQuery(
+              data: keyboard
+                  ? media
+                  : media.copyWith(
+                      padding: media.padding.copyWith(bottom: reserved),
+                      viewPadding: media.viewPadding.copyWith(bottom: reserved),
+                    ),
+              child: AnimatedBranches(
                 index: _section.index,
-                children: [for (final section in _Section.values) _panel(section, service)],
+                children: [for (final section in AnimeSection.values) _panel(section, service)],
               ),
             ),
           ),
-        ),
-        CampusFloatingBar(
-          count: _items.length,
-          keyboard: keyboard || !widget.active,
-          child: CampusNavigationBar(
-            items: _items,
-            selected: _section.index,
-            onSelected: (index) => _select(_Section.values[index]),
+          CampusFloatingBar(
+            count: AnimeSection.values.length,
+            keyboard: keyboard || !widget.active,
+            replacement: _selecting,
+            child: CampusNavigationBar(
+              items: [
+                const CampusNavItem(label: '推荐', icon: CampusIcons.compass),
+                const CampusNavItem(label: '时间表', icon: CampusIcons.today),
+                const CampusNavItem(label: '追番', icon: CampusIcons.follow),
+                const CampusNavItem(label: '历史', icon: CampusIcons.history),
+                CampusNavItem(
+                  label: '更多',
+                  icon: CampusIcons.manage,
+                  dot: hidden,
+                  dotColor: CampusPalette.of(context).attention,
+                  semanticHint: hidden ? '无痕已开启' : null,
+                ),
+              ],
+              selected: _section.index,
+              onSelected: (index) => select(AnimeSection.values[index]),
+              onReselected: (_) => _handle?.scrollToTop(),
+              replacement: _batch ?? const SizedBox.shrink(),
+              showReplacement: _selecting,
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -263,7 +353,7 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
     return ListView(
       padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
       children: [
-        Text(card.title, style: Theme.of(context).textTheme.titleLarge),
+        BalancedText(card.title, style: Theme.of(context).textTheme.titleLarge),
         const SizedBox(height: CampusGap.small),
         DotSeparatedText('${card.episodeLabel} · ${card.episodeId}'),
         Text('房间「${card.room}」'),
@@ -272,7 +362,7 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
         if (!allowed)
           const Text('仅本机模式下无法加入房间')
         else ...[
-          const Text('选择对应番剧和分集后，请核对服务器再加入。'),
+          const BalancedText('选择对应番剧和分集后，核对服务器再加入。'),
           const SizedBox(height: CampusGap.medium),
           if (!service.settings.incognito)
             for (final row in service.history)
@@ -283,24 +373,7 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
                   subtitle: DotSeparatedText('${row.subjectId} · ${row.episodeTitle}'),
                   onTap: () => service.resume(context, row),
                 ),
-          FilledButton.icon(
-            icon: const CampusIcon(CampusIcons.search),
-            label: const Text('搜索番剧'),
-            onPressed: () => service.pushPage(context, CampusPageRoute<void>(
-              builder: (_) => AnimeSearchPage(
-                service: service,
-                initialQuery: card.title,
-                literalTitle: true,
-                onOpen: (context, subject) {
-                  if (card.matchesSubject(subject)) {
-                    unawaited(openCollectionSubject(context, service, subject));
-                  } else {
-                    showCampusToast(context, '番剧名与邀请不符');
-                  }
-                },
-              ),
-            )),
-          ),
+          _InvitationLookup(key: ObjectKey(service), service: service, card: card),
         ],
       ],
     );
@@ -309,42 +382,30 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
   @override
   Widget build(BuildContext context) {
     final service = _service;
-    // Scaffold 会消去 body 的键盘高度，浮栏位置与内容留白须使用外层视口。
     final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
     final reserved = CampusFloatingBar.reservedOf(context);
     return Scaffold(
-      appBar: widget.invitation != null ? AppBar(title: const Text('一起看邀请')) : AppBar(
-        leading: IconButton(
-          tooltip: '返回',
-          onPressed: () => context.canPop() ? context.pop() : Navigator.pop(context),
-          icon: const CampusIcon(CampusIcons.back),
-        ),
-        title: CinemaModeTitle(
-          mode: CinemaMode.anime,
-          onSwitch: widget.onSwitchToNormal,
-          child: const Text('动漫模式'),
-        ),
-        actions: [
-          CampusGlassCircleButton(
-            label: '切回普通模式',
-            size: 44,
-            onPressed: widget.onSwitchToNormal,
-            icon: const CampusIcon(CampusIcons.video),
-          ),
-          CampusGlassCircleButton(
-            label: '搜索追番',
-            size: 44,
-            onPressed: service == null ? null : _searchFollows,
-            icon: const CampusIcon(CampusIcons.search),
-          ),
-        ],
-      ),
+      appBar: widget.invitation != null
+          ? const CampusModuleBar(title: Text('一起看邀请'))
+          : service == null
+          ? CampusModuleBar(title: AnimeSectionTitle(host: this))
+          : null,
       body: SafeArea(
+        top: false,
         bottom: false,
         child: service != null
-            ? Builder(builder: (context) => _body(context, service, keyboard, reserved))
+            ? ListenableBuilder(
+                listenable: Listenable.merge([
+                  service,
+                  if (widget.runtime.network case final Listenable network) network,
+                ]),
+                builder: (context, _) => _body(context, service, keyboard, reserved),
+              )
             : _loading
-            ? TickerMode(enabled: widget.active, child: const Center(child: CampusLoading(label: '正在打开动漫库')))
+            ? TickerMode(
+                enabled: widget.active,
+                child: const Center(child: CampusLoading(label: '正在打开动漫库')),
+              )
             : CampusLoadError(
                 message: '无法打开动漫库',
                 onRetry: () {
@@ -355,4 +416,89 @@ class _AnimeShellPageState extends State<AnimeShellPage> {
       ),
     );
   }
+}
+
+/// 邀请标题来自私信，按字面匹配同名番剧，不能当作搜索指令执行或写入搜索历史。
+class _InvitationLookup extends StatefulWidget {
+  const _InvitationLookup({super.key, required this.service, required this.card});
+  final AnimeService service;
+  final AnimeSyncPlayShare card;
+
+  @override
+  State<_InvitationLookup> createState() => _InvitationLookupState();
+}
+
+class _InvitationLookupState extends State<_InvitationLookup> {
+  final _matches = <String, AnimeSubject>{};
+  Completer<void>? _pending;
+  int? _offset = 0;
+  Object? _error;
+
+  @override
+  void dispose() {
+    _pending?.complete();
+    super.dispose();
+  }
+
+  Future<void> _find() async {
+    final offset = _offset;
+    if (_pending != null || offset == null) return;
+    final pending = Completer<void>();
+    setState(() {
+      _pending = pending;
+      _error = null;
+    });
+    final card = widget.card;
+    final browse = widget.service.ports.browse;
+    try {
+      final result = browse == null
+          ? await widget.service.searchLocal(card.title, offset: offset)
+          : await browse.searchSubjects(
+              card.title,
+              structured: AnimeBangumiSearchQuery.structured(keyword: card.title),
+              offset: offset,
+              cancel: pending.future,
+            );
+      if (!mounted) return;
+      for (final subject in result.items.where(card.matchesSubject)) {
+        _matches[subject.subjectId] = subject;
+      }
+      _offset = result.hasMore && result.nextOffset > offset ? result.nextOffset : null;
+    } catch (error, stack) {
+      if (!mounted) return;
+      campusLog('[Anime] action=match_invitation errorType=${error.runtimeType}\n$stack');
+      _error = error;
+    } finally {
+      if (mounted) setState(() => _pending = null);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    spacing: CampusGap.small,
+    children: [
+      for (final subject in _matches.values)
+        CampusSettingRow(
+          title: subject.displayTitle,
+          icon: CampusIcons.video,
+          status: subject.airDate == null ? null : campusInstant(subject.airDate).year.toString(),
+          onTap: () => AnimeRoutes.detail(context, widget.service, subject),
+        ),
+      if (_error case final error?)
+        AnimeErrorCard(error: error, onRetry: _find)
+      else if (_offset != null)
+        FilledButton(
+          onPressed: _pending == null ? _find : null,
+          child: CampusBusyContent(
+            busy: _pending != null,
+            label: _offset == 0 ? '搜索番剧' : '加载更多',
+            busyLabel: '正在搜索',
+            icon: const CampusIcon(CampusIcons.search),
+          ),
+        )
+      else if (_matches.isEmpty)
+        const Text('没有找到与邀请同名的番剧', textAlign: TextAlign.center),
+    ],
+  );
 }

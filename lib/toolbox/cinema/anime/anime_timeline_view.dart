@@ -1,120 +1,115 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import 'package:superxd/domain/anime_catalog.dart' show AnimeGatewayError;
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
-import 'package:superxd/domain/schedule_edit.dart' show weekdayLabel;
-import 'package:superxd/theme/campus_glass_controls.dart';
-import 'package:superxd/theme/campus_glass_menu.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
-import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_refresh.dart';
-import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_airing_card.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
-import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_collection.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_routes.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_season_picker.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_timeline_filter_sheet.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_week_strip.dart';
 
-typedef _Season = ({int year, int quarter});
 typedef _Week = Map<int, List<AnimeSubject>>;
 
-enum _Sort {
-  original('默认', CampusIcons.dailySchedule),
-  popularity('热度', CampusIcons.trophy),
-  score('评分', CampusIcons.favorite);
-
-  const _Sort(this.label, this.icon);
-  final String label;
-  final IconData icon;
-}
-
-enum _Filter {
-  watched('隐藏看过', CampusIcons.success),
-  dropped('隐藏抛弃', CampusIcons.stop),
-  watching('仅看在看', CampusIcons.resume);
-
-  const _Filter(this.label, this.icon);
-  final String label;
-  final IconData icon;
-}
-
 class AnimeTimelineView extends StatefulWidget {
-  const AnimeTimelineView({super.key, required this.service, required this.onShowWatching, this.now, this.active = true});
+  const AnimeTimelineView({
+    super.key,
+    required this.service,
+    required this.onShowWatching,
+    this.host,
+    this.now,
+    this.active = true,
+  });
 
   final bool active;
   final AnimeService service;
   final VoidCallback onShowWatching;
+  final AnimeSectionHost? host;
   final DateTime? now;
 
   @override
   State<AnimeTimelineView> createState() => _AnimeTimelineViewState();
 }
 
-class _AnimeTimelineViewState extends State<AnimeTimelineView> {
+class _AnimeTimelineViewState extends State<AnimeTimelineView> implements AnimeSectionHandle {
   DateTime get _today => campusInstant(widget.now);
+  AnimeTimelineSeason get _current => (year: _today.year, quarter: (_today.month - 1) ~/ 3 + 1);
   AnimeBrowsePort? get _browse => widget.service.ports.browse;
-
   late int _day = _today.weekday;
-  _Sort _sort = _Sort.original;
-  final _filters = <_Filter>{};
-  _Season? _season;
-  AnimeCatalogCalendar<AnimeSubject>? _calendar;
+  late final _pages = PageController(initialPage: _day - 1);
+  final _scroll = List.generate(7, (_) => ScrollController());
+
+  AnimeTimelineSeason? _season;
+  AnimeTimelineOptions _options = const AnimeTimelineOptions();
+  bool _hasTime = false;
+  _Week? _week;
+  _Week _visible = const {};
+  Map<String, AnimeFollowStatus> _statuses = const {};
+  int _followRevision = -1;
+  DateTime? _loadedAt;
+  AnimeCatalogCalendar<AnimeSubject>? get _calendar => switch (_week) {
+    final AnimeCatalogCalendar<AnimeSubject> calendar => calendar,
+    _ => null,
+  };
+  bool get _partial => _calendar?.partial == true;
   Completer<void>? _pending;
   bool get _loading => _pending != null;
-  String? _error;
-  bool get _failed => _error != null;
+  Object? _error;
   bool _manual = false;
   bool _manualImages = false;
-  int _localRevision = -1;
-  bool _readingLocal = false;
-  bool _localFailed = false;
-  List<AnimeFollowRecord> _watching = const [];
 
   @override
   void initState() {
     super.initState();
+    widget.service.addListener(_syncAccess);
     _syncAccess();
   }
 
   @override
   void didUpdateWidget(AnimeTimelineView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.service != widget.service) {
+      oldWidget.service.removeListener(_syncAccess);
+      widget.service.addListener(_syncAccess);
+      _cancel();
+      _week = null;
+      _visible = const {};
+      _error = null;
+    }
     _syncAccess();
   }
 
   void _syncAccess() {
-    final allowed = _browse?.autoBrowseAllowed == true;
+    final allowed = _browse?.autoBrowseAllowed ?? true;
     if (!widget.active || !allowed && !_manual) _cancel();
-    if (!widget.active || _loading || _calendar != null) return;
-    if (allowed && !_failed) {
-      unawaited(_load(manual: false));
-    } else {
-      unawaited(_readLocal());
-    }
-  }
-
-  // 仅在本机降级时读完整在看列表，不阻塞首屏，也不沿用推荐页的八部摘要。
-  Future<void> _readLocal({bool retry = false}) async {
-    final revision = widget.service.followRevision;
-    if (!retry && revision == _localRevision) return;
-    _localRevision = revision;
-    _readingLocal = true;
-    _localFailed = false;
-    try {
-      final watching = await widget.service.listWatchingForTimeline();
-      if (mounted && revision == _localRevision) _watching = watching;
-    } catch (error, stack) {
-      campusLog('[Anime] action=local_calendar errorType=${error.runtimeType}\n$stack');
-      if (mounted && revision == _localRevision) _localFailed = true;
-    } finally {
-      if (mounted && revision == _localRevision) setState(() => _readingLocal = false);
+    if (!widget.active || _loading) return;
+    if (_week == null) {
+      if (allowed && _error == null) unawaited(_load(manual: false));
+    } else if (_followRevision != widget.service.followRevision) {
+      if (_browse == null) {
+        unawaited(_load(manual: false));
+      } else {
+        unawaited(_refreshStatuses(_week!));
+      }
     }
   }
 
@@ -126,452 +121,445 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> {
   @override
   void dispose() {
     _cancel();
+    widget.service.removeListener(_syncAccess);
+    _pages.dispose();
+    for (final controller in _scroll) {
+      controller.dispose();
+    }
     super.dispose();
   }
 
-  Future<void> _load({bool refresh = false, bool manual = true}) async {
-    final season = _season;
-    final browse = _browse;
-    if (!widget.active || browse == null) return;
+  @override
+  bool handleBack() => false;
+
+  @override
+  void scrollToTop() => animeScrollToTop(_scroll[_day - 1]);
+
+  void _select(int day) {
+    if (_day == day) return;
+    final target = day - 1;
+    if (!CampusMotion.allowed(context)) {
+      _pages.jumpToPage(target);
+    } else {
+      if ((_day - day).abs() > 2) _pages.jumpToPage(target + (_day - day).sign);
+      unawaited(_pages.animateToPage(target, duration: const Duration(milliseconds: 320), curve: campusSpringCurve));
+    }
+  }
+
+  void _changeSeason(AnimeTimelineSeason? season) {
+    if (season == _season) return;
+    if (season == null) _select(_today.weekday);
     _cancel();
+    _season = season;
+    _week = null;
+    _visible = const {};
+    unawaited(_load());
+  }
+
+  // 仅未接入番剧库的构建保留本机在看预览。目录访问失败和仅本机模式各有独立入口。
+  Future<_Week> _localWeek(AnimeTimelineSeason? season) async {
+    final week = <int, List<AnimeSubject>>{};
+    for (final row in await widget.service.listWatchingForTimeline()) {
+      final item = row.subject;
+      if (item == null) continue;
+      final date = item.airDate == null ? null : campusInstant(item.airDate);
+      if (season != null && (date == null || season.year != date.year || season.quarter != (date.month - 1) ~/ 3 + 1)) {
+        continue;
+      }
+      final day = item.airWeekday > 0 ? item.airWeekday : date?.weekday ?? 0;
+      if (day >= 1 && day <= 7) (week[day] ??= []).add(item);
+    }
+    return week;
+  }
+
+  Future<Map<String, AnimeFollowStatus>> _readStatuses(_Week week) async {
+    final ids = week.values.expand((rows) => rows).map((item) => item.subjectId);
+    if (_browse == null) return {for (final id in ids) id: AnimeFollowStatus.watching};
+    return widget.service.followStatuses(ids);
+  }
+
+  Future<void> _refreshStatuses(_Week week) async {
+    final revision = _followRevision = widget.service.followRevision;
+    try {
+      final statuses = await _readStatuses(week);
+      if (!mounted || revision != _followRevision || week != _week) return;
+      setState(() {
+        _statuses = statuses;
+        _filter();
+      });
+    } catch (error, stack) {
+      campusLog('[Anime] action=timeline_status errorType=${error.runtimeType}\n$stack');
+      if (mounted && week == _week) showCampusToast(context, '读取追番标记失败');
+    }
+  }
+
+  Future<void> _load({bool refresh = false, bool manual = true}) async {
+    if (!widget.active || _loading) return;
+    final browse = _browse;
     final pending = Completer<void>();
     setState(() {
-      _manual = manual;
       _pending = pending;
+      _manual = manual;
       _error = null;
     });
     try {
-      final calendar = await browse.calendar(
-        year: season?.year,
-        quarter: season?.quarter,
-        refresh: refresh,
-        userInitiated: manual,
-        cancel: pending.future,
-      );
+      // 季度由同一端口转到按首播日期检索的服务，与本周日历互为失败分流。
+      final _Week data = browse == null
+          ? await _localWeek(_season)
+          : await browse.calendar(
+              year: _season?.year,
+              quarter: _season?.quarter,
+              refresh: refresh,
+              userInitiated: manual,
+              cancel: pending.future,
+            );
+      if (!mounted || pending.isCompleted) return;
+      final revision = widget.service.followRevision;
+      final statuses = await _readStatuses(data);
       if (!mounted || pending.isCompleted) return;
       setState(() {
-        _calendar = calendar;
         _pending = null;
-        _manualImages = manual;
+        _week = data;
+        _loadedAt = DateTime.now().toUtc();
+        _statuses = statuses;
+        _followRevision = revision;
+        _manualImages = manual && browse != null;
+        _hasTime = data.values.any((items) => items.any((s) => s.airTime?.isNotEmpty == true));
+        if (!_hasTime && _options.sort == AnimeTimelineSort.airing) {
+          _options = AnimeTimelineOptions(filters: _options.filters, grid: _options.grid);
+        }
+        _filter();
       });
+      if (revision != widget.service.followRevision) _syncAccess();
     } catch (error, stack) {
       if (!mounted || pending.isCompleted) return;
-      final revoked = !manual && !browse.autoBrowseAllowed;
-      if (!revoked) campusLog('[Anime] action=calendar errorType=${error.runtimeType}\n$stack');
+      campusLog('[Anime] action=calendar errorType=${error.runtimeType}\n$stack');
       setState(() {
         _pending = null;
-        if (!revoked) _error = error is AnimeCatalogFailure ? error.message : '未能读取放送时间';
+        _error = error;
       });
-      if (_calendar == null) await _readLocal();
     }
   }
 
-  Future<void> _pickSeason() async {
-    final date = _today;
-    final current = (year: date.year, quarter: (date.month - 1) ~/ 3 + 1);
-    final next = await showCampusSheet<_Season>(
-      context: context,
-      builder: (context) => _SeasonPicker(current: current, selected: _season ?? current),
-    );
-    if (mounted && next != null && next != _season) await _changeSeason(next);
+  void _filter() {
+    // 星期数量、光点和每天的列表都从这份结果读取。滑动切天不重排、不重读本机库。
+    _visible = {
+      for (final entry in _week!.entries)
+        entry.key: entry.value.where((item) => _options.matches(item, _statuses[item.subjectId])).toList()
+          ..sort(_options.compare),
+    };
   }
 
-  Future<void> _changeSeason(_Season? next) async {
+  void _apply(AnimeTimelineOptions options) {
+    if (options.sort == _options.sort &&
+        options.grid == _options.grid &&
+        setEquals(options.filters, _options.filters)) {
+      return;
+    }
     setState(() {
-      _season = next;
-      _calendar = null;
-      if (next == null) _day = _today.weekday;
+      _options = options;
+      _filter();
     });
-    if (_browse != null) await _load();
-  }
-
-  Future<void> _pickSort(BuildContext anchor) async {
-    final sort = await showCampusMenu(
-      anchor,
-      selected: _sort,
-      items: [for (final value in _Sort.values) CampusMenuItem(value: value, label: value.label, icon: value.icon)],
-    );
-    if (mounted && sort != null) setState(() => _sort = sort);
-  }
-
-  List<AnimeSubject> _visible(List<AnimeSubject> items, Map<String, AnimeFollowStatus> statuses) {
-    final filtered = items.where((subject) {
-      final status = statuses[subject.subjectId];
-      if (_filters.contains(_Filter.watching)) return status == AnimeFollowStatus.watching;
-      if (_filters.contains(_Filter.watched) && status == AnimeFollowStatus.watched) return false;
-      if (_filters.contains(_Filter.dropped) && status == AnimeFollowStatus.dropped) return false;
-      return true;
-    }).toList();
-    if (_sort != _Sort.original) {
-      // 同热度、同评分不按本机追番时间重排。
-      filtered.sort((a, b) {
-        final order = _sort == _Sort.score ? b.ratingScore.compareTo(a.ratingScore) : b.votes.compareTo(a.votes);
-        if (order != 0) return order;
-        final idOrder = (a.bangumiId ?? 0).compareTo(b.bangumiId ?? 0);
-        return idOrder == 0 ? a.subjectId.compareTo(b.subjectId) : idOrder;
-      });
+    for (final controller in _scroll) {
+      if (controller.hasClients && controller.offset > 0) controller.jumpTo(0);
     }
-    return filtered;
   }
 
-  Widget _controls() {
-    final season = _season;
-    return Wrap(
-      spacing: CampusGap.small,
-      runSpacing: CampusGap.tight,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        Tooltip(
-          message: '选择季度',
-          child: FilledButton.icon(
-            onPressed: _pickSeason,
-            icon: const CampusIcon(CampusIcons.today),
-            label: Text(season == null ? '本周放送' : '${season.year} 年 ${season.quarter * 3 - 2} 月'),
-          ),
-        ),
-        if (season != null)
-          TextButton.icon(
-            onPressed: () => _changeSeason(null),
-            icon: const CampusIcon(CampusIcons.jumpToday),
-            label: const Text('本周'),
-          ),
-        Builder(
-          builder: (anchor) => Tooltip(
-            message: '放送排序',
-            child: TextButton.icon(
-              onPressed: () => _pickSort(anchor),
-              icon: const CampusIcon(CampusIcons.arrange),
-              label: Text(_sort.label),
-            ),
-          ),
-        ),
-        if (widget.service.watching.isNotEmpty)
-          TextButton.icon(
-            onPressed: widget.onShowWatching,
-            icon: const CampusIcon(CampusIcons.bookmark),
-            label: const Text('查看在看'),
-          ),
-      ],
+  void _clear() => _apply(AnimeTimelineOptions(sort: _options.sort, grid: _options.grid));
+
+  Future<void> _showFilter() async {
+    final week = _week!;
+    final result = await widget.service.pushSheet<AnimeTimelineOptions>(
+      context,
+      (_) => AnimeTimelineFilterSheet(
+        options: _options,
+        hasTime: _hasTime,
+        count: (draft) =>
+            week.values.expand((rows) => rows).where((item) => draft.matches(item, _statuses[item.subjectId])).length,
+      ),
     );
+    if (mounted && result != null && _week != null) _apply(result);
   }
 
-  Widget _weekdays(_Week week, Map<String, AnimeFollowStatus> statuses) => CampusSurface(
-    padding: const EdgeInsets.all(CampusGap.tight),
-    child: MediaQuery.withClampedTextScaling(
-      maxScaleFactor: 1.3,
+  Widget _summary(BuildContext context) {
+    final style = Theme.of(context).textTheme.bodyMedium?.copyWith(
+      color: CampusPalette.of(context).onSurfaceVariant,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    final filters = _options.filters;
+    final summary = '已筛 ${filters.length} 项 · ${filters.map((filter) => filter.shortLabel).join('、')}';
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
       child: Row(
         children: [
-          for (var day = 1; day <= 7; day++)
-            Expanded(
-              child: _Weekday(
-                key: ValueKey('anime-day-$day'),
-                day: day,
-                selected: _day == day,
-                count: week[day]?.length ?? 0,
-                watching: week[day]?.any((s) => statuses[s.subjectId] == AnimeFollowStatus.watching) ?? false,
-                onTap: () => setState(() => _day = day),
-              ),
+          Expanded(child: DotSeparatedText(summary, style: style)),
+          TextButton.icon(
+            style: TextButton.styleFrom(
+              minimumSize: const Size(48, 40),
+              padding: const EdgeInsets.symmetric(horizontal: CampusGap.small),
             ),
+            onPressed: _clear,
+            icon: const CampusIcon(CampusIcons.close, size: 16),
+            label: const Text('清除'),
+          ),
         ],
       ),
-    ),
-  );
-
-  Widget _filterBar() => SingleChildScrollView(
-    scrollDirection: Axis.horizontal,
-    padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
-    child: Row(
-      spacing: CampusGap.small,
-      children: [
-        for (final filter in _Filter.values)
-          CampusGlassChip(
-            label: filter.label,
-            leading: CampusIcon(filter.icon, size: 16),
-            selected: _filters.contains(filter),
-            onSelected: (value) => setState(() {
-              if (value) {
-                _filters.add(filter);
-              } else {
-                _filters.remove(filter);
-              }
-            }),
-          ),
-      ],
-    ),
-  );
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    // 本机预览只按已知首播日归季，缺失日期的条目不能推断季度。
-    final _Week week = _calendar ?? <int, List<AnimeSubject>>{};
-    final local = _calendar == null && !_loading;
-    if (local) {
-      final season = _season;
-      for (final record in _watching) {
-        final subject = record.subject;
-        if (subject == null) continue;
-        final airDate = subject.airDate == null ? null : campusInstant(subject.airDate);
-        if (season != null &&
-            (airDate == null || season.year != airDate.year || season.quarter != (airDate.month - 1) ~/ 3 + 1)) {
-          continue;
-        }
-        final day = subject.airWeekday > 0 ? subject.airWeekday : airDate?.weekday ?? 0;
-        if (day >= 1 && day <= 7) (week[day] ??= []).add(subject);
-      }
-      return _body(context, week, {for (final record in _watching) record.subjectId: record.status});
+    final selected = _options.filters.length;
+    final week = _week;
+    final loading = week == null && _loading;
+    final incognito = widget.service.settings.incognito;
+    final progress = <String, AnimeWatchProgress>{};
+    for (final row in animePlaybackHistory(widget.service)) {
+      if (row.lastPlayedAt != null) progress.putIfAbsent(row.subjectId, () => row);
     }
-    return AnimeFollowBadges(
-      service: widget.service,
-      subjects: week.values.expand((items) => items),
-      builder: (context, statuses) => _body(context, week, statuses),
-    );
-  }
-
-  Widget _body(BuildContext context, _Week week, Map<String, AnimeFollowStatus> statuses) {
-    final local = _calendar == null && !_loading;
-    final waiting = _loading || local && _readingLocal;
-    final partial = _calendar?.partial == true;
-    final all = week[_day] ?? const [];
-    final filtered = week.map((day, items) => MapEntry(day, _visible(items, statuses)));
-    final visible = filtered[_day] ?? const [];
-    final caption = [
-      '周${weekdayLabel(_day)}',
-      if (local) '本机在看 ${all.length} 部' else if (_calendar != null) '${all.length} 部放送',
-      if (_filters.isNotEmpty) '显示 ${visible.length} 部',
-      if (_calendar?.source == AnimeCatalogSource.api && _season == null) 'Bangumi 旧版日历',
-      if (_calendar?.source == AnimeCatalogSource.mirror) '目录镜像',
-      if (partial) '部分放送',
-    ];
-    return CampusScrollFade(
-      bottom: MediaQuery.paddingOf(context).bottom,
-      child: CustomScrollView(
-        physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-        slivers: [
-          if (_browse != null) CampusRefreshControl(onRefresh: () => _load(refresh: true)),
-          SliverToBoxAdapter(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
-                  child: _controls(),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
-                  child: _weekdays(filtered, statuses),
-                ),
-                const SizedBox(height: CampusGap.small),
-                _filterBar(),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.medium),
-                  child: Wrap(
-                    spacing: CampusGap.small,
-                    runSpacing: CampusGap.tight,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      if (waiting)
-                        const CampusProgressRing(size: 28, child: CampusIcon(CampusIcons.today))
-                      else
-                        DotSeparatedText(caption.join(' · '), style: Theme.of(context).textTheme.titleMedium),
-                      if (!waiting)
-                        if (_error ?? _calendar?.failure?.message case final message?) Text(message),
-                      if (local && !_failed && _browse != null) const Text('仅本机模式，请手动加载'),
-                      if (!_loading && (_failed || partial || local && _browse != null))
-                        OutlinedButton.icon(
-                          onPressed: () => _load(refresh: _failed || partial),
-                          icon: const CampusIcon(CampusIcons.sync),
-                          label: Text(_failed || partial ? '重新加载放送' : _season == null ? '加载本周放送' : '加载季度放送'),
-                        ),
-                      if (local && _localFailed)
-                        OutlinedButton.icon(
-                          onPressed: () => setState(() { unawaited(_readLocal(retry: true)); }),
-                          icon: const CampusIcon(CampusIcons.sync),
-                          label: const Text('重试读取在看'),
-                        ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
+    return Scaffold(
+      appBar: CampusModuleBar(
+        title: AnimeSectionTitle(host: widget.host),
+        incognito: incognito,
+        actions: [
+          AnimeSeasonButton(service: widget.service, current: _current, selected: _season, onSelected: _changeSeason),
+          CampusGlassCircleButton(
+            label: selected == 0 ? '排序与筛选' : '排序与筛选，已选 $selected 项',
+            size: 44,
+            active: selected > 0,
+            icon: const CampusIcon(CampusIcons.filter),
+            onPressed: week == null ? null : _showFilter,
           ),
-          if (visible.isNotEmpty)
-            AnimePosterGrid(
-              service: widget.service,
-              subjects: visible,
-              statuses: statuses,
-              allowImages: !local || _browse?.autoBrowseAllowed == true,
-              manualFrom: !local && _manualImages ? 0 : null,
-              onOpen: (subject) => openCollectionSubject(context, widget.service, subject),
-            )
-          else if (!waiting && !_failed && !_localFailed)
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: const EdgeInsets.all(CampusGap.large),
-                child: Text(
-                  all.isNotEmpty
-                      ? '没有符合条件的番剧'
-                      : '暂无放送时间',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant),
-                ),
-              ),
-            ),
-          const CampusScrollTail(),
         ],
       ),
-    );
-  }
-}
-
-class _Weekday extends StatelessWidget {
-  const _Weekday({
-    super.key,
-    required this.day,
-    required this.selected,
-    required this.count,
-    required this.watching,
-    required this.onTap,
-  });
-
-  final int day;
-  final bool selected;
-  final int count;
-  final bool watching;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = CampusPalette.of(context);
-    final text = Theme.of(context).textTheme;
-    final label = weekdayLabel(day);
-    final color = selected ? palette.primary : palette.onSurface;
-    return Semantics(
-      label: '星期$label，放送 $count 部${watching ? '，有在看' : ''}',
-      button: true,
-      selected: selected,
-      onTap: onTap,
-      excludeSemantics: true,
-      child: Material(
-        color: selected ? palette.selectedFill : Colors.transparent,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(CampusGap.large),
-          side: selected ? palette.selectedEdge().copyWith(strokeAlign: BorderSide.strokeAlignInside) : BorderSide.none,
-        ),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(CampusGap.large),
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: CampusGap.small),
-            child: Column(
-              spacing: CampusGap.hairline,
-              children: [
-                Text(label, style: text.titleMedium?.copyWith(color: color)),
-                Text('$count', style: text.bodyMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
-                CampusIcon(
-                  watching
-                      ? CampusIcons.eye
-                      : selected
-                      ? CampusIcons.check
-                      : CampusIcons.today,
-                  size: 16,
-                  color: watching
-                      ? palette.attentionText
-                      : selected
-                      ? color
-                      : palette.onSurfaceVariant,
-                ),
-              ],
+      body: AnimeContent(
+        width: AnimeWidth.list,
+        child: Column(
+          children: [
+            AnimeWeekStrip(
+              controller: _pages,
+              day: _day,
+              today: _today,
+              currentWeek: _season == null,
+              counts: week == null || _partial ? null : [for (var day = 1; day <= 7; day++) _visible[day]?.length ?? 0],
+              loading: loading || _partial && _loading,
+              watching: {
+                for (final entry in _visible.entries)
+                  if (entry.value.any((item) => _statuses[item.subjectId] == AnimeFollowStatus.watching)) entry.key,
+              },
+              onSelected: _select,
             ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _SeasonPicker extends StatefulWidget {
-  const _SeasonPicker({required this.current, required this.selected});
-
-  final _Season current;
-  final _Season selected;
-
-  @override
-  State<_SeasonPicker> createState() => _SeasonPickerState();
-}
-
-class _SeasonPickerState extends State<_SeasonPicker> {
-  late int _year = widget.selected.year;
-  final _initial = GlobalKey();
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final selected = _initial.currentContext;
-      if (selected != null) Scrollable.ensureVisible(selected, alignment: .5);
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) => CampusSheetPanel(
-    child: Padding(
-      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            children: [
-              Expanded(child: Text('选择季度', style: Theme.of(context).textTheme.titleLarge)),
-              IconButton(
-                tooltip: '关闭',
-                onPressed: () => Navigator.pop(context),
-                icon: const CampusIcon(CampusIcons.close),
-              ),
-            ],
-          ),
-          Flexible(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.only(bottom: CampusGap.large),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                spacing: CampusGap.medium,
+            if (selected > 0 && week != null) _summary(context),
+            Expanded(
+              child: Stack(
+                fit: StackFit.expand,
                 children: [
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      spacing: CampusGap.small,
-                      children: [
-                        for (var year = widget.current.year; year > widget.current.year - 20; year--)
-                          CampusGlassChip(
-                            key: year == widget.selected.year ? _initial : null,
-                            label: '$year 年',
-                            selected: year == _year,
-                            leading: const CampusIcon(CampusIcons.today, size: 16),
-                            onSelected: (_) => setState(() => _year = year),
+                  PageView.builder(
+                    controller: _pages,
+                    physics: const BouncingScrollPhysics(),
+                    itemCount: 7,
+                    onPageChanged: (index) => setState(() => _day = index + 1),
+                    itemBuilder: (_, index) => _TimelineDay(
+                      child: TickerMode(
+                        enabled: widget.active && index == _day - 1,
+                        child: CampusScrollFade(
+                          bottom: MediaQuery.paddingOf(context).bottom,
+                          child: Padding(
+                            // 摘要视觉高 40，清除钮的 48 触区复用卡片前 8dp 留白。
+                            padding: selected > 0 && week != null
+                                ? EdgeInsets.zero
+                                : const EdgeInsets.only(top: CampusGap.small),
+                            child: AnimeSkeleton.airing(loading: loading, child: _list(context, index + 1, progress)),
                           ),
-                      ],
+                        ),
+                      ),
                     ),
                   ),
-                  Wrap(
-                    spacing: CampusGap.small,
-                    runSpacing: CampusGap.small,
-                    children: [
-                      for (var quarter = 1; quarter <= 4; quarter++)
-                        CampusGlassChip(
-                          label: '${quarter * 3 - 2} 月',
-                          leading: const CampusIcon(CampusIcons.weekGrid, size: 16),
-                          selected: widget.selected == (year: _year, quarter: quarter),
-                          unavailable: _year == widget.current.year && quarter > widget.current.quarter,
-                          onSelected: (_) => Navigator.pop(context, (year: _year, quarter: quarter)),
-                        ),
-                    ],
-                  ),
+                  // 左缘手势交给 CampusPageRoute，内侧由横向 PageView 接管。
+                  if (Theme.of(context).platform == TargetPlatform.iOS)
+                    const PositionedDirectional(
+                      start: 0,
+                      top: 0,
+                      bottom: 0,
+                      width: CampusGap.large,
+                      child: AbsorbPointer(child: SizedBox.expand()),
+                    ),
                 ],
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
-    ),
-  );
+    );
+  }
+
+  Widget _list(BuildContext context, int day, Map<String, AnimeWatchProgress> progress) {
+    final items = _visible[day] ?? const [];
+    final service = widget.service;
+    final local = _browse == null;
+    final partial = _partial && _error == null;
+    return CustomScrollView(
+      key: PageStorageKey(('anime-timeline', _season, day)),
+      controller: _scroll[day - 1],
+      physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+      slivers: [
+        CampusRefreshControl(onRefresh: () => _load(refresh: true)),
+        if (service.settings.incognito) SliverToBoxAdapter(child: AnimeIncognitoBar(service: service)),
+        if (_week == null)
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Padding(
+              padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
+              child: _emptyCalendar(),
+            ),
+          )
+        else ...[
+          if (local)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+                child: Row(
+                  children: [
+                    const Expanded(child: Text('本机在看')),
+                    TextButton.icon(
+                      icon: const CampusIcon(CampusIcons.follow),
+                      label: const Text('查看在看'),
+                      onPressed: widget.onShowWatching,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          if (_error != null)
+            SliverToBoxAdapter(
+              child: AnimeStaleBar(loadedAt: _loadedAt!, onRetry: () => _load(refresh: true)),
+            ),
+          if (items.isEmpty && !partial)
+            SliverFillRemaining(
+              hasScrollBody: false,
+              child: Padding(padding: campusScrollPadding(context, EdgeInsets.zero), child: _emptyDay(day)),
+            )
+          else if (_options.grid)
+            AnimePosterGrid(
+              service: service,
+              subjects: items,
+              statuses: _statuses,
+              allowImages: !local,
+              manualFrom: _manualImages ? 0 : null,
+              onOpen: (subject) => AnimeRoutes.detail(context, service, subject),
+            )
+          else
+            SliverPadding(
+              padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+              sliver: SliverList.separated(
+                itemCount: items.length,
+                itemBuilder: (_, index) {
+                  final item = items[index];
+                  return AnimeAiringCard(
+                    key: ValueKey(item.subjectId),
+                    service: service,
+                    subject: item,
+                    status: _statuses[item.subjectId],
+                    progress: progress[item.subjectId],
+                    allowImages: !local,
+                    manualImages: _manualImages,
+                  );
+                },
+                separatorBuilder: (_, _) => const SizedBox(height: CampusGap.medium),
+              ),
+            ),
+          if (partial)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.all(CampusGap.large),
+                child: Column(
+                  children: [
+                    Text(_loading ? '还在取其余番剧' : '只取到部分放送'),
+                    if (!_loading)
+                      if (_calendar?.failure case final failure?)
+                        AnimeErrorCard(error: failure, onRetry: () => _load(refresh: true))
+                      else
+                        TextButton.icon(
+                          onPressed: () => _load(refresh: true),
+                          icon: const CampusIcon(CampusIcons.sync),
+                          label: const Text('重试'),
+                        ),
+                  ],
+                ),
+              ),
+            ),
+          if (items.isNotEmpty || partial) const CampusScrollTail(),
+        ],
+      ],
+    );
+  }
+
+  Widget _emptyCalendar() {
+    if (_browse == null) {
+      return CampusActivityEmpty(
+        icon: CampusIcons.warning,
+        title: '读取在看失败',
+        action: TextButton.icon(
+          onPressed: () => _load(refresh: true),
+          icon: const CampusIcon(CampusIcons.sync),
+          label: const Text('重试'),
+        ),
+      );
+    }
+    final error = _error ?? const AnimeCatalogFailure(AnimeGatewayError.denied);
+    final denied = error is AnimeCatalogFailure && error.code == AnimeGatewayError.denied;
+    return AnimeErrorCard(
+      error: error,
+      onRetry: () => _load(refresh: !denied),
+      divert: [
+        if (denied)
+          (
+            label: '联网设置',
+            icon: CampusIcons.settings,
+            onPressed: () => AnimeRoutes.settings(context, widget.service, section: AnimeSettingsSection.network),
+          )
+        else if (_season == null)
+          (label: '看当季番剧', icon: CampusIcons.video, onPressed: () => _changeSeason(_current))
+        else
+          (label: '看本周', icon: CampusIcons.dailySchedule, onPressed: () => _changeSeason(null)),
+      ],
+    );
+  }
+
+  Widget _emptyDay(int day) {
+    final filtered = (_week![day]?.isNotEmpty ?? false) && _options.filters.isNotEmpty;
+    final today = _today.weekday;
+    return CampusActivityEmpty(
+      icon: filtered ? CampusIcons.filter : CampusIcons.video,
+      title: filtered ? '没有符合条件的番' : '这天没有放送',
+      action: filtered
+          ? TextButton.icon(onPressed: _clear, icon: const CampusIcon(CampusIcons.close), label: const Text('清除筛选'))
+          : day == today
+          ? null
+          : TextButton.icon(
+              onPressed: () => _select(today),
+              icon: const CampusIcon(CampusIcons.undo),
+              label: const Text('回到今天'),
+            ),
+    );
+  }
+}
+
+class _TimelineDay extends StatefulWidget {
+  const _TimelineDay({required this.child});
+  final Widget child;
+
+  @override
+  State<_TimelineDay> createState() => _TimelineDayState();
+}
+
+class _TimelineDayState extends State<_TimelineDay> with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return widget.child;
+  }
 }
