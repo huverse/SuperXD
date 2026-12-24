@@ -18,11 +18,11 @@ import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_paste_button.dart';
 import 'package:superxd/theme/campus_theme.dart';
-import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/native_glass.dart' show debugCampusOhosOverride;
 import 'package:superxd/toolbox/cinema/anime/anime_follow_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_history_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_more_view.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_timeline_view.dart';
 import 'package:superxd/toolbox/cinema/cinema_models.dart';
 import 'package:superxd/toolbox/cinema/cinema_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_parse_section.dart';
@@ -192,8 +192,7 @@ class _Cinema {
   Future<void> tab(String label, int index) async {
     final bar = find.byType(CampusNavigationBar);
     await tester.tapWhenReady(find.descendant(of: bar, matching: find.text(label)));
-    // 时间表进入时才向 SQLite 读取完整在看。等待实际结果，光推进动画时钟不会交还 isolate。
-    if (label == '时间表') await tester.see(find.text('暂无放送时间'));
+    if (label == '时间表') await tester.see(find.byType(AnimeTimelineView));
     await tester.pumpAndSettle();
     expect(tester.widget<CampusNavigationBar>(bar).selected, index);
   }
@@ -229,12 +228,12 @@ void animeWidgetTests() {
         await tester.tapWhenReady(find.text('搜索'));
         await tester.until(() => service.checking, '等待查到片源同意的请求');
         await cinema.selectMode(CinemaMode.anime);
-        await tester.see(find.text('暂无推荐'));
+        await tester.see(find.text('当前版本尚未接入番剧库'));
         service.consent.complete(consented ? const [] : service.package.rules);
         await tester.pumpAndSettle();
         expect(service.searches, isEmpty);
         expect(find.text('同意并搜索'), findsNothing);
-        await tester.tapWhenReady(find.byTooltip('切回普通模式'));
+        await cinema.selectMode(CinemaMode.normal);
         await tester.see(find.text('合成片名'));
         await tester.tapWhenReady(find.text('搜索'));
         await tester.pumpAndSettle();
@@ -255,11 +254,11 @@ void animeWidgetTests() {
       await tester.tapWhenReady(find.text('合成旧片'));
       expect(service.store.requestedKey, 'film');
       await cinema.selectMode(CinemaMode.anime);
-      await tester.see(find.text('暂无推荐'));
+      await tester.see(find.text('当前版本尚未接入番剧库'));
       service.store.pending.complete(const []);
       await tester.pumpAndSettle();
       expect(find.byType(CinemaPlayerPage), findsNothing);
-      expect(find.text('暂无推荐'), findsOneWidget);
+      expect(find.text('当前版本尚未接入番剧库'), findsOneWidget);
     });
   });
 
@@ -268,35 +267,35 @@ void animeWidgetTests() {
       await cinema.show();
       await tester.see(find.text('片名'));
       await cinema.selectMode(CinemaMode.anime);
-      await tester.see(find.text('暂无推荐'));
+      await tester.see(find.text('当前版本尚未接入番剧库'));
       await tester.pumpAndSettle();
       expect(campusInteractionActive.value, isFalse);
       await tester.tap(find.text('追番'));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 16));
+      await tester.pump(const Duration(milliseconds: 100));
       expect(campusInteractionActive.value, isTrue);
       // 不能用 tapWhenReady，等待按钮的过程中切栏动画就播完了。
-      await tester.tap(find.byTooltip('切回普通模式'));
+      await tester.tap(find.byTooltip('切换模式').last);
+      await tester.pump();
+      await tester.tapWhenReady(find.text('普通模式（影视找片与解析）'));
       await tester.pumpAndSettle();
       expect(find.text('片名'), findsOneWidget);
       expect(campusInteractionActive.value, isFalse);
     });
   });
 
-  testWidgets('启动选项滑动期间切栏，隐藏分段释放交互标记并保留选项', (tester) async {
+  testWidgets('历史分段切换滑动期间切栏，隐藏分段释放交互标记并保留选项', (tester) async {
     await _withCinema(tester, (cinema) async {
       await cinema.show(initialMode: CinemaMode.anime);
-      await tester.see(find.text('暂无推荐'));
-      await cinema.tab('更多', 4);
-      final service = tester.widget<AnimeMoreView>(find.byType(AnimeMoreView)).service;
-      await tester.tap(find.text('动漫'));
+      await tester.see(find.text('当前版本尚未接入番剧库'));
+      await cinema.tab('历史', 3);
+      await tester.tap(find.text('离线'));
       await tester.pump();
       await tester.tap(find.descendant(of: find.byType(CampusNavigationBar), matching: find.text('推荐')));
-      await tester.until(() => !service.busy, '等待启动偏好写入');
       await tester.pumpAndSettle();
       expect(campusInteractionActive.value, isFalse);
-      await cinema.tab('更多', 4);
-      expect(service.settings.startupMode, CinemaStartupMode.anime);
+      await cinema.tab('历史', 3);
+      expect(find.text('离线'), findsOneWidget);
     });
   });
 
@@ -310,7 +309,7 @@ void animeWidgetTests() {
       await cinema.show();
       await tester.see(find.text('准备失败'));
       await cinema.selectMode(CinemaMode.anime);
-      await tester.see(find.text('暂无推荐'));
+      await tester.see(find.text('当前版本尚未接入番剧库'));
       await cinema.tab('追番', 2);
       expect(find.text('还没有追番'), findsOneWidget);
       expect(cinema.requests, 0);
@@ -359,7 +358,7 @@ void animeWidgetTests() {
       expect(find.text('视频页面地址'), findsNothing);
       expect(title().onSwitch, isNotNull);
       await cinema.selectMode(CinemaMode.anime);
-      await tester.see(find.text('暂无推荐'));
+      await tester.see(find.text('当前版本尚未接入番剧库'));
     });
   });
 
@@ -376,19 +375,19 @@ void animeWidgetTests() {
       expect(find.text('查看在看'), findsOneWidget);
       await cinema.tab('推荐', 0);
       await cinema.tab('追番', 2);
-      expect(find.text(_title), findsOneWidget);
+      await tester.see(find.text(_title));
       await cinema.tab('历史', 3);
       expect(find.byType(AnimeHistoryView), findsOneWidget);
       await cinema.tab('更多', 4);
-      expect(find.text('追番统计'), findsOneWidget);
-      await tester.tapWhenReady(find.byTooltip('切回普通模式'));
+      expect(find.text('离线占用'), findsOneWidget);
+      await cinema.selectMode(CinemaMode.normal);
       await tester.see(find.text('重试'));
       cinema.offline = false;
       await tester.tapWhenReady(find.text('重试'));
       await tester.see(find.text('片名'));
       await tester.enterText(find.byType(TextField), '保留输入');
       await cinema.selectMode(CinemaMode.anime);
-      await tester.see(find.text('追番统计'));
+      await tester.see(find.text('离线占用'));
       expect(cinema.opened, hasLength(1));
       await cinema.selectMode(CinemaMode.normal);
       await tester.see(find.text('保留输入'));
@@ -400,10 +399,11 @@ void animeWidgetTests() {
     await _withCinema(tester, (cinema) async {
       cinema.offline = true;
       await cinema.show(initialMode: CinemaMode.anime);
-      await tester.see(find.text('暂无推荐'));
+      await tester.see(find.text('当前版本尚未接入番剧库'));
       await cinema.tab('更多', 4);
       final service = tester.widget<AnimeMoreView>(find.byType(AnimeMoreView)).service;
       expect(cinema.requests, 0);
+      await tester.tapWhenReady(find.byTooltip('设置'));
       await tester.tapWhenReady(find.text('记住上次'));
       await tester.until(() => !service.busy && service.settings.startupMode == CinemaStartupMode.rememberLast, '保存启动模式');
       await cinema.unmount();
@@ -426,16 +426,16 @@ void animeWidgetTests() {
       final pending = cinema.pendingRules = Completer<void>();
       await tester.resolve(cinema.prefs.saveStartupMode(CinemaStartupMode.anime));
       await cinema.show();
-      await tester.see(find.text('暂无推荐'));
+      await tester.see(find.text('当前版本尚未接入番剧库'));
       expect(cinema.requests, 0);
-      await tester.tapWhenReady(find.byTooltip('切回普通模式'));
+      await cinema.selectMode(CinemaMode.normal);
       await tester.until(() => cinema.requests == 1, '普通影院开始取规则');
       await cinema.selectMode(CinemaMode.anime);
-      await tester.see(find.text('暂无推荐'));
+      await tester.see(find.text('当前版本尚未接入番剧库'));
       pending.complete();
       await cinema.tab('更多', 4);
       expect(find.text('重试'), findsNothing);
-      await tester.tapWhenReady(find.byTooltip('切回普通模式'));
+      await cinema.selectMode(CinemaMode.normal);
       await tester.see(find.text('连不上服务器，拿不到片源规则'));
       expect(cinema.requests, 1);
     });
@@ -462,11 +462,11 @@ void animeWidgetTests() {
       await tester.enterText(find.byType(TextField), '合成播放页');
       expect(calls.last, 'sync');
       await cinema.selectMode(CinemaMode.anime);
-      await tester.see(find.text('暂无推荐'));
+      await tester.see(find.text('当前版本尚未接入番剧库'));
       expect(calls.last, 'hide');
       final paste = find.byType(CampusPasteButton, skipOffstage: false);
       expect(tester.widget<CampusPasteButton>(paste).enabled, isFalse);
-      await tester.tapWhenReady(find.byTooltip('切回普通模式'));
+      await cinema.selectMode(CinemaMode.normal);
       await tester.see(find.text('合成播放页'));
       expect(tester.widget<CampusPasteButton>(paste).enabled, isTrue);
       expect(calls.last, 'sync');
@@ -477,17 +477,17 @@ void animeWidgetTests() {
     await _withCinema(tester, (cinema) async {
       cinema.offline = true;
       await cinema.show(initialMode: CinemaMode.anime);
-      await tester.see(find.text('暂无推荐'));
+      await tester.see(find.text('当前版本尚未接入番剧库'));
       await cinema.tab('追番', 2);
       expect(find.text('还没有追番'), findsOneWidget);
-      await tester.tapWhenReady(find.byTooltip('添加追番'));
+      await tester.tapWhenReady(find.text('手动添加'));
       await tester.see(find.text('手动添加追番'));
-      final name = find.descendant(of: find.byType(CampusGlassDialog), matching: find.byType(TextField));
+      final name = find.byType(TextField);
       await tester.tapWhenReady(find.text('添加'));
-      await tester.see(find.text('请输入番剧名称'));
+      await tester.see(find.text('输入番剧名称'));
       await tester.enterText(name, '合成番.mp4');
       await tester.tapWhenReady(find.text('添加'));
-      await tester.see(find.textContaining('请移除链接'));
+      await tester.see(find.textContaining('移除链接'));
       expect(await tester.resolve(cinema.opened.single.listFollows()), isEmpty);
       await tester.enterText(name, '  $_title  ');
       await tester.tapWhenReady(find.text('添加'));
@@ -500,14 +500,18 @@ void animeWidgetTests() {
       await tester.tapWhenReady(find.text('查看在看'));
       await tester.see(find.byType(AnimeFollowView));
       await tester.see(find.text(_title));
-      expect(tester.widget<CampusGlassChip>(find.widgetWithText(CampusGlassChip, '在看')).selected, isTrue);
-      await tester.tapWhenReady(find.byTooltip('管理追番'));
+      final service = tester.widget<AnimeFollowView>(find.byType(AnimeFollowView)).service;
+      await tester.longPress(find.text(_title));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tapWhenReady(find.text('状态'));
       await tester.tapWhenReady(find.text('修改番名'));
       await tester.see(find.text('保存'));
-      final service = tester.widget<AnimeFollowView>(find.byType(AnimeFollowView)).service;
-      await tester.enterText(name, '合成新番');
+      await tester.enterText(find.byType(TextField), '合成新番');
       await tester.tapWhenReady(find.text('保存'));
-      await tester.until(() => !service.busy && service.follows.singleOrNull?.subject?.title == '合成新番', '原位改名');
+      await tester.until(
+        () => !service.busy && service.followShelf(AnimeFollowStatus.watching).items.singleOrNull?.subject?.title == '合成新番',
+        '原位改名',
+      );
       await tester.see(find.text('合成新番'));
       final renamed = await tester.resolve(cinema.opened.last.loadFollow(entry.subjectId));
       expect(renamed?.subject?.title, '合成新番');
@@ -525,7 +529,7 @@ void animeWidgetTests() {
         await cinema.tab(label, index);
         expect(tester.takeException(), isNull, reason: label);
       }
-      await tester.tapWhenReady(find.byTooltip('切回普通模式'));
+      await cinema.selectMode(CinemaMode.normal);
       await tester.see(find.text('片名'));
     });
   });
@@ -535,21 +539,23 @@ void animeWidgetTests() {
       await tester.resolve(cinema.seed());
       await cinema.show(initialMode: CinemaMode.anime);
       await tester.see(find.text('查看在看'));
-      await tester.tapWhenReady(find.byTooltip('搜索追番'));
+      await cinema.tab('追番', 2);
       await tester.see(find.byType(AnimeFollowView));
       final service = tester.widget<AnimeFollowView>(find.byType(AnimeFollowView)).service;
       final workspace = cinema.opened.single;
+      await tester.tapWhenReady(find.byTooltip('搜索追番'));
       await tester.enterText(find.byType(TextField), '无匹配词');
-      await tester.see(find.text('没有匹配的追番'));
+      await tester.see(find.text('没找到「无匹配词」'));
       await tester.enterText(find.byType(TextField), '合成 星轨');
       await tester.see(find.text(_title));
-      await tester.tapWhenReady(find.byTooltip('清空搜索'));
-      await tester.until(() => service.followKeyword.isEmpty && !service.loadingFollows, '清空追番检索');
-      await tester.tapWhenReady(find.byTooltip('追番排序'));
+      await tester.tapWhenReady(find.byTooltip('退出搜索'));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tapWhenReady(find.byTooltip('排序与分组'));
       await tester.tapWhenReady(find.text('评分'));
+      await tester.tapWhenReady(find.text('应用'));
       await tester.until(() => !service.busy && service.settings.followSort == AnimeFollowSort.rating, '保存排序');
       await tester.tapWhenReady(find.byTooltip('切换到列表'));
-      await tester.see(find.byTooltip('切换到网格'));
+      await tester.see(find.byTooltip('切换到纯封面'));
       expect((await tester.resolve(workspace.loadSettings())).followLayout, AnimeFollowLayout.list);
       for (final next in [
         AnimeFollowStatus.wish,
@@ -558,52 +564,54 @@ void animeWidgetTests() {
         AnimeFollowStatus.dropped,
         AnimeFollowStatus.watching,
       ]) {
-        await tester.tapWhenReady(find.byTooltip('管理追番'));
-        // 菜单在分组条上层，两个位置都有同名状态。
+        await tester.longPress(find.text(_title));
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tapWhenReady(find.text('状态'));
         await tester.tapWhenReady(find.text(next.label).last);
-        await tester.until(() => !service.busy && service.follows.single.status == next, '切换到${next.label}');
+        await tester.until(() => !service.busy && service.followCounts[next] == 1, '切换到${next.label}');
         expect((await tester.resolve(workspace.loadFollow(_subjectId)))?.status, next);
       }
-      await tester.tapWhenReady(find.widgetWithText(CampusGlassChip, '想看'));
-      await tester.see(find.text('该分组暂无番剧'));
-      await tester.tapWhenReady(find.widgetWithText(CampusGlassChip, '全部'));
+      await tester.tapWhenReady(find.text('想看'));
+      await tester.see(find.text('没有「想看」的番'));
+      await tester.tapWhenReady(find.text('全部'));
       await tester.see(find.text(_title));
       await tester.longPress(find.text(_title));
-      await tester.pump();
-      await tester.tapWhenReady(find.text('取消追番'));
-      await tester.see(find.text('取消追番？'));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tapWhenReady(find.text('移除'));
+      await tester.see(find.text('移出追番？'));
       expect(await tester.resolve(workspace.listFollows()), hasLength(1));
-      await tester.tapWhenReady(find.text('删除'));
+      await tester.tapWhenReady(find.text('移除').last);
       await tester.see(find.text('还没有追番'));
       expect(await tester.resolve(workspace.listFollows()), isEmpty);
       expect(await tester.resolve(workspace.listHistory()), hasLength(2));
     });
   });
 
-  testWidgets('历史按校园日分组，搜索后单删需确认，清空所有记录保留追番', (tester) async {
+  testWidgets('历史按校园日分组，搜索后单删可撤销，清空所有记录保留追番', (tester) async {
     await _withCinema(tester, (cinema) async {
       await tester.resolve(cinema.seed());
       await cinema.show(initialMode: CinemaMode.anime);
       await tester.see(find.text('查看在看'));
       await cinema.tab('历史', 3);
       final workspace = cinema.opened.single;
-      expect(find.text('2025年1月1日'), findsOneWidget);
+      await tester.see(find.text('2025年1月1日'));
       expect(find.text('2024年12月31日'), findsOneWidget);
+      await tester.tapWhenReady(find.byTooltip('搜索历史'));
       await tester.enterText(find.byType(TextField), '黎');
-      await tester.see(find.byTooltip('删除历史'));
-      expect(find.text('日落'), findsNothing);
-      await tester.tapWhenReady(find.byTooltip('删除历史'));
-      await tester.see(find.text('删除这条历史？'));
-      expect(await tester.resolve(workspace.listHistory()), hasLength(2));
-      await tester.tapWhenReady(find.text('删除'));
-      await tester.see(find.text('没有匹配的历史'));
+      await tester.pump(const Duration(milliseconds: 260));
+      await tester.until(() => find.textContaining('日落', findRichText: true).evaluate().isEmpty, '等待搜索结果收敛');
+      await tester.see(find.textContaining('黎明', findRichText: true));
+      await tester.tapWhenReady(find.byTooltip('更多操作').first);
+      await tester.tapWhenReady(find.text('删除这条'));
+      await tester.see(find.text('已删除 1 条记录'));
       expect((await tester.resolve(workspace.listHistory())).single.episodeId, 'ep2');
-      await tester.tapWhenReady(find.byTooltip('清空搜索'));
-      await tester.see(find.text('日落'));
-      await tester.tapWhenReady(find.byTooltip('历史管理'));
+      await tester.tapWhenReady(find.byTooltip('退出搜索'));
+      await tester.see(find.textContaining('日落', findRichText: true));
+      await tester.tapWhenReady(find.byTooltip('选择'));
+      await tester.tapWhenReady(find.text('更多').last);
       await tester.tapWhenReady(find.text('清空历史'));
       await tester.tapWhenReady(find.text('清空'));
-      await tester.see(find.text('还没有观看历史'));
+      await tester.see(find.text('还没有观看记录'));
       expect(await tester.resolve(workspace.listHistory()), isEmpty);
       expect(await tester.resolve(workspace.listFollows()), hasLength(1));
     });
@@ -621,15 +629,16 @@ void animeWidgetTests() {
       await cinema.tab('更多', 4);
       final service = tester.widget<AnimeMoreView>(find.byType(AnimeMoreView)).service;
       final workspace = cinema.opened.single;
-      await tester.tapWhenReady(find.text('动漫'));
-      await tester.until(() => !service.busy && service.settings.startupMode == CinemaStartupMode.anime, '保存默认动漫模式');
-      expect(await tester.resolve(cinema.prefs.loadStartupMode()), CinemaStartupMode.anime);
-      await tester.tapWhenReady(find.byType(CampusSwitchTile));
+      await tester.tapWhenReady(find.byType(CampusSwitchTile).first);
       await tester.until(() => !service.busy && service.settings.incognito, '保存无痕模式');
       expect((await tester.resolve(workspace.loadSettings())).incognito, isTrue);
       await cinema.tab('历史', 3);
-      expect(find.textContaining('无痕模式已开启'), findsOneWidget);
+      expect(find.textContaining('无痕中'), findsOneWidget);
       await cinema.tab('更多', 4);
+      await tester.tapWhenReady(find.byTooltip('设置'));
+      await tester.tapWhenReady(find.text('动漫'));
+      await tester.until(() => !service.busy && service.settings.startupMode == CinemaStartupMode.anime, '保存默认动漫模式');
+      expect(await tester.resolve(cinema.prefs.loadStartupMode()), CinemaStartupMode.anime);
       await tester.tapWhenReady(find.byTooltip('数据管理'));
       await tester.tapWhenReady(find.text('清除动漫数据'));
       await tester.tapWhenReady(find.text('继续'));
@@ -643,6 +652,8 @@ void animeWidgetTests() {
       expect(await tester.resolve(cinema.prefs.loadStartupMode()), CinemaStartupMode.normal);
       expect(await tester.resolve(ordinary.store.preference('engine')), 'mpv');
       expect(await tester.resolve(ordinary.store.package()), isNotNull);
+      await tester.tapWhenReady(find.byTooltip('返回'));
+      await tester.pump(const Duration(milliseconds: 300));
       await cinema.selectMode(CinemaMode.normal);
       await tester.see(find.text('片名'));
     });

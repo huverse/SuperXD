@@ -654,6 +654,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
                     Padding(
                       padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
                       child: CampusSegmented<AnimeHistoryScope>(
+                        key: ValueKey(TickerMode.valuesOf(context).enabled ? null : _scope),
                         values: AnimeHistoryScope.values,
                         label: (scope) => switch (scope) {
                           AnimeHistoryScope.all => '全部',
