@@ -10,6 +10,7 @@ import 'package:video_player/video_player.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/limited_splash.dart';
 import 'package:superxd/page/painting_splash.dart';
+import 'package:superxd/page/roman_christmas_splash.dart';
 import 'package:superxd/page/splash_signature.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_motion.dart';
@@ -20,7 +21,9 @@ import 'package:superxd/theme/glass_panel.dart';
 typedef DynamicSplashVideoBuilder = VideoPlayerController Function(String asset);
 
 // 预解码静态关键帧海报：供减弱动画模式、极慢解码首帧兜底与「开屏画作」限时卡片复用。
+// 着色器开屏的底片要放大铺满竖屏，始终按原图解码。
 ImageProvider dynamicSplashPosterImage(LimitedSplash splash, Size screen, double devicePixelRatio) {
+  if (splash.mode == LimitedSplashMode.shader) return ExactAssetImage(splash.posterAsset);
   final width = (screen.width * 1.2 * devicePixelRatio).round();
   return ResizeImage.resizeIfNeeded(math.min(math.max(width, 320), splash.width), null, ExactAssetImage(splash.posterAsset));
 }
@@ -30,7 +33,7 @@ ImageProvider dynamicSplashPosterImage(LimitedSplash splash, Size screen, double
 // 2) 全屏叠 120fps 轻量 GPU 落雪星尘粒子层与开场同步极光光晕，把 30fps 视频与整块高刷屏幕融为同一雪境；
 // 3) 上方极夜天幕以冰银→暖金微光墨色一笔写出 SuperXD 签名并浮现 SPRING 副标，右上角毛玻璃环形进度「跳过」胶囊与轻点任意处均可秒进；
 // 4) 保持 Offstage + TickerMode 隔离下层主应用与 onRevealProgress 1:1 联动原生底栏淡入；减弱动画或解码异常时自动无感回退静态高清关键帧。
-class DynamicSplash extends StatefulWidget {
+class DynamicSplash extends StatelessWidget {
   const DynamicSplash({
     super.key,
     required this.splash,
@@ -70,13 +73,38 @@ class DynamicSplash extends StatefulWidget {
   static const fallbackTimeout = Duration(milliseconds: 1400);
   static const longest = Duration(seconds: 9);
 
+  // 按画面来源分发：实时着色器开屏不建视频控制器，其余照旧走视频开屏。
   @override
-  State<DynamicSplash> createState() => _DynamicSplashState();
+  Widget build(BuildContext context) => switch (splash.mode) {
+    LimitedSplashMode.video => _VideoSplash(this),
+    LimitedSplashMode.shader => RomanChristmasSplash(
+      splash: splash,
+      plate: poster,
+      ready: ready,
+      shown: shown,
+      onGone: onGone,
+      onRevealProgress: onRevealProgress,
+      onReadyToMountChild: onReadyToMountChild,
+      waitForReadyOnTap: waitForReadyOnTap,
+      replayMode: replayMode,
+      child: child,
+    ),
+  };
 }
 
-class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateMixin {
+class _VideoSplash extends StatefulWidget {
+  const _VideoSplash(this.stage);
+  final DynamicSplash stage;
+
+  @override
+  State<_VideoSplash> createState() => _VideoSplashState();
+}
+
+class _VideoSplashState extends State<_VideoSplash> with TickerProviderStateMixin {
+  DynamicSplash get _stage => widget.stage;
+
   // 整体时间轴：驱动 120fps 落雪粒子、开场极光光晕、环形跳过进度与静态回退推近。
-  late final _timeline = AnimationController(vsync: this, duration: widget.splash.duration);
+  late final _timeline = AnimationController(vsync: this, duration: _stage.splash.duration);
   // 视频/海报首帧柔和显影（消除从系统启动窗切入首帧亮闪的生硬跳变）。
   late final _mediaReveal = AnimationController(vsync: this, duration: const Duration(milliseconds: 360));
   // SuperXD 签名一笔书写（1.6s）与收笔后的 SPRING 副标浮现。
@@ -111,12 +139,12 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
   final _reduced = WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.disableAnimations ||
       WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.reduceMotion;
 
-  bool get _requiresReadyBeforeLeave => !widget.replayMode && (widget.waitForReadyOnTap || widget.onReadyToMountChild != null);
+  bool get _requiresReadyBeforeLeave => !_stage.replayMode && (_stage.waitForReadyOnTap || _stage.onReadyToMountChild != null);
 
   void _requestMountChild() {
-    if (_mountChildNotified || widget.replayMode) return;
+    if (_mountChildNotified || _stage.replayMode) return;
     _mountChildNotified = true;
-    final callback = widget.onReadyToMountChild;
+    final callback = _stage.onReadyToMountChild;
     if (callback == null) return;
     final phase = SchedulerBinding.instance.schedulerPhase;
     if (phase == SchedulerPhase.persistentCallbacks || phase == SchedulerPhase.midFrameMicrotasks) {
@@ -132,7 +160,7 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
     final progress = Curves.easeInOutCubic.transform(_exit.value);
     if (progress != _lastReveal) {
       _lastReveal = progress;
-      widget.onRevealProgress?.call(progress);
+      _stage.onRevealProgress?.call(progress);
     }
   }
 
@@ -142,17 +170,17 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
   }
 
   double _triggerFraction() {
-    final total = widget.splash.duration;
+    final total = _stage.splash.duration;
     if (total <= Duration.zero) return 1.0;
     return ((total - _exitLeadFor(total)).inMilliseconds / total.inMilliseconds).clamp(.55, 1.0);
   }
 
   void _onTimelineTick() {
     if (!mounted || !_covered || _durationPassed) return;
-    if (widget.splash.duration <= Duration.zero) return;
+    if (_stage.splash.duration <= Duration.zero) return;
     if (_timeline.value >= _triggerFraction()) {
       _durationPassed = true;
-      if (_readyDone || widget.replayMode) _leave();
+      if (_readyDone || _stage.replayMode) _leave();
     }
   }
 
@@ -171,7 +199,7 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
     _timeline.addStatusListener((status) {
       if (status != AnimationStatus.completed || !mounted || !_covered) return;
       _durationPassed = true;
-      if (_readyDone || widget.replayMode) _leave();
+      if (_readyDone || _stage.replayMode) _leave();
     });
 
     if (_reduced) {
@@ -185,21 +213,21 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
       unawaited(_prepareVideo());
     }
 
-    (widget.shown ?? WidgetsBinding.instance.waitUntilFirstFrameRasterized).then((_) {
+    (_stage.shown ?? WidgetsBinding.instance.waitUntilFirstFrameRasterized).then((_) {
       if (!mounted || !_covered) return;
       _stageStarted = true;
       if (_reduced) {
         _requestMountChild();
         _timers.add(Timer(DynamicSplash.reducedDuration, () {
           _durationPassed = true;
-          if (_readyDone || widget.replayMode) _leave();
+          if (_readyDone || _stage.replayMode) _leave();
         }));
       } else {
         _timeline.forward();
-        if (widget.startWriteAfter <= Duration.zero) {
+        if (_stage.startWriteAfter <= Duration.zero) {
           _write.forward();
         } else {
-          _timers.add(Timer(widget.startWriteAfter, () {
+          _timers.add(Timer(_stage.startWriteAfter, () {
             if (mounted && _covered) _write.forward();
           }));
         }
@@ -219,15 +247,15 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
           }));
         }
       }
-      if (!widget.replayMode) {
+      if (!_stage.replayMode) {
         _timers.add(Timer(DynamicSplash.longest, _onLongestTimeout));
       }
     });
 
-    if (widget.replayMode) {
+    if (_stage.replayMode) {
       _readyDone = true;
     } else {
-      widget.ready.then((_) {
+      _stage.ready.then((_) {
         if (!mounted) return;
         _readyDone = true;
         _waitingLong = false;
@@ -252,10 +280,10 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
     if (!mounted || !_covered) return;
     VideoPlayerController? controller;
     try {
-      controller = widget.videoBuilder != null
-          ? widget.videoBuilder!(widget.splash.videoAsset)
+      controller = _stage.videoBuilder != null
+          ? _stage.videoBuilder!(_stage.splash.videoAsset)
           : VideoPlayerController.asset(
-              widget.splash.videoAsset,
+              _stage.splash.videoAsset,
               videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
             );
       await controller.initialize();
@@ -313,7 +341,7 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
     final duration = value.duration;
     if (duration > Duration.zero && value.position >= duration - _exitLeadFor(duration)) {
       _durationPassed = true;
-      if (_readyDone || widget.replayMode) _leave();
+      if (_readyDone || _stage.replayMode) _leave();
     }
   }
 
@@ -369,9 +397,9 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
         }
         if (_lastReveal < 1.0) {
           _lastReveal = 1.0;
-          widget.onRevealProgress?.call(1.0);
+          _stage.onRevealProgress?.call(1.0);
         }
-        widget.onGone?.call();
+        _stage.onGone?.call();
       });
       setState(() {});
     });
@@ -404,7 +432,7 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
 
   @override
   Widget build(BuildContext context) => Stack(textDirection: TextDirection.ltr, children: [
-    if (!widget.replayMode)
+    if (!_stage.replayMode)
       TickerMode(
         enabled: !_covered,
         child: Offstage(
@@ -412,7 +440,7 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
           child: RepaintBoundary(
             child: AnimatedBuilder(
               animation: _exit,
-              child: widget.child,
+              child: _stage.child,
               builder: (context, child) {
                 // 主应用随开屏溶解从 0.972 轻盈浮现至 1.000；常驻 Transform 在退场完成后回单位阵零额外图层且绝不重建子树。
                 final scale = _reduced || _gone || _covered || _exit.value >= 1
@@ -443,7 +471,7 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
   Widget _buildStage(BuildContext context) {
     final media = MediaQuery.of(context);
     final screen = media.size;
-    final splash = widget.splash;
+    final splash = _stage.splash;
     final skyTop = Color(splash.skyTop);
     final abyssBottom = Color(splash.abyssBottom);
     final topHorizon = [for (final c in splash.topHorizon) Color(c)];
@@ -482,7 +510,7 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
       child: Semantics(
         container: true,
         button: true,
-        label: widget.replayMode ? '限时开屏《${splash.title}》，轻点关闭' : '限时开屏《${splash.title}》，轻点进入应用',
+        label: _stage.replayMode ? '限时开屏《${splash.title}》，轻点关闭' : '限时开屏《${splash.title}》，轻点进入应用',
         onTap: _onUserTap,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
@@ -634,8 +662,8 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
                       if (shownOpacity <= .01) return const SizedBox.shrink();
                       return Opacity(
                         opacity: shownOpacity,
-                        child: _SkipPill(
-                          label: widget.replayMode ? '关闭' : '跳过',
+                        child: SplashSkipPill(
+                          label: _stage.replayMode ? '关闭' : '跳过',
                           progress: _reduced ? 1.0 : (_timeline.value / _triggerFraction()).clamp(0.0, 1.0),
                           accent: Color(splash.inkStart),
                           onTap: _onUserTap,
@@ -690,8 +718,8 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
     final controller = _video;
     if (_videoReady && !_videoFallback && controller != null && controller.value.isInitialized) {
       final size = controller.value.size;
-      final videoWidth = size.width > 0 ? size.width : widget.splash.width.toDouble();
-      final videoHeight = size.height > 0 ? size.height : widget.splash.height.toDouble();
+      final videoWidth = size.width > 0 ? size.width : _stage.splash.width.toDouble();
+      final videoHeight = size.height > 0 ? size.height : _stage.splash.height.toDouble();
       return ClipRect(
         child: FittedBox(
           fit: BoxFit.cover,
@@ -705,7 +733,7 @@ class _DynamicSplashState extends State<DynamicSplash> with TickerProviderStateM
         child: Transform.scale(
           scale: driftScale,
           child: Image(
-            image: widget.poster,
+            image: _stage.poster,
             width: stageWidth,
             height: stageHeight,
             fit: BoxFit.cover,
@@ -960,98 +988,6 @@ class _SpringSubtitle extends StatelessWidget {
       ],
     );
   }
-}
-
-class _SkipPill extends StatelessWidget {
-  const _SkipPill({required this.label, required this.progress, required this.accent, required this.onTap});
-  final String label;
-  final double progress;
-  final Color accent;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) => Semantics(
-    button: true,
-    label: '$label开屏动画',
-    child: GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
-        child: Center(
-          widthFactor: 1,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: const Color(0xFF141A22).withValues(alpha: .54),
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: Colors.white.withValues(alpha: .22)),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.small),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CustomPaint(painter: _SkipRingPainter(progress: progress, accent: accent)),
-                  ),
-                  const SizedBox(width: CampusGap.small),
-                  Text(
-                    label,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: CampusFontSize.secondary,
-                      fontWeight: FontWeight.w500,
-                      decoration: TextDecoration.none,
-                      height: 1.15,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
-class _SkipRingPainter extends CustomPainter {
-  const _SkipRingPainter({required this.progress, required this.accent});
-  final double progress;
-  final Color accent;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final center = size.center(Offset.zero);
-    final radius = math.min(size.width, size.height) / 2 - 1.2;
-    canvas.drawCircle(
-      center,
-      radius,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.6
-        ..color = Colors.white.withValues(alpha: .24),
-    );
-    final sweep = (1 - progress.clamp(0.0, 1.0)) * math.pi * 2;
-    if (sweep > .02) {
-      canvas.drawArc(
-        Rect.fromCircle(center: center, radius: radius),
-        -math.pi / 2,
-        sweep,
-        false,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.8
-          ..strokeCap = StrokeCap.round
-          ..color = accent,
-      );
-    }
-  }
-
-  @override
-  bool shouldRepaint(_SkipRingPainter oldDelegate) => oldDelegate.progress != progress || oldDelegate.accent != accent;
 }
 
 // 供「关于 › 开屏画作」内重温限时动态开屏的全屏浮层路由：登记 campusOverlayDepth 暂停底栏与云雾动效，播完或点按优雅淡出返回。

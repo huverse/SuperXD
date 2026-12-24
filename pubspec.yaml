@@ -146,6 +146,7 @@ flutter:
     - shaders/reward_aurora.frag
     - shaders/campus_fog.frag
     - shaders/campus_fog_blit.frag
+    - shaders/roman_christmas_splash.frag
 
   assets:
     - LICENSE

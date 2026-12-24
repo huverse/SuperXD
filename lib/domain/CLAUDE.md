@@ -126,7 +126,7 @@
   - decodeShareCard 是外部输入的边界：结构、长度、范围逐项校验，课表再走 validateSchedule，失败抛 ShareCardException。shareCardSummary 给列表预览。
   - 新增卡片类型：这里加子类与编解码，页面 share_card_view.dart 加渲染。
 - painting.dart：开屏画作 Painting（标题、说明、图片路径、尺寸、裁切焦点、顶边分段色与天空色）与来源端口 PaintingGallery（全部画作、这次开屏的那幅、存原图）；decodePaintings 逐项校验清单 assets/paintings/paintings.json（画作不写死在代码里，清单顺序即轮换顺序）。实现在 local/painting_library.dart，人工决策在 page/painting_splash.dart。
-- limited_splash.dart 在 limitedSplashes 登记限时开屏。activeLimitedSplash 按 UTC 起止时刻匹配左闭右开档期，空表走常规画作。档期与素材校验见 dynamic_splash_test.dart。
+- limited_splash.dart 定义 LimitedSplashMode（视频与实时着色器）并在 limitedSplashes 登记限时开屏（含平安夜 × 罗曼首光《初光》11 天档期及按日切换的 romanSplashGreetingAt）。activeLimitedSplash 按 UTC 起止时刻匹配左闭右开档期，空表走常规画作。档期与素材校验见 dynamic_splash_test.dart 和 roman_christmas_splash_test.dart。
 - app_update.dart：应用内更新的类型、规则与端口。
   - 类型：AppRelease（版本号、版本名、发布时刻、最低可用版本号、更新说明、发布页、这个架构的安装包 AppReleaseApk、分批放量表 rollout）、AppPackageIdentity、AppUpdateException、AppUpdateCancelled。
   - 规则：appUpdateUrgency（有更新版本才算，已装低于最低可用版本为必须更新）、appUpdateCheckDue（自动检查每个校园日一次，待必须更新时不限）、appUpdatePromptDue（跳过的版本不自动弹，必须更新不认跳过）。人工决策见文件内。
