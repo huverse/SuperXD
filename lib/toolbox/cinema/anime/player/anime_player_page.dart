@@ -1601,19 +1601,22 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
                     onSelected: (tab) => _select(tab, false),
                   ),
                   Expanded(
-                    child: PageView.builder(
-                      key: const PageStorageKey('anime-player-tabs'),
-                      controller: _pages,
-                      itemCount: tabs.length,
-                      onPageChanged: (index) {
-                        if (tabs[index] == AnimePlayerTab.sources && _current == null && _switching == null) {
-                          _cancelSwitch();
-                        }
-                        setState(() => _tab = tabs[index]);
-                      },
-                      itemBuilder: (context, index) => tabs[index] == AnimePlayerTab.comments && _tab != tabs[index]
-                          ? const SizedBox.shrink()
-                          : _panel(tabs[index]),
+                    child: CampusSlideScope(
+                      listenable: _pages,
+                      child: PageView.builder(
+                        key: const PageStorageKey('anime-player-tabs'),
+                        controller: _pages,
+                        itemCount: tabs.length,
+                        onPageChanged: (index) {
+                          if (tabs[index] == AnimePlayerTab.sources && _current == null && _switching == null) {
+                            _cancelSwitch();
+                          }
+                          setState(() => _tab = tabs[index]);
+                        },
+                        itemBuilder: (context, index) => tabs[index] == AnimePlayerTab.comments && _tab != tabs[index]
+                            ? const SizedBox.shrink()
+                            : _panel(tabs[index]),
+                      ),
                     ),
                   ),
                 ],

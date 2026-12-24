@@ -9,6 +9,7 @@ import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
@@ -62,23 +63,26 @@ class _AnimeDetailTabsState extends State<AnimeDetailTabs> {
   late final _visited = {_active};
 
   @override
-  Widget build(BuildContext context) => PageView.builder(
-    controller: widget.controller,
-    itemCount: AnimeDetailTab.values.length,
-    onPageChanged: (index) {
-      final target = widget.animatingTo?.call();
-      if (target != null && index != target) return;
-      setState(() {
-        _visited.add(index);
-        _active = index;
-      });
-      widget.onPageChanged(index);
-    },
-    itemBuilder: (context, index) => ClipRect(
-      key: ValueKey((widget.subject.subjectId, index)),
-      child: _visited.contains(index)
-          ? _DetailPane(tabs: widget, tab: AnimeDetailTab.values[index], active: index == _active)
-          : _preview(context),
+  Widget build(BuildContext context) => CampusSlideScope(
+    listenable: widget.controller,
+    child: PageView.builder(
+      controller: widget.controller,
+      itemCount: AnimeDetailTab.values.length,
+      onPageChanged: (index) {
+        final target = widget.animatingTo?.call();
+        if (target != null && index != target) return;
+        setState(() {
+          _visited.add(index);
+          _active = index;
+        });
+        widget.onPageChanged(index);
+      },
+      itemBuilder: (context, index) => ClipRect(
+        key: ValueKey((widget.subject.subjectId, index)),
+        child: _visited.contains(index)
+            ? _DetailPane(tabs: widget, tab: AnimeDetailTab.values[index], active: index == _active)
+            : _preview(context),
+      ),
     ),
   );
 

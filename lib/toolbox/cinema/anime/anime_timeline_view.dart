@@ -350,22 +350,25 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> implements AnimeS
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  PageView.builder(
-                    controller: _pages,
-                    physics: const BouncingScrollPhysics(),
-                    itemCount: 7,
-                    onPageChanged: (index) => setState(() => _day = index + 1),
-                    itemBuilder: (_, index) => _TimelineDay(
-                      child: TickerMode(
-                        enabled: widget.active && index == _day - 1,
-                        child: CampusScrollFade(
-                          bottom: MediaQuery.paddingOf(context).bottom,
-                          child: Padding(
-                            // 摘要视觉高 40，清除钮的 48 触区复用卡片前 8dp 留白。
-                            padding: selected > 0 && week != null
-                                ? EdgeInsets.zero
-                                : const EdgeInsets.only(top: CampusGap.small),
-                            child: AnimeSkeleton.airing(loading: loading, child: _list(context, index + 1, progress)),
+                  CampusSlideScope(
+                    listenable: _pages,
+                    child: PageView.builder(
+                      controller: _pages,
+                      physics: const BouncingScrollPhysics(),
+                      itemCount: 7,
+                      onPageChanged: (index) => setState(() => _day = index + 1),
+                      itemBuilder: (_, index) => _TimelineDay(
+                        child: TickerMode(
+                          enabled: widget.active && index == _day - 1,
+                          child: CampusScrollFade(
+                            bottom: MediaQuery.paddingOf(context).bottom,
+                            child: Padding(
+                              // 摘要视觉高 40，清除钮的 48 触区复用卡片前 8dp 留白。
+                              padding: selected > 0 && week != null
+                                  ? EdgeInsets.zero
+                                  : const EdgeInsets.only(top: CampusGap.small),
+                              child: AnimeSkeleton.airing(loading: loading, child: _list(context, index + 1, progress)),
+                            ),
                           ),
                         ),
                       ),

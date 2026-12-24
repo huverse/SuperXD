@@ -205,31 +205,34 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView>
                     onSelected: _select,
                   ),
                 Expanded(
-                  child: PageView.builder(
-                    controller: _pages,
-                    itemCount: browse == null ? 1 : _Feed.values.length,
-                    onPageChanged: (index) {
-                      if (_animatingTo != null && index != _animatingTo) return;
-                      setState(() => _selected = _Feed.values[index]);
-                    },
-                    itemBuilder: (_, index) {
-                      final feed = _Feed.values[index];
-                      final active = widget.active && _selected == feed;
-                      return TickerMode(
-                        enabled: active,
-                        child: _FeedPage(
-                          feed: feed,
-                          gridKey: _grids[feed]!,
-                          opacity: _layoutFade,
-                          service: service,
-                          active: active,
-                          controller: _scroll[feed]!,
-                          onSelect: _select,
-                          onShowWatching: widget.onShowWatching,
-                          now: widget.now,
-                        ),
-                      );
-                    },
+                  child: CampusSlideScope(
+                    listenable: _pages,
+                    child: PageView.builder(
+                      controller: _pages,
+                      itemCount: browse == null ? 1 : _Feed.values.length,
+                      onPageChanged: (index) {
+                        if (_animatingTo != null && index != _animatingTo) return;
+                        setState(() => _selected = _Feed.values[index]);
+                      },
+                      itemBuilder: (_, index) {
+                        final feed = _Feed.values[index];
+                        final active = widget.active && _selected == feed;
+                        return TickerMode(
+                          enabled: active,
+                          child: _FeedPage(
+                            feed: feed,
+                            gridKey: _grids[feed]!,
+                            opacity: _layoutFade,
+                            service: service,
+                            active: active,
+                            controller: _scroll[feed]!,
+                            onSelect: _select,
+                            onShowWatching: widget.onShowWatching,
+                            now: widget.now,
+                          ),
+                        );
+                      },
+                    ),
                   ),
                 ),
               ],

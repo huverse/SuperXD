@@ -400,11 +400,13 @@ class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
                   onSelected: _select,
                 ),
                 Expanded(
-                  child: PageView.builder(
-                    controller: _pages,
-                    onPageChanged: (index) => _switch(_Section.values[index]),
-                    itemCount: _Section.values.length,
-                    itemBuilder: (context, index) {
+                  child: CampusSlideScope(
+                    listenable: _pages,
+                    child: PageView.builder(
+                      controller: _pages,
+                      onPageChanged: (index) => _switch(_Section.values[index]),
+                      itemCount: _Section.values.length,
+                      itemBuilder: (context, index) {
                       final section = _Section.values[index];
                       return CampusScrollFade(
                         child: SingleChildScrollView(
@@ -436,6 +438,7 @@ class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
                       );
                     },
                   ),
+                ),
                 ),
               ],
             ),

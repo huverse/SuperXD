@@ -973,16 +973,19 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
                       reload: () => _query(_search.text),
                       more: () => _query(_search.text, append: true),
                     )
-                  : PageView.builder(
-                      controller: _pages,
-                      itemCount: _states.length,
-                      physics: _selecting ? const NeverScrollableScrollPhysics() : null,
-                      onPageChanged: (index) {
-                        if (_animatingTo != null && index != _animatingTo) return;
-                        setState(() => _index = index);
-                        _readPage(index);
-                      },
-                      itemBuilder: _page,
+                  : CampusSlideScope(
+                      listenable: _pages,
+                      child: PageView.builder(
+                        controller: _pages,
+                        itemCount: _states.length,
+                        physics: _selecting ? const NeverScrollableScrollPhysics() : null,
+                        onPageChanged: (index) {
+                          if (_animatingTo != null && index != _animatingTo) return;
+                          setState(() => _index = index);
+                          _readPage(index);
+                        },
+                        itemBuilder: _page,
+                      ),
                     ),
             ),
           ],

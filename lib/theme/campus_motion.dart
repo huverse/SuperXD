@@ -260,6 +260,45 @@ class CampusSlideMotion extends InheritedWidget {
   bool updateShouldNotify(CampusSlideMotion oldWidget) => listenable != oldWidget.listenable;
 }
 
+/// 将本层横移源（如横向 PageView）与祖先 CampusSlideMotion 合并后向下透传，
+/// 让 CampusScrollFade 的云雾窄带在翻页中途同步重算屏幕坐标，不留在首次露出的宽度。
+class CampusSlideScope extends StatefulWidget {
+  const CampusSlideScope({super.key, required this.listenable, required this.child});
+  final Listenable listenable;
+  final Widget child;
+
+  @override
+  State<CampusSlideScope> createState() => _CampusSlideScopeState();
+}
+
+class _CampusSlideScopeState extends State<CampusSlideScope> {
+  Listenable? _parent;
+  late Listenable _merged = widget.listenable;
+
+  void _sync() {
+    _merged = _parent == null ? widget.listenable : Listenable.merge([widget.listenable, _parent!]);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final parent = CampusSlideMotion.maybeOf(context);
+    if (!identical(parent, _parent)) {
+      _parent = parent;
+      _sync();
+    }
+  }
+
+  @override
+  void didUpdateWidget(CampusSlideScope oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.listenable, widget.listenable)) _sync();
+  }
+
+  @override
+  Widget build(BuildContext context) => CampusSlideMotion(listenable: _merged, child: widget.child);
+}
+
 class _InteractionDepth extends ValueNotifier<bool> {
   _InteractionDepth() : super(false);
   int _count = 0;

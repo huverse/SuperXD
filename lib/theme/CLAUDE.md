@@ -30,7 +30,7 @@
   - wallpaper_tone.dart：壁纸色调网格 WallpaperTone（导入时解码成小图记每格最暗最亮像素）与可读下限 wallpaperVeilAlphas、wallpaperVeilAlpha：叠在最不利的像素上，正文、次要文字和主色文字都不低于 4.8:1。改动后要在模拟器上用高反差测试图复测。
 - 动效与转场：
   - campus_motion.dart 的 CampusMotion 管装饰动效，减少动画、后台、不可见、路由被遮住及省电时停。campusDecorTick 按 50ms 共用节拍，仅有监听时计时。云雾空闲不影响此刻点的漾开。
-  - campusInteractionActive 表示转场、切栏或侧栏移动，暂停云雾并让后台调度避让。campusDecorPaused 用于静态遮挡，只停装饰。CampusSlideMotion 同步滑动与渐隐贴图，campusSpringCurve 是无回弹转场曲线。
+  - campusInteractionActive 表示转场、切栏或侧栏移动，暂停云雾并让后台调度避让。campusDecorPaused 用于静态遮挡，只停装饰。CampusSlideMotion 与合并包装 CampusSlideScope 同步滑动与渐隐贴图（横向 PageView 须套 CampusSlideScope），campusSpringCurve 是无回弹转场曲线。
   - CampusFirstFrameVsync 在 offstage 预布局时冻结起点，限制起步帧步长。具体补偿与刷新率条件见 holdWhile 及类内判断。
   - campus_transitions.dart：统一时长（进入 360ms、返回 320ms、弹层 300ms；iOS 的页面推入与返回是系统的 500ms）与全部路由、弹窗：
     - 页面统一用 campusPage 和 CampusPageRoute，开发者模式按页面类名记推入和返回。新旧页并排平移，鸿蒙交接边与裁剪按同一进度对齐物理像素。_CampusCoverRoute 预布局时进度归零，避免首帧白闪。

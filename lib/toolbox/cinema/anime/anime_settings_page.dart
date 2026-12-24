@@ -650,7 +650,7 @@ extension _SettingsSections on _SettingsData {
               service: service,
               label: '显示成人条目',
               icon: CampusIcons.eye,
-              subtitle: '限成年人开启，按 Bangumi 分级显示',
+              subtitle: '仅限成年人，按 Bangumi 分级',
               read: (s) => s.showNsfw,
               save: (value) => service.updateSettings((s) => s.copyWith(showNsfw: value)),
             ),
@@ -712,7 +712,7 @@ extension _SettingsSections on _SettingsData {
               _Choice<AnimeBangumiHostMode>(
                 service: service,
                 label: '访问方式',
-                icon: CampusIcons.web,
+                icon: CampusIcons.route,
                 read: (s) => s.bangumiHostMode,
                 values: AnimeBangumiHostMode.values,
                 format: _host,
@@ -819,7 +819,7 @@ extension _SettingsSections on _SettingsData {
             ),
             'M3U8 分片 跳过广告',
           ),
-      ], '播放'),
+      ]),
       if (defaults != null) ...[
         _group([
           if (cinemaSupportsMpv)
@@ -1208,7 +1208,12 @@ class _MirrorPreference extends _Preference<String> {
       status: official ? null : selected.isEmpty ? '自动回退' : selected,
       unavailable: official ? '仅官方模式下停用' : null,
       busy: saving,
-      trailing: CampusIcon(CampusIcons.expand, key: anchor, size: 20, color: CampusPalette.of(context).onSurfaceVariant),
+      trailing: CampusIcon(
+        CampusIcons.expand,
+        key: anchor,
+        size: 20,
+        color: official ? CampusPalette.of(context).onSurfaceVariant.withValues(alpha: .42) : CampusPalette.of(context).onSurfaceVariant,
+      ),
       onTap: official || onChanged == null
           ? null
           : () async {
@@ -1524,7 +1529,7 @@ class _Segments<T extends Object> extends _Preference<T> {
   @override
   Widget control(BuildContext context, bool saving, T selected, ValueChanged<T>? onChanged, GlobalKey anchor) =>
       Padding(
-        padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+        padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.large, CampusGap.large, CampusGap.medium),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: CampusGap.small,
@@ -1606,7 +1611,12 @@ class _Choice<T extends Object> extends _Preference<T> {
       busy: saving,
       status: format(value),
       unavailable: unavailable,
-      trailing: CampusIcon(CampusIcons.expand, key: anchor, size: 20, color: palette.onSurfaceVariant),
+      trailing: CampusIcon(
+        CampusIcons.expand,
+        key: anchor,
+        size: 20,
+        color: unavailable != null ? palette.onSurfaceVariant.withValues(alpha: .42) : palette.onSurfaceVariant,
+      ),
       onTap: onChanged == null
           ? null
           : () async {

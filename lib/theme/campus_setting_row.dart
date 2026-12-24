@@ -123,7 +123,11 @@ class CampusSettingRow extends StatelessWidget {
     final titleStyle = tint == null ? text.bodyLarge : text.bodyLarge?.copyWith(color: tint);
     final secondary = text.bodyMedium?.copyWith(color: palette.onSurfaceVariant);
     final statusStyle = secondary?.copyWith(
-      color: statusWarning ? palette.attentionText : palette.onSurfaceVariant,
+      color: unavailable != null
+          ? palette.onSurfaceVariant.withValues(alpha: .42)
+          : statusWarning
+          ? palette.attentionText
+          : palette.onSurfaceVariant,
       fontFeatures: const [FontFeature.tabularFigures()],
     );
     Widget labels([Widget? below]) => Column(
