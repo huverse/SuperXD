@@ -21,6 +21,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_ohos_media_engine.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_playback_session.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
@@ -45,6 +46,7 @@ class AnimePlayerPage extends StatefulWidget {
     super.key,
     required this.args,
     required this.workspace,
+    this.service,
     this.displayOrientation,
     this.createEngine = createCinemaEngine,
     this.initialEngine,
@@ -69,6 +71,7 @@ class AnimePlayerPage extends StatefulWidget {
 
   final AnimePlayerArgs args;
   final AnimeWorkspacePort workspace;
+  final AnimeService? service;
   final DisplayOrientationPort? displayOrientation;
   final CinemaEngine Function(CinemaEngineKind) createEngine;
   final CinemaEngineKind? initialEngine;

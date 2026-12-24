@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 
-import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart';
 import 'package:uuid/uuid.dart';
 
 import 'package:superxd/domain/anime_models.dart';
@@ -12,12 +12,15 @@ import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_downloads_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_play_launch.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_shelf.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_ports.dart';
 import 'package:superxd/toolbox/toolbox_image.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 
 export 'package:superxd/toolbox/cinema/anime/anime_play_launch.dart';
+export 'package:superxd/toolbox/cinema/anime/anime_shelf.dart';
 export 'package:superxd/toolbox/cinema/anime/anime_ui_ports.dart';
 
 typedef AnimePlayerLauncher = Future<void> Function(
@@ -76,9 +79,22 @@ class AnimeService extends ChangeNotifier {
     if (_pages.add(route)) unawaited(route.popped.then((_) => _pages.remove(route)));
   }
 
-  Future<T?> pushPage<T>(BuildContext context, CampusPageRoute<T> route) {
+  Future<T?> pushPage<T>(BuildContext context, Route<T> route) {
     trackRoute(route);
-    return Navigator.of(context).push(route);
+    return Navigator.of(context, rootNavigator: route is CampusSheetRoute<T>).push(route);
+  }
+
+  // 与 showCampusSheet 共用弹层路由，在首帧前就登记，灰度收回不用等 builder 执行。
+  Future<T?> pushSheet<T>(BuildContext context, WidgetBuilder builder) {
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final labels = MaterialLocalizations.of(context);
+    return pushPage(context, CampusSheetRoute<T>(
+      builder: builder,
+      capturedThemes: InheritedTheme.capture(from: context, to: navigator.context),
+      barrierLabel: labels.scrimLabel,
+      barrierOnTapHint: labels.scrimOnTapHint(labels.bottomSheetLabel),
+      sheetAnimationStyle: MediaQuery.disableAnimationsOf(context) ? AnimationStyle.noAnimation : campusOverlay,
+    ));
   }
 
   void dismissPages() {
@@ -88,6 +104,7 @@ class AnimeService extends ChangeNotifier {
     }
     _pages.clear();
   }
+
   int _followRevision = 0;
   int get followRevision => _followRevision;
   List<AnimeWatchProgress> _recentHistory = const [];
@@ -131,9 +148,7 @@ class AnimeService extends ChangeNotifier {
       if (_closing == null && !settings.incognito) {
         await _run('refresh_progress', () async {
           // 切集、连播或跨日续播都可能改变原有键的排序。保留已展开的页数，重算下一页边界。
-          await _history.read(_readHistory, keepPages: true);
-          await _refreshRecent();
-          _stats = await _workspace.stats();
+          await _reloadHistory();
         }, write: false);
       }
     } catch (error, stack) {
@@ -161,6 +176,367 @@ class AnimeService extends ChangeNotifier {
   }
 
   Future<Map<AnimeFollowStatus?, int>> countFollowsByStatus() => _workspace.countFollowsByStatus();
+
+  final _followShelves = <AnimeFollowStatus?, AnimeShelf<AnimeFollowRecord>>{};
+  final _historyShelves = <AnimeHistoryScope, AnimeShelf<AnimeWatchProgress>>{};
+  AnimeFollowFilter _followFilter = kEmptyAnimeFollowFilter;
+  AnimeFollowFilter get followFilter => _followFilter;
+  Map<AnimeFollowStatus?, int> _followCounts = Map.unmodifiable(_emptyCounts());
+  Map<AnimeFollowStatus?, int> get followCounts => _followCounts;
+  List<({String name, int count})> _followGroups = const [];
+  List<({String name, int count})> get followGroups => _followGroups;
+  bool _onlyDownloaded = false;
+  bool get onlyDownloaded => _onlyDownloaded;
+  AnimePosterDensity _discoverDensity = AnimePosterDensity.grid;
+  AnimePosterDensity get discoverDensity => _discoverDensity;
+
+  void setDiscoverDensity(AnimePosterDensity density) {
+    if (_closing != null || _discoverDensity == density) return;
+    _discoverDensity = density;
+    notifyListeners();
+  }
+
+  void setOnlyDownloaded(bool value) {
+    if (_closing != null || _onlyDownloaded == value) return;
+    _onlyDownloaded = value;
+    unawaited(_run('only_downloaded', () async {
+      if (value != onlyDownloaded) return;
+      try {
+        await _refreshFollowShelves(keepPages: false);
+      } finally {
+        await _refreshHistoryShelves(keepPages: false);
+      }
+    }, write: false));
+  }
+
+  Future<bool> setFollowLayout(AnimeFollowLayout layout) =>
+      updateSettings((settings) => settings.copyWith(followLayout: layout));
+
+  Future<bool> setFollowFilter(AnimeFollowFilter filter) {
+    final next = (
+      group: filter.group?.trim(),
+      tags: Set<String>.unmodifiable(filter.tags),
+      unwatchedOnly: filter.unwatchedOnly,
+      offlineOnly: filter.offlineOnly,
+    );
+    return _run('filter_follows', () async {
+      _followFilter = next;
+      await _refreshFollowShelves(keepPages: false);
+    }, write: false).then((ok) => ok && !_followShelves.values.any((shelf) => shelf.failed));
+  }
+
+  Future<bool> _runShelf(Future<void> Function() task) => _run('shelf', task, write: false);
+
+  AnimeShelf<AnimeFollowRecord> followShelf(AnimeFollowStatus? status) => _followShelves.putIfAbsent(
+    status,
+    () => AnimeShelf(
+      run: _runShelf,
+      read: (offset, limit) async {
+        final filter = followFilter;
+        final offline = filter.offlineOnly || onlyDownloaded ? await _downloaded() : null;
+        return readAnimeShelfPage(
+          (start, size) => _workspace.listFollows(AnimeFollowQuery(
+            status: status,
+            customGroup: filter.group,
+            sort: settings.followSort,
+            offset: start,
+            limit: size,
+          )),
+          offset,
+          limit,
+          matches: offline != null || filter.unwatchedOnly || filter.tags.isNotEmpty
+              ? (row) => _matchesFollow(row, filter, offline)
+              : null,
+        );
+      },
+    ),
+  );
+
+  AnimeShelf<AnimeWatchProgress> historyShelf(AnimeHistoryScope scope) => _historyShelves.putIfAbsent(
+    scope,
+    () => AnimeShelf(
+      run: _runShelf,
+      read: (offset, limit) async {
+        final onlyLocal = onlyDownloaded;
+        if (onlyLocal && scope == AnimeHistoryScope.online) {
+          return (items: const <AnimeWatchProgress>[], nextOffset: 0, hasMore: false);
+        }
+        final offline = onlyLocal || scope != AnimeHistoryScope.all ? await _downloaded() : null;
+        return readAnimeShelfPage(
+          (start, size) => _workspace.listHistory(offset: start, limit: size),
+          offset,
+          limit,
+          matches: offline == null ? null : (row) => offline.hasEpisode(row) != (scope == AnimeHistoryScope.online),
+        );
+      },
+    ),
+  );
+
+  // 下载任务可能已从完成列表清除。真实工作区按成品索引判断，旧适配器按已完成任务判断。
+  Future<AnimeOfflineIndex> _downloaded() async {
+    final downloads = ports.downloads;
+    await downloads?.downloadsReady();
+    if (downloads case final AnimeOfflineIndexPort port) return port.offlineIndex;
+    final episodes = {
+      for (final item in downloads?.downloadTasks ?? const <AnimeDownloadItem>[])
+        if (item.state == AnimeDownloadState.completed)
+          (item.subject.subjectId, item.episodeId, item.sourceId, item.roadKey, item.sourceDigest),
+    };
+    final subjects = episodes.map((item) => item.$1).toSet();
+    return (
+      hasSubject: subjects.contains,
+      hasEpisode: (AnimeWatchProgress row) => episodes.contains((row.subjectId, row.episodeId, row.sourceId, row.roadKey, row.sourceDigest)),
+    );
+  }
+
+  static bool _matchesFollow(AnimeFollowRecord row, AnimeFollowFilter filter, AnimeOfflineIndex? offline) =>
+      (filter.group == null || row.customGroup == filter.group) &&
+      (!filter.unwatchedOnly || row.status != AnimeFollowStatus.watched) &&
+      (offline == null || offline.hasSubject(row.subjectId)) &&
+      filter.tags.every((tag) => row.tags.contains(tag) || row.subject?.tags.contains(tag) == true);
+
+  static Map<AnimeFollowStatus?, int> _emptyCounts() => {
+    null: 0,
+    for (final status in AnimeFollowStatus.values) if (status != AnimeFollowStatus.none) status: 0,
+  };
+
+  Future<void> _refreshFollowShelves({bool keepPages = true}) async {
+    try {
+      await _refreshCounts();
+    } finally {
+      for (final shelf in _followShelves.values.toList()) {
+        await shelf.refreshInQueue(keepPages: keepPages);
+      }
+    }
+  }
+
+  Future<void> _refreshCounts() async {
+    final filter = followFilter;
+    final offline = filter.offlineOnly || onlyDownloaded ? await _downloaded() : null;
+    final counts = _emptyCounts();
+    final groups = <String, int>{};
+    final unfiltered = filter.group == null && filter.tags.isEmpty && !filter.unwatchedOnly && offline == null;
+    final complete = followStatus == null && followKeyword.isEmpty && !hasMoreFollows && !loadingFollows &&
+        follows.length >= stats.followCount;
+    void collect(Iterable<AnimeFollowRecord> rows, {bool count = true}) {
+      for (final row in rows) {
+        if (row.customGroup.isNotEmpty) groups.update(row.customGroup, (n) => n + 1, ifAbsent: () => 1);
+        if (count && _matchesFollow(row, filter, offline)) {
+          counts[null] = counts[null]! + 1;
+          counts[row.status] = (counts[row.status] ?? 0) + 1;
+        }
+      }
+    }
+
+    if (complete) {
+      collect(follows);
+    } else if (stats.followCount > 0) {
+      // 无筛选时仅需一次 GROUP BY。旧端口只列出组名，有组或二次筛选时按页汇总。
+      if (unfiltered) counts.addAll(await _workspace.countFollowsByStatus());
+      if (!unfiltered || (await _workspace.listCustomGroups()).isNotEmpty) {
+        const size = 128;
+        for (var start = 0; start < stats.followCount; start += size) {
+          final rows = await _workspace.listFollows(AnimeFollowQuery(offset: start, limit: size));
+          collect(rows, count: !unfiltered);
+          if (rows.length < size) break;
+        }
+      }
+    }
+    _followCounts = Map.unmodifiable(counts);
+    _followGroups = List.unmodifiable([
+      for (final key in groups.keys.toList()..sort()) (name: key, count: groups[key]!),
+    ]);
+  }
+
+  Future<void> _refreshHistoryShelves({bool keepPages = true}) async {
+    for (final shelf in _historyShelves.values.toList()) {
+      await shelf.refreshInQueue(keepPages: keepPages);
+    }
+  }
+
+  final _hiddenEpisodes = <(String, String)>{};
+  List<AnimeWatchProgress> _candidates = const [];
+  Map<String, AnimeFollowStatus> _candidateStatuses = const {};
+  List<AnimeWatchProgress> get continueWatching => settings.incognito ? const [] : List.unmodifiable(
+    _candidates.where((row) {
+      final status = _candidateStatuses[row.subjectId];
+      return status != AnimeFollowStatus.watched && status != AnimeFollowStatus.dropped &&
+          !_hiddenEpisodes.contains((row.subjectId, row.episodeId));
+    }).take(10),
+  );
+
+  void hideFromContinueWatching(String subjectId, String episodeId) {
+    if (_closing != null || !_hiddenEpisodes.add((subjectId, episodeId))) return;
+    notifyListeners();
+  }
+
+  Future<void> _refreshCandidateStatuses() async {
+    if (_candidates.isNotEmpty) {
+      _candidateStatuses = await followStatuses(_candidates.map((row) => row.subjectId));
+    }
+  }
+
+  Future<void> _reloadFollows() async {
+    await _follows.read(_readFollows, keepPages: true);
+    await _refreshOverview();
+  }
+
+  Future<void> _reloadHistory() async {
+    await _history.read(_readHistory, keepPages: true);
+    await _refreshRecent();
+    _stats = await _workspace.stats();
+  }
+
+  Future<bool> setFollowCustomGroup(String subjectId, String? group) => _run('group_follow', () async {
+    await _workspace.setFollowCustomGroup(subjectId, group);
+    await _reloadFollows();
+  });
+
+  Future<bool> renameFollowGroup(String from, String to) => _changeGroup(from.trim(), to.trim());
+
+  Future<bool> deleteFollowGroup(String name) => _changeGroup(name.trim(), null);
+
+  Future<bool> _changeGroup(String from, String? to) => _run('group_follow', () async {
+    if (from.isEmpty || to == '') throw const FormatException('分组名为空');
+    if (to == null) {
+      await _workspace.deleteCustomGroup(from);
+    } else {
+      await _workspace.renameCustomGroup(from, to);
+    }
+    final filter = followFilter;
+    if (filter.group == from) {
+      _followFilter = (
+        group: to, tags: filter.tags, unwatchedOnly: filter.unwatchedOnly, offlineOnly: filter.offlineOnly,
+      );
+    }
+    await _reloadFollows();
+  });
+
+  // 状态与分组复用批量端口，保留工作区私有字段和分层更新时间。评价按变换后的完整记录保存。
+  Future<AnimeBatchResult> updateFollows(
+    Set<String> ids,
+    AnimeFollowRecord Function(AnimeFollowRecord) change,
+  ) async {
+    final selected = Set.of(ids);
+    if (selected.isEmpty) return (done: 0, failed: 0);
+    var done = 0;
+    await _run('update_follows', () async {
+      final grouped = <(AnimeFollowStatus?, String?), List<String>>{};
+      for (final id in selected) {
+        try {
+          final before = await _workspace.loadFollow(id);
+          if (before == null) continue;
+          final next = change(before);
+          if (next.subjectId != id) continue;
+          final status = before.status == next.status ? null : next.status;
+          final group = before.customGroup == next.customGroup ? null : next.customGroup;
+          if (status == AnimeFollowStatus.none ||
+              before.copyWith(status: status, customGroup: group, updatedAt: next.updatedAt).sameRevision(next)) {
+            if (status == null && group == null) {
+              done++;
+            } else {
+              (grouped[(status, group)] ??= []).add(id);
+            }
+          } else {
+            final now = DateTime.now().toUtc();
+            final edited = now.isAfter(before.updatedAt) ? now : before.updatedAt.add(const Duration(microseconds: 1));
+            await _workspace.saveFollow(next.updatedAt.isAfter(before.updatedAt) ? next : next.copyWith(updatedAt: edited));
+            done++;
+          }
+        } catch (error, stack) {
+          campusLog('[Anime] action=update_follow errorType=${error.runtimeType}\n$stack');
+        }
+      }
+      for (final entry in grouped.entries) {
+        try {
+          await _workspace.batchUpdateFollows(entry.value, status: entry.key.$1, customGroup: entry.key.$2);
+          done += entry.value.length;
+        } catch (error, stack) {
+          campusLog('[Anime] action=update_group errorType=${error.runtimeType}\n$stack');
+        }
+      }
+      await _reloadFollows();
+    });
+    return (done: done, failed: selected.length - done);
+  }
+
+  Future<AnimeBatchResult> removeFollows(Set<String> ids) async {
+    if (ids.isEmpty) return (done: 0, failed: 0);
+    final selected = Set.of(ids);
+    var done = 0;
+    await _run('remove_follows', () async {
+      final existing = await _workspace.loadFollowStatuses(selected);
+      final removing = selected.where(existing.containsKey).toList();
+      await _workspace.batchDeleteFollows(removing);
+      _removedFollows = removing.toSet();
+      done = removing.length;
+      await _reloadFollows();
+    });
+    return (done: done, failed: selected.length - done);
+  }
+
+  // 旧请求不能跨越清库或清空历史。每次只接受上次成功移除的同一批编号。
+  Set<String> _removedFollows = const {};
+  final _removedHistory = <(String, String), DateTime>{};
+
+  Future<AnimeBatchResult> removeHistory(List<AnimeWatchProgress> rows) async {
+    final selected = {for (final row in rows) (row.subjectId, row.episodeId): row};
+    if (selected.isEmpty) return (done: 0, failed: 0);
+    var done = 0;
+    await _run('remove_history', () async {
+      _removedHistory.clear();
+      for (final entry in selected.entries) {
+        final key = entry.key;
+        try {
+          final current = await _workspace.loadProgress(key.$1, key.$2);
+          if (current == null || current.updatedAt != entry.value.updatedAt || current.lastPlayedAt == null) continue;
+          await _workspace.deleteHistory(key.$1, key.$2);
+          _removedHistory[key] = current.updatedAt;
+          done++;
+        } catch (error, stack) {
+          campusLog('[Anime] action=remove_history_item errorType=${error.runtimeType}\n$stack');
+        }
+      }
+      await _reloadHistory();
+    });
+    return (done: done, failed: selected.length - done);
+  }
+
+  Future<bool> restoreFollow(AnimeFollowRecord record) => _run('restore_follow', () async {
+    final id = record.subjectId;
+    if (record.status == AnimeFollowStatus.none || !_removedFollows.contains(id) ||
+        await _workspace.loadFollow(id) != null) {
+      throw StateError('追番记录已变更');
+    }
+    await _workspace.saveFollow(record);
+    if (!record.sameRevision(await _workspace.loadFollow(id))) throw StateError('未恢复原追番记录');
+    _removedFollows.remove(id);
+    await _reloadFollows();
+  });
+
+  Future<bool> restoreHistory(List<AnimeWatchProgress> rows) {
+    final restoring = List.of(rows);
+    return _run('restore_history', () async {
+      try {
+        for (final row in restoring) {
+          final key = (row.subjectId, row.episodeId);
+          if (_removedHistory[key] != row.updatedAt || await _workspace.loadProgress(key.$1, key.$2) != null) {
+            throw StateError('播放记录已变更');
+          }
+          await _workspace.saveProgress(row);
+          // 无痕与删除水位都会让保存被忽略，实际回读后才能提示已撤销。
+          final saved = await _workspace.loadProgress(key.$1, key.$2);
+          if (saved == null || saved.updatedAt != row.updatedAt || saved.lastPlayedAt != row.lastPlayedAt ||
+              saved.positionMs != row.positionMs) {
+            throw StateError('未恢复原播放记录');
+          }
+          _removedHistory.remove(key);
+        }
+      } finally {
+        await _reloadHistory();
+      }
+    });
+  }
 
   Future<List<AnimeFollowRecord>> listWatchingForTimeline() async {
     final generation = dataGeneration;
@@ -292,7 +668,8 @@ class AnimeService extends ChangeNotifier {
         // 回读持久化状态。清空全部数据另走 onCleared，退出页面也会撤下旧快照。
         if (_ports != null && const {
           'load', 'refresh_progress', 'save_follow', 'add_follow', 'rename_follow', 'delete_follow',
-          'delete_history', 'clear_history', 'settings', 'hydrate',
+          'delete_history', 'clear_history', 'settings', 'hydrate', 'group_follow', 'update_follows',
+          'remove_follows', 'restore_follow', 'remove_history', 'restore_history',
         }.contains(action)) {
           await _publishWidget();
         }
@@ -318,7 +695,16 @@ class AnimeService extends ChangeNotifier {
   });
 
   Future<void> _refreshRecent() async {
-    _recentHistory = List.unmodifiable(await _workspace.listContinueWatching(10));
+    final rows = await _workspace.listContinueWatching(AnimeShelf.pageSize);
+    _recentHistory = List.unmodifiable(rows.take(10));
+    final seen = <String>{};
+    _candidates = [
+      for (final row in rows)
+        if (row.lastPlayedAt != null && !row.playbackCompleted && row.positionMs >= 30000 && seen.add(row.subjectId))
+          row,
+    ];
+    await _refreshCandidateStatuses();
+    await _refreshHistoryShelves();
   }
 
   /// 占位元数据会参与排序、搜索和后续翻页。回填后按当前筛选重读已展开的页。
@@ -327,7 +713,10 @@ class AnimeService extends ChangeNotifier {
     if (subjectId != null) {
       bool placeholder(AnimeSubject? item) => item?.subjectId == subjectId && item?.displayTitle == subjectId;
       if (!follows.any((row) => placeholder(row.subject)) && !watching.any((row) => placeholder(row.subject)) &&
-          !history.any((row) => placeholder(row.subject)) && !recentHistory.any((row) => placeholder(row.subject))) {
+          !history.any((row) => placeholder(row.subject)) && !recentHistory.any((row) => placeholder(row.subject)) &&
+          !_candidates.any((row) => placeholder(row.subject)) &&
+          !_followShelves.values.any((shelf) => shelf.items.any((row) => placeholder(row.subject))) &&
+          !_historyShelves.values.any((shelf) => shelf.items.any((row) => placeholder(row.subject)))) {
         return Future.value(true);
       }
     }
@@ -366,6 +755,8 @@ class AnimeService extends ChangeNotifier {
       const AnimeFollowQuery(status: AnimeFollowStatus.watching, limit: 8),
     ));
     _stats = await _workspace.stats();
+    await _refreshFollowShelves();
+    await _refreshCandidateStatuses();
   }
 
   Future<List<AnimeFollowRecord>> _readFollows(int offset, int limit) =>
@@ -451,6 +842,7 @@ class AnimeService extends ChangeNotifier {
 
   Future<bool> deleteFollow(String subjectId) => _run('delete_follow', () async {
     await _workspace.deleteFollow(subjectId);
+    _removedFollows = {subjectId};
     _follows.replace((row) => row.subjectId == subjectId, null);
     await _refreshOverview();
   });
@@ -464,18 +856,31 @@ class AnimeService extends ChangeNotifier {
 
   Future<bool> deleteHistory(AnimeWatchProgress record) => _run('delete_history', () async {
     await _workspace.deleteHistory(record.subjectId, record.episodeId);
+    _removedHistory
+      ..clear()
+      ..[(record.subjectId, record.episodeId)] = record.updatedAt;
     _history.replace((row) => row.subjectId == record.subjectId && row.episodeId == record.episodeId, null);
     await _refreshRecent();
     _stats = await _workspace.stats();
   });
+
+  void _resetHistory() {
+    _history.resetSearch();
+    _removedHistory.clear();
+    _recentHistory = _candidates = const [];
+    _candidateStatuses = const {};
+    _hiddenEpisodes.clear();
+    for (final shelf in _historyShelves.values) {
+      shelf.reset();
+    }
+  }
 
   Future<bool> clearHistory() => _run('clear_history', () async {
     await _workspace.clearHistory();
     try {
       _stats = await _workspace.stats();
     } finally {
-      _history.resetSearch();
-      _recentHistory = const [];
+      _resetHistory();
     }
   });
 
@@ -516,6 +921,7 @@ class AnimeService extends ChangeNotifier {
   Future<bool> sortFollows(AnimeFollowSort sort) => _run('sort', () async {
     await _save((s) => s.copyWith(followSort: sort));
     await _follows.read(_readFollows);
+    await _refreshFollowShelves(keepPages: false);
   });
 
   Future<bool> toggleFollowLayout() => _run('layout', () {
@@ -545,9 +951,17 @@ class AnimeService extends ChangeNotifier {
     } finally {
       // 凭据或偏好清除失败时，本机库可能已清空。撤回旧数据和等待期间排队的检索，仍由 _run 报告失败。
       _follows.resetSearch();
-      _history.resetSearch();
-      _recentHistory = const [];
+      _resetHistory();
       _followStatus = null;
+      _removedFollows = const {};
+      _followFilter = kEmptyAnimeFollowFilter;
+      _followCounts = Map.unmodifiable(_emptyCounts());
+      _followGroups = const [];
+      _onlyDownloaded = false;
+      _discoverDensity = AnimePosterDensity.grid;
+      for (final shelf in _followShelves.values) {
+        shelf.reset();
+      }
       _watching = const [];
       _followRevision++;
       _stats = const AnimeWorkspaceStats();
@@ -572,6 +986,13 @@ class AnimeService extends ChangeNotifier {
     if (_closing != null) return;
     _dataGeneration++;
     cancelPreparation();
+    _onlyDownloaded = false;
+    _removedFollows = const {};
+    _removedHistory.clear();
+    _hiddenEpisodes.clear();
+    for (final shelf in [..._followShelves.values, ..._historyShelves.values]) {
+      shelf.dispose();
+    }
     _closing = _release();
     super.dispose();
   }
@@ -591,7 +1012,7 @@ class AnimeService extends ChangeNotifier {
 typedef _ReadPage<T> = Future<List<T>> Function(int offset, int limit);
 
 class _Page<T> {
-  static const size = 40;
+  static const size = AnimeShelf.pageSize;
   var _rows = <T>[];
   List<T> get items => UnmodifiableListView<T>(_rows);
   String keyword = '';
