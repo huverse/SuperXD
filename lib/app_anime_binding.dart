@@ -574,7 +574,11 @@ final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, Ani
       if (!workspace.allows(NetworkService.animeBrowse, userInitiated: userInitiated)) {
         throw const AnimeGatewayException(AnimeGatewayError.denied);
       }
-      final page = await client.fetchEpisodes(subjectId, offset: offset);
+      final page = await client.fetchEpisodes(
+        subjectId,
+        offset: offset,
+        allowed: userInitiated ? null : () => workspace.allows(NetworkService.animeBrowse, userInitiated: false),
+      );
       for (final row in page) {
         if (rows.containsKey(row.id)) throw const AnimeGatewayException(AnimeGatewayError.invalidResponse);
         rows[row.id] = row;

@@ -327,8 +327,133 @@ void main() {
       for (final host in ['127.0.0.1', 'localhost']) {
         await expectLater(kernel.send('GET', Uri.parse('http://$host:${server.port}/admin'), timeout: const Duration(seconds: 5), limit: 1024), throwsA(isA<CampusHttpPrivateAddress>()), reason: host);
       }
+      // 模拟一个通过目标预检的公网域名解析到回环，实际连接仍由 Socket 建立。
+      final outer = Zone.current;
+      var connected = false;
+      await IOOverrides.runZoned(() async {
+        await expectLater(kernel.send('GET', Uri.parse('http://catalog.example.test:${server.port}/admin'),
+            timeout: const Duration(seconds: 3), limit: 128), throwsA(isA<CampusHttpPrivateAddress>()));
+      }, socketStartConnect: (host, port, {sourceAddress, sourcePort = 0}) {
+        connected = true;
+        return outer.run(() => Socket.startConnect(InternetAddress.loopbackIPv4, port));
+      });
+      expect(connected, isTrue);
     }, _RealHttp());
     expect(served, 0);
+  });
+
+  test('只连公网：显式代理的回环跳点可用，复用连接和自动跳转仍拒绝内网目标', () async {
+    final proxy = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final seen = <String>[];
+    proxy.listen((request) async {
+      seen.add(request.uri.toString());
+      if (request.uri.path == '/redirect') {
+        await request.response.redirect(Uri.parse('http://10.0.0.1/admin'));
+      } else {
+        request.response.write('ok');
+        await request.response.close();
+      }
+    });
+    addTearDown(() => proxy.close(force: true));
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final kernel = CampusHttp.publicOnly('demo');
+      addTearDown(kernel.close);
+      Future<http.Response> get(String url) => kernel.send('GET', Uri.parse(url), timeout: const Duration(seconds: 3), limit: 128);
+      expect((await get('http://catalog.example.test/v0')).body, 'ok');
+      for (final target in [
+        '127.0.0.1', '192.168.1.1', '198.18.0.1', '[::1]', '[::ffff:10.1.2.3]', '[64:ff9b::7f00:1]',
+        '127.1', '127.0.0.1.', '0177.0.0.1', '0x7f.0.0.1', '2130706433', 'localhost', 'app.localhost.',
+        'printer.local', 'intranet.lan', 'vault.internal', 'nas',
+      ]) {
+        await expectLater(get('http://$target/admin'), throwsA(isA<CampusHttpPrivateAddress>()), reason: target);
+      }
+      await expectLater(get('https://192.168.1.1/admin'), throwsA(isA<CampusHttpPrivateAddress>()));
+      await expectLater(get('http://catalog.example.test/redirect'), throwsA(isA<CampusHttpPrivateAddress>()));
+      expect((await get('http://8.8.8.8/public')).body, 'ok');
+    }, _RealHttp(proxy.port));
+    expect(seen, ['http://catalog.example.test/v0', 'http://catalog.example.test/redirect', 'http://8.8.8.8/public']);
+  });
+
+  test('只连公网：经代理可跟随公开跳转，跨站不带凭据，禁用跳转和跳数上限仍生效', () async {
+    final proxy = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final seen = <(String, String?, String?, String?)>[];
+    proxy.listen((request) async {
+      seen.add((request.uri.path, request.headers.value('authorization'), request.headers.value('cookie'), request.headers.value('user-agent')));
+      switch (request.uri.path) {
+        case '/start':
+          await request.response.redirect(Uri.parse('/next'));
+        case '/next':
+          await request.response.redirect(Uri.parse('http://cdn.example.test/file'));
+        case '/loop':
+          await request.response.redirect(Uri.parse('/loop'));
+        default:
+          request.response.write('ok');
+          await request.response.close();
+      }
+    });
+    addTearDown(() => proxy.close(force: true));
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final kernel = CampusHttp.publicOnly('demo');
+      addTearDown(kernel.close);
+      Future<http.Response> get(String path, {bool follow = true}) =>
+          kernel.send('GET', Uri.parse('http://catalog.example.test/$path'), timeout: const Duration(seconds: 3), limit: 128,
+              followRedirects: follow, headers: const {'authorization': 'test', 'cookie': 'sample=1', 'user-agent': 'demo'});
+      expect((await get('start')).body, 'ok');
+      expect(seen, [('/start', 'test', 'sample=1', 'demo'), ('/next', 'test', 'sample=1', 'demo'), ('/file', null, null, 'demo')]);
+      seen.clear();
+      expect((await get('start', follow: false)).statusCode, 302);
+      expect(seen, hasLength(1));
+      seen.clear();
+      await expectLater(get('loop'), throwsA(isA<http.ClientException>()));
+      expect(seen, hasLength(6));
+    }, _RealHttp(proxy.port));
+  });
+
+  test('只连公网：显式代理收到 HTTPS 的 CONNECT，目标仍是公开域名', () async {
+    final proxy = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final requests = <String>[];
+    proxy.listen((socket) async {
+      await for (final line in ascii.decoder.bind(socket).transform(const LineSplitter())) {
+        requests.add(line);
+        // 在代理处结束隧道请求，全程不访问目标站。
+        socket.write('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+        await socket.close();
+        break;
+      }
+    });
+    addTearDown(proxy.close);
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final kernel = CampusHttp.publicOnly('demo');
+      addTearDown(kernel.close);
+      await expectLater(kernel.send('GET', Uri.parse('https://catalog.example.test/v0'),
+          timeout: const Duration(seconds: 3), limit: 128), throwsA(isA<http.ClientException>()));
+    }, _RealHttp(proxy.port));
+    expect(requests, ['CONNECT catalog.example.test:443 HTTP/1.1']);
+  });
+
+  test('只连公网：POST 只跟随 303，307 和 308 原样返回，不改成 GET 或重发正文', () async {
+    final proxy = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final requests = <(String, String, String)>[];
+    proxy.listen((request) async {
+      requests.add((request.method, request.uri.path, await utf8.decoder.bind(request).join()));
+      if (request.uri.path == '/next') {
+        request.response.write('ok');
+        await request.response.close();
+      } else {
+        await request.response.redirect(Uri.parse('/next'), status: int.parse(request.uri.pathSegments.single));
+      }
+    });
+    addTearDown(() => proxy.close(force: true));
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final kernel = CampusHttp.publicOnly('demo');
+      addTearDown(kernel.close);
+      for (final status in [307, 308, 303]) {
+        final response = await kernel.send('POST', Uri.parse('http://catalog.example.test/$status'),
+            timeout: const Duration(seconds: 3), limit: 128, body: 'payload');
+        expect(response.statusCode, status == 303 ? 200 : status);
+      }
+    }, _RealHttp(proxy.port));
+    expect(requests, [('POST', '/307', 'payload'), ('POST', '/308', 'payload'), ('POST', '/303', 'payload'), ('GET', '/next', '')]);
   });
 
   group('迁到内核后各模块的封装照旧映射', () {
@@ -426,4 +551,11 @@ class _Stalled extends http.BaseClient {
 }
 
 // 绕开测试框架装的假 HttpClient（它不真连），真的去连本机。
-class _RealHttp extends HttpOverrides {}
+class _RealHttp extends HttpOverrides {
+  _RealHttp([this.proxyPort]);
+  final int? proxyPort;
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) =>
+      super.createHttpClient(context)..findProxy = (_) => proxyPort == null ? 'DIRECT' : 'PROXY 127.0.0.1:$proxyPort';
+}

@@ -88,19 +88,34 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
       bool proceed() =>
           active() && gate() && (pageCurrent?.call() ?? true) && classQuietUntil(_now().toUtc(), classes) == null;
       if (!proceed() || prefs.wifiOnly && !await onWifi() || !proceed()) return;
-      final owner = await ownership.openResource(
-        () async => _CheckOwner(
-          await openAnimeWorkspace(support),
-          AnimeBangumiClient(
+      final owner = await ownership.openResource(() async {
+        final workspace = await openAnimeWorkspace(support);
+        try {
+          final settings = await workspace.loadSettings();
+          final bangumi = AnimeBangumiClient(
             client: client,
-            onBeforeRequest: () async =>
-                proceed() &&
-                (!prefs.wifiOnly || await onWifi()) &&
-                (await store.snapshot()).revision == old.revision &&
-                proceed(),
-          ),
-        ),
-      );
+            hostMode: settings.bangumiHostMode,
+            mirror: settings.bangumiMirror,
+            showNsfw: settings.showNsfw,
+            onBeforeRequest: () async {
+              if (!proceed() || prefs.wifiOnly && !await onWifi() ||
+                  (await store.snapshot()).revision != old.revision || !proceed()) {
+                return false;
+              }
+              // 维护与前台各持一个客户端。用户切回仅官方后，旧请求不得再向镜像回退。
+              final current = await workspace.loadSettings();
+              return current.bangumiHostMode == settings.bangumiHostMode &&
+                  current.bangumiMirror == settings.bangumiMirror &&
+                  current.showNsfw == settings.showNsfw &&
+                  proceed();
+            },
+          );
+          return _CheckOwner(workspace, bangumi);
+        } catch (_) {
+          await workspace.close();
+          rethrow;
+        }
+      });
       if (owner == null || !proceed()) return;
       _active = owner;
       final page = await owner.workspace.watchingBangumiPage(old.cursor, batchSize + 1);

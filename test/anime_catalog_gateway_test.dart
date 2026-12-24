@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -31,7 +32,371 @@ AnimeBangumiClient _client(
 Matcher _error(AnimeGatewayError code) =>
     throwsA(isA<AnimeCatalogFailure>().having((e) => e.code, '分类', code));
 
+const _edge = String.fromEnvironment('SUPERXD_ANIME_BANGUMI_MIRROR');
+final _edgeHost = _edge.isEmpty ? null : Uri.parse(_edge).host;
+
 void main() {
+  test('首选入口超时后快速切换，迟到的响应不影响下一次请求', () async {
+    final pending = Completer<http.Response>();
+    final hosts = <String>[];
+    final client = _client((req) {
+      hosts.add(req.url.host);
+      if (req.url.host == 'next.bgm.tv') return pending.future;
+      return _reply([
+        {'id': 1},
+      ]);
+    });
+    final result = await client.fetchTrending().timeout(
+      const Duration(seconds: 10),
+    );
+    expect(hosts, ['next.bgm.tv', 'api.bgm.tv']);
+    expect(result.single.id, 1);
+    pending.complete(
+      _reply([
+        {'id': 2},
+      ]),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect((await client.fetchTrending()).single.id, 1);
+    expect(hosts, hasLength(2));
+  });
+
+  test('趋势下一页允许自建镜像继续 p1，同一内置主机即便自填也不接收评论', () async {
+    final calls = <Uri>[];
+    final client = _client((req) {
+      calls.add(req.url);
+      if (req.url.host == 'proxy.example') return _reply([]);
+      return http.Response('', 503);
+    }, mirror: 'https://proxy.example/bgm');
+    final page = await client.fetchTrending(
+      offset: 24,
+      source: AnimeCatalogSource.next,
+    );
+    expect(page.source, AnimeCatalogSource.next);
+    expect(calls.map((u) => u.path), [
+      '/p1/trending/subjects',
+      '/bgm/p1/trending/subjects',
+    ]);
+    expect(calls.last.queryParameters['offset'], '24');
+    calls.clear();
+    client.configure(
+      hostMode: AnimeBangumiHostMode.apiFirst,
+      mirror: 'https://api.bgmapi.com/prefix',
+    );
+    await expectLater(
+      client.fetchEpisodeComments(3),
+      _error(AnimeGatewayError.http),
+    );
+    expect(calls.map((u) => u.host), ['next.bgm.tv', ?_edgeHost]);
+  });
+
+  test('两条官方路径都不可达后，内置镜像只承接公开 v0 与日历，跨接口粘性生效', () async {
+    final calls = <http.Request>[];
+    final client = _client((req) {
+      calls.add(req);
+      if (req.url.host == 'next.bgm.tv' || req.url.host == _edgeHost) {
+        throw TimeoutException('超时');
+      }
+      if (req.url.host == 'api.bgm.tv') return http.Response('', 502);
+      return _reply(switch (req.url.path) {
+        '/v0/search/subjects' => {
+          'total': 2,
+          'data': [
+            {'id': 1, 'air_weekday': 1},
+          ],
+        },
+        '/v0/subjects/1' || '/v0/characters/1' => {'id': 1},
+        _ => [],
+      });
+    }, token: 'sample');
+    final first = await client.fetchTrending(limit: 1);
+    expect(first.source, AnimeCatalogSource.mirror);
+    expect(calls.map((req) => req.url.host), [
+      'next.bgm.tv',
+      'api.bgm.tv',
+      ?_edgeHost,
+      'api.bgmapi.com',
+    ]);
+    final start = calls.length - 1;
+    await client.fetchTrending(
+      limit: 1,
+      offset: first.nextOffset,
+      source: first.source,
+    );
+    expect(calls.last.url.queryParameters['offset'], '1');
+    expect(
+      (await client.fetchCurrentCalendar()).source,
+      AnimeCatalogSource.mirror,
+    );
+    expect((await client.fetchByTag('合成')).source, AnimeCatalogSource.mirror);
+    expect(
+      (await client.fetchSeasonCalendar(2026, 1)).source,
+      AnimeCatalogSource.mirror,
+    );
+    expect(
+      (await client.searchSubjects(AnimeBangumiSearchQuery.parse('id:1')))
+          .source,
+      AnimeCatalogSource.mirror,
+    );
+    expect((await client.fetchSubjectDetail(1)).id, 1);
+    expect((await client.fetchCharacterDetail(1)).id, 1);
+    expect((await client.fetchEpisodes(1)).source, AnimeCatalogSource.mirror);
+    await client.fetchSubjectCharacters(1);
+    await client.fetchSubjectStaff(1);
+    await client.fetchRelationGraph(1);
+    expect(calls.skip(start).map((r) => r.url.path), [
+      '/v0/search/subjects',
+      '/v0/search/subjects',
+      '/calendar',
+      '/v0/search/subjects',
+      '/v0/search/subjects',
+      '/v0/search/subjects',
+      '/v0/subjects/1',
+      '/v0/characters/1',
+      '/v0/episodes',
+      '/v0/subjects/1/characters',
+      '/v0/subjects/1/persons',
+      '/v0/subjects/1/subjects',
+    ]);
+    for (final call in calls.skip(start)) {
+      expect(call.url.host, 'api.bgmapi.com');
+      expect(call.headers['authorization'], isNull);
+    }
+    await expectLater(
+      client.fetchEpisodeComments(1),
+      _error(AnimeGatewayError.timeout),
+    );
+    expect(calls.last.url.host, _edgeHost ?? 'next.bgm.tv');
+  });
+
+  test('自选镜像保留多级路径、端口和分页，评论独立选择 p1，粘性随配置清空', () async {
+    const prefix = 'https://proxy.example:8443/catalog/bgm';
+    expect(AnimeBangumiClient.validateMirror('  $prefix///  '), prefix);
+    final calls = <http.Request>[];
+    final client = _client(
+      (req) {
+        calls.add(req);
+        if (req.url.host != 'proxy.example') return http.Response('', 503);
+        return _reply(req.url.path.endsWith('/8') ? {'id': 8} : []);
+      },
+      mirror: '$prefix/',
+      token: 'sample',
+    );
+    await client.fetchByTag('春', offset: 12);
+    expect(
+      calls.last.url.toString(),
+      '$prefix/v0/search/subjects?limit=24&offset=12',
+    );
+    expect(calls.last.method, 'POST');
+    expect(jsonDecode(calls.last.body)['filter']['tag'], ['春']);
+    await client.fetchCurrentCalendar();
+    expect(calls.last.url.toString(), '$prefix/calendar');
+    expect((await client.fetchSubjectDetail(8)).id, 8);
+    expect((await client.fetchCharacterDetail(8)).id, 8);
+    await client.fetchSubjectComments(8);
+    await client.fetchCharacterComments(8);
+    await client.fetchEpisodeComments(8);
+    final mirrors = calls.where((r) => r.url.host == 'proxy.example');
+    expect(mirrors.map((r) => r.url.path), [
+      '/catalog/bgm/v0/search/subjects',
+      '/catalog/bgm/calendar',
+      '/catalog/bgm/p1/subjects/8',
+      '/catalog/bgm/p1/characters/8',
+      '/catalog/bgm/p1/subjects/8/comments',
+      '/catalog/bgm/p1/characters/8/comments',
+      '/catalog/bgm/p1/episodes/8/comments',
+    ]);
+    expect(mirrors.every((r) => r.headers['Authorization'] == null), isTrue);
+    expect(
+      calls.where((r) => r.url.host == 'next.bgm.tv').single.url.path,
+      '/p1/subjects/8/comments',
+    );
+    calls.clear();
+    client.configure(hostMode: AnimeBangumiHostMode.official, mirror: prefix);
+    await expectLater(client.fetchTrending(), _error(AnimeGatewayError.http));
+    await expectLater(
+      client.fetchSubjectDetail(8),
+      _error(AnimeGatewayError.http),
+    );
+    await expectLater(client.fetchByTag('春'), _error(AnimeGatewayError.http));
+    await expectLater(
+      client.fetchCharacterComments(8),
+      _error(AnimeGatewayError.http),
+    );
+    expect(calls.map((r) => r.url.host), [
+      'next.bgm.tv',
+      'api.bgm.tv',
+      'next.bgm.tv',
+      'api.bgm.tv',
+      'api.bgm.tv',
+      'next.bgm.tv',
+    ]);
+  });
+
+  test('仅官方不接受跳向镜像的重定向，公开详情仍可经官方 v0 返回', () async {
+    final calls = <Uri>[];
+    final client = _client(
+      (req) {
+        calls.add(req.url);
+        if (req.url.host == 'next.bgm.tv') {
+          return http.Response(
+            '',
+            302,
+            headers: {'location': 'https://proxy.example/p1/subjects/1'},
+          );
+        }
+        return _reply({'id': 1});
+      },
+      hostMode: AnimeBangumiHostMode.official,
+      mirror: 'https://proxy.example',
+    );
+    expect((await client.fetchSubjectDetail(1)).id, 1);
+    expect(calls.map((u) => u.toString()), [
+      'https://next.bgm.tv/p1/subjects/1',
+      'https://api.bgm.tv/v0/subjects/1',
+    ]);
+  });
+
+  test('公开镜像仅承接白名单协议，不跟随跳转去账号、评论或其他站点', () async {
+    for (final path in [
+      '/oauth/authorize',
+      '/v0/me',
+      '/p1/subjects/2/comments',
+      'https://other.example/',
+    ]) {
+      final calls = <Uri>[];
+      final client = _client((req) {
+        calls.add(req.url);
+        if (req.url.host == 'api.bgmapi.com') {
+          return http.Response('', 302, headers: {'location': path});
+        }
+        return http.Response('', 503);
+      }, token: 'sample');
+      await expectLater(
+        client.fetchEpisodes(2),
+        _error(AnimeGatewayError.http),
+      );
+      expect(calls.where((u) => !u.path.endsWith('/v0/episodes')), isEmpty);
+    }
+  });
+
+  test('条目和角色详情分别从官方 p1、v0 切换到兼容的公开路由，失败不写缓存', () async {
+    for (final character in [false, true]) {
+      var offline = true;
+      final hosts = <String>[];
+      final client = _client((req) {
+        hosts.add(req.url.host);
+        if (offline) throw http.ClientException('断开', req.url);
+        if (req.url.host != 'api.bgmapi.com') throw const SocketException('断开');
+        expect(req.url.path, character ? '/v0/characters/2' : '/v0/subjects/2');
+        return _reply({'id': 2});
+      });
+      Future<int> detail() async => character
+          ? (await client.fetchCharacterDetail(2)).id
+          : (await client.fetchSubjectDetail(2)).id;
+      await expectLater(detail(), _error(AnimeGatewayError.network));
+      final chain = ['next.bgm.tv', 'api.bgm.tv', ?_edgeHost, 'api.bgmapi.com'];
+      expect(hosts, chain);
+      hosts.clear();
+      offline = false;
+      expect(await detail(), 2);
+      expect(await detail(), 2);
+      expect(hosts, chain);
+    }
+  });
+
+  test('详情断网后备用站返回坏 JSON 或错番均拒收，下次可恢复且只缓存正确条目', () async {
+    final calls = <String>[];
+    var round = 0;
+    final client = _client((req) {
+      calls.add(req.url.host);
+      if (req.url.host == 'next.bgm.tv') {
+        round++;
+        throw http.ClientException('断开');
+      }
+      return switch (round) {
+        1 => throw http.ClientException('断开'),
+        2 => http.Response('<html>', 200),
+        3 => _reply({'id': 2}),
+        _ => _reply({'id': 1}),
+      };
+    });
+    await expectLater(
+      client.fetchSubjectDetail(1),
+      _error(AnimeGatewayError.network),
+    );
+    expect(calls, ['next.bgm.tv', 'api.bgm.tv', ?_edgeHost, 'api.bgmapi.com']);
+    calls.clear();
+    for (var i = 0; i < 2; i++) {
+      await expectLater(
+        client.fetchSubjectDetail(1),
+        _error(AnimeGatewayError.invalidResponse),
+      );
+    }
+    expect((await client.fetchSubjectDetail(1)).id, 1);
+    expect((await client.fetchSubjectDetail(1)).id, 1);
+    expect(calls, [
+      for (var i = 0; i < 3; i++) ...['next.bgm.tv', 'api.bgm.tv'],
+    ]);
+  });
+
+  test('仅有 v0 的接口冷启动也会切换，镜像失效后恢复官方，解析失败不轮询', () async {
+    for (final fetch in <Future<Object> Function(AnimeBangumiClient)>[
+      (c) => c.searchSubjects(AnimeBangumiSearchQuery.parse('春')),
+      (c) => c.fetchSeasonCalendar(2026, 1),
+      (c) => c.fetchEpisodes(2),
+      (c) => c.fetchSubjectStaff(2),
+      (c) => c.fetchSubjectCharacters(2),
+      (c) => c.fetchRelationGraph(2),
+    ]) {
+      final hosts = <String>[];
+      final client = _client((r) {
+        hosts.add(r.url.host);
+        if (hosts.length == 1) throw http.ClientException('断开');
+        if (hosts.length == 3) return http.Response('', 503);
+        if (hosts.length == 5) return http.Response('bad', 200);
+        return _reply([]);
+      });
+      await fetch(client);
+      await client.fetchByTag('夏');
+      await expectLater(
+        client.fetchByTag('冬'),
+        _error(AnimeGatewayError.invalidResponse),
+      );
+      expect(hosts, [
+        'api.bgm.tv',
+        _edgeHost ?? 'api.bgmapi.com',
+        _edgeHost ?? 'api.bgmapi.com',
+        'api.bgm.tv',
+        'api.bgm.tv',
+      ]);
+    }
+  });
+
+  test('编译期镜像位于公开兜底之前，沿用同一前缀与认证隔离', () async {
+    final calls = <http.Request>[];
+    final client = _client(
+      (r) {
+        calls.add(r);
+        return http.Response('', 503);
+      },
+      token: 'sample',
+      mirror: 'https://proxy.example/bgm',
+    );
+    await expectLater(client.fetchEpisodes(1), _error(AnimeGatewayError.http));
+    expect(calls.map((r) => r.url.toString().split('?').first), [
+      'https://api.bgm.tv/v0/episodes',
+      'https://proxy.example/bgm/v0/episodes',
+      if (_edge.isNotEmpty)
+        '${AnimeBangumiClient.validateMirror(_edge)}/v0/episodes',
+      'https://api.bgmapi.com/v0/episodes',
+    ]);
+    expect(
+      calls.skip(1).every((r) => r.headers['authorization'] == null),
+      isTrue,
+    );
+  });
+
   test('本机分级同时控制检索请求、热门和放送表，切换时刷新缓存且保留普通条目', () async {
     final seen = <Object?>[];
     const rows = [
@@ -294,7 +659,11 @@ void main() {
       'https://u@host.example',
       'http://bad.example',
       'https://x.example/?k=1',
-      'https://x.example/path',
+      'https://x.example/path#part',
+      'https://x.example/path?',
+      'https://user:pass@x.example/path',
+      'https://127.1/path',
+      'https://[fd00::1]/path',
     ]) {
       expect(
         () => AnimeBangumiClient.validateMirror(bad),
@@ -309,7 +678,7 @@ void main() {
       hosts.add(req.url.host);
       return http.Response(
         '',
-        req.url.host == 'api.bgm.tv' ? 403 : 429,
+        req.url.host == 'next.bgm.tv' ? 429 : 403,
         headers: {'retry-after': '23'},
       );
     }, hostMode: AnimeBangumiHostMode.apiFirst);
@@ -401,7 +770,11 @@ void main() {
         'limit' => null,
         _ => AnimeGatewayError.http,
       });
-      expect(calls, mode == 'limit' ? 1 : 2);
+      expect(calls, switch (mode) {
+        'limit' => 1,
+        'late' => 2,
+        _ => _edge.isEmpty ? 3 : 4, // 第二页的官方和所有镜像都返回 503。
+      });
       if (mode == 'late') late.complete(_reply(<Object>[]));
     }
   });
@@ -554,7 +927,7 @@ void main() {
 
   test('次层关联传输失败保留根的漫画和已取到的邻居，标记截断', () async {
     final client = _client((request) {
-      if (request.url.path == '/v0/subjects/3/subjects') {
+      if (request.url.path.endsWith('/v0/subjects/3/subjects')) {
         throw TimeoutException('超时');
       }
       return _reply([

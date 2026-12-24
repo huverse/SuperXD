@@ -38,6 +38,37 @@ class ToolboxImageButton extends StatelessWidget {
   );
 }
 
+/// 同组图片共用的会话内图床顺序。只记固定主机与失败次数，不保留图片地址或页面。
+final class ToolboxImageRoutes {
+  ToolboxImageRoutes(List<String> hosts)
+      : assert(hosts.isNotEmpty), _hosts = List.unmodifiable(hosts), _failures = List.filled(hosts.length, 0);
+
+  final List<String> _hosts;
+  final List<int> _failures;
+  int _preferred = 0;
+
+  String _next(Set<String> urls) {
+    if (_preferred == 0 || !_hosts.contains(Uri.tryParse(urls.first)?.host)) return urls.first;
+    for (var i = 0; i < _hosts.length; i++) {
+      final host = _hosts[(_preferred + i) % _hosts.length];
+      for (final url in urls) {
+        if (Uri.tryParse(url)?.host == host) return url;
+      }
+    }
+    return urls.first;
+  }
+
+  // HTTP 回复（包括单张图片缺失）说明可以连通。每家单独计次，只有当前首选失败才切换。
+  void _record(String host, {required bool reachable}) {
+    final index = _hosts.indexOf(host);
+    if (index == -1) return;
+    _failures[index] = reachable ? 0 : math.min(2, _failures[index] + 1);
+    if (index == _preferred && _failures[index] == 2) {
+      _preferred = (_preferred + 1) % _hosts.length;
+    }
+  }
+}
+
 // 百宝箱里的小网络图（学习通头像、课程封面）：经共用请求内核 CampusHttp 取字节（整次 timeout、响应上限 limit、开发者模式下的请求记录），
 // 逐跳检查公网地址、最多跳 5 次；按显示大小解码：铺满边长 side 个物理像素的方块（cover）时短边不小于 side，原图更小就按原图，不多占内存。
 // 以前直接用 Image.network：Flutter 自带的 HttpClient 没有超时与上限、不进请求记录，44dp 的头像也按原图解码（性能审查 P1-4、P2-8）。
@@ -51,6 +82,8 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
     this.url, {
     required this.module,
     this.fallbackUrl,
+    this.fallbackUrls = const [],
+    this.routes,
     int? side,
     int? targetWidth,
     int? targetHeight,
@@ -66,6 +99,9 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
   final String url;
   /// 同一封面的备选尺寸。沿用原访问策略与像素目标，磁盘缓存按实际下载的地址区分。
   final String? fallbackUrl;
+  /// 追加在 fallbackUrl 之后，作为图片缓存键的一部分，传入后不可修改。
+  final List<String> fallbackUrls;
+  final ToolboxImageRoutes? routes;
   // 请求记录里的模块名。
   final String module;
   final int side;
@@ -159,7 +195,7 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
     return _resolvedCacheRoot = Directory(path.join(temp.path, 'toolbox_images'));
   }
 
-  Future<File?> _diskSlot() async {
+  Future<File?> _diskSlot(String url) async {
     final root = await _resolveCacheRoot();
     if (root == null) return null;
     final dir = _moduleDirectory(root, module);
@@ -242,113 +278,131 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
   }
 
   @override
-  Future<ToolboxRemoteImage> obtainKey(ImageConfiguration configuration) => SynchronousFuture(this);
+  Future<ToolboxRemoteImage> obtainKey(ImageConfiguration configuration) {
+    _checkAccess();
+    return SynchronousFuture(this);
+  }
 
   @override
   ImageStreamCompleter loadImage(ToolboxRemoteImage key, ImageDecoderCallback decode) =>
-      MultiFrameImageStreamCompleter(codec: _loadCover(key, decode), scale: 1);
+      MultiFrameImageStreamCompleter(codec: key._loadCover(decode), scale: 1);
 
-  static Future<ui.Codec> _loadCover(ToolboxRemoteImage key, ImageDecoderCallback decode) async {
-    final epoch = _cacheEpochs.putIfAbsent(key.module, Object.new);
+  Future<ui.Codec> _loadCover(ImageDecoderCallback decode) async {
+    final epoch = _cacheEpochs.putIfAbsent(module, Object.new);
+    final candidates = {url, ?fallbackUrl, ...fallbackUrls}..remove('');
+    final slots = <String, File>{};
     try {
-      try {
-        return await _load(key, decode, epoch);
-      } catch (_) {
-        final other = key.fallbackUrl;
-        if (other == null || other.isEmpty || other == key.url || key.canRequest?.call() == false) rethrow;
-        return await _load(ToolboxRemoteImage(
-          other,
-          module: key.module,
-          targetWidth: key.targetWidth,
-          targetHeight: key.targetHeight,
-          publicOnly: key.publicOnly,
-          allowHttp: key.allowHttp,
-          canRequest: key.canRequest,
-          client: key.client,
-        ), decode, epoch);
+      if (candidates.isEmpty) throw const FormatException('缺少图片地址');
+      // 所有候选先查磁盘，重启后即使原图床仍不可达也能离线复用。
+      if (client == null || (_inFlutterTest && _resolvedCacheRoot != null)) {
+        for (final candidate in candidates) {
+          final cached = await _readCache(candidate, slots, decode);
+          if (cached != null) {
+            _checkAccess(cached);
+            return cached;
+          }
+        }
       }
-    } catch (_) {
-      // 备选尺寸成功时保留原缓存键，头图与封面仍可共用解码结果。
-      scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(key));
+      final elapsed = Stopwatch();
+      while (true) {
+        final before = candidates.length;
+        await ToolboxImageGate.wait();
+        try {
+          // 等到有并发名额才读共享顺序，同一屏排在后面的图可以跳过已连续失败的图床。
+          final (source, bytes) = await _pool.withResource(() => _fetchNext(candidates, elapsed));
+          _checkAccess();
+          final codec = await _decodeScaled(this, bytes, decode);
+          _checkAccess(codec);
+          if (slots[source] case final file?) unawaited(_writeDiskCache(module, epoch, file, bytes));
+          return codec;
+        } catch (_) {
+          if (candidates.length == before || candidates.isEmpty || canRequest?.call() == false || elapsed.elapsed >= timeout) {
+            rethrow;
+          }
+        }
+      }
+    } catch (error, stack) {
+      // 备选成功时保留原缓存键。常规外部图床错误已由 CampusHttp 记录状态与耗时。
+      scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(this));
+      if (_transportError(error) || error is FormatException) {
+        if (campusDiagnostics) campusLog('[ToolboxImage] action=load module=$module detail=${error.runtimeType}');
+      } else {
+        campusLog('[ToolboxImage] action=load module=$module errorType=${error.runtimeType}\n$stack');
+      }
       rethrow;
     }
   }
 
-  static Future<ui.Codec> _load(ToolboxRemoteImage key, ImageDecoderCallback decode, Object epoch) async {
-    final injected = key.client;
-    final transport = injected == null
-        ? transportFor(key.module, publicOnly: key.publicOnly || key.allowHttp)
-        : CampusHttp(key.module, client: injected());
+  Future<ui.Codec?> _readCache(String candidate, Map<String, File> slots, ImageDecoderCallback decode) async {
     try {
-      Uint8List? cachedBytes;
-      File? diskFile;
-      if (injected == null || (_inFlutterTest && _resolvedCacheRoot != null)) {
-        try {
-          diskFile = await key._diskSlot();
-          if (diskFile != null && await diskFile.exists()) {
-            final cached = await diskFile.readAsBytes();
-            if (cached.isNotEmpty) cachedBytes = cached;
-          }
-        } catch (error, stack) {
-          campusLog('[ToolboxImage] action=read_cache module=${key.module} errorType=${error.runtimeType}\n$stack');
-        }
+      final file = await _diskSlot(candidate);
+      if (file == null) return null;
+      slots[candidate] = file;
+      if (!await file.exists()) return null;
+      final cached = await file.readAsBytes();
+      if (cached.isEmpty) return null;
+      try {
+        return await _decodeScaled(this, cached, decode);
+      } catch (error) {
+        campusLog('[ToolboxImage] action=evict_corrupt_cache module=$module errorType=${error.runtimeType}');
+        await file.delete();
       }
-      if (cachedBytes != null) {
-        try {
-          return await _decodeScaled(key, cachedBytes, decode);
-        } catch (error) {
-          campusLog('[ToolboxImage] action=evict_corrupt_cache module=${key.module} errorType=${error.runtimeType}');
-          try {
-            if (diskFile != null && await diskFile.exists()) await diskFile.delete();
-          } catch (_) {}
-        }
-      }
-      // 播放优先（见 ToolboxImageGate）：视频在打开或卡住缓冲时先等一等，再排进同时取的上限里。
-      await ToolboxImageGate.wait();
-      final fetched = await _pool.withResource(() => _fetch(transport, key));
-      key._checkAccess();
-      final codec = await _decodeScaled(key, fetched, decode);
-      if (diskFile != null) unawaited(_writeDiskCache(key.module, epoch, diskFile, fetched));
-      return codec;
     } catch (error, stack) {
-      // 常规外部图床断连、超时、非 200 等已由 CampusHttp 记录状态与耗时，此处不再二次格式化堆栈写进错误日志。
-      final expectedNetwork = error is IOException ||
-          error is TimeoutException ||
-          error is http.ClientException ||
-          error is FormatException;
-      if (expectedNetwork) {
-        if (campusDiagnostics) {
-          campusLog('[ToolboxImage] action=load module=${key.module} detail=${error.runtimeType}');
+      campusLog('[ToolboxImage] action=read_cache module=$module errorType=${error.runtimeType}\n$stack');
+    }
+    return null;
+  }
+
+  void _checkAccess([ui.Codec? decoded]) {
+    if (canRequest?.call() == false) {
+      decoded?.dispose();
+      throw const FormatException('图片访问已撤回');
+    }
+  }
+
+  static bool _transportError(Object error) =>
+      error is IOException || error is TimeoutException || error is http.ClientException;
+
+  Future<(String, Uint8List)> _fetchNext(Set<String> remaining, Stopwatch elapsed) async {
+    final candidate = routes?._next(remaining) ?? remaining.first;
+    remaining.remove(candidate);
+    final target = toolboxPublicUrl(candidate, httpsOnly: !allowHttp);
+    final injected = client;
+    final transport = injected == null
+        ? transportFor(module, publicOnly: publicOnly || allowHttp)
+        : CampusHttp(module, client: injected());
+    // 只有会话内切换的图床共用传输预算。保留原单备选的独立时限。
+    final watch = routes == null ? Stopwatch() : elapsed;
+    final probe = watch.elapsed + const Duration(seconds: 3);
+    final deadline = routes != null && remaining.isNotEmpty && probe < timeout ? probe : timeout;
+    watch.start();
+    try {
+      var uri = target;
+      for (var hop = 0; hop < 5; hop++) {
+        _checkAccess();
+        final response = await transport.send('GET', uri, timeout: deadline - watch.elapsed, limit: limit, followRedirects: false);
+        if (response.isRedirect) {
+          final location = response.headers['location'];
+          if (location == null) throw const FormatException('缺少图片跳转地址');
+          uri = toolboxPublicUrl(uri.resolve(location).toString(), httpsOnly: !allowHttp);
+          continue;
         }
-      } else {
-        campusLog('[ToolboxImage] action=load module=${key.module} errorType=${error.runtimeType}\n$stack');
+        routes?._record(target.host, reachable: true);
+        if (response.statusCode != 200) throw FormatException('图片不可用：${response.statusCode}');
+        return (candidate, response.bodyBytes);
+      }
+      throw const FormatException('图片跳转过多');
+    } catch (error) {
+      if (routes != null && _transportError(error)) {
+        routes!._record(target.host, reachable: false);
+        // 同一张图换尺寸也连不上，直接试下一家图床。
+        remaining.removeWhere((next) => Uri.tryParse(next)?.host == target.host);
       }
       rethrow;
     } finally {
+      watch.stop();
       if (injected != null) transport.close();
     }
-  }
-
-  void _checkAccess() {
-    if (canRequest?.call() == false) throw const FormatException('图片访问已撤回');
-  }
-
-  static Future<Uint8List> _fetch(CampusHttp client, ToolboxRemoteImage key) async {
-    final watch = Stopwatch()..start();
-    var uri = toolboxPublicUrl(key.url, httpsOnly: !key.allowHttp);
-    for (var hop = 0; hop < 5; hop++) {
-      key._checkAccess();
-      final response = await client.send('GET', uri, timeout: timeout - watch.elapsed, limit: limit, followRedirects: false);
-      if (response.isRedirect) {
-        final location = response.headers['location'];
-        if (location == null) throw const FormatException('缺少图片跳转地址');
-        uri = toolboxPublicUrl(uri.resolve(location).toString(), httpsOnly: !key.allowHttp);
-        continue;
-      }
-      if (response.statusCode != 200) throw FormatException('图片不可用：${response.statusCode}');
-      return response.bodyBytes;
-    }
-    throw const FormatException('图片跳转过多');
   }
 
   @override
@@ -356,6 +410,8 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       other is ToolboxRemoteImage &&
       other.url == url &&
       other.fallbackUrl == fallbackUrl &&
+      listEquals(other.fallbackUrls, fallbackUrls) &&
+      other.routes == routes &&
       other.module == module &&
       other.publicOnly == publicOnly &&
       other.allowHttp == allowHttp &&
@@ -364,7 +420,9 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       other.targetHeight == targetHeight;
 
   @override
-  int get hashCode => Object.hash(url, fallbackUrl, module, targetWidth, targetHeight, publicOnly, allowHttp, canRequest);
+  int get hashCode => Object.hash(
+    url, fallbackUrl, Object.hashAll(fallbackUrls), routes, module, targetWidth, targetHeight, publicOnly, allowHttp, canRequest,
+  );
 }
 
 // [人工决策-2026-11-21 14:04:30] 播放优先（11-21 Codex 总交接第 7.5 节，用户说按最佳实践做）：电影院播放页在打开视频、卡住缓冲时 hold，

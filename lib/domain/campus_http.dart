@@ -92,15 +92,21 @@ final class _StreamBody {
 // - 每个请求按 campusRequestLog 记一条（开发者模式才记，只记路径）：读完的记状态与字节数，
 //   没读完的记 error=timeout、cancelled、too_large 或异常类型（收到响应头的照样带状态码）。
 // 一份 CampusHttp 对应一个模块（请求记录里的 module），底层 http.Client 可注入（测试用 MockClient），close 时关掉。
-// publicOnly 只连公网地址：替第三方给的地址发请求时用（电影院的本机代理取清单与密钥），连上之后、发出请求之前核对对方的真实地址，
-// 是本机、内网、链路本地这类（campusPublicPeer 为假，代理软件的 fake-ip 段放行）就断开并抛 CampusHttpPrivateAddress；按连上的地址认，域名解析成 127.0.0.1 也挡得住。
+// publicOnly 限定公网目标。直连用 campusPublicPeer 核对真实对端，域名解析成内网也断开。
+// 显式代理可以在本机或局域网，发起连接前检查目标主机，远端的 DNS 解析由代理负责。
 // traced 另按主机记新连接（11-24 电影院取证，用户选「先取证」）：超时时写清卡在哪一步（见 CampusHttpTimeout），
 // 分得出是复用了连接池里已经断掉的旧连接、新连接没建起来（含域名解析与 TLS），还是连上了对方不回。
 // keepIdle：连接池里的空闲连接留多久（不给用 dart:io 默认的 15 秒），只在没注入 client 时用；一串请求之间要停顿一会儿的模块（生活：挑档位再下单）给长一些，免得停顿后第一个请求又要重新握手。
 class CampusHttp {
-  CampusHttp(this.module, {http.Client? client, Duration? keepIdle}) : _client = client ?? (keepIdle == null ? http.Client() : IOClient(HttpClient()..idleTimeout = keepIdle)), _trace = null;
-  CampusHttp.publicOnly(this.module) : _client = IOClient(HttpClient()..connectionFactory = ((url, proxyHost, proxyPort) => _connect(url, proxyHost, proxyPort, publicOnly: true))), _trace = null;
-  CampusHttp._traced(this.module, _ConnectTrace trace) : _client = IOClient(HttpClient()..connectionFactory = ((url, proxyHost, proxyPort) => _connect(url, proxyHost, proxyPort, trace: trace))), _trace = trace;
+  CampusHttp(this.module, {http.Client? client, Duration? keepIdle})
+      : _client = client ?? (keepIdle == null ? http.Client() : IOClient(HttpClient()..idleTimeout = keepIdle)),
+        _trace = null, _publicOnly = false;
+  CampusHttp.publicOnly(this.module)
+      : _client = IOClient(HttpClient()..connectionFactory = ((url, proxyHost, proxyPort) => _connect(url, proxyHost, proxyPort, publicOnly: true))),
+        _trace = null, _publicOnly = true;
+  CampusHttp._traced(this.module, _ConnectTrace trace)
+      : _client = IOClient(HttpClient()..connectionFactory = ((url, proxyHost, proxyPort) => _connect(url, proxyHost, proxyPort, trace: trace))),
+        _trace = trace, _publicOnly = false;
   factory CampusHttp.traced(String module) => CampusHttp._traced(module, _ConnectTrace());
 
   static Future<ConnectionTask<Socket>> _connect(Uri url, String? proxyHost, int? proxyPort, {bool publicOnly = false, _ConnectTrace? trace}) async {
@@ -116,7 +122,8 @@ class CampusHttp {
     return ConnectionTask.fromSocket(
       task.socket.then((socket) {
         trace?.finish(url.host);
-        if (!publicOnly || campusPublicPeer(socket.remoteAddress)) return socket;
+        // _sendPublic 已检查本跳目标。使用显式代理时，这里的对端只是代理。
+        if (!publicOnly || proxyHost != null || campusPublicPeer(socket.remoteAddress)) return socket;
         socket.destroy();
         throw CampusHttpPrivateAddress(url.host);
       }, onError: (Object error, StackTrace stack) {
@@ -130,6 +137,38 @@ class CampusHttp {
   final String module;
   final http.Client _client;
   final _ConnectTrace? _trace;
+  final bool _publicOnly;
+
+  // 同一代理的连接可跨目标复用，后续请求和自动跳转都可能不进 _connect。
+  // 逐跳核对目标，沿用同一个超时与取消信号，不向其他来源转发凭据。
+  Future<http.StreamedResponse> _sendPublic(http.BaseRequest request, Completer<void> trigger) async {
+    final follow = request.followRedirects;
+    final limit = request.maxRedirects;
+    for (var hop = 0; ; hop++) {
+      final uri = request.url;
+      if (trigger.isCompleted) throw http.RequestAbortedException(uri);
+      if (!_publicTarget(uri.host)) throw CampusHttpPrivateAddress(uri.host);
+      request.followRedirects = false;
+      final response = await _client.send(request);
+      final location = response.headers['location'];
+      // IOClient 依请求方法判定 isRedirect，POST 只有 303 会进入下一跳。
+      if (!follow || !response.isRedirect || location == null) return response;
+      await response.stream.listen(null).cancel();
+      if (hop >= limit) throw http.ClientException('跳转次数过多', uri);
+      final next = uri.resolve(location);
+      if (next.userInfo.isNotEmpty || !const {'http', 'https'}.contains(next.scheme)) {
+        throw http.ClientException('跳转地址无效', uri);
+      }
+      final method = request.method == 'HEAD' ? 'HEAD' : 'GET';
+      final crossOrigin = uri.origin != next.origin;
+      final headers = Map.of(request.headers)..removeWhere((key, _) {
+        final name = key.toLowerCase();
+        return name == 'host' || name.startsWith('content-') ||
+            crossOrigin && !const {'user-agent', 'accept', 'accept-language', 'range'}.contains(name);
+      });
+      request = http.AbortableRequest(method, next, abortTrigger: trigger.future)..headers.addAll(headers);
+    }
+  }
 
   // 超时时卡在哪一步（见 CampusHttpTimeout）：before 是请求开始时这个主机的连接计数，status 是收到的响应状态码（没收到为空）。
   String _stage(_ConnectTrace trace, String host, ({int started, int finished}) before, int? status) {
@@ -305,7 +344,7 @@ class CampusHttp {
     int? status;
     var bytes = 0;
     Future<T> exchange() async {
-      final response = await _client.send(request);
+      final response = _publicOnly ? await _sendPublic(request, trigger) : await _client.send(request);
       if (trigger.isCompleted) {
         await response.stream.listen(null).cancel();
         throw http.RequestAbortedException(uri);
@@ -383,7 +422,7 @@ final class _AbortableStreamRequest extends http.BaseRequest with http.Abortable
 const _timeout = 'timeout';
 const _cancelled = 'cancelled';
 
-// 只连公网的 CampusHttp 连到了本机或内网地址（见 CampusHttp.publicOnly），没发出请求。
+// 只连公网的 CampusHttp 拒绝了目标或直连对端（见 CampusHttp.publicOnly），没发出请求。
 class CampusHttpPrivateAddress implements Exception {
   const CampusHttpPrivateAddress(this.host);
   final String host;
@@ -394,6 +433,20 @@ class CampusHttpPrivateAddress implements Exception {
 // 公网地址：IPv4 去掉本机、内网、链路本地、运营商级 NAT、基准测试段、组播与保留段；IPv6 认全球单播，映射 IPv4（::ffff:a.b.c.d）与
 // NAT64 合成的（64:ff9b::a.b.c.d，只有 IPv6 的移动网络连 IPv4 站点时连上的就是它）按里面的 IPv4 认，其余（链路本地、组播、未指定）都不算。
 bool campusPublicAddress(InternetAddress address) => _publicBytes(address.rawAddress);
+
+final _dnsLabel = RegExp(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$');
+final _dnsSuffix = RegExp(r'^[a-z]');
+
+bool _publicTarget(String host) {
+  if (host.endsWith('.')) host = host.substring(0, host.length - 1);
+  if (host.isEmpty || host.length > 253 || host.contains('%')) return false;
+  final address = InternetAddress.tryParse(host);
+  if (address != null) return (host.contains(':') || host == address.address) && campusPublicAddress(address);
+  // 排除无点主机、保留后缀和可被代理按数字地址解析的简写或混合进制。
+  final labels = host.split('.');
+  return labels.length > 1 && labels.every(_dnsLabel.hasMatch) && _dnsSuffix.hasMatch(labels.last) &&
+      !const {'localhost', 'local', 'internal', 'lan', 'localdomain', 'home', 'arpa', 'onion'}.contains(labels.last);
+}
 
 // 连接时认的对方地址（CampusHttp.publicOnly）：公网，或代理软件的 fake-ip 段。Clash、sing-box、Surge 的 TUN 模式默认把所有域名解析到
 // 198.18.0.0/15（IPv6 到 fc00::/8 里的一段），连上的是手机上的代理、再由它连出去；不放行的话开着这类代理的手机什么都取不到

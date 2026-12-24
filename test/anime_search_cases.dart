@@ -332,6 +332,125 @@ void animeSearchTests() {
       expect((await bridge.opened.future).path, '/show');
     });
 
+    test('搜索验证页交给手动验证，草稿诊断可识别且不借用已安装会话', () async {
+      final id = await enableRule(pageRule);
+      final draft = AnimeKazumiRule.fromJson(pageRule);
+      final cancel = Completer<void>().future;
+      final router = AnimeSourceRouter(onBeforeRequest: () => true);
+      addTearDown(router.close);
+      for (final status in [200, 403, 503]) {
+        respond = (_) => http.Response.bytes(
+          utf8.encode('<html><title>搜索验证</title><input placeholder="请输入验证码"></html>'),
+          status,
+        );
+        final hit = await router.retrySource(id, '查询', adapter.source(id));
+        expect(hit.status, AnimeSearchStatus.needVerify, reason: 'HTTP $status');
+        final diagnostic = await adapter.testSearch(draft, '草稿', cancel);
+        expect(diagnostic.captchaDetected, isTrue);
+        expect(diagnostic.trace.last.step, 'captcha');
+      }
+      final bridge = _InteractiveSource()..completed.complete(null);
+      await adapter.verifySource(id, bridge, cancel: cancel);
+      expect((await bridge.opened.future).queryParameters['q'], '查询');
+      respond = (_) => http.Response.bytes(utf8.encode('<a href="/show">验证码的秘密</a>'), 200);
+      final hit = await router.retrySource(id, '验证码', adapter.source(id));
+      expect(hit.status, AnimeSearchStatus.ok);
+      expect(hit.value!.items.single.name, '验证码的秘密');
+    });
+
+    test('503 验证页的异常等待头不阻断其他来源，也不让验证入口进入限流', () async {
+      final id = await enableRule(pageRule);
+      final router = AnimeSourceRouter(onBeforeRequest: () => true, now: () => now);
+      addTearDown(router.close);
+      respond = (_) => http.Response.bytes(utf8.encode('<title>搜索验证</title>'), 503,
+          headers: {'Retry-After': '9000000000000'});
+      final hits = await router.search<AnimeRuleSearchResult>('合成', {
+        id: adapter.source(id),
+        '正常': (_, _) async => const AnimeRuleSearchResult([], []),
+      }).toList();
+      expect(hits.map((hit) => hit.status), unorderedEquals([AnimeSearchStatus.needVerify, AnimeSearchStatus.ok]));
+      expect(hits.every((hit) => hit.retryAt == null), isTrue);
+    });
+
+    test('429 长冷却结束后仍可手动验证，保留时间到期即拒绝', () async {
+      final id = await enableRule(pageRule);
+      final router = AnimeSourceRouter(onBeforeRequest: () => true, now: () => now);
+      addTearDown(router.close);
+      respond = (_) => http.Response.bytes(utf8.encode('<title>搜索验证</title>'), 429,
+          headers: {'Retry-After': '7200'});
+      final hit = await router.retrySource(id, '查询', adapter.source(id));
+      expect(hit.status, AnimeSearchStatus.needVerify);
+      expect(hit.retryAt, now.add(const Duration(hours: 1)));
+      now = hit.retryAt!;
+      final bridge = _InteractiveSource()..completed.complete(null);
+      final cancel = Completer<void>().future;
+      await adapter.verifySource(id, bridge, cancel: cancel);
+      expect(bridge.opened.isCompleted, isTrue);
+      now = now.add(const Duration(minutes: 15));
+      await expectLater(adapter.verifySource(id, bridge, cancel: cancel), rejected(AnimeGatewayError.denied));
+    });
+
+    test('API 搜索配 XPath 选集，验证检测不依赖搜索结果格式或安装状态', () async {
+      final rule = {
+        ...pageRule,
+        'searchMode': 'api',
+        'chapterMode': 'xpath',
+        'searchApiConfig': {
+          'request': {'url': '$origin/api'},
+        },
+        'antiCrawlerConfig': {
+          'enabled': true,
+          'captchaDetectType': 2,
+          'captchaDetectValue': 'SITE_CHECK',
+        },
+      };
+      final id = await enableRule(rule);
+      final draft = AnimeKazumiRule.fromJson(rule);
+      final cancel = Completer<void>().future;
+      for (final status in [200, 503]) {
+        respond = (_) => http.Response('<div>SITE_CHECK</div>', status);
+        expect((await adapter.testSearch(draft, '草稿', cancel)).captchaDetected, isTrue);
+        await expectLater(
+          adapter.chapters(id, '$origin/show', cancel),
+          throwsA(isA<AnimeGatewayException>().having((e) => e.requiresVerification, '验证', isTrue)),
+        );
+      }
+      final bridge = _InteractiveSource()..completed.complete(null);
+      await adapter.verifySource(id, bridge, cancel: cancel);
+      expect((await bridge.opened.future).path, '/show');
+      respond = (_) => http.Response(
+        '<script>var SITE_CHECK = false;</script><section><a href="/play">EP1</a></section>',
+        200,
+      );
+      final chapters = await adapter.chapters(id, '$origin/show', cancel);
+      expect(chapters.roads.single.episodes.single.number, 1);
+    });
+
+    for (final body in ['<div>SITE_CHECK</div>', '<div>输入验证码</div>']) {
+      test('429 验证页保留重试时间与跨源冷却 $body', () async {
+        final id = await enableRule({
+          ...pageRule,
+          'antiCrawlerConfig': {
+            'enabled': true,
+            'captchaDetectType': 2,
+            'captchaDetectValue': 'SITE_CHECK',
+          },
+        });
+        final router = AnimeSourceRouter(onBeforeRequest: () => true, now: () => now);
+        addTearDown(router.close);
+        respond = (_) => http.Response.bytes(utf8.encode(body), 429, headers: {'Retry-After': '7'});
+        final hit = await router.retrySource(id, '查询', adapter.source(id));
+        expect(hit.status, AnimeSearchStatus.needVerify);
+        expect(hit.retryAt, now.add(const Duration(seconds: 7)));
+        final bridge = _InteractiveSource()..completed.complete(null);
+        await adapter.verifySource(id, bridge, cancel: Completer<void>().future);
+        expect((await bridge.opened.future).queryParameters['q'], '查询');
+        final other = await enableRule({...pageRule, 'name': '另一来源'});
+        await expectLater(search(other), rejected(AnimeGatewayError.rateLimited));
+        expect(sent, hasLength(1));
+      });
+    }
+
     test('草稿可联测搜索和分集，不安装规则，每步重新检查联网权限', () async {
       final draft = AnimeKazumiRule.fromJson(pageRule);
       final cancel = Completer<void>().future;
@@ -472,6 +591,37 @@ defineAnimeSource({
       expect((await bridge.opened.future).query, 'query=sample');
       expect((await search(sample)).items.single.name, 'catalog');
       expect(sent.last.headers['user-agent'], 'TestWebView');
+    });
+
+    test('签名脚本取得 429 验证页，由宿主保存入口并保留冷却', () async {
+      await enablePackage(
+        packAnimePlugin(
+          manifest: animeManifest(),
+          license: 'MIT',
+          script: '''
+defineAnimeSource({
+  search() {
+    return {type:'NeedHttp',plan:{method:'GET',uri:'$origin/list'},continuation:1};
+  }
+});
+''',
+        ),
+      );
+      final router = AnimeSourceRouter(onBeforeRequest: () => true, now: () => now);
+      addTearDown(router.close);
+      respond = (_) => http.Response.bytes(
+        utf8.encode('<title>搜索验证</title>'),
+        429,
+        headers: {'Retry-After': '11'},
+      );
+      final hit = await router.retrySource(sample, '查询', adapter.source(sample));
+      expect(hit.status, AnimeSearchStatus.needVerify);
+      expect(hit.retryAt, now.add(const Duration(seconds: 11)));
+      final bridge = _InteractiveSource()..completed.complete(null);
+      await adapter.verifySource(sample, bridge, cancel: Completer<void>().future);
+      expect((await bridge.opened.future).path, '/list');
+      await expectLater(search(sample), rejected(AnimeGatewayError.rateLimited));
+      expect(sent, hasLength(1));
     });
 
     test('签名脚本分集与解析共用内部标识，拒收坏分集和停用后的请求', () async {
@@ -616,6 +766,52 @@ defineAnimeSource({
       window.coolDown(Uri.parse(origin), const Duration(seconds: 10));
       await expectLater(search(id), rejected(AnimeGatewayError.rateLimited));
       expect(sent, hasLength(2));
+    });
+
+    test('分块 429 正文超过上限仍按响应头冷却，不向解析器交付截断内容', () async {
+      final gateway = AnimeGatewayHttp(
+        'Test',
+        client: MockClient.streaming((_, _) async => http.StreamedResponse(
+          Stream.fromIterable([utf8.encode('<div>captcha</div>'), Uint8List(100)]),
+          429,
+          headers: {'retry-after': '13'},
+        )),
+      );
+      addTearDown(gateway.close);
+      await expectLater(
+        gateway.send('GET', Uri.parse(origin), action: 'search', limit: 64),
+        throwsA(
+          isA<AnimeGatewayException>()
+              .having((e) => e.requiresVerification, '验证', isFalse)
+              .having((e) => e.code, '分类', AnimeGatewayError.rateLimited)
+              .having((e) => e.retryAfter, '等待', const Duration(seconds: 13)),
+        ),
+      );
+    });
+
+    test('429 等待分块验证页期间，同主机已经进入冷却', () async {
+      final id = await enableRule(pageRule);
+      final reading = Completer<void>();
+      final body = StreamController<List<int>>(onListen: reading.complete);
+      final delayed = AnimeExtensionSearch(
+        service: service,
+        window: window,
+        onBeforeRequest: () => true,
+        createClient: () => MockClient.streaming((_, _) async => http.StreamedResponse(
+          body.stream,
+          429,
+          headers: {'retry-after': '13'},
+        )),
+      );
+      addTearDown(delayed.close);
+      final result = expectLater(delayed.source(id)('合成', Completer<void>().future), rejected(AnimeGatewayError.rateLimited));
+      await reading.future.timeout(const Duration(seconds: 2));
+      try {
+        expect(() => window.reserve(null, Uri.parse(origin)), rejected(AnimeGatewayError.rateLimited));
+      } finally {
+        await body.close();
+        await result;
+      }
     });
 
     test('体检只接受已启用的签名来源，停用中断该源的在途请求', () async {

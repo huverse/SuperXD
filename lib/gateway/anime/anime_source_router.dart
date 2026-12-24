@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:superxd/domain/anime_kazumi_rule.dart'
-    show animeKazumiRuleLimit;
+    show AnimeRuleSearchResult, animeKazumiRuleLimit;
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_script_arbiter.dart';
@@ -320,7 +322,10 @@ final class AnimeSourceRouter {
           ]).timeout(sourceTimeout);
           if (ticket.cancelled) return AnimeSearchHit<T>._(id, cancelled);
           _failures.remove(id);
-          return AnimeSearchHit<T>._(id, AnimeSearchStatus.ok, value: result);
+          final status = result is AnimeRuleSearchResult && result.captchaDetected
+              ? AnimeSearchStatus.needVerify
+              : AnimeSearchStatus.ok;
+          return AnimeSearchHit<T>._(id, status, value: result);
         } catch (error) {
           if (ticket.cancelled) return AnimeSearchHit<T>._(id, cancelled);
           ticket.cancel();
@@ -351,8 +356,9 @@ final class AnimeSourceRouter {
           return AnimeSearchHit<T>._(
             id,
             status,
-            retryAt: status == AnimeSearchStatus.rateLimited && wait != null
-                ? _now().toUtc().add(wait)
+            retryAt: wait != null &&
+                    (status == AnimeSearchStatus.rateLimited || status == AnimeSearchStatus.needVerify)
+                ? _now().toUtc().add(wait > AnimeRequestWindow.maxCooldown ? AnimeRequestWindow.maxCooldown : wait)
                 : _failures[id]?.retryAt,
           );
         } finally {
@@ -526,7 +532,8 @@ final class AnimeSourceRouter {
       }
       // RTT 从实际发送至收到响应头，不计本机权限判定或正文耗时。
       timer.reset();
-      final prefix = StringBuffer();
+      // 收齐有界前缀再解码，避免 UTF-8 中文验证提示跨分块被拆开。
+      final prefix = BytesBuilder(copy: false);
       const prefixLimit = 32 << 10;
       try {
         await _http.sendStream(
@@ -547,36 +554,28 @@ final class AnimeSourceRouter {
               _window.coolDown(url, delay ?? const Duration(seconds: 30));
             }
             headers = head.headers;
-            final html =
-                animeHeader(
-                  headers,
-                  'content-type',
-                )?.toLowerCase().contains('text/html') ??
-                false;
-            return (status == 403 || status == 503 || status == 200 && html) &&
+            final type = animeHeader(headers, 'content-type')?.toLowerCase();
+            final html = type == null || type.contains('text/html');
+            return (status == 403 || status == 503 || status == 429 || status == 200 && html) &&
                     (head.contentLength ?? 0) <= 2 << 20
                 ? CampusHttpStreamDecision.accept
                 : CampusHttpStreamDecision.reject;
           },
           onChunk: (chunk) {
-            prefix.write(
-              String.fromCharCodes(
-                chunk,
-                0,
-                chunk.length.clamp(0, prefixLimit - prefix.length),
-              ),
-            );
+            final left = prefixLimit - prefix.length;
+            prefix.add(chunk.length <= left ? chunk : chunk.sublist(0, left));
             if (prefix.length == prefixLimit) throw const _EnoughPrefix();
           },
         );
       } on _EnoughPrefix {
         // 只识别验证页的有界前缀。
       }
+      final preview = utf8.decode(prefix.takeBytes(), allowMalformed: true);
       health = switch (status ?? 0) {
-        429 => AnimeRouteHealth.rateLimited,
         final code
-            when animeRequiresVerification(code, headers, prefix.toString()) =>
+            when animeRequiresVerification(code, headers, preview) =>
           AnimeRouteHealth.needVerify,
+        429 => AnimeRouteHealth.rateLimited,
         >= 200 && < 300 => AnimeRouteHealth.ok,
         _ => AnimeRouteHealth.unavailable,
       };

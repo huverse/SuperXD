@@ -208,6 +208,13 @@ void animeRouterTests() {
       expect((await r.retrySource('a', '合成', (_, _) async => 7)).value, 7);
     });
 
+    test('规则结果标记验证码时，路由交付待验证状态与诊断', () async {
+      const result = AnimeRuleSearchResult([], [], captchaDetected: true);
+      final hit = await router().retrySource('样本', '测试', (_, _) async => result);
+      expect(hit.status, AnimeSearchStatus.needVerify);
+      expect(hit.value, same(result));
+    });
+
     test('关闭收回全部在途和排队任务，关闭后不再启动请求', () async {
       final r = router(concurrency: 1);
       final started = Completer<void>();
@@ -297,6 +304,25 @@ void animeRouterTests() {
         AnimeRouteHealth.unavailable,
       ]);
       expect(report.fastest, isNull);
+    });
+
+    test('线路体检按 UTF-8 读取搜索验证页，429 仍保留冷却', () async {
+      for (final status in [200, 429]) {
+        final r = router(
+          serve: (_) async => http.Response.bytes(
+            utf8.encode('<html><title>搜索验证</title></html>'),
+            status,
+            headers: {'content-type': 'text/html'},
+          ),
+        );
+        final result = (await r.probeRoutes(manifest(1))).routes.single;
+        expect(result.health, AnimeRouteHealth.needVerify);
+        if (status == 429) {
+          final second = (await r.probeRoutes(manifest(1))).routes.single;
+          expect(second.health, AnimeRouteHealth.rateLimited);
+          expect(second.restricted, isTrue);
+        }
+      }
     });
 
     test('429 单独标记并传播主机冷却，冷却内没有额外请求', () async {
