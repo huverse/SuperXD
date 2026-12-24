@@ -498,7 +498,12 @@ defineAnimeSource({search(input, state) {
         429,
         headers: {'retry-after': '5'},
       );
-      await expectLater(readPage(), fails(AnimeScriptError.rateLimited));
+      Matcher limited(int seconds) => throwsA(
+        isA<AnimeScriptException>()
+            .having((e) => e.code, 'code', AnimeScriptError.rateLimited)
+            .having((e) => e.retryAfter, 'retryAfter', Duration(seconds: seconds)),
+      );
+      await expectLater(readPage(), limited(5));
       final other = _scriptPackage(
         _readPage,
         manifest: animeManifest(id: 'other'),
@@ -507,7 +512,7 @@ defineAnimeSource({search(input, state) {
       now = now.add(const Duration(seconds: 4));
       await expectLater(
         readPage(package: other),
-        fails(AnimeScriptError.rateLimited),
+        limited(1),
       );
       expect(requests, hasLength(1));
       now = now.add(const Duration(seconds: 1));

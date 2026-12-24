@@ -409,6 +409,16 @@ void animeRouterTests() {
   });
 
   group('动漫历史择优与自动切线', () {
+    test('同分保留手排，实测延迟较小者优先，故障置后，手动锁定仍优先', () {
+      final r = router();
+      const matches = {'c': 1.0, 'b': 1.0, 'a': 1.0};
+      const rtt = {'a': 250, 'b': 100, 'c': 400};
+      expect(r.rankSources(matches), ['c', 'b', 'a']);
+      expect(r.rankSources(matches, rttMs: rtt), ['b', 'a', 'c']);
+      expect(r.rankSources(matches, rttMs: rtt, unavailable: {'b'}), ['a', 'c', 'b']);
+      expect(r.rankSources(matches, lockedSourceId: 'b', unavailable: {'b'}).first, 'b');
+    });
+
     test('匹配度决定同历史顺序，手动锁定始终排第一', () {
       final r = router();
       expect(r.rankSources({'a': .3, 'b': .8}), ['b', 'a']);

@@ -189,7 +189,7 @@ final class AnimeExtensionSearch {
         AnimeScriptError.network => AnimeGatewayError.network,
         _ => AnimeGatewayError.invalidResponse,
       };
-      Error.throwWithStackTrace(AnimeGatewayException(code), stack);
+      Error.throwWithStackTrace(AnimeGatewayException(code, retryAfter: error.retryAfter), stack);
     } on AnimeGatewayException {
       rethrow;
     } catch (_, stack) {
@@ -307,9 +307,10 @@ final class AnimeExtensionSearch {
         headers: headers,
         bodyBytes: body == null ? null : utf8.encode(body),
       );
-    } on AnimeGatewayException catch (error) {
+    } on AnimeGatewayException catch (error, stack) {
       if (error.statusCode == 429) {
-        _window.coolDown(url, error.retryAfter ?? const Duration(seconds: 30));
+        final wait = _window.coolDown(url, error.retryAfter ?? const Duration(seconds: 30));
+        Error.throwWithStackTrace(AnimeGatewayException(error.code, statusCode: 429, retryAfter: wait), stack);
       }
       rethrow;
     } finally {

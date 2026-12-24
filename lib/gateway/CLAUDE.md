@@ -19,6 +19,7 @@
 - anime_media_gateway.dart 按授权代次签发回环租约，逐跳复核来源与签名清单权限。扩展变更时旧租约失效。anime_media_playlist.dart 按原顺序重写 HLS 引用。
 - anime_extension_service.dart 管 Kazumi 规则与签名扩展，官方验签经组合根注入，第三方仓库固定公钥。安装、启用和扩权分别确认，写入前在仓库锁内复核目标。
 - 签名仓库身份、目录和一笔待登记记录原子落盘，持锁登记 SQLite 列表。中断后查询或操作前先对账，见 anime_extensions_binding_test.dart。
+- 移除仓库时清理候选并撤权，保留已装包及其签名指纹与防回退水位至卸载。排序和置顶随安装数量受限。
 - anime_extension_search.dart 在搜索、选集与解析时复查来源授权，草稿测试独立于已安装规则。
 - anime_script_arbiter.dart 按计算步骤借用 QuickJS，教务优先，等待网络或 DOM 查询前归还。anime_source_router.dart 管并发搜索、失败冷却和线路体检，与脚本共用 AnimeRequestWindow。
 - 测速保留手动锁定。未签名规则只探测授权搜索站点的根路径，不携带查询词和自定义请求头。
