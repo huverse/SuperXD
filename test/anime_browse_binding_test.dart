@@ -138,7 +138,7 @@ void main() {
     expect(requests, hasLength(3));
   });
 
-  test('切到仅本机取消自动访问，保留用户主动发起的搜索', () async {
+  test('仅本机也保留前台推荐、搜索和时间表，切换时不取消在途浏览', () async {
     final auto = Completer<http.Response>();
     final manual = Completer<http.Response>();
     final launched = Completer<void>();
@@ -146,23 +146,18 @@ void main() {
       if (requests.length == 2) launched.complete();
       return request.url.host == 'next.bgm.tv' ? auto.future : manual.future;
     };
-    final cancelled = throwsA(isA<AnimeCatalogFailure>().having((e) => e.code, '错误分类', AnimeGatewayError.cancelled));
-    final automatic = expectLater(browse.discover(userInitiated: false), cancelled);
+    final automatic = browse.discover(userInitiated: false);
     final search = browse.searchSubjects('星球');
     await launched.future;
     policy.useLocal();
-    await automatic.timeout(const Duration(seconds: 2));
-    auto.complete(http.Response('', 503));
-    manual.complete(
-      _reply({
-        'data': [_show],
-      }),
-    );
+    expect(browse.autoBrowseAllowed, isTrue);
+    auto.complete(_reply([_show]));
+    manual.complete(_reply({'data': [_show]}));
+    expect((await automatic).items.single.bangumiId, 21);
     expect((await search).items.single.bangumiId, 21);
-    await expectLater(
-      browse.calendar(userInitiated: false),
-      throwsA(isA<AnimeCatalogFailure>().having((e) => e.code, '错误分类', AnimeGatewayError.denied)),
-    );
-    expect(requests, hasLength(2));
+    respond = (_) => _reply({'1': [_show]});
+    final calendar = await browse.calendar(userInitiated: false);
+    expect(calendar[1]!.single.bangumiId, 21);
+    expect(requests, hasLength(3));
   });
 }

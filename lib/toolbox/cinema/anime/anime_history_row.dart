@@ -19,7 +19,6 @@ class AnimeHistoryRow extends StatelessWidget {
   const AnimeHistoryRow({
     super.key,
     required this.progress,
-    required this.allowImages,
     required this.source,
     required this.opening,
     required this.selected,
@@ -32,7 +31,7 @@ class AnimeHistoryRow extends StatelessWidget {
   });
 
   final AnimeWatchProgress progress;
-  final bool allowImages, opening;
+  final bool opening;
   final String source;
   // null 表示普通模式，false 才是多选模式下的未选中。
   final bool? selected;
@@ -171,7 +170,7 @@ class AnimeHistoryRow extends StatelessWidget {
     final selecting = selected != null;
     final cover = Padding(
       padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium),
-      child: AnimeCollectionCover(subject: progress.subject, allowImages: allowImages, width: _cover),
+      child: AnimeCollectionCover(subject: progress.subject, width: _cover),
     );
     return CampusSwipeAction(
       label: '删除',

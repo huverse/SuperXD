@@ -17,6 +17,7 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_review.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_kazumi_shop.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_rule_test_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav_port.dart';
@@ -84,6 +85,7 @@ class _Workspace extends FakeAnimeWorkspace
 
   @override
   Future<void> dismissPendingRestoredRule(AnimePendingRule rule) async => restored.remove(rule);
+  final inspected = <(Uri, String?)>[];
   final fetched = <(String, String?)>[];
   final updated = <(String, String)>[];
   final toggled = <(List<String>, bool)>[];
@@ -155,6 +157,26 @@ class _Workspace extends FakeAnimeWorkspace
   Future<List<AnimePluginRepo>> listPluginRepos() async => repos;
 
   @override
+  Future<AnimeExtensionRepoPreview> inspectExtensionRepo(Uri url, {String? expectedFingerprint}) async {
+    inspected.add((url, expectedFingerprint));
+    return AnimeExtensionRepoPreview(
+      repo: AnimePluginRepo(
+        repoId: 'sample',
+        name: '示例仓库',
+        url: url,
+        trust: AnimeExtensionTrust.thirdPartyPinned,
+        pinnedPublicKey: _publicKey,
+        updatedAt: DateTime.utc(2026),
+        enabled: true,
+      ),
+      keyId: 'test-key',
+      fingerprint: _fingerprint.replaceAll(' ', '').toUpperCase(),
+      version: 1,
+      pluginCount: 2,
+    );
+  }
+
+  @override
   Future<void> fetchRepository(
     AnimePluginRepo repo, {
     String? keyId,
@@ -172,12 +194,30 @@ class _Workspace extends FakeAnimeWorkspace
   Future<List<AnimeExtensionOffer>> catalog(String repoId) async => [
     (
       id: 'alpha',
+      name: '合成星轨',
+      summary: '按线路查看分集',
+      changelog: '新增线路测速',
+      lang: 'zh-CN',
+      maxContentRating: 'teen',
+      iconUrl: null,
       version: offeredVersion,
       sha256: 'digest-$offeredVersion',
       compatible: true,
       url: Uri.https('cdn.example.test', '/alpha'),
     ),
-    (id: 'star', version: 1, sha256: 'digest', compatible: true, url: Uri.https('cdn.example.test', '/star')),
+    (
+      id: 'star',
+      name: '合成星河',
+      summary: '搜索动画与特别篇',
+      changelog: '',
+      lang: 'zh-CN',
+      maxContentRating: 'everyone',
+      iconUrl: null,
+      version: 1,
+      sha256: 'digest',
+      compatible: true,
+      url: Uri.https('cdn.example.test', '/star'),
+    ),
   ];
 
   @override
@@ -214,10 +254,24 @@ class _Workspace extends FakeAnimeWorkspace
     final rules = importKazumiRules(input);
     for (final rule in rules) {
       final id = items.values.where((entry) => entry.name == rule.name).firstOrNull?.id ?? rule.name;
-      items[id] = AnimeExtensionItem(id: id, name: rule.name, rule: rule, enabled: false);
+      items[id] = AnimeExtensionItem(id: id, name: rule.name, rule: rule, enabled: items[id]?.enabled ?? true);
     }
     return rules.map((r) => r.name).toList();
   }
+}
+
+class _Shop extends _Workspace implements AnimeKazumiShopPort {
+  @override
+  String get kazumiRepository => '';
+
+  @override
+  Future<List<AnimeKazumiOffer>> kazumiIndex(String repository, Future<void> cancel) async => [
+    (name: '合成星河', version: '1', author: '', antiCrawlerEnabled: false, useNativePlayer: true, lastUpdate: null),
+  ];
+
+  @override
+  Future<String> kazumiRule(String repository, String name, String version, Future<void> cancel) async =>
+      jsonEncode({'name': name, 'version': version});
 }
 
 // 只替换工作区的其余能力。授权、脱敏、读写及重启恢复走真实的双轨引擎。
@@ -259,14 +313,20 @@ class _DiskWorkspace extends FakeAnimeWorkspace implements AnimeExtensionsPort {
 }
 
 class _Scene {
-  _Scene(this.tester);
+  _Scene(this.tester, {_Workspace? workspace}) : workspace = workspace ?? _Workspace();
 
   final WidgetTester tester;
-  final workspace = _Workspace();
+  final _Workspace workspace;
   late final AnimeService service;
   String? pasted, copied;
 
-  Future<void> open({bool offline = false, Uri? center, double width = 360}) async {
+  Future<void> open({
+    bool offline = false,
+    Uri? center,
+    double width = 360,
+    String? incoming,
+    AnimeAddRepoLink? link,
+  }) async {
     final platform = tester.binding.defaultBinaryMessenger;
     platform.setMockMethodCallHandler(SystemChannels.platform, (call) async {
       if (call.method == 'Clipboard.getData') return {'text': pasted};
@@ -279,7 +339,11 @@ class _Scene {
       bindUi: center == null ? null : (_) => AnimeUiPorts(extensions: workspace, officialCenter: center),
     );
     addTearDown(service.dispose);
-    await animePump(tester, AnimeExtensionsPage(service: service), width: width);
+    await animePump(
+      tester,
+      AnimeExtensionsPage(service: service, initialKazumi: incoming, initialLink: link),
+      width: width,
+    );
     check();
   }
 
@@ -300,11 +364,10 @@ class _Scene {
   }
 
   Future<void> repo({String url = 'https://catalog.example.test/anime.json'}) async {
-    await tap('仓库');
+    if (find.text('添加仓库').evaluate().isEmpty) await tap('仓库');
     await tap('添加仓库');
-    for (final (i, text) in ['sample', url, 'test-key', _publicKey].indexed) {
-      await tester.enterText(find.byType(TextField).at(i), text);
-    }
+    expect(find.byType(TextField), findsOneWidget);
+    await tester.enterText(find.byType(TextField), url);
     await tap('核对指纹');
   }
 
@@ -324,7 +387,7 @@ void extensionsTests() {
       await scene.open(center: injected ? Uri.https('catalog.example.test', '/anime') : null, width: 320);
       expect(find.byType(CampusModuleBar), findsOneWidget);
       expect(find.byType(CampusIllustratedEmpty), findsOneWidget);
-      expect(find.text('浏览 SuperXD 插件中心'), injected ? findsOneWidget : findsNothing);
+      expect(find.text('SuperXD 插件中心'), injected ? findsOneWidget : findsNothing);
       expect(find.text('添加签名仓库'), findsOneWidget);
       await scene.tap('导入 Kazumi 规则');
       expect(find.text('新建规则'), findsOneWidget);
@@ -334,6 +397,68 @@ void extensionsTests() {
       expect(scene.workspace.fetched, isEmpty);
     });
   }
+
+  testWidgets('插件中心点一次即传入预设指纹、添加并展开目录', (tester) async {
+    final scene = _Scene(tester);
+    scene.workspace.items.clear();
+    final center = Uri.https('catalog.example.test', '/anime/catalog.json');
+    await scene.open(center: center, width: 320);
+    expect(scene.workspace.inspected, isEmpty);
+    await scene.tap('SuperXD 插件中心');
+    expect(scene.workspace.inspected, [(center, 'C97F8C8463F85B16F5D86CB8D7A22B1D6361DA253246F3D2E3176FE91E5ABA6E')]);
+    expect(scene.workspace.fetched, [('sample', 'test-key')]);
+    expect(find.text('收起目录'), findsOneWidget);
+    expect(find.text('合成星轨'), findsOneWidget);
+    expect(find.text('按线路查看分集'), findsOneWidget);
+    expect(find.textContaining('青少年'), findsOneWidget);
+    expect(find.textContaining('内容分级未标注'), findsNothing);
+    await scene.tap('更新说明');
+    expect(find.text('新增线路测速'), findsOneWidget);
+    await scene.tap('已安装');
+    await scene.tap('SuperXD 插件中心');
+    expect(scene.workspace.fetched, hasLength(1));
+    expect(find.text('收起目录'), findsOneWidget);
+  });
+
+  testWidgets('外部链接无法替换插件中心指纹，拒绝时不能提交', (tester) async {
+    final scene = _Scene(tester);
+    final center = Uri.https('catalog.example.test', '/anime/catalog.json');
+    await scene.open(
+      center: center,
+      link: AnimeAddRepoLink(url: center, fingerprint: 'A' * 64),
+    );
+    expect(find.textContaining('请核对指纹'), findsOneWidget);
+    expect(find.text('确认添加'), findsNothing);
+    expect(scene.workspace.inspected, isEmpty);
+    expect(scene.workspace.fetched, isEmpty);
+  });
+
+  testWidgets('空态可一键打开在线规则，安装返回自动更新本机列表', (tester) async {
+    final scene = _Scene(tester, workspace: _Shop());
+    scene.workspace.items.clear();
+    await scene.open(center: Uri.https('catalog.example.test', '/anime/catalog.json'), width: 320);
+    await scene.tap('Kazumi 在线规则');
+    expect(find.byType(AnimeKazumiShop), findsOneWidget);
+    await scene.tap('安装');
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('停用合成星河'), findsOneWidget);
+    await scene.tap('规则');
+    expect(find.text('Kazumi 在线规则'), findsOneWidget);
+    await scene.tap('检查全部更新', tooltip: true);
+    expect(find.byType(AnimeKazumiShop), findsOneWidget);
+  });
+
+  testWidgets('外部规则链接预览同名冲突，用户点击导入后才覆盖', (tester) async {
+    final scene = _Scene(tester);
+    const rule = AnimeKazumiRule(name: '星海拾光', baseUrl: 'https://new.example.test');
+    await scene.open(incoming: exportRuleForShare(rule).link);
+    expect(find.text('将覆盖本机同名规则'), findsOneWidget);
+    expect(scene.workspace.items['beta']?.rule?.baseUrl, _rule.baseUrl);
+    await scene.tap('导入规则');
+    expect(scene.workspace.items['beta']?.rule?.baseUrl, rule.baseUrl);
+    expect(find.text('导入规则'), findsNothing);
+  });
 
   testWidgets('从规则页核对恢复摘要，未确认不忽略，不自动安装或授权', (tester) async {
     final scene = _Scene(tester);
@@ -383,8 +508,7 @@ void extensionsTests() {
     scene.workspace.unavailable.add('second');
     final pending = scene.workspace.refreshing = Completer<void>();
     await scene.open();
-    await scene.tap('检查全部更新', tooltip: true);
-    await tester.tap(find.text('检查'));
+    await tester.tap(find.byTooltip('检查全部更新'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
     await tester.pump();
@@ -398,7 +522,7 @@ void extensionsTests() {
     expect(scene.workspace.refreshed, 1);
   });
 
-  testWidgets('全部启用列明番源，跳过未提供权限和撤回的番源', (tester) async {
+  testWidgets('全部启用立即生效，跳过未提供权限和撤回的番源', (tester) async {
     final scene = _Scene(tester);
     scene.workspace.items['unknown'] = const AnimeExtensionItem(
       id: 'unknown',
@@ -408,13 +532,7 @@ void extensionsTests() {
     );
     await scene.open();
     await scene.batch('全部启用');
-    expect(find.textContaining('合成星轨\n'), findsOneWidget);
-    expect(find.textContaining('星海拾光\n'), findsOneWidget);
-    expect(scene.workspace.toggled, isEmpty);
-    await scene.tap('取消');
-    expect(scene.workspace.toggled, isEmpty);
-    await scene.batch('全部启用');
-    await scene.tap('确认启用');
+    expect(find.text('确认启用'), findsNothing);
     expect(scene.workspace.toggled.single.$1, ['alpha', 'beta']);
   });
 
@@ -442,8 +560,6 @@ void extensionsTests() {
     await scene.tap('浏览目录');
     expect(find.text('审阅权限'), findsNothing);
     await scene.tap('替换待审版本');
-    expect(find.textContaining('替换旧的待审版本'), findsOneWidget);
-    await scene.tap('确认更新');
     expect(scene.workspace.updated, [('sample', 'alpha')]);
     expect(scene.workspace.approved, isNull);
   });
@@ -515,7 +631,7 @@ void extensionsTests() {
     expect(find.text('扩展管理'), findsOneWidget);
   });
 
-  testWidgets('来源菜单可置顶和调整顺序，刷新与移除仓库均先确认', (tester) async {
+  testWidgets('来源菜单可置顶和调整顺序，刷新直接执行，移除仓库需确认', (tester) async {
     final scene = _Scene(tester);
     scene.workspace.repos.add(
       AnimePluginRepo(
@@ -536,14 +652,15 @@ void extensionsTests() {
     await scene.tap('下移');
     expect(scene.workspace.ordered.single, ['beta', 'alpha', 'disabled']);
     await scene.tap('检查全部更新', tooltip: true);
-    expect(scene.workspace.refreshed, 0);
-    await scene.tap('检查');
+    expect(find.text('检查全部更新？'), findsNothing);
     expect(scene.workspace.refreshed, 1);
     expect(find.text('1 个可更新'), findsOneWidget);
     await scene.tap('仓库');
+    await scene.tap('刷新示例仓库', tooltip: true);
+    expect(scene.workspace.fetched, [('sample', null)]);
     await scene.tap('仓库管理', tooltip: true);
     await scene.tap('移除示例仓库');
-    expect(find.text('合成星轨'), findsOneWidget);
+    expect(find.text('合成星轨'), findsWidgets);
     expect(find.textContaining('番源会停用'), findsOneWidget);
     await scene.tap('取消');
     expect(scene.workspace.repos, hasLength(1));
@@ -559,7 +676,6 @@ void extensionsTests() {
     final scene = _Scene(tester);
     await scene.open();
     await scene.tap('规则');
-    await scene.tap('启用星海拾光', tooltip: true);
     final old = scene.workspace.items['beta']!;
     scene.workspace.items['beta'] = AnimeExtensionItem(
       id: old.id,
@@ -567,7 +683,7 @@ void extensionsTests() {
       enabled: false,
       rule: AnimeKazumiRule(name: old.name, baseUrl: 'https://new.example.test'),
     );
-    await scene.tap('确认启用');
+    await scene.tap('启用星海拾光', tooltip: true);
     expect(scene.workspace.toggled, isEmpty);
     expect(find.text('内容已变化，重新确认'), findsOneWidget);
     await scene.tap('管理星海拾光', tooltip: true);
@@ -584,17 +700,15 @@ void extensionsTests() {
     await scene.batch('批量管理');
     await scene.batch('全选');
     await scene.batch('批量启用');
-    await scene.tap('确认启用');
     expect(scene.workspace.toggled, isEmpty);
     expect(find.text('内容已变化，重新确认'), findsOneWidget);
   });
 
-  testWidgets('导入等待确认时出现同名来源，禁止静默覆盖', (tester) async {
+  testWidgets('打开规则页后出现同名来源，禁止静默覆盖', (tester) async {
     final scene = _Scene(tester);
     await scene.open();
     await scene.tap('规则');
     scene.pasted = '{"name":"春日"}';
-    await scene.tap('粘贴');
     const newRule = AnimeExtensionItem(
       id: 'spring',
       name: '春日',
@@ -602,7 +716,7 @@ void extensionsTests() {
       rule: AnimeKazumiRule(name: '春日'),
     );
     scene.workspace.items['spring'] = newRule;
-    await scene.tap('确认导入');
+    await scene.tap('粘贴');
     expect(scene.workspace.items['spring'], same(newRule));
     expect(find.text('同名规则已变化，请重新核对'), findsOneWidget);
   });
@@ -663,7 +777,7 @@ void extensionsTests() {
     });
   }
 
-  testWidgets('真实双轨引擎离线导入、授权启用、停用和重开回读', (tester) async {
+  testWidgets('真实双轨引擎离线导入即启用，停用后重开回读', (tester) async {
     final temp = Directory.systemTemp.createTempSync('anime-ui-engine-');
     addTearDown(() => temp.delete(recursive: true));
     var networkChecks = 0;
@@ -716,22 +830,14 @@ void extensionsTests() {
     await tester.tap(find.text('规则'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('粘贴'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('确认导入'));
-    await waitFor('启用星海拾光', tooltip: true);
+    await waitFor('停用星海拾光', tooltip: true);
     final imported = (await tester.runAsync(workspace.engine.installed))!.single;
-    expect(imported.enabled, isFalse);
+    expect(imported.enabled, isTrue);
     expect(imported.rule!.searchApiConfig.request.headers, {'accept': 'text/plain'});
     expect(imported.rule!.antiCrawlerConfig.captchaScript, isEmpty);
-    await tester.tap(find.byTooltip('启用星海拾光'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('确认启用'));
-    await waitFor('停用星海拾光', tooltip: true);
     final enabled = await tester.runAsync(() => workspace.engine.requireEnabled(imported.id));
     expect(enabled?.id, imported.id);
     await tester.tap(find.byTooltip('停用星海拾光'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('确认停用'));
     await waitFor('启用星海拾光', tooltip: true);
     await tester.pumpWidget(const SizedBox.shrink());
     await service.close();
@@ -767,7 +873,7 @@ void extensionsTests() {
     expect(scene.workspace.fetched, isEmpty);
     await scene.tap('取消');
     expect(scene.workspace.repos, isEmpty);
-    await scene.tap('核对指纹');
+    await scene.repo();
     await scene.tap('确认添加');
     expect(scene.workspace.fetched, [('sample', 'test-key')]);
     final repo = scene.workspace.repos.single;
@@ -796,7 +902,7 @@ void extensionsTests() {
     expect(scene.workspace.fetched, isEmpty);
   });
 
-  testWidgets('一键更新只处理已安装扩展，未安装项单独确认', (tester) async {
+  testWidgets('一键更新只处理已安装扩展，未安装项直接安装', (tester) async {
     final scene = _Scene(tester);
     scene.workspace.repos.add(
       AnimePluginRepo(
@@ -811,13 +917,11 @@ void extensionsTests() {
     await scene.tap('仓库');
     expect(scene.workspace.fetched, isEmpty);
     await scene.tap('全部更新');
-    await scene.tap('确认更新');
     expect(scene.workspace.updated, [('sample', 'alpha')]);
-    await scene.tap('更新已下载，新增权限需要确认');
+    await scene.tap('已更新');
     await scene.tap('浏览目录');
-    await scene.tap('下载待授权');
-    expect(find.textContaining('下载并验签后保存在本机，默认停用'), findsOneWidget);
-    await scene.tap('确认下载');
+    await scene.tap('安装');
+    expect(find.text('已安装并启用'), findsOneWidget);
     expect(scene.workspace.updated.last, ('sample', 'star'));
   });
 
@@ -848,7 +952,6 @@ void extensionsTests() {
     await scene.batch('全选');
     expect(find.text('已选 2 项'), findsOneWidget);
     await scene.batch('批量启用');
-    await scene.tap('确认启用');
     expect(scene.workspace.toggled.single.$1, ['alpha', 'beta']);
     expect(scene.workspace.toggled.single.$2, isTrue);
     expect(tester.getTopLeft(find.text('合成星轨')).dy, lessThan(tester.getTopLeft(find.text(_rule.name)).dy));
@@ -859,13 +962,12 @@ void extensionsTests() {
     expect(find.text('已选 0 项'), findsOneWidget);
     await scene.batch('全选');
     await scene.batch('批量停用');
-    await scene.tap('确认停用');
     expect(scene.workspace.toggled.last.$1, ['beta']);
     expect(scene.workspace.toggled.last.$2, isFalse);
     expect(scene.workspace.items['alpha']!.enabled, isTrue);
   });
 
-  testWidgets('逐源启用须确认权限，回滚与移除各自确认', (tester) async {
+  testWidgets('逐源启用直接生效，回滚与移除各自确认', (tester) async {
     final scene = _Scene(tester);
     await scene.open();
     await scene.tap('管理合成星轨', tooltip: true);
@@ -879,10 +981,6 @@ void extensionsTests() {
     await tester.enterText(find.byType(TextField), '合成星轨');
     await tester.pumpAndSettle();
     await scene.tap('启用合成星轨', tooltip: true);
-    await scene.tap('取消');
-    expect(scene.workspace.toggled, isEmpty);
-    await scene.tap('启用合成星轨', tooltip: true);
-    await scene.tap('确认启用');
     expect(scene.workspace.toggled.single.$1, ['alpha']);
     await scene.tap('管理合成星轨', tooltip: true);
     await scene.tap('卸载番源');
@@ -894,32 +992,36 @@ void extensionsTests() {
     final scene = _Scene(tester);
     await scene.open();
     await scene.tap('规则');
+    const headers = {
+      'Accept': 'text/plain',
+      'Origin': 'https://api.example.test',
+      'X-Requested-With': 'XMLHttpRequest',
+      'Referer': 'https://api.example.test/',
+      'apikey': 'sb_publishable_abcdefghijklmnopqrst',
+    };
     scene.pasted = jsonEncode({
       'name': '合成秋日',
       'searchApiConfig': {
         'request': {
-          'headers': {'Authorization': 'demo', 'Accept': 'text/plain'},
+          'headers': {'Authorization': 'demo', ...headers},
         },
       },
       'antiCrawlerConfig': {'captchaScript': 'unused'},
     });
     await scene.tap('粘贴');
-    await scene.tap('确认导入');
-    expect(scene.workspace.items['合成秋日']!.enabled, isFalse);
+    expect(scene.workspace.items['合成秋日']!.enabled, isTrue);
     await scene.tap('管理合成秋日', tooltip: true);
     await scene.tap('复制规则');
-    await scene.tap('复制链接');
     expect(scene.copied, startsWith('kazumi://'));
     final clean = importKazumiRules(scene.copied!).single;
-    expect(clean.searchApiConfig.request.headers, {'Accept': 'text/plain'});
+    expect(clean.searchApiConfig.request.headers, headers);
     expect(clean.antiCrawlerConfig.captchaScript, isEmpty);
     scene.pasted = scene.copied;
     await scene.tap('粘贴');
-    await scene.tap('覆盖导入');
-    expect(scene.workspace.items['合成秋日']!.rule!.searchApiConfig.request.headers, {'Accept': 'text/plain'});
+    expect(scene.workspace.items['合成秋日']!.rule!.searchApiConfig.request.headers, headers);
   });
 
-  testWidgets('Kazumi 无效输入不覆盖，已有规则可进入编辑并确认保存', (tester) async {
+  testWidgets('Kazumi 无效输入不覆盖，已有规则可进入编辑并直接保存', (tester) async {
     final scene = _Scene(tester);
     await scene.open();
     await scene.tap('规则');
@@ -930,7 +1032,6 @@ void extensionsTests() {
     await scene.tap('编辑规则');
     expect(find.text('编辑规则'), findsOneWidget);
     await scene.tap('保存规则', tooltip: true);
-    await scene.tap('覆盖保存');
     expect(find.text('扩展管理'), findsOneWidget);
   });
 
@@ -940,7 +1041,6 @@ void extensionsTests() {
     scene.pasted = jsonEncode(_rule.toJson());
     await scene.tap('粘贴');
     await scene.tap('复制规则', tooltip: true);
-    await scene.tap('复制链接');
     expect(importKazumiRules(scene.copied!).single.name, _rule.name);
     expect(find.text('规则已保存'), findsNothing);
   });

@@ -107,8 +107,7 @@ void main() {
     await expectLater(catalog.calendar(year: 2026), throwsFormatException);
   });
 
-  testWidgets('动漫海报按主动性、当前栏目、策略和页面生命周期实时核对授权', (tester) async {
-    late ToolboxRemoteImage manual;
+  testWidgets('前台海报不依赖后台自动联网，实时检查当前栏目、浏览授权和页面生命周期', (tester) async {
     late ToolboxRemoteImage automatic;
     Widget scope(bool active) => MaterialApp(
       home: AnimePosterScope(
@@ -118,28 +117,25 @@ void main() {
         child: Builder(builder: (context) {
           const url = 'https://poster.example.test/1';
           automatic = animePosterProvider(context, url: url, width: 40, height: 60);
-          manual = animePosterProvider(context, url: url, width: 40, height: 60, manual: true);
           return const SizedBox();
         }),
       ),
     );
     await tester.pumpWidget(scope(true));
     expect(automatic.publicOnly, isTrue);
-    expect(manual.publicOnly, isTrue);
     final auto = automatic.canRequest!;
-    final user = manual.canRequest!;
-    expect((auto(), user()), (true, true));
+    expect(auto(), isTrue);
     policy.denied.add(NetworkService.animeAuto);
-    expect((auto(), user()), (false, true));
+    expect(auto(), isTrue);
     policy.denied.add(NetworkService.animeBrowse);
-    expect((auto(), user()), (false, false));
+    expect(auto(), isFalse);
     policy.denied.clear();
     await tester.pumpWidget(scope(false));
-    expect((auto(), user()), (false, false));
+    expect(auto(), isFalse);
     await tester.pumpWidget(scope(true));
-    expect((auto(), user()), (true, true));
+    expect(auto(), isTrue);
     await tester.pumpWidget(const SizedBox());
-    expect((auto(), user()), (false, false));
+    expect(auto(), isFalse);
   });
 
   test('详情保留放送、标签、别名与大小图，只回填本机仍引用的占位条目', () async {

@@ -77,6 +77,10 @@ class _Transport implements NetworkPolicy {
         'plugins': [
           {
             'id': 'sample',
+            'name': '合成星河',
+            'summary': '合成目录摘要',
+            'changelog': '新增线路',
+            'iconUrl': '$_origin/icon.png',
             'version': version,
             'url': '$_origin/sample.sxdanime',
             'size': bytes.length,
@@ -137,6 +141,27 @@ void main() {
 
   Future<void> addRepo(AnimePluginRepo repo) =>
       binding.fetchRepository(repo, keyId: 'offline-test', adding: true, isCurrent: () => true);
+
+  test('扩展页提供插件中心，信任卡从验签预览直接登记，单次读取目录', () async {
+    final ports = bindAnimeGatewayUi(workspace);
+    expect(ports.officialCenter.toString(), 'https://huverse.github.io/superxd-plugins-hub/anime/catalog.json');
+    final repo = await transport.publish(await TestSigning.create(), 1);
+    final envelope = jsonDecode(utf8.decode(transport.files['/catalog']!)) as Map<String, Object?>;
+    envelope['signers'] = [
+      {'keyId': 'offline-test', 'publicKey': repo.pinnedPublicKey},
+    ];
+    transport.files['/catalog'] = utf8.encode(jsonEncode(envelope));
+    final port = ports.extensions!;
+    final preview = await port.inspectExtensionRepo(repo.url);
+    expect(preview.fingerprint, matches(RegExp(r'^[A-F0-9]{64}$')));
+    expect(await workspace.listPluginRepos(), isEmpty);
+    await port.fetchRepository(preview.repo, adding: true, keyId: preview.keyId, isCurrent: () => true);
+    final offer = (await port.catalog(repo.repoId)).single;
+    expect((offer.name, offer.summary, offer.changelog), ('合成星河', '合成目录摘要', '新增线路'));
+    expect(offer.iconUrl, Uri.parse('$_origin/icon.png'));
+    expect(transport.requests, [repo.url]);
+    expect((await workspace.listPluginRepos()).single.pinnedPublicKey, repo.pinnedPublicKey);
+  });
 
   test('移除仓库撤销已装来源和待审包，保留当前版与防回退水位，重新添加需再次授权', () async {
     final signing = await TestSigning.create();
@@ -257,25 +282,28 @@ void main() {
     await binding.pinSource(ids.last);
     await workspace.extensions.uninstall(ids.last);
     expect(await order(), ids.take(2));
-    expect((await binding.installedSources()).any((item) => item.enabled), isFalse);
+    expect((await binding.installedSources()).every((item) => item.enabled), isTrue);
     expect(jsonEncode(await AnimePluginStore(root).readRegistry()), isNot(contains(ids.last)));
   });
 
-  test('Kazumi 分享导入与同名覆盖复核授权，覆盖后必须重新启用', () async {
+  test('Kazumi 分享导入即启用，同名覆盖保留开关并撤销旧代次', () async {
     final initial = AnimeSourceExpectation.rules([_rule.name], []);
     final ids = await binding.importKazumi(exportRuleForShare(_rule).link, expected: initial);
     final item = await installed();
     expect(item.isKazumi, isTrue);
-    expect(item.enabled, isFalse);
+    expect(item.enabled, isTrue);
     expect(item.rule!.api, '10');
     final before = AnimeSourceExpectation.items([item]);
+    await workspace.extensions.requireEnabled(item.id);
+    expect(workspace.extensions.validWhileUnchanged(item.id)(), isTrue);
+    await binding.setEnabledAll(ids, false, expected: before);
     expect(workspace.extensions.validWhileUnchanged(item.id)(), isFalse);
-    await binding.setEnabledAll(ids, true, expected: before);
+    await expectLater(binding.uninstall(item.id, expected: before), changed);
+    await binding.setEnabledAll(ids, true, expected: AnimeSourceExpectation.items([await installed()]));
     expect((await installed()).canProbe, isTrue);
     expect((await workspace.extensions.requireEnabled(ids.single)).rule!.name, _rule.name);
     final grant = workspace.extensions.validWhileUnchanged(item.id);
     expect(grant(), isTrue);
-    await expectLater(binding.uninstall(item.id, expected: before), changed);
     final edit = jsonEncode({..._rule.toJson(), 'version': '2'});
     await expectLater(binding.importKazumi(edit, expected: initial), changed);
     final update = AnimeSourceExpectation.rules([_rule.name], await binding.installedSources());
@@ -283,7 +311,7 @@ void main() {
     expect(grant(), isFalse);
     final next = await installed();
     expect(next.rule!.version, '2');
-    expect(next.enabled, isFalse);
+    expect(next.enabled, isTrue);
     await expectLater(binding.setEnabledAll(ids, true, expected: before), changed);
     await binding.setEnabledAll(ids, true, expected: AnimeSourceExpectation.items([next]));
     await workspace.extensions.requireEnabled(item.id);
@@ -367,7 +395,7 @@ void main() {
     await binding.install('demo', first, expected: AnimeSourceExpectation.install(first.id, null));
     final item = await installed();
     expect(item.isKazumi, isFalse);
-    expect(item.enabled, isFalse);
+    expect(item.enabled, isTrue);
     expect(item.current!.sha256, first.sha256);
     expect(item.current!.network.single.origin.toString(), _origin);
     await binding.setEnabledAll([item.id], true, expected: AnimeSourceExpectation.items([item]));
@@ -404,6 +432,22 @@ void main() {
     expect(previous.canRollback, isFalse);
     await binding.uninstall(item.id, expected: AnimeSourceExpectation.items([previous]));
     expect(await workspace.extensions.installed(), isEmpty);
+  });
+
+  test('本机草稿复用可取消的解析线程，无需联网或安装规则', () async {
+    transport.denied.add(NetworkService.animeBrowse);
+    final parse = bindAnimeGatewayUi(workspace).runRuleSample!;
+    final input = (rule: _rule, body: '<a href="/show">合成剧集</a>', url: Uri.parse(_origin));
+    final stop = Completer<void>();
+    final result = await parse(
+      input,
+      (sample) => parseSearchResponse(sample.rule, sample.body, sample.url),
+      cancel: stop,
+      timeout: const Duration(seconds: 2),
+    );
+    expect(result.items.single.sourceRef, '$_origin/show');
+    expect(transport.requests, isEmpty);
+    expect(await binding.installedSources(), isEmpty);
   });
 
   test('规则草稿经真实请求和解析返回搜索与分集诊断，禁止浏览后不再发送', () async {
@@ -481,7 +525,7 @@ void main() {
     cancel.complete();
   });
 
-  test('XPath 搜索与 API 选集只授权合法的播放模板，拒绝动态主机、明文与私网', () {
+  test('XPath 搜索与 API 选集只授权合法的播放模板，拒绝动态主机和私网', () {
     const chapter = 'https://episode.example.test';
     const video = 'https://video.example.test';
     AnimeKazumiRule draft(String template) => AnimeKazumiRule(
@@ -499,13 +543,17 @@ void main() {
     );
     expect(animeRuleOrigins(rule), {_origin, chapter, video});
     expect(permissions, contains(video));
+    expect(
+      animeRuleOrigins(draft('http://video.example.test:8080/@episodeUrl')),
+      {_origin, chapter, 'http://video.example.test:8080'},
+    );
     for (final template in [
       'https://@episodeUrl.example.test/',
       'https://@video.example.test/',
       'https://127.0.0.1/@episodeUrl',
       'https://video.example.test:99999/@episodeUrl',
       'https://video.local/@episodeUrl',
-      'http://video.example.test/@episodeUrl',
+      'http://192.168.1.1/@episodeUrl',
       '$video/play/@unknown',
       '//video.example.test/@episodeUrl',
       '$video/play/%ZZ',

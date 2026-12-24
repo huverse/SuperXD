@@ -771,7 +771,6 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
 
   Widget _content(List<AnimeFollowRecord> rows, int? page) {
     final key = _contentKeys[page ?? _states.length];
-    final allowImages = service.ports.browse?.autoBrowseAllowed == true;
     final progress = <String, AnimeWatchProgress>{
       for (final row in animePlaybackHistory(service).reversed) row.subjectId: row,
       for (final row in service.recentHistory) row.subjectId: row,
@@ -787,7 +786,6 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
             row: row,
             service: service,
             progress: progress[row.subjectId],
-            allowImages: allowImages,
             selected: _selecting ? _selected.containsKey(row.subjectId) : null,
             onTap: () => _selecting ? _toggle(row) : _open(row),
             onLongPress: () => _selecting ? _toggle(row) : _startSelection(row),
@@ -830,7 +828,6 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
               row.subject ?? AnimeSubject(subjectId: row.subjectId, title: '未知番剧', updatedAt: row.updatedAt),
           ],
           statuses: {for (final row in rows) row.subjectId: row.status},
-          allowImages: allowImages,
           density: density,
           selection: _selecting ? _selected.keys.toSet() : null,
           onOpen: (subject) => _open(records[subject.subjectId]!),
@@ -1025,7 +1022,6 @@ class _FollowRow extends StatelessWidget {
     required this.service,
     required this.row,
     required this.progress,
-    required this.allowImages,
     required this.selected,
     required this.onTap,
     required this.onLongPress,
@@ -1034,7 +1030,6 @@ class _FollowRow extends StatelessWidget {
   final AnimeService service;
   final AnimeFollowRecord row;
   final AnimeWatchProgress? progress;
-  final bool allowImages;
   final bool? selected;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
@@ -1067,7 +1062,7 @@ class _FollowRow extends StatelessWidget {
         child: Row(
           spacing: CampusGap.medium,
           children: [
-            AnimeCollectionCover(subject: subject, width: 56, allowImages: allowImages),
+            AnimeCollectionCover(subject: subject, width: 56),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,

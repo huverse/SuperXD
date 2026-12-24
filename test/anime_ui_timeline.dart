@@ -503,14 +503,13 @@ void main() {
     expect(find.text('季度番剧'), findsOneWidget);
   });
 
-  testWidgets('仅本机不自动访问放送表，手动失败可重试且不冒充本机在看', (tester) async {
-    final workspace = _Browse()..autoBrowseAllowed = false;
+  testWidgets('前台打开放送表自动读取，网络失败可重试且不冒充本机在看', (tester) async {
+    final workspace = _Browse()..failure = const AnimeCatalogFailure(AnimeGatewayError.network);
     await _pump(tester, workspace);
-    expect(workspace.calendars, isEmpty);
+    expect(workspace.calendars, hasLength(1));
     expect(find.byType(AnimeAiringCard), findsNothing);
-    workspace.failure = const AnimeCatalogFailure(AnimeGatewayError.network);
-    await _tap(tester, find.text('加载'));
-    expect(workspace.manualCalendar, isTrue);
+    expect(find.text('加载'), findsNothing);
+    expect(workspace.manualCalendar, isFalse);
     expect(find.text('连不上番剧库'), findsOneWidget);
     workspace.failure = null;
     await _tap(tester, find.text('重试'));

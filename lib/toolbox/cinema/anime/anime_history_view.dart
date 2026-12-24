@@ -444,7 +444,6 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
     final enabled = !_busy;
     return AnimeHistoryRow(
       progress: row,
-      allowImages: service.ports.browse?.autoBrowseAllowed == true,
       source: _sourceLabel(row),
       opening: _opening == _key(row),
       selected: _selecting ? _selected.containsKey(_key(row)) : null,

@@ -259,6 +259,7 @@ mixin AnimeTrackingMerge implements AnimeTrackingPort {
             sourceId: before?.sourceId ?? '',
             roadKey: before?.roadKey ?? '',
             sourceDigest: before?.sourceDigest,
+            sourceRef: before?.sourceRef,
             nextEpisode: before?.nextEpisode,
             episodeNumber: before?.episodeNumber ?? row.episodeNumber,
             episodeTitle: before?.episodeTitle ?? (row.titleCn.isEmpty ? row.title : row.titleCn),

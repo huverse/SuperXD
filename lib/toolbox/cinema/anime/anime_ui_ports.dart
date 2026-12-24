@@ -34,6 +34,7 @@ final class AnimeUiPorts {
     this.extensions,
     this.officialCenter,
     this.ruleTest,
+    this.runRuleSample,
     this.downloads,
     this.tracking,
     this.webDav,
@@ -51,6 +52,7 @@ final class AnimeUiPorts {
   final AnimeExtensionsPort? extensions;
   final Uri? officialCenter;
   final AnimeRuleTestPort? ruleTest;
+  final AnimeRuleSampleRunner? runRuleSample;
   final AnimeDownloadsPort? downloads;
   final AnimeTrackingPort? tracking;
   final AnimeWebDavPort? webDav;

@@ -458,12 +458,27 @@ void main() {
     });
   }
 
-  testWidgets('禁止浏览时不自动加载，手动加载提示重试且没有传输', (tester) async {
+  testWidgets('关闭后台自动联网不影响前台推荐、时间表和详情', (tester) async {
+    await _withApp(tester, (app) async {
+      app.policy.block(NetworkService.animeAuto);
+      await app.show();
+      await tester.see(find.text('合成新番'));
+      expect(app.paths, contains('/p1/trending/subjects'));
+      await app.tab('时间表');
+      await tester.until(() => app.paths.contains('/p1/calendar'), '等待前台放送表');
+      await app.tab('推荐');
+      await tester.tapWhenReady(find.byKey(const ValueKey('bgm:42')));
+      await tester.see(find.text('合成简介'));
+      expect(app.paths, contains('/p1/subjects/42'));
+    });
+  });
+
+  testWidgets('禁止动漫浏览时不发请求且重试不会越权', (tester) async {
     await _withApp(tester, (app) async {
       app.policy.block(NetworkService.animeBrowse);
       await app.show();
-      await tester.tapWhenReady(find.text('加载'));
-      await tester.see(find.text('仅本机模式未联网'));
+      await tester.tapWhenReady(find.text('重试'));
+      await tester.see(find.text('联网设置已关闭动漫浏览'));
       expect(app.paths, isEmpty);
       expect(app.engines, isEmpty);
     });
@@ -558,7 +573,6 @@ void main() {
       await tester.tapWhenReady(find.byTooltip('设置'));
       await tester.tapWhenReady(find.text('隐私与高级'));
       await tester.tapWhenReady(find.text('清除全部动漫数据'));
-      await tester.tapWhenReady(find.text('继续'));
       await tester.tapWhenReady(find.text('确认清除'));
       await tester.see(find.text('已清除动漫数据'));
       expect(app.bindings, 2);

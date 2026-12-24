@@ -1,22 +1,34 @@
+import 'dart:async';
+
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/anime_plugin_models.dart';
 import 'package:superxd/domain/campus_crypto.dart';
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 
-final class AnimeRepoSubmission {
-  const AnimeRepoSubmission({required this.repo, required this.keyId});
+// [人工决策-2026-12-24 17:20:00] 所有插件中心入口共用固定指纹。系统链接不得改写内置的签名身份。
+const _centerFingerprint = 'C97F8C8463F85B16F5D86CB8D7A22B1D6361DA253246F3D2E3176FE91E5ABA6E';
 
-  final AnimePluginRepo repo;
-  final String keyId;
+Future<AnimeExtensionRepoPreview> inspectAnimeRepository(AnimeService service, AnimeAddRepoLink link) {
+  final center = link.url == service.ports.officialCenter;
+  if (center && link.fingerprint != null && link.fingerprint != _centerFingerprint) {
+    throw const FormatException('插件中心指纹不符');
+  }
+  return service.ports.extensions!.inspectExtensionRepo(
+    link.url,
+    expectedFingerprint: center ? _centerFingerprint : link.fingerprint,
+  );
 }
 
 /// 指纹取自解码后的 Ed25519 公钥字节，不能对编码文本取摘要。
@@ -27,11 +39,11 @@ String animeRepoFingerprint(String publicKey) {
   return [for (var i = 0; i < digest.length; i += 8) digest.substring(i, i + 8)].join(' ');
 }
 
-Future<AnimeRepoSubmission?> showAnimeAddRepoSheet(
+Future<AnimeExtensionRepoPreview?> showAnimeAddRepoSheet(
   BuildContext context,
   AnimeService service, {
   AnimeAddRepoLink? link,
-}) => service.pushSheet<AnimeRepoSubmission>(context, (_) => _AddRepoSheet(link));
+}) => service.pushSheet<AnimeExtensionRepoPreview>(context, (_) => _AddRepoSheet(service, link));
 
 /// 移除时引擎默认保留、停用并分离已安装版本。连带卸载需要用户单独选中。
 Future<bool?> confirmAnimeRepoRemoval(
@@ -94,8 +106,11 @@ Future<bool?> confirmAnimeRepoRemoval(
   );
 }
 
+// [人工决策-2026-12-24 17:20:00] 只收目录地址。验签预览读取签名者，深链可预填指纹，信任由用户单次授予。
 class _AddRepoSheet extends StatefulWidget {
-  const _AddRepoSheet(this.link);
+  const _AddRepoSheet(this.service, this.link);
+
+  final AnimeService service;
   final AnimeAddRepoLink? link;
 
   @override
@@ -103,159 +118,142 @@ class _AddRepoSheet extends StatefulWidget {
 }
 
 class _AddRepoSheetState extends State<_AddRepoSheet> {
-  static final _repoPattern = RegExp(r'^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$');
-  static final _keyPattern = RegExp(r'^[a-z0-9][a-z0-9._-]{0,31}$');
-  final _id = TextEditingController();
-  late final _url = TextEditingController(text: widget.link?.url.toString());
-  final _keyId = TextEditingController();
-  final _key = TextEditingController();
-  bool _thirdParty = true;
+  final _url = TextEditingController();
+  AnimeExtensionRepoPreview? _preview;
+  String? _error;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.link != null) unawaited(_inspect());
+  }
 
   @override
   void dispose() {
-    _id.dispose();
     _url.dispose();
-    _keyId.dispose();
-    _key.dispose();
     super.dispose();
   }
 
-  Future<void> _submit() async {
-    FocusScope.of(context).unfocus();
-    final id = _id.text.trim();
-    final keyId = _thirdParty ? _keyId.text.trim() : '';
-    final key = _thirdParty ? _key.text.trim() : null;
+  Future<void> _inspect() async {
+    if (_busy) return;
+    if (_preview != null) return;
     final raw = _url.text.trim();
-    if (id.length > 96 || !_repoPattern.hasMatch(id)) {
-      showCampusToast(context, '请核对仓库 ID');
+    final link =
+        widget.link ??
+        (raw.length > 2048
+            ? null
+            : parseAnimeAddRepoLink(
+                Uri(scheme: 'superxd-plugins', host: 'add-repo', queryParameters: {'module': 'anime', 'url': raw}),
+              ));
+    if (link == null) {
+      setState(() => _error = '请填写无查询参数的公网 HTTPS 目录地址');
       return;
     }
-    if (_thirdParty && !_keyPattern.hasMatch(keyId)) {
-      showCampusToast(context, '请核对密钥 ID');
-      return;
-    }
-    if (key != null && tryDecodeBase64UrlNoPad(key, length: 32) == null) {
-      showCampusToast(context, '请填写无填充的 Base64url 格式 Ed25519 公钥');
-      return;
-    }
-    final expected = widget.link?.fingerprint;
-    if (expected != null && (key == null || animeRepoFingerprint(key).replaceAll(' ', '').toUpperCase() != expected)) {
-      showCampusToast(context, '公钥指纹与链接不符');
-      return;
-    }
-
-    final AnimePluginRepo repo;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
     try {
-      // 拒绝 URI 规范化会抹去的空用户和反斜杠。目录只接受不含凭据、查询或片段的公开地址。
-      if (raw.length > 2048 || RegExp(r'[\x00-\x20\x7f\\]|^https://[^/?#]*@', caseSensitive: false).hasMatch(raw)) {
-        throw const FormatException();
-      }
-      repo = AnimePluginRepo(
-        repoId: id,
-        name: id,
-        url: Uri.parse(raw),
-        updatedAt: DateTime.now().toUtc(),
-        trust: key == null ? AnimeExtensionTrust.officialSigned : AnimeExtensionTrust.thirdPartyPinned,
-        pinnedPublicKey: key,
-        enabled: true,
-      );
-    } on FormatException {
-      showCampusToast(context, '请填写无查询参数的公网 HTTPS 目录地址');
-      return;
-    }
-
-    // 只交回用户刚刚核对的身份。取消后保留输入，可重新修改再核对。
-    final confirmed = await showCampusConfirm(
-      context,
-      title: key == null ? '使用官方签名？' : '信任第三方仓库？',
-      message: [
-        '仓库 $id',
-        repo.url.toString(),
-        if (key == null)
-          '将使用内置公钥验证目录签名。'
-        else ...[
-          '密钥 ID  $keyId',
-          'Ed25519 公钥指纹（SHA-256）',
-          animeRepoFingerprint(key),
-          '请通过独立渠道核对指纹。添加后将固定此公钥。',
-        ],
-      ].join('\n'),
-      action: '确认添加',
-    );
-    if (confirmed && mounted && ModalRoute.isCurrentOf(context) == true) {
-      Navigator.pop(context, AnimeRepoSubmission(repo: repo, keyId: keyId));
+      final preview = await inspectAnimeRepository(widget.service, link);
+      if (!mounted) return;
+      _preview = preview;
+    } catch (error, stack) {
+      campusLog('[AnimeExtensions] action=inspect errorType=${error.runtimeType}\n$stack');
+      _error = link.fingerprint == null ? '读取失败，请核对地址、签名和网络' : '读取失败，请核对指纹、签名和网络';
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
-  Widget _field(TextEditingController controller, String label, {String? hint, bool last = false}) => Padding(
-    padding: EdgeInsets.only(top: campusFieldGap(context)),
-    child: TextField(
-      controller: controller,
-      readOnly: controller == _url && widget.link != null,
-      textDirection: TextDirection.ltr,
-      autocorrect: false,
-      enableSuggestions: false,
-      keyboardType: controller == _url ? TextInputType.url : TextInputType.text,
-      textInputAction: last ? TextInputAction.done : TextInputAction.next,
-      decoration: InputDecoration(labelText: label, hintText: hint),
-    ),
-  );
-
   @override
-  Widget build(BuildContext context) => CampusSheetPanel(
-    initialMaxFraction: .78,
-    child: AnimeContent(
-      width: AnimeWidth.form,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.tight, CampusGap.small, CampusGap.small),
-            child: Row(
-              children: [
-                Expanded(child: Text('添加签名仓库', style: Theme.of(context).textTheme.titleLarge)),
-                IconButton(
-                  tooltip: '关闭',
-                  onPressed: () => Navigator.maybePop(context),
-                  icon: const CampusIcon(CampusIcons.close),
-                ),
-              ],
-            ),
-          ),
-          Flexible(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+  Widget build(BuildContext context) {
+    final link = widget.link;
+    final preview = _preview;
+    final text = Theme.of(context).textTheme;
+    return CampusSheetPanel(
+      initialMaxFraction: .78,
+      child: AnimeContent(
+        width: AnimeWidth.form,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(CampusGap.large),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: CampusGap.medium,
+            children: [
+              Row(
                 children: [
-                  if (widget.link?.fingerprint case final fingerprint?)
-                    Text('链接中的 SHA-256 指纹\n$fingerprint')
-                  else
-                    CampusSegmented<bool>(
-                      values: const [true, false],
-                      label: (thirdParty) => thirdParty ? '第三方' : '官方',
-                      selected: _thirdParty,
-                      onSelected: (thirdParty) => setState(() => _thirdParty = thirdParty),
-                    ),
-                  _field(_id, '仓库 ID'),
-                  _field(_url, '目录 URL', hint: 'https://', last: !_thirdParty),
-                  if (_thirdParty) ...[
-                    _field(_keyId, '密钥 ID'),
-                    _field(_key, 'Ed25519 公钥', hint: 'Base64url 无填充', last: true),
-                  ],
-                  const SizedBox(height: CampusGap.large),
-                  FilledButton.icon(
-                    onPressed: _submit,
-                    icon: const CampusIcon(CampusIcons.privacy),
-                    label: Text(_thirdParty ? '核对指纹' : '核对仓库'),
+                  Expanded(child: Text('添加签名仓库', style: text.titleLarge)),
+                  IconButton(
+                    tooltip: '关闭',
+                    onPressed: () => Navigator.maybePop(context),
+                    icon: const CampusIcon(CampusIcons.close),
                   ),
                 ],
               ),
-            ),
+              if (link != null) ...[
+                Text(link.url.toString(), textDirection: TextDirection.ltr),
+                if (link.fingerprint case final fingerprint?)
+                  Text('链接中的 SHA-256 指纹\n$fingerprint', textDirection: TextDirection.ltr),
+              ] else
+                Padding(
+                  padding: EdgeInsets.only(top: campusFieldGap(context)),
+                  child: TextField(
+                    controller: _url,
+                    enabled: !_busy,
+                    textDirection: TextDirection.ltr,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    keyboardType: TextInputType.url,
+                    textInputAction: TextInputAction.done,
+                    decoration: const InputDecoration(labelText: '目录 URL', hintText: 'https://'),
+                    onChanged: (_) => setState(() {
+                      _preview = null;
+                      _error = null;
+                    }),
+                    onSubmitted: (_) => _inspect(),
+                  ),
+                ),
+              if (_error case final error?) Text(error),
+              if (preview == null)
+                FilledButton.icon(
+                  onPressed: _busy
+                      ? null
+                      : () {
+                          FocusScope.of(context).unfocus();
+                          unawaited(_inspect());
+                        },
+                  icon: _busy
+                      ? const CampusProgressRing(size: 20, child: SizedBox.shrink())
+                      : const CampusIcon(CampusIcons.privacy),
+                  label: Text(_busy ? '正在验签' : '核对指纹'),
+                )
+              else ...[
+                Text(preview.repo.name, style: text.titleMedium),
+                DotSeparatedText('目录 v${preview.version} · ${preview.pluginCount} 个扩展'),
+                if (preview.repo.pinnedPublicKey case final key?) ...[
+                  if (link?.fingerprint == null)
+                    Text('SHA-256 公钥指纹\n${animeRepoFingerprint(key)}')
+                  else
+                    const Text('公钥指纹与链接一致'),
+                  const Text('请通过独立渠道核对指纹，添加后固定此公钥。'),
+                ] else
+                  const Text('已通过内置公钥验签'),
+                FilledButton.icon(
+                  onPressed: () => Navigator.pop(context, preview),
+                  icon: const CampusIcon(CampusIcons.check),
+                  label: const Text('确认添加'),
+                ),
+              ],
+              TextButton.icon(
+                onPressed: () => Navigator.maybePop(context),
+                icon: const CampusIcon(CampusIcons.close),
+                label: const Text('取消'),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
-    ),
-  );
+    );
+  }
 }

@@ -48,6 +48,39 @@ void main() {
     return workspace;
   }
 
+  test('本机内容分级立即生效，和规则仓库、广告过滤均保留在设备内', () async {
+    const repository = 'https://rules.example.org/anime/';
+    Future<AnimeGatewayWorkspace> connect() => openAnimeGatewayWorkspace(
+      root, network: const OnlineNetworkPolicy(), trackerVault: tracker,
+      syncCredentialVault: credentials, syncKeyVault: keys,
+      createClient: () => MockClient((request) async {
+        expect(request.url.path, '/p1/calendar');
+        return http.Response('{"1":[{"id":7,"type":2,"name":"demo","nsfw":true}]}', 200);
+      }),
+    );
+    final workspace = await connect();
+    addTearDown(workspace.close);
+    final browse = bindAnimeGatewayUi(workspace).browse!;
+    expect((await browse.calendar())[1], isEmpty);
+    await workspace.updateSettings((s) => s.copyWith(
+      showNsfw: true, filterHlsAds: true, kazumiRepository: repository,
+    ));
+    expect((await browse.calendar())[1]!.single.bangumiId, 7);
+    final snapshot = (await workspace.readSyncState()).snapshot.toJson().toString();
+    for (final value in ['showNsfw', 'filterHlsAds', 'kazumiRepository', 'rules.example.org']) {
+      expect(snapshot, isNot(contains(value)));
+    }
+    await workspace.close();
+    final next = await connect();
+    addTearDown(next.close);
+    final settings = next.currentSettings;
+    expect((settings.showNsfw, settings.filterHlsAds, settings.kazumiRepository), (true, true, repository));
+    final after = bindAnimeGatewayUi(next).browse!;
+    expect((await after.calendar())[1]!.single.bangumiId, 7);
+    await next.updateSettings((s) => s.copyWith(showNsfw: false));
+    expect((await after.calendar())[1], isEmpty);
+  });
+
   test('公共目录镜像按设备保存，切模式失效旧缓存，官方路径不受镜像影响', () async {
     final hosts = <String>[];
     http.Client client() => MockClient((request) async {

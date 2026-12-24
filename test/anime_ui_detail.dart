@@ -428,6 +428,8 @@ void detailTests() {
       subjectId: 'bgm:2',
       episodeId: 'ep:main:2',
       sourceId: 'source',
+      sourceDigest: animeSourceRefDigest('show-42'),
+      sourceRef: 'show-42',
       roadKey: 'road',
       seasonId: 's1',
       positionMs: 65000,
@@ -462,6 +464,7 @@ void detailTests() {
     expect(saved.completed, isTrue);
     expect(saved.roadKey, 'road');
     expect(saved.sourceId, 'source');
+    expect(saved.sourceRef, 'show-42');
   });
 
   testWidgets('分集行按唯一类型集号续播，重号只带真实集号进搜源', (tester) async {
@@ -566,7 +569,7 @@ void detailTests() {
     expect(workspace.discussions, [1, 2]);
   });
 
-  testWidgets('仅本机时播放器的评论联网授权只对当前集有效', (tester) async {
+  testWidgets('分集评论随当前集加载，撤销动漫浏览后不再访问', (tester) async {
     final workspace = _Workspace()..autoBrowseAllowed = false;
     final service = AnimeService(workspace: workspace);
     addTearDown(service.dispose);
@@ -579,17 +582,20 @@ void detailTests() {
       ),
     );
     await change(1);
-    expect(workspace.discussions, isEmpty);
-    await _tap(tester, '联网查看本集评论');
+    await tester.pumpAndSettle();
+    expect(find.text('联网查看本集评论'), findsNothing);
     expect(workspace.discussions, [1]);
     expect(find.text('本集讨论 1'), findsOneWidget);
     await change(2);
     await tester.pumpAndSettle();
     expect(find.text('本集讨论 1'), findsNothing);
-    expect(workspace.discussions, [1]);
-    await _tap(tester, '联网查看本集评论');
     expect(workspace.discussions, [1, 2]);
     expect(find.text('本集讨论 2'), findsOneWidget);
+    workspace.browseAllowed = false;
+    await change(3);
+    await tester.pumpAndSettle();
+    expect(workspace.discussions, [1, 2]);
+    expect(find.text('联网设置已关闭动漫浏览'), findsOneWidget);
   });
 
   testWidgets('平行分支位于观看顺序之后也不标续集，番外单独分组', (tester) async {

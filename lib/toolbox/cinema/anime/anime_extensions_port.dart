@@ -54,9 +54,21 @@ class AnimeExtensionItem {
   bool get canEnable => !revoked && compatible && rule?.requiresNewerEngine != true;
 }
 
-typedef AnimeExtensionOffer = ({String id, int version, String sha256, Uri url, bool compatible});
+typedef AnimeExtensionOffer = ({
+  String id,
+  int version,
+  String sha256,
+  Uri url,
+  bool compatible,
+  String name,
+  String summary,
+  String changelog,
+  Uri? iconUrl,
+  String lang,
+  String maxContentRating,
+});
 
-/// 同名 Kazumi 规则覆盖后来源 ID 不变。确认时只固定本次目标的授权内容，包含尚不存在的目标。
+/// 同名 Kazumi 规则覆盖后来源 ID 不变。写入前复核本次目标的版本，包含尚不存在的目标。
 final class AnimeSourceExpectation {
   AnimeSourceExpectation._(this._versions, this._byName);
 
@@ -117,6 +129,8 @@ abstract interface class AnimeExtensionsPort {
   Future<void> uninstall(String id, {required AnimeSourceExpectation expected});
   Future<void> rollback(String id, {required AnimeSourceExpectation expected});
   Future<List<String>> importKazumi(String input, {required AnimeSourceExpectation expected});
+  Future<AnimeExtensionRepoPreview> inspectExtensionRepo(Uri url, {String? expectedFingerprint});
+
   /// 添加时在持久化前最后一次核对 isCurrent，之后由工作区完成签名身份和列表登记。
   Future<void> fetchRepository(
     AnimePluginRepo repo, {

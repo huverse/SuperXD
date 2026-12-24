@@ -165,7 +165,6 @@ class _AnimeCoverViewerState extends State<AnimeCoverViewer> {
       fallbackUrl: widget.fallbackUrl,
       width: size.width,
       height: size.height,
-      manual: true,
     );
     _stream = provider.resolve(createLocalImageConfiguration(context));
     _stream!.addListener(_listener);

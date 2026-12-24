@@ -12,6 +12,7 @@ import 'package:superxd/gateway/anime/anime_webdav_sync.dart' as engine;
 import 'package:superxd/local/anime_sync_vault.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_restore_guide.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
@@ -343,7 +344,6 @@ void webdavTests() {
     _checkFingerprint(key.fingerprint);
     await _tap(tester, '导入恢复码');
     await tester.enterText(_field('恢复码'), _candidate);
-    await _tap(tester, '导入');
     await _tap(tester, '确认替换');
     expect(find.text('请检查恢复码和当前密钥指纹'), findsOneWidget);
     expect((await dav.keys.read())!.fingerprint, key.fingerprint);
@@ -721,15 +721,9 @@ void webdavTests() {
     await _tap(tester, '检查远端');
     expect(dav.probes, 1);
     expect(dav.requests, 1);
-    expect(find.textContaining('远端目录可访问，没能确认是否写入'), findsOneWidget);
-    await _tap(tester, '稍后检查');
-    expect(find.text('检查远端'), findsOneWidget);
-    await _tap(tester, '检查远端');
-    await _tap(tester, '已核对');
-    expect(dav.probes, 2);
-    expect(dav.requests, 1);
+    expect(find.byType(CampusGlassDialog), findsNothing);
+    expect(find.textContaining('远端目录可访问，写入结果仍未知'), findsOneWidget);
     expect(find.textContaining('上次同步'), findsNothing);
-    expect(find.text('上次写入结果未知'), findsOneWidget);
     expect(find.text('立即同步'), findsOneWidget);
     _checkLayout(tester);
   });
@@ -794,13 +788,14 @@ void webdavTests() {
     });
   }
 
-  testWidgets('WebDAV 弱校验需确认，同一目标才沿用原密码，改地址即撤销兼容', (tester) async {
+  testWidgets('WebDAV 弱校验原位提示，同一目标才沿用原密码，改地址即撤销兼容', (tester) async {
     final dav = _Dav();
     await _open(tester, dav);
     await _edit(tester);
     await _tap(tester, '兼容弱 ETag');
     expect(find.textContaining('同时写入'), findsOneWidget);
-    await _tap(tester, '开启兼容');
+    expect(find.byType(CampusGlassDialog), findsNothing);
+    expect(dav.weakEtag, isFalse);
     await _tap(tester, '保存配置');
     expect(dav.saves, 1);
     expect(dav.weakEtag, isTrue);
@@ -825,7 +820,8 @@ void webdavTests() {
     expect(dav.saves, 0);
     await _tap(tester, '允许局域网');
     expect(find.textContaining('明文传输'), findsOneWidget);
-    await _tap(tester, '允许');
+    expect(find.byType(CampusGlassDialog), findsNothing);
+    expect(dav.lanOrigin, isNull);
     await _tap(tester, '保存配置');
     expect(dav.saves, 1);
     expect(dav.lanOrigin, origin);
@@ -871,7 +867,7 @@ void webdavTests() {
     expect(dav.busy, [true, false]);
   });
 
-  testWidgets('WebDAV 一次性恢复码遮罩不可关闭，系统返回需明确放弃且不安装', (tester) async {
+  testWidgets('WebDAV 一次性恢复码遮罩不可关闭，系统返回直接取消且不安装', (tester) async {
     final dav = _Dav()..fingerprint = '';
     await _open(tester, dav);
     await _tap(tester, '生成恢复码');
@@ -880,10 +876,26 @@ void webdavTests() {
     expect(find.text(_candidate), findsOneWidget);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
-    await _tap(tester, '放弃保存');
+    expect(find.byType(CampusGlassDialog), findsNothing);
     expect(find.text(_candidate), findsNothing);
     expect(dav.imported, isEmpty);
     expect(dav.fingerprint, isEmpty);
+  });
+
+  testWidgets('WebDAV 生成新密钥与替换合并为一次确认，取消保留原密钥', (tester) async {
+    final dav = _Dav();
+    await _open(tester, dav);
+    await _tap(tester, '生成恢复码');
+    expect(find.textContaining('没有原恢复码'), findsOneWidget);
+    expect(find.text(_candidate), findsOneWidget);
+    await _tap(tester, '取消');
+    expect(find.byType(CampusGlassDialog), findsNothing);
+    expect(dav.imported, isEmpty);
+    expect(dav.fingerprint, _fingerprint);
+    await _tap(tester, '生成恢复码');
+    await _tap(tester, '已保存并替换');
+    expect(dav.imported, [(_candidate, _fingerprint)]);
+    expect(find.byType(CampusGlassDialog), findsNothing);
   });
 
   testWidgets('WebDAV 导入恢复码须确认替换并提交原指纹', (tester) async {
@@ -893,11 +905,12 @@ void webdavTests() {
     final code = _field('恢复码');
     expect(tester.widget<TextField>(code).obscureText, isTrue);
     await tester.enterText(code, 'SXDA-TEST');
-    await _tap(tester, '导入');
+    await _tap(tester, '确认替换');
     expect(find.text('请填写完整的动漫恢复码'), findsOneWidget);
     expect(dav.imported, isEmpty);
     await tester.enterText(code, _candidate);
-    await _tap(tester, '导入');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
     expect(dav.imported, isEmpty);
     await _tap(tester, '确认替换');
     expect(dav.imported, [(_candidate, _fingerprint)]);

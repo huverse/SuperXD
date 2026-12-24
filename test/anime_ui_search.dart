@@ -329,7 +329,7 @@ void searchTests() {
     expect(workspace.saved?.subjectId, 'bgm:1');
   });
 
-  testWidgets('仅本机先查追番和历史，联网搜索单次有效，网络失败可以改搜本机', (tester) async {
+  testWidgets('目录不可用时先查追番和历史，网络失败可以改搜本机', (tester) async {
     final workspace = await _open(tester, initial: '本机', offline: true);
     expect(workspace.local, ['本机']);
     expect(workspace.queries, isEmpty);

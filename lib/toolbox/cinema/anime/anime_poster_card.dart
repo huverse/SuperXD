@@ -21,7 +21,7 @@ import 'package:superxd/toolbox/toolbox_image.dart';
 
 export 'package:superxd/toolbox/cinema/anime/anime_shelf.dart' show AnimePosterDensity;
 
-/// 每个页面或栏只持有一对检查函数，头图和封面仍可共用缓存。图片缓存仅弱引用页面。
+/// 每个页面或栏只持有一个检查函数，头图和封面共用缓存。图片缓存仅弱引用页面。
 class AnimePosterScope extends StatefulWidget {
   const AnimePosterScope({super.key, required this.detail, this.automatic, this.active = true, required this.child});
 
@@ -35,36 +35,33 @@ class AnimePosterScope extends StatefulWidget {
 }
 
 class _AnimePosterScopeState extends State<AnimePosterScope> {
-  late final _owner = WeakReference(this);
-  late final _manual = _guard(_owner, true);
-  late final _automatic = _guard(_owner, false);
+  late final _canRequest = _guard(WeakReference(this));
   ModalRoute<Object?>? _route;
 
-  static bool Function() _guard(WeakReference<_AnimePosterScopeState> owner, bool manual) => () {
+  static bool Function() _guard(WeakReference<_AnimePosterScopeState> owner) => () {
     final page = owner.target;
     if (page == null || !page.mounted || !page.widget.active || page._route?.isCurrent == false) return false;
-    return manual ? page.widget.detail?.browseAllowed == true : page.widget.automatic?.autoBrowseAllowed == true;
+    return page.widget.detail?.browseAllowed ?? page.widget.automatic?.autoBrowseAllowed ?? false;
   };
 
   @override
   Widget build(BuildContext context) {
     _route = ModalRoute.of(context);
     return _PosterAccess(
-      manual: _manual,
-      normal: widget.automatic == null ? _manual : _automatic,
-      active: widget.active && (_route?.isCurrent ?? true),
+      canRequest: _canRequest,
+      active: _canRequest(),
       child: widget.child,
     );
   }
 }
 
 class _PosterAccess extends InheritedWidget {
-  const _PosterAccess({required this.manual, required this.normal, required this.active, required super.child});
-  final bool Function() manual, normal;
+  const _PosterAccess({required this.canRequest, required this.active, required super.child});
+  final bool Function() canRequest;
   final bool active;
   @override
   bool updateShouldNotify(_PosterAccess oldWidget) =>
-      active != oldWidget.active || normal != oldWidget.normal || manual != oldWidget.manual;
+      active != oldWidget.active || canRequest != oldWidget.canRequest;
 }
 
 bool _denyPoster() => false;
@@ -75,7 +72,6 @@ ToolboxRemoteImage animePosterProvider(
   String? fallbackUrl,
   required double width,
   required double height,
-  bool manual = false,
 }) {
   final ratio = MediaQuery.devicePixelRatioOf(context);
   final access = context.dependOnInheritedWidgetOfExactType<_PosterAccess>();
@@ -84,11 +80,7 @@ ToolboxRemoteImage animePosterProvider(
     fallbackUrl: fallbackUrl,
     module: 'Anime',
     publicOnly: true,
-    canRequest: access == null
-        ? _denyPoster
-        : manual
-        ? access.manual
-        : access.normal,
+    canRequest: access?.canRequest ?? _denyPoster,
     targetWidth: (width * ratio).ceil(),
     targetHeight: (height * ratio).ceil(),
   );
@@ -96,9 +88,9 @@ ToolboxRemoteImage animePosterProvider(
 
 /// 父级给尺寸和裁剪形状，同一张海报的占位、加载和失败态保持布局不变。
 class AnimePosterImage extends StatelessWidget {
-  const AnimePosterImage({super.key, required this.url, this.fallbackUrl, this.manual = false});
+  const AnimePosterImage({super.key, required this.url, this.fallbackUrl});
 
-  factory AnimePosterImage.cover(AnimeSubject? subject, {bool large = false, bool manual = false}) {
+  factory AnimePosterImage.cover(AnimeSubject? subject, {bool large = false}) {
     if (subject == null) return const AnimePosterImage(url: '');
     final candidates = {
       if (large) subject.coverLargeUrl else subject.coverMediumUrl,
@@ -108,16 +100,14 @@ class AnimePosterImage extends StatelessWidget {
     return AnimePosterImage(
       url: candidates.firstOrNull ?? '',
       fallbackUrl: candidates.elementAtOrNull(1),
-      manual: manual,
     );
   }
 
   final String url;
   final String? fallbackUrl;
-  final bool manual;
 
   ToolboxRemoteImage provider(BuildContext context, double width, double height) =>
-      animePosterProvider(context, url: url, fallbackUrl: fallbackUrl, width: width, height: height, manual: manual);
+      animePosterProvider(context, url: url, fallbackUrl: fallbackUrl, width: width, height: height);
 
   @override
   Widget build(BuildContext context) {
@@ -302,7 +292,6 @@ class AnimePosterGrid extends StatelessWidget {
     required this.onOpen,
     this.statuses,
     this.allowImages = true,
-    this.manualFrom,
     this.density = AnimePosterDensity.grid,
     this.rankFrom,
     this.selection,
@@ -316,8 +305,6 @@ class AnimePosterGrid extends StatelessWidget {
   final Map<String, AnimeFollowStatus>? statuses;
   final ValueChanged<AnimeSubject> onOpen;
   final bool allowImages;
-  // 主动加载更多只授权新页，不能把首屏的自动加载一同放行。
-  final int? manualFrom;
   final AnimePosterDensity density;
   final int? rankFrom;
   final Set<String>? selection;
@@ -345,7 +332,6 @@ class AnimePosterGrid extends StatelessWidget {
             key: ValueKey(subject.subjectId),
             subject: subject,
             allowImages: allowImages,
-            manual: manualFrom != null && index >= manualFrom!,
             density: density,
             rank: rankFrom == null ? null : rankFrom! + index,
             selected: selection?.contains(subject.subjectId),
@@ -365,7 +351,6 @@ class _Poster extends StatelessWidget {
     super.key,
     required this.subject,
     required this.allowImages,
-    required this.manual,
     required this.density,
     required this.rank,
     required this.selected,
@@ -377,7 +362,6 @@ class _Poster extends StatelessWidget {
 
   final AnimeSubject subject;
   final bool allowImages;
-  final bool manual;
   final AnimePosterDensity density;
   final int? rank;
   final bool? selected;
@@ -452,7 +436,7 @@ class _Poster extends StatelessWidget {
         fit: StackFit.expand,
         alignment: AlignmentDirectional.centerStart,
         children: [
-          AnimePosterImage.cover(allowImages ? subject : null, manual: manual),
+          AnimePosterImage.cover(allowImages ? subject : null),
           PositionedDirectional(
             top: inset,
             start: inset,

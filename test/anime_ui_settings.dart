@@ -440,6 +440,35 @@ void settingsTests() {
     expect(store.saved.bangumiMirror, 'https://catalog.example.org');
   });
 
+  _settingsTest('分级条目与 HLS 广告过滤默认关闭，开关独立保存', (tester, store) async {
+    expect((store.saved.showNsfw, store.saved.filterHlsAds), (false, false));
+    await _select(tester, '浏览与追番');
+    await _select(tester, '显示成人条目');
+    expect((store.saved.showNsfw, store.saved.filterHlsAds), (true, false));
+    await _back(tester);
+    await _select(tester, '播放器与手势');
+    await _select(tester, '过滤 HLS 插播广告');
+    expect((store.saved.showNsfw, store.saved.filterHlsAds), (true, true));
+    await _back(tester);
+    await _select(tester, '浏览与追番');
+    await _select(tester, '显示成人条目');
+    expect((store.saved.showNsfw, store.saved.filterHlsAds), (false, true));
+  });
+
+  test('旧版与损坏设置沿用默认分级和内置仓库，自选仓库不随其它偏好改写', () {
+    for (final json in [
+      <String, Object?>{},
+      {'showNsfw': 'true', 'filterHlsAds': 1, 'kazumiRepository': 'x' * 2049},
+    ]) {
+      final settings = AnimeSettings.fromJson(json);
+      expect((settings.showNsfw, settings.filterHlsAds, settings.kazumiRepository), (false, false, ''));
+    }
+    const repository = 'https://catalog.example.org/rules/';
+    final next = const AnimeSettings(kazumiRepository: repository).copyWith(showNsfw: true);
+    final restored = AnimeSettings.fromJson(next.toJson());
+    expect((restored.showNsfw, restored.kazumiRepository), (true, repository));
+  });
+
   _settingsTest('动漫设置在 360dp 大字号下同步启动偏好及三个跳过策略', (tester, store) async {
     await _select(tester, '浏览与追番');
     await _select(tester, '记住上次');
@@ -599,14 +628,14 @@ void settingsTests() {
     }
   });
 
-  _settingsTest('动漫设置清除数据须二次确认，取消后保留原设置', (tester, store) async {
+  _settingsTest('动漫设置一次确认清除范围，取消后保留原设置', (tester, store) async {
     await _select(tester, '浏览与追番');
     await _select(tester, '动漫');
     await _back(tester);
     for (final action in ['取消', '确认清除']) {
       await tester.tap(find.byTooltip('数据管理'));
       await tester.pumpAndSettle();
-      for (final label in ['清除动漫数据', '继续', action]) {
+      for (final label in ['清除动漫数据', action]) {
         expect(store.clears, 0);
         expect(store.saved.startupMode, CinemaStartupMode.anime);
         await tester.tap(find.text(label));

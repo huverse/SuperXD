@@ -321,7 +321,7 @@ class _AnimeErrorCardState extends State<AnimeErrorCard> {
     final unsupported = widget.error is UnsupportedError;
     if (code == AnimeGatewayError.cancelled) return const SizedBox.shrink();
     final (title, subtitle) = switch (code) {
-      AnimeGatewayError.denied => ('仅本机模式未联网', '点一下只加载这一次'),
+      AnimeGatewayError.denied => ('联网设置已关闭动漫浏览', null),
       AnimeGatewayError.timeout => ('番剧库响应太慢', null),
       AnimeGatewayError.rateLimited ||
       AnimeGatewayError.quotaExceeded => ('请求太频繁', _remaining > 0 ? '$_remaining 秒后可以重试' : null),
@@ -333,7 +333,6 @@ class _AnimeErrorCardState extends State<AnimeErrorCard> {
       null || AnimeGatewayError.cancelled => ('加载失败', '稍后再试'),
     };
     final (action, icon) = switch (code) {
-      AnimeGatewayError.denied => ('加载', CampusIcons.download),
       AnimeGatewayError.invalidInput => ('修改条件', CampusIcons.filter),
       _ => ('重试', CampusIcons.sync),
     };

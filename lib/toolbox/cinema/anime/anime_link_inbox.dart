@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'package:superxd/domain/anime_plugin_models.dart';
@@ -40,8 +41,49 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
   @override
   Stream<Uri> get callbacks => port.callbacks.where(_forward);
 
+  // [人工决策-2026-12-24 17:20:00] 原生交付原文。Base64 是大小写敏感的，
+  // 不能用 Uri.parse 把双斜线之后的载荷当成主机名。系统唤起只预填导入卡片。
+  static const _rules = MethodChannel('superxd/anime_links');
+  static AnimeLinkInbox? _listener;
+  static final _payload = RegExp(r'^[a-zA-Z0-9_+/=-]+$');
+
+  void _receiveRule(Object? value) {
+    if (_disposed || value is! String || value.length > 131072 || !value.startsWith('kazumi://')) return;
+    try {
+      final data = Uri.decodeComponent(value.substring('kazumi://'.length));
+      if (!_payload.hasMatch(data)) return;
+      _queue(Uri(scheme: 'kazumi', pathSegments: [data]));
+    } on ArgumentError {
+      // 无效的百分号转义。
+      return;
+    } on FormatException {
+      // 非法系统链接可能包含敏感内容，不记录原文。
+      return;
+    }
+  }
+
+  Future<void> _listenRules() async {
+    _listener = this;
+    _rules.setMethodCallHandler((call) async {
+      if (call.method == 'callback') _receiveRule(call.arguments);
+    });
+    try {
+      final pending = await _rules.invokeListMethod<Object?>('takePending').timeout(const Duration(seconds: 3));
+      if (_listener == this && pending != null) {
+        for (final raw in pending.take(4)) {
+          _receiveRule(raw);
+        }
+      }
+    } on MissingPluginException {
+      // 桌面和旧宿主仍可手动粘贴规则。
+    } catch (error, stack) {
+      campusLog('[AnimeLinks] action=takePending errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
   @override
   Future<Uri?> takePendingCallback() async {
+    if (!_disposed && _listener != this) unawaited(_listenRules());
     final uri = await port.takePendingCallback();
     return uri != null && _forward(uri) ? uri : null;
   }
@@ -53,14 +95,19 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
     if (kind == 'superxd-plugins' ? parseAnimeAddRepoLink(uri) == null : parseAnimeBangumiCallback('$uri') == null) {
       return false;
     }
+    _queue(uri);
+    return false;
+  }
+
+  void _queue(Uri uri) {
+    final kind = uri.scheme;
     // 同一用途串行交付。重复或迟到的链接既不能替换已排队的回调，也不能延长它的有效期。
-    if (_active[kind] == uri || _pending.containsKey(uri) ||
+    if (_active[_purpose(uri)] == uri || _pending.containsKey(uri) ||
         _pending.keys.where((item) => item.scheme == kind).length >= _maxPendingPerKind) {
-      return false;
+      return;
     }
     _pending[uri] = Timer(const Duration(minutes: 10), () => _forget(uri));
     resume();
-    return false;
   }
 
   void _forget(Uri uri) => _pending.remove(uri)?.cancel();
@@ -74,7 +121,8 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
     }
     if (_pending.isEmpty || !canOpen()) return;
     for (final uri in _pending.keys.toList()) {
-      if (!_active.containsKey(uri.scheme)) unawaited(_run(uri));
+      // 加仓与规则都占用同一个扩展页面，不能并行压入并覆盖彼此的撤回句柄。
+      if (!_active.containsKey(_purpose(uri))) unawaited(_run(uri));
     }
   }
 
@@ -84,12 +132,15 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
     if (context != null && context.mounted) showCampusToast(context, message);
   }
 
+  String _purpose(Uri uri) => uri.scheme == 'kazumi' ? 'superxd-plugins' : uri.scheme;
+
   Future<void> _run(Uri uri) async {
-    final kind = uri.scheme;
+    final kind = _purpose(uri);
     _active[kind] = uri;
     AnimeService? service;
     final repo = parseAnimeAddRepoLink(uri);
-    final attempt = repo == null ? AnimeOAuthAttempt(() => !_disposed && _enabled) : null;
+    final rule = uri.scheme == 'kazumi' ? 'kazumi://${uri.pathSegments.single}' : null;
+    final attempt = repo == null && rule == null ? AnimeOAuthAttempt(() => !_disposed && _enabled) : null;
     if (attempt != null) _attempt = attempt;
     try {
       final open = runtime.openAnimeGatewayWorkspace;
@@ -98,8 +149,8 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
       if (attempt?.active == false) _forget(uri);
       if (!_allowed() || !_pending.containsKey(uri)) return;
       _forget(uri);
-      if (repo != null) {
-        await _openRepo(service, repo);
+      if (repo != null || rule != null) {
+        await _openExtensions(service, repo, rule);
       } else {
         final tracker = service.ports.tracking;
         if (tracker == null || runtime.network?.allows(NetworkService.animeTracker) == false) {
@@ -114,7 +165,7 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
       _forget(uri);
       if (attempt?.active == false) return;
       campusLog('[AnimeLinks] action=consume errorType=${error.runtimeType}\n$stack');
-      _notice(repo == null ? 'Bangumi 授权未完成，请重新发起' : '无法打开动漫扩展仓库');
+      _notice(attempt != null ? 'Bangumi 授权未完成，请重新发起' : '无法打开动漫扩展');
     } finally {
       if (attempt != null) _attempt = null;
       await service?.close();
@@ -123,13 +174,13 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
     }
   }
 
-  Future<void> _openRepo(AnimeService service, AnimeAddRepoLink repo) async {
+  Future<void> _openExtensions(AnimeService service, AnimeAddRepoLink? repo, String? rule) async {
     if (service.ports.extensions == null) throw StateError('缺少扩展管理');
     final context = navigatorContext();
     if (context == null || !context.mounted) return;
     _service = service;
     final route = _route = CampusPageRoute<void>(
-      builder: (_) => AnimeExtensionsPage(service: service, initialLink: repo, canContinue: _allowed),
+      builder: (_) => AnimeExtensionsPage(service: service, initialLink: repo, initialKazumi: rule, canContinue: _allowed),
     );
     final workspace = service.workspace;
     final resets = workspace is AnimeWorkspaceResets ? (workspace as AnimeWorkspaceResets).externalClears.listen((_) {
@@ -156,6 +207,10 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
 
   void dispose() {
     _disposed = true;
+    if (_listener == this) {
+      _rules.setMethodCallHandler(null);
+      _listener = null;
+    }
     _attempt?.cancel();
     for (final timer in _pending.values) {
       timer.cancel();

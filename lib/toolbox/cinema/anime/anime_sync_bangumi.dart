@@ -340,25 +340,11 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
     setState(select ? _selectSafeChanges : _selected.clear);
   }
 
+  // [人工决策-2026-12-24 17:20:00] 收藏与分集预览后点按即可同步，只在覆盖远端评价时确认一次。
   Future<void> _merge(AnimeTrackingPreview preview) async {
+    if (_plan != preview || _selected.isEmpty) return;
     final selected = Set<int>.unmodifiable(_selected);
-    final upload = preview.changes
-        .where((row) => selected.contains(row.merged.subjectId) && row.direction == AnimeTrackingDirection.push)
-        .length;
-    final download = selected.length - upload;
     final overwrites = preview.reviewOverwrites.intersection(selected);
-    final scope = switch (_layer) {
-      AnimeCollectionLayer.status => '只同步追番状态，保留两端评价。',
-      AnimeCollectionLayer.review => '只同步评分、吐槽和标签，公开收藏可能被他人看到。',
-      AnimeCollectionLayer.all => '同步状态及评价，公开收藏可能被他人看到。',
-    };
-    final confirmed = await showCampusConfirm(
-      context,
-      title: '合并 ${selected.length} 部收藏？',
-      message: '上传 $upload 部，更新到本机 $download 部。$scope',
-      action: '确认合并',
-    );
-    if (!confirmed || !mounted || _plan != preview) return;
     if (overwrites.isNotEmpty) {
       final accepted = await showCampusConfirm(
         context,
@@ -394,16 +380,8 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
   });
 
   Future<void> _syncEpisodes(AnimeTrackingEpisodes episodes) async {
-    final confirmed = await showCampusConfirm(
-      context,
-      title: '同步分集进度？',
-      // 长文案：说明两端写入范围与历史变更。
-      message: '将 ${episodes.push.length} 集标为 Bangumi 已看，${episodes.pull.length} 集标为本机已看。保留其他集的进度。',
-      action: '确认同步',
-    );
-    if (confirmed && mounted && _episodes == episodes) {
-      await _run(_Task.syncEpisodes, episodes.apply, success: '分集进度已同步');
-    }
+    if (_episodes != episodes || !_showEpisodes) return;
+    await _run(_Task.syncEpisodes, episodes.apply, success: '分集进度已同步');
   }
 
   Widget _icon(_Task task, IconData icon, {double? progress}) => _task == task
@@ -521,7 +499,13 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
             child: CampusSettingGroup(
               rows: [
                 _toggle(CampusIcons.bookmark, '追番状态', _status, (value) => _status = value),
-                _toggle(CampusIcons.favorite, '我的评价', _review, (value) => _review = value, subtitle: '评分、吐槽和标签'),
+                _toggle(
+                  CampusIcons.favorite,
+                  '我的评价',
+                  _review,
+                  (value) => _review = value,
+                  subtitle: _review ? '公开收藏的评分、吐槽和标签可能被他人看到' : '评分、吐槽和标签',
+                ),
                 if (incognito)
                   const CampusSettingRow(title: '无痕模式下暂停分集同步', icon: CampusIcons.hatGlasses)
                 else

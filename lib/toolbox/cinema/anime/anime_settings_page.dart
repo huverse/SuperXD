@@ -650,6 +650,19 @@ extension _SettingsSections on _SettingsData {
           ),
           '版式 宽松 紧凑 标准',
         ),
+        if (_ports.browse != null || _ports.defaults != null)
+          _Setting.preference(
+            'showNsfw',
+            _Toggle(
+              service: service,
+              label: '显示成人条目',
+              icon: CampusIcons.eye,
+              subtitle: '限成年人开启，按 Bangumi 分级显示',
+              read: (s) => s.showNsfw,
+              save: (value) => service.updateSettings((s) => s.copyWith(showNsfw: value)),
+            ),
+            'NSFW R18 Bangumi 内容分级',
+          ),
       ]),
     ],
     AnimeSettingsSection.player => [
@@ -664,6 +677,18 @@ extension _SettingsSections on _SettingsData {
             '播放速度',
           ),
           _defaultToggle(AnimeDefault.autoNext, '自动连播', CampusIcons.skipNext, '自动下一集 连续播放'),
+          _Setting.preference(
+            'filterHlsAds',
+            _Toggle(
+              service: service,
+              label: '过滤 HLS 插播广告',
+              icon: CampusIcons.filter,
+              subtitle: '若正片缺失，请关闭后重播',
+              read: (s) => s.filterHlsAds,
+              save: (value) => service.updateSettings((s) => s.copyWith(filterHlsAds: value)),
+            ),
+            'M3U8 分片 跳过广告',
+          ),
         ],
         _Setting.preference(
           'skip',
@@ -1071,8 +1096,8 @@ extension _SettingsSections on _SettingsData {
           service: service,
           label: '新集播出时提醒',
           icon: CampusIcons.reminder,
-          subtitle: '开启时申请通知权限',
-          consent: '按设定间隔向 Bangumi 查询在追番剧的播出进度。',
+          // [人工决策-2026-12-24 17:20:00] 开关直接生效，仍按系统流程申请通知权限。
+          subtitle: '定时查询 Bangumi，开启时申请通知权限',
           read: (_) => _maintenance!.enabled,
           save: (value) => _saveReminder(context, (latest) => latest.copyWith(enabled: value)),
         ),
@@ -1281,18 +1306,12 @@ String animeStorageSize(int bytes) {
 /// 入口共用同一套清除范围、凭据提醒和工作区重绑流程。
 Future<bool?> clearAnimeData(BuildContext context, AnimeService service) async {
   final generation = service.dataGeneration;
-  final proceed = await showCampusConfirm(
-    context,
-    title: '清除动漫数据？',
-    // 长文案：分别交代本机清除范围、启动模式变化与保留的普通影院数据。
-    message: '删除本机追番、历史、番源、离线文件、缓存和设置。普通影院数据保留，下次默认进入普通模式。',
-    action: '继续',
-  );
-  if (!context.mounted || !proceed || service.busy || generation != service.dataGeneration) return null;
+  // [人工决策-2026-12-24 17:20:00] 一次确认完整说明本机清除范围与凭据风险。
   final confirmed = await showCampusConfirm(
     context,
     title: '确认清除动漫数据？',
-    message: '本机的动漫授权、同步凭据和密钥也会删除，无法撤销。请先保管好恢复码。',
+    // 长文案：列出数据、授权和密钥范围，说明不可撤销、恢复码及普通影院保留。
+    message: '将删除本机追番、历史、番源、离线文件、缓存、设置、动漫授权、同步凭据和密钥。无法撤销，请先保管好恢复码。普通影院数据保留，下次默认进入普通模式。',
     action: '确认清除',
     destructive: true,
   );
@@ -1524,11 +1543,10 @@ class _Toggle extends _Preference<bool> {
     required super.icon,
     required super.read,
     required super.save,
-    this.consent,
     this.subtitle,
   });
 
-  final String? consent, subtitle;
+  final String? subtitle;
 
   @override
   Widget control(
@@ -1547,13 +1565,7 @@ class _Toggle extends _Preference<bool> {
         title: BalancedText(label),
         subtitle: subtitle == null ? null : BalancedText(subtitle!),
         value: selected,
-        onChanged: (value) async {
-          if (value && consent != null) {
-            final allowed = await showCampusConfirm(context, title: '允许自动联网？', message: consent!, action: '允许');
-            if (!allowed || !context.mounted) return;
-          }
-          onChanged?.call(value);
-        },
+        onChanged: (value) => onChanged?.call(value),
       ),
     ),
   );
