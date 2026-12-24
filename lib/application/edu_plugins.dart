@@ -24,8 +24,9 @@ class EduPlugins extends ChangeNotifier {
   });
   final EduDistribution? distribution;
   Iterable<InstalledEduPlugin> get usable => installed.where(isAvailable);
+  // [人工决策-2026-12-24 17:20:00] 开发者模式只控制调试功能，不影响安装和运行。
   bool isAvailable(InstalledEduPlugin plugin) =>
-      plugin.unreviewed ? enabled : distribution?.isAvailable(plugin) == true;
+      plugin.unreviewed || distribution?.isAvailable(plugin) == true;
   bool consented(InstalledEduPlugin plugin) =>
       distribution?.consented(plugin) ?? false;
   final EduPluginStorage storage;
@@ -73,10 +74,7 @@ class EduPlugins extends ChangeNotifier {
   void _distributionChanged(){if(!_disposed)notifyListeners();}
 
   void developerModeChanged() {
-    if (!_disposed) {
-      _configuration.pulse();
-      notifyListeners();
-    }
+    if (!_disposed) notifyListeners();
   }
 
   Future<void> load() => mutationLock.synchronized(() async {
@@ -99,13 +97,11 @@ class EduPlugins extends ChangeNotifier {
     notifyListeners();
   });
   Future<EduPluginAction> install(List<int> bytes, String fileName) async {
-    if (!enabled) return const EduPluginAction(error: '请先开启开发者模式');
     // Android 文件选择器可能按 MIME 类型给缓存副本改名。包格式由 read 校验。
     try {
       final package = read(bytes);
       await checkPackage(package);
       return await mutationLock.synchronized(() async {
-        if (!enabled) return const EduPluginAction(error: '请先开启开发者模式');
         final old = _installed[package.manifest.id];
         if (old?.source == EduPluginSource.catalog) {
           return const EduPluginAction(error: '已安装同名签名插件，请先卸载');

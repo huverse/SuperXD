@@ -130,7 +130,7 @@ void main() {
     }
   });
 
-  test('安装与自检、设备文件重启、开发者模式隐藏恢复及删除通知', () async {
+  test('安装与自检、设备文件重启、切换开发者模式不影响插件及删除通知', () async {
     final dir = await Directory.systemTemp.createTemp('edu-plugins-');
     final accounts = await AccountStore.open(directory: '${dir.path}/db');
     final developer = DeveloperSettings.memory(enabled: true);
@@ -166,11 +166,15 @@ void main() {
       );
       await developer.setEnabled(false);
       final disabledEntry = schools.byId(custom.entry!.profile.id);
-      expect(disabledEntry, isNotNull, reason: '插件停用时自填学校仍在列表里');
-      expect(disabledEntry!.availability, EduSchoolAvailability.incompatible);
+      expect(disabledEntry, isNotNull);
+      expect(disabledEntry!.availability, EduSchoolAvailability.available);
+      final pluginId = result.plugin!.package.manifest.id;
+      expect((await plugins.check(pluginId)).ok, isFalse);
+      plugins.record(pluginId, 'info', 'synthetic');
+      expect(plugins.logs(pluginId), isEmpty);
       expect(disabledEntry.isCustom, true);
       expect(disabledEntry.system.displayName, '合成教务');
-      expect(schools.profiles.any((p) => p.id == custom.entry!.profile.id), false);
+      expect(schools.profiles.any((p) => p.id == custom.entry!.profile.id), true);
       expect(plugins.installed, hasLength(1));
       await developer.setEnabled(true);
       expect(
@@ -190,7 +194,7 @@ void main() {
       }
       expect(plugins.logs(result.plugin!.package.manifest.id), hasLength(200));
 
-      // 绑定账号后关开发者模式冷启动恢复：不可用适配仍保留存着的学校名，且有账号占用时不能删该自填学校。
+      // 绑定账号后关开发者模式冷启动恢复：仍保留学校名，且有账号占用时不能删该自填学校。
       final altStore = await AccountStore.open(directory: '${dir.path}/alt-db');
       final altSchools = await openEduSchools(
         dir,
@@ -229,7 +233,7 @@ void main() {
       );
       await developer.setEnabled(false);
       expect((await gateway.restoreSession()).ok, true);
-      expect(gateway.activeSchool?.name, '合成学校', reason: '不可用适配保留存着的校名');
+      expect(gateway.activeSchool?.name, '合成学校', reason: '本机插件可用并保留校名');
       expect(
         (await altSchools.removeCustom(custom.entry!.profile.id)).accountsUsing,
         1,
