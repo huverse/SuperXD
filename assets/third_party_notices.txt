@@ -23,13 +23,13 @@ GPL 的例外：下文第四节所述 math-curve-loaders 改编部分（lib/them
    版权：Copyright (c) 2026 Lucide Icons and Contributors
    部分图形源于 Feather（MIT，Copyright (c) 2013-present Cole Bemis），本应用用到的有 arrow-left、calendar、check、chevron-down、chevron-right、chevron-up、download、info、log-out、plus、search、x。
 
-2. lucide_icons_flutter 3.1.20
+2. lucide_icons_flutter 4.0.5
    来源：https://github.com/vqh2602/lucide-flutter-main
    许可：MIT
    版权：Copyright (c) 2024 vqhapp
    用途：Lucide 图标的 Flutter 字体封装。
 
-3. Morphnext 0.6.1
+3. Morphnext 0.8.0
    来源：https://github.com/KickNext/morphnext
    许可：MIT
    版权：Copyright (c) 2026 KickNext

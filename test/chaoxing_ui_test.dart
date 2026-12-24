@@ -462,7 +462,7 @@ void main() {
     final submit = find.widgetWithText(FilledButton, '签到');
     await tester.ensureVisible(submit);
     await tester.tap(submit);
-    await waitUntil(tester, () => fake.signQuery != null);
+    await waitUntil(tester, () => find.text('签到成功').evaluate().isNotEmpty);
     expect(fake.signQuery!['signCode'], '159');
     await tester.pumpWidget(const SizedBox());
   });
@@ -483,7 +483,8 @@ void main() {
     await tester.ensureVisible(submit);
     await tester.pumpAndSettle();
     await tester.tap(submit);
-    await waitUntil(tester, () => fake.signQuery != null);
+    // 收到提交请求时还可能在重读账号。等查询完成后的成功提示再拆页，避免留下 sqflite 的事务计时器。
+    await waitUntil(tester, () => find.text('签到成功').evaluate().isNotEmpty);
     expect(scans, 1);
     expect(fake.signQuery!.containsKey('enc'), isFalse);
     expect(fake.signDetailQueries, isEmpty);
