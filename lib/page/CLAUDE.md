@@ -91,7 +91,8 @@
   - festival/reward_glow.dart 以种子和相邻色相产生默认流光。festival/reward_stardust.dart 画星尘盘、发光核心和蓄力收放，粒子用 drawRawAtlas 批绘。
   - about_page.dart 以原创图标 assets/app_icon.webp 和随主题变色的应用名展示品牌，汇总版本、更新、法务、开屏画作、开源许可、源码和反馈。连点版本七次开开发者模式。按注入能力显示入口，新版安装 14 天内未反馈才给新版本反馈，见 app_feedback_dialog.dart。
   - painting_splash.dart 的 PaintingSplash 贴底铺画，只缩小取样区域推近，顶边渐隐至天空。只显示应用签名，按明暗选择墨色。paintingSplashImage 按实际像素解码，系统启动颜色与遮罩见 MainActivity.kt、styles.xml 和 painting_ui_test.dart。
-  - dynamic_splash.dart 的 DynamicSplash 与 DynamicSplashReplayRoute 实现「穹境画卷」限时动态开屏：以极夜冰蓝与采样天幕无接缝融合 16:9 静默 H.264 视频（顶/底三次缓动羽化避开底部书法字）、全屏 120fps 落雪光尘、冰金微光 SuperXD 签名与档期副标、环形进度跳过胶囊，支持减弱动画与解码异常无感回退静态关键帧，并保持 Offstage/TickerMode 与 onRevealProgress 联动原生底栏。
+  - dynamic_splash.dart 的 DynamicSplash 与 DynamicSplashReplayRoute 按模式分发限时动态开屏，视频模式保留极夜羽化、落雪与签名回退，着色器模式转交 RomanChristmasSplash。
+  - roman_christmas_splash.dart 的 RomanChristmasSplash 实时绘制「初光」限时开屏，曲线集中在 RomanSplashScore，构图在 RomanSplashLayout，着色器不可用或减少动画时画静态版。SplashSkipPill 与视频开屏共用。
   - SplashBootstrap 配置的两阶段启动在起笔前静默预挂就绪主应用，慢设备延后。就绪前点按或超时仍保留可见等待，失败进入可重试状态。挂载回调避开构建期。Offstage 与 TickerMode 隔离下层，先放出一帧再溶解，结束移除开屏并调 onGone，不重建应用。时间参数及减少动画见类上决策。
   - splash_signature.dart 用 Hobby 曲线、倾角和书写节奏生成连笔 SuperXD。改字形只改节点，SplashSignaturePainter 按长度推进，圆头线宽随签名缩放。
   - paintings_page.dart 按用户顺序展示，允许勾选和拖动即存，至少一幅参与开屏。保存进度和成功原位呈现，点图放大全屏、双指缩放、点按或返回缩回。限时卡片与排序页从 LimitedSplash 取天数，重温与冷启动开关只在档期内出现，见 domain/painting.dart 和 domain/limited_splash.dart。

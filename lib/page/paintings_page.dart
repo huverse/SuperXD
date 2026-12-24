@@ -148,7 +148,8 @@ class _PaintingsPageState extends State<PaintingsPage> {
                     child: GestureDetector(
                       onTap: () => _replayLimited(limited),
                       child: AspectRatio(
-                        aspectRatio: limited.aspect,
+                        // 着色器开屏的底片近方形，卡片裁成 4:3，星团留在正中。
+                        aspectRatio: limited.mode == LimitedSplashMode.shader ? 4 / 3 : limited.aspect,
                         child: Stack(fit: StackFit.expand, children: [
                           LayoutBuilder(
                             builder: (context, constraints) => Image.asset(
@@ -210,6 +211,7 @@ class _PaintingsPageState extends State<PaintingsPage> {
                           ].join(' · '),
                           style: secondary,
                         ),
+                        if (limited.credit.isNotEmpty) DotSeparatedText(limited.credit, style: secondary),
                       ])),
                       OutlinedButton.icon(
                         onPressed: () => _replayLimited(limited),

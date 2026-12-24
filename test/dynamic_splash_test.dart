@@ -127,12 +127,17 @@ void main() {
     final registered = {
       manifest.uri,
       for (final painting in decodePaintings(manifest.readAsStringSync())) File(painting.asset).uri,
-      for (final splash in limitedSplashes) ...[File(splash.videoAsset).uri, File(splash.posterAsset).uri],
+      for (final splash in limitedSplashes) ...[
+        if (splash.videoAsset.isNotEmpty) File(splash.videoAsset).uri,
+        File(splash.posterAsset).uri,
+      ],
     };
     final assets = manifest.parent.listSync().whereType<File>().map((file) => file.uri);
     expect(assets, unorderedEquals(registered));
     for (final splash in limitedSplashes) {
-      expect(File(splash.videoAsset).lengthSync(), inInclusiveRange(100 * 1024, 2 * 1024 * 1024));
+      if (splash.videoAsset.isNotEmpty) {
+        expect(File(splash.videoAsset).lengthSync(), inInclusiveRange(100 * 1024, 2 * 1024 * 1024));
+      }
       expect(File(splash.posterAsset).lengthSync(), greaterThan(10 * 1024));
     }
   });
