@@ -9,6 +9,8 @@ import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
 
+void main() => registerEngineTests();
+
 void registerEngineTests() {
   TestWidgetsFlutterBinding.ensureInitialized();
   group('共享播放内核扩展', () {

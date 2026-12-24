@@ -1,34 +1,49 @@
+import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as path;
+import 'package:path_provider/path_provider.dart';
 
 import 'package:superxd/domain/anime_models.dart';
-import 'package:superxd/domain/anime_sync_models.dart';
-import 'package:superxd/theme/campus_glass_menu.dart';
+import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_module_bar.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
-import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
+import 'package:superxd/toolbox/download/channel_file_publisher.dart';
 
 class AnimeRatingChart extends StatelessWidget {
-  const AnimeRatingChart({super.key, required this.subject});
+  const AnimeRatingChart({super.key, required this.subject, this.score = 0});
 
   final AnimeSubject subject;
+  final int score;
 
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final text = Theme.of(context).textTheme;
-    final counts = [for (var score = 1; score <= 10; score++) subject.votesCount['$score'] ?? 0];
+    final counts = [for (var i = 1; i <= 10; i++) subject.votesCount['$i'] ?? 0];
     final peak = counts.reduce(math.max);
     final total = subject.votes > 0 ? subject.votes : counts.reduce((a, b) => a + b);
-    final labelStyle = text.bodyMedium?.copyWith(color: palette.onSurfaceVariant);
-    // 给两位数的 10 分留足宽度，只有整排刻度都放不下时才横向滚动。
-    final widths = [for (var i = 1; i <= 10; i++) campusTextWidth(context, '$i', style: labelStyle).ceilToDouble()];
-    final minimum = widths.take(9).reduce(math.max) + CampusGap.tight;
+    final style = text.bodyMedium!.copyWith(
+      color: palette.onSurfaceVariant,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    final mark = style.copyWith(color: palette.onSurface, fontWeight: FontWeight.w600);
+    final digitWidth = campusTextWidth(context, '10', style: mark).ceilToDouble();
+    final percentWidth = campusTextWidth(context, '100%', style: mark).ceilToDouble();
+    final hintWidth = campusTextWidth(context, '我的评分', style: mark).ceilToDouble();
+    final height = 24.0 + math.max(0.0, campusLineGrowth(context, style: style));
     return CampusSurface(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -41,54 +56,72 @@ class AnimeRatingChart extends StatelessWidget {
             alignment: WrapAlignment.spaceBetween,
             children: [
               Text('评分分布', style: text.titleMedium),
-              Text('$total 人评分', style: labelStyle),
+              Text(total < counts.length ? '评分人数较少' : '$total 人评分', style: style),
             ],
           ),
           LayoutBuilder(
             builder: (context, constraints) {
-              final last = math.max(widths.last, constraints.maxWidth / 10);
-              final slot = math.max(minimum, (constraints.maxWidth - last) / 9);
-              return SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    for (final (index, count) in counts.indexed)
-                      Tooltip(
-                        message: '${index + 1} 分，$count 票',
-                        child: SizedBox(
-                          width: index == 9 ? last : slot,
-                          child: Column(
-                            spacing: CampusGap.tight,
-                            children: [
-                              Container(
-                                width: math.min(20, slot * .6),
-                                height: 72,
-                                alignment: Alignment.bottomCenter,
-                                decoration: ShapeDecoration(
-                                  shape: const StadiumBorder(),
-                                  color: palette.outlineSubtle.withValues(alpha: .4),
+              // 预留相同的柱宽。大字号下把个人标记放在本行下方，避免挤掉短柱。
+              final inline =
+                  score > 0 &&
+                  constraints.maxWidth >=
+                      digitWidth + percentWidth + hintWidth + 5 * CampusGap.small + kMinInteractiveDimension;
+              Widget row(int value) {
+                final mine = score == value;
+                final count = counts[value - 1];
+                final label = mine ? mark : style;
+                final percentage = total == 0 ? 0 : (100 * count / total).round();
+                final hint = mine ? Text('我的评分', style: mark) : null;
+                return Tooltip(
+                  message: '$value 分，$count 票',
+                  child: Container(
+                    alignment: Alignment.center,
+                    constraints: BoxConstraints(minHeight: height),
+                    padding: const EdgeInsets.symmetric(horizontal: CampusGap.small),
+                    decoration: mine
+                        ? BoxDecoration(
+                            color: palette.selectedFill,
+                            borderRadius: BorderRadius.circular(CampusGap.small),
+                          )
+                        : null,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Row(
+                          spacing: CampusGap.small,
+                          children: [
+                            SizedBox(
+                              width: digitWidth,
+                              child: Text('$value', textAlign: TextAlign.end, style: label),
+                            ),
+                            Expanded(
+                              child: FractionallySizedBox(
+                                alignment: Alignment.centerLeft,
+                                widthFactor: peak == 0 ? 0 : count / peak,
+                                child: Container(
+                                  height: CampusGap.small,
+                                  decoration: ShapeDecoration(
+                                    shape: const StadiumBorder(),
+                                    color: mine ? palette.accent : palette.outline,
+                                  ),
                                 ),
-                                child: count <= 0
-                                    ? null
-                                    : FractionallySizedBox(
-                                        heightFactor: count / peak,
-                                        widthFactor: 1,
-                                        child: DecoratedBox(
-                                          decoration: ShapeDecoration(
-                                            shape: const StadiumBorder(),
-                                            color: count == peak ? palette.attentionText : palette.onSurfaceVariant,
-                                          ),
-                                        ),
-                                      ),
                               ),
-                              ExcludeSemantics(child: Text('${index + 1}', style: labelStyle)),
-                            ],
-                          ),
+                            ),
+                            SizedBox(
+                              width: percentWidth,
+                              child: Text('$percentage%', style: label, textAlign: TextAlign.end),
+                            ),
+                            if (inline) SizedBox(width: hintWidth, child: hint),
+                          ],
                         ),
-                      ),
-                  ],
-                ),
-              );
+                        if (!inline && hint != null) hint,
+                      ],
+                    ),
+                  ),
+                );
+              }
+
+              return Column(children: [for (var value = 10; value > 0; value--) row(value)]);
             },
           ),
         ],
@@ -97,123 +130,151 @@ class AnimeRatingChart extends StatelessWidget {
   }
 }
 
-Future<AnimeFollowRecord?> editAnimeFollow(BuildContext context, AnimeFollowRecord record) =>
-    showCampusDialog<AnimeFollowRecord>(
-      context: context,
-      builder: (_) => _ReviewDialog(record),
-    );
+/// 取图沿用当前页面的 AnimePosterScope。保存与分享直接导出已经展示的画面，不再请求原地址。
+class AnimeCoverViewer extends StatefulWidget {
+  const AnimeCoverViewer({super.key, required this.url, required this.title, this.fallbackUrl});
 
-class _ReviewDialog extends StatefulWidget {
-  const _ReviewDialog(this.record);
-
-  final AnimeFollowRecord record;
+  final String url;
+  final String title;
+  final String? fallbackUrl;
 
   @override
-  State<_ReviewDialog> createState() => _ReviewDialogState();
+  State<AnimeCoverViewer> createState() => _AnimeCoverViewerState();
 }
 
-class _ReviewDialogState extends State<_ReviewDialog> {
-  final _form = GlobalKey<FormState>();
-  late int _score = widget.record.score;
-  late String _comment;
-  late List<String> _tags;
+enum _CoverAction { save, share }
 
-  List<String> _parseTags(String? input) {
-    // 只编辑评分或吐槽时，保留同步回来的原标签（标签本身可能含逗号）。
-    if (input == widget.record.tags.join('，')) return widget.record.tags;
-    return (input ?? '').split(RegExp('[,，、]')).map((tag) => tag.trim()).where((tag) => tag.isNotEmpty).toSet().toList();
+class _AnimeCoverViewerState extends State<AnimeCoverViewer> {
+  late final _listener = ImageStreamListener(_ready, onError: _failed, reportErrors: false);
+  ImageStream? _stream;
+  ImageInfo? _frame;
+  bool _error = false;
+  _CoverAction? _pending;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_frame == null && _stream == null && !_error) _load();
   }
 
-  void _submit() {
-    if (ModalRoute.of<AnimeFollowRecord>(context)?.isCurrent != true || !_form.currentState!.validate()) return;
-    if (_score < 0 || _score > 10) {
-      showCampusToast(context, '请重新选择个人评分');
-      return;
+  void _load() {
+    final size = MediaQuery.sizeOf(context);
+    final provider = animePosterProvider(
+      context,
+      url: widget.url,
+      fallbackUrl: widget.fallbackUrl,
+      width: size.width,
+      height: size.height,
+      manual: true,
+    );
+    _stream = provider.resolve(createLocalImageConfiguration(context));
+    _stream!.addListener(_listener);
+  }
+
+  void _detach() {
+    _stream?.removeListener(_listener);
+    _stream = null;
+  }
+
+  void _ready(ImageInfo info, bool synchronous) {
+    _detach();
+    setState(() => _frame = info);
+  }
+
+  void _failed(Object error, StackTrace? stack) {
+    _detach();
+    setState(() => _error = true);
+  }
+
+  @override
+  void dispose() {
+    _detach();
+    _frame?.dispose();
+    super.dispose();
+  }
+
+  Future<void> _export(_CoverAction action) async {
+    final frame = _frame;
+    if (frame == null || _pending != null) return;
+    setState(() => _pending = action);
+    final image = frame.image.clone();
+    final share = action == _CoverAction.share;
+    File? file;
+    try {
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      if (data == null) throw const FormatException('图片无法导出');
+      final name = 'SuperXD-anime-${DateTime.now().microsecondsSinceEpoch}.png';
+      final cache = await getTemporaryDirectory();
+      file = File(path.join(cache.path, name));
+      await file.writeAsBytes(Uint8List.sublistView(data), flush: true);
+      if (!mounted || ModalRoute.isCurrentOf(context) != true) return;
+      final ok = share
+          ? await ChannelFilePublisher.shareImage(source: file.path, filename: name, mimeType: 'image/png')
+          : await ChannelFilePublisher().publishExternal(source: file.path, filename: name, mimeType: 'image/png') !=
+                null;
+      if (mounted) {
+        if (!ok) {
+          showCampusToast(context, share ? '未能打开分享' : '图片未保存');
+        } else if (!share) {
+          showCampusToast(context, campusIsOhos ? '已保存到下载目录' : '已保存到相册');
+        }
+      }
+    } catch (error, stack) {
+      campusLog('[Anime] action=cover_${action.name} errorType=${error.runtimeType}\n$stack');
+      if (mounted) showCampusToast(context, share ? '分享失败' : '保存失败');
+    } finally {
+      image.dispose();
+      try {
+        if (file != null && await file.exists()) await file.delete();
+      } catch (error, stack) {
+        campusLog('[Anime] action=cover_cleanup errorType=${error.runtimeType}\n$stack');
+      }
+      if (mounted) setState(() => _pending = null);
     }
-    _form.currentState!.save();
-    Navigator.pop(context, widget.record.copyWith(
-      score: _score,
-      comment: _comment,
-      tags: _tags,
-      updatedAt: DateTime.now().toUtc(),
-    ));
   }
+
+  Widget _button(_CoverAction action, String label, IconData icon) => CampusGlassCircleButton(
+    label: label,
+    icon: CampusIcon(icon),
+    size: 44,
+    busy: action == _pending,
+    onPressed: _pending == null ? () => _export(action) : null,
+  );
 
   @override
   Widget build(BuildContext context) {
-    final gap = campusFieldGap(context);
-    return CampusGlassDialog(
-      title: const Text('我的评价'),
-      scrollable: true,
-      content: Form(
-        key: _form,
-        child: Padding(
-          padding: EdgeInsets.only(top: gap),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: gap,
-            children: [
-              CampusMenuField<int>(
-                label: '个人评分',
-                value: _score,
-                items: [
-                  const CampusMenuItem(value: 0, label: '未评分', icon: CampusIcons.unfavorite),
-                  for (var i = 10; i >= 1; i--)
-                    CampusMenuItem(value: i, label: '$i 分', icon: CampusIcons.favorite),
-                ],
-                onChanged: (value) => setState(() => _score = value),
-              ),
-              TextFormField(
-                initialValue: widget.record.comment,
-                decoration: const InputDecoration(labelText: '吐槽', alignLabelWithHint: true, errorMaxLines: 2),
-                minLines: 3,
-                maxLines: 5,
-                maxLength: 380,
-                // 输入框按字素计数，同步协议按 Unicode 码点计数。
-                validator: (input) {
-                  final comment = input ?? '';
-                  if (comment.runes.length > 380) return '吐槽最多 380 字';
-                  return AnimeSyncLocalFollow.isPortableComment(comment) ? null : '请移除链接、路径、媒体文件名或敏感信息';
-                },
-                onSaved: (input) => _comment = input ?? '',
-              ),
-              TextFormField(
-                initialValue: widget.record.tags.join('，'),
-                decoration: const InputDecoration(
-                  labelText: '我的标签',
-                  helperText: '逗号分隔，最多 10 个',
-                  helperMaxLines: 2,
-                  errorMaxLines: 2,
-                ),
-                maxLines: 3,
-                minLines: 1,
-                textInputAction: TextInputAction.done,
-                onFieldSubmitted: (_) => _submit(),
-                validator: (input) {
-                  final tags = _parseTags(input);
-                  if (tags.length > 10) return '标签最多 10 个';
-                  if (tags.any((tag) => tag.runes.length > 10)) return '每个标签限 10 字';
-                  if (!tags.every(AnimeSyncLocalFollow.isPortableTag)) return '请移除链接、路径、媒体文件名或敏感信息';
-                  return null;
-                },
-                onSaved: (input) => _tags = _parseTags(input),
-              ),
-            ],
-          ),
-        ),
+    final frame = _frame;
+    return Scaffold(
+      appBar: CampusModuleBar(
+        title: Text(widget.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: [
+          if (frame != null && campusOs != CampusOs.other)
+            _button(_CoverAction.save, campusIsOhos ? '保存到下载目录' : '保存到相册', CampusIcons.download),
+          // iOS 的图片分享通道仅接收漫画临时目录中的单页。
+          if (frame != null && (campusIsAndroid || campusIsOhos))
+            _button(_CoverAction.share, '分享图片', CampusIcons.share),
+        ],
       ),
-      actions: [
-        TextButton.icon(
-          onPressed: () => Navigator.pop(context),
-          icon: const CampusIcon(CampusIcons.close),
-          label: const Text('取消'),
-        ),
-        FilledButton.icon(
-          onPressed: _submit,
-          icon: const CampusIcon(CampusIcons.success),
-          label: const Text('保存'),
-        ),
-      ],
+      body: _error
+          ? CampusLoadError(
+              message: '图片加载失败',
+              onRetry: () {
+                setState(() => _error = false);
+                _load();
+              },
+            )
+          : frame == null
+          ? const Center(child: CampusLoader())
+          : InteractiveViewer(
+              maxScale: 5,
+              child: SizedBox.expand(
+                child: Semantics(
+                  image: true,
+                  label: widget.title,
+                  child: RawImage(image: frame.image, fit: BoxFit.contain),
+                ),
+              ),
+            ),
     );
   }
 }

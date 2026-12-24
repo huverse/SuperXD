@@ -116,6 +116,7 @@ final class AnimePlaybackSession {
     required this.workspace,
     required this.settings,
     required this.onState,
+    this.onEnded,
     required this.onFailure,
     required this.onShaderError,
     required this.onSeek,
@@ -222,6 +223,7 @@ final class AnimePlaybackSession {
           if (!done || !_ready || _disposed || failed) return;
           if (duration > Duration.zero) position = duration;
           clock.update(position: position, playing: false);
+          onEnded?.call();
           onState();
         }),
       );
@@ -234,6 +236,7 @@ final class AnimePlaybackSession {
   final AnimeSettings settings;
   final AnimeMediaClock clock;
   final void Function() onState, onFailure, onShaderError;
+  final void Function()? onEnded;
   final Future<void> Function(Duration) onSeek;
   final Future<void> Function(String)? sendChat;
   final AnimeDanDanSearch? searchDanDan;

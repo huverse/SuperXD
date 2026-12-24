@@ -138,6 +138,11 @@ class AnimeSyncplayController extends ChangeNotifier {
   // 只保留本次入房后最近的百条，不落盘，也不转给弹幕引擎。
   final _messages = <AnimeRoomChat>[];
   bool get connected => _phase == _Phase.connected;
+
+  // 房间协议不下发角色。当前界面只有「创建房间」发起者可手动跳转，
+  // 通过邀请或填写房间名加入的成员跟随远端时钟。
+  bool _createdHere = false;
+  bool get canSeek => _phase == _Phase.idle || _createdHere;
   String? get warning => _warning;
   bool get _ready => connected && !_switching && _readyVersion == _mediaVersion && _announced == _identity;
 
@@ -201,7 +206,13 @@ class AnimeSyncplayController extends ChangeNotifier {
     builder: (_) => CampusSheetPanel(child: _RoomSheet(this, invitation)),
   );
 
-  Future<void> join({required String address, required String username, required String room, String? password}) async {
+  Future<void> join({
+    required String address,
+    required String username,
+    required String room,
+    String? password,
+    bool createdHere = false,
+  }) async {
     final factory = open;
     if (_disposed || _phase != _Phase.idle || factory == null) return;
     final endpoint = Uri.tryParse(address.trim());
@@ -223,6 +234,7 @@ class AnimeSyncplayController extends ChangeNotifier {
       return;
     }
     final generation = ++_generation;
+    _createdHere = createdHere;
     _roomName = room.trim();
     _self = username.trim();
     _phase = _Phase.joining;
@@ -461,6 +473,7 @@ class AnimeSyncplayController extends ChangeNotifier {
     _events = null;
     _chats = null;
     _phase = _Phase.idle;
+    _createdHere = false;
     _warning = null;
     _pending = null;
     _users = const [];
@@ -553,6 +566,7 @@ class _RoomSheetState extends State<_RoomSheet> {
     }
     if (create) _name.text = 'SXD-${const Uuid().v4()}';
     final joining = room.join(
+      createdHere: create,
       address: widget.invitation?.endpoint.toString() ?? _address.text,
       username: _nickname.text,
       room: widget.invitation?.room ?? _name.text,

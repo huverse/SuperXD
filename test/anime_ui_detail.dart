@@ -18,6 +18,11 @@ import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_character_sheet.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_detail_tabs.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_downloads_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_source_sheet.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_search_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/toolbox_image.dart';
@@ -47,12 +52,33 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
   final episodeRequests = <int>[];
   @override
   bool browseAllowed = true;
+  @override
+  bool autoBrowseAllowed = true;
   final subjects = <int>[];
   bool failComments = false;
   bool failedProfile = false;
   String? search;
   String? literalTag;
   final save = Completer<void>();
+  final progress = <String, AnimeWatchProgress>{};
+  final pendingComments = <int, Completer<List<AnimeDetailComment>>>{};
+  List<AnimeEpisode>? catalog;
+
+  @override
+  Future<List<AnimeEpisode>> listEpisodes(String subjectId, {String? seasonId}) async => [];
+
+  @override
+  Future<Map<String, AnimeWatchProgress?>> loadTrackingProgress(String subjectId, Set<String> episodeIds) async => {
+    for (final id in episodeIds)
+      if (progress.containsKey(id)) id: progress[id],
+  };
+
+  @override
+  Future<void> saveProgress(AnimeWatchProgress row) async => progress[row.episodeId] = row;
+
+  @override
+  Future<AnimeWatchProgress?> loadProgress(String subjectId, String episodeId) async => progress[episodeId];
+
   List<AnimePerson> staff = const [];
   AnimeSeries? graph;
 
@@ -70,7 +96,7 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
     Future<void>? cancel,
   }) async {
     literalTag = tag;
-    return AnimeSubjectsPage(items: <AnimeSubject>[], hasMore: false, nextOffset: 0);
+    return AnimeSubjectsPage(items: [_title(4)], hasMore: false, nextOffset: 1);
   }
 
   @override
@@ -82,11 +108,15 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
   @override
   Future<AnimeEpisodesPage> fetchSubjectEpisodes(int subjectId, {int offset = 0}) async {
     episodeRequests.add(offset);
+    if (catalog case final items?) return (items: items, hasMore: false, nextOffset: items.length);
     return (
       items: [
         AnimeEpisode(
-          subjectId: 'bgm:$subjectId', seasonId: 's1', episodeId: 'bgmep:$offset',
-          episodeNumber: offset + 1.0, titleCn: '合成分集 $offset',
+          subjectId: 'bgm:$subjectId',
+          seasonId: 's1',
+          episodeId: 'bgmep:$offset',
+          episodeNumber: offset + 1.0,
+          titleCn: '合成分集 $offset',
           bangumiEpisodeId: 100 + offset,
           commentCount: 6,
           summary: '合成简介 $offset',
@@ -101,6 +131,7 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
   @override
   Future<List<AnimeDetailComment>> fetchEpisodeComments(int episodeId) async {
     discussions.add(episodeId);
+    if (pendingComments[episodeId] case final pending?) return pending.future;
     if (failComments) throw StateError('模拟失败');
     return [AnimeDetailComment(content: '本集讨论 $episodeId')];
   }
@@ -110,8 +141,7 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
     commentRequests.add(offset);
     if (failComments) throw StateError('模拟失败');
     return [
-      for (var i = offset; i < offset + limit && i < 21; i++)
-        AnimeDetailComment(content: '番剧吐槽 $i', nickname: '观众甲'),
+      for (var i = offset; i < offset + limit && i < 21; i++) AnimeDetailComment(content: '番剧吐槽 $i', nickname: '观众甲'),
     ];
   }
 
@@ -121,36 +151,46 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
       id: 12,
       name: '主角甲',
       relation: '主角',
-      actors: [(id: 51, name: '声优甲', image: '', positions: ['配音'])],
+      actors: [
+        (id: 51, name: '声优甲', image: '', positions: ['配音']),
+      ],
     ),
   ];
 
   @override
   Future<AnimeCharacterProfile> fetchCharacterDetail(int characterId) async {
     if (failedProfile) throw StateError('模拟失败');
-    return AnimeCharacterProfile(id: characterId, name: '主角甲', summary: '黄昏来访的角色');
+    return AnimeCharacterProfile(id: characterId, name: '主角甲', summary: '生日：1 月 2 日\n黄昏来访的角色');
   }
 
   @override
   Future<List<AnimeDetailComment>> fetchCharacterComments(int characterId) async => const [
-    AnimeDetailComment(content: '角色评论甲', replies: [AnimeDetailComment(content: '楼中楼')]),
+    AnimeDetailComment(
+      content: '角色评论甲',
+      replies: [AnimeDetailComment(content: '楼中楼')],
+    ),
   ];
 
   @override
   Future<List<AnimePerson>> fetchSubjectStaff(int subjectId) async => staff;
 
   @override
-  Future<AnimeSeries> fetchRelationGraph(int subjectId, {AnimeSubject? root}) async => graph ?? AnimeSeries(
-    watchOrder: [for (var i = 1; i <= 3; i++) _title(i)],
-    prequels: [_title(1)],
-    sequels: [_title(3)],
-    successors: const {1: {2}, 2: {3}},
-    books: const [
-      (bangumiId: 55, title: '合成漫画', kind: AnimeBookKind.manga, image: '', relation: '原作'),
-      (bangumiId: 56, title: '合成轻小说', kind: AnimeBookKind.novel, image: '', relation: '原作'),
-    ],
-    truncated: false,
-  );
+  Future<AnimeSeries> fetchRelationGraph(int subjectId, {AnimeSubject? root}) async =>
+      graph ??
+      AnimeSeries(
+        watchOrder: [for (var i = 1; i <= 3; i++) _title(i)],
+        prequels: [_title(1)],
+        sequels: [_title(3)],
+        successors: const {
+          1: {2},
+          2: {3},
+        },
+        books: const [
+          (bangumiId: 55, title: '合成漫画', kind: AnimeBookKind.manga, image: '', relation: '原作'),
+          (bangumiId: 56, title: '合成轻小说', kind: AnimeBookKind.novel, image: '', relation: '原作'),
+        ],
+        truncated: false,
+      );
 
   @override
   Future<AnimeSubjectsPage> searchSubjects(
@@ -168,6 +208,26 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
 
   @override
   Future<List<AnimeSearchHistoryItem>> listSearchHistory() async => [];
+}
+
+class _OfflineWorkspace extends _Workspace implements AnimeDownloadsPort {
+  final changes = StreamController<void>.broadcast();
+  final checked = <String>[];
+
+  @override
+  List<AnimeDownloadItem> downloadTasks = [];
+
+  @override
+  Future<void> downloadsReady({bool retry = false}) async {}
+
+  @override
+  Stream<void> get downloadChanges => changes.stream;
+
+  @override
+  Future<String?> offlinePath(String taskKey) async {
+    checked.add(taskKey);
+    return 'offline.mp4';
+  }
 }
 
 class _RestoredWorkspace extends _Workspace {
@@ -191,7 +251,10 @@ class _RestoredWorkspace extends _Workspace {
   @override
   Future<List<AnimeFollowRecord>> listFollows([AnimeFollowQuery query = const AnimeFollowQuery()]) async => [
     AnimeFollowRecord(
-      subjectId: item.subjectId, subject: item, status: AnimeFollowStatus.watching, updatedAt: item.updatedAt,
+      subjectId: item.subjectId,
+      subject: item,
+      status: AnimeFollowStatus.watching,
+      updatedAt: item.updatedAt,
     ),
   ];
 
@@ -209,9 +272,27 @@ Future<_Workspace> _pump(WidgetTester tester) async {
   return workspace;
 }
 
+Future<void> _show(WidgetTester tester, String label) async {
+  final item = find.text(label);
+  if (item.evaluate().isEmpty) {
+    final pane = find.descendant(of: find.byType(AnimeDetailTabs), matching: find.byType(CustomScrollView)).first;
+    await tester.scrollUntilVisible(
+      item,
+      250,
+      scrollable: find.descendant(of: pane, matching: find.byType(Scrollable)).first,
+    );
+  }
+  await Scrollable.ensureVisible(tester.element(item), alignment: .5);
+  await tester.pumpAndSettle();
+}
+
 Future<void> _tap(WidgetTester tester, String label) async {
-  final finder = find.text(label);
-  await tester.ensureVisible(finder);
+  final finder = label == '续集' || label == '番外'
+      ? find.ancestor(of: find.text(label), matching: find.byType(ToolboxImageButton))
+      : find.text(label);
+  if (finder.hitTestable().evaluate().isEmpty) {
+    await Scrollable.ensureVisible(tester.element(finder), alignment: .5);
+  }
   await tester.pumpAndSettle();
   await tester.tap(finder);
   await tester.pumpAndSettle();
@@ -229,6 +310,18 @@ List<String> _captureErrors() {
   campusLog = logs.add;
   return logs;
 }
+
+AnimeEpisode _episode(int id, {int? number, AnimeEpisodeKind kind = AnimeEpisodeKind.main, DateTime? airDate}) =>
+    AnimeEpisode(
+      subjectId: 'bgm:2',
+      seasonId: 's1',
+      episodeId: 'bgmep:$id',
+      bangumiEpisodeId: id,
+      episodeNumber: (number ?? id).toDouble(),
+      title: '测试集 $id',
+      kind: kind,
+      airDate: airDate,
+    );
 
 void main() => detailTests();
 
@@ -279,16 +372,224 @@ void detailTests() {
     expect(find.text('合成简介 0'), findsOneWidget);
     expect(find.text('00:24:00'), findsOneWidget);
     workspace.failComments = true;
-    await _tap(tester, '6 条评论');
+    final button = find.byTooltip('6 条评论');
+    expect(tester.getSize(button).height, greaterThanOrEqualTo(48));
+    await tester.tap(button);
+    await tester.pumpAndSettle();
     expect(find.text('评论加载失败'), findsOneWidget);
     expect(errors.single, contains('action=episode_comments errorType=StateError'));
     workspace.failComments = false;
     await _tap(tester, '重试');
+    expect(find.text('本集讨论 100'), findsNothing);
+    expect(find.text('评论可能剧透'), findsOneWidget);
+    await _tap(tester, '先折叠内容');
     expect(find.text('本集讨论 100'), findsOneWidget);
     expect(workspace.discussions, [100, 100]);
     expect(workspace.commentRequests, isEmpty);
     expect(workspace.episodeRequests, [0]);
     _layout(tester);
+  });
+
+  testWidgets('初始分集保持吸顶，未播出集不播放仍能看评论，特别篇与 OP 单列', (tester) async {
+    final workspace = _Workspace()
+      ..catalog = [
+        _episode(11, airDate: DateTime.now().toUtc().add(const Duration(days: 2))),
+        _episode(12, kind: AnimeEpisodeKind.sp),
+        _episode(13, kind: AnimeEpisodeKind.op),
+      ];
+    final opened = <AnimePlayLaunchRequest>[];
+    final service = AnimeService(workspace: workspace, onOpenPlayer: (request) async => opened.add(request));
+    addTearDown(service.dispose);
+    await animePump(tester, AnimeDetailPage(service: service, subject: _title(2), initialTab: AnimeDetailTab.episodes));
+    expect(workspace.episodeRequests, [0]);
+    expect(findDotted('未播出', containing: true), findsOneWidget);
+    expect(find.text('正片'), findsOneWidget);
+    expect(find.text('特别篇'), findsOneWidget);
+    await tester.tap(find.text('测试集 11'));
+    await tester.pumpAndSettle();
+    expect(opened, isEmpty);
+    expect(find.byType(AnimeSourceSheet), findsNothing);
+    await tester.tap(find.byTooltip('分集评论').first);
+    await tester.pumpAndSettle();
+    expect(workspace.discussions, [11]);
+    expect(find.text('评论可能剧透'), findsOneWidget);
+    expect(find.text('本集讨论 11'), findsNothing);
+    await tester.tap(find.byTooltip('关闭').first);
+    await tester.pumpAndSettle();
+    await _show(tester, 'OP / ED');
+    expect(find.text('OP / ED'), findsOneWidget);
+  });
+
+  testWidgets('分集标记看过和没看不写播放时间，保留已有进度和线路', (tester) async {
+    final workspace = await _pump(tester);
+    final playedAt = DateTime.utc(2025);
+    workspace.catalog = [_episode(1), _episode(2)];
+    workspace.progress['ep:main:2'] = AnimeWatchProgress(
+      subjectId: 'bgm:2',
+      episodeId: 'ep:main:2',
+      sourceId: 'source',
+      roadKey: 'road',
+      seasonId: 's1',
+      positionMs: 65000,
+      durationMs: 120000,
+      updatedAt: playedAt,
+    );
+    await _tap(tester, '分集');
+    expect(find.text('看到 01:05'), findsOneWidget);
+    Future<void> mark(int id, String label) async {
+      await tester.longPress(find.text('测试集 $id'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+
+    await mark(1, '标为看过');
+    expect(workspace.progress['ep:main:1']!.completed, isTrue);
+    expect(workspace.progress['ep:main:1']!.lastPlayedAt, isNull);
+    await tester.tap(find.byTooltip('分集评论').first);
+    await tester.pumpAndSettle();
+    expect(find.text('本集讨论 1'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭').first);
+    await tester.pumpAndSettle();
+    await mark(1, '标为没看');
+    expect(workspace.progress['ep:main:1']!.completed, isFalse);
+    expect(workspace.progress['ep:main:1']!.lastPlayedAt, isNull);
+    await mark(2, '标为看过');
+    final saved = workspace.progress['ep:main:2']!;
+    expect(saved.lastPlayedAt, playedAt);
+    expect(saved.positionMs, 65000);
+    expect(saved.playbackCompleted, isFalse);
+    expect(saved.completed, isTrue);
+    expect(saved.roadKey, 'road');
+    expect(saved.sourceId, 'source');
+  });
+
+  testWidgets('分集行按唯一类型集号续播，重号只带真实集号进搜源', (tester) async {
+    final workspace = _Workspace()..catalog = [_episode(3), _episode(4), _episode(5, number: 4)];
+    final opened = <AnimePlayLaunchRequest>[];
+    final service = AnimeService(workspace: workspace, onOpenPlayer: (request) async => opened.add(request));
+    addTearDown(service.dispose);
+    for (final id in [3, 4]) {
+      workspace.progress['ep:main:$id'] = AnimeWatchProgress(
+        subjectId: 'bgm:2',
+        episodeId: 'ep:main:$id',
+        sourceId: 'source',
+        roadKey: 'road',
+        seasonId: 's1',
+        positionMs: 65000,
+        durationMs: 120000,
+        updatedAt: DateTime.utc(2026),
+      );
+    }
+    await animePump(tester, AnimeDetailPage(service: service, subject: _title(2)));
+    await _tap(tester, '分集');
+    await _tap(tester, '测试集 3');
+    expect(opened.single.episodeId, 'ep:main:3');
+    expect(opened.single.resumeMs, 65000);
+    await _tap(tester, '测试集 5');
+    expect(opened, hasLength(1));
+    final sheet = tester.widget<AnimeSourceSheet>(find.byType(AnimeSourceSheet));
+    expect(sheet.target?.episodeId, 'bgmep:5');
+    expect(sheet.target?.bangumiEpisodeId, 5);
+  });
+
+  testWidgets('分集下载完成后在原位显示，已下载优先复核成品并保留原播放位置', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final workspace = _OfflineWorkspace()..catalog = [_episode(3)];
+    workspace.progress['ep:main:3'] = AnimeWatchProgress(
+      subjectId: 'bgm:2',
+      episodeId: 'ep:main:3',
+      sourceId: 'source',
+      roadKey: 'road',
+      seasonId: 's1',
+      positionMs: 65000,
+      durationMs: 120000,
+      updatedAt: DateTime.utc(2026),
+    );
+    final opened = <AnimePlayLaunchRequest>[];
+    final service = AnimeService(workspace: workspace, onOpenPlayer: (request) async => opened.add(request));
+    addTearDown(service.dispose);
+    addTearDown(workspace.changes.close);
+    await animePump(tester, AnimeDetailPage(service: service, subject: _title(2)));
+    await _tap(tester, '分集');
+    expect(find.byTooltip('已下载'), findsNothing);
+    workspace.downloadTasks.add(
+      AnimeDownloadItem(
+        taskKey: 'saved',
+        subject: _title(2),
+        episodeId: 'ep:main:3',
+        episodeTitle: '测试集 3',
+        sourceId: 'source',
+        roadKey: 'road',
+        state: AnimeDownloadState.completed,
+        episode: AnimeEpisode.fromJson({..._episode(3).toJson(), 'episodeId': 'ep:main:3'}),
+      ),
+    );
+    workspace.changes.add(null);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('已下载'), findsOneWidget);
+    await _tap(tester, '测试集 3');
+    expect(workspace.checked, ['saved']);
+    expect(opened.single.offlinePath, 'offline.mp4');
+    expect(opened.single.resumeMs, 65000);
+    expect(opened.single.episode.bangumiEpisodeId, 3);
+  });
+
+  testWidgets('播放器评论换集丢弃旧响应，缺编号和端口时不假装可以读取', (tester) async {
+    final workspace = _Workspace();
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.dispose);
+    final previous = workspace.pendingComments[1] = Completer<List<AnimeDetailComment>>();
+    Future<void> change(AnimeEpisode episode, {bool available = true}) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: Scaffold(
+            body: AnimePlayerCommentsPanel(service: available ? service : null, episode: episode, completed: true),
+          ),
+        ),
+      );
+      await tester.pump();
+    }
+
+    await change(_episode(1));
+    expect(workspace.discussions, [1]);
+    await change(_episode(2));
+    previous.complete(const [AnimeDetailComment(content: '迟到的评论')]);
+    await tester.pumpAndSettle();
+    expect(find.text('本集讨论 2'), findsOneWidget);
+    expect(find.text('迟到的评论'), findsNothing);
+    await change(_episode(3), available: false);
+    expect(find.text('这一集没有对应的讨论'), findsOneWidget);
+    await change(const AnimeEpisode(subjectId: 'bgm:2', seasonId: 's1', episodeId: 'local'));
+    expect(find.text('这一集没有对应的讨论'), findsOneWidget);
+    expect(workspace.discussions, [1, 2]);
+  });
+
+  testWidgets('仅本机时播放器的评论联网授权只对当前集有效', (tester) async {
+    final workspace = _Workspace()..autoBrowseAllowed = false;
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.dispose);
+    Future<void> change(int id) => tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          body: AnimePlayerCommentsPanel(service: service, episode: _episode(id), completed: true),
+        ),
+      ),
+    );
+    await change(1);
+    expect(workspace.discussions, isEmpty);
+    await _tap(tester, '联网查看本集评论');
+    expect(workspace.discussions, [1]);
+    expect(find.text('本集讨论 1'), findsOneWidget);
+    await change(2);
+    await tester.pumpAndSettle();
+    expect(find.text('本集讨论 1'), findsNothing);
+    expect(workspace.discussions, [1]);
+    await _tap(tester, '联网查看本集评论');
+    expect(workspace.discussions, [1, 2]);
+    expect(find.text('本集讨论 2'), findsOneWidget);
   });
 
   testWidgets('平行分支位于观看顺序之后也不标续集，番外单独分组', (tester) async {
@@ -297,13 +598,16 @@ void detailTests() {
       watchOrder: [_title(1), _title(2), _title(3)],
       prequels: [_title(1)],
       sideStories: [_title(4)],
-      successors: const {1: {2, 3}},
+      successors: const {
+        1: {2, 3},
+      },
       books: const [],
       truncated: false,
     );
     await _tap(tester, '关联');
     expect(find.text('前传'), findsOneWidget);
     expect(find.text('续集'), findsNothing);
+    await _show(tester, '番外');
     expect(find.text('番外'), findsOneWidget);
     await _tap(tester, '番外');
     expect(workspace.subjects, [2, 4]);
@@ -327,7 +631,7 @@ void detailTests() {
 
   testWidgets('360dp 大字号下追番保存进度环留在当前胶囊上', (tester) async {
     final workspace = await _pump(tester);
-    final chip = find.text('在看');
+    final chip = find.text('加入追番');
     await tester.tap(chip);
     await tester.pump(const Duration(milliseconds: 220));
     final ring = tester.getRect(find.byType(CampusProgressRing));
@@ -349,13 +653,13 @@ void detailTests() {
   testWidgets('360dp 大字号详情复用头图，展开收起简介和顶栏吸顶', (tester) async {
     await _pump(tester);
     expect(find.byType(CampusHeroBackdrop), findsOneWidget);
-    expect(find.descendant(of: find.byType(AppBar), matching: find.text('蓝色星轨第 2 部')), findsNothing);
+    expect(find.descendant(of: find.byType(CampusModuleBar), matching: find.text('蓝色星轨第 2 部')), findsNothing);
     _layout(tester);
     await _tap(tester, '展开简介');
     expect(find.text('收起简介'), findsOneWidget);
-    await tester.drag(find.byType(CustomScrollView), const Offset(0, -260));
+    await tester.drag(find.byType(CustomScrollView).last, const Offset(0, -260));
     await tester.pumpAndSettle();
-    expect(find.descendant(of: find.byType(AppBar), matching: find.text('蓝色星轨第 2 部')), findsOneWidget);
+    expect(find.descendant(of: find.byType(CampusModuleBar), matching: find.text('蓝色星轨第 2 部')), findsOneWidget);
     _layout(tester);
     await _tap(tester, '收起简介');
     expect(find.text('展开简介'), findsOneWidget);
@@ -365,7 +669,8 @@ void detailTests() {
     final workspace = await _pump(tester);
     await _tap(tester, '校园');
     expect(find.byType(AnimeSearchPage), findsOneWidget);
-    expect(workspace.search, 'tag:校园');
+    expect(workspace.literalTag, '校园');
+    expect(workspace.search, isNull);
     await tester.tap(find.byType(ToolboxImageButton));
     await tester.pumpAndSettle();
     expect(workspace.subjects, [2, 4]);
@@ -380,7 +685,7 @@ void detailTests() {
     await tester.scrollUntilVisible(
       find.text('加载更多吐槽'),
       450,
-      scrollable: find.byType(Scrollable).first,
+      scrollable: find.descendant(of: find.byType(AnimeDetailTabs), matching: find.byType(Scrollable)).last,
     );
     await _tap(tester, '加载更多吐槽');
     expect(workspace.commentRequests, [0, 20]);
@@ -415,6 +720,7 @@ void detailTests() {
     expect(errors.single, contains('action=character errorType=StateError'));
     workspace.failedProfile = false;
     await _tap(tester, '重试');
+    expect(find.text('生日'), findsOneWidget);
     expect(find.text('黄昏来访的角色'), findsOneWidget);
     expect(find.text('声优'), findsOneWidget);
     expect(find.descendant(of: find.byType(AnimeCharacterSheet), matching: find.text('声优甲')), findsOneWidget);
@@ -428,10 +734,16 @@ void detailTests() {
     final workspace = await _pump(tester);
     await _tap(tester, '关联');
     expect(find.text('前传'), findsOneWidget);
-    expect(find.text('本篇'), findsOneWidget);
+    expect(find.text('当前'), findsOneWidget);
     expect(find.text('续集'), findsOneWidget);
-    final xs = ['前传', '本篇', '续集'].map((text) => tester.getCenter(find.text(text)).dx);
-    expect(xs, orderedEquals(xs.toList()..sort()));
+    final ys = [1, 2, 3].map(
+      (id) => tester
+          .getCenter(
+            find.descendant(of: find.byType(AnimeDetailTabs), matching: find.text(_title(id).displayTitle)).first,
+          )
+          .dy,
+    );
+    expect(ys, orderedEquals(ys.toList()..sort()));
     _layout(tester);
     await _tap(tester, '续集');
     expect(workspace.subjects, [2, 3]);
@@ -447,7 +759,8 @@ void detailTests() {
     });
     addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
     await _tap(tester, '关联');
-    expect(find.text('前往漫画'), findsNothing);
+    expect(find.text('打开漫画'), findsNothing);
+    await _show(tester, '原作漫画');
     expect(find.text('原作漫画'), findsOneWidget);
     await tester.ensureVisible(find.text('复制书名').first);
     await tester.pumpAndSettle();
@@ -458,57 +771,102 @@ void detailTests() {
     _layout(tester);
   });
 
+  testWidgets('漫画入口开放时媒介不明仍只可复制书名', (tester) async {
+    final workspace = _Workspace()
+      ..graph = const AnimeSeries(
+        watchOrder: [],
+        truncated: false,
+        books: [(bangumiId: 55, title: '媒介待确认', kind: AnimeBookKind.unknown, image: '', relation: '原作')],
+      );
+    final service = AnimeService(workspace: workspace, mangaAvailable: true);
+    final router = GoRouter(
+      routes: [
+        GoRoute(
+          path: '/',
+          builder: (_, _) => AnimeDetailPage(service: service, subject: _title(2)),
+        ),
+      ],
+    );
+    addTearDown(service.dispose);
+    addTearDown(router.dispose);
+    await tester.pumpWidget(MaterialApp.router(theme: campusTheme(), routerConfig: router));
+    await tester.pumpAndSettle();
+    await _tap(tester, '关联');
+    expect(find.text('媒介待确认'), findsOneWidget);
+    expect(find.text('复制书名'), findsOneWidget);
+    expect(find.text('打开漫画'), findsNothing);
+  });
+
   for (final revoke in [false, true]) {
     testWidgets(revoke ? '关联页已显示时关闭漫画门禁，跳转前重查并提供复制提示' : '漫画可用时通过公开路由直达漫画，轻小说不误跳', (tester) async {
       var enabled = true;
+      Object? target;
       final service = AnimeService(workspace: _Workspace(), mangaAvailable: true, mangaEnabled: () => enabled);
-      final router = GoRouter(routes: [
-        GoRoute(path: '/', builder: (_, _) => AnimeDetailPage(service: service, subject: _title(2))),
-        GoRoute(path: '/toolbox/manga', builder: (_, _) => const Scaffold(body: Text('漫画已打开'))),
-      ]);
+      final router = GoRouter(
+        routes: [
+          GoRoute(
+            path: '/',
+            builder: (_, _) => AnimeDetailPage(service: service, subject: _title(2)),
+          ),
+          GoRoute(
+            path: '/toolbox/manga',
+            builder: (_, state) {
+              target = state.extra;
+              return const Scaffold(body: Text('漫画已打开'));
+            },
+          ),
+        ],
+      );
       addTearDown(service.dispose);
       addTearDown(router.dispose);
       await tester.pumpWidget(MaterialApp.router(theme: campusTheme(), routerConfig: router));
       await tester.pumpAndSettle();
       await _tap(tester, '关联');
-      expect(find.text('前往漫画'), findsOneWidget);
-      await tester.ensureVisible(find.text('前往漫画'));
+      await _show(tester, '打开漫画');
+      expect(find.text('打开漫画'), findsOneWidget);
+      await tester.ensureVisible(find.text('打开漫画'));
       await tester.pumpAndSettle();
       enabled = !revoke;
-      await tester.tap(find.text('前往漫画'));
+      await tester.tap(find.text('打开漫画'));
       await tester.pumpAndSettle();
       expect(find.text('漫画已打开'), revoke ? findsNothing : findsOneWidget);
-      if (revoke) expect(find.text('漫画入口暂不可用，请复制书名搜索'), findsOneWidget);
+      if (revoke) {
+        expect(find.text('漫画入口暂不可用，请复制书名搜索'), findsOneWidget);
+        expect(target, isNull);
+      } else {
+        expect(target, {'initialQuery': '合成漫画', 'bangumiBookId': 55});
+      }
     });
   }
 
-  testWidgets('Bangumi 关系图跨多部前传还原观看顺序，同人多岗位合为一张卡', (tester) async {
+  testWidgets('Bangumi 关系图跨多部前传还原观看顺序，同人多岗位可单独筛选', (tester) async {
     final workspace = await _pump(tester);
-    final client = AnimeBangumiClient(client: MockClient((request) async {
-      final response = switch (request.url.path) {
-        '/v0/subjects/2/persons' => [
-          {'id': 41, 'name': '制作甲', 'relation': '脚本'},
-          {'id': 41, 'name': '制作甲', 'relation': '导演'},
-        ],
-        '/v0/subjects/2/subjects' => [
-          {'id': 3, 'name': '合成终章', 'relation': '续集'},
-          {'id': 1, 'name': '合成前传', 'relation': '前传'},
-          {'id': 5, 'name': '合成原作', 'relation': '原作', 'type': 1},
-        ],
-        '/v0/subjects/1/subjects' => [
-          {'id': 4, 'name': '合成起源', 'relation': '前传'},
-          {'id': 2, 'name': '合成本篇', 'relation': '续集'},
-        ],
-        _ => <Object>[],
-      };
-      return http.Response.bytes(utf8.encode(jsonEncode(response)), 200);
-    }));
+    final client = AnimeBangumiClient(
+      client: MockClient((request) async {
+        final response = switch (request.url.path) {
+          '/v0/subjects/2/persons' => [
+            {'id': 41, 'name': '制作甲', 'relation': '脚本'},
+            {'id': 41, 'name': '制作甲', 'relation': '导演'},
+          ],
+          '/v0/subjects/2/subjects' => [
+            {'id': 3, 'name': '合成终章', 'relation': '续集'},
+            {'id': 1, 'name': '合成前传', 'relation': '前传'},
+            {'id': 5, 'name': '合成原作', 'relation': '原作', 'type': 1},
+          ],
+          '/v0/subjects/1/subjects' => [
+            {'id': 4, 'name': '合成起源', 'relation': '前传'},
+            {'id': 2, 'name': '合成本篇', 'relation': '续集'},
+          ],
+          _ => <Object>[],
+        };
+        return http.Response.bytes(utf8.encode(jsonEncode(response)), 200);
+      }),
+    );
     addTearDown(client.close);
     await tester.runAsync(() async {
       final staff = await client.fetchSubjectStaff(2);
       workspace.staff = [
-        for (final entry in staff)
-          (id: entry.id, name: entry.name, image: entry.image, positions: entry.positions),
+        for (final entry in staff) (id: entry.id, name: entry.name, image: entry.image, positions: entry.positions),
       ];
       final graph = await client.fetchRelationGraph(2);
       expect(graph.watchOrder, [4, 1, 2, 3]);
@@ -520,23 +878,37 @@ void detailTests() {
         truncated: graph.truncated,
         books: [
           for (final book in graph.relatedBooks)
-            (bangumiId: book.id, title: book.title, image: book.image, relation: book.relation, kind: AnimeBookKind.unknown),
+            (
+              bangumiId: book.id,
+              title: book.title,
+              image: book.image,
+              relation: book.relation,
+              kind: AnimeBookKind.unknown,
+            ),
         ],
       );
     });
     await _tap(tester, '关联');
+    await _show(tester, '前传与续集');
     expect(find.text('前传'), findsNWidgets(2));
-    expect(find.text('原作书籍'), findsOneWidget);
+    await _show(tester, '原作');
+    expect(find.text('原作'), findsOneWidget);
     expect(find.text('合成原作'), findsOneWidget);
     await _tap(tester, '制作人员');
+    expect(find.text('制作甲'), findsNWidgets(2));
+    expect(find.text('导演'), findsOneWidget);
+    expect(find.text('脚本'), findsOneWidget);
+    await _tap(tester, '全部岗位');
+    await tester.tap(find.text('导演').last);
+    await tester.pumpAndSettle();
     expect(find.text('制作甲'), findsOneWidget);
-    expect(findDotted('导演 · 脚本'), findsOneWidget);
+    expect(find.text('脚本'), findsNothing);
     _layout(tester);
   });
 
   testWidgets('详情选源入口未接入片源时展示明确提示', (tester) async {
     await _pump(tester);
-    await _tap(tester, '搜源选集');
-    expect(find.text('当前工作区未接入片源服务'), findsOneWidget);
+    await _tap(tester, '搜源观看');
+    expect(find.text('当前工作区未接入番源服务'), findsOneWidget);
   });
 }
