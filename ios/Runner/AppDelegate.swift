@@ -37,11 +37,15 @@ import workmanager_apple
       }
     }
     WorkmanagerPlugin.registerPeriodicTask(withIdentifier: "com.superxd.superxd.autoSync")
+    if let url = launchOptions?[.url] as? URL {
+      _ = animeResolve.consumeRuleLink(url)
+    }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
   override func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
     if mangaOAuth.consume(url) { return true }
+    if animeResolve.consumeRuleLink(url) { return true }
     return super.application(app, open: url, options: options)
   }
 
@@ -62,7 +66,9 @@ import workmanager_apple
     captcha.register(messenger: messenger)
     mangaChallenge.register(messenger: messenger)
     mangaFiles.register(messenger: messenger)
-    animeResolve.register(messenger: messenger)
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "SuperXDAnimeResolve") {
+      animeResolve.register(with: registrar)
+    }
     animeCast.register(messenger: messenger)
     MangaExternalStorage.shared.register(messenger: messenger, foreground: true)
     SensitiveClipboard.register(messenger: messenger)

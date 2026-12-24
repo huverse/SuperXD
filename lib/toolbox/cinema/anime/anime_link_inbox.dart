@@ -46,6 +46,8 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
   static const _rules = MethodChannel('superxd/anime_links');
   static AnimeLinkInbox? _listener;
   static final _payload = RegExp(r'^[a-zA-Z0-9_+/=-]+$');
+  Timer? _rulesTimeout;
+  Completer<List<Object?>?>? _rulesPending;
 
   void _receiveRule(Object? value) {
     if (_disposed || value is! String || value.length > 131072 || !value.startsWith('kazumi://')) return;
@@ -67,8 +69,21 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
     _rules.setMethodCallHandler((call) async {
       if (call.method == 'callback') _receiveRule(call.arguments);
     });
+    final done = _rulesPending = Completer<List<Object?>?>();
+    _rulesTimeout?.cancel();
+    _rulesTimeout = Timer(const Duration(seconds: 3), () {
+      if (!done.isCompleted) done.completeError(TimeoutException('takePending', const Duration(seconds: 3)));
+    });
+    unawaited(_rules.invokeListMethod<Object?>('takePending').then(
+      (value) {
+        if (!done.isCompleted) done.complete(value);
+      },
+      onError: (Object error, StackTrace stack) {
+        if (!done.isCompleted) done.completeError(error, stack);
+      },
+    ));
     try {
-      final pending = await _rules.invokeListMethod<Object?>('takePending').timeout(const Duration(seconds: 3));
+      final pending = await done.future;
       if (_listener == this && pending != null) {
         for (final raw in pending.take(4)) {
           _receiveRule(raw);
@@ -77,7 +92,15 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
     } on MissingPluginException {
       // 桌面和旧宿主仍可手动粘贴规则。
     } catch (error, stack) {
-      campusLog('[AnimeLinks] action=takePending errorType=${error.runtimeType}\n$stack');
+      if (!_disposed) {
+        campusLog('[AnimeLinks] action=takePending errorType=${error.runtimeType}\n$stack');
+      }
+    } finally {
+      if (identical(_rulesPending, done)) {
+        _rulesTimeout?.cancel();
+        _rulesTimeout = null;
+        _rulesPending = null;
+      }
     }
   }
 
@@ -207,6 +230,12 @@ final class AnimeLinkInbox implements MangaOAuthCallbackPort {
 
   void dispose() {
     _disposed = true;
+    _rulesTimeout?.cancel();
+    _rulesTimeout = null;
+    if (_rulesPending != null && !_rulesPending!.isCompleted) {
+      _rulesPending!.complete(null);
+    }
+    _rulesPending = null;
     if (_listener == this) {
       _rules.setMethodCallHandler(null);
       _listener = null;

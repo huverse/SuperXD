@@ -584,10 +584,10 @@ void main() {
       distribution = null;
       await workspace.installPlugin(repo, _id);
       calls.clear();
-      policy.mode = NetworkMode.local;
+      policy.denied = NetworkService.mangaAuto;
       expect(await updates.checkExtensionUpdates(automatic: true), (total: 0, failed: 0, changed: false));
       expect(calls, isEmpty);
-      policy.mode = NetworkMode.online;
+      policy.denied = null;
       expect(await updates.checkExtensionUpdates(automatic: true), (total: 1, failed: 0, changed: false));
       expect(calls, [_repo]);
       await publish(2, '1.1.0', withdrawn: ['1.0.0']);

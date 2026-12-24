@@ -11,10 +11,15 @@ final class AnimeMediaResolveBridge {
   private var spare: AnimeIdleBrowser?
   private let links = AnimeRuleLinks()
 
-  func register(messenger: FlutterBinaryMessenger) {
+  func consumeRuleLink(_ url: URL) -> Bool {
+    links.consume(url)
+  }
+
+  func register(with registrar: FlutterPluginRegistrar) {
+    let messenger = registrar.messenger()
     active?.cancel()
     spare = nil
-    links.register(messenger: messenger)
+    links.register(with: registrar)
     FlutterMethodChannel(name: "superxd/anime_resolve", binaryMessenger: messenger).setMethodCallHandler { [weak self] call, result in
       guard let self, ["resolve", "verifySource", "cancel"].contains(call.method) else {
         result(FlutterMethodNotImplemented)
@@ -55,21 +60,18 @@ final class AnimeMediaResolveBridge {
   }
 }
 
-// 隐式引擎尚未装入 UIWindow。使用 Flutter 现有的场景回退转发，冷启动带入
-// didFinishLaunchingWithOptions，热启动带入 openURL，不再向 AppDelegate 另取引擎。
-private final class AnimeRuleLinks: NSObject, FlutterApplicationLifeCycleDelegate {
+// 隐式引擎尚未装入 UIWindow。按插件登记场景回调（同 MangaOAuthBridge），并由 AppDelegate 兜底 openURL。
+private final class AnimeRuleLinks: NSObject, FlutterSceneLifeCycleDelegate {
   private var channel: FlutterMethodChannel?
   private var pending: [(raw: String, deadline: DispatchTime)] = []
   private var expiry: DispatchWorkItem?
   private var ready = false
 
-  @MainActor func register(messenger: FlutterBinaryMessenger) {
-    if channel == nil {
-      (UIApplication.shared.delegate as? FlutterAppDelegate)?.addApplicationLifeCycleDelegate(self)
-    }
-    let channel = FlutterMethodChannel(name: "superxd/anime_links", binaryMessenger: messenger)
+  func register(with registrar: FlutterPluginRegistrar) {
+    let channel = FlutterMethodChannel(name: "superxd/anime_links", binaryMessenger: registrar.messenger())
     self.channel = channel
     ready = false
+    registrar.addSceneDelegate(self)
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self, call.method == "takePending" else { return result(FlutterMethodNotImplemented) }
       self.ready = true
@@ -82,16 +84,23 @@ private final class AnimeRuleLinks: NSObject, FlutterApplicationLifeCycleDelegat
     }
   }
 
-  func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [AnyHashable: Any]) -> Bool {
-    if let url = launchOptions[UIApplication.LaunchOptionsKey.url] as? URL { _ = accept(url) }
-    return true
+  func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions?) -> Bool {
+    consumeAll(connectionOptions?.urlContexts ?? [])
   }
 
-  func application(_ application: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any]) -> Bool {
-    accept(url)
+  func scene(_ scene: UIScene, openURLContexts urlContexts: Set<UIOpenURLContext>) -> Bool {
+    consumeAll(urlContexts)
   }
 
-  private func accept(_ url: URL) -> Bool {
+  private func consumeAll(_ contexts: Set<UIOpenURLContext>) -> Bool {
+    var handled = false
+    for context in contexts {
+      if consume(context.url) { handled = true }
+    }
+    return handled
+  }
+
+  func consume(_ url: URL) -> Bool {
     // 原始 Base64 大小写敏感，不能经 URL.host 归一化。
     let raw = url.absoluteString
     guard raw.hasPrefix("kazumi://") else { return false }
