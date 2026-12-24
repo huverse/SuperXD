@@ -32,7 +32,7 @@ class LimitedSplash {
   final int width;
   final int height;
   final Duration duration;
-  // 限时窗口（UTC 绝对时刻，对应北京时间 2026-12-16 00:00 至 2026-12-23 00:00）：左闭右开 [startsAt, endsAt)。
+  // 限时窗口按 UTC 绝对时刻判定，左闭右开 [startsAt, endsAt)。
   final DateTime startsAt;
   final DateTime endsAt;
   // 视频稳态画面顶边与底边 6 段中位采样色（ARGB），用于竖屏上下无接缝羽化融合。
@@ -46,6 +46,7 @@ class LimitedSplash {
   final int inkEnd;
 
   double get aspect => width / height;
+  int get totalDays => remainingDaysAt(startsAt);
 
   bool isActiveAt(DateTime instant) {
     final utc = instant.toUtc();
@@ -55,35 +56,16 @@ class LimitedSplash {
   // 档期内剩余展示天数（向上取整，至少 1 天）；档期外返回 0。
   int remainingDaysAt(DateTime instant) {
     if (!isActiveAt(instant)) return 0;
-    final seconds = endsAt.difference(instant.toUtc()).inSeconds;
-    return ((seconds + 86399) ~/ 86400).clamp(1, 30);
+    final remaining = endsAt.difference(instant.toUtc()).inMicroseconds;
+    return (1 + (remaining - 1) ~/ Duration.microsecondsPerDay).clamp(1, 30);
   }
 }
 
 // 仅测试覆写当前时钟用，生产环境为 null。
 DateTime? debugLimitedSplashNowOverride;
 
-final spring2026LimitedSplash = LimitedSplash(
-  id: 'spring_2026_world',
-  title: '她所眷爱的世界',
-  note: 'SuperXD Spring 限时动态开屏',
-  badgeLabel: 'SPRING',
-  videoAsset: 'assets/paintings/spring_2026_world.mp4',
-  posterAsset: 'assets/paintings/spring_2026_world.jpg',
-  width: 1280,
-  height: 720,
-  duration: const Duration(milliseconds: 6867),
-  startsAt: DateTime.utc(2026, 12, 15, 16, 0, 0),
-  endsAt: DateTime.utc(2026, 12, 22, 16, 0, 0),
-  topHorizon: const [0xFF65A0BC, 0xFF7AA2B2, 0xFF5B8CAE, 0xFF3E6589, 0xFF28496E, 0xFF1F3F62],
-  bottomHorizon: const [0xFF0F1E3B, 0xFF0F1E3C, 0xFF172642, 0xFF172744, 0xFF162543, 0xFF0D1D39],
-  skyTop: 0xFF141A22,
-  abyssBottom: 0xFF090F1A,
-  inkStart: 0xFFE8F4FF,
-  inkEnd: 0xFFFFF1CE,
-);
-
-final limitedSplashes = <LimitedSplash>[spring2026LimitedSplash];
+// [人工决策-2026-12-24 12:44:34] 首期档期已结束，移除素材与登记，保留限时开屏和重温入口供后续档期复用。
+final limitedSplashes = <LimitedSplash>[];
 
 LimitedSplash? activeLimitedSplash([DateTime? now]) {
   final instant = now ?? debugLimitedSplashNowOverride ?? DateTime.now();

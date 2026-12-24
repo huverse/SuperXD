@@ -89,14 +89,14 @@
   - festival/reward_kit.dart 提供 RewardTheme、RewardPalette、RewardSurface、RewardLook 与 RewardScene。按 CampusTone 取色。shaders/reward_aurora.frag 由 RewardShaders 缓存，未就绪走退路。RewardSprites 在 CPU 生成像素再上传，未加载不画粒子。
   - festival/reward_card.dart 的 RewardContainer 允许外圈流光溢出，内容卡高至少为宽的 1.3 倍。口令置半透明白框，二维码白底，节日名有宋体包时才用宋体。
   - festival/reward_glow.dart 以种子和相邻色相产生默认流光。festival/reward_stardust.dart 画星尘盘、发光核心和蓄力收放，粒子用 drawRawAtlas 批绘。
-  - about_page.dart 使用测试期图标 assets/app_icon.webp，汇总版本、更新、法务、开屏画作、开源许可、源码和反馈。连点版本七次开开发者模式。按注入能力显示入口，新版安装 14 天内未反馈才给新版本反馈，见 app_feedback_dialog.dart。
+  - about_page.dart 以原创图标 assets/app_icon.webp 和随主题变色的应用名展示品牌，汇总版本、更新、法务、开屏画作、开源许可、源码和反馈。连点版本七次开开发者模式。按注入能力显示入口，新版安装 14 天内未反馈才给新版本反馈，见 app_feedback_dialog.dart。
   - painting_splash.dart 的 PaintingSplash 贴底铺画，只缩小取样区域推近，顶边渐隐至天空。只显示应用签名，按明暗选择墨色。paintingSplashImage 按实际像素解码，系统启动颜色与遮罩见 MainActivity.kt、styles.xml 和 painting_ui_test.dart。
-  - dynamic_splash.dart 的 DynamicSplash 与 DynamicSplashReplayRoute 实现「穹境画卷」限时动态开屏：以极夜冰蓝与采样天幕无接缝融合 16:9 静默 H.264 视频（顶/底三次缓动羽化避开底部书法字）、全屏 120fps 落雪光尘、冰金微光 SuperXD 签名与 SPRING 副标、环形进度跳过胶囊，支持减弱动画与解码异常无感回退静态关键帧，并保持 Offstage/TickerMode 与 onRevealProgress 联动原生底栏。
+  - dynamic_splash.dart 的 DynamicSplash 与 DynamicSplashReplayRoute 实现「穹境画卷」限时动态开屏：以极夜冰蓝与采样天幕无接缝融合 16:9 静默 H.264 视频（顶/底三次缓动羽化避开底部书法字）、全屏 120fps 落雪光尘、冰金微光 SuperXD 签名与档期副标、环形进度跳过胶囊，支持减弱动画与解码异常无感回退静态关键帧，并保持 Offstage/TickerMode 与 onRevealProgress 联动原生底栏。
   - SplashBootstrap 配置的两阶段启动在起笔前静默预挂就绪主应用，慢设备延后。就绪前点按或超时仍保留可见等待，失败进入可重试状态。挂载回调避开构建期。Offstage 与 TickerMode 隔离下层，先放出一帧再溶解，结束移除开屏并调 onGone，不重建应用。时间参数及减少动画见类上决策。
   - splash_signature.dart 用 Hobby 曲线、倾角和书写节奏生成连笔 SuperXD。改字形只改节点，SplashSignaturePainter 按长度推进，圆头线宽随签名缩放。
-  - paintings_page.dart 按用户顺序展示，允许勾选和拖动即存，至少一幅参与开屏。保存进度和成功原位呈现，点图放大全屏、双指缩放、点按或返回缩回。见 domain/painting.dart。
+  - paintings_page.dart 按用户顺序展示，允许勾选和拖动即存，至少一幅参与开屏。保存进度和成功原位呈现，点图放大全屏、双指缩放、点按或返回缩回。限时卡片与排序页从 LimitedSplash 取天数，重温与冷启动开关只在档期内出现，见 domain/painting.dart 和 domain/limited_splash.dart。
   - app_update_dialog.dart 的可选更新能稍后或跳过，用户点更新才下载，核验、授权与安装原地切换。强制更新不可关闭。
-  - legal_page.dart 对应 /legal/service 与 /legal/privacy。正文用 CampusProse，鸿蒙进场分段绘制，更新日期数字和单位不拆。隐私政策按功能写接收方、存储和删除。学习通看第七节，附录依次列第三方、权限、期限、iOS 和鸿蒙差异。服务端共性只在首节写，期限与上限只在附录三写。
+  - legal_page.dart 对应 /legal/service 与 /legal/privacy。正文用 CampusProse，鸿蒙进场分段绘制，更新日期数字和单位不拆。隐私政策按功能写接收方、存储和删除。学习通看第七节，普通影院看第九节，动漫模式看第十节（四）。附录依次列第三方、权限、期限、iOS 和鸿蒙差异。服务端共性只在首节写，期限与上限只在附录三写。
   - 改处理方式、SDK、权限或上限时同步正文、附录和 legalUpdated。实质变化递增 legalRevision 并更新 legalChanges。首次由 askLegalConsent 征同意，拒绝二次确认后退出。更新用 showLegalUpdateNotice，点「知道了」才算已读。鸿蒙首次附迁移说明。决策见文件头及函数，守护见 legal_page_test.dart。
   - app_feedback_dialog.dart 要求明确选择好用与否，附言可选且最多 200 字。原地等待，成功回关于页提示，失败写原因。见 domain/app_health.dart。
   - licenses_page.dart：全部依赖许可 CampusLicensesPage 与应用署名 GalaxyousAttribution。
@@ -125,7 +125,7 @@
 - grades_ui_test.dart、sync_ui_test.dart、sync_merge_test.dart、academic_test.dart 检查成绩、同步与冲突、自动设置、待处理和撤回。
 - navigation_drag_test.dart、shell_layout_test.dart 验证分支、底栏和平台切换。form_spacing_test.dart 使用 form_layout_support.dart。排版、文案和字号改动跑 text_layout_test.dart，text_fit_support.dart 扫描 360dp 大字号、宋体粗体和 411dp 标准下的裁切及孤字。
 - login_page_test.dart 查学校选择器按压与描边圆角一致。school_pages_test.dart 查选校、换校清密、自填校验和在用不可删。edu_password_ui_test.dart 查改密和验证码。
-- appearance_settings_test.dart、wallpaper_test.dart、legal_page_test.dart、about_page_test.dart、app_update_ui_test.dart 查外观、协议、许可与更新。painting_ui_test.dart 查预挂、首帧溶解和顺序调整。
+- appearance_settings_test.dart、wallpaper_test.dart、legal_page_test.dart、about_page_test.dart、app_update_ui_test.dart 查外观、协议、许可与更新。painting_ui_test.dart 查透明启动窗、预挂、首帧溶解和顺序调整。dynamic_splash_test.dart 用合成档期查开关、重温、退场与静态回退。
 - app_account_test.dart 查注册、恢复码、扫码批准、诊断包、联网偏好与删除边界。account_lifecycle_test.dart 查账号入口、切换、节日、新信和游乐场门禁。
 - festival_test.dart 和 reward_sprites_test.dart 查舞台、红包、信件附件、按钮和贴图。领奖时仅显示一个进度图标。nearby_ui_test.dart 查面对面状态与分享，已发送的好友行没有重复发送动作。
 - social_ui_test.dart、share_card_test.dart 和 schedule_merge_test.dart 查接管、换设备、分享引导、卡片、好友课表合并及替换。

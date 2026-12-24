@@ -1,0 +1,6 @@
+{
+  "layered-image": {
+    "background": "$media:sxd_entry_bg",
+    "foreground": "$media:sxd_entry_fg"
+  }
+}

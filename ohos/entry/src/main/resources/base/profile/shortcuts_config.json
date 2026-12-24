@@ -3,7 +3,7 @@
     {
       "shortcutId": "express.identity",
       "label": "$string:shortcut_express_identity",
-      "icon": "$media:icon",
+      "icon": "$media:sxd_entry_flat",
       "wants": [
         {
           "bundleName": "com.superxd.superxd",
@@ -18,7 +18,7 @@
     {
       "shortcutId": "life.zhuli.scan",
       "label": "$string:shortcut_zhuli_scan",
-      "icon": "$media:icon",
+      "icon": "$media:sxd_entry_flat",
       "wants": [
         {
           "bundleName": "com.superxd.superxd",

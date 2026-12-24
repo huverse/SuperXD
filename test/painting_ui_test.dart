@@ -71,9 +71,12 @@ class _TickingState extends State<_Ticking> with SingleTickerProviderStateMixin 
 }
 
 void main() {
-  // 固定时间在限时动态开屏档期之外，避免常规开屏画作画廊与全屏缩放测试随系统日期波动。
-  setUp(() => debugLimitedSplashNowOverride = DateTime.utc(2026, 12, 10));
-  tearDown(() => debugLimitedSplashNowOverride = null);
+  // 常规画廊只测空档期，不受当前日期或后续限时开屏安排影响。
+  setUp(() {
+    final registered = limitedSplashes.toList();
+    limitedSplashes.clear();
+    addTearDown(() => limitedSplashes.addAll(registered));
+  });
 
   Widget splash(Future<void> ready, GlobalKey appKey) => PaintingSplash(
     painting: _painting,
@@ -308,6 +311,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('《合成画作》'), findsOneWidget);
     expect(find.text('《合成第二幅》'), findsOneWidget);
+    expect(find.text('冷启动时播放'), findsNothing);
+    expect(find.text('重温'), findsNothing);
     expect(find.byWidgetPredicate((widget) => widget is DotSeparatedText && widget.text == '测试说明 · 这次开屏'), findsOneWidget, reason: '上次是第二幅，这次轮到第一幅');
     await tester.runAsync(() async {
       await tester.tap(find.text('保存到相册').first);

@@ -32,6 +32,40 @@ const _samplePainting = Painting(
   sky: 0xFFCCCCDD,
 );
 
+LimitedSplash _sampleSplash({Duration duration = const Duration(seconds: 7)}) => LimitedSplash(
+  id: 'sample',
+  title: '合成动态画作',
+  note: '测试说明',
+  badgeLabel: 'SAMPLE',
+  videoAsset: 'test/sample.mp4',
+  posterAsset: _samplePainting.asset,
+  width: 1280,
+  height: 720,
+  duration: duration,
+  startsAt: DateTime.utc(2030, 1, 1, 16),
+  endsAt: DateTime.utc(2030, 1, 4, 16),
+  topHorizon: const [0xFF6688AA, 0xFF557799, 0xFF446688, 0xFF335577, 0xFF224466, 0xFF113355],
+  bottomHorizon: const [0xFF223355, 0xFF112244, 0xFF112233, 0xFF112233, 0xFF112244, 0xFF223355],
+  skyTop: 0xFF141A22,
+  abyssBottom: 0xFF090F1A,
+  inkStart: 0xFFE8F4FF,
+  inkEnd: 0xFFFFF1CE,
+);
+
+final _splash = _sampleSplash();
+
+void _useSampleSchedule() {
+  final registered = limitedSplashes.toList();
+  limitedSplashes
+    ..clear()
+    ..add(_splash);
+  addTearDown(() {
+    limitedSplashes
+      ..clear()
+      ..addAll(registered);
+  });
+}
+
 class _ChildProbe extends StatefulWidget {
   const _ChildProbe();
   static var created = 0;
@@ -88,35 +122,38 @@ void main() {
     campusOverlayDepth.value = 0;
   });
 
-  test('限时动态开屏素材齐全、体积受控，7 天北京时间档期边界精确', () {
-    final video = File(spring2026LimitedSplash.videoAsset);
-    final poster = File(spring2026LimitedSplash.posterAsset);
-    expect(video.existsSync(), isTrue);
-    expect(poster.existsSync(), isTrue);
-    expect(video.lengthSync(), inInclusiveRange(100 * 1024, 2 * 1024 * 1024));
-    expect(poster.lengthSync(), greaterThan(10 * 1024));
+  test('限时开屏素材齐全、体积受控，画作目录不打包未登记的视频与海报', () {
+    final manifest = File(paintingManifest);
+    final registered = {
+      manifest.uri,
+      for (final painting in decodePaintings(manifest.readAsStringSync())) File(painting.asset).uri,
+      for (final splash in limitedSplashes) ...[File(splash.videoAsset).uri, File(splash.posterAsset).uri],
+    };
+    final assets = manifest.parent.listSync().whereType<File>().map((file) => file.uri);
+    expect(assets, unorderedEquals(registered));
+    for (final splash in limitedSplashes) {
+      expect(File(splash.videoAsset).lengthSync(), inInclusiveRange(100 * 1024, 2 * 1024 * 1024));
+      expect(File(splash.posterAsset).lengthSync(), greaterThan(10 * 1024));
+    }
+  });
 
-    // 北京时间 2026-12-15 23:59:59：尚未开始
-    final before = DateTime.utc(2026, 12, 15, 15, 59, 59);
-    expect(spring2026LimitedSplash.isActiveAt(before), isFalse);
-    expect(spring2026LimitedSplash.remainingDaysAt(before), 0);
+  test('限时动态开屏按北京时间零点生效，包含首秒，期满即退出', () {
+    _useSampleSchedule();
+    final start = DateTime.parse('2030-01-02T00:00:00+08:00');
+    final end = DateTime.parse('2030-01-05T00:00:00+08:00');
+    final before = start.subtract(const Duration(microseconds: 1));
+    expect(_splash.remainingDaysAt(before), 0);
     expect(activeLimitedSplash(before), isNull);
+    expect(_splash.remainingDaysAt(start), 3);
+    expect(activeLimitedSplash(start), _splash);
 
-    // 北京时间 2026-12-16 00:00:00：档期首秒，剩余 7 天
-    final start = DateTime.utc(2026, 12, 15, 16, 0, 0);
-    expect(spring2026LimitedSplash.isActiveAt(start), isTrue);
-    expect(spring2026LimitedSplash.remainingDaysAt(start), 7);
-    expect(activeLimitedSplash(start), spring2026LimitedSplash);
-
-    // 北京时间 2026-12-22 12:00:00：最后一天，剩余 1 天
-    final lastDay = DateTime.utc(2026, 12, 22, 4, 0, 0);
-    expect(spring2026LimitedSplash.isActiveAt(lastDay), isTrue);
-    expect(spring2026LimitedSplash.remainingDaysAt(lastDay), 1);
-
-    // 北京时间 2026-12-23 00:00:00：期满自动退出
-    final end = DateTime.utc(2026, 12, 22, 16, 0, 0);
-    expect(spring2026LimitedSplash.isActiveAt(end), isFalse);
-    expect(spring2026LimitedSplash.remainingDaysAt(end), 0);
+    final lastDay = end.subtract(const Duration(days: 1));
+    expect(_splash.remainingDaysAt(lastDay.subtract(const Duration(microseconds: 1))), 2);
+    expect(_splash.remainingDaysAt(lastDay), 1);
+    final last = end.subtract(const Duration(microseconds: 1));
+    expect(_splash.remainingDaysAt(last), 1);
+    expect(activeLimitedSplash(last), _splash);
+    expect(_splash.remainingDaysAt(end), 0);
     expect(activeLimitedSplash(end), isNull);
   });
 
@@ -128,7 +165,7 @@ void main() {
 
     await tester.pumpWidget(
       DynamicSplash(
-        splash: spring2026LimitedSplash,
+        splash: _splash,
         poster: MemoryImage(_posterBytes),
         ready: ready.future,
         shown: Future<void>.value(),
@@ -175,29 +212,9 @@ void main() {
   testWidgets('DynamicSplash：不透明期阻断下层动画并完整播完后自动溶解', (tester) async {
     var ticks = 0;
     var gone = false;
-    final shortSplash = LimitedSplash(
-      id: spring2026LimitedSplash.id,
-      title: spring2026LimitedSplash.title,
-      note: spring2026LimitedSplash.note,
-      badgeLabel: spring2026LimitedSplash.badgeLabel,
-      videoAsset: spring2026LimitedSplash.videoAsset,
-      posterAsset: spring2026LimitedSplash.posterAsset,
-      width: spring2026LimitedSplash.width,
-      height: spring2026LimitedSplash.height,
-      duration: const Duration(milliseconds: 2200),
-      startsAt: spring2026LimitedSplash.startsAt,
-      endsAt: spring2026LimitedSplash.endsAt,
-      topHorizon: spring2026LimitedSplash.topHorizon,
-      bottomHorizon: spring2026LimitedSplash.bottomHorizon,
-      skyTop: spring2026LimitedSplash.skyTop,
-      abyssBottom: spring2026LimitedSplash.abyssBottom,
-      inkStart: spring2026LimitedSplash.inkStart,
-      inkEnd: spring2026LimitedSplash.inkEnd,
-    );
-
     await tester.pumpWidget(
       DynamicSplash(
-        splash: shortSplash,
+        splash: _sampleSplash(duration: const Duration(milliseconds: 2200)),
         poster: MemoryImage(_posterBytes),
         ready: Future<void>.value(),
         shown: Future<void>.value(),
@@ -210,9 +227,9 @@ void main() {
     await tester.pump(const Duration(milliseconds: 900));
     expect(ticks, 0, reason: '不透明期关闭下层 TickerMode');
 
-    // 等签名写完（120ms + 1600ms）后浮现 SPRING 副标，再在末尾自然溶解退场（760ms easeInOutCubic）
+    // 等签名写完（120ms + 1600ms）后浮现副标，再在末尾自然溶解退场（760ms easeInOutCubic）
     await tester.pump(const Duration(milliseconds: 1400));
-    expect(find.text('SPRING'), findsOneWidget);
+    expect(find.text('SAMPLE'), findsOneWidget);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
     expect(gone, isFalse, reason: '自然退场 760ms 中途保持平滑过渡，不硬切');
@@ -230,7 +247,7 @@ void main() {
 
     await tester.pumpWidget(
       DynamicSplash(
-        splash: spring2026LimitedSplash,
+        splash: _splash,
         poster: MemoryImage(_posterBytes),
         ready: Future<void>.value(),
         shown: Future<void>.value(),
@@ -241,13 +258,12 @@ void main() {
       ),
     );
     await tester.pump();
-    // 5.2s 时仍处于正常播放期，不提前退场
-    await tester.pump(const Duration(milliseconds: 5200));
+    // 合成片长 7 秒，在 5.8 秒退场起点前后各取一帧。
+    await tester.pump(const Duration(milliseconds: 5790));
     expect(gone, isFalse);
     expect(find.text('主应用内容'), findsNothing);
 
-    // 约 5.67s（6867ms - 1200ms）提前启动 760ms 跨层溶解，让明亮画面与主应用平滑融合
-    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pump(const Duration(milliseconds: 20));
     expect(find.text('主应用内容'), findsOneWidget, reason: '先放主应用出来画一帧');
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 380));
@@ -266,7 +282,7 @@ void main() {
     var gone = false;
     await tester.pumpWidget(
       SplashBootstrap(
-        limitedSplash: spring2026LimitedSplash,
+        limitedSplash: _splash,
         image: MemoryImage(_posterBytes),
         appReady: Future<Widget>.value(const MaterialApp(home: Scaffold(body: Text('已进入首页')))),
         shown: Future<void>.value(),
@@ -287,7 +303,7 @@ void main() {
     await tester.pump(DynamicSplash.longest);
   });
 
-  testWidgets('关于 › 开屏画作与播放顺序：7 天档期内展示限时卡片、重温浮层及冷启动开关，期满自动隐藏', (tester) async {
+  testWidgets('关于 › 开屏画作与播放顺序：按档期展示限时卡片、重温浮层及冷启动开关，期满自动隐藏', (tester) async {
     const secondPainting = Painting(
       id: 'b',
       title: '合成第二幅',
@@ -304,12 +320,13 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
 
     // 档期内展示限时卡片、冷启动开关与重温按钮
-    debugLimitedSplashNowOverride = DateTime.utc(2026, 12, 16, 2, 0, 0);
+    _useSampleSchedule();
+    debugLimitedSplashNowOverride = _splash.startsAt.add(const Duration(days: 1));
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: PaintingsPage(gallery: gallery)));
     await tester.pumpAndSettle();
 
-    expect(find.text('《她所眷爱的世界》'), findsOneWidget);
-    expect(find.text('限时 7 天 · 剩余 7 天'), findsOneWidget);
+    expect(find.text('《合成动态画作》'), findsOneWidget);
+    expect(find.text('限时 3 天 · 剩余 2 天'), findsOneWidget);
     expect(find.text('冷启动时播放'), findsOneWidget);
     expect(find.text('重温'), findsOneWidget);
     expect(gallery.limitedSplashEnabled, isTrue);
@@ -324,8 +341,9 @@ void main() {
     await tester.tap(find.byTooltip('播放顺序'));
     await tester.pumpAndSettle();
     expect(find.byType(PaintingOrderPage), findsOneWidget);
-    expect(find.text('《她所眷爱的世界》'), findsOneWidget);
-    await tester.tap(find.text('《她所眷爱的世界》'));
+    expect(find.text('《合成动态画作》'), findsOneWidget);
+    expect(find.bySemanticsLabel(RegExp('限时 3 天动态开屏 · 已关闭')), findsOneWidget);
+    await tester.tap(find.text('《合成动态画作》'));
     await tester.pumpAndSettle();
     expect(gallery.limitedSplashEnabled, isTrue);
     await tester.tap(find.byTooltip('返回'));
@@ -347,15 +365,19 @@ void main() {
     expect(campusOverlayDepth.value, 0);
 
     // 档期结束后自动隐藏限时卡片与排序页顶部开关
-    debugLimitedSplashNowOverride = DateTime.utc(2026, 12, 23, 0, 0, 0);
+    debugLimitedSplashNowOverride = _splash.endsAt;
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: PaintingsPage(gallery: gallery)));
     await tester.pumpAndSettle();
-    expect(find.text('《她所眷爱的世界》'), findsNothing);
+    expect(find.text('《合成动态画作》'), findsNothing);
     expect(find.text('冷启动时播放'), findsNothing);
     expect(find.text('重温'), findsNothing);
+    await tester.tap(find.byTooltip('播放顺序'));
+    await tester.pumpAndSettle();
+    expect(find.byType(PaintingOrderPage), findsOneWidget);
+    expect(find.text('《合成动态画作》'), findsNothing);
   });
 
-  test('SuperXD Spring 应用名、正式版 Release 规则与非 GPL 声明三端一致', () {
+  test('SuperXD Spring 应用名、正式版 Release 规则三端一致', () {
     expect(File('android/app/src/alpha/res/values/strings.xml').readAsStringSync(), contains('>SuperXD Spring<'));
     expect(File('ios/Runner.xcodeproj/project.pbxproj').readAsStringSync(), isNot(contains('SuperXD Alpha')));
     expect(File('ios/Runner.xcodeproj/project.pbxproj').readAsStringSync(), contains('APP_DISPLAY_NAME = "SuperXD Spring";'));
@@ -371,7 +393,5 @@ void main() {
     expect(releaseWorkflow, contains(r'[[ "$VERSION" =~ -(alpha|beta|rc)(\.|$) ]]'));
     expect(releaseWorkflow, contains('release_title="SuperXD Spring \$VERSION"'));
     expect(File('tool/release_body.md').readAsStringSync(), startsWith('# SuperXD Spring {{version}}'));
-    expect(File('assets/third_party_notices.txt').readAsStringSync(), contains('spring_2026_world.mp4'));
-    expect(File('README.md').readAsStringSync(), contains('spring_2026_world.mp4'));
   });
 }
