@@ -58,6 +58,7 @@ GoRouter buildRouter({required AppSession session, required AppServices services
       if (toolboxRedirect(tools, toolboxPath(tool), unlocks: unlocks, features: features) != null) break;
       final name = switch (card) {
         AnimeWatchListShare() => 'AnimeSharedListPage',
+        AnimeSyncPlayShare() => 'AnimeShellPage',
         MangaReadingListShare() => 'MangaSharedListPage',
         _ => 'SharedVideoPage',
       };
@@ -126,6 +127,7 @@ GoRouter buildRouter({required AppSession session, required AppServices services
     openVideo: openSharedCard,
     openMangaList: openSharedCard,
     openAnimeList: openSharedCard,
+    openAnimeInvite: openSharedCard,
     openAccount: openAccount,
   );
   final minePage = MinePage(

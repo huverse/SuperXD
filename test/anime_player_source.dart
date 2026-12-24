@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_switch_source_sheet.dart';
 
@@ -57,7 +58,7 @@ Future<({_RouteWorkspace workspace, Future<_Choice?> result})> _open(
   WidgetTester tester,
   List<AnimePlayerSource> alternatives, {
   List<AnimeRouteStat> stats = const [],
-  Stream<List<AnimePlayerSource>> Function()? loadSources,
+  Stream<AnimePlayerSourceBatch> Function()? loadSources,
 }) async {
   tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
   final current = _source('甲源');
@@ -80,10 +81,42 @@ Future<({_RouteWorkspace workspace, Future<_Choice?> result})> _open(
   return (workspace: workspace, result: result);
 }
 
+AnimePlayerSourceBatch _batch(List<AnimePlayerSource> sources) => (
+  name: sources.first.name,
+  hit: AnimeSourceHit(sourceId: sources.first.sourceId, status: AnimeSourceStatus.ok),
+  sources: sources,
+);
+
 void registerSourceTests() {
   group('动漫换源', () {
+    testWidgets('没有成功候选也逐源展示超时、限流和等待时刻', (tester) async {
+      final results = StreamController<AnimePlayerSourceBatch>();
+      final sheet = await _open(tester, [], loadSources: () => results.stream);
+      results.add((
+        name: '慢源',
+        hit: const AnimeSourceHit(sourceId: 'slow', status: AnimeSourceStatus.timeout),
+        sources: const [],
+      ));
+      results.add((
+        name: '备用源',
+        hit: AnimeSourceHit(sourceId: 'limited', status: AnimeSourceStatus.rateLimited, retryAt: DateTime.utc(2026)),
+        sources: const [],
+      ));
+      await results.close();
+      await tester.pumpAndSettle();
+      expect(find.text('没有其他线路提供本集'), findsNothing);
+      expect(find.text('慢源'), findsOneWidget);
+      expect(find.text('超时'), findsOneWidget);
+      expect(find.text('备用源'), findsOneWidget);
+      expect(find.textContaining('请求受限'), findsOneWidget);
+      expect(find.textContaining('后重试'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(await sheet.result, isNull);
+    });
+
     testWidgets('其他片源按批追加，同路去重、错集过滤，新增线路参加择优', (tester) async {
-      final results = StreamController<List<AnimePlayerSource>>();
+      final results = StreamController<AnimePlayerSourceBatch>();
       var loads = 0;
       final sheet = await _open(tester, [], loadSources: () {
         loads++;
@@ -91,12 +124,12 @@ void registerSourceTests() {
       });
       expect(find.text('停止查找'), findsOneWidget);
       final next = _source('乙源', road: '线路二', health: AnimePlayerHealth.ok);
-      results.add([_source('甲源'), _source('特别篇', episode: 'sp'), _source('乙源')]);
+      results.add(_batch([_source('甲源'), _source('特别篇', episode: 'sp'), _source('乙源')]));
       await tester.pump();
       await tester.pump();
       expect(find.text('乙源'), findsOneWidget);
       expect(find.text('特别篇'), findsNothing);
-      results.add([_source('乙源'), next]);
+      results.add(_batch([_source('乙源'), next]));
       await results.close();
       await tester.pumpAndSettle();
       expect(find.text('乙源'), findsNWidgets(2));
@@ -107,11 +140,32 @@ void registerSourceTests() {
       expect(await sheet.result, (source: next, automatic: true));
     });
 
+    testWidgets('未匹配和需验证按返回顺序保留，后到的健康线路仍可择优', (tester) async {
+      final results = StreamController<AnimePlayerSourceBatch>();
+      final sheet = await _open(tester, [], loadSources: () => results.stream);
+      results.add(_batch([_source('错集', episode: 'sp')]));
+      results.add((
+        name: '待验证源',
+        hit: const AnimeSourceHit(sourceId: 'verify', status: AnimeSourceStatus.needVerify),
+        sources: const [],
+      ));
+      final next = _source('乙源', health: AnimePlayerHealth.ok);
+      results.add(_batch([next]));
+      await results.close();
+      await tester.pumpAndSettle();
+      expect(find.text('没有本集'), findsOneWidget);
+      expect(find.text('需要验证'), findsOneWidget);
+      expect(tester.getTopLeft(find.text('待验证源')).dy, lessThan(tester.getTopLeft(find.text('乙源')).dy));
+      await tester.tap(find.text('自动择优'));
+      await tester.pumpAndSettle();
+      expect(await sheet.result, (source: next, automatic: true));
+    });
+
     testWidgets('主动停止保留已找到的线路，可以继续手选', (tester) async {
-      final results = StreamController<List<AnimePlayerSource>>();
+      final results = StreamController<AnimePlayerSourceBatch>();
       final next = _source('乙源');
       final sheet = await _open(tester, [], loadSources: () => results.stream);
-      results.add([next]);
+      results.add(_batch([next]));
       await tester.pump();
       await tester.tap(find.text('停止查找'));
       await tester.pumpAndSettle();
@@ -122,7 +176,7 @@ void registerSourceTests() {
     });
 
     testWidgets('手选已有片源立即取消其他线路查询', (tester) async {
-      final results = StreamController<List<AnimePlayerSource>>();
+      final results = StreamController<AnimePlayerSourceBatch>();
       final next = _source('乙源');
       final sheet = await _open(tester, [next], loadSources: () => results.stream);
       expect(results.hasListener, isTrue);
@@ -133,7 +187,7 @@ void registerSourceTests() {
     });
 
     testWidgets('退后台取消换源请求，恢复后不自动重搜', (tester) async {
-      final results = StreamController<List<AnimePlayerSource>>();
+      final results = StreamController<AnimePlayerSourceBatch>();
       final sheet = await _open(tester, [], loadSources: () => results.stream);
       expect(results.hasListener, isTrue);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);

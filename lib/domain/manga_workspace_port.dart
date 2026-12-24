@@ -316,6 +316,8 @@ abstract interface class MangaWorkspacePort
     int limit = 100,
   });
   Future<MangaRecord?> manga(int mangaId);
+  /// 仅查当前书架。优先按 Bangumi 书籍编号，其次按完整书名查找。
+  Future<int?> findLibraryManga(String title, {int? bangumiBookId});
   Future<List<MangaChapterRecord>> chapters(
     int mangaId, {
     MangaChapterFilter filter = const MangaChapterFilter(),

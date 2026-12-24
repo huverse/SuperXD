@@ -5,11 +5,13 @@ import 'package:flutter/widgets.dart';
 import 'package:uuid/uuid.dart';
 
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_play_launch.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_ports.dart';
 import 'package:superxd/toolbox/toolbox_image.dart';
@@ -34,6 +36,7 @@ class AnimeService extends ChangeNotifier {
     this._launcher,
     this.pickImage,
     this.shareCard,
+    this.invitation,
     this._mangaAvailable = false,
     this._mangaEnabled,
   });
@@ -46,10 +49,13 @@ class AnimeService extends ChangeNotifier {
     _ => AnimeUiPorts.fromWorkspace(_workspace),
   };
   AnimeWorkspacePort get workspace => _workspace;
+  bool get danDanConfigured => _workspace is AnimeGatewayPort && _workspace.danDanConfigured;
   final AnimeOpenPlayer? onOpenPlayer;
   final AnimePlayerLauncher? _launcher;
   final ToolboxImagePick? pickImage;
   final Future<void> Function(BuildContext context, ShareCard card)? shareCard;
+  // 仅从私信打开的这次选择有效，不写工作区，也不影响其他动漫入口。
+  final AnimeSyncPlayShare? invitation;
   final bool _mangaAvailable;
   final bool Function()? _mangaEnabled;
   bool get mangaAvailable => _mangaAvailable && (_mangaEnabled?.call() ?? true);
@@ -102,6 +108,10 @@ class AnimeService extends ChangeNotifier {
 
   Future<void> openPlayer(BuildContext context, AnimePlayLaunchRequest request) async {
     if (_playing != null || _closing != null) return;
+    if (invitation case final card? when !card.matchesEpisode(request.subject, request.episode)) {
+      showCampusToast(context, '请选择邀请中的《${card.title}》${card.episodeLabel}');
+      return;
+    }
     final done = Completer<void>();
     _playing = done.future;
     final pending = _preparing = Completer<void>();
@@ -120,16 +130,9 @@ class AnimeService extends ChangeNotifier {
       if (_closing == null) _refreshSettings();
       if (_closing == null && !settings.incognito) {
         await _run('refresh_progress', () async {
-          // 本次可能切集或连播。旧列表的键还完整时原位更新，新集进入时重读分页边界。
-          final recent = await _workspace.listHistory(limit: _Page.size);
-          _setRecent(recent);
-          final fresh = {for (final row in recent) (row.subjectId, row.episodeId): row};
-          final visible = {for (final row in history) (row.subjectId, row.episodeId)};
-          if (historyKeyword.isNotEmpty || !visible.containsAll(fresh.keys)) {
-            await _history.read(_readHistory);
-          } else {
-            _history.refresh((row) => fresh[(row.subjectId, row.episodeId)] ?? row);
-          }
+          // 切集、连播或跨日续播都可能改变原有键的排序。保留已展开的页数，重算下一页边界。
+          await _history.read(_readHistory, keepPages: true);
+          await _refreshRecent();
           _stats = await _workspace.stats();
         }, write: false);
       }
@@ -148,22 +151,24 @@ class AnimeService extends ChangeNotifier {
     final generation = dataGeneration;
     final ids = subjectIds.toSet();
     if (_closing != null || ids.isEmpty) return const {};
-    final statuses = <String, AnimeFollowStatus>{};
-    // 已加载的完整追番列表直接覆盖角标。季度条目较多时，小库只需补读一次。
+    // 已加载的完整追番列表直接覆盖角标。其余只批量读取新增条目的编号和状态。
     if (_followRevision > 0 && followKeyword.isEmpty && followStatus == null && !_follows.loading &&
         follows.length == stats.followCount) {
       return {for (final row in follows) if (ids.contains(row.subjectId)) row.subjectId: row.status};
     }
-    if (_followRevision > 0 && ids.length > _Page.size && stats.followCount <= ids.length) {
-      final rows = await _workspace.listFollows(AnimeFollowQuery(limit: ids.length));
-      return {for (final row in rows) if (ids.contains(row.subjectId)) row.subjectId: row.status};
-    }
-    for (final id in ids) {
-      if (generation != dataGeneration) return const {};
-      final record = await _workspace.loadFollow(id);
-      if (record != null) statuses[id] = record.status;
-    }
-    return statuses;
+    final statuses = await _workspace.loadFollowStatuses(ids);
+    return generation == dataGeneration ? statuses : const {};
+  }
+
+  Future<Map<AnimeFollowStatus?, int>> countFollowsByStatus() => _workspace.countFollowsByStatus();
+
+  Future<List<AnimeFollowRecord>> listWatchingForTimeline() async {
+    final generation = dataGeneration;
+    if (_closing != null) return const [];
+    // 小库在看摘要已经覆盖全部，不必在切栏时再次读盘。
+    if (_followRevision > 0 && watching.length == stats.watchingCount) return watching;
+    final records = await _workspace.listWatchingForTimeline();
+    return generation == dataGeneration ? records : const [];
   }
 
   // 未绑定在线目录时，沿用工作区已经索引的片名、别名和标签，按两份原始列表的偏移分页。
@@ -177,7 +182,7 @@ class AnimeService extends ChangeNotifier {
           ? Future.value(const <AnimeWatchProgress>[])
           : _workspace.listHistory(keyword: keyword, offset: offset, limit: limit + 1),
     ).wait;
-    return (
+    return AnimeSubjectsPage(
       items: [
         for (final item in followed.take(limit)) ?item.subject,
         for (final item in watched.take(limit)) ?item.subject,
@@ -192,6 +197,9 @@ class AnimeService extends ChangeNotifier {
     if (generation != dataGeneration || settings.incognito) return;
     await _workspace.saveSearchHistory(AnimeSearchHistoryItem(keyword: query, updatedAt: DateTime.now().toUtc()));
   });
+
+  Future<bool> deleteSearchHistory(String keyword) =>
+      _run('delete_search', () => _workspace.deleteSearchHistory(keyword));
 
   Future<bool> clearSearchHistory() => _run('clear_search', _workspace.clearSearchHistory);
 
@@ -283,8 +291,8 @@ class AnimeService extends ChangeNotifier {
       } finally {
         // 回读持久化状态。清空全部数据另走 onCleared，退出页面也会撤下旧快照。
         if (_ports != null && const {
-          'load', 'refresh_progress', 'save_follow', 'add_follow', 'delete_follow',
-          'delete_history', 'clear_history', 'settings',
+          'load', 'refresh_progress', 'save_follow', 'add_follow', 'rename_follow', 'delete_follow',
+          'delete_history', 'clear_history', 'settings', 'hydrate',
         }.contains(action)) {
           await _publishWidget();
         }
@@ -310,13 +318,46 @@ class AnimeService extends ChangeNotifier {
   });
 
   Future<void> _refreshRecent() async {
-    final rows = historyKeyword.isEmpty ? history : await _workspace.listHistory(limit: _Page.size);
-    _setRecent(rows);
+    _recentHistory = List.unmodifiable(await _workspace.listContinueWatching(10));
   }
 
-  void _setRecent(List<AnimeWatchProgress> rows) {
-    final seen = <String>{};
-    _recentHistory = List.unmodifiable(rows.where((row) => seen.add(row.subjectId)).take(10));
+  /// 占位元数据会参与排序、搜索和后续翻页。回填后按当前筛选重读已展开的页。
+  Future<bool> refreshHydratedSubjects(int generation, {String? subjectId}) {
+    if (generation != dataGeneration || _closing != null) return Future.value(false);
+    if (subjectId != null) {
+      bool placeholder(AnimeSubject? item) => item?.subjectId == subjectId && item?.displayTitle == subjectId;
+      if (!follows.any((row) => placeholder(row.subject)) && !watching.any((row) => placeholder(row.subject)) &&
+          !history.any((row) => placeholder(row.subject)) && !recentHistory.any((row) => placeholder(row.subject))) {
+        return Future.value(true);
+      }
+    }
+    return _run('hydrate', () async {
+      if (generation != dataGeneration) return;
+      await _follows.read(_readFollows, keepPages: true);
+      await _refreshOverview();
+      await _history.read(_readHistory, keepPages: true);
+      await _refreshRecent();
+    }, write: false);
+  }
+
+  Future<AnimeSubjectHydration> hydrateMissingSubjects({
+    String after = '',
+    int limit = 24,
+    Future<void>? cancel,
+  }) async {
+    final generation = dataGeneration;
+    final detail = ports.detail;
+    if (detail == null || _closing != null) throw StateError('番剧目录不可用');
+    final AnimeSubjectHydration result;
+    try {
+      result = await detail.hydrateMissingSubjects(after: after, limit: limit, cancel: cancel);
+    } catch (_) {
+      // 前一批可能已提交，后续取消或撤权后仍需回读本机。调用方继续收到原始失败分类。
+      await refreshHydratedSubjects(generation);
+      rethrow;
+    }
+    if (result.updated > 0 && !await refreshHydratedSubjects(generation)) throw StateError('本机列表刷新失败');
+    return result;
   }
 
   Future<void> _refreshOverview() async {
@@ -373,7 +414,7 @@ class AnimeService extends ChangeNotifier {
 
   Future<bool> addLocalFollow(String title) {
     final name = title.trim();
-    if (name.isEmpty) return Future.value(false);
+    if (!AnimeSyncLocalFollow.isPortableTitle(name)) return Future.value(false);
     final now = DateTime.now().toUtc();
     final id = 'local:${const Uuid().v4()}';
     return _run('add_follow', () async {
@@ -389,6 +430,18 @@ class AnimeService extends ChangeNotifier {
       if (settings.followSort != AnimeFollowSort.recent) _follows.keyword = name;
       await _follows.read(_readFollows);
       await _refreshOverview();
+    });
+  }
+
+  Future<bool> renameLocalFollow(String subjectId, String title) {
+    final name = title.trim();
+    if (!subjectId.startsWith('local:') || !AnimeSyncLocalFollow.isPortableTitle(name)) return Future.value(false);
+    return _run('rename_follow', () async {
+      await _workspace.renameLocalFollow(subjectId, name);
+      await _follows.read(_readFollows);
+      await _refreshOverview();
+      await _history.read(_readHistory);
+      await _refreshRecent();
     });
   }
 
@@ -471,13 +524,19 @@ class AnimeService extends ChangeNotifier {
     ));
   });
 
+  // 封面在百宝箱的临时目录，与动漫工作区的下载配额和目录缓存分开统计。
+  Future<int> coverCacheBytes() => ToolboxRemoteImage.diskCacheBytes('Anime');
+
+  Future<bool> clearCoverCache() =>
+      _run('clear_covers', () => ToolboxRemoteImage.clearDiskCacheOrThrow('Anime'));
+
   Future<bool> clearAll() => _run('clear_all', () async {
     _dataGeneration++;
     final onCleared = ports.onCleared;
     try {
       await Future.wait([
         _workspace.clearAll(),
-        ToolboxRemoteImage.clearDiskCache('Anime'),
+        ToolboxRemoteImage.clearDiskCacheOrThrow('Anime'),
         if (_modePrefStore case final store?) ...[
           store.saveStartupMode(CinemaStartupMode.normal),
           store.saveLastMode(CinemaMode.normal),
@@ -546,8 +605,6 @@ class _Page<T> {
     hasMore = false;
   }
 
-  void refresh(T Function(T) updated) => _rows = _rows.map(updated).toList();
-
   void replace(bool Function(T) match, T? item) {
     final index = _rows.indexWhere(match);
     if (index < 0) return;
@@ -568,12 +625,13 @@ class _Page<T> {
     loading = false;
   }
 
-  Future<void> read(_ReadPage<T> fetch, {bool append = false}) async {
+  Future<void> read(_ReadPage<T> fetch, {bool append = false, bool keepPages = false}) async {
     final ticket = generation;
-    final result = await fetch(append ? _rows.length : 0, size + 1);
+    final limit = keepPages && _rows.length > size ? _rows.length : size;
+    final result = await fetch(append ? _rows.length : 0, limit + 1);
     if (ticket != generation) return;
     if (!append) clear();
-    _rows.addAll(result.take(size));
-    hasMore = result.length > size;
+    _rows.addAll(result.take(limit));
+    hasMore = result.length > limit;
   }
 }

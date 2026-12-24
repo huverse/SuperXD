@@ -14,6 +14,8 @@ import 'package:superxd/domain/week.dart' show parseIsoDate;
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/local/anime_tracker_vault.dart';
 
+export 'package:superxd/domain/anime_sync_models.dart' show AnimeCollectionLayer;
+
 const _invalid = AnimeGatewayException(AnimeGatewayError.invalidInput);
 const _badData = AnimeGatewayException(AnimeGatewayError.invalidResponse);
 const _cancelled = AnimeGatewayException(AnimeGatewayError.cancelled);
@@ -32,8 +34,6 @@ typedef AnimeBangumiAccount = ({
 });
 
 enum AnimeCollectionStrategy { localFirst, remoteFirst, newestFirst }
-
-enum AnimeCollectionLayer { all, status, review }
 
 enum AnimeCollectionDecision { localOnly, remoteOnly, unchanged, keepLocal, takeRemote }
 
@@ -73,7 +73,7 @@ final class AnimeCollectionMergeReport {
     required Iterable<AnimeSyncCollection> local,
     required Iterable<AnimeSyncCollection> remote,
     required AnimeCollectionStrategy strategy,
-    AnimeCollectionLayer layer = AnimeCollectionLayer.all,
+    AnimeCollectionLayer layer = AnimeCollectionLayer.status,
   }) {
     Map<int, AnimeSyncCollection> unique(Iterable<AnimeSyncCollection> rows) {
       final byId = <int, AnimeSyncCollection>{};
@@ -92,7 +92,7 @@ final class AnimeCollectionMergeReport {
       final a = left[id];
       final b = right[id];
       // 单独同步评价不创建缺失的追番，状态层只引入状态与隐私标志。
-      if (a == null && layer == AnimeCollectionLayer.review) continue;
+      if ((a == null || b == null) && layer == AnimeCollectionLayer.review) continue;
       final decision = switch ((a, b)) {
         (null, _) => AnimeCollectionDecision.remoteOnly,
         (_, null) => AnimeCollectionDecision.localOnly,
@@ -161,12 +161,15 @@ enum AnimeBangumiWriteResult { applied, alreadyApplied, skipped, nothingPending 
 final class AnimeBangumiPending {
   AnimeBangumiPending._(this._owner, this._raw, _Intent intent)
     : collection = intent is _CollectionIntent ? intent.desired : null,
+      overwritesReview = intent is _CollectionIntent &&
+          intent.before != null && intent.desired.overwritesReviewOf(intent.before!),
       subjectId = intent.subjectId,
       episodeStatus = intent is _EpisodeIntent ? intent.status : null,
       episodeIds = intent is _EpisodeIntent ? List.unmodifiable(intent.before.keys) : const [];
 
   final int subjectId;
   final AnimeSyncCollection? collection;
+  final bool overwritesReview;
   final AnimeBangumiEpisodeStatus? episodeStatus;
   final List<int> episodeIds;
   final _Owner _owner;
@@ -505,10 +508,12 @@ final class AnimeBangumiSync {
     return _connect(generation, record, attempt: attempt);
   }
 
-  Future<AnimeBangumiAccount> connectPat(String token, {bool linkedFromShared = false}) =>
+  Future<AnimeBangumiAccount> connectPat(String token, {bool linkedFromShared = false, String? expectedUsername}) =>
       _authChanges.synchronized(() async {
         final generation = _generation;
         final record = await _verify(generation, _secret(token.trim()), linkedFromShared: linkedFromShared);
+        // 由用户在动漫端独立输入令牌与已确认的同账号名称，不读取漫画凭据。
+        if (expectedUsername != null && record.username != expectedUsername.trim()) throw _auth;
         return _connect(generation, record);
       });
 
@@ -757,7 +762,7 @@ final class AnimeBangumiSync {
   Future<AnimeCollectionMergeReport> planCollections(
     List<AnimeSyncCollection> local, {
     required AnimeCollectionStrategy strategy,
-    AnimeCollectionLayer layer = AnimeCollectionLayer.all,
+    AnimeCollectionLayer layer = AnimeCollectionLayer.status,
   }) async {
     final snapshot = local.toList();
     final owner = await _owner();
@@ -809,16 +814,21 @@ final class AnimeBangumiSync {
 
   Future<AnimeBangumiWriteResult> pushCollection(
     AnimeSyncCollection draft, {
-    AnimeCollectionLayer layer = AnimeCollectionLayer.all,
-  }) => _write((owner) => _pushCollection(owner, draft, layer));
+    AnimeCollectionLayer layer = AnimeCollectionLayer.status,
+    AnimeSyncCollection? confirmedReview,
+  }) => _write((owner) => _pushCollection(owner, draft, layer, confirmedReview: confirmedReview));
 
   /// 只提交用户选中的待推送项。预览后若远端新增、删除或编辑，须重新合并。
-  Future<AnimeBangumiWriteResult> pushPlanned(AnimeCollectionMergeReport report, int subjectId) => _write((owner) {
+  Future<AnimeBangumiWriteResult> pushPlanned(
+    AnimeCollectionMergeReport report,
+    int subjectId, {
+    AnimeSyncCollection? confirmedReview,
+  }) => _write((owner) {
     final change = report._pending[subjectId];
     if (report._session != _session || report._owner != owner || change == null) {
       throw const AnimeBangumiWriteConflict();
     }
-    return _pushCollection(owner, change.merged, report.layer, plan: change);
+    return _pushCollection(owner, change.merged, report.layer, plan: change, confirmedReview: confirmedReview);
   });
 
   Future<AnimeBangumiWriteResult> _pushCollection(
@@ -826,6 +836,7 @@ final class AnimeBangumiSync {
     AnimeSyncCollection draft,
     AnimeCollectionLayer layer, {
     AnimeCollectionChange? plan,
+    AnimeSyncCollection? confirmedReview,
   }) async {
     final before = await _current(owner, draft.subjectId);
     if (plan != null) {
@@ -843,6 +854,11 @@ final class AnimeBangumiSync {
         ? _statusOnly(draft)
         : draft;
     if (before != null && desired.sameContent(before)) return AnimeBangumiWriteResult.skipped;
+    // 只允许覆盖用户看到的那一版评价。写前核对也保护直接调用和预览后的并发修改。
+    if (before != null && desired.overwritesReviewOf(before) &&
+        (confirmedReview == null || !confirmedReview.sameContent(before) || confirmedReview.updatedAt != before.updatedAt)) {
+      throw const AnimeBangumiWriteConflict();
+    }
     // 可见性缺失时按私密发送，先归一化待办，确保回读核对的是实际提交值。
     final target = desired.isPrivate != null
         ? desired
@@ -966,7 +982,10 @@ final class AnimeBangumiSync {
       _writes.synchronized(() => _clear(confirmed._owner, confirmed._raw));
 
   /// 只有确认仍为写前状态才允许用户重试。部分成功只补剩余的真实分集。
-  Future<AnimeBangumiWriteResult> retryPending({AnimeBangumiPending? confirmed}) async {
+  Future<AnimeBangumiWriteResult> retryPending({
+    AnimeBangumiPending? confirmed,
+    bool confirmReviewOverwrite = false,
+  }) async {
     final owner = await _owner();
     return _writes.synchronized(() async {
       final raw = await _vault.readIntent(owner.username);
@@ -980,6 +999,11 @@ final class AnimeBangumiSync {
           final remote = await _current(owner, desired.subjectId);
           if (remote == null || !desired.sameContent(remote)) {
             if (remote == null ? before != null : before == null || !remote.sameContent(before)) {
+              throw const AnimeBangumiWriteConflict();
+            }
+            // 旧版待办可能来自默认全量同步，不能假定用户已经单独同意覆盖评价。
+            if (remote != null && desired.overwritesReviewOf(remote) &&
+                (confirmed == null || !confirmReviewOverwrite || remote.updatedAt != before!.updatedAt)) {
               throw const AnimeBangumiWriteConflict();
             }
             return _commit(owner, intent, previous: raw);

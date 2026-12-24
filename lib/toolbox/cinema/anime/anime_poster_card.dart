@@ -66,6 +66,7 @@ bool _denyPoster() => false;
 ToolboxRemoteImage animePosterProvider(
   BuildContext context, {
   required String url,
+  String? fallbackUrl,
   required double width,
   required double height,
   bool manual = false,
@@ -74,6 +75,7 @@ ToolboxRemoteImage animePosterProvider(
   final access = context.dependOnInheritedWidgetOfExactType<_PosterAccess>();
   return ToolboxRemoteImage(
     url,
+    fallbackUrl: fallbackUrl,
     module: 'Anime',
     publicOnly: true,
     canRequest: access == null ? _denyPoster : manual ? access.manual : access.normal,
@@ -84,10 +86,34 @@ ToolboxRemoteImage animePosterProvider(
 
 /// 父级给尺寸和裁剪形状，同一张海报的占位、加载和失败态保持布局不变。
 class AnimePosterImage extends StatelessWidget {
-  const AnimePosterImage({super.key, required this.url, this.manual = false});
+  const AnimePosterImage({super.key, required this.url, this.fallbackUrl, this.manual = false});
+
+  factory AnimePosterImage.cover(AnimeSubject? subject, {bool large = false, bool manual = false}) {
+    if (subject == null) return const AnimePosterImage(url: '');
+    final candidates = {
+      if (large) subject.coverLargeUrl else subject.coverMediumUrl,
+      if (large) subject.coverMediumUrl else subject.coverLargeUrl,
+      subject.coverUrl,
+    }..remove('');
+    return AnimePosterImage(
+      url: candidates.firstOrNull ?? '',
+      fallbackUrl: candidates.elementAtOrNull(1),
+      manual: manual,
+    );
+  }
 
   final String url;
+  final String? fallbackUrl;
   final bool manual;
+
+  ToolboxRemoteImage provider(BuildContext context, double width, double height) => animePosterProvider(
+    context,
+    url: url,
+    fallbackUrl: fallbackUrl,
+    width: width,
+    height: height,
+    manual: manual,
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -105,7 +131,7 @@ class AnimePosterImage extends StatelessWidget {
     if (url.isEmpty || context.dependOnInheritedWidgetOfExactType<_PosterAccess>()?.active != true) return placeholder;
     return LayoutBuilder(
       builder: (context, box) => Image(
-        image: animePosterProvider(context, url: url, width: box.maxWidth, height: box.maxHeight, manual: manual),
+        image: provider(context, box.maxWidth, box.maxHeight),
         fit: BoxFit.cover,
         excludeFromSemantics: true,
         frameBuilder: (_, child, frame, _) => frame == null ? placeholder : child,
@@ -306,7 +332,7 @@ class _Poster extends StatelessWidget {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    AnimePosterImage(url: allowImages ? subject.coverUrl : '', manual: manual),
+                    AnimePosterImage.cover(allowImages ? subject : null, manual: manual),
                     if (followed)
                       PositionedDirectional(
                         top: inset,

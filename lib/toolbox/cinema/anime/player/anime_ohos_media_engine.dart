@@ -7,7 +7,7 @@ import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 import 'package:superxd/toolbox/cinema/cinema_playback_truth.dart';
 
 typedef AnimeResolutionState = ({bool supported, bool enabled});
-typedef _Surface = ({int id, int width, int height});
+typedef _Surface = ({int id, int? width, int? height});
 
 /// 每次换源新建独立端口。候选播放器与当前画面并存，直到内核准备成功。
 final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine {
@@ -93,8 +93,8 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
       if (id is int && id >= 0) {
         _surface.value = (
           id: id,
-          width: width is int && width > 0 ? width : previous?.width ?? 16,
-          height: height is int && height > 0 ? height : previous?.height ?? 9,
+          width: width is int && width > 0 ? width : previous?.width,
+          height: height is int && height > 0 ? height : previous?.height,
         );
       }
     }
@@ -152,8 +152,8 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
 
   @override
   Future<void> setRate(double rate) async {
-    await _port.command('setRate', {'rate': rate});
-    _rate = rate;
+    final applied = await _port.setRate(rate);
+    if (!_disposed && !_terminated) _rate = applied;
   }
 
   Future<void> muteForCast(bool muted) async {
@@ -198,7 +198,10 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
       if (surface == null) return const ColoredBox(color: Colors.black);
       return LayoutBuilder(
         builder: (context, constraints) {
-          final source = Size(surface.width.toDouble(), surface.height.toDouble());
+          // 占位比例仅用于布局，内核状态保留未知尺寸，避免换源时误判首帧。
+          final source = surface.width != null && surface.height != null
+              ? Size(surface.width!.toDouble(), surface.height!.toDouble())
+              : const Size(16, 9);
           final size = ratio == null
               ? applyBoxFit(fit, source, constraints.biggest).destination
               : applyBoxFit(BoxFit.contain, Size(ratio, 1), constraints.biggest).destination;

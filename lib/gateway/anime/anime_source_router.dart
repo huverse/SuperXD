@@ -218,6 +218,8 @@ final class AnimeSourceRouter {
   bool _closed = false;
 
   void cancelSource(String sourceId) {
+    _history.remove(sourceId);
+    _failures.remove(sourceId);
     for (final entry in _jobs.entries) {
       if (entry.value == sourceId) entry.key.cancel();
     }
@@ -336,10 +338,13 @@ final class AnimeSourceRouter {
             }
             if (_failures.length > 256) _failures.remove(_failures.keys.first);
           }
+          final wait = error is AnimeGatewayException ? error.retryAfter : null;
           return AnimeSearchHit<T>._(
             id,
             status,
-            retryAt: _failures[id]?.retryAt,
+            retryAt: status == AnimeSearchStatus.rateLimited && wait != null
+                ? _now().toUtc().add(wait)
+                : _failures[id]?.retryAt,
           );
         } finally {
           failures?.probing = false;
@@ -363,12 +368,22 @@ final class AnimeSourceRouter {
     if (_history.length > 256) _history.remove(_history.keys.first);
   }
 
+  /// 无成功样本时不把中性评分当成实测成功。首次择优仍需体检或本机成功记录。
+  double? playbackScore(String sourceId, {double match = 1}) {
+    final history = _history[sourceId];
+    return history == null || history._successes == 0 ? null : history.score(match);
+  }
+
   List<String> rankSources(
     Map<String, double> matches, {
     String? lockedSourceId,
+    Map<String, int> rttMs = const {},
+    Set<String> unavailable = const {},
   }) {
     final scores = <String, double>{};
+    final order = <String, int>{};
     for (final entry in matches.entries) {
+      order[entry.key] = order.length;
       if (!(entry.value >= 0 && entry.value <= 1)) {
         throw ArgumentError('匹配度应在零到一之间');
       }
@@ -380,8 +395,11 @@ final class AnimeSourceRouter {
       if (a == b) return 0;
       if (a == lockedSourceId) return -1;
       if (b == lockedSourceId) return 1;
-      final order = scores[b]!.compareTo(scores[a]!);
-      return order == 0 ? a.compareTo(b) : order;
+      if (unavailable.contains(a) != unavailable.contains(b)) return unavailable.contains(a) ? 1 : -1;
+      final score = scores[b]!.compareTo(scores[a]!);
+      if (score != 0) return score;
+      final speed = (rttMs[a] ?? double.infinity).compareTo(rttMs[b] ?? double.infinity);
+      return speed == 0 ? order[a]!.compareTo(order[b]!) : speed;
     });
   }
 

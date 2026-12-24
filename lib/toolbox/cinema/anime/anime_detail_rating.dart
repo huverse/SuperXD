@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -125,6 +126,10 @@ class _ReviewDialogState extends State<_ReviewDialog> {
 
   void _submit() {
     if (ModalRoute.of<AnimeFollowRecord>(context)?.isCurrent != true || !_form.currentState!.validate()) return;
+    if (_score < 0 || _score > 10) {
+      showCampusToast(context, '请重新选择个人评分');
+      return;
+    }
     _form.currentState!.save();
     Navigator.pop(context, widget.record.copyWith(
       score: _score,
@@ -165,7 +170,11 @@ class _ReviewDialogState extends State<_ReviewDialog> {
                 maxLines: 5,
                 maxLength: 380,
                 // 输入框按字素计数，同步协议按 Unicode 码点计数。
-                validator: (input) => (input ?? '').runes.length > 380 ? '吐槽最多 380 字' : null,
+                validator: (input) {
+                  final comment = input ?? '';
+                  if (comment.runes.length > 380) return '吐槽最多 380 字';
+                  return AnimeSyncLocalFollow.isPortableComment(comment) ? null : '请移除链接、路径、媒体文件名或敏感信息';
+                },
                 onSaved: (input) => _comment = input ?? '',
               ),
               TextFormField(
@@ -184,6 +193,7 @@ class _ReviewDialogState extends State<_ReviewDialog> {
                   final tags = _parseTags(input);
                   if (tags.length > 10) return '标签最多 10 个';
                   if (tags.any((tag) => tag.runes.length > 10)) return '每个标签限 10 字';
+                  if (!tags.every(AnimeSyncLocalFollow.isPortableTag)) return '请移除链接、路径、媒体文件名或敏感信息';
                   return null;
                 },
                 onSaved: (input) => _tags = _parseTags(input),

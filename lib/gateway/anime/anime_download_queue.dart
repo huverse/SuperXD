@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 
 import 'package:superxd/domain/anime_danmaku_models.dart';
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_subtitle_parser.dart';
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/gateway/anime/anime_dandan_client.dart';
@@ -60,6 +61,8 @@ final class AnimeDownloadRequest {
     this.chConvert = 0,
     this.danmaku,
     this.subtitle,
+    this.invalidDanmaku = false,
+    this.invalidSubtitle = false,
     this.subtitleFormat = 'srt',
   }) : headers = _safeHeaders(headers),
        allowedHosts = Set.unmodifiable(
@@ -95,7 +98,14 @@ final class AnimeDownloadRequest {
   final int chConvert;
   final Uri? danmaku;
   final Uri? subtitle;
+  final bool invalidDanmaku, invalidSubtitle;
   final String subtitleFormat;
+
+  Set<AnimeSidecarKind> get _sidecars => {
+    if (danmaku != null || danDanEpisodeId != null || invalidDanmaku)
+      AnimeSidecarKind.danmaku,
+    if (subtitle != null || invalidSubtitle) AnimeSidecarKind.subtitle,
+  };
 
   static Map<String, String> _safeHeaders(Map<String, String> headers) {
     final safe = <String, String>{};
@@ -124,7 +134,7 @@ final class AnimeDownloadRequest {
   }
 }
 
-/// 对外状态快照不含直链。receivedBytes 统计本次运行实际接收的字节。
+/// 只统计视频正文，含断点续传已核验的前缀和复用的本地分片。
 final class AnimeDownloadTask {
   const AnimeDownloadTask._(
     this.id,
@@ -132,19 +142,27 @@ final class AnimeDownloadTask {
     this.status,
     this.error,
     this.receivedBytes,
+    this.totalBytes,
+    this.completedSegments,
+    this.totalSegments,
     this.metadata,
     this.needsSource,
     this.sourceName,
     this.roadName,
+    this.sidecarStatus,
   );
   final AnimeOfflineId id;
   final String taskKey;
   final AnimeDownloadStatus status;
   final AnimeDownloadError? error;
   final int receivedBytes;
+  final int? totalBytes;
+  final int completedSegments;
+  final int? totalSegments;
   final AnimeDownloadMetadata? metadata;
   final bool needsSource;
   final String sourceName, roadName;
+  final Map<AnimeSidecarKind, AnimeSidecarStatus> sidecarStatus;
 }
 
 final class _Job {
@@ -156,20 +174,30 @@ final class _Job {
   AnimeDownloadRequest? request;
   AnimeDownloadMetadata? metadata;
   String sourceName = '', roadName = '';
+  final sidecarStatus = <AnimeSidecarKind, AnimeSidecarStatus>{};
+  bool get hasFailedSidecars => sidecarStatus.containsValue(AnimeSidecarStatus.failed);
   AnimeDownloadError? error;
   int received = 0;
+  int? totalBytes;
+  int completedSegments = 0;
+  int? totalSegments;
   AnimeDownloadTask get snapshot => AnimeDownloadTask._(
     id,
     taskKey,
     status,
     error,
     received,
+    totalBytes,
+    completedSegments,
+    totalSegments,
     metadata,
     (status == AnimeDownloadStatus.paused ||
-            status == AnimeDownloadStatus.failed) &&
+            status == AnimeDownloadStatus.failed ||
+            hasFailedSidecars) &&
         (request == null || request!.authorized?.call() == false),
     sourceName,
     roadName,
+    sidecarStatus.isEmpty ? const {} : Map.unmodifiable(sidecarStatus),
   );
 }
 
@@ -197,7 +225,17 @@ final class AnimeDownloadQueue {
        ),
        _http = client == null
            ? CampusHttp.publicOnly('animeDownload')
-           : CampusHttp('animeDownload', client: client);
+           : CampusHttp('animeDownload', client: client) {
+    _store.onInvalidSidecar = (key, kind) {
+      final job = _jobs[key];
+      if (_closing != null || job == null || job.status != AnimeDownloadStatus.completed ||
+          job.sidecarStatus[kind] != AnimeSidecarStatus.completed) {
+        return;
+      }
+      job.sidecarStatus[kind] = AnimeSidecarStatus.failed;
+      _changes.add(job.snapshot);
+    };
+  }
 
   static const maxTasks = 512;
   final AnimeOfflineStore _store;
@@ -228,7 +266,9 @@ final class AnimeDownloadQueue {
   final _active = <String, _Transfer>{};
   final _changes = StreamController<AnimeDownloadTask>.broadcast();
   final _pending = <String>[];
-  Future<void>? _startup;
+  bool _restoreAfterRemoval = true;
+  Future<void>? _reconcileReady;
+  bool _reconcileFailed = false;
   Future<void>? _closing;
   Future<void> _commands = Future.value();
 
@@ -237,30 +277,67 @@ final class AnimeDownloadQueue {
   AnimeDownloadTask? task(String key) => _jobs[key]?.snapshot;
   Stream<AnimeDownloadTask> get changes => _changes.stream;
 
-  Future<void> start() {
+  /// 同一工作区只核算一次。失败后阻断写入，下载页明确重试时才重新扫描。
+  Future<void> start({bool retry = false}) {
     if (_closing != null) return Future.error(StateError('下载队列已关闭'));
-    return _startup ??= _initialize();
+    if (retry && _reconcileFailed) _reconcileReady = null;
+    return _reconcileReady ??= _initialize();
   }
 
   Future<void> _initialize() async {
-    for (final id in await _store.initialize()) {
-      _jobs[id.taskKey] = _Job(id, AnimeDownloadStatus.paused);
+    _reconcileFailed = false;
+    try {
+      for (final id in await _store.initialize()) {
+        _jobs[id.taskKey] = _Job(id, AnimeDownloadStatus.paused);
+      }
+      await _restoreCompleted(notify: false);
+    } catch (_) {
+      _jobs.clear();
+      _reconcileFailed = true;
+      rethrow;
     }
-    await _restoreCompleted(notify: false);
   }
 
   // 旧版满队列只移除了成品的内存记录。删除腾出位置后，补入磁盘上尚未展示的旧成品。
   Future<void> _restoreCompleted({required bool notify}) async {
+    final sidecars = <String, Map<AnimeSidecarKind, AnimeSidecarStatus>>{};
     final published = await _store.publishedIds(
       limit: maxTasks - _jobs.length,
       exclude: _jobs.keys.toSet(),
+      onSidecars: (key, status) => sidecars[key] = status,
     );
     for (final id in published) {
-      _jobs[id.taskKey] = _Job(id, AnimeDownloadStatus.completed);
+      _jobs[id.taskKey] = _Job(id, AnimeDownloadStatus.completed)
+        ..sidecarStatus.addAll(sidecars[id.taskKey]!);
     }
     final jobs = notify
         ? [for (final id in published) _jobs[id.taskKey]!]
         : _jobs.values;
+    await _loadLabels(jobs);
+    if (notify) {
+      for (final job in jobs) {
+        _changes.add(job.snapshot);
+      }
+    }
+  }
+
+  /// 续播只补读本番已隐藏成品的标签，不把它们塞回下载队列。
+  Future<List<AnimeDownloadTask>> completedForPlayback(String subjectId) async {
+    await start();
+    final jobs = <_Job>[], hidden = <_Job>[];
+    for (final id in _store.publishedFor(subjectId)) {
+      final job = _jobs[id.taskKey];
+      if (job == null) {
+        hidden.add(_Job(id, AnimeDownloadStatus.completed));
+      } else if (job.status == AnimeDownloadStatus.completed) {
+        jobs.add(job);
+      }
+    }
+    await _loadLabels(hidden);
+    return [for (final job in jobs.followedBy(hidden)) job.snapshot];
+  }
+
+  Future<void> _loadLabels(Iterable<_Job> jobs) async {
     if (jobs.isEmpty) return;
     try {
       final rows = await loadMetadata?.call({
@@ -275,22 +352,51 @@ final class AnimeDownloadQueue {
         '[AnimeDownload] action=metadata errorType=${error.runtimeType}\n$stack',
       );
     }
-    if (notify) {
-      for (final job in jobs) {
-        _changes.add(job.snapshot);
-      }
-    }
   }
 
   Future<void> _command(Future<void> Function() action) {
     if (_closing != null) return Future.error(StateError('下载队列已关闭'));
     final result = _commands.then((_) async {
-      await (_startup ??= _initialize());
+      await (_reconcileReady ??= _initialize());
       await action();
     });
     // 当前指令的失败交调用方处理，后续指令仍可运行。
     _commands = result.catchError((Object _) {});
     return result;
+  }
+
+  /// 核验大文件时允许操作其他任务，提交时复核认领前的任务代次与目标空位。
+  Future<void> claimLegacy(AnimeOfflineId previous, AnimeOfflineId id) async {
+    final oldKey = previous.taskKey;
+    final job = _jobs[oldKey];
+    if (job == null || !identical(job.id, previous) || oldKey != id.legacy.taskKey || _jobs.containsKey(id.taskKey)) {
+      throw StateError('离线任务已变化');
+    }
+    final status = job.status;
+    final published = status == AnimeDownloadStatus.completed;
+    if (published && await _store.readable(oldKey) == null) throw const FormatException('旧成品不可用');
+    await _command(() async {
+      if (_jobs[oldKey] != job || job.status != status || _jobs.containsKey(id.taskKey) ||
+          _active.containsKey(oldKey) || _pending.contains(oldKey)) {
+        throw StateError('离线任务已变化');
+      }
+      await _store.claimLegacy(id, published: published);
+      final replacement = _Job(id, job.status)
+        ..metadata = job.metadata
+        ..sourceName = job.sourceName
+        ..roadName = job.roadName
+        ..error = job.error
+        ..sidecarStatus.addAll(job.sidecarStatus)
+        ..received = job.received
+        ..totalBytes = job.totalBytes
+        ..completedSegments = job.completedSegments
+        ..totalSegments = job.totalSegments;
+      _jobs.remove(oldKey);
+      _jobs[replacement.taskKey] = replacement;
+      job.status = AnimeDownloadStatus.cancelled;
+      _changes.add(job.snapshot);
+      _changes.add(replacement.snapshot);
+    });
   }
 
   Future<void> enqueue(AnimeDownloadRequest request) => _command(() async {
@@ -300,11 +406,14 @@ final class AnimeDownloadQueue {
     if (_jobs.length >= maxTasks && old == null) {
       throw StateError('动漫下载队列已满');
     }
-    if (await _store.readable(key) != null) {
-      final job = _Job(request.id, AnimeDownloadStatus.completed)
-        ..metadata = request.metadata ?? old?.metadata;
-      _jobs[key] = job;
-      _changes.add(job.snapshot);
+    final restored = old ?? _Job(request.id, AnimeDownloadStatus.completed);
+    if (await _store.readable(key, onSidecars: old == null ? restored.sidecarStatus.addAll : null) != null) {
+      restored.metadata = request.metadata ?? old?.metadata;
+      if (restored.hasFailedSidecars && !_active.containsKey(key) && !_pending.contains(key)) {
+        restored.request = request;
+      }
+      _jobs[key] = restored;
+      _changes.add(restored.snapshot);
       return;
     }
     final job = _Job(request.id, AnimeDownloadStatus.queued, request);
@@ -338,8 +447,13 @@ final class AnimeDownloadQueue {
         _pending.isNotEmpty) {
       final key = _pending.removeAt(0);
       final job = _jobs[key]!;
-      job.status = AnimeDownloadStatus.running;
-      job.received = 0;
+      if (job.status != AnimeDownloadStatus.completed) {
+        job.status = AnimeDownloadStatus.running;
+        job.received = 0;
+        job.totalBytes = null;
+        job.completedSegments = 0;
+        job.totalSegments = null;
+      }
       _changes.add(job.snapshot);
       final transfer = _Transfer(this, job);
       _active[key] = transfer;
@@ -349,14 +463,25 @@ final class AnimeDownloadQueue {
 
   Future<void> _run(String key, _Job job, _Transfer transfer) async {
     try {
-      await transfer.download();
-      transfer.check();
-      // 校验清单与文件可能耗时，提交成品目录前再核对一次授权。
-      await _store.commit(key, beforePublish: transfer.check);
-      job.request = null;
-      job.status = AnimeDownloadStatus.completed;
+      if (job.status != AnimeDownloadStatus.completed) {
+        await transfer.download();
+        transfer.check();
+        // 先发布主媒体。附件没有下载完、重试失败或撤权，都不回滚主视频。
+        final requested = transfer.request._sidecars;
+        await _store.commit(key, beforePublish: transfer.check, sidecars: requested);
+        job.status = AnimeDownloadStatus.completed;
+        for (final kind in requested) {
+          job.sidecarStatus[kind] = AnimeSidecarStatus.pending;
+        }
+        if (requested.isNotEmpty) _changes.add(job.snapshot);
+      }
+      await transfer.downloadSidecars();
+      if (!job.hasFailedSidecars) job.request = null;
     } catch (error, stack) {
-      if (transfer.paused) {
+      if (job.status == AnimeDownloadStatus.completed) {
+        _interruptSidecars(job);
+        campusLog('[AnimeDownload] action=sidecars errorType=${error.runtimeType}\n$stack');
+      } else if (transfer.paused) {
         job.status = AnimeDownloadStatus.paused;
       } else {
         job.status = AnimeDownloadStatus.failed;
@@ -391,7 +516,86 @@ final class AnimeDownloadQueue {
 
   Future<void> pause(String key) => _command(() => _pause(key));
 
+  void _interruptSidecars(_Job job) {
+    job.sidecarStatus.updateAll((_, status) =>
+      status == AnimeSidecarStatus.pending ? AnimeSidecarStatus.failed : status);
+  }
+
   Future<void> pauseAll() => _command(_pauseAll);
+
+  /// 仅中止正在获取的弹幕，不暂停同集的视频和字幕。
+  void cancelDanmaku() {
+    for (final transfer in _active.values) {
+      transfer.cancelDanmaku();
+    }
+  }
+
+  /// 队列只继续仍有授权的任务。需要重新搜源的由绑定层在用户发起时另行处理。
+  Future<void> resumeAll({bool Function()? current}) => _command(() async {
+    final paused = _jobs.values.where((job) => job.status == AnimeDownloadStatus.paused).toList();
+    for (final job in paused) {
+      if (_closing != null || current?.call() == false) break;
+      if (job.request == null || job.request!.authorized?.call() == false) continue;
+      await _queue(job);
+    }
+  });
+
+  /// 清队列仅移除显示记录，仍保留视频、附件和配额。重开或手动刷新可恢复成品。
+  Future<void> clearCompleted() => _command(() async {
+    final keys = [
+      for (final job in _jobs.values)
+        if (job.status == AnimeDownloadStatus.completed &&
+            !_active.containsKey(job.taskKey) &&
+            job.sidecarStatus.values.every((status) => status == AnimeSidecarStatus.completed))
+          job.taskKey,
+    ];
+    if (keys.isEmpty) return;
+    _restoreAfterRemoval = false;
+    await _removeJobs(keys);
+  });
+
+  Future<void> restoreCompleted() => _command(() async {
+    _restoreAfterRemoval = true;
+    await _restoreCompleted(notify: true);
+  });
+
+  Future<void> clearFailed() => _command(() async {
+    final keys = [
+      for (final job in _jobs.values)
+        if (job.status == AnimeDownloadStatus.failed) job.taskKey,
+    ];
+    final removed = <String>[];
+    try {
+      for (final key in keys) {
+        await _store.discard(key);
+        removed.add(key);
+      }
+    } finally {
+      await _removeJobs(removed);
+    }
+  });
+
+  Future<List<AnimeCorruptArtifact>> listCorruptArtifacts() async {
+    await start();
+    // 全盘核验可能很久。不要占住暂停、删除等队列指令。
+    return _store.listCorruptArtifacts(skip: _active.containsKey);
+  }
+
+  Future<int> cleanCorruptArtifacts({Set<String>? taskKeys}) async {
+    final keys = taskKeys?.toSet() ?? {
+      for (final item in await listCorruptArtifacts()) item.taskKey,
+    };
+    var removed = 0;
+    for (final key in keys) {
+      await _command(() async {
+        if (_active.containsKey(key) || _pending.contains(key)) return;
+        if (!await _store.cleanCorruptArtifact(key)) return;
+        removed++;
+        await _removeJobs([key]);
+      });
+    }
+    return removed;
+  }
 
   Future<void> _pauseAll() async {
     await Future.wait([..._pending, ..._active.keys].map(_pause));
@@ -401,7 +605,11 @@ final class AnimeDownloadQueue {
     final job = _jobs[key];
     if (job == null) return;
     if (_pending.remove(key)) {
-      job.status = AnimeDownloadStatus.paused;
+      if (job.status == AnimeDownloadStatus.completed) {
+        _interruptSidecars(job);
+      } else {
+        job.status = AnimeDownloadStatus.paused;
+      }
       _changes.add(job.snapshot);
     }
     final running = _active[key];
@@ -445,21 +653,61 @@ final class AnimeDownloadQueue {
       job.error = null;
       _changes.add(job.snapshot);
     }
-    if (full && _jobs.length < maxTasks) await _restoreCompleted(notify: true);
+    if (_restoreAfterRemoval && full && _jobs.length < maxTasks) {
+      await _restoreCompleted(notify: true);
+    }
   }
 
-  Future<void> resume(String key, {AnimeDownloadRequest? request}) =>
-      _reschedule(key, AnimeDownloadStatus.paused, request);
+  Future<void> resume(String key, {AnimeDownloadRequest? request, AnimeOfflineId? expectedId}) =>
+      _reschedule(key, AnimeDownloadStatus.paused, request, expectedId);
 
-  Future<void> retry(String key, {AnimeDownloadRequest? request}) =>
-      _reschedule(key, AnimeDownloadStatus.failed, request);
+  Future<void> retry(String key, {AnimeDownloadRequest? request, AnimeOfflineId? expectedId}) =>
+      _reschedule(key, AnimeDownloadStatus.failed, request, expectedId);
+
+  /// 只调度失败的附件，沿用集并发和取消机制。重启后必须重新解析同一任务的授权。
+  Future<void> retrySidecars(
+    String key, {
+    AnimeSidecarKind? kind,
+    AnimeDownloadRequest? request,
+    AnimeOfflineId? expectedId,
+  }) => _command(() async {
+    final job = _jobs[key];
+    if (expectedId != null && !identical(job?.id, expectedId)) {
+      throw StateError('离线任务已变化');
+    }
+    if (job == null || job.status != AnimeDownloadStatus.completed ||
+        !job.hasFailedSidecars || _active.containsKey(key) || _pending.contains(key)) {
+      return;
+    }
+    final source = request ?? job.request;
+    if (source == null || source.id.taskKey != key || source.authorized?.call() == false) {
+      throw ArgumentError('附件重试需要重新选择原线路和分集');
+    }
+    final retry = source._sidecars.where((item) =>
+      (kind == null || kind == item) && job.sidecarStatus[item] == AnimeSidecarStatus.failed).toList();
+    if (retry.isEmpty) {
+      if (kind == null || job.sidecarStatus[kind] == AnimeSidecarStatus.failed) {
+        throw StateError('当前来源未提供所选附件');
+      }
+      return;
+    }
+    job.request = source;
+    for (final item in retry) {
+      job.sidecarStatus[item] = AnimeSidecarStatus.pending;
+    }
+    _pending.add(key);
+    _changes.add(job.snapshot);
+    _pump();
+  });
 
   Future<void> _reschedule(
     String key,
     AnimeDownloadStatus from,
     AnimeDownloadRequest? request,
+    AnimeOfflineId? expectedId,
   ) => _command(() async {
     final job = _jobs[key];
+    if (expectedId != null && !identical(job?.id, expectedId)) throw StateError('离线任务已变化');
     if (job == null || job.status != from) return;
     if ((request ?? job.request)?.id.taskKey != key) {
       throw ArgumentError('继续下载需要同一集和线路的有效地址');
@@ -474,6 +722,7 @@ final class AnimeDownloadQueue {
 
   Future<void> waitIdle() async {
     await _commands;
+    await _reconcileReady;
     while (_active.isNotEmpty) {
       await Future.wait(_active.values.map((t) => t.done.future));
     }
@@ -484,10 +733,12 @@ final class AnimeDownloadQueue {
   Future<void> _close() async {
     try {
       await _commands;
-      await _startup;
+      // 对账失败已在启动边界记录并交给下载操作。关闭只等它完成，仍须能清除损坏目录。
+      await _reconcileReady?.catchError((Object _) {});
       await _pauseAll();
     } finally {
       _http.close();
+      _store.onInvalidSidecar = null;
       for (final job in _jobs.values) {
         job.request = null;
       }
@@ -516,6 +767,8 @@ final class _Transfer {
   final _progress = Stopwatch()..start();
   bool paused = false;
   bool _stopped = false;
+  bool _downloadingDanmaku = false;
+  bool _danmakuRevoked = false;
 
   AnimeOfflineStore get store => queue._store;
 
@@ -526,6 +779,16 @@ final class _Transfer {
 
   void _stop() {
     _stopped = true;
+    _cancelCalls();
+  }
+
+  void cancelDanmaku() {
+    if (!_downloadingDanmaku) return;
+    _danmakuRevoked = true;
+    _cancelCalls();
+  }
+
+  void _cancelCalls() {
     for (final call in _pending) {
       call.complete();
     }
@@ -534,7 +797,7 @@ final class _Transfer {
 
   void check() {
     if (_stopped) throw AnimeDownloadError.network;
-    if (request.authorized?.call() == false) {
+    if ((_downloadingDanmaku && _danmakuRevoked) || request.authorized?.call() == false) {
       throw AnimeDownloadError.restricted;
     }
   }
@@ -603,11 +866,6 @@ final class _Transfer {
           onChunk: (chunk) async {
             check();
             await onChunk(chunk);
-            job.received += chunk.length;
-            if (_progress.elapsedMilliseconds >= 150) {
-              queue._changes.add(job.snapshot);
-              _progress.reset();
-            }
           },
         );
         check();
@@ -659,8 +917,6 @@ final class _Transfer {
 
   Future<void> download() async {
     request._check(request.url);
-    if (request.danmaku case final target?) request._check(target);
-    if (request.subtitle case final target?) request._check(target);
     final plan = request.kind == AnimeDownloadKind.hls
         ? await _playlist()
         : null;
@@ -694,40 +950,90 @@ final class _Transfer {
         await store.write(key, 'playlist.m3u8', utf8.encode(plan.text));
       }
     }
-    if (request.danmaku case final url?) {
-      await _sidecar(url, 'danmaku.json', json: true);
-    }
-    if (request.danDanEpisodeId case final episodeId?) {
-      await _mappedDanmaku(episodeId);
-    }
-    if (request.subtitle case final url?) {
-      await _sidecar(url, 'subtitle.${request.subtitleFormat}', json: false);
+  }
+
+  Future<void> downloadSidecars() async {
+    for (final kind in AnimeSidecarKind.values) {
+      if (job.sidecarStatus[kind] != AnimeSidecarStatus.pending) continue;
+      try {
+        _downloadingDanmaku = kind == AnimeSidecarKind.danmaku;
+        check();
+        switch (kind) {
+          case AnimeSidecarKind.danmaku:
+            if (request.danDanEpisodeId case final episodeId?) {
+              await _mappedDanmaku(episodeId);
+            } else if (request.danmaku case final url?) {
+              await _sidecar(url, 'danmaku.json', json: true);
+            } else {
+              throw AnimeDownloadError.restricted;
+            }
+          case AnimeSidecarKind.subtitle:
+            final url = request.subtitle;
+            if (url == null) throw AnimeDownloadError.restricted;
+            await _sidecar(url, 'subtitle.${request.subtitleFormat}', json: false);
+        }
+        job.sidecarStatus[kind] = AnimeSidecarStatus.completed;
+      } catch (error, stack) {
+        job.sidecarStatus[kind] = AnimeSidecarStatus.failed;
+        if (!paused) {
+          campusLog(
+            '[AnimeDownload] action=sidecar kind=${kind.name} '
+            'code=${AnimeDownloadQueue._classify(error).name} errorType=${error.runtimeType}\n$stack',
+          );
+        }
+      } finally {
+        _downloadingDanmaku = false;
+      }
+      queue._changes.add(job.snapshot);
     }
   }
 
   Future<void> _sidecar(Uri url, String name, {required bool json}) async {
     check();
-    if (await store.hasFile(key, name)) return;
     final (_, data) = await _bytes(
       url,
       json ? 8 << 20 : 2 << 20,
       danmaku: json,
     );
-    final text = utf8.decode(data).trim();
-    if (text.isEmpty || text.toLowerCase().startsWith('<html')) throw _invalid;
-    if (json) {
-      final decoded = jsonDecode(text);
-      if (decoded is! Map<String, dynamic> && decoded is! List<Object?>) {
+    await Isolate.run(() {
+      if (json) {
+        if (utf8.decode(data).trimLeft().startsWith('<')) throw _invalid;
+        AnimeDanmakuParser.parseFile(data);
+      } else if (AnimeSubtitleParser.parse(utf8.decode(data)).cues.isEmpty) {
         throw _invalid;
       }
+    });
+    check();
+    await _publishSidecar(name, data);
+  }
+
+  Future<void> _publishSidecar(String name, List<int> data) async {
+    final call = Completer<void>();
+    _pending.add(call);
+    try {
+      await store.addSidecar(
+        key,
+        name,
+        data,
+        cancel: call.future,
+        beforePublish: check,
+        authorize: () async {
+          check();
+          await checkAnimeAccess(queue.onBeforeRequest, call.future, _idleTimeout);
+          if (_downloadingDanmaku && queue.onBeforeDanmakuRequest != null) {
+            await checkAnimeAccess(queue.onBeforeDanmakuRequest!, call.future, _idleTimeout);
+          }
+          check();
+        },
+      );
+    } finally {
+      _pending.remove(call);
     }
-    await store.write(key, name, data);
   }
 
   /// 已映射的弹幕复用带签名的客户端。暂停只撤回本次消费，不取消播放器共用的请求。
   Future<void> _mappedDanmaku(int episodeId) async {
     check();
-    if (await store.hasFile(key, 'danmaku.json')) return;
     final client = queue.danDan;
     if (client == null) throw AnimeDownloadError.restricted;
     final call = Completer<void>();
@@ -749,15 +1055,29 @@ final class _Transfer {
       final data = await Isolate.run(() => utf8.encode(jsonEncode(items)));
       check();
       if (data.length > AnimeDanmakuParser.maxBytes) throw _invalid;
-      await store.write(key, 'danmaku.json', data);
+      await _publishSidecar('danmaku.json', data);
     } finally {
       _pending.remove(call);
     }
   }
 
+  void _report({bool force = false}) {
+    if (!force && _progress.elapsedMilliseconds < 150) return;
+    queue._changes.add(job.snapshot);
+    _progress.reset();
+  }
+
   /// 续传的验证器绑定最终地址。重定向到别处时不外发原服务器的 ETag。
   Future<void> _binary(Uri url, String name, {bool mp4 = false}) async {
-    if (await store.hasFile(key, name)) return;
+    final saved = await store.verifiedLength(key, name);
+    if (saved != null) {
+      job.received += saved;
+      if (mp4) {
+        job.totalBytes = saved;
+        _report(force: true);
+      }
+      return;
+    }
     final partial = mp4 ? await store.partial(key, check: check) : null;
     final etag = partial?.etag;
     bool canResume(Uri target) =>
@@ -830,6 +1150,12 @@ final class _Transfer {
             etag: mp4 ? strong : null,
             targetHash: mp4 ? _digest(target.toString()) : null,
           );
+          if (mp4) {
+            // 206 校验通过才计入前缀。上游改回 200 时从零计算。
+            job.received = offset;
+            job.totalBytes = remaining == null ? null : offset + remaining!;
+            _report(force: true);
+          }
         },
         onChunk: (chunk) async {
           if (remaining != null) {
@@ -853,6 +1179,8 @@ final class _Transfer {
             }
           }
           await writer!.write(chunk);
+          job.received += chunk.length;
+          _report(force: job.received == chunk.length);
         },
       );
       if (remaining != null && remaining != 0) throw _invalid;
@@ -886,6 +1214,8 @@ final class _Transfer {
 
   /// 工作协程数固定。任一片失败即叫停其它在途请求，并等待文件关闭后才允许重试。
   Future<void> _segments(_Plan plan) async {
+    job.totalSegments = plan.totalSegments;
+    _report(force: true);
     final files = plan.resources.entries.iterator;
     Object? failure;
     StackTrace? trace;
@@ -901,6 +1231,11 @@ final class _Transfer {
             await store.write(key, name, bytes);
           } else {
             await _binary(url, name);
+            // 初始化段和密钥不占集内分片数。重复 URI 共用文件，计入所有引用。
+            final references = plan.segmentRefs[name] ?? 0;
+            job.completedSegments += references;
+            _report(force: job.completedSegments == references ||
+                job.completedSegments == job.totalSegments);
           }
         }
       } catch (error, stack) {
@@ -936,6 +1271,8 @@ Map<String, String> _attributes(String line) {
 /// 共用本机文件使隐式 BYTERANGE 偏移、重复密钥以及初始化片段仍指向同一资源。
 final class _Plan {
   final resources = <String, Uri>{};
+  final segmentRefs = <String, int>{};
+  int totalSegments = 0;
   final _variants = <String, Uri>{};
   final _names = <(Uri, AnimeMediaKind), String>{};
   int _segments = 0;
@@ -986,6 +1323,8 @@ final class _Plan {
           if (!expectingSegment || !resources.containsKey(line) || ended) {
             throw _invalid;
           }
+          segmentRefs[line] = (segmentRefs[line] ?? 0) + 1;
+          totalSegments++;
           expectingSegment = false;
         }
         output.writeln(line);

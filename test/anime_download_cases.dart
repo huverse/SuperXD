@@ -367,6 +367,10 @@ void animeDownloadTests() {
       expect(queue.tasks.single.status, AnimeDownloadStatus.paused);
       expect(queue.tasks.single.taskKey, req.id.taskKey);
       expect(queue.tasks.single.needsSource, isTrue);
+      await queue.resumeAll();
+      await idle();
+      expect(sent, isEmpty);
+      expect(queue.tasks.single.status, AnimeDownloadStatus.paused);
       await queue.resume(req.id.taskKey, request: req);
       await published(req);
       expect(sent, hasLength(1));
@@ -440,6 +444,96 @@ void animeDownloadTests() {
       expect(sent, hasLength(1));
     });
 
+    test('批量清空按状态隔离，完成记录可恢复，失败暂存释放配额', () async {
+      await open();
+      final req = movie();
+      final dir = await download(req);
+      final completedBytes = store.usedBytes;
+      reply = (r) => r.response.statusCode = 503;
+      final broken = movie(id: identity(episode: 'e2'));
+      await failed(broken, AnimeDownloadError.http);
+      final total = store.usedBytes;
+      expect(total, greaterThan(completedBytes));
+      await queue.clearCompleted();
+      expect(queue.tasks.single.status, AnimeDownloadStatus.failed);
+      expect(dir.existsSync(), isTrue);
+      expect(store.usedBytes, total);
+      await queue.restoreCompleted();
+      expect(queue.tasks, hasLength(2));
+      expect(queue.task(req.id.taskKey)!.status, AnimeDownloadStatus.completed);
+      await queue.clearFailed();
+      expect(queue.tasks.single.taskKey, req.id.taskKey);
+      expect(store.usedBytes, completedBytes);
+      expect(sent, hasLength(2));
+    });
+
+    test('清除完成记录不打断在途附件，保留失败附件的单独重试授权', () async {
+      await open();
+      final req = movie(extras: true);
+      final gate = hold();
+      reply = (r) async {
+        if (r.uri.path == '/danmaku') {
+          await gate.future;
+          r.response.write('[]');
+        } else if (r.uri.path == '/subtitle') {
+          r.response.statusCode = 503;
+        } else {
+          r.response.write(_mp4Start + _mp4End);
+        }
+      };
+      await queue.enqueue(req);
+      await _waitDownload(() => paths().contains('/danmaku'));
+      await queue.clearCompleted();
+      expect(queue.tasks.single.sidecarStatus[AnimeSidecarKind.danmaku], AnimeSidecarStatus.pending);
+      gate.complete();
+      await idle();
+      await queue.clearCompleted();
+      expect(queue.tasks.single.sidecarStatus[AnimeSidecarKind.danmaku], AnimeSidecarStatus.completed);
+      expect(queue.tasks.single.sidecarStatus[AnimeSidecarKind.subtitle], AnimeSidecarStatus.failed);
+      expect(queue.tasks.single.needsSource, isFalse);
+      reply = (r) => r.response.write('1\n00:00:01,000 --> 00:00:02,000\nhello\n');
+      await queue.retrySidecars(req.id.taskKey);
+      await published(req);
+      expect(paths(), ['/video.mp4', '/danmaku', '/subtitle', '/subtitle']);
+      await queue.clearCompleted();
+      expect(queue.tasks, isEmpty);
+      expect(await store.readable(req.id.taskKey), isNotNull);
+    });
+
+    test('损坏预览含无身份成品，确认后只清理原范围仍损坏的文件', () async {
+      await open();
+      final first = movie();
+      final second = movie(id: identity(episode: 'e2'));
+      final third = movie(id: identity(episode: 'e3'));
+      final a = await download(first);
+      final b = await download(second);
+      final c = await download(third);
+      File('${a.path}/meta.json').writeAsStringSync('{');
+      final damaged = File('${b.path}/video.mp4');
+      final original = damaged.readAsBytesSync();
+      damaged.writeAsBytesSync([1]);
+      await queue.close();
+      await open();
+      expect(queue.task(first.id.taskKey), isNull);
+      final preview = await queue.listCorruptArtifacts();
+      final keys = preview.map((item) => item.taskKey).toSet();
+      expect(keys, {first.id.taskKey, second.id.taskKey});
+      final bytes = preview.singleWhere((item) => item.taskKey == first.id.taskKey).bytes;
+      expect(bytes, greaterThan(0));
+      final total = store.usedBytes;
+      damaged.writeAsBytesSync(original);
+      File('${c.path}/video.mp4').deleteSync();
+      expect(await queue.cleanCorruptArtifacts(taskKeys: keys), 1);
+      expect(a.existsSync(), isFalse);
+      expect(store.usedBytes, total - bytes);
+      expect(await store.readable(second.id.taskKey), isNotNull);
+      expect(c.existsSync(), isTrue);
+      expect(await queue.cleanCorruptArtifacts(), 1);
+      expect(c.existsSync(), isFalse);
+      expect(queue.tasks.single.taskKey, second.id.taskKey);
+      expect(await queue.listCorruptArtifacts(), isEmpty);
+    });
+
     for (final damage in ['缺片', '同大小替换', '符号链接']) {
       test('离线校验拒绝$damage，清理仅回收损坏目录', () async {
         await open();
@@ -480,6 +574,39 @@ void animeDownloadTests() {
         expect(read(dir, 'playlist.m3u8'), isNot(contains('https:')));
       });
     }
+
+    test('HLS 主清单和密钥不占分片进度，重复引用计入且断点复用不重下', () async {
+      await open(segments: 1);
+      final gate = hold();
+      reply = (r) async {
+        if (r.uri.path == '/b.ts') await gate.future;
+        r.response.write(switch (r.uri.path) {
+          '/index.m3u8' => _masterVod,
+          '/large.m3u8' =>
+            '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="a.key"\n'
+            '#EXT-X-MAP:URI="init.mp4"\n'
+            '#EXTINF:1,\na.ts\n#EXTINF:2,\nb.ts\n#EXTINF:3,\na.ts\n#EXT-X-ENDLIST\n',
+          '/a.key' => '1' * 16,
+          _ => r.uri.path,
+        });
+      };
+      final req = vod();
+      final mid = queue.changes.firstWhere((task) => task.completedSegments == 2);
+      await queue.enqueue(req);
+      final task = await mid.timeout(_downloadDeadline);
+      expect(task.totalBytes, isNull);
+      expect(task.totalSegments, 3);
+      expect(task.receivedBytes, '/init.mp4/a.ts'.length);
+      await _waitDownload(() => paths().contains('/b.ts'));
+      await queue.pauseAll();
+      gate.complete();
+      await queue.resumeAll();
+      await published(req);
+      expect(queue.tasks.single.completedSegments, 3);
+      expect(queue.tasks.single.totalSegments, 3);
+      expect(queue.tasks.single.receivedBytes, '/init.mp4/a.ts/b.ts'.length);
+      expect(paths().where((path) => path == '/a.ts'), hasLength(1));
+    });
 
     test('点播保留极短、长、重复与不连续分片，原序落盘', () async {
       await open();
@@ -858,7 +985,7 @@ void animeDownloadTests() {
       });
     }
 
-    test('下载字幕和弹幕后一起发布，所有附件同样检查联网许可', () async {
+    test('下载字幕和弹幕时所有附件同样检查联网许可', () async {
       var calls = 0;
       await open(
         before: () {
@@ -876,13 +1003,13 @@ void animeDownloadTests() {
         }),
       );
       final dir = await download(movie(extras: true));
-      expect(calls, 3);
+      expect(calls, 5); // 三次请求，两次附件落盘前复核。
       expect(jsonDecode(read(dir, 'danmaku.json')), jsonDecode(comments));
       expect(read(dir, 'subtitle.srt'), subtitles);
       expect(read(dir, 'meta.json'), isNot(contains('secret')));
     });
 
-    test('附件失败不发布残缺剧集，取消删除全部暂存', () async {
+    test('字幕请求失败仍可播放主视频和已经成功的弹幕', () async {
       await open();
       reply = (r) {
         if (r.uri.path == '/subtitle') {
@@ -894,10 +1021,110 @@ void animeDownloadTests() {
         }
       };
       final req = movie(extras: true);
-      await failed(req, AnimeDownloadError.http);
-      await queue.cancel(req.id.taskKey);
+      final folder = await download(req);
+      expect(read(folder, 'video.mp4'), _mp4Start + _mp4End);
+      expect(read(folder, 'danmaku.json'), '[]');
+      expect(File('${folder.path}/subtitle.srt').existsSync(), isFalse);
+      expect(queue.tasks.single.sidecarStatus, {
+        AnimeSidecarKind.danmaku: AnimeSidecarStatus.completed,
+        AnimeSidecarKind.subtitle: AnimeSidecarStatus.failed,
+      });
+      final publication = await store.publication(req.id.taskKey);
+      const subtitle = '1\n00:00:01,000 --> 00:00:02,000\nhello\n';
+      reply = (r) => r.response.write(subtitle);
+      await queue.retrySidecars(req.id.taskKey, kind: AnimeSidecarKind.subtitle);
+      await published(req);
+      expect(publication!.isCurrent(), isTrue);
+      expect(read(folder, 'subtitle.srt'), subtitle);
+      expect(paths(), ['/video.mp4', '/danmaku', '/subtitle', '/subtitle']);
+      expect(queue.tasks.single.sidecarStatus.values, everyElement(AnimeSidecarStatus.completed));
+      expect(read(folder, 'meta.json'), isNot(contains('secret')));
+      expect(store.usedBytes, folder.listSync().whereType<File>().fold<int>(0, (sum, file) => sum + file.lengthSync()));
+      await queue.deleteEpisode(req.id.taskKey);
       expect(queue.tasks, isEmpty);
       expect(store.usedBytes, 0);
+    });
+
+    test('中断附件下载后恢复失败状态，不自动发请求，补授权只重试选中的附件', () async {
+      await open();
+      final req = movie(extras: true);
+      final key = req.id.taskKey;
+      final gate = hold();
+      reply = (r) async {
+        if (r.uri.path == '/danmaku') await gate.future;
+        r.response.write(_mp4Start + _mp4End);
+      };
+      await queue.enqueue(req);
+      await _waitDownload(() => paths().contains('/danmaku'));
+      expect(queue.task(key)!.status, AnimeDownloadStatus.completed);
+      expect(await store.readable(key), isNotNull);
+      await queue.close().timeout(_downloadDeadline);
+      gate.complete();
+      await open();
+      expect(paths(), ['/video.mp4', '/danmaku']);
+      expect(queue.task(key)!.needsSource, isTrue);
+      expect(queue.task(key)!.sidecarStatus, {
+        AnimeSidecarKind.danmaku: AnimeSidecarStatus.failed,
+        AnimeSidecarKind.subtitle: AnimeSidecarStatus.failed,
+      });
+      await expectLater(queue.retrySidecars(key), throwsArgumentError);
+      await expectLater(
+        queue.retrySidecars(key, request: req, expectedId: req.id),
+        throwsStateError,
+      );
+      await expectLater(
+        queue.retrySidecars(key, request: movie()),
+        throwsStateError,
+      );
+      await expectLater(
+        queue.retrySidecars(key, request: movie(id: identity(road: 'alt'), extras: true)),
+        throwsArgumentError,
+      );
+      reply = (r) => r.response.write('[]');
+      await queue.retrySidecars(key, kind: AnimeSidecarKind.danmaku, request: req);
+      final folder = await published(req);
+      expect(paths(), ['/video.mp4', '/danmaku', '/danmaku']);
+      expect(queue.task(key)!.sidecarStatus, {
+        AnimeSidecarKind.danmaku: AnimeSidecarStatus.completed,
+        AnimeSidecarKind.subtitle: AnimeSidecarStatus.failed,
+      });
+      // 模拟两次改名之间进程退出，清单已有摘要，附件仍未就位。
+      await queue.close();
+      await File('${folder.path}/danmaku.json').delete();
+      await open();
+      expect(await store.readable(key), isNotNull);
+      expect(queue.task(key)!.sidecarStatus.values, everyElement(AnimeSidecarStatus.failed));
+      await queue.retrySidecars(key, kind: AnimeSidecarKind.danmaku, request: req);
+      await published(req);
+      expect(read(folder, 'danmaku.json'), '[]');
+    });
+
+    test('附件超额和无效地址均不影响 HLS 主清单，失败重试不重取分片', () async {
+      await open(quota: 3 << 10);
+      final req = AnimeDownloadRequest(
+        id: identity(),
+        url: media('index.m3u8'),
+        kind: AnimeDownloadKind.hls,
+        danmaku: Uri.https('127.0.0.1', '/comments'),
+        subtitle: media('subtitle'),
+      );
+      const subtitle = '1\n00:00:01,000 --> 00:00:02,000\nhello\n';
+      reply = (r) => r.response.write(switch (r.uri.path) {
+        '/index.m3u8' => _offlineVod,
+        '/subtitle' => subtitle + ' ' * 4096,
+        _ => r.uri.path,
+      });
+      final folder = await download(req);
+      expect(read(folder, 'seg_1.ts'), '/b.ts');
+      expect(paths(), isNot(contains('/comments')));
+      expect(queue.tasks.single.sidecarStatus.values, everyElement(AnimeSidecarStatus.failed));
+      expect(store.usedBytes, lessThanOrEqualTo(store.quotaBytes));
+      final count = sent.length;
+      reply = (r) => r.response.write(subtitle);
+      await queue.retrySidecars(req.id.taskKey, kind: AnimeSidecarKind.subtitle);
+      await published(req);
+      expect(paths().skip(count), ['/subtitle']);
+      expect(read(folder, 'subtitle.srt'), subtitle);
     });
 
     Future<AnimeDownloadRequest> interrupt({
@@ -943,13 +1170,22 @@ void animeDownloadTests() {
     test('MP4 断点跨重启恢复，精确校验 Range 和 If-Range', () async {
       await open();
       final req = await interrupt();
+      expect(queue.tasks.single.totalBytes, 20);
+      expect(queue.tasks.single.receivedBytes, _mp4Start.length);
       await queue.close();
       await open();
       expect(queue.tasks.single.status, AnimeDownloadStatus.paused);
       expect(sent, hasLength(1));
       partial();
+      final prefix = queue.changes.firstWhere(
+        (task) => task.totalBytes == 20 && task.receivedBytes == _mp4Start.length,
+      );
       await queue.resume(req.id.taskKey, request: req);
       final folder = await published(req);
+      expect((await prefix.timeout(_downloadDeadline)).status, AnimeDownloadStatus.running);
+      expect(queue.tasks.single.receivedBytes, 20);
+      expect(queue.tasks.single.totalBytes, 20);
+      expect(queue.tasks.single.totalSegments, isNull);
       expect(sent, hasLength(2));
       expect(sent.last.headers['range'], 'bytes=12-');
       expect(sent.last.headers['if-range'], '"one"');
@@ -968,6 +1204,7 @@ void animeDownloadTests() {
       final folder = await published(req);
       expect(sent.last.headers['range'], 'bytes=12-');
       expect(read(folder, 'video.mp4'), full);
+      expect(queue.tasks.single.receivedBytes, full.length);
     });
 
     test('同进程暂停后篡改 MP4 暂存正文，继续时放弃 Range 并重取正确视频', () async {
@@ -1198,9 +1435,172 @@ void animeDownloadTests() {
         everyElement(AnimeDownloadStatus.paused),
       );
       expect(sent, hasLength(1));
+      await queue.resumeAll(current: () => false);
+      await idle();
+      expect(queue.tasks.map((task) => task.status), everyElement(AnimeDownloadStatus.paused));
+      expect(sent, hasLength(1));
+      await queue.resumeAll();
+      await idle();
+      expect(queue.tasks.map((task) => task.status), everyElement(AnimeDownloadStatus.completed));
+      expect(sent, hasLength(3));
     });
 
-    test('附件重定向前撤回弹幕权限，阻止后续请求和发布', () async {
+    for (final cancel in [false, true]) {
+      test('导出占用同集读锁期间允许其他集继续下载，附件${cancel ? '可取消' : '待导出结束再发布'}', () async {
+        await open();
+        final response = hold(), exporting = hold(), release = hold();
+        final req = AnimeDownloadRequest(
+          id: identity(),
+          url: media('video.mp4'),
+          kind: AnimeDownloadKind.mp4,
+          subtitle: media('subtitle'),
+        );
+        final key = req.id.taskKey;
+        reply = (r) async {
+          if (r.uri.path == '/subtitle') {
+            await response.future;
+            r.response.write('1\n00:00:01,000 --> 00:00:02,000\nhello\n');
+          } else {
+            r.response.write(_mp4Start + _mp4End);
+          }
+        };
+        await queue.enqueue(req);
+        await _waitDownload(() => paths().contains('/subtitle'));
+        final export = store.readForExport(key, AnimeExportKind.mp4, (file) async {
+          exporting.complete();
+          await release.future;
+          return true;
+        });
+        await exporting.future.timeout(_downloadDeadline);
+        response.complete();
+        final other = movie(id: identity(episode: 'e2'));
+        await queue.enqueue(other).timeout(_downloadDeadline);
+        await _waitDownload(() => queue.task(other.id.taskKey)?.status == AnimeDownloadStatus.completed);
+        expect(queue.task(key)!.sidecarStatus[AnimeSidecarKind.subtitle], AnimeSidecarStatus.pending);
+        if (cancel) await queue.pause(key).timeout(_downloadDeadline);
+        release.complete();
+        expect(await export, isTrue);
+        final dir = await published(req);
+        expect(File('${dir.path}/subtitle.srt').existsSync(), !cancel);
+        expect(queue.task(key)!.sidecarStatus[AnimeSidecarKind.subtitle],
+            cancel ? AnimeSidecarStatus.failed : AnimeSidecarStatus.completed);
+      });
+    }
+
+    test('下载中关闭弹幕立即撤回在途请求，不等待慢请求也不取消字幕', () async {
+      await open();
+      final req = movie(extras: true);
+      final gate = hold();
+      reply = (r) async {
+        if (r.uri.path == '/danmaku') await gate.future;
+        r.response.write(switch (r.uri.path) {
+          '/danmaku' => '[]',
+          '/subtitle' => '1\n00:00:01,000 --> 00:00:02,000\nhello\n',
+          _ => _mp4Start + _mp4End,
+        });
+      };
+      await queue.enqueue(req);
+      await _waitDownload(() => paths().contains('/danmaku'));
+      queue.cancelDanmaku();
+      final folder = await published(req);
+      gate.complete();
+      expect(File('${folder.path}/danmaku.json').existsSync(), isFalse);
+      expect(queue.tasks.single.sidecarStatus, {
+        AnimeSidecarKind.danmaku: AnimeSidecarStatus.failed,
+        AnimeSidecarKind.subtitle: AnimeSidecarStatus.completed,
+      });
+    });
+
+    test('字幕 200 前撤回下载许可，拒绝迟到字幕，不影响已完成的弹幕和视频', () async {
+      var allowed = true;
+      await open(before: () => allowed);
+      reply = (r) {
+        if (r.uri.path == '/subtitle') allowed = false;
+        r.response.write(switch (r.uri.path) {
+          '/danmaku' => '[]',
+          '/subtitle' => '1\n00:00:01,000 --> 00:00:02,000\nhello\n',
+          _ => _mp4Start + _mp4End,
+        });
+      };
+      final folder = await download(movie(extras: true));
+      expect(File('${folder.path}/subtitle.srt').existsSync(), isFalse);
+      expect(queue.tasks.single.sidecarStatus, {
+        AnimeSidecarKind.danmaku: AnimeSidecarStatus.completed,
+        AnimeSidecarKind.subtitle: AnimeSidecarStatus.failed,
+      });
+    });
+
+    test('弹幕返回 200 前撤权，迟到响应不落盘，字幕仍可用', () async {
+      var allowed = true;
+      await open(beforeDanmaku: () => allowed);
+      reply = (r) {
+        if (r.uri.path == '/danmaku') allowed = false;
+        r.response.write(switch (r.uri.path) {
+          '/danmaku' => '[]',
+          '/subtitle' => '1\n00:00:01,000 --> 00:00:02,000\nhello\n',
+          _ => _mp4Start + _mp4End,
+        });
+      };
+      final folder = await download(movie(extras: true));
+      expect(File('${folder.path}/danmaku.json').existsSync(), isFalse);
+      expect(queue.tasks.single.sidecarStatus, {
+        AnimeSidecarKind.danmaku: AnimeSidecarStatus.failed,
+        AnimeSidecarKind.subtitle: AnimeSidecarStatus.completed,
+      });
+    });
+
+    for (final damage in ['等长替换', '截断', '符号链接', '缺失', '附件清单损坏', '未登记残留']) {
+      test('字幕$damage后只剔除损坏附件，清理不删除正常主片，允许单独补齐', () async {
+        await open();
+        const subtitle = '1\n00:00:01,000 --> 00:00:02,000\nhello\n';
+        reply = (r) => r.response.write(switch (r.uri.path) {
+          '/danmaku' => '[]',
+          '/subtitle' => subtitle,
+          _ => _mp4Start + _mp4End,
+        });
+        final req = movie(extras: true);
+        final key = req.id.taskKey;
+        final folder = await download(req);
+        final path = File('${folder.path}/subtitle.srt');
+        final outside = File('${root.path}/outside')..writeAsStringSync('demo');
+        switch (damage) {
+          case '等长替换':
+            await path.writeAsString('x' * subtitle.length);
+          case '截断':
+            await path.writeAsString('x');
+          case '符号链接':
+            await path.delete();
+            await Link(path.path).create(outside.path);
+          case '缺失':
+            await path.delete();
+          case '附件清单损坏':
+          case '未登记残留':
+            final meta = jsonDecode(read(folder, 'meta.json')) as Map<String, dynamic>;
+            final files = meta['files'] as Map<String, dynamic>;
+            if (damage == '附件清单损坏') {
+              files['subtitle.srt'] = [0, 'bad'];
+            } else {
+              files.remove('subtitle.srt');
+            }
+            await File('${folder.path}/meta.json').writeAsString(jsonEncode(meta));
+        }
+        expect(await store.readable(key), isNotNull);
+        expect(await queue.listCorruptArtifacts(), isEmpty);
+        expect(await queue.cleanCorruptArtifacts(), 0);
+        expect(await outside.readAsString(), 'demo');
+        expect(read(folder, 'video.mp4'), _mp4Start + _mp4End);
+        expect(read(folder, 'danmaku.json'), '[]');
+        expect(await path.exists(), isFalse);
+        expect(queue.tasks.single.sidecarStatus[AnimeSidecarKind.subtitle], AnimeSidecarStatus.failed);
+        await queue.retrySidecars(key, kind: AnimeSidecarKind.subtitle, request: req);
+        await published(req);
+        expect(read(folder, 'subtitle.srt'), subtitle);
+        expect(paths(), ['/video.mp4', '/danmaku', '/subtitle', '/subtitle']);
+        expect(store.usedBytes, folder.listSync().whereType<File>().fold<int>(0, (sum, file) => sum + file.lengthSync()));
+      });
+    }
+
+    test('附件重定向前撤回弹幕权限，仅阻止后续弹幕请求和发布', () async {
       var allowed = true;
       await open(beforeDanmaku: () => allowed);
       reply = (r) {
@@ -1208,12 +1608,19 @@ void animeDownloadTests() {
           allowed = false;
           r.response.statusCode = 302;
           r.response.headers.set('location', '/comments');
+        } else if (r.uri.path == '/subtitle') {
+          r.response.write('1\n00:00:01,000 --> 00:00:02,000\nhello\n');
         } else {
           r.response.write(_mp4Start + _mp4End);
         }
       };
-      await failed(movie(extras: true), AnimeDownloadError.restricted);
-      expect(paths(), ['/video.mp4', '/danmaku']);
+      final folder = await download(movie(extras: true));
+      expect(File('${folder.path}/danmaku.json').existsSync(), isFalse);
+      expect(queue.tasks.single.sidecarStatus, {
+        AnimeSidecarKind.danmaku: AnimeSidecarStatus.failed,
+        AnimeSidecarKind.subtitle: AnimeSidecarStatus.completed,
+      });
+      expect(paths(), ['/video.mp4', '/danmaku', '/subtitle']);
     });
 
     test('弹弹play 用映射编号签名取回并发布可供播放器解析的本地缓存', () async {
@@ -1241,10 +1648,11 @@ void animeDownloadTests() {
         danDanEpisodeId: 12,
         chConvert: 1,
       );
-      await failed(request, AnimeDownloadError.restricted);
+      await download(request);
+      expect(queue.tasks.single.sidecarStatus[AnimeSidecarKind.danmaku], AnimeSidecarStatus.failed);
       expect(paths(), ['/video.mp4']);
       allowed = true;
-      await queue.retry(request.id.taskKey);
+      await queue.retrySidecars(request.id.taskKey);
       final dir = await published(request);
       expect(paths(), ['/video.mp4', '/api/v2/comment/12']);
       expect(sent.last.url.queryParameters['chConvert'], '1');

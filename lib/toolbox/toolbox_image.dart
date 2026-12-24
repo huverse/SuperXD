@@ -11,6 +11,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 import 'package:pool/pool.dart';
+import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
@@ -49,6 +50,7 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
   const ToolboxRemoteImage(
     this.url, {
     required this.module,
+    this.fallbackUrl,
     int? side,
     int? targetWidth,
     int? targetHeight,
@@ -61,6 +63,8 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
        side = side ?? (targetHeight != null && targetWidth != null && targetHeight > targetWidth ? targetHeight : (targetWidth ?? 0));
 
   final String url;
+  /// 同一封面的备选尺寸。沿用原访问策略与像素目标，磁盘缓存按实际下载的地址区分。
+  final String? fallbackUrl;
   // 请求记录里的模块名。
   final String module;
   final int side;
@@ -81,52 +85,89 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
   static final _shared = <(String, bool), CampusHttp>{};
   static final _pool = Pool(concurrency);
   static Directory? _resolvedCacheRoot;
-  static bool _prunedOnce = false;
+  // 发布图片、核算占用和清理共用一把锁。读缓存、联网和解码不排在锁上。
+  static final _diskLock = Lock();
+  static final _cacheEpochs = <String, Object>{};
+  static final _moduleName = RegExp(r'^[A-Za-z0-9_-]+$');
+  static const _diskCheckWrites = 32;
+  static int _writesUntilCheck = 0;
+  static int _estimatedFiles = 0;
+  static int _estimatedBytes = 0;
+
+  @visibleForTesting
+  static void useDiskCacheForTesting(Directory? root) {
+    if (!_inFlutterTest) throw StateError('仅允许在测试环境替换缓存目录');
+    _resolvedCacheRoot = root;
+    _writesUntilCheck = 0;
+    _cacheEpochs.clear();
+  }
 
   // 一个模块共用的那份（随进程存在，不关）。
   @visibleForTesting
   static CampusHttp transportFor(String module, {bool publicOnly = false}) =>
       _shared.putIfAbsent((module, publicOnly), () => publicOnly ? CampusHttp.publicOnly(module) : CampusHttp(module));
 
-  // 清掉本机临时目录里的图片缓存（工具「清除数据」时按模块清）。
+  // 普通影院和学习通清除数据时，临时图片清理失败仍要继续删除业务库。
   static Future<void> clearDiskCache([String? module]) async {
-    if (_inFlutterTest) return;
     try {
-      final root = _resolvedCacheRoot ?? await _resolveCacheRoot();
-      if (root == null) return;
-      final target = module == null ? root : Directory(path.join(root.path, module));
-      if (await target.exists()) await target.delete(recursive: true);
+      await clearDiskCacheOrThrow(module);
     } catch (error, stack) {
       campusLog('[ToolboxImage] action=clear_cache module=${module ?? 'all'} errorType=${error.runtimeType}\n$stack');
     }
   }
 
-  static Future<Directory?> _resolveCacheRoot() async {
-    if (_inFlutterTest) return null;
-    if (_resolvedCacheRoot case final cached?) return cached;
-    try {
-      final temp = await getTemporaryDirectory();
-      final root = Directory(path.join(temp.path, 'toolbox_images'));
-      if (!await root.exists()) await root.create(recursive: true);
-      return _resolvedCacheRoot = root;
-    } catch (error, stack) {
-      campusLog('[ToolboxImage] action=resolve_cache errorType=${error.runtimeType}\n$stack');
-      return null;
+  static Future<void> clearDiskCacheOrThrow(String? module) {
+    // 先作废尚在排队或传输的请求，再等已开始的写入完成。
+    if (module == null) {
+      _cacheEpochs.clear();
+    } else {
+      _cacheEpochs.remove(module);
     }
+    return _diskLock.synchronized(() async {
+      final root = await _resolveCacheRoot();
+      if (root == null) return;
+      final target = module == null ? root : _moduleDirectory(root, module);
+      _writesUntilCheck = 0;
+      if (await target.exists()) await target.delete(recursive: true);
+    });
+  }
+
+  static Future<int> diskCacheBytes(String module) => _diskLock.synchronized(() async {
+    final root = await _resolveCacheRoot();
+    if (root == null) return 0;
+    final dir = _moduleDirectory(root, module);
+    if (!await dir.exists()) return 0;
+    var size = 0;
+    await for (final file in dir.list(followLinks: false)) {
+      if (file is File) size += await file.length();
+    }
+    return size;
+  });
+
+  static Directory _moduleDirectory(Directory root, String module) {
+    if (!_moduleName.hasMatch(module)) throw ArgumentError('图片缓存模块名无效');
+    return Directory(path.join(root.path, module));
+  }
+
+  static Future<Directory?> _resolveCacheRoot() async {
+    if (_inFlutterTest || _resolvedCacheRoot != null) return _resolvedCacheRoot;
+    final temp = await getTemporaryDirectory();
+    return _resolvedCacheRoot = Directory(path.join(temp.path, 'toolbox_images'));
   }
 
   static Future<File?> _diskSlot(String module, String url) async {
-    if (_inFlutterTest) return null;
-    final root = _resolvedCacheRoot ?? await _resolveCacheRoot();
+    final root = await _resolveCacheRoot();
     if (root == null) return null;
-    final dir = Directory(path.join(root.path, module));
-    if (!await dir.exists()) await dir.create(recursive: true);
+    final dir = _moduleDirectory(root, module);
     final digest = sha256.convert(utf8.encode(url)).toString().substring(0, 32);
     return File(path.join(dir.path, '$digest.img'));
   }
 
-  static Future<void> _pruneIfNeeded(Directory root) async {
-    if (_prunedOnce) return;
+  // 覆写也按新增估算，宁可提前复核。首次写入和每批写入后按磁盘实况校正。
+  static Future<void> _pruneIfNeeded(Directory root, int writtenBytes) async {
+    _estimatedBytes += writtenBytes;
+    _estimatedFiles++;
+    if (--_writesUntilCheck > 0 && _estimatedFiles <= _diskMaxFiles && _estimatedBytes <= _diskMaxBytes) return;
     try {
       final dated = <(File, DateTime, int)>[];
       var totalBytes = 0;
@@ -135,49 +176,57 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
         if (entity.path.endsWith('.tmp')) {
           try {
             await entity.delete();
-          } catch (_) {}
-          continue;
+            continue;
+          } on FileSystemException catch (error, stack) {
+            // 未能移除的临时文件仍按实际大小计入配额，其他成品照常复核。
+            campusLog('[ToolboxImage] action=prune_tmp errorType=${error.runtimeType}\n$stack');
+          }
         }
-        try {
-          final stat = await entity.stat();
-          dated.add((entity, stat.modified, stat.size));
-          totalBytes += stat.size;
-        } catch (_) {}
+        final stat = await entity.stat();
+        if (stat.type != FileSystemEntityType.file) continue;
+        dated.add((entity, stat.modified, stat.size));
+        totalBytes += stat.size;
       }
-      _prunedOnce = true;
-      if (dated.length <= _diskMaxFiles && totalBytes <= _diskMaxBytes) return;
+      _writesUntilCheck = _diskCheckWrites;
+      _estimatedFiles = dated.length;
+      _estimatedBytes = totalBytes;
+      if (_estimatedFiles <= _diskMaxFiles && _estimatedBytes <= _diskMaxBytes) return;
       dated.sort((a, b) => a.$2.compareTo(b.$2));
-      final keepFiles = _diskMaxFiles * 3 ~/ 4;
-      final keepBytes = _diskMaxBytes * 3 ~/ 4;
-      var remainingFiles = dated.length;
-      var remainingBytes = totalBytes;
+      const keepFiles = _diskMaxFiles * 3 ~/ 4;
+      const keepBytes = _diskMaxBytes * 3 ~/ 4;
       for (final (file, _, size) in dated) {
-        if (remainingFiles <= keepFiles && remainingBytes <= keepBytes) break;
+        if (_estimatedFiles <= keepFiles && _estimatedBytes <= keepBytes) break;
         try {
           await file.delete();
-          remainingFiles--;
-          remainingBytes -= size;
-        } catch (_) {}
+          _estimatedFiles--;
+          _estimatedBytes -= size;
+        } on FileSystemException catch (error, stack) {
+          campusLog('[ToolboxImage] action=prune_entry errorType=${error.runtimeType}\n$stack');
+        }
       }
     } catch (error, stack) {
       campusLog('[ToolboxImage] action=prune errorType=${error.runtimeType}\n$stack');
     }
   }
 
-  static Future<void> _writeDiskCache(File diskFile, Uint8List bytes) async {
-    final tmp = File('${diskFile.path}.${DateTime.now().microsecondsSinceEpoch}.tmp');
-    try {
-      await tmp.writeAsBytes(bytes, flush: false);
-      await tmp.rename(diskFile.path);
-      final root = _resolvedCacheRoot;
-      if (root != null) await _pruneIfNeeded(root);
-    } catch (error, stack) {
-      campusLog('[ToolboxImage] action=write_cache errorType=${error.runtimeType}\n$stack');
-      try {
-        if (await tmp.exists()) await tmp.delete();
-      } catch (_) {}
-    }
-  }
+  static Future<void> _writeDiskCache(String module, Object epoch, File file, Uint8List bytes) =>
+      _diskLock.synchronized(() async {
+        if (_cacheEpochs[module] != epoch) return;
+        final tmp = File('${file.path}.tmp');
+        try {
+          await file.parent.create(recursive: true);
+          await tmp.writeAsBytes(bytes, flush: false);
+          await tmp.rename(file.path);
+          await _pruneIfNeeded(file.parent.parent, bytes.length);
+        } catch (error, stack) {
+          campusLog('[ToolboxImage] action=write_cache errorType=${error.runtimeType}\n$stack');
+          try {
+            if (await tmp.exists()) await tmp.delete();
+          } on FileSystemException {
+            // 下轮复核会回收遗留临时文件。
+          }
+        }
+      });
 
   static Future<ui.Codec> _decodeScaled(ToolboxRemoteImage key, Uint8List bytes, ImageDecoderCallback decode) async {
     return decode(await ui.ImmutableBuffer.fromUint8List(bytes), getTargetSize: (width, height) {
@@ -192,9 +241,35 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
   Future<ToolboxRemoteImage> obtainKey(ImageConfiguration configuration) => SynchronousFuture(this);
 
   @override
-  ImageStreamCompleter loadImage(ToolboxRemoteImage key, ImageDecoderCallback decode) => MultiFrameImageStreamCompleter(codec: _load(key, decode), scale: 1);
+  ImageStreamCompleter loadImage(ToolboxRemoteImage key, ImageDecoderCallback decode) =>
+      MultiFrameImageStreamCompleter(codec: _loadCover(key, decode), scale: 1);
 
-  static Future<ui.Codec> _load(ToolboxRemoteImage key, ImageDecoderCallback decode) async {
+  static Future<ui.Codec> _loadCover(ToolboxRemoteImage key, ImageDecoderCallback decode) async {
+    final epoch = _cacheEpochs.putIfAbsent(key.module, Object.new);
+    try {
+      try {
+        return await _load(key, decode, epoch);
+      } catch (_) {
+        final other = key.fallbackUrl;
+        if (other == null || other.isEmpty || other == key.url || key.canRequest?.call() == false) rethrow;
+        return await _load(ToolboxRemoteImage(
+          other,
+          module: key.module,
+          targetWidth: key.targetWidth,
+          targetHeight: key.targetHeight,
+          publicOnly: key.publicOnly,
+          canRequest: key.canRequest,
+          client: key.client,
+        ), decode, epoch);
+      }
+    } catch (_) {
+      // 备选尺寸成功时保留原缓存键，头图与封面仍可共用解码结果。
+      scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(key));
+      rethrow;
+    }
+  }
+
+  static Future<ui.Codec> _load(ToolboxRemoteImage key, ImageDecoderCallback decode, Object epoch) async {
     final injected = key.client;
     final transport = injected == null
         ? transportFor(key.module, publicOnly: key.publicOnly)
@@ -202,7 +277,7 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
     try {
       Uint8List? cachedBytes;
       File? diskFile;
-      if (injected == null) {
+      if (injected == null || (_inFlutterTest && _resolvedCacheRoot != null)) {
         try {
           diskFile = await _diskSlot(key.module, key.url);
           if (diskFile != null && await diskFile.exists()) {
@@ -227,10 +302,9 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       await ToolboxImageGate.wait();
       final fetched = await _pool.withResource(() => _fetch(transport, key));
       key._checkAccess();
-      if (injected == null && diskFile != null) {
-        unawaited(_writeDiskCache(diskFile, fetched));
-      }
-      return await _decodeScaled(key, fetched, decode);
+      final codec = await _decodeScaled(key, fetched, decode);
+      if (diskFile != null) unawaited(_writeDiskCache(key.module, epoch, diskFile, fetched));
+      return codec;
     } catch (error, stack) {
       // 常规外部图床断连、超时、非 200 等已由 CampusHttp 记录状态与耗时，此处不再二次格式化堆栈写进错误日志。
       final expectedNetwork = error is IOException ||
@@ -244,7 +318,6 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       } else {
         campusLog('[ToolboxImage] action=load module=${key.module} errorType=${error.runtimeType}\n$stack');
       }
-      scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(key));
       rethrow;
     } finally {
       if (injected != null) transport.close();
@@ -277,6 +350,7 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
   bool operator ==(Object other) =>
       other is ToolboxRemoteImage &&
       other.url == url &&
+      other.fallbackUrl == fallbackUrl &&
       other.module == module &&
       other.publicOnly == publicOnly &&
       other.canRequest == canRequest &&
@@ -284,7 +358,7 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       other.targetHeight == targetHeight;
 
   @override
-  int get hashCode => Object.hash(url, module, targetWidth, targetHeight, publicOnly, canRequest);
+  int get hashCode => Object.hash(url, fallbackUrl, module, targetWidth, targetHeight, publicOnly, canRequest);
 }
 
 // [人工决策-2026-11-21 14:04:30] 播放优先（11-21 Codex 总交接第 7.5 节，用户说按最佳实践做）：电影院播放页在打开视频、卡住缓冲时 hold，

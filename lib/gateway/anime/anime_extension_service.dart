@@ -61,6 +61,9 @@ final class AnimeRepoKey {
   }
   final String keyId, publicKey;
 
+  static String _identity(AnimeRepoKey? key) =>
+      _digest(utf8.encode(jsonEncode(key == null ? null : [key.keyId, key.publicKey])));
+
   static AnimeRepoKey? _read(Object? raw) {
     if (raw == null) return null;
     final data = _object(raw);
@@ -213,6 +216,7 @@ final class AnimeInstalledSource {
     required this.id,
     required this.name,
     required this.enabled,
+    this.pinned = false,
     this.revoked = false,
     this.canRollback = false,
     this.repoId,
@@ -223,7 +227,7 @@ final class AnimeInstalledSource {
 
   final String id, name;
   final String? repoId;
-  final bool enabled, revoked, canRollback;
+  final bool enabled, revoked, canRollback, pinned;
   final AnimePluginPackage? package, pending;
   final AnimeKazumiRule? rule;
 
@@ -244,13 +248,43 @@ String _kazumiId(AnimeKazumiRule rule) {
 }
 
 final class _Registry {
-  _Registry(_Json data) : repos = _object(data['repos']), rules = _object(data['rules']) {
-    if (data['format'] != 1 || repos.length > 20 || rules.length > 100) throw _invalid;
+  _Registry(_Json data)
+    : repos = _object(data['repos']),
+      rules = _object(data['rules']),
+      detached = _object(data['detached'] ?? <String, Object?>{}),
+      order = _ids(data['order']),
+      pinned = _ids(data['pinned']) {
+    if (data['format'] != 1 || repos.length > 20 || rules.length > 100 || detached.length > animePluginInstallLimit) {
+      throw _invalid;
+    }
   }
 
-  final _Json repos, rules;
+  final _Json repos, rules, detached;
+  final Set<String> order, pinned;
 
-  _Json get json => {'format': 1, 'repos': repos, 'rules': rules};
+  static Set<String> _ids(Object? value) {
+    if (value == null) return {};
+    if (value is! List<Object?> || value.length > animePluginInstallLimit + 100) throw _invalid;
+    final result = <String>{};
+    for (final id in value) {
+      if (id is! String || id.length > 128 || !result.add(id)) throw _invalid;
+    }
+    return result;
+  }
+
+  _Json get json => {
+    'format': 1,
+    'repos': repos,
+    'rules': rules,
+    if (detached.isNotEmpty) 'detached': detached,
+    if (order.isNotEmpty) 'order': order.toList(),
+    if (pinned.isNotEmpty) 'pinned': pinned.toList(),
+  };
+
+  List<String> sorted(Set<String> installed) {
+    final ids = {...order.where(installed.contains), ...(installed.toList()..sort())};
+    return [...ids.where(pinned.contains), ...ids.where((id) => !pinned.contains(id))];
+  }
 
   AnimeInstalledSource imported(String id) {
     final row = _object(rules[id]);
@@ -262,6 +296,7 @@ final class _Registry {
     return AnimeInstalledSource._(
       id: id,
       name: rule.name,
+      pinned: pinned.contains(id),
       enabled: enabled && !rule.requiresNewerEngine,
       rule: rule,
     );
@@ -294,16 +329,16 @@ final class AnimeExtensionService {
   /// 未提供门禁时只开放本地安装、验签和管理，不发起目录或包请求。
   final AnimeBeforeRequest? onBeforeRequest;
   final _changes = StreamController<String>.broadcast(sync: true);
-  final _pending = <Completer<void>>{};
-  final _grants = <String, Object>{};
+  final _pending = <Completer<void>, String>{};
+  final _grants = <String, ({String? repo, Object token})>{};
   bool _closed = false;
 
   Stream<String> get changes => _changes.stream;
 
   /// 在 requireEnabled 成功后取本轮授权。停用再启用也不能恢复旧媒体租约。
   bool Function() validWhileUnchanged(String id) {
-    final grant = _grants[id];
-    return () => !_closed && grant != null && identical(_grants[id], grant);
+    final grant = _grants[id]?.token;
+    return () => !_closed && grant != null && identical(_grants[id]?.token, grant);
   }
 
   void _changed(String id) {
@@ -319,23 +354,38 @@ final class AnimeExtensionService {
     if (_closed) return;
     _closed = true;
     _grants.clear();
-    for (final cancel in _pending) {
-      cancel.complete();
+    for (final cancel in _pending.keys) {
+      if (!cancel.isCompleted) cancel.complete();
     }
     _http.close();
     unawaited(_changes.close());
   }
 
-  Future<Uint8List> _fetch(Uri uri, int limit) async {
+  // 请求离开互斥区后，直到最终写入结束都隶属原仓库。移除再重加也不能恢复旧请求。
+  Future<void> _request(String repoId, Future<void> Function(Completer<void>) run) async {
     _checkOpen();
-    if (!animePublicHttps(uri)) throw _invalid;
     final cancel = Completer<void>();
-    _pending.add(cancel);
+    _pending[cancel] = repoId;
+    try {
+      await run(cancel);
+    } finally {
+      _pending.remove(cancel);
+    }
+  }
+
+  void _checkRequest(Completer<void> cancel) {
+    _checkOpen();
+    if (cancel.isCompleted) throw const AnimeGatewayException(AnimeGatewayError.cancelled);
+  }
+
+  Future<Uint8List> _fetch(Uri uri, int limit, Completer<void> cancel) async {
+    _checkRequest(cancel);
+    if (!animePublicHttps(uri)) throw _invalid;
     try {
       final guard = onBeforeRequest;
       if (guard == null) throw const AnimeGatewayException(AnimeGatewayError.denied);
       await checkAnimeAccess(guard, cancel.future, _timeout);
-      _checkOpen();
+      _checkRequest(cancel);
       final response = await _http.send(
         'GET',
         uri,
@@ -345,6 +395,7 @@ final class AnimeExtensionService {
         cancel: cancel.future,
         logUri: Uri(path: '/anime/extensions'),
       );
+      _checkRequest(cancel);
       if (response.statusCode != 200) {
         throw AnimeGatewayException(AnimeGatewayError.http, statusCode: response.statusCode);
       }
@@ -361,8 +412,6 @@ final class AnimeExtensionService {
         _ => AnimeGatewayError.network,
       };
       Error.throwWithStackTrace(AnimeGatewayException(code), stack);
-    } finally {
-      _pending.remove(cancel);
     }
   }
 
@@ -381,8 +430,88 @@ final class AnimeExtensionService {
 
   Future<List<AnimePluginRepo>> listRepositories() => _run((_) => _index.listPluginRepos());
 
+  /// 用户主动检查时逐仓执行。单仓失败仍保留原目录，后续仓库独立核验，不自动安装。
+  Future<Map<String, AnimeRepoRefreshStatus>> refreshAllRepos({
+    bool Function()? isCurrent,
+    Iterable<AnimePluginRepo>? expected,
+  }) async {
+    final confirmed = expected == null ? null : {for (final repo in expected) repo.repoId: jsonEncode(repo)};
+    final result = <String, AnimeRepoRefreshStatus>{};
+    for (final repo in await listRepositories()) {
+      final id = repo.repoId;
+      if (!repo.enabled ||
+          repo.trust == AnimeExtensionTrust.userImported ||
+          confirmed != null && confirmed[id] != jsonEncode(repo) ||
+          isCurrent?.call() == false) {
+        result[id] = AnimeRepoRefreshStatus.skipped;
+        continue;
+      }
+      try {
+        await fetchRepository(id, repo.url, existing: repo, checkIdentity: (_) {
+          if (isCurrent?.call() == false) throw const AnimeGatewayException(AnimeGatewayError.cancelled);
+        });
+        result[id] = AnimeRepoRefreshStatus.refreshed;
+      } catch (error, stack) {
+        if (error is! AnimeGatewayException && error is! FormatException) {
+          campusLog('[Anime] action=refreshRepository errorType=${error.runtimeType}\n$stack');
+        }
+        result[id] = switch (error) {
+          AnimeGatewayException(code: AnimeGatewayError.denied) => AnimeRepoRefreshStatus.denied,
+          AnimeGatewayException(code: AnimeGatewayError.cancelled) => AnimeRepoRefreshStatus.skipped,
+          FormatException() => AnimeRepoRefreshStatus.invalid,
+          _ => AnimeRepoRefreshStatus.failed,
+        };
+      }
+    }
+    return result;
+  }
+
+  /// 先写移仓意向再动安装槽与 SQLite。重加同名仓库时不得把遗留扩展交给其他签名者。
+  Future<void> removePluginRepo(String repoId, {AnimePluginRepo? expected}) => _run((registry) async {
+    _id(repoId);
+    if (expected != null) {
+      final actual = (await _index.listPluginRepos()).where((item) => item.repoId == repoId).firstOrNull;
+      if (actual == null || jsonEncode(actual) != jsonEncode(expected)) throw StateError('仓库已变化');
+    }
+    _checkOpen();
+    // 先从移除意向剔除大信封，避免注册表接近容量上限时连移除也无法提交。
+    final old = registry.repos[repoId];
+    if (old != null) _object(old).remove('envelope');
+    final data = {...registry.json, 'removal': repoId};
+    await _store.writeRegistry(data);
+    await _finishCommit(registry, data);
+  });
+
+  Future<void> _finishRemoval(_Registry registry, String repoId) async {
+    for (final entry in _pending.entries) {
+      if (entry.value == repoId && !entry.key.isCompleted) entry.key.complete();
+    }
+    final ids = _grants.entries.where((e) => e.value.repo == repoId).map((e) => e.key).toList();
+    ids.forEach(_changed);
+    final old = registry.repos.remove(repoId);
+    final latest = <String, Object?>{};
+    for (final id in await _store.list()) {
+      if (!await _store.detach(id, repoId: repoId)) continue;
+      if (old != null) latest[id] = _object(_object(old)['latest'])[id];
+    }
+    if (old != null && latest.isNotEmpty) {
+      final row = _object(old);
+      registry.detached[repoId] = {
+        'identity': AnimeRepoKey._identity(AnimeRepoKey._read(row['pin'])),
+        'version': row['version'],
+        'digest': row['digest'],
+        'latest': latest,
+      };
+    }
+    await _repositoryIndex?.deletePluginRepo(repoId);
+  }
+
   // 身份、目录和待办一次原子替换。进程中断后，任何查询或启用都先重放撤回和登记。
   Future<void> _finishCommit(_Registry registry, _Json data) async {
+    if (data.containsKey('removal')) {
+      await _finishRemoval(registry, _id(data['removal']));
+      return _store.writeRegistry(registry.json);
+    }
     if (!data.containsKey('revocations') && !data.containsKey('registration')) return;
     if (data.containsKey('revocations')) await _revoke(registry, _object(data['revocations']));
     if (data.containsKey('registration')) {
@@ -469,12 +598,17 @@ final class AnimeExtensionService {
       if (old == null && registry.repos.length >= 20) throw StateError('动漫仓库已满');
       if (old != null && !old.containsKey('pin')) throw _invalid;
       final key = old == null ? pinnedKey : AnimeRepoKey._read(old['pin']);
+      final retained = registry.detached.remove(repoId);
+      final previous = old ?? (retained == null ? null : _object(retained));
+      if (retained != null && _object(retained)['identity'] != AnimeRepoKey._identity(key)) {
+        throw StateError('仓库签名身份冲突');
+      }
       if (pinnedKey != null && (key?.keyId != pinnedKey.keyId || key?.publicKey != pinnedKey.publicKey)) {
         throw StateError('仓库签名身份冲突');
       }
       final catalog = await _open(repoId, bytes, key);
       final digest = _digest(bytes);
-      if (old == null) {
+      if (previous == null) {
         // 索引丢失时不能把遗留授权迁移给自称同一 repoId 的新签名者。
         for (final id in await _store.list()) {
           if ((await _store.read(id))?.repoId == repoId) {
@@ -482,8 +616,8 @@ final class AnimeExtensionService {
           }
         }
       } else {
-        final prior = _integer(old['version'], max: 0x1fffffffffffff);
-        if (catalog.version < prior || catalog.version == prior && old['digest'] != digest) {
+        final prior = _integer(previous['version'], max: 0x1fffffffffffff);
+        if (catalog.version < prior || catalog.version == prior && previous['digest'] != digest) {
           throw StateError('扩展目录回退或同版本内容变化');
         }
       }
@@ -492,7 +626,7 @@ final class AnimeExtensionService {
         'version': catalog.version,
         'digest': digest,
         'envelope': utf8.decode(bytes),
-        'latest': catalog.advance(old == null ? const <String, Object?>{} : old['latest']),
+        'latest': catalog.advance(previous == null ? const <String, Object?>{} : previous['latest']),
       };
       final intent = {
         'repo': repoId,
@@ -524,18 +658,33 @@ final class AnimeExtensionService {
     Uri uri, {
     AnimeRepoKey? pinnedKey,
     AnimePluginRepo? registration,
+    AnimePluginRepo? existing,
     void Function(AnimeRepoKey?)? checkIdentity,
-  }) async {
+  }) => _request(repoId, (cancel) async {
     _id(repoId);
     if (registration != null && registration.url != uri) throw _invalid;
+    if (existing != null) {
+      await _run((registry) async {
+        final row = _object(registry.repos[repoId]);
+        if (!row.containsKey('pin') ||
+            existing.repoId != repoId ||
+            existing.url != uri ||
+            existing.pinnedPublicKey != AnimeRepoKey._read(row['pin'])?.publicKey) {
+          throw _invalid;
+        }
+      });
+    }
     await refreshRepository(
       repoId,
-      await _fetch(uri, _maxEnvelope),
+      await _fetch(uri, _maxEnvelope, cancel),
       pinnedKey: pinnedKey,
       registration: registration,
-      checkIdentity: checkIdentity,
+      checkIdentity: (key) {
+        _checkRequest(cancel);
+        checkIdentity?.call(key);
+      },
     );
-  }
+  });
 
   Future<_Catalog> _cached(_Registry registry, String repoId) async {
     final row = _object(registry.repos[repoId]);
@@ -566,7 +715,7 @@ final class AnimeExtensionService {
     Uint8List? bytes,
     AnimeSourceCheck? check,
     void Function(AnimeCatalogPlugin)? checkOffer,
-  }) async {
+  }) => _request(repoId, (cancel) async {
     if (bytes != null && bytes.length > animePluginByteLimit) throw _invalid;
     final Uint8List input;
     String? original;
@@ -579,11 +728,12 @@ final class AnimeExtensionService {
         original = old?.package?.sha256;
         return item;
       });
-      input = await _fetch(offered.url, offered.size);
+      input = await _fetch(offered.url, offered.size, cancel);
     } else {
       input = Uint8List.fromList(bytes);
     }
     await _run((registry) async {
+      _checkRequest(cancel);
       final item = await _offer(registry, repoId, pluginId);
       checkOffer?.call(item);
       final old = await _target(registry, pluginId, check);
@@ -598,7 +748,7 @@ final class AnimeExtensionService {
       await _store.install(package, repoId: repoId);
       _changed(pluginId);
     });
-  }
+  });
 
   Future<void> approvePending(
     String id, {
@@ -658,8 +808,9 @@ final class AnimeExtensionService {
       repoId: state.repoId,
       package: package,
       rule: package.rule,
+      pinned: registry.pinned.contains(id),
       pending: state.pending,
-      canRollback: state.previous != null && state.previous!.manifest.minAppBuild <= appBuild,
+      canRollback: repo != null && state.previous != null && state.previous!.manifest.minAppBuild <= appBuild,
       enabled: known && state.enabled && !state.revoked && package.manifest.minAppBuild <= appBuild,
       revoked: state.revoked || !known,
     );
@@ -696,14 +847,36 @@ final class AnimeExtensionService {
     _checkOpen();
   }
 
+  Future<Set<String>> _ids(_Registry registry) async => {...await _store.list(), ...registry.rules.keys};
+
   Future<List<AnimeInstalledSource>> installed() =>
-      _run((registry) async => _sources(registry, [...await _store.list(), ...registry.rules.keys]));
+      _run((registry) async => _sources(registry, registry.sorted(await _ids(registry))));
+
+  Future<void> setSourceOrder(List<String> ids) async {
+    final order = ids.toSet();
+    if (order.length != ids.length) throw ArgumentError('来源顺序重复');
+    await _run((registry) async {
+      final installed = await _ids(registry);
+      if (!installed.containsAll(order)) throw StateError('动漫来源已变化');
+      registry.order
+        ..clear()
+        ..addAll(order);
+      await _store.writeRegistry(registry.json);
+    });
+  }
+
+  Future<void> pinSource(String id, [bool pinned = true]) => _run((registry) async {
+    if (!(await _ids(registry)).contains(id)) throw StateError('动漫来源已变化');
+    if (pinned ? registry.pinned.add(id) : registry.pinned.remove(id)) {
+      await _store.writeRegistry(registry.json);
+    }
+  });
 
   Future<AnimeInstalledSource> requireEnabled(String id) => _run((registry) async {
     final source = await _installed(registry, id);
     _checkOpen();
     if (!source.enabled) throw StateError('动漫来源未启用');
-    _grants.putIfAbsent(id, Object.new);
+    _grants.putIfAbsent(id, () => (repo: source.repoId, token: Object()));
     return source;
   });
 
@@ -745,11 +918,19 @@ final class AnimeExtensionService {
 
   Future<void> uninstall(String id, {AnimeSourceCheck? check}) => _run((registry) async {
     await _checkTargets(registry, [id], check);
+    registry.order.remove(id);
+    registry.pinned.remove(id);
     if (id.startsWith('kazumi:')) {
       registry.rules.remove(id);
       await _store.writeRegistry(registry.json);
     } else {
       await _store.uninstall(id);
+      _changed(id);
+      registry.detached.removeWhere((_, value) {
+        final latest = _object(_object(value)['latest'])..remove(id);
+        return latest.isEmpty;
+      });
+      return _store.writeRegistry(registry.json);
     }
     _changed(id);
   });

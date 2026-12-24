@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/domain/anime_cast_port.dart';
 import 'package:superxd/domain/anime_ohos_media_port.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_playback_session.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_page.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_ohos_media_engine.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
@@ -18,6 +19,7 @@ class _PlayerPort implements AnimeOhosMediaPort {
   final calls = <String>[];
   final args = <Map<String, Object>>[];
   Completer<Map<Object?, Object?>>? pending;
+  double? appliedRate;
   int releases = 0;
 
   @override
@@ -39,6 +41,12 @@ class _PlayerPort implements AnimeOhosMediaPort {
         {'index': 4, 'label': '音轨乙', 'selected': false},
       ],
     };
+  }
+
+  @override
+  Future<double> setRate(double rate) async {
+    await command('setRate', {'rate': rate});
+    return appliedRate ?? rate;
   }
 
   @override
@@ -302,6 +310,31 @@ void main() {
     engine = AnimeOhosMediaEngine(port);
   });
   tearDown(() => engine.dispose());
+
+  test('鸿蒙开播和调速后媒体时钟都采用内核回传的离散倍速', () async {
+    final flow = FlowFixture();
+    final input = AnimePlayerInput(flow.args().current, flowEpisode, null);
+    final session = AnimePlaybackSession(
+      input: input,
+      engine: engine,
+      workspace: flow.workspace,
+      settings: flow.workspace.settings,
+      onState: () {},
+      onFailure: () => fail('开播失败'),
+      onShaderError: () {},
+      onSeek: (_) async {},
+      sendChat: null,
+      searchDanDan: null,
+    );
+    addTearDown(session.close);
+    await input.resolve();
+    port.appliedRate = 3;
+    await session.open(Duration.zero, play: () => true, rate: 2.5, volume: 100);
+    expect(session.clock.playbackRate, 3);
+    port.appliedRate = 1;
+    await session.setRate(0.95);
+    expect(session.clock.playbackRate, 1);
+  });
 
   test('鸿蒙内核按起点准备后播放，切换音轨并保持投屏前音量', () async {
     final CinemaEngine player = engine;

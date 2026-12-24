@@ -21,7 +21,7 @@
   - qr_tracking.dart 让中央小码首次即触发两倍步进，其他候选需稳定。自动倍率受硬件、边缘及八倍封顶约束，已解码与未解码的丢失复位时间不同。手动优先，方向换算见 qrRotatePoint。见 qr_tracking_test.dart 和 qr_scan_test.dart。
   - qr_exposure.dart 的 measureQrLight 采样目标、中央框及重叠分区，QrExposure 只下压过曝目标，保留黑白清晰的亮码。照度不可用才看整帧亮度，防止把曝光补偿当环境暗。iOS 换算见 qrSceneLux，离线依据见 tool/qr_night_sim.py。
   - conversation_page.dart 经 FriendMessaging 复用线上及面对面会话。新卡在下，对方左、自己右，最宽 82%。原位显示发送与重试，⋯ 可重发或只删本机。教务登录后才有课表分享栏，解好友后显示提示。决策见 _item。
-  - share_card_view.dart 渲染课表、视频、漫画书单、番单、一起看邀请和兼容提示。番单查看与邀请复制见 anime_received_share_test.dart。书单只展示标题预览和数量，见 manga_widget_test.dart。课表可看、比、导入，旧界面配置卡已停用，未知类型提示更新应用。
+  - share_card_view.dart 渲染课表、视频、漫画书单、番单、一起看邀请和兼容提示。番单与邀请复制见 anime_received_share_test.dart。好友与面对面的 AnimeInviteOpener 经注册表打开邀请，见 anime_invitation_test.dart。书单只展示标题预览和数量，见 manga_widget_test.dart。课表可看、比、导入，旧界面配置卡已停用，未知类型提示更新应用。
   - friend_schedule_page.dart：好友课表与「共同空闲」（读本机同学期课表按日期对齐）；TA 的课表复用 schedule_week_grid.dart 的垂直周网格；没有同学期课表或缺开学日时如实说明；顶栏可导入到自己的课表。
   - schedule_merge_view.dart：逐项合并的列表行（MergeCheckRow、MergeChangedCourse、MergeWholeCourse），好友课表导入与教务课表合并共用。
   - schedule_import.dart：好友课表导入 importSharedSchedule：先读好本机课表再打开导入页（推入根导航器），顶部分段「逐项合并 / 整份替换」：逐项合并按 domain 的 planScheduleMerge 列出有改动的课（每处差异一行、原来的划掉，整门可半选）、TA有你没有的课、你有TA没有的课（勾上会删掉），默认只勾有同一个教学班的那几门课的改动；应用按钮原地转圈，与其余课重叠时先确认；都存成当前账号的新版本、可在历史版本恢复，开学日与作息不动，成功的提示条回到发起页显示；本机没有那个学期时说明原因、不联网（[人工决策] 在文件内）。会话卡片与好友课表页共用。

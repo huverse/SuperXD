@@ -30,7 +30,7 @@ final class AnimeTraceMoeClient {
   static const maxUploadBytes = 4 << 20;
   static const maxEdge = 1280;
 
-  Future<List<AnimeTraceResult>> searchByImageBytes(Uint8List bytes) async {
+  Future<List<AnimeTraceResult>> searchByImageBytes(Uint8List bytes, {Future<void>? cancel}) async {
     if (bytes.length > maxInputBytes) {
       throw const AnimeGatewayException(AnimeGatewayError.tooLarge);
     }
@@ -38,24 +38,22 @@ final class AnimeTraceMoeClient {
     final generation = _http.generation;
     _http.checkGeneration(generation);
     final input = TransferableTypedData.fromList([bytes]);
-    final jpeg = await Isolate.run(
-      () => _prepareImage(input.materialize().asUint8List()),
-    );
+    final jpeg = await _encode(input, cancel);
     // 用户可能在解码期间撤回本次识别，旧图不能交给新的请求代次。
     _http.checkGeneration(generation);
     if (jpeg.length > maxUploadBytes) {
       throw const AnimeGatewayException(AnimeGatewayError.tooLarge);
     }
-    return _search(jpeg: jpeg);
+    return _search(jpeg: jpeg, cancel: cancel);
   }
 
-  Future<List<AnimeTraceResult>> searchByImageUrl(String url) async {
+  Future<List<AnimeTraceResult>> searchByImageUrl(String url, {Future<void>? cancel}) async {
     final uri = animePublicUri(url);
     if (uri == null) throw _invalidImage;
-    return _search(url: uri);
+    return _search(url: uri, cancel: cancel);
   }
 
-  Future<List<AnimeTraceResult>> _search({Uint8List? jpeg, Uri? url}) async {
+  Future<List<AnimeTraceResult>> _search({Uint8List? jpeg, Uri? url, Future<void>? cancel}) async {
     if (_apiKey.contains(RegExp(r'[^!-~]'))) throw _invalidImage;
     final body = await _http.send(
       'POST',
@@ -69,6 +67,7 @@ final class AnimeTraceMoeClient {
         if (jpeg != null) 'Content-Type': 'image/jpeg',
       },
       bodyBytes: jpeg,
+      cancel: cancel,
       timeout: const Duration(seconds: 30),
       limit: 2 << 20,
     );
@@ -80,6 +79,32 @@ final class AnimeTraceMoeClient {
 }
 
 const _invalidImage = AnimeGatewayException(AnimeGatewayError.invalidInput);
+
+// 单次撤回要能停止大图解码，不能让它和下一次选择同时占用内存。
+Future<Uint8List> _encode(TransferableTypedData input, Future<void>? cancel) async {
+  final result = ReceivePort();
+  Isolate? worker;
+  try {
+    worker = await Isolate.spawn(_encodeImage, (result.sendPort, input),
+        onExit: result.sendPort, onError: result.sendPort);
+    const stopped = AnimeGatewayException(AnimeGatewayError.cancelled);
+    final response = await Future.any<Object?>([
+      if (cancel != null) cancel.then<Object?>((_) => stopped),
+      result.first,
+    ]);
+    if (identical(response, stopped)) throw stopped;
+    if (response is! Uint8List) throw _invalidImage;
+    return response;
+  } finally {
+    worker?.kill(priority: Isolate.immediate);
+    result.close();
+  }
+}
+
+void _encodeImage((SendPort, TransferableTypedData) args) {
+  final (output, input) = args;
+  Isolate.exit(output, _prepareImage(input.materialize().asUint8List()));
+}
 
 // 同时限制压缩前像素和编码后字节，动画只解第一帧。
 const _maxPixels = 16 * 1024 * 1024;

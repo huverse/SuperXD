@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-import 'package:superxd/domain/anime_sync_models.dart' show AnimeSyncTitleException;
+import 'package:superxd/domain/anime_sync_models.dart' show AnimePendingRule, AnimeSyncTitleException;
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
@@ -17,6 +17,7 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav_dialogs.dart';
@@ -33,7 +34,7 @@ class AnimeWebDavPanel extends StatefulWidget {
   State<AnimeWebDavPanel> createState() => _AnimeWebDavPanelState();
 }
 
-enum _Task { save, remove, generate, import, sync, probe, backup, restore }
+enum _Task { save, remove, generate, import, sync, probe, backup, restore, hydrate, rules }
 
 class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
   final _url = TextEditingController();
@@ -47,6 +48,8 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
   String? _lanOrigin;
   String? _status;
   _Task? _task;
+  String? _after;
+  Completer<void>? _hydrating;
   bool _prompting = false;
 
   AnimeWebDavPort? get _port => widget.service.ports.webDav;
@@ -61,6 +64,7 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
 
   @override
   void dispose() {
+    _cancelHydration();
     _url.dispose();
     _username.dispose();
     _password.dispose();
@@ -93,6 +97,7 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
     widget.onBusy(true);
     setState(() {
       _task = task;
+      if (task == _Task.restore || task == _Task.sync) _after = null;
       if (task == _Task.sync) _status = null;
     });
     try {
@@ -109,7 +114,7 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
       if (!mounted) return;
       if (error is AnimeSyncTitleException) {
         final key = error.searchKey;
-        final hint = key == null ? '有番名无法同步，请检查本机追番' : '番名无法同步，请在追番中搜索「$key」并取消追番';
+        final hint = key == null ? '有番名无法同步，请检查本机追番' : '番名无法同步，请在追番中搜索「$key」并修改番名';
         if (task == _Task.sync) {
           _status = hint;
         } else {
@@ -125,6 +130,8 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
           _Task.probe => '连接失败，请检查联网设置、地址和凭据',
           _Task.backup => '导出未完成，请检查密钥和存储空间',
           _Task.restore => '恢复未完成，请检查备份和密钥指纹',
+          _Task.hydrate => '补齐未完成，请检查联网后重试',
+          _Task.rules => '待审规则已变化，请重新读取',
           _ => '生成未完成，请核对密钥指纹',
         });
       }
@@ -273,6 +280,7 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
       AnimeWebDavStatus.denied => '当前联网设置不允许同步',
     };
     if (report.manifestWarning) _status = '$_status，预览清单未更新';
+    if (report.skippedFollows > 0) _status = '$_status，跳过 ${report.skippedFollows} 条待修复追番';
     if ((report.status == AnimeWebDavStatus.downloaded || report.status == AnimeWebDavStatus.merged) &&
         !await service.load()) {
       _status = '$_status，本机列表刷新失败';
@@ -281,24 +289,33 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
   }
 
   Future<String?> _backup(AnimeBackupPort port) async {
+    var skipped = 0;
     final saved = await port.exportBackupToFile(
       _profile!.keyFingerprint,
       current: () => mounted && ModalRoute.isCurrentOf(context) == true,
+      onSkipped: (ids) => skipped = ids.length,
     );
-    return saved ? '已导出加密备份' : '已取消导出';
+    if (!saved) return '已取消导出';
+    return skipped == 0 ? '已导出加密备份' : '已导出加密备份，跳过 $skipped 条待修复追番';
   }
 
   Future<String?> _restore(AnimeBackupPort port) async {
     final service = widget.service;
     final bytes = await pickAnimeSidecar(port.maxBackupBytes);
     if (bytes == null || !mounted) return null;
-    final restore = await port.previewBackup(bytes, _profile!.keyFingerprint);
+    var skipped = 0;
+    final restore = await port.previewBackup(
+      bytes,
+      _profile!.keyFingerprint,
+      onSkipped: (ids) => skipped = ids.length,
+    );
     if (!mounted || ModalRoute.isCurrentOf(context) != true) return null;
     setState(() => _prompting = true);
     final confirmed = await showCampusConfirm(
       context,
       title: '恢复动漫备份？',
-      message: '本机追番、进度和同步偏好会被备份覆盖。账号和离线文件保留。',
+      message: '本机追番、进度和同步偏好会被备份覆盖。账号和离线文件保留。'
+          '${skipped == 0 ? '' : '本机 $skipped 条待修复追番会保留。'}',
       action: '覆盖本机',
       destructive: true,
     );
@@ -306,6 +323,77 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
     setState(() => _prompting = false);
     await restore();
     return await service.load() ? '已恢复动漫备份' : '已恢复备份，本机列表刷新失败';
+  }
+
+  void _cancelHydration() {
+    final pending = _hydrating;
+    if (pending != null && !pending.isCompleted) pending.complete();
+  }
+
+  Future<String?> _hydrate() async {
+    final cancel = _hydrating = Completer<void>();
+    try {
+      final result = await widget.service.hydrateMissingSubjects(after: _after ?? '', cancel: cancel.future);
+      _after = result.nextCursor;
+      return '已补齐 ${result.updated} 部，失败 ${result.failed.length} 部';
+    } catch (_) {
+      if (cancel.isCompleted) return '已停止补齐';
+      rethrow;
+    } finally {
+      _hydrating = null;
+    }
+  }
+
+  Future<String?> _rules() async {
+    final port = _port!;
+    const size = 50;
+    for (var offset = 0; mounted; offset += size) {
+      final records = await port.listPendingRestoredRules(offset: offset, limit: size + 1);
+      if (!mounted) return null;
+      if (records.isEmpty) return '暂无待审规则';
+      setState(() => _prompting = true);
+      final choice = await showCampusSheet<Object>(
+        context: context,
+        builder: (sheet) => CampusSheetPanel(
+          child: ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.all(CampusGap.large),
+            children: [
+              const Text('恢复的规则仅保留摘要，需在扩展页重新安装。'),
+              for (final item in records.take(size))
+                ListTile(
+                  title: Text(item.name),
+                  subtitle: DotSeparatedText('${item.kind} · ${item.ruleId} ${item.version}'),
+                  trailing: IconButton(
+                    tooltip: '忽略规则',
+                    onPressed: () => Navigator.pop(sheet, item),
+                    icon: const CampusIcon(CampusIcons.close),
+                  ),
+                ),
+              if (records.length > size)
+                OutlinedButton.icon(
+                  onPressed: () => Navigator.pop(sheet, true),
+                  icon: const CampusIcon(CampusIcons.expand),
+                  label: const Text('下一页'),
+                ),
+            ],
+          ),
+        ),
+      );
+      if (choice == true) continue;
+      if (!mounted || choice is! AnimePendingRule) return null;
+      final confirmed = await showCampusConfirm(
+        context,
+        title: '忽略「${choice.name}」？',
+        message: '仅移除本机待审摘要，已安装来源保持不变。',
+        action: '确认忽略',
+      );
+      if (!mounted || !confirmed) return null;
+      setState(() => _prompting = false);
+      await port.dismissPendingRestoredRule(choice);
+      return '已忽略规则';
+    }
+    return null;
   }
 
   Widget _button(_Task task, String label, IconData icon, Future<String?> Function() apply, {bool enabled = true}) {
@@ -462,6 +550,15 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
                         _button(_Task.backup, '导出到本地文件', CampusIcons.exportLogs, () => _backup(backup), enabled: keyed && !_dirty),
                         _button(_Task.restore, '恢复备份', CampusIcons.download, () => _restore(backup), enabled: keyed && !_dirty),
                       ],
+                      if (widget.service.ports.detail != null)
+                        _button(_Task.hydrate, _after == null ? '补齐番剧资料' : '继续补齐', CampusIcons.web, _hydrate, enabled: !_dirty),
+                      if (_task == _Task.hydrate)
+                        TextButton.icon(
+                          onPressed: _cancelHydration,
+                          icon: const CampusIcon(CampusIcons.stop),
+                          label: const Text('停止补齐'),
+                        ),
+                      _button(_Task.rules, '待审规则', CampusIcons.sourceCode, _rules, enabled: !_dirty),
                     ],
                   ),
                 ],

@@ -46,8 +46,9 @@ enum _Filter {
 }
 
 class AnimeTimelineView extends StatefulWidget {
-  const AnimeTimelineView({super.key, required this.service, required this.onShowWatching, this.now});
+  const AnimeTimelineView({super.key, required this.service, required this.onShowWatching, this.now, this.active = true});
 
+  final bool active;
   final AnimeService service;
   final VoidCallback onShowWatching;
   final DateTime? now;
@@ -64,42 +65,104 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> {
   _Sort _sort = _Sort.original;
   final _filters = <_Filter>{};
   _Season? _season;
-  _Week? _calendar;
-  bool _loading = false;
-  bool _failed = false;
+  AnimeCatalogCalendar<AnimeSubject>? _calendar;
+  Completer<void>? _pending;
+  bool get _loading => _pending != null;
+  String? _error;
+  bool get _failed => _error != null;
+  bool _manual = false;
   bool _manualImages = false;
-  int _request = 0;
+  int _localRevision = -1;
+  bool _readingLocal = false;
+  bool _localFailed = false;
+  List<AnimeFollowRecord> _watching = const [];
 
   @override
   void initState() {
     super.initState();
-    if (_browse?.autoBrowseAllowed == true) unawaited(_load(manual: false));
+    _syncAccess();
+  }
+
+  @override
+  void didUpdateWidget(AnimeTimelineView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncAccess();
+  }
+
+  void _syncAccess() {
+    final allowed = _browse?.autoBrowseAllowed == true;
+    if (!widget.active || !allowed && !_manual) _cancel();
+    if (!widget.active || _loading || _calendar != null) return;
+    if (allowed && !_failed) {
+      unawaited(_load(manual: false));
+    } else {
+      unawaited(_readLocal());
+    }
+  }
+
+  // 仅在本机降级时读完整在看列表，不阻塞首屏，也不沿用推荐页的八部摘要。
+  Future<void> _readLocal({bool retry = false}) async {
+    final revision = widget.service.followRevision;
+    if (!retry && revision == _localRevision) return;
+    _localRevision = revision;
+    _readingLocal = true;
+    _localFailed = false;
+    try {
+      final watching = await widget.service.listWatchingForTimeline();
+      if (mounted && revision == _localRevision) _watching = watching;
+    } catch (error, stack) {
+      campusLog('[Anime] action=local_calendar errorType=${error.runtimeType}\n$stack');
+      if (mounted && revision == _localRevision) _localFailed = true;
+    } finally {
+      if (mounted && revision == _localRevision) setState(() => _readingLocal = false);
+    }
+  }
+
+  void _cancel() {
+    _pending?.complete();
+    _pending = null;
+  }
+
+  @override
+  void dispose() {
+    _cancel();
+    super.dispose();
   }
 
   Future<void> _load({bool refresh = false, bool manual = true}) async {
-    final ticket = ++_request;
     final season = _season;
     final browse = _browse;
-    if (browse == null) return;
+    if (!widget.active || browse == null) return;
+    _cancel();
+    final pending = Completer<void>();
     setState(() {
-      _loading = true;
-      _failed = false;
+      _manual = manual;
+      _pending = pending;
+      _error = null;
     });
     try {
-      final calendar = await browse.calendar(year: season?.year, quarter: season?.quarter, refresh: refresh);
-      if (!mounted || ticket != _request) return;
+      final calendar = await browse.calendar(
+        year: season?.year,
+        quarter: season?.quarter,
+        refresh: refresh,
+        userInitiated: manual,
+        cancel: pending.future,
+      );
+      if (!mounted || pending.isCompleted) return;
       setState(() {
         _calendar = calendar;
-        _loading = false;
+        _pending = null;
         _manualImages = manual;
       });
     } catch (error, stack) {
-      if (!mounted || ticket != _request) return;
-      campusLog('[Anime] action=calendar errorType=${error.runtimeType}\n$stack');
+      if (!mounted || pending.isCompleted) return;
+      final revoked = !manual && !browse.autoBrowseAllowed;
+      if (!revoked) campusLog('[Anime] action=calendar errorType=${error.runtimeType}\n$stack');
       setState(() {
-        _loading = false;
-        _failed = true;
+        _pending = null;
+        if (!revoked) _error = error is AnimeCatalogFailure ? error.message : '未能读取放送时间';
       });
+      if (_calendar == null) await _readLocal();
     }
   }
 
@@ -240,11 +303,11 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> {
   @override
   Widget build(BuildContext context) {
     // 本机预览只按已知首播日归季，缺失日期的条目不能推断季度。
-    final week = _calendar ?? <int, List<AnimeSubject>>{};
+    final _Week week = _calendar ?? <int, List<AnimeSubject>>{};
     final local = _calendar == null && !_loading;
     if (local) {
       final season = _season;
-      for (final record in widget.service.watching) {
+      for (final record in _watching) {
         final subject = record.subject;
         if (subject == null) continue;
         final airDate = subject.airDate == null ? null : campusInstant(subject.airDate);
@@ -255,90 +318,107 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> {
         final day = subject.airWeekday > 0 ? subject.airWeekday : airDate?.weekday ?? 0;
         if (day >= 1 && day <= 7) (week[day] ??= []).add(subject);
       }
+      return _body(context, week, {for (final record in _watching) record.subjectId: record.status});
     }
     return AnimeFollowBadges(
       service: widget.service,
       subjects: week.values.expand((items) => items),
-      builder: (context, statuses) {
-        final all = week[_day] ?? const [];
-        final visible = _visible(all, statuses);
-        final caption = [
-          '周${weekdayLabel(_day)}',
-          if (local) '本机在看 ${all.length} 部' else if (_calendar != null) '${all.length} 部放送',
-          if (_filters.isNotEmpty) '显示 ${visible.length} 部',
-        ];
-        return CampusScrollFade(
-          bottom: MediaQuery.paddingOf(context).bottom,
-          child: CustomScrollView(
-            physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-            slivers: [
-              if (_browse != null) CampusRefreshControl(onRefresh: () => _load(refresh: true)),
-              SliverToBoxAdapter(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
-                      child: _controls(),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
-                      child: _weekdays(week, statuses),
-                    ),
-                    const SizedBox(height: CampusGap.small),
-                    _filterBar(),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.medium),
-                      child: Wrap(
-                        spacing: CampusGap.small,
-                        runSpacing: CampusGap.tight,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          if (_loading)
-                            const CampusProgressRing(size: 28, child: CampusIcon(CampusIcons.today))
-                          else
-                            DotSeparatedText(caption.join(' · '), style: Theme.of(context).textTheme.titleMedium),
-                          if (_failed || (local && _browse != null))
-                            OutlinedButton.icon(
-                              onPressed: _load,
-                              icon: const CampusIcon(CampusIcons.sync),
-                              label: Text(_failed ? '重新加载放送' : '加载本周放送'),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ],
+      builder: (context, statuses) => _body(context, week, statuses),
+    );
+  }
+
+  Widget _body(BuildContext context, _Week week, Map<String, AnimeFollowStatus> statuses) {
+    final local = _calendar == null && !_loading;
+    final waiting = _loading || local && _readingLocal;
+    final partial = _calendar?.partial == true;
+    final all = week[_day] ?? const [];
+    final filtered = week.map((day, items) => MapEntry(day, _visible(items, statuses)));
+    final visible = filtered[_day] ?? const [];
+    final caption = [
+      '周${weekdayLabel(_day)}',
+      if (local) '本机在看 ${all.length} 部' else if (_calendar != null) '${all.length} 部放送',
+      if (_filters.isNotEmpty) '显示 ${visible.length} 部',
+      if (_calendar?.source == AnimeCatalogSource.api && _season == null) 'Bangumi 旧版日历',
+      if (_calendar?.source == AnimeCatalogSource.mirror) '目录镜像',
+      if (partial) '部分放送',
+    ];
+    return CampusScrollFade(
+      bottom: MediaQuery.paddingOf(context).bottom,
+      child: CustomScrollView(
+        physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+        slivers: [
+          if (_browse != null) CampusRefreshControl(onRefresh: () => _load(refresh: true)),
+          SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+                  child: _controls(),
                 ),
-              ),
-              if (visible.isNotEmpty)
-                AnimePosterGrid(
-                  service: widget.service,
-                  subjects: visible,
-                  statuses: statuses,
-                  allowImages: !local || _browse?.autoBrowseAllowed == true,
-                  manualFrom: !local && _manualImages ? 0 : null,
-                  onOpen: (subject) => openCollectionSubject(context, widget.service, subject),
-                )
-              else if (!_loading)
-                SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.all(CampusGap.large),
-                    child: Text(
-                      all.isNotEmpty
-                          ? '没有符合条件的番剧'
-                          : _failed
-                          ? '未能读取放送时间'
-                          : '暂无放送时间',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant),
-                    ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+                  child: _weekdays(filtered, statuses),
+                ),
+                const SizedBox(height: CampusGap.small),
+                _filterBar(),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.medium),
+                  child: Wrap(
+                    spacing: CampusGap.small,
+                    runSpacing: CampusGap.tight,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      if (waiting)
+                        const CampusProgressRing(size: 28, child: CampusIcon(CampusIcons.today))
+                      else
+                        DotSeparatedText(caption.join(' · '), style: Theme.of(context).textTheme.titleMedium),
+                      if (!waiting)
+                        if (_error ?? _calendar?.failure?.message case final message?) Text(message),
+                      if (local && !_failed && _browse != null) const Text('仅本机模式，请手动加载'),
+                      if (!_loading && (_failed || partial || local && _browse != null))
+                        OutlinedButton.icon(
+                          onPressed: () => _load(refresh: _failed || partial),
+                          icon: const CampusIcon(CampusIcons.sync),
+                          label: Text(_failed || partial ? '重新加载放送' : _season == null ? '加载本周放送' : '加载季度放送'),
+                        ),
+                      if (local && _localFailed)
+                        OutlinedButton.icon(
+                          onPressed: () => setState(() { unawaited(_readLocal(retry: true)); }),
+                          icon: const CampusIcon(CampusIcons.sync),
+                          label: const Text('重试读取在看'),
+                        ),
+                    ],
                   ),
                 ),
-              const CampusScrollTail(),
-            ],
+              ],
+            ),
           ),
-        );
-      },
+          if (visible.isNotEmpty)
+            AnimePosterGrid(
+              service: widget.service,
+              subjects: visible,
+              statuses: statuses,
+              allowImages: !local || _browse?.autoBrowseAllowed == true,
+              manualFrom: !local && _manualImages ? 0 : null,
+              onOpen: (subject) => openCollectionSubject(context, widget.service, subject),
+            )
+          else if (!waiting && !_failed && !_localFailed)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.all(CampusGap.large),
+                child: Text(
+                  all.isNotEmpty
+                      ? '没有符合条件的番剧'
+                      : '暂无放送时间',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant),
+                ),
+              ),
+            ),
+          const CampusScrollTail(),
+        ],
+      ),
     );
   }
 }

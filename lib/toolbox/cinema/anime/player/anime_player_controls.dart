@@ -42,6 +42,7 @@ class AnimePlayerControls extends StatefulWidget {
     required this.onEpisodes,
     required this.opEdBar,
     this.onNext,
+    this.onAutoNext,
     this.autoNext = true,
     this.autoNextAllowed,
     this.onSource,
@@ -59,7 +60,7 @@ class AnimePlayerControls extends StatefulWidget {
   final ValueChanged<double> onRate;
   final VoidCallback onBack, onFullscreen, onReload, onPlayPause;
   final VoidCallback onDanmaku, onSubtitle, onOpEd, onSyncplay, onSettings, onEpisodes;
-  final VoidCallback? onNext, onSource;
+  final VoidCallback? onNext, onAutoNext, onSource;
   final Widget opEdBar;
 
   @override
@@ -139,7 +140,7 @@ class _AnimePlayerControlsState extends State<AnimePlayerControls> with WidgetsB
           setState(() => _seconds = _seconds! - 1);
         } else {
           _cancelNext();
-          widget.onNext?.call();
+          (widget.onAutoNext ?? widget.onNext)?.call();
         }
       });
     });
@@ -343,6 +344,7 @@ class _AnimePlayerControlsState extends State<AnimePlayerControls> with WidgetsB
     onPressed: action == null
         ? null
         : () {
+            _cancelNext();
             _scheduleHide();
             action();
           },
@@ -410,11 +412,7 @@ class _AnimePlayerControlsState extends State<AnimePlayerControls> with WidgetsB
 
   Widget _bottomBar() {
     final actions = [
-      if (widget.onNext case final next?)
-        _button('下一集', CampusIcons.skipNext, () {
-          _cancelNext();
-          next();
-        }),
+      if (widget.onNext case final next?) _button('下一集', CampusIcons.skipNext, next),
       _button('弹幕', CampusIcons.messages, widget.onDanmaku),
       _button('字幕', LucideIcons.captions, widget.onSubtitle),
       Builder(

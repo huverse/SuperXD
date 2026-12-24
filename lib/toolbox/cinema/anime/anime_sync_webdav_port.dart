@@ -1,5 +1,7 @@
 import 'dart:typed_data';
 
+import 'package:superxd/domain/anime_sync_models.dart' show AnimePendingRule, AnimeSyncMergePreview;
+
 /// 只读摘要不含密码、密钥或恢复码。
 final class AnimeWebDavProfile {
   const AnimeWebDavProfile({
@@ -30,24 +32,39 @@ sealed class AnimeWebDavResult {
 }
 
 final class AnimeWebDavReport extends AnimeWebDavResult {
-  const AnimeWebDavReport(this.status, {this.manifestWarning = false});
+  const AnimeWebDavReport(this.status, {this.manifestWarning = false, this.skippedFollows = 0});
 
   final AnimeWebDavStatus status;
   final bool manifestWarning;
+  final int skippedFollows;
 }
 
 /// 回调只绑定本次冲突与原会话。版本未知时直接报告 writeUnknown，不能授权覆盖。
 final class AnimeWebDavConflict extends AnimeWebDavResult {
-  const AnimeWebDavConflict({required this.reason, required this.canDownload, required this.resolve});
+  const AnimeWebDavConflict({
+    required this.reason,
+    required this.canDownload,
+    required this.resolve,
+    this.preview,
+    this.mergeBlocked = false,
+    this.skippedFollows = 0,
+  });
 
   final AnimeWebDavReason reason;
   final bool canDownload;
+  final AnimeSyncMergePreview? preview;
+  final bool mergeBlocked;
+  final int skippedFollows;
   final Future<AnimeWebDavResult> Function(AnimeWebDavChoice choice) resolve;
 }
 
 /// [人工决策-2026-12-23 19:05:06] D9 只处理动漫凭据与 SuperXD/anime/ 下的 SXDW1 快照。
 abstract interface class AnimeWebDavPort {
   Future<AnimeWebDavProfile> readWebDavProfile();
+
+  /// 恢复的规则只有标识和摘要。忽略时不改变已安装来源或授予执行权限。
+  Future<List<AnimePendingRule>> listPendingRestoredRules({int offset = 0, int limit = 100});
+  Future<void> dismissPendingRestoredRule(AnimePendingRule rule);
 
   /// 仅当地址、目录和用户名完全相同时允许 password 传 null 沿用原密码。
   Future<void> saveWebDavConfig({
@@ -73,7 +90,16 @@ abstract interface class AnimeWebDavPort {
 abstract interface class AnimeBackupPort {
   Future<void> testWebDavConnection();
   int get maxBackupBytes;
-  Future<Uint8List> exportBackup(String expectedFingerprint);
-  Future<bool> exportBackupToFile(String expectedFingerprint, {required bool Function() current});
-  Future<Future<void> Function()> previewBackup(Uint8List bytes, String expectedFingerprint);
+  /// 跳过的追番保留在本机，只把编号交给当前操作的发起方。
+  Future<Uint8List> exportBackup(String expectedFingerprint, {void Function(Set<String>)? onSkipped});
+  Future<bool> exportBackupToFile(
+    String expectedFingerprint, {
+    required bool Function() current,
+    void Function(Set<String>)? onSkipped,
+  });
+  Future<Future<void> Function()> previewBackup(
+    Uint8List bytes,
+    String expectedFingerprint, {
+    void Function(Set<String>)? onSkipped,
+  });
 }

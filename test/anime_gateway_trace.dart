@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -155,6 +156,37 @@ void registerTraceTests() {
       expect(requests, isEmpty);
       await client.searchByImageUrl(source);
       expect(requests, hasLength(1));
+    });
+
+    test('单次撤回图片预处理不上传旧图，不中断同工作区的链接请求', () async {
+      final bytes = image.encodePng(image.Image(width: 1200, height: 900));
+      final stop = Completer<void>();
+      final pending = client.searchByImageBytes(bytes, cancel: stop.future);
+      final other = client.searchByImageUrl(source);
+      stop.complete();
+      await expectLater(pending, failed(AnimeGatewayError.cancelled));
+      expect(await other, isEmpty);
+      expect(requests.single.url.queryParameters['url'], source);
+    });
+
+    test('单次撤回已发出的图搜，其他请求仍可独立完成', () async {
+      final ready = Completer<void>();
+      final stop = Completer<void>();
+      final slow = Completer<http.Response>();
+      final trace = AnimeTraceMoeClient(
+        client: MockClient((request) async {
+          if (ready.isCompleted) return response;
+          ready.complete();
+          return slow.future;
+        }),
+      );
+      addTearDown(trace.close);
+      final pending = trace.searchByImageUrl(source, cancel: stop.future);
+      await ready.future;
+      stop.complete();
+      await expectLater(pending, failed(AnimeGatewayError.cancelled));
+      expect(await trace.searchByImageUrl(source), isEmpty);
+      slow.complete(response);
     });
 
     test('公网图片地址作为独立参数，密钥仅出现在请求头，日志不含图片和凭据', () async {

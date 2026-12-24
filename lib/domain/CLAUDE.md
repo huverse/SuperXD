@@ -5,11 +5,13 @@
 
 # 文件职责
 
-- anime_ohos_media_port.dart 定义单路播放会话，anime_cast_port.dart 定义外播、投屏和播放状态。anime_export.dart 仅按任务键和文件种类授权导出。
+- anime_ohos_media_port.dart 定义单路播放会话，setRate 返回生效倍速。anime_cast_port.dart 定义外播、投屏和播放状态。anime_export.dart 仅按任务键和文件种类授权导出。
 - anime_offline_playlist.dart 为回环播放和 ZIP 导出共用 HLS 标签与属性白名单，重建本地引用并去掉分片标题。导出拒绝含密钥的清单。
 - anime_maintenance_models.dart 定义默认关闭的追番检查、允许的间隔和后台需求。AnimeNoticeResult 区分未发送、结果未知和已发送。
 - share_card.dart 的公开番单和一起看邀请按 maxItems、maxBytes 限制，拒绝凭据和私有链接。番名复用 AnimeSyncLocalFollow.isPortableTitle。anime_workspace_port.dart 的 AnimeWatchListPort 只接受已验证番单，见 anime_share_card_test.dart。
 - anime_plugin_models.dart 的 parseAnimeAddRepoLink 与 parseAnimeBangumiCallback 校验模块、地址、指纹和授权参数。漫画链接由 mangaRepoLinkFromPluginCenter 复用既有通路。
+- anime_catalog.dart 定义公共目录主机策略、结构化检索、错误分类和日历来源与完整性。镜像仅随本机 AnimeSettings 保存。
+- anime_models.dart 的 AnimeWatchProgress 分开记录播放和同步时间。分集类型保持旧预告键，来源版本只存摘要。
 - anime_models.dart 定义影院启动模式、番季集身份、追番状态与 Bangumi 编号、进度和剪辑校准。AnimeSettings 管设备偏好与离线配额，AnimeDefault 限制播放、弹幕和下载选项的类型与范围。
 - anime_plugin_models.dart 区分规则格式与安装信任来源，保存授权范围与仓库公钥。解析请求与候选播放地址只在内存传递。
 - anime_workspace_port.dart 定义设备级 AnimeWorkspacePort。工厂返回扩展了嗅探与弹幕的 AnimeGatewayPort。CinemaModePrefStore 独立于两种影院的数据库。
@@ -19,6 +21,7 @@
 - anime_media_resolve.dart 定义隔离观察端口、授权主机与候选媒体校验。改 animeMediaObserverScript 须同步三端模板摘要，见 lib/device/CLAUDE.md。
 - anime_danmaku_models.dart 管弹幕解析、合并、屏蔽预编译和弹弹play 签名。anime_subtitle_parser.dart 按字节与条数限制 SRT、WebVTT、ASS 和 SSA 字幕。
 - anime_sync_models.dart 的 AnimeSyncSnapshot 按 _rowLimit 限制总记录数，分区合并进度、收藏和偏好等数据。规则仅恢复成待确认条目，凭据和执行权限不入快照。
+- AnimeSyncTombstone 限制单删标记总数，另保留清空历史水位。AnimeCollectionLayer 区分收藏状态与评价，时间相同时删除优先。
 - anime_sync_models.dart 的 AnimeOAuthAttempt 只撤销本次系统授权。AnimeSyncTitleException 通过本机编号片段定位旧番名，不回显原文。
 - manga_models.dart 区分内部漫画源身份与 MihonSourceId，跨脚本与平台传十进制字符串。页引用、只读租约与阅读锚点均按原始页序定位。
 - manga_challenge.dart 定义手动验证请求和隔离窗口端口。扩展交互标记限定单次重跑、同一图源、同一版本与操作。图源异常和聚合搜索失败可携带请求。
@@ -30,7 +33,7 @@
 - manga_library_models.dart 定义书架摘要、漫画、分类、章节、历史与追踪记录，界面偏好和筛选条件，以及导入、导出、恢复与审查模型。MangaExportOptions.onMirrorResult 在交付收尾后单次回报外部副本结果，不写入备份。MangaResume 保存各入口共用的续读章节、页码与重读意图。remoteInstanceId 区分远端、移除源后的离线书与未绑定书目。
 - manga_library_models.dart 的 isMangaImportFile 统一目录筛选，图片格式见 mangaImageExtensions，选择器上限见 mangaPickFileLimit、mangaPickDepthLimit 和 mangaPickByteLimit。
 - manga_settings_models.dart 定义设备级漫画设置、存储明细和目录筛选。defaultCategoryId 为空时有自定义分类才询问，零表示默认分类。MangaModuleSettings 的读图缓存档位见 pageCacheLimitsMb，设备偏好不参与侧车和 WebDAV 交换。
-- manga_workspace_port.dart 经 MangaWorkspacePort 提供批量归档、目录导入、已有本地书名查询、设置、密码锁与存储维护。整队暂停与继续只操作对应状态的任务，撤销迁源返回保留的追踪绑定数。读图、封面清理和数据库回收分别返回释放字节，重建和会话清理返回处理条数。
+- manga_workspace_port.dart 经 MangaWorkspacePort 提供批量归档、目录导入、已有本地书名查询、按 Bangumi 编号或书名找收藏、设置、密码锁与存储维护。整队暂停与继续只操作对应状态的任务，撤销迁源返回保留的追踪绑定数。读图、封面清理和数据库回收分别返回释放字节，重建和会话清理返回处理条数。
 - manga_workspace_port.dart 的 MangaShelfInsightPort 查询藏书总览、更新流、图源分组与迁移历史，记录置顶、最近使用及手动导出。对应模型见 manga_library_models.dart，downloadedOnly 只在本机生效。
 - manga_sidecar_models.dart 定义侧车的增强字段、绑定校验摘要与安全维护偏好。恢复后的排程告警见 MangaSidecarInspectReport。只按稳定书章标识匹配，自动开关不参与交换。
 - manga_sync_models.dart 的 MangaSyncKey 负责在内存中生成和校验恢复码。同步限定 WebDAV HTTPS 目录，MangaRemoteValidator 区分强 ETag 与兼容校验，远端密文摘要与本机内容摘要分开。manga_widget.dart 只传最近一次非隐身阅读所需字段。

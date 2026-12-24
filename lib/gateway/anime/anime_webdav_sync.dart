@@ -93,8 +93,41 @@ abstract final class AnimeWebDavCodec {
   static Future<String> _digest(AnimeSyncSnapshot snapshot) =>
       Isolate.run(() => _hex((_Payload()..encode(snapshot)).digest));
 
-  static Future<AnimeSyncSnapshot> _merge(AnimeSyncSnapshot local, AnimeSyncSnapshot remote) =>
-      Isolate.run(() => local.merge(remote));
+  // 不可移植的本机追番不上传、不覆盖，对应的远端记录不删除。
+  // 落库和下次检查的摘要只包含实际写回本机的部分，避免同一冲突反复出现。
+  static Future<({AnimeSyncSnapshot upload, AnimeSyncSnapshot apply, String localHash, bool changed})> _resolve(
+    AnimeSyncSnapshot local,
+    AnimeSyncSnapshot remote,
+    AnimeSyncResolution choice,
+    Set<String> skipped,
+  ) => Isolate.run(() {
+    final upload = switch (choice) {
+      AnimeSyncResolution.merge => local.merge(remote),
+      AnimeSyncResolution.useLocal => local.replaceFollows(skipped, from: remote),
+      AnimeSyncResolution.useRemote => remote,
+    };
+    final apply = upload.replaceFollows(skipped);
+    String digest(AnimeSyncSnapshot value) => _hex((_Payload()..encode(value)).digest);
+    final outgoing = digest(upload);
+    return (
+      upload: upload,
+      apply: apply,
+      localHash: identical(apply, upload) ? outgoing : digest(apply),
+      changed: !identical(upload, remote) && outgoing != digest(remote),
+    );
+  });
+
+  static Future<({AnimeSyncMergePreview counts, AnimeSyncSnapshot merged})> _preview(
+    AnimeSyncSnapshot local,
+    AnimeSyncSnapshot remote,
+    Set<String> skippedFollows,
+  ) => Isolate.run(() {
+    final merged = local.merge(remote);
+    return (
+      counts: (local: merged.changesFrom(local, skippedFollows: skippedFollows), remote: merged.changesFrom(remote)),
+      merged: merged,
+    );
+  });
 
   static Future<Uint8List> encode(
     AnimeSyncSnapshot snapshot, {
@@ -277,18 +310,32 @@ final class AnimeSyncSuccess extends AnimeSyncResult {
 
 /// UI 只原样交回这次冲突。未知远端版本不能作为强制覆盖的依据，须先重新同步。
 final class AnimeSyncConflict extends AnimeSyncResult {
-  const AnimeSyncConflict._(this.reason, this._observed, this._localDigest, this._previous, this.canConfirm);
+  const AnimeSyncConflict._(
+    this.reason,
+    this._observed,
+    this._localDigest,
+    this._previous,
+    this.canConfirm,
+    this.preview,
+    this.mergeBlocked,
+    this._downloadBlocked,
+    this._skippedFollows,
+  );
 
   final AnimeSyncConflictReason reason;
   final _Version? _observed;
   final String _localDigest;
   final AnimeSyncCheckpoint? _previous;
   final bool canConfirm;
+  final AnimeSyncMergePreview? preview;
+  final bool mergeBlocked;
+  final bool _downloadBlocked;
+  final Set<String> _skippedFollows;
 
   String? get previousEtag => _previous?.etag;
   String? get remoteEtag => _observed?.etag;
   String? get remoteSnapshotSha256 => _observed?.sha256;
-  bool get canDownload => canConfirm && _observed != null;
+  bool get canDownload => canConfirm && _observed != null && !_downloadBlocked;
 }
 
 class _PreconditionFailed implements Exception {
@@ -503,6 +550,9 @@ final class AnimeWebDavSync {
     AnimeSyncCheckpoint? previous,
     AnimeSyncResolution? resolution,
     AnimeSyncConflict? confirmedConflict,
+    bool includeConflictPreview = false,
+    Set<String> skippedFollows = const {},
+    Future<void> Function(AnimeSyncSnapshot snapshot)? validateMerge,
   }) => _lock.synchronized(() async {
     _check();
     final pending = _pending;
@@ -512,10 +562,50 @@ final class AnimeWebDavSync {
       campusLog('[AnimeSync] action=start resolution=${resolution?.name ?? 'none'}');
       final digest = await AnimeWebDavCodec._digest(local);
       _check();
-      AnimeSyncConflict conflict(AnimeSyncConflictReason reason, _Version? remote, {bool known = true}) {
+      // 只有交互入口需要读取冲突快照。对话框只保留统计和校验器，不持有整份明文。
+      Future<AnimeSyncConflict> conflict(AnimeSyncConflictReason reason, _Version? remote, {bool known = true}) async {
+        AnimeSyncMergePreview? preview;
+        var mergeBlocked = false;
+        var downloadBlocked = false;
+        if (includeConflictPreview && known && remote != null) {
+          final read = await _read(match: remote, keep: true);
+          if (read == null) {
+            reason = AnimeSyncConflictReason.remoteDeleted;
+            remote = null;
+          } else {
+            if (!_same(remote, read.version)) reason = AnimeSyncConflictReason.remoteChanged;
+            remote = read.version;
+            final downloaded = await AnimeWebDavCodec.decode(read.bytes!, key: _key, remotePath: _snapshot.path);
+            try {
+              final plan = await AnimeWebDavCodec._preview(local, downloaded, skippedFollows);
+              await validateMerge?.call(plan.merged);
+              preview = plan.counts;
+            } on FormatException catch (error, stack) {
+              // 单份快照合法，但两份合并可能超过限额或指向不同分集，保留明确覆盖的选择。
+              campusLog('[AnimeSync] action=merge_blocked errorType=${error.runtimeType}\n$stack');
+              mergeBlocked = true;
+              try {
+                await validateMerge?.call(downloaded);
+              } on FormatException catch (error, stack) {
+                campusLog('[AnimeSync] action=download_blocked errorType=${error.runtimeType}\n$stack');
+                downloadBlocked = true;
+              }
+            }
+          }
+        }
         _check();
         campusLog('[AnimeSync] action=conflict reason=${reason.name}');
-        return _pending = AnimeSyncConflict._(reason, remote, digest, previous, known);
+        return _pending = AnimeSyncConflict._(
+          reason,
+          remote,
+          digest,
+          previous,
+          known,
+          preview,
+          mergeBlocked,
+          downloadBlocked,
+          Set.unmodifiable(skippedFollows),
+        );
       }
 
       try {
@@ -525,16 +615,20 @@ final class AnimeWebDavSync {
               pending == null ||
               !identical(pending, confirmedConflict) ||
               !pending.canConfirm ||
+              pending.mergeBlocked && resolution == AnimeSyncResolution.merge ||
+              !pending.canDownload && resolution == AnimeSyncResolution.useRemote ||
               pending._localDigest != digest ||
+              pending._skippedFollows.length != skippedFollows.length ||
+              !pending._skippedFollows.containsAll(skippedFollows) ||
               !_same(pending._observed, remote) ||
               pending._previous?._target != previous?._target ||
               pending._previous?.localSha256 != previous?.localSha256 ||
               pending._previous?._remote != previous?._remote ||
               remote == null && resolution != AnimeSyncResolution.useLocal) {
-            return conflict(AnimeSyncConflictReason.staleConfirmation, remote);
+            return await conflict(AnimeSyncConflictReason.staleConfirmation, remote);
           }
         } else if (previous != null && previous._target != _target) {
-          return conflict(AnimeSyncConflictReason.staleConfirmation, remote);
+          return await conflict(AnimeSyncConflictReason.staleConfirmation, remote);
         } else if (!_same(previous?._remote, remote)) {
           final reason = remote == null
               ? AnimeSyncConflictReason.remoteDeleted
@@ -543,34 +637,47 @@ final class AnimeWebDavSync {
               : previous.localSha256 == digest
               ? AnimeSyncConflictReason.remoteChanged
               : AnimeSyncConflictReason.diverged;
-          return conflict(reason, remote);
+          return await conflict(reason, remote);
+        } else if (remote != null && skippedFollows.isNotEmpty && previous?.localSha256 != digest) {
+          // 跳过的旧追番可能与远端同编号，不能将其缺席当作授权删除。
+          return await conflict(AnimeSyncConflictReason.diverged, remote);
         } else if (previous != null && previous.localSha256 == digest) {
           return AnimeSyncSuccess._(AnimeWebDavStatus.upToDate, local, previous);
         }
 
         var snapshot = local;
+        var upload = local;
         var localHash = digest;
-        if (resolution == AnimeSyncResolution.useRemote || resolution == AnimeSyncResolution.merge) {
+        if (resolution != null && remote != null &&
+            (resolution != AnimeSyncResolution.useLocal || skippedFollows.isNotEmpty)) {
           final read = await _read(match: remote, keep: true);
-          if (read == null || !_same(remote, read.version)) {
-            return conflict(AnimeSyncConflictReason.remoteChanged, read?.version);
+          final previewHash = pending?._observed?.sha256;
+          if (read == null ||
+              !_same(remote, read.version) ||
+              previewHash != null && previewHash != read.version.sha256) {
+            return await conflict(AnimeSyncConflictReason.remoteChanged, read?.version);
           }
           final downloaded = await AnimeWebDavCodec.decode(read.bytes!, key: _key, remotePath: _snapshot.path);
-          final remoteHash = await AnimeWebDavCodec._digest(downloaded);
-          snapshot = resolution == AnimeSyncResolution.merge
-              ? await AnimeWebDavCodec._merge(local, downloaded)
-              : downloaded;
-          localHash = identical(snapshot, downloaded) ? remoteHash : await AnimeWebDavCodec._digest(snapshot);
+          final result = await AnimeWebDavCodec._resolve(local, downloaded, resolution, skippedFollows);
+          upload = result.upload;
+          if (resolution != AnimeSyncResolution.useLocal) {
+            snapshot = result.apply;
+            localHash = result.localHash;
+          }
           _check();
-          if (localHash == remoteHash) {
+          if (!result.changed) {
             return AnimeSyncSuccess._(
-              resolution == AnimeSyncResolution.merge ? AnimeWebDavStatus.merged : AnimeWebDavStatus.downloaded,
+              switch (resolution) {
+                AnimeSyncResolution.merge => AnimeWebDavStatus.merged,
+                AnimeSyncResolution.useRemote => AnimeWebDavStatus.downloaded,
+                AnimeSyncResolution.useLocal => AnimeWebDavStatus.upToDate,
+              },
               snapshot,
-              AnimeSyncCheckpoint._(_target, read.version, remoteHash),
+              AnimeSyncCheckpoint._(_target, read.version, localHash),
             );
           }
         }
-        final sealed = await AnimeWebDavCodec._seal(snapshot, _key, _snapshot.path);
+        final sealed = await AnimeWebDavCodec._seal(upload, _key, _snapshot.path);
         if (remote == null) {
           await _send('MKCOL', _config.endpointUri.resolve('SuperXD/'));
           await _send('MKCOL', _config.collectionUri);
@@ -579,12 +686,14 @@ final class AnimeWebDavSync {
         // 无强条件可用时，在真正写入前重新读密文，不把 W/ 标签冒充强校验器。
         if (_config.allowWeakEtag) {
           final current = await _inspect();
-          if (!_same(remote, current)) return conflict(AnimeSyncConflictReason.remoteChanged, current);
+          if (!_same(remote, current)) return await conflict(AnimeSyncConflictReason.remoteChanged, current);
         }
+        // 本机可能只有分集缓存而没有播放历史，不能先上传本机一定无法恢复的合并结果。
+        if (resolution == AnimeSyncResolution.merge) await validateMerge?.call(snapshot);
         final response = await _send('PUT', _snapshot, body: sealed.bytes, replace: remote);
         final verified = await _confirmUpload(response, sealed.bytes, sealed.sha256);
         if (verified == null || _strong(verified.etag) && verified.etag == remote?.etag) {
-          return conflict(AnimeSyncConflictReason.readBackFailed, null, known: false);
+          return await conflict(AnimeSyncConflictReason.readBackFailed, null, known: false);
         }
         final warning = preview == null || !await _publishManifest(sealed.sha256, preview.previous);
         return AnimeSyncSuccess._(
@@ -600,9 +709,9 @@ final class AnimeWebDavSync {
           current = await _inspect();
         } catch (error, stack) {
           campusLog('[AnimeSync] action=inspect errorType=${error.runtimeType}\n$stack');
-          return conflict(AnimeSyncConflictReason.preconditionFailed, null, known: false);
+          return await conflict(AnimeSyncConflictReason.preconditionFailed, null, known: false);
         }
-        return conflict(AnimeSyncConflictReason.preconditionFailed, current);
+        return await conflict(AnimeSyncConflictReason.preconditionFailed, current);
       }
     } catch (error, stack) {
       campusLog('[AnimeSync] action=sync errorType=${error.runtimeType}\n$stack');

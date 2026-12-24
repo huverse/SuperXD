@@ -204,6 +204,32 @@ void animeExtensionTests() {
       expect(item.pending, isNull);
     });
 
+    test('移仓会拦截在途安装，离线重开后仍不可运行，重新添加保留上版与最高版本', () async {
+      await publish(1, first);
+      beforeResponse = () => service.removePluginRepo(repo);
+      await expectLater(service.install(repo, id), throwsA(isA<AnimeGatewayException>()));
+      expect(await service.installed(), isEmpty);
+      await expectLater(service.catalog(repo), throwsFormatException);
+      beforeResponse = null;
+      await install(1, first);
+      await service.setEnabled(id, true);
+      await install(2, pack(2));
+      expect((await source()).canRollback, isTrue);
+      await service.requireEnabled(id);
+      final grant = service.validWhileUnchanged(id);
+      await service.removePluginRepo(repo);
+      expect(grant(), isFalse);
+      expect((await source()).canRollback, isFalse);
+      service.close();
+      open();
+      expect((await source()).enabled, isFalse);
+      await expectLater(service.requireEnabled(id), throwsStateError);
+      await expectLater(publish(3, first), throwsStateError);
+      await publish(3, pack(3));
+      expect((await source()).canRollback, isTrue);
+      expect((await source()).enabled, isFalse);
+    });
+
     test('联网拒绝不发请求，重定向不跟随也不安装', () async {
       await publish(1, first);
       online = false;

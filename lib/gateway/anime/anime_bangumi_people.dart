@@ -185,7 +185,18 @@ List<AnimeBangumiComment> _comments(List<_Json> rows, {bool replies = true}) =>
         ),
     ]);
 
-enum AnimeBangumiEpisodeKind { normal, sp, ova, op, ed, preview, mad, other }
+enum AnimeBangumiEpisodeKind {
+  normal,
+  sp,
+  ova,
+  op,
+  ed,
+  preview,
+  mad,
+  movie,
+  recap,
+  other,
+}
 
 final class AnimeBangumiEpisode {
   AnimeBangumiEpisode._(_Json row)
@@ -197,6 +208,11 @@ final class AnimeBangumiEpisode {
       },
       sort = _number(row['sort']) ?? 0,
       ep = _number(row['ep']),
+      // 只接收明确的正整数季号。标题、日期和集序均不能证明季归属。
+      seasonNumber = switch (_int(row['season_number'] ?? row['season'])) {
+        final n when n > 0 && n <= 0x7fffffff => n,
+        _ => null,
+      },
       name = _text(row['name']),
       nameCn = _first([row['name_cn'], row['nameCN']]),
       airdate = _text(row['airdate']),
@@ -208,6 +224,7 @@ final class AnimeBangumiEpisode {
   final int type;
   final double sort;
   final double? ep;
+  final int? seasonNumber;
   final String name;
   final String nameCn;
   final String airdate;
@@ -223,6 +240,14 @@ final class AnimeBangumiEpisode {
     r'^\s*[【\[(]?OVA(?![A-Za-z])',
     caseSensitive: false,
   );
+  static final _movie = RegExp(
+    r'^\s*[【\[(]?(剧场版|劇場版|Movie(?![A-Za-z]))',
+    caseSensitive: false,
+  );
+  static final _recap = RegExp(
+    r'^\s*[【\[(]?(总集篇|總集篇|総集編|Recap(?![A-Za-z]))',
+    caseSensitive: false,
+  );
 
   AnimeBangumiEpisodeKind get kind => switch (type) {
     2 => AnimeBangumiEpisodeKind.op,
@@ -231,6 +256,10 @@ final class AnimeBangumiEpisode {
     5 => AnimeBangumiEpisodeKind.mad,
     _ when _ova.hasMatch(name) || _ova.hasMatch(nameCn) =>
       AnimeBangumiEpisodeKind.ova,
+    _ when _movie.hasMatch(name) || _movie.hasMatch(nameCn) =>
+      AnimeBangumiEpisodeKind.movie,
+    _ when _recap.hasMatch(name) || _recap.hasMatch(nameCn) =>
+      AnimeBangumiEpisodeKind.recap,
     0 => AnimeBangumiEpisodeKind.normal,
     1 => AnimeBangumiEpisodeKind.sp,
     _ => AnimeBangumiEpisodeKind.other,

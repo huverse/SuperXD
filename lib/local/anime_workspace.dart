@@ -17,6 +17,7 @@ import 'package:superxd/local/anime_database.dart';
 import 'package:superxd/local/anime_maintenance_store.dart';
 
 part 'package:superxd/local/anime_sync_store.dart';
+part 'package:superxd/local/anime_tombstones.dart';
 
 final _stores = <String, _Store>{};
 
@@ -142,6 +143,19 @@ AnimeSubject? _subject(_Row row) => row['subject'] == null ? null : AnimeSubject
 
 AnimeFollowRecord _follow(_Row row) => AnimeFollowRecord.fromJson(_decode(row['data']), subject: _subject(row));
 
+_Row _followColumns(AnimeFollowRecord record, {bool? syncPrivate}) => {
+  'subject_id': record.subjectId,
+  'status': record.status.name,
+  'custom_group': record.customGroup,
+  'updated_at': record.updatedAt.microsecondsSinceEpoch,
+  'search': _search([record.subjectId, ...record.tags, record.customGroup, record.comment]),
+  // 旧快照的可见性只用于往返，不能用于授权。
+  'data': jsonEncode({...record.toJson(), 'syncPrivate': ?syncPrivate}),
+};
+
+DateTime _editedAfter(DateTime previous, DateTime now) =>
+    now.isAfter(previous) ? now : previous.add(const Duration(microseconds: 1));
+
 AnimeWatchProgress _progress(_Row row) => AnimeWatchProgress.fromJson(_decode(row['data']), subject: _subject(row));
 
 const _followRows = '''
@@ -250,6 +264,12 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
   Future<AnimeSyncState> readSyncState({List<AnimePendingRule> installed = const []}) =>
       _run((db) => _readSyncState(db, _store.syncRevision, installed));
 
+  /// WebDAV 合并写入远端之前，先检查本机留存的分集映射与同步代次。
+  Future<void> validateSyncSnapshot(AnimeSyncState previous, AnimeSyncSnapshot snapshot) => _run((db) async {
+    if (!identical(previous._revision, _store.syncRevision)) throw StateError('同步期间本机数据已变化');
+    await _restoreProgress(db, previous, snapshot.progress, validateOnly: true);
+  });
+
   Future<void> commitSyncState(AnimeSyncState previous, AnimeSyncSnapshot snapshot, Map<String, Object?>? checkpoint) =>
       _write(
         (db) => db.transaction((tx) async {
@@ -265,6 +285,16 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
         changesFollows: !identical(previous.snapshot, snapshot),
       );
 
+  _Row _subjectColumns(AnimeSubject subject) => {
+    'subject_id': subject.subjectId,
+    'title': subject.displayTitle,
+    'rating': subject.ratingScore,
+    'air_date': subject.airDate?.microsecondsSinceEpoch,
+    'updated_at': subject.updatedAt.microsecondsSinceEpoch,
+    'search': _search([subject.subjectId, subject.title, subject.titleCn, ...subject.tags, ...subject.aliases]),
+    'data': jsonEncode(subject),
+  };
+
   /// 追番或历史携带的快照可能较旧，不能把另一个入口刚更新的番名和评分覆盖掉。
   Future<void> _saveSubject(DatabaseExecutor db, AnimeSubject subject) async {
     await db.rawInsert(
@@ -274,20 +304,49 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
       ON CONFLICT(subject_id) DO UPDATE SET title=excluded.title, rating=excluded.rating,
         air_date=excluded.air_date, updated_at=excluded.updated_at, search=excluded.search, data=excluded.data
       WHERE excluded.updated_at >= anime_subject.updated_at AND excluded.data <> anime_subject.data''',
-      [
-        subject.subjectId,
-        subject.displayTitle,
-        subject.ratingScore,
-        subject.airDate?.microsecondsSinceEpoch,
-        subject.updatedAt.microsecondsSinceEpoch,
-        _search([subject.subjectId, subject.title, subject.titleCn, ...subject.tags, ...subject.aliases]),
-        jsonEncode(subject),
-      ],
+      _subjectColumns(subject).values.toList(),
     );
   }
 
   @override
   Future<void> upsertSubject(AnimeSubject subject) => _write((db) => _saveSubject(db, subject));
+
+  static const _placeholder = '''
+    title=subject_id AND (
+      EXISTS (SELECT 1 FROM anime_follow f WHERE f.subject_id=anime_subject.subject_id)
+      OR EXISTS (SELECT 1 FROM anime_progress p WHERE p.subject_id=anime_subject.subject_id)
+    )''';
+
+  Future<List<String>> missingSubjectIds(String after, int limit) => _run((db) async {
+    if (limit < 1 || limit > 101) throw ArgumentError.value(limit, 'limit');
+    final rows = await db.query(
+      'anime_subject',
+      columns: ['subject_id'],
+      where: "subject_id > ? AND subject_id GLOB 'bgm:[1-9]*' AND $_placeholder",
+      whereArgs: [after],
+      orderBy: 'subject_id',
+      limit: limit,
+    );
+    return [for (final row in rows) row['subject_id'] as String];
+  });
+
+  /// 同一批回填时再次检查占位和引用，不能重建已清除的条目或覆盖后来取得的真实资料。
+  Future<int> hydrateSubjects(List<AnimeSubject> items) => _run((db) async {
+    if (items.isEmpty) return 0;
+    if (items.length > 100) throw ArgumentError('回填批次过大');
+    final batch = db.batch();
+    for (final item in items) {
+      if (item.bangumiId == null || item.subjectId != 'bgm:${item.bangumiId}') throw const FormatException('番剧编号无效');
+      if (item.displayTitle.isEmpty || item.displayTitle == item.subjectId) continue;
+      batch.update(
+        'anime_subject',
+        _subjectColumns(item),
+        where: 'subject_id=? AND $_placeholder',
+        whereArgs: [item.subjectId],
+      );
+    }
+    return (await batch.commit()).cast<int>().fold<int>(0, (sum, count) => sum + count);
+  });
 
   @override
   Future<AnimeSubject?> loadSubject(String subjectId) =>
@@ -308,9 +367,86 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
   Future<void> upsertEpisode(AnimeEpisode episode) => _put('anime_episode', {
     'subject_id': episode.subjectId,
     'episode_id': episode.episodeId,
+    'bangumi_episode_id': episode.bangumiEpisodeId,
     'season_id': episode.seasonId,
     'sort_order': episode.sortOrder,
   }, episode);
+
+  /// 只投影当前目录页的季键。真实分集映射优先，未绑定时才沿用本机同集的季。
+  Future<Map<int, String>> episodeSeasons(String subjectId, Map<int, String> localKeys) => _run((db) async {
+    final entries = localKeys.entries.toList();
+    final result = <int, String>{};
+    // 每分集两个参数，兼容 Android 11 的变量上限。
+    for (var start = 0; start < entries.length; start += 400) {
+      final batch = entries.skip(start).take(400).toList();
+      final rows = await db.rawQuery(
+        '''WITH wanted(real_id, local_id) AS (VALUES ${List.filled(batch.length, '(?,?)').join(',')})
+           SELECT w.real_id, COALESCE(r.season_id, e.season_id) AS season_id
+           FROM wanted w
+           LEFT JOIN anime_episode r ON r.subject_id=? AND r.bangumi_episode_id=w.real_id
+           LEFT JOIN anime_episode e ON e.subject_id=? AND e.episode_id=w.local_id
+             AND e.bangumi_episode_id IS NULL''',
+        [for (final entry in batch) ...[entry.key, entry.value], subjectId, subjectId],
+      );
+      for (final row in rows) {
+        if (row['season_id'] case final String season) {
+          final id = row['real_id'] as int;
+          if (result.containsKey(id) && result[id] != season) throw const FormatException('分集季归属冲突');
+          result[id] = season;
+        }
+      }
+    }
+    return result;
+  });
+
+  /// 只有完整目录的唯一集号才能关联到播放键。已绑定的真实编号和本机自定义季均保留。
+  Future<void> hydrateEpisodeSeasons(
+    String subjectId,
+    List<AnimeSeason> seasons,
+    List<AnimeEpisode> episodes,
+  ) => _run((db) async {
+    if (seasons.isEmpty && episodes.isEmpty) return;
+    await db.transaction((tx) async {
+      if ((await _settings(tx)).incognito) return;
+      final referenced = await tx.rawQuery(
+        '''SELECT 1 WHERE EXISTS (SELECT 1 FROM anime_follow WHERE subject_id=?)
+           OR EXISTS (SELECT 1 FROM anime_progress WHERE subject_id=?)''',
+        [subjectId, subjectId],
+      );
+      if (referenced.isEmpty) return;
+      final batch = tx.batch();
+      for (final season in seasons) {
+        if (season.subjectId != subjectId) throw const FormatException('季编号不符');
+        batch.insert('anime_season', {
+          'subject_id': subjectId,
+          'season_id': season.seasonId,
+          'season_number': season.seasonNumber,
+          'data': jsonEncode(season),
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
+      }
+      if (batch.length > 0) await batch.commit(noResult: true);
+      for (var start = 0; start < episodes.length; start += 128) {
+        final page = tx.batch();
+        for (final episode in episodes.skip(start).take(128)) {
+          if (episode.subjectId != subjectId || episode.bangumiEpisodeId == null) {
+            throw const FormatException('分集编号不符');
+          }
+          page.rawInsert(
+            '''INSERT OR IGNORE INTO anime_episode
+               (subject_id, episode_id, season_id, sort_order, bangumi_episode_id, data)
+               SELECT ?,?,?,?,?,? WHERE NOT EXISTS
+               (SELECT 1 FROM anime_episode WHERE subject_id=? AND bangumi_episode_id=?)''',
+            [
+              subjectId, episode.episodeId, episode.seasonId, episode.sortOrder, episode.bangumiEpisodeId,
+              jsonEncode(episode), subjectId, episode.bangumiEpisodeId,
+            ],
+          );
+        }
+        await page.commit(noResult: true);
+      }
+      if (episodes.isNotEmpty) _store.syncRevision = Object();
+    });
+  });
 
   @override
   Future<List<AnimeEpisode>> listEpisodes(String subjectId, {String? seasonId}) => _list(
@@ -351,14 +487,6 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
     return {for (final id in ids) id: (subject: subjects[id.$1], episode: episodes[id])};
   });
 
-  _Row _followColumns(AnimeFollowRecord record) => {
-    'subject_id': record.subjectId,
-    'status': record.status.name,
-    'updated_at': record.updatedAt.microsecondsSinceEpoch,
-    'search': _search([record.subjectId, ...record.tags, record.customGroup, record.comment]),
-    'data': jsonEncode(record),
-  };
-
   // 好友的状态、进度和参考页只供预览。无 Bangumi 编号时用标题生成稳定的本机编号，重收不重复追番。
   @override
   Future<int> importWatchList(AnimeWatchListShare card) => _write(
@@ -398,23 +526,25 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
       }
       final batch = tx.batch();
       final now = DateTime.now().toUtc();
+      final deleted = await _reimportFollows(tx, pending.keys.toList());
       for (final MapEntry(key: id, value: item) in pending.entries) {
+        final importedAt = deleted[id] == null ? now : _editedAfter(deleted[id]!, now);
         final subject = AnimeSubject(
           subjectId: id,
           bangumiId: item.bangumiId,
           title: item.title,
           totalEpisodes: item.totalEpisodes,
-          updatedAt: now,
+          updatedAt: importedAt,
         );
         batch.insert('anime_subject', {
           'subject_id': id,
           'title': subject.title,
           'rating': 0,
-          'updated_at': now.microsecondsSinceEpoch,
+          'updated_at': importedAt.microsecondsSinceEpoch,
           'search': _search([id, subject.title]),
           'data': jsonEncode(subject),
         }, conflictAlgorithm: ConflictAlgorithm.ignore);
-        final record = AnimeFollowRecord(subjectId: id, status: AnimeFollowStatus.watching, updatedAt: now);
+        final record = AnimeFollowRecord(subjectId: id, status: AnimeFollowStatus.watching, updatedAt: importedAt);
         batch.insert('anime_follow', _followColumns(record));
       }
       await batch.commit(noResult: true);
@@ -426,17 +556,52 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
   @override
   Future<void> saveFollow(AnimeFollowRecord record) {
     if (record.status == AnimeFollowStatus.none) return deleteFollow(record.subjectId);
-    return _write(
-      (db) => db.transaction((tx) async {
-        if (record.subject case final subject?) {
-          if (subject.subjectId != record.subjectId) throw const FormatException('追番编号不符');
-          await _saveSubject(tx, subject);
-        }
-        await tx.insert('anime_follow', _followColumns(record), conflictAlgorithm: ConflictAlgorithm.replace);
-      }),
-      changesFollows: true,
-    );
+    return _write((db) => db.transaction((tx) => _putFollow(tx, record)), changesFollows: true);
   }
+
+  Future<void> _putFollow(Transaction tx, AnimeFollowRecord record) async {
+    if (!await _allowAfterDeletion(tx, record.subjectId, record.updatedAt)) {
+      throw StateError('追番已删除，请刷新后重试');
+    }
+    if (record.subject case final subject?) {
+      if (subject.subjectId != record.subjectId) throw const FormatException('追番编号不符');
+      await _saveSubject(tx, subject);
+    }
+    await tx.insert('anime_follow', _followColumns(record), conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  @override
+  Future<void> commitTrackingFollow(
+    AnimeFollowRecord record, {
+    required AnimeFollowRecord? expected,
+    required DateTime previewedAt,
+    required bool Function() sessionCurrent,
+  }) => _write(
+    (db) => db.transaction((tx) async {
+      final rows = await tx.rawQuery('$_followRows WHERE r.subject_id=?', [record.subjectId]);
+      final current = rows.isEmpty ? null : _follow(rows.single);
+      if (expected == null ? current != null : !expected.sameRevision(current)) throw StateError('本机追番已变化');
+      if (record.subject?.bangumiId == null || record.status == AnimeFollowStatus.none) {
+        throw const FormatException('追番编号或状态无效');
+      }
+      var target = record;
+      if (current == null) {
+        // 用户重新预览后才可主动恢复已删收藏。预览期间发生的删除优先。
+        final deleted = (await _reimportFollows(tx, [record.subjectId]))[record.subjectId];
+        if (deleted != null) {
+          if (!previewedAt.isAfter(deleted)) throw StateError('追番已删除，请重新预览');
+          target = record.copyWith(updatedAt: previewedAt);
+        }
+      } else if (!record.updatedAt.isAfter(current.updatedAt)) {
+        // 仅推进本机版本，避免同刻按内容仲裁丢掉这次拉取。另一层不采用远端更新时间。
+        target = record.copyWith(updatedAt: _editedAfter(current.updatedAt, record.updatedAt));
+      }
+      if (!sessionCurrent()) throw StateError('追踪授权已变化');
+      await _putFollow(tx, target);
+      if (!sessionCurrent()) throw StateError('追踪授权已变化');
+    }),
+    changesFollows: true,
+  );
 
   @override
   Future<AnimeFollowRecord?> loadFollow(String subjectId) => _run((db) async {
@@ -444,33 +609,154 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
     return rows.isEmpty ? null : _follow(rows.single);
   });
 
-  Future<void> _removeRecord(String subjectId, {String? episodeId}) => _write(
+  @override
+  Future<void> renameLocalFollow(String subjectId, String title) => _write(
     (db) => db.transaction((tx) async {
-      final removed = episodeId == null
-          ? await tx.delete('anime_follow', where: 'subject_id=?', whereArgs: [subjectId])
-          : await tx.delete(
-              'anime_progress',
-              where: 'subject_id=? AND episode_id=?',
-              whereArgs: [subjectId, episodeId],
-            );
-      if (removed == 0) return;
-      await tx.delete(
-        'anime_subject',
-        where: '''subject_id=? AND $_localWithoutOtherLinks
-          AND NOT EXISTS (SELECT 1 FROM anime_progress WHERE subject_id=anime_subject.subject_id)''',
+      final name = title.trim();
+      if (!AnimeSyncLocalFollow.isPortableTitle(name)) throw AnimeSyncTitleException(subjectId);
+      final rows = await tx.rawQuery('$_followRows WHERE r.subject_id=?', [subjectId]);
+      final record = rows.isEmpty ? null : _follow(rows.single);
+      final subject = record?.subject;
+      if (!subjectId.startsWith('local:') || record == null || subject == null || subject.bangumiId != null) {
+        throw StateError('只能修改已追番的本机番名');
+      }
+      if (subject.title == name && subject.titleCn.isEmpty) return;
+      final last = subject.updatedAt.isAfter(record.updatedAt) ? subject.updatedAt : record.updatedAt;
+      final now = _editedAfter(last, DateTime.now().toUtc());
+      final renamed = AnimeSubject.fromJson({
+        ...subject.toJson(),
+        'title': name,
+        'titleCn': '',
+        'updatedAt': now.toIso8601String(),
+      });
+      await _saveSubject(tx, renamed);
+      await tx.update(
+        'anime_follow',
+        _followColumns(record.copyWith(updatedAt: now)),
+        where: 'subject_id=?',
         whereArgs: [subjectId],
       );
     }),
-    changesFollows: episodeId == null,
+    changesFollows: true,
   );
 
   @override
-  Future<void> deleteFollow(String subjectId) => _removeRecord(subjectId);
+  Future<List<String>> listCustomGroups() => _run((db) async {
+    final groups = <String>[];
+    while (true) {
+      final rows = await db.rawQuery(
+        'SELECT DISTINCT custom_group FROM anime_follow WHERE custom_group>? ORDER BY custom_group LIMIT 128',
+        [groups.isEmpty ? '' : groups.last],
+      );
+      groups.addAll(rows.map((row) => row['custom_group'] as String));
+      if (rows.length < 128) return groups;
+    }
+  });
+
+  @override
+  Future<void> setFollowCustomGroup(String subjectId, String? group) =>
+      batchUpdateFollows([subjectId], customGroup: group ?? '');
+
+  @override
+  Future<void> batchUpdateFollows(Iterable<String> subjectIds, {AnimeFollowStatus? status, String? customGroup}) {
+    if (status == AnimeFollowStatus.none) return batchDeleteFollows(subjectIds);
+    if (status == null && customGroup == null) return Future.value();
+    final ids = subjectIds.toSet().toList(growable: false);
+    if (ids.isEmpty) return Future.value();
+    final group = customGroup?.trim();
+    return _write(
+      (db) => db.transaction((tx) async {
+        final now = DateTime.now().toUtc();
+        for (var i = 0; i < ids.length; i += 128) {
+          final part = ids.skip(i).take(128).toList();
+          final rows = await tx.query(
+            'anime_follow',
+            columns: ['data'],
+            where: 'subject_id IN (${List.filled(part.length, '?').join(',')})',
+            whereArgs: part,
+          );
+          await _updateFollows(tx, rows, now, status: status, group: group);
+        }
+      }),
+      changesFollows: true,
+    );
+  }
+
+  // 分组只属本机，单独移动分组不应推进跨端状态或评价的修改时间。
+  Future<void> _updateFollows(
+    Transaction tx,
+    List<_Row> rows,
+    DateTime now, {
+    AnimeFollowStatus? status,
+    String? group,
+  }) async {
+    final batch = tx.batch();
+    for (final row in rows) {
+      final data = _decode(row['data']);
+      final old = AnimeFollowRecord.fromJson(data);
+      final changed = status != null && status != old.status;
+      if (!changed && (group == null || group == old.customGroup)) continue;
+      final next = old.copyWith(
+        status: status,
+        customGroup: group,
+        updatedAt: changed ? _editedAfter(old.updatedAt, now) : null,
+      );
+      batch.update(
+        'anime_follow',
+        _followColumns(next, syncPrivate: data['syncPrivate'] as bool?),
+        where: 'subject_id=?',
+        whereArgs: [old.subjectId],
+      );
+    }
+    if (batch.length > 0) await batch.commit(noResult: true);
+  }
+
+  @override
+  Future<void> renameCustomGroup(String group, String newGroup) => _write(
+    (db) => db.transaction((tx) async {
+      final from = group.trim();
+      final to = newGroup.trim();
+      if (from.isEmpty) throw const FormatException('未分组不能改名');
+      if (from == to) return;
+      final now = DateTime.now().toUtc();
+      var cursor = '';
+      while (true) {
+        final rows = await tx.query(
+          'anime_follow',
+          columns: ['subject_id', 'data'],
+          where: 'custom_group=? AND subject_id>?',
+          whereArgs: [from, cursor],
+          orderBy: 'subject_id',
+          limit: 128,
+        );
+        await _updateFollows(tx, rows, now, group: to);
+        if (rows.length < 128) return;
+        cursor = rows.last['subject_id'] as String;
+      }
+    }),
+    changesFollows: true,
+  );
+
+  @override
+  Future<void> deleteCustomGroup(String group) => renameCustomGroup(group, '');
+
+  @override
+  Future<void> deleteFollow(String subjectId) => batchDeleteFollows([subjectId]);
+
+  @override
+  Future<void> batchDeleteFollows(Iterable<String> subjectIds) {
+    final ids = subjectIds.toSet().toList();
+    return _write((db) => db.transaction((tx) => _deleteFollows(tx, ids)), changesFollows: true);
+  }
 
   @override
   Future<List<AnimeFollowRecord>> listFollows([AnimeFollowQuery query = const AnimeFollowQuery()]) => _run((db) async {
     final args = <Object?>[];
     final terms = _matches(query.keyword, args);
+    if (query.customGroup case final group?) {
+      terms.add('r.custom_group=?');
+      args.add(group);
+    }
     if (query.status case final status?) {
       terms.add('r.status=?');
       args.add(status.name);
@@ -487,6 +773,60 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
       RangeError.checkNotNegative(query.offset),
     ]);
     return rows.map(_follow).toList();
+  });
+
+  @override
+  Future<Map<String, AnimeFollowStatus>> loadFollowStatuses(Set<String> subjectIds) {
+    final ids = subjectIds.toList(growable: false);
+    return _run((db) async {
+      final result = <String, AnimeFollowStatus>{};
+      // 一季度最多 800 条，整季一次完成，超过 SQLite 旧版的变量上限前切批。
+      const batch = 900;
+      for (var offset = 0; offset < ids.length; offset += batch) {
+        final part = ids.skip(offset).take(batch).toList();
+        final rows = await db.query(
+          'anime_follow',
+          columns: ['subject_id', 'status'],
+          where: 'subject_id IN (${List.filled(part.length, '?').join(',')})',
+          whereArgs: part,
+        );
+        for (final row in rows) {
+          result[row['subject_id'] as String] = AnimeFollowStatus.values.byName(row['status'] as String);
+        }
+      }
+      return result;
+    });
+  }
+
+  @override
+  Future<Map<AnimeFollowStatus?, int>> countFollowsByStatus() => _run((db) async {
+    final rows = await db.rawQuery('SELECT status, COUNT(*) AS n FROM anime_follow GROUP BY status');
+    final counts = <AnimeFollowStatus?, int>{
+      for (final status in AnimeFollowStatus.values) if (status != AnimeFollowStatus.none) status: 0,
+    };
+    for (final row in rows) {
+      counts[AnimeFollowStatus.values.byName(row['status'] as String)] = row['n'] as int;
+    }
+    counts[null] = counts.values.fold(0, (total, n) => total + n);
+    return counts;
+  });
+
+  @override
+  Future<List<AnimeFollowRecord>> listWatchingForTimeline() => _run((db) async {
+    final result = <AnimeFollowRecord>[];
+    const batch = 128;
+    int? lastTime;
+    while (true) {
+      final cursor = lastTime == null ? '' : 'AND (r.updated_at < ? OR (r.updated_at = ? AND r.subject_id > ?))';
+      final rows = await db.rawQuery(
+        '''$_followRows WHERE r.status=? $cursor
+           ORDER BY r.updated_at DESC, r.subject_id LIMIT ?''',
+        [AnimeFollowStatus.watching.name, if (lastTime != null) ...[lastTime, lastTime, result.last.subjectId], batch],
+      );
+      result.addAll(rows.map(_follow));
+      if (rows.length < batch) return result;
+      lastTime = result.last.updatedAt.microsecondsSinceEpoch;
+    }
   });
 
   /// 维护只取 Bangumi 编号。按主键接续，避免每轮读取全部追番元数据。
@@ -509,6 +849,27 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
   Future<void> saveProgress(AnimeWatchProgress progress) => _write(
     (db) => db.transaction((tx) async {
       if ((await _settings(tx)).incognito) return;
+      // 拉取的已看状态来自先前的预览。核对与写入必须在同一事务，否则可能冲掉刚保存的播放。
+      if (progress.syncedAt != null) {
+        final previous = await tx.query(
+          'anime_progress',
+          columns: ['last_played_at'],
+          where: 'subject_id=? AND episode_id=?',
+          whereArgs: [progress.subjectId, progress.episodeId],
+        );
+        if (previous.isNotEmpty && previous.single['last_played_at'] != progress.lastPlayedAt?.microsecondsSinceEpoch) {
+          throw StateError('本机播放进度已变化，请重新预览');
+        }
+      }
+      if (!await _allowAfterDeletion(
+        tx,
+        progress.subjectId,
+        progress.updatedAt,
+        episodeId: progress.episodeId,
+        lastPlayedAt: progress.lastPlayedAt,
+      )) {
+        return;
+      }
       if (progress.subject case final subject?) {
         if (subject.subjectId != progress.subjectId) throw const FormatException('历史编号不符');
         await _saveSubject(tx, subject);
@@ -516,16 +877,21 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
       // 同一集换源后仍是一条进度。按复合主键就地更新，迟到的旧进度不回拨。
       await tx.rawInsert(
         '''
-      INSERT INTO anime_progress(subject_id, episode_id, updated_at, completed, search, data)
-      VALUES (?,?,?,?,?,?)
+      INSERT INTO anime_progress(subject_id, episode_id, updated_at, last_played_at, next_episode_id,
+                                 completed, playback_completed, search, data)
+      VALUES (?,?,?,?,?,?,?,?,?)
       ON CONFLICT(subject_id, episode_id) DO UPDATE SET updated_at=excluded.updated_at,
-        completed=excluded.completed, search=excluded.search, data=excluded.data
+        last_played_at=excluded.last_played_at, next_episode_id=excluded.next_episode_id,
+        completed=excluded.completed, playback_completed=excluded.playback_completed, search=excluded.search, data=excluded.data
       WHERE excluded.updated_at >= anime_progress.updated_at''',
         [
           progress.subjectId,
           progress.episodeId,
           progress.updatedAt.microsecondsSinceEpoch,
+          progress.lastPlayedAt?.microsecondsSinceEpoch,
+          progress.nextEpisode?.episodeId,
           progress.completed ? 1 : 0,
+          progress.playbackCompleted ? 1 : 0,
           _search([progress.subjectId, progress.episodeTitle, progress.episodeNumber.toString()]),
           jsonEncode(progress),
         ],
@@ -555,23 +921,84 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
   });
 
   @override
+  Future<Map<String, AnimeWatchProgress?>> loadTrackingProgress(String subjectId, Set<String> episodeIds) {
+    final ids = episodeIds.toList(growable: false);
+    return _run((db) async {
+      final result = <String, AnimeWatchProgress?>{};
+      for (var start = 0; start < ids.length; start += 128) {
+        final part = ids.skip(start).take(128).toList();
+        final keys = List.filled(part.length, '?').join(',');
+        final rows = await db.rawQuery('''
+          SELECT episode_id, data FROM anime_progress WHERE subject_id=? AND episode_id IN ($keys)
+          UNION ALL
+          SELECT episode_id, NULL AS data FROM $_deletions
+          WHERE kind=? AND subject_id=? AND episode_id IN ($keys)
+        ''', [subjectId, ...part, AnimeSyncTombstone.history, subjectId, ...part]);
+        for (final row in rows) {
+          result[row['episode_id'] as String] = row['data'] == null ? null : _progress(row);
+        }
+      }
+      return result;
+    });
+  }
+
+  @override
   Future<List<AnimeWatchProgress>> listHistory({String keyword = '', int offset = 0, int limit = 50}) =>
       _run((db) async {
         final args = <Object?>[];
-        final terms = _matches(keyword, args);
+        final terms = _matches(keyword, args)..add('r.last_played_at IS NOT NULL');
         final rows = await db.rawQuery(
-          '$_progressRows ${_where(terms)} ORDER BY r.updated_at DESC, r.subject_id, r.episode_id LIMIT ? OFFSET ?',
+          '$_progressRows ${_where(terms)} ORDER BY r.last_played_at DESC, r.subject_id, r.episode_id LIMIT ? OFFSET ?',
           [...args, RangeError.checkNotNegative(limit), RangeError.checkNotNegative(offset)],
         );
         return rows.map(_progress).toList();
       });
 
   @override
-  Future<void> deleteHistory(String subjectId, String episodeId) => _removeRecord(subjectId, episodeId: episodeId);
+  Future<List<AnimeWatchProgress>> listContinueWatching(int limit) => _run((db) async {
+    // 按真实播放时间向后扫描，在每部番的复合索引上选一行。没有未完播记录时，
+    // 只认最近完播集在原线路确认过的下一集，已同步看完的下一集也排除。
+    final rows = await db.rawQuery(
+      '''$_progressRows WHERE r.last_played_at IS NOT NULL
+         AND (r.playback_completed=0 OR r.next_episode_id IS NOT NULL)
+         AND r.episode_id = (
+           SELECT p.episode_id FROM anime_progress p
+           WHERE p.subject_id=r.subject_id AND p.last_played_at IS NOT NULL
+           ORDER BY p.playback_completed, p.last_played_at DESC, p.episode_id LIMIT 1
+         )
+         AND (r.playback_completed=0 OR NOT EXISTS (
+           SELECT 1 FROM anime_progress n WHERE n.subject_id=r.subject_id AND n.episode_id=r.next_episode_id
+         ))
+         ORDER BY r.last_played_at DESC, r.subject_id, r.episode_id LIMIT ?''',
+      [RangeError.checkNotNegative(limit)],
+    );
+    return rows.map((row) {
+      final progress = _progress(row);
+      if (!progress.playbackCompleted) return progress;
+      final episode = progress.nextEpisode!;
+      return AnimeWatchProgress(
+        subjectId: progress.subjectId,
+        subject: progress.subject,
+        episodeId: episode.episodeId,
+        seasonId: episode.seasonId,
+        episodeNumber: episode.episodeNumber,
+        episodeTitle: episode.titleCn.isEmpty ? episode.title : episode.titleCn,
+        sourceId: progress.sourceId,
+        sourceDigest: progress.sourceDigest,
+        roadKey: progress.roadKey,
+        updatedAt: progress.lastPlayedAt!,
+      );
+    }).toList();
+  });
+
+  @override
+  Future<void> deleteHistory(String subjectId, String episodeId) =>
+      _write((db) => db.transaction((tx) => _deleteHistory(tx, subjectId, episodeId)));
 
   @override
   Future<void> clearHistory() => _write(
     (db) => db.transaction((tx) async {
+      await _markHistoryCleared(tx);
       // 清空前先用进度确定本次涉及的番剧，保留本就没有历史的其他记录。
       await tx.delete(
         'anime_subject',
@@ -597,13 +1024,43 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
     [subjectId, seasonId, cutKey],
   );
 
+  AnimeSourceBinding _checkedBinding(AnimeSourceBinding binding) {
+    if (binding.searchAlias.isNotEmpty && !AnimeSyncLocalFollow.isPortableTitle(binding.searchAlias)) {
+      throw const FormatException('片源检索词无效');
+    }
+    return binding;
+  }
+
   @override
   Future<void> saveSourceBinding(AnimeSourceBinding binding) =>
-      _put('anime_source_binding', {'subject_id': binding.subjectId, 'source_id': binding.sourceId}, binding);
+      _put('anime_source_binding', {'subject_id': binding.subjectId, 'source_id': binding.sourceId}, _checkedBinding(binding));
 
   @override
   Future<List<AnimeSourceBinding>> listSourceBindings(String subjectId) =>
-      _list('anime_source_binding', AnimeSourceBinding.fromJson, 'source_id', where: 'subject_id=?', args: [subjectId]);
+      _list('anime_source_binding', (row) => _checkedBinding(AnimeSourceBinding.fromJson(row)), 'source_id',
+          where: 'subject_id=?', args: [subjectId]);
+
+  /// 恢复下载只需原来源的别名。按任务数分批读取，不按番剧逐个查库。
+  Future<Map<(String, String), AnimeSourceBinding>> loadDownloadBindings(Set<(String, String)> targets) =>
+      _run((db) async {
+        final result = <(String, String), AnimeSourceBinding>{};
+        final keys = targets.toList();
+        for (var i = 0; i < keys.length; i += 128) {
+          final part = keys.skip(i).take(128).toList();
+          final rows = await db.rawQuery(
+            '''
+            WITH wanted(subject_id, source_id) AS (VALUES ${List.filled(part.length, '(?,?)').join(',')})
+            SELECT b.data FROM wanted w JOIN anime_source_binding b
+            ON b.subject_id=w.subject_id AND b.source_id=w.source_id''',
+            [for (final key in part) ...[key.$1, key.$2]],
+          );
+          for (final row in rows) {
+            final value = _checkedBinding(AnimeSourceBinding.fromJson(_decode(row['data'])));
+            result[(value.subjectId, value.sourceId)] = value;
+          }
+        }
+        return result;
+      });
 
   @override
   Future<void> saveRouteStat(AnimeRouteStat stat) =>
@@ -689,6 +1146,31 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort {
 
   @override
   Future<void> deleteInstalledRule(String ruleId) => _delete('anime_rule', 'rule_id=?', [ruleId]);
+
+  @override
+  Future<List<AnimePendingRule>> listPendingRestoredRules({int offset = 0, int limit = 100}) => _run((db) async {
+    if (offset < 0 || limit < 1 || limit > 200) throw ArgumentError('待审规则分页范围无效');
+    final rows = await db.query(
+      'anime_sync_pending',
+      columns: ['data'],
+      where: "kind IN ('kazumiJson', 'sxdAnime')",
+      orderBy: 'kind, id',
+      offset: offset,
+      limit: limit,
+    );
+    return [for (final row in rows) _restoredRule(_decode(row['data']))];
+  });
+
+  @override
+  Future<void> dismissPendingRestoredRule(AnimePendingRule rule) => _write((db) async {
+    // 同名不同轨、屏蔽词删除标记和后来恢复的新版本都不能被旧确认移除。
+    final changed = await db.delete(
+      'anime_sync_pending',
+      where: 'kind=? AND id=? AND data=?',
+      whereArgs: [rule.kind, rule.ruleId, jsonEncode(rule)],
+    );
+    if (changed == 0) throw StateError('待审规则已变化，请刷新');
+  });
 
   @override
   Future<AnimeWorkspaceStats> stats() => _run((db) async {

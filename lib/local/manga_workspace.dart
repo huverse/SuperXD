@@ -1416,6 +1416,10 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
   Future<MangaRecord?> manga(int mangaId) => _run(() => _db.manga(mangaId));
 
   @override
+  Future<int?> findLibraryManga(String title, {int? bangumiBookId}) =>
+      _run(() => _db.findLibraryManga(title, bangumiBookId: bangumiBookId));
+
+  @override
   Future<List<MangaChapterRecord>> chapters(
     int mangaId, {
     MangaChapterFilter filter = const MangaChapterFilter(),

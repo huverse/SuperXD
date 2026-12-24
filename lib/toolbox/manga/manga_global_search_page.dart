@@ -16,8 +16,15 @@ import 'package:superxd/toolbox/manga/manga_plugin_icon.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 class MangaGlobalSearchPage extends MangaCatalogView {
-  const MangaGlobalSearchPage({super.key, required super.runtime, required super.service, this.initialQuery});
+  const MangaGlobalSearchPage({
+    super.key,
+    required super.runtime,
+    required super.service,
+    this.initialQuery,
+    this.searchOnOpen = true,
+  });
   final String? initialQuery;
+  final bool searchOnOpen;
 
   @override
   State<MangaGlobalSearchPage> createState() => _MangaGlobalSearchPageState();
@@ -67,9 +74,11 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     _single = _selected.length == 1 ? active.single : null;
     if (widget.initialQuery case final query? when mounted) {
       _field.text = query;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && ModalRoute.of(context)?.isCurrent == true) unawaited(_search());
-      });
+      if (widget.searchOnOpen) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && ModalRoute.of(context)?.isCurrent == true) unawaited(_search());
+        });
+      }
     }
     return sources;
   });

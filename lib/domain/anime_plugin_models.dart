@@ -7,6 +7,8 @@ enum AnimeRuleKind { kazumiJson, sxdAnime }
 
 enum AnimeExtensionTrust { userImported, officialSigned, thirdPartyPinned }
 
+enum AnimeRepoRefreshStatus { refreshed, skipped, denied, invalid, failed }
+
 /// 插件中心的两种仓库共用公开地址和 SHA-256 指纹格式。链接本身不授予信任。
 typedef AnimeAddRepoLink = MangaAddRepoLink;
 

@@ -25,8 +25,9 @@ enum AnimeScriptError {
 
 /// 只向调用方暴露分类。脚本抛出的值、HTTP 异常和解析错误都可能包含原文或凭据。
 final class AnimeScriptException implements Exception {
-  const AnimeScriptException(this.code);
+  const AnimeScriptException(this.code, {this.retryAfter});
   final AnimeScriptError code;
+  final Duration? retryAfter;
 
   @override
   String toString() => 'AnimeScriptException(${code.name})';
@@ -82,14 +83,15 @@ final class AnimeRequestWindow {
     return null;
   }
 
-  void coolDown(Uri url, Duration duration) {
+  Duration coolDown(Uri url, Duration duration) {
     final now = _now().toUtc();
     final until = now.add(Duration(seconds: duration.inSeconds.clamp(1, 3600)));
     final old = _cooldowns[url.host];
-    if (old != null && old.isAfter(until)) return;
+    if (old != null && old.isAfter(until)) return old.difference(now);
     _cooldowns.remove(url.host);
     _cooldowns[url.host] = until;
     if (_cooldowns.length > _limit) _cooldowns.remove(_cooldowns.keys.first);
+    return until.difference(now);
   }
 }
 
@@ -597,7 +599,9 @@ final class AnimeScriptArbiter {
         _ => AnimeScriptError.invalid,
       };
       Error.throwWithStackTrace(
-        task.signal.isCompleted ? _cancelled : AnimeScriptException(code),
+        task.signal.isCompleted
+            ? _cancelled
+            : AnimeScriptException(code, retryAfter: error is AnimeGatewayException ? error.retryAfter : null),
         stack,
       );
     } finally {
@@ -778,8 +782,8 @@ final class AnimeScriptArbiter {
         final delay = animeRetryAfter(
           animeHeader(response.headers, 'retry-after'),
         );
-        window.coolDown(uri, delay ?? const Duration(seconds: 30));
-        throw const AnimeScriptException(AnimeScriptError.rateLimited);
+        final wait = window.coolDown(uri, delay ?? const Duration(seconds: 30));
+        throw AnimeScriptException(AnimeScriptError.rateLimited, retryAfter: wait);
       }
       if (!redirects.contains(status)) {
         return {

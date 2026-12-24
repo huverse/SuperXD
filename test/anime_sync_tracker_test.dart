@@ -320,6 +320,48 @@ void _davTests() {
     expect(server.puts.last.headers['if-match'], '"v1"');
   });
 
+  test('预览只读，确认时相同强标签下密文被替换仍要重新预览', () async {
+    final dav = service();
+    await service().sync(local);
+    final first = await dav.sync(edited, includeConflictPreview: true) as AnimeSyncConflict;
+    expect(first.preview!.local.added, 1);
+    expect(first.preview!.remote.added, 1);
+    expect(server.reads.single.headers['if-match'], '"v1"');
+    expect(server.puts, hasLength(1));
+    server.bytes = await AnimeWebDavCodec.encode(edited, key: key, remotePath: _davPath);
+    final second = await dav.sync(
+      edited,
+      includeConflictPreview: true,
+      confirmedConflict: first,
+      resolution: AnimeSyncResolution.merge,
+    ) as AnimeSyncConflict;
+    expect(second.reason, AnimeSyncConflictReason.remoteChanged);
+    expect(second.preview!.local.added, 0);
+    expect(server.puts, hasLength(1));
+  });
+
+  test('不把跳过的旧追番当成静默移除授权，预览排除本机保留项', () async {
+    final dav = service();
+    final original = await dav.sync(local) as AnimeSyncSuccess;
+    final conflict = await dav.sync(
+      edited,
+      previous: original.checkpoint,
+      includeConflictPreview: true,
+      skippedFollows: {'bgm:8'},
+    ) as AnimeSyncConflict;
+    expect(conflict.preview!.local.added, 0);
+    expect(conflict.preview!.remote.added, 1);
+    expect(server.puts, hasLength(1));
+    final stale = await dav.sync(
+      edited,
+      previous: original.checkpoint,
+      confirmedConflict: conflict,
+      resolution: AnimeSyncResolution.useLocal,
+    ) as AnimeSyncConflict;
+    expect(stale.reason, AnimeSyncConflictReason.staleConfirmation);
+    expect(server.puts, hasLength(1));
+  });
+
   test('本地、远端改变或复用旧弹窗都不能覆盖', () async {
     final dav = service();
     await dav.sync(local);
@@ -1290,8 +1332,13 @@ void _bangumiTests() {
       layer: AnimeCollectionLayer.review,
     );
     await expectLater(sync.pushPlanned(plan, 66), conflict);
-    expect(await sync.pushPlanned(plan, plan.pendingPush.single.subjectId), AnimeBangumiWriteResult.applied);
-    expect(requests.map((r) => r.method), ['GET', 'GET', 'POST']);
+    await expectLater(sync.pushPlanned(plan, 77), conflict);
+    expect(await sync.pendingWrite(), isNull);
+    expect(
+      await sync.pushPlanned(plan, plan.pendingPush.single.subjectId, confirmedReview: plan.changes.single.remote),
+      AnimeBangumiWriteResult.applied,
+    );
+    expect(requests.map((r) => r.method), ['GET', 'GET', 'GET', 'POST']);
     final body = jsonDecode(requests.last.body) as Map<String, Object?>;
     expect(body['type'], 3);
     expect(body['rate'], 9);
@@ -1320,7 +1367,12 @@ void _bangumiTests() {
       comment: '又一季',
       tags: ['原创'],
     );
-    expect(await sync.pushCollection(draft), AnimeBangumiWriteResult.applied);
+    final before = await sync.currentCollection(77);
+    await expectLater(sync.pushCollection(draft, layer: AnimeCollectionLayer.all), conflict);
+    expect(
+      await sync.pushCollection(draft, layer: AnimeCollectionLayer.all, confirmedReview: before),
+      AnimeBangumiWriteResult.applied,
+    );
     expect(requests.last.method, 'POST');
     expect(requests.last.url.path, '/v0/users/-/collections/77');
     expect(jsonDecode(requests.last.body), {
@@ -1362,7 +1414,7 @@ void _bangumiTests() {
     ]) {
       expect(bad, throwsFormatException);
     }
-    await sync.pushCollection(draft(text: '😀' * 380, tags: ['词' * 10]));
+    await sync.pushCollection(draft(text: '😀' * 380, tags: ['词' * 10]), layer: AnimeCollectionLayer.all);
     expect(requests.last.method, 'POST');
     expect((jsonDecode(requests.last.body) as Map<String, Object?>)['comment'], '😀' * 380);
   });
@@ -1556,6 +1608,152 @@ void _snapshotTests() {
       unorderedEquals(['ruleId', 'name', 'kind', 'version', 'updatedAt']),
     );
   });
+
+  AnimeSyncTombstone removedFollow(String id, DateTime at) =>
+      AnimeSyncTombstone(kind: AnimeSyncTombstone.follow, subjectId: id, updatedAt: at);
+
+  AnimeSyncTombstone removedEpisode(String id, DateTime at) => AnimeSyncTombstone(
+    kind: AnimeSyncTombstone.history,
+    subjectId: 'bgm:42',
+    episodeId: id,
+    updatedAt: at,
+  );
+
+  test('追番与单集删除优先于同刻旧值，较新修改允许恢复，预览四项互斥', () {
+    final left = AnimeSyncSnapshot(
+      collections: [collection(42), collection(43)],
+      progress: [progress()],
+      tombstones: [removedFollow('local:one', now), removedEpisode('ep:main:2', now)],
+    );
+    final right = AnimeSyncSnapshot(
+      collections: [collection(43, at: later, comment: '更新'), collection(44)],
+      localFollows: [
+        AnimeSyncLocalFollow(subjectId: 'local:one', title: '合成番名', status: AnimeSyncStatus.watching, updatedAt: later),
+      ],
+      progress: [progress(episode: 'ep:main:2', at: later)],
+      tombstones: [removedFollow('bgm:42', now), removedEpisode('ep:main:1', later)],
+    );
+    final merged = left.merge(right);
+    expect(merged.collections.map((item) => item.subjectId), [43, 44]);
+    expect(merged.localFollows.single.subjectId, 'local:one');
+    expect(merged.progress.single.episodeId, 'ep:main:2');
+    expect(merged.tombstones, hasLength(2));
+    expect(merged.changesFrom(left), (added: 1, updated: 1, deleted: 2, resurrected: 2));
+    expect(merged.changesFrom(right), (added: 0, updated: 0, deleted: 0, resurrected: 0));
+    expect(merged.merge(left).toJson(), merged.toJson());
+    expect(right.merge(left).toJson(), merged.toJson());
+    final removed = merged.merge(AnimeSyncSnapshot(tombstones: [removedFollow('local:one', later)]));
+    expect(removed.localFollows, isEmpty);
+    expect(removed.merge(right).localFollows, isEmpty);
+  });
+
+  test('旧快照缺元数据的 bgm 追番与另一端真实收藏按同一身份更新，保留较新的评价', () {
+    for (final time in [now.subtract(const Duration(seconds: 1)), later]) {
+      final placeholder = AnimeSyncSnapshot(localFollows: [
+        AnimeSyncLocalFollow(
+          subjectId: 'bgm:42', title: 'bgm:42', status: AnimeSyncStatus.wish, updatedAt: time, comment: '旧库评价',
+        ),
+      ]);
+      final catalog = AnimeSyncSnapshot(collections: [collection(42)]);
+      final merged = placeholder.merge(catalog);
+      expect(merged.collections.single.subjectId, 42);
+      expect(merged.collections.single.comment, time == later ? '旧库评价' : '合成短评');
+      expect(merged.collections.single.isPrivate, isTrue);
+      expect(merged.localFollows, isEmpty);
+      expect(merged.changesFrom(placeholder), (added: 0, updated: 1, deleted: 0, resurrected: 0));
+      expect(catalog.merge(placeholder).toJson(), merged.toJson());
+    }
+  });
+
+  test('全清水位取最新且保留之后的新进度和单删，跨 SXDW1 与初版快照合并不复活', () async {
+    final newer = later.add(const Duration(microseconds: 1));
+    final left = AnimeSyncSnapshot(
+      tombstones: [
+        AnimeSyncTombstone(kind: AnimeSyncTombstone.clearHistory, updatedAt: now),
+        removedEpisode('ep:main:5', later),
+      ],
+      progress: [progress(at: later), progress(episode: 'ep:main:2', at: newer)],
+    );
+    final right = AnimeSyncSnapshot(tombstones: [
+      AnimeSyncTombstone(kind: AnimeSyncTombstone.clearHistory, updatedAt: later),
+      removedEpisode('ep:main:3', newer),
+      removedFollow('bgm:42', now),
+    ]);
+    final merged = left.merge(right);
+    expect(merged.historyClearedAt, later);
+    expect(merged.tombstones, hasLength(3));
+    expect(merged.progress.single.episodeId, 'ep:main:2');
+    final key = AnimeSyncKey.generate();
+    final legacy = AnimeSyncSnapshot(collections: [collection(42)], progress: [progress()]);
+    expect(legacy.toJson(), isNot(contains('tombstones')));
+    expect(legacy.toJson()['version'], 1);
+    final old = await AnimeWebDavCodec.decode(
+      await _davEnvelope(key, utf8.encode(jsonEncode(legacy))),
+      key: key,
+      remotePath: _davPath,
+    );
+    final restored = await AnimeLocalBackup.decode(await AnimeLocalBackup.encode(merged, key), key);
+    expect(restored.toJson(), merged.toJson());
+    expect(old.merge(restored).toJson(), merged.toJson());
+  });
+
+  test('删除后另端拉取已看，更新的同步时间不能使已删除的真实播放复活', () {
+    final synced = later.add(const Duration(days: 1));
+    final stale = AnimeSyncSnapshot(progress: [
+      AnimeSyncProgress(
+        subjectId: 'bgm:42', episodeId: 'ep:main:1',
+        updatedAt: synced, lastPlayedAt: now, syncedAt: synced,
+        positionMs: 123, durationMs: 234, completed: true,
+      ),
+    ]);
+    for (final deletion in [
+      removedEpisode('ep:main:1', later),
+      AnimeSyncTombstone(kind: AnimeSyncTombstone.clearHistory, updatedAt: later),
+    ]) {
+      final left = AnimeSyncSnapshot(tombstones: [deletion]);
+      final merged = left.merge(stale);
+      expect(merged.progress, isEmpty);
+      expect(stale.merge(left).toJson(), merged.toJson());
+      expect(merged.tombstones.single.kind, deletion.kind);
+      final played = AnimeSyncSnapshot(progress: [
+        progress(at: later.add(const Duration(hours: 1))),
+      ]);
+      expect(merged.merge(played).progress.single.positionMs, 35770);
+    }
+  });
+
+  test('墓碑仅接收合法编号与时间，同键重复、同时生效、缺失分区或私有字段整批拒收', () {
+    final item = removedFollow('bgm:42', now);
+    expect(() => removedFollow('https://example.org', now), throwsFormatException);
+    expect(() => removedEpisode('Bearer fixture', now), throwsFormatException);
+    expect(() => AnimeSyncTombstone(kind: 'plugin', updatedAt: now), throwsFormatException);
+    expect(() => AnimeSyncSnapshot(tombstones: [item, item]), throwsFormatException);
+    expect(() => AnimeSyncSnapshot(collections: [collection(42)], tombstones: [item]), throwsFormatException);
+    final data = AnimeSyncSnapshot(tombstones: [item]).toJson();
+    expect(() => AnimeSyncSnapshot.fromJson({...data}..remove('tombstones')), throwsFormatException);
+    expect(() => AnimeSyncSnapshot.fromJson({...data, 'version': 1}), throwsFormatException);
+    expect(
+      () => AnimeSyncSnapshot.fromJson({...data, 'tombstones': [{...item.toJson(), 'token': 'fixture'}]}),
+      throwsFormatException,
+    );
+  });
+
+  test('先仲裁再回收最旧单删，清空水位永不占用单删额度', () {
+    final left = AnimeSyncSnapshot(
+      tombstones: [
+        AnimeSyncTombstone(kind: AnimeSyncTombstone.clearHistory, updatedAt: now),
+        for (var i = 0; i < AnimeSyncTombstone.limit; i++) removedFollow('local:$i', later),
+      ],
+      collections: [collection(42)],
+    );
+    final right = AnimeSyncSnapshot(tombstones: [removedFollow('bgm:42', now)]);
+    final merged = left.merge(right);
+    expect(merged.collections, isEmpty);
+    expect(merged.tombstones, hasLength(AnimeSyncTombstone.limit + 1));
+    expect(merged.historyClearedAt, now);
+    expect(merged.tombstones.any((item) => item.subjectId == 'bgm:42'), isFalse);
+    expect(merged.toJson(), right.merge(left).toJson());
+  });
   test('手动添加的追番独立合并，不伪造 Bangumi 编号或泄漏本地标题', () async {
     AnimeSyncSnapshot local(AnimeSyncStatus status, DateTime time) => AnimeSyncSnapshot(
       localFollows: [
@@ -1580,6 +1778,60 @@ void _snapshotTests() {
     expect(restored.localFollows.single.status, AnimeSyncStatus.onHold);
     expect(restored.localFollows.single.tags, ['短片']);
     expect(restored.toJson(), snapshot.toJson());
+  });
+
+  test('初版快照的纯远端已看没有播放时间，往返保持原字段集合', () {
+    final original = AnimeSyncSnapshot(progress: [progress(position: 0, completed: true)]).toJson();
+    final fields = (original['progress'] as List<Object?>).single as Map<String, Object?>;
+    expect(fields.keys, isNot(contains('syncedAt')));
+    expect(fields.keys, isNot(contains('lastPlayedAt')));
+    final restored = AnimeSyncSnapshot.fromJson(original);
+    expect(restored.progress.single.lastPlayedAt, isNull);
+    expect(restored.progress.single.syncedAt, now);
+    expect(restored.toJson(), original);
+  });
+
+  test('播放与已看同步时间相同也能往返，不丢播放时间', () {
+    final first = AnimeSyncSnapshot(progress: [progress()]);
+    final second = AnimeSyncSnapshot(progress: [progress(position: 0, completed: true)]);
+    final merged = first.merge(second);
+    final copy = AnimeSyncSnapshot.fromJson(merged.toJson());
+    expect(copy.toJson(), merged.toJson());
+    final item = copy.progress.single;
+    expect((item.lastPlayedAt, item.syncedAt, item.playbackCompleted, item.completed), (now, now, false, true));
+  });
+
+  test('相同本机集号对应不同真实编号或季号时，合并预览拒绝拼接播放轴', () {
+    AnimeSyncSnapshot episode(String season, int id) => AnimeSyncSnapshot(progress: [
+      AnimeSyncProgress(
+        subjectId: 'bgm:42', episodeId: 'ep:main:1', seasonId: season, updatedAt: now,
+        positionMs: 1, durationMs: 20, bangumiEpisodeId: id,
+      ),
+    ]);
+    final left = episode('s2', 901);
+    expect(() => left.merge(episode('s3', 901)), throwsFormatException);
+    expect(() => left.merge(episode('s2', 902)), throwsFormatException);
+  });
+
+  test('远端已看晚于真实播放时独立合并，较新播放轴的未完播与剪辑仍保留', () {
+    final synced = later.add(const Duration(minutes: 1));
+    final first = AnimeSyncSnapshot(progress: [progress(at: later)]);
+    for (final previous in [null, now]) {
+      final second = AnimeSyncSnapshot(progress: [
+        AnimeSyncProgress(
+          subjectId: 'bgm:42', episodeId: 'ep:main:1', updatedAt: synced, syncedAt: synced,
+          lastPlayedAt: previous, positionMs: previous == null ? 0 : 5000,
+          completed: true, durationMs: 36000, bangumiEpisodeId: 901,
+        ),
+      ]);
+      final merged = first.merge(second);
+      final entry = merged.progress.single;
+      expect((entry.lastPlayedAt, entry.positionMs, entry.cutDurationMs), (later, 35770, 72000));
+      expect((entry.syncedAt, entry.updatedAt, entry.completed, entry.playbackCompleted), (synced, synced, true, false));
+      expect(merged.toJson(), second.merge(first).toJson());
+      expect(merged.toJson(), merged.merge(second).toJson());
+      expect(merged.toJson(), AnimeSyncSnapshot.fromJson(merged.toJson()).toJson());
+    }
   });
 
   test('同一剧集取新时间，主动重看保留新播放位置，不丢其他集', () {

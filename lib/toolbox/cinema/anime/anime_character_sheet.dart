@@ -14,6 +14,15 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 
+Future<T?> _read<T>(String action, Future<T> Function() read) async {
+  try {
+    return await read();
+  } catch (error, stack) {
+    campusLog('[Anime] action=$action errorType=${error.runtimeType}\n$stack');
+    return null;
+  }
+}
+
 class AnimeCharacterSheet extends StatefulWidget {
   const AnimeCharacterSheet({super.key, required this.port, required this.character});
 
@@ -26,30 +35,15 @@ class AnimeCharacterSheet extends StatefulWidget {
 
 class _AnimeCharacterSheetState extends State<AnimeCharacterSheet> {
   late Future<AnimeCharacterProfile?> _profile;
-  late Future<List<AnimeDetailComment>?> _comments;
 
   @override
   void initState() {
     super.initState();
     _loadProfile();
-    _loadComments();
   }
 
   void _loadProfile() {
     _profile = _read('character', () => widget.port.fetchCharacterDetail(widget.character.id));
-  }
-
-  void _loadComments() {
-    _comments = _read('character_comments', () => widget.port.fetchCharacterComments(widget.character.id));
-  }
-
-  Future<T?> _read<T>(String action, Future<T> Function() read) async {
-    try {
-      return await read();
-    } catch (error, stack) {
-      campusLog('[Anime] action=$action errorType=${error.runtimeType}\n$stack');
-      return null;
-    }
   }
 
   // 角色接口侧重人物资料，条目接口提供本作声优。资料读取失败也保留条目已有信息。
@@ -110,24 +104,6 @@ class _AnimeCharacterSheetState extends State<AnimeCharacterSheet> {
     );
   }
 
-  Widget _discussion(BuildContext context, AsyncSnapshot<List<AnimeDetailComment>?> snapshot) {
-    if (snapshot.connectionState != ConnectionState.done) {
-      return const SliverToBoxAdapter(child: _Reading(icon: CampusIcons.messages, label: '正在加载评论'));
-    }
-    final comments = snapshot.data;
-    if (comments == null) {
-      return SliverToBoxAdapter(
-        child: CampusLoadError(message: '评论加载失败', onRetry: () => setState(_loadComments)),
-      );
-    }
-    if (comments.isEmpty) return const SliverToBoxAdapter(child: Text('暂无评论'));
-    return SliverList.separated(
-      itemCount: comments.length,
-      itemBuilder: (_, i) => AnimeCommentCard(comment: comments[i]),
-      separatorBuilder: (_, _) => const SizedBox(height: CampusGap.small),
-    );
-  }
-
   @override
   Widget build(BuildContext context) => AnimePosterScope(
     detail: widget.port,
@@ -164,7 +140,10 @@ class _AnimeCharacterSheetState extends State<AnimeCharacterSheet> {
                 ),
                 SliverPadding(
                   padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
-                  sliver: FutureBuilder<List<AnimeDetailComment>?>(future: _comments, builder: _discussion),
+                  sliver: AnimeCommentsSliver(
+                    action: 'character_comments',
+                    load: () => widget.port.fetchCharacterComments(widget.character.id),
+                  ),
                 ),
               ],
             ),
@@ -172,6 +151,49 @@ class _AnimeCharacterSheetState extends State<AnimeCharacterSheet> {
         ),
       ],
     ),
+  );
+}
+
+/// 角色和分集讨论共用按需列表，失败时只重试评论。
+class AnimeCommentsSliver extends StatefulWidget {
+  const AnimeCommentsSliver({super.key, required this.action, required this.load});
+
+  final String action;
+  final Future<List<AnimeDetailComment>> Function() load;
+
+  @override
+  State<AnimeCommentsSliver> createState() => _AnimeCommentsSliverState();
+}
+
+class _AnimeCommentsSliverState extends State<AnimeCommentsSliver> {
+  late Future<List<AnimeDetailComment>?> _comments = _read(widget.action, widget.load);
+
+  void _retry() => setState(() {
+    _comments = _read(widget.action, widget.load);
+  });
+
+  Widget _discussion(BuildContext context, AsyncSnapshot<List<AnimeDetailComment>?> snapshot) {
+    if (snapshot.connectionState != ConnectionState.done) {
+      return const SliverToBoxAdapter(child: _Reading(icon: CampusIcons.messages, label: '正在加载评论'));
+    }
+    final comments = snapshot.data;
+    if (comments == null) {
+      return SliverToBoxAdapter(
+        child: CampusLoadError(message: '评论加载失败', onRetry: _retry),
+      );
+    }
+    if (comments.isEmpty) return const SliverToBoxAdapter(child: Text('暂无评论'));
+    return SliverList.separated(
+      itemCount: comments.length,
+      itemBuilder: (_, i) => AnimeCommentCard(comment: comments[i]),
+      separatorBuilder: (_, _) => const SizedBox(height: CampusGap.small),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<List<AnimeDetailComment>?>(
+    future: _comments,
+    builder: _discussion,
   );
 }
 

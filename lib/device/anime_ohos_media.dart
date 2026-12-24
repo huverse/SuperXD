@@ -84,17 +84,36 @@ final class DeviceAnimeOhosMedia implements AnimeOhosMediaPort {
     }
   }
 
+  void _requireReady() {
+    if (!_ready || _cancel.isCompleted) throw StateError('播放器尚未就绪');
+  }
+
+  @override
+  Future<double> setRate(double rate) async {
+    _requireReady();
+    final reply = await _channel
+        .invokeMapMethod<Object?, Object?>('setRate', {'rate': rate, 'id': _id})
+        .timeout(const Duration(seconds: 5));
+    final applied = reply?['appliedRate'];
+    if (applied is! num ||
+        !applied.isFinite ||
+        applied < 0.125 ||
+        applied > 4) {
+      throw const FormatException('播放器倍速回执无效');
+    }
+    return applied.toDouble();
+  }
+
   @override
   Future<void> command(
     String method, [
     Map<String, Object> arguments = const {},
   ]) async {
-    if (!_ready || _cancel.isCompleted) throw StateError('播放器尚未就绪');
+    _requireReady();
     if (!const {
       'play',
       'pause',
       'seek',
-      'setRate',
       'setVolume',
       'selectAudioTrack',
       'setSuperResolution',

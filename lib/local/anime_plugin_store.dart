@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/local/anime_plugin_package.dart';
 
 const animePluginInstallLimit = 20;
@@ -344,6 +345,30 @@ final class AnimePluginStore {
   });
 
   Future<void> withdraw(String id, int version, {required String repoId}) => withdrawAll(id, {version}, repoId: repoId);
+
+  /// 移仓只取消运行授权和待审版本，保留当前及上版与最高版本校验。可在中断后重放。
+  Future<bool> detach(String id, {required String repoId}) => _serialize(() async {
+    final AnimePluginState? old;
+    try {
+      old = await _load(id);
+    } on FormatException catch (error, stack) {
+      // 损坏包不可运行，不阻止其他包撤权。写入错误必须透传，留待重开补做。
+      campusLog('[Anime] action=detachExtension errorType=${error.runtimeType}\n$stack');
+      return false;
+    }
+    if (old == null || old.repoId != repoId) return false;
+    if (old.enabled || old.pending != null) {
+      await _save(AnimePluginState._(
+        repoId: repoId,
+        current: old.current,
+        previous: old.previous,
+        revoked: old.revoked,
+        highest: old._highest,
+        digest: old._digest,
+      ));
+    }
+    return true;
+  });
 
   Future<void> withdrawAll(String id, Set<int> versions, {required String repoId}) => _serialize(() async {
     final old = await _load(id);

@@ -50,7 +50,12 @@ const setup = ({ api = 18, configure = () => {}, link, changed = false, creating
   const media = {
     MediaType: { MEDIA_TYPE_AUD: 0 },
     MediaDescriptionKey: { MD_KEY_TRACK_TYPE: 'track_type', MD_KEY_TRACK_INDEX: 'track_index', MD_KEY_LANGUAGE: 'language' },
-    PlaybackSpeed: { SPEED_FORWARD_1_50_X: 6 },
+    PlaybackSpeed: {
+      SPEED_FORWARD_0_75_X: 0, SPEED_FORWARD_1_00_X: 1, SPEED_FORWARD_1_25_X: 2,
+      SPEED_FORWARD_1_75_X: 3, SPEED_FORWARD_2_00_X: 4, SPEED_FORWARD_0_50_X: 5,
+      SPEED_FORWARD_1_50_X: 6, SPEED_FORWARD_3_00_X: 7, SPEED_FORWARD_0_25_X: 8,
+      SPEED_FORWARD_0_125_X: 9,
+    },
     BufferingInfoType: { BUFFERING_START: 1, BUFFERING_END: 2 },
     SeekMode: { SEEK_CLOSEST: 3 },
     createMediaSourceWithUrl: url => ({ url }),
@@ -176,6 +181,31 @@ const setup = ({ api = 18, configure = () => {}, link, changed = false, creating
 test('前台宿主注册动漫 AVPlayer 桥', () => {
   const entry = read('entryability/EntryAbility.ets');
   assert.match(entry, /plugins\.add\(new SuperXdAnimeMediaPlugin\(\)\)/);
+});
+
+test('API 18 和 19 回传离散档位的倍速，API 20 起回传连续倍速', async () => {
+  for (const api of [18, 19, 20, 26]) {
+    const bridge = setup({ api });
+    await bridge.create();
+    const [player] = bridge.players;
+    for (const [rate, speed, appliedRate] of [
+      [0.125, 9, 0.125], [0.1875, 8, 0.25], [0.5, 5, 0.5], [0.75, 0, 0.75],
+      [0.95, 1, 1], [1.05, 1, 1], [1.25, 2, 1.25], [1.5, 6, 1.5], [1.75, 3, 1.75],
+      [2.49, 4, 2], [2.5, 7, 3], [4, 7, 3],
+    ]) {
+      const reply = await bridge.call('setRate', { rate });
+      assert.deepEqual(reply, { appliedRate: api < 20 ? appliedRate : rate });
+      assert.equal(player.speed, api < 20 ? speed : undefined);
+      assert.equal(player.rate, api < 20 ? undefined : rate);
+    }
+    for (const rate of [0, Number.NaN, 4.01]) {
+      await assert.rejects(bridge.call('setRate', { rate }));
+    }
+    player[api < 20 ? 'setSpeed' : 'setPlaybackRate'] = () => { throw failure(5400102); };
+    await assert.rejects(bridge.call('setRate', { rate: 1.25 }));
+    await bridge.detach();
+    bridge.check();
+  }
 });
 
 test('API 18 在准备前绑定独立纹理并开启超分，开关、窗口尺寸与系统自动关闭事件回传', async () => {

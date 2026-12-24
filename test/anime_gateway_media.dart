@@ -7,7 +7,10 @@ import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:http/testing.dart';
 
+import 'package:superxd/domain/anime_models.dart' show AnimeSidecarKind;
+import 'package:superxd/domain/anime_subtitle_parser.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_media_gateway.dart';
 
 const _hosts = {'cdn.example.com'};
@@ -116,6 +119,191 @@ void registerMediaTests() {
 
     Future<AnimeMediaLease> movie(AnimeMediaGateway gateway) =>
         gateway.registerStream(_movie, allowedHosts: _hosts, generation: 1);
+
+    final subtitle = _movie.resolve('video.srt');
+    Matcher sidecarError(AnimeGatewayError code) => throwsA(
+      isA<AnimeGatewayException>().having((error) => error.code, 'code', code),
+    );
+
+    test('附属文件沿用媒体租约和请求头，每跳复核授权，不暴露额外回环入口', () async {
+      var allowed = true;
+      final gateway = open(
+        reply: (request) async {
+          expect(request.followRedirects, isFalse);
+          expect(request.headers['user-agent'], 'test/1');
+          return http.Response(
+            '',
+            302,
+            headers: {'location': '/denied/file.srt'},
+          );
+        },
+      );
+      final lease = await gateway.registerStream(
+        _movie,
+        allowedHosts: _hosts,
+        generation: 1,
+        headers: {'user-agent': 'test/1'},
+        allowTarget: (uri) => uri.path.startsWith('/path/'),
+      );
+      final stop = Completer<void>();
+      Future<void> read() => gateway.readSidecar(
+        lease,
+        subtitle,
+        AnimeSidecarKind.subtitle,
+        authorized: () => allowed,
+        cancel: stop.future,
+      );
+      await expectLater(
+        read(),
+        sidecarError(AnimeGatewayError.invalidResponse),
+      );
+      expect(requests.single.url, subtitle);
+      expect((await get(lease.url.resolve('1.srt'))).statusCode, 404);
+      allowed = false;
+      await expectLater(read(), sidecarError(AnimeGatewayError.denied));
+      allowed = true;
+      await gateway.releaseLease(lease.leaseId);
+      await expectLater(read(), sidecarError(AnimeGatewayError.denied));
+      expect(requests, hasLength(1));
+      expect(logs.join(), isNot(contains(subtitle.path)));
+    });
+
+    test('附属文件跨来源直取和重定向均不转发原片源的请求头', () async {
+      final other = Uri.https('subtitle.example.org', '/subtitle.srt');
+      final gateway = open(
+        reply: (request) async {
+          if (request.url == subtitle) {
+            return http.Response(
+              '',
+              302,
+              headers: {'location': other.toString()},
+            );
+          }
+          if (request.url == other) {
+            return http.Response(
+              '',
+              302,
+              headers: {'location': _movie.resolve('again.srt').toString()},
+            );
+          }
+          return http.Response('text', 200);
+        },
+      );
+      final lease = await gateway.registerStream(
+        _movie,
+        allowedHosts: {..._hosts, other.host},
+        generation: 1,
+        headers: {'referer': _movie.toString(), 'user-agent': 'test/1'},
+      );
+      for (final target in [subtitle, other]) {
+        await gateway.readSidecar(
+          lease,
+          target,
+          AnimeSidecarKind.subtitle,
+          authorized: () => true,
+          cancel: Completer<void>().future,
+        );
+      }
+      expect(requests, hasLength(5));
+      expect(requests.first.headers['referer'], _movie.toString());
+      for (final request in requests.skip(1)) {
+        expect(request.headers['referer'], isNull);
+        expect(request.headers['user-agent'], isNull);
+      }
+    });
+
+    test('在线播放字幕按字幕上限拒收过大的响应头，不占用媒体正文预算', () async {
+      final gateway = open(
+        stream: (request, body) async => http.StreamedResponse(
+          const Stream.empty(),
+          200,
+          contentLength: AnimeSubtitleParser.maxBytes + 1,
+        ),
+      );
+      final lease = await movie(gateway);
+      await expectLater(
+        gateway.readSidecar(
+          lease,
+          subtitle,
+          AnimeSidecarKind.subtitle,
+          authorized: () => true,
+          cancel: Completer<void>().future,
+        ),
+        sidecarError(AnimeGatewayError.tooLarge),
+      );
+    });
+
+    test('已取消的附属请求不发出，截断的字幕不交给解析器', () async {
+      var sent = 0;
+      final gateway = open(
+        stream: (request, body) async {
+          sent++;
+          return http.StreamedResponse(
+            Stream.value(utf8.encode('partial')),
+            200,
+            contentLength: 20,
+          );
+        },
+      );
+      final lease = await movie(gateway);
+      Future<void> read(Future<void> cancel) => gateway.readSidecar(
+        lease,
+        subtitle,
+        AnimeSidecarKind.subtitle,
+        authorized: () => true,
+        cancel: cancel,
+      );
+      await expectLater(
+        read(Future.value()),
+        sidecarError(AnimeGatewayError.cancelled),
+      );
+      expect(sent, 0);
+      await expectLater(
+        read(Completer<void>().future),
+        sidecarError(AnimeGatewayError.invalidResponse),
+      );
+      expect(sent, 1);
+    });
+
+    for (final action in ['关闭弹幕', '撤权', '释放媒体']) {
+      test('$action 会取消仍在等待响应的在线弹幕', () async {
+        var allowed = true;
+        final started = Completer<void>();
+        final stop = Completer<void>();
+        final response = Completer<http.Response>();
+        final gateway = open(
+          reply: (request) async {
+            if (request.url == _movie) return http.Response('video', 200);
+            started.complete();
+            return response.future;
+          },
+        );
+        final lease = await movie(gateway);
+        final pending = expectLater(
+          gateway.readSidecar(
+            lease,
+            _movie.resolve('comments.json'),
+            AnimeSidecarKind.danmaku,
+            authorized: () => allowed,
+            cancel: stop.future,
+          ),
+          sidecarError(AnimeGatewayError.cancelled),
+        );
+        await started.future.timeout(_deadline);
+        switch (action) {
+          case '关闭弹幕':
+            stop.complete();
+          case '撤权':
+            allowed = false;
+            gateway.cancelDeniedSidecars();
+          case '释放媒体':
+            await gateway.releaseLease(lease.leaseId).timeout(_deadline);
+        }
+        await pending.timeout(_deadline);
+        response.complete(http.Response('[]', 200));
+        if (action != '释放媒体') expect((await get(lease.url)).body, 'video');
+      });
+    }
 
     test('并发注册共享回环端口，令牌与独立租约均不泄露上游地址', () async {
       final gateway = open();

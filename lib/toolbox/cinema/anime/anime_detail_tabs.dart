@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -16,6 +17,7 @@ import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_character_sheet.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_related.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 
 enum _Section {
   summary('概览', CampusIcons.info),
@@ -101,7 +103,7 @@ class _AnimeDetailTabsState extends State<AnimeDetailTabs> {
         case _Section.cast:
           _cast = await port.fetchSubjectCharacters(id);
         case _Section.related:
-          _series = await port.fetchRelationGraph(id);
+          _series = await port.fetchRelationGraph(id, root: widget.subject);
         case _Section.staff:
           _staff = await port.fetchSubjectStaff(id);
       }
@@ -144,6 +146,41 @@ class _AnimeDetailTabsState extends State<AnimeDetailTabs> {
     child: CampusLoadError(message: '${_current.label}加载失败', onRetry: () => _load(_current, append: true)),
   );
 
+  Future<void> _discussion(AnimeDetailPort port, int episodeId) => showCampusSheet<void>(
+    context: context,
+    builder: (context) => AnimePosterScope(
+      detail: port,
+      child: CampusSheetPanel(
+        child: CustomScrollView(
+          slivers: [
+            SliverPadding(
+              padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+              sliver: SliverToBoxAdapter(
+                child: Row(
+                  children: [
+                    Expanded(child: Text('分集评论', style: Theme.of(context).textTheme.titleLarge)),
+                    IconButton(
+                      tooltip: '关闭',
+                      onPressed: () => Navigator.maybePop(context),
+                      icon: const CampusIcon(CampusIcons.close),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            SliverPadding(
+              padding: const EdgeInsets.all(CampusGap.large),
+              sliver: AnimeCommentsSliver(
+                action: 'episode_comments',
+                load: () => port.fetchEpisodeComments(episodeId),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+
   Widget _episode(AnimeEpisode item) {
     final label = switch (item.kind) {
       AnimeEpisodeKind.main => '正片',
@@ -151,12 +188,19 @@ class _AnimeDetailTabsState extends State<AnimeDetailTabs> {
       AnimeEpisodeKind.ova => 'OVA',
       AnimeEpisodeKind.movie => '剧场版',
       AnimeEpisodeKind.recap => '总集篇',
-      AnimeEpisodeKind.preview => '预告',
+      AnimeEpisodeKind.pv => '预告',
+      AnimeEpisodeKind.op => 'OP',
+      AnimeEpisodeKind.ed => 'ED',
+      AnimeEpisodeKind.mad => 'MAD',
       AnimeEpisodeKind.other => '其他',
     };
     final number = item.episodeNumber;
     final title = item.titleCn.isEmpty ? item.title : item.titleCn;
     final text = Theme.of(context).textTheme;
+    final meta = [
+      if (item.airDate case final date?) formatCampusDate(campusInstant(date)),
+      if (item.duration.isNotEmpty) item.duration,
+    ];
     return CampusSurface(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -165,6 +209,14 @@ class _AnimeDetailTabsState extends State<AnimeDetailTabs> {
           Text(number > 0 ? '$label ${number == number.truncate() ? number.truncate() : number}' : label,
               style: text.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant)),
           if (title.isNotEmpty) Text(title, style: text.titleMedium),
+          if (meta.isNotEmpty) DotSeparatedText(meta.join(' · '), style: text.bodyMedium),
+          if (item.summary.isNotEmpty) Text(item.summary, style: text.bodyMedium),
+          if (item.bangumiEpisodeId case final id? when id > 0)
+            TextButton.icon(
+              onPressed: () => _discussion(widget.port!, id),
+              icon: const CampusIcon(CampusIcons.messages, size: 16),
+              label: Text(item.commentCount > 0 ? '${item.commentCount} 条评论' : '分集评论'),
+            ),
         ],
       ),
     );

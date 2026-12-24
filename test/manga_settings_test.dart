@@ -170,7 +170,7 @@ void main() {
       await db.raw.setVersion(8);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 11);
+      expect(await db.raw.getVersion(), MangaDatabase.schemaVersion);
       expect(await db.raw.query('manga_pending_delete'), isEmpty);
       final fields = await db.raw.rawQuery("SELECT name,dflt_value FROM pragma_table_info('manga_update_pref')");
       for (final name in ['skip_unstarted', 'refresh_metadata']) {
@@ -396,7 +396,7 @@ void main() {
     expect((await workspace.moduleSettings()).toJson(), _settings.toJson());
     await workspace.close();
     await db.open();
-    expect(await db.raw.getVersion(), 11);
+    expect(await db.raw.getVersion(), MangaDatabase.schemaVersion);
     expect((await db.raw.rawQuery('PRAGMA integrity_check')).single.values.single, 'ok');
   });
 

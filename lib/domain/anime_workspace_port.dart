@@ -2,6 +2,7 @@ import 'package:superxd/domain/anime_danmaku_models.dart';
 import 'package:superxd/domain/anime_media_resolve.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_plugin_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart' show AnimePendingRule;
 import 'package:superxd/domain/share_card.dart';
 
 /// 仅访问轻量偏好。普通模式和动漫模式的数据库都不参与启动分流。
@@ -53,14 +54,37 @@ abstract interface class AnimeWorkspacePort {
 
   /// 传入 none 时移除追番，保留观看进度。
   Future<void> saveFollow(AnimeFollowRecord record);
+  Future<void> commitTrackingFollow(
+    AnimeFollowRecord record, {
+    required AnimeFollowRecord? expected,
+    required DateTime previewedAt,
+    required bool Function() sessionCurrent,
+  });
   Future<AnimeFollowRecord?> loadFollow(String subjectId);
+  Future<Map<String, AnimeFollowStatus>> loadFollowStatuses(Set<String> subjectIds);
+  /// null 代表全部，其余为五种追番状态，未出现的状态计为零。
+  Future<Map<AnimeFollowStatus?, int>> countFollowsByStatus();
+  Future<List<AnimeFollowRecord>> listWatchingForTimeline();
   Future<void> deleteFollow(String subjectId);
+  Future<void> renameLocalFollow(String subjectId, String title);
+  Future<List<String>> listCustomGroups();
+  Future<void> setFollowCustomGroup(String subjectId, String? group);
+
+  /// null 保留原值，空分组名移出分组。传入 none 时同批量取消追番。
+  Future<void> batchUpdateFollows(Iterable<String> subjectIds, {AnimeFollowStatus? status, String? customGroup});
+  Future<void> batchDeleteFollows(Iterable<String> subjectIds);
+  Future<void> renameCustomGroup(String group, String newGroup);
+  Future<void> deleteCustomGroup(String group);
   Future<List<AnimeFollowRecord>> listFollows([AnimeFollowQuery query = const AnimeFollowQuery()]);
 
   /// 每个番剧的每集只保留最后进度。无痕时不落库。
   Future<void> saveProgress(AnimeWatchProgress progress);
   Future<AnimeWatchProgress?> loadProgress(String subjectId, String episodeId);
+  /// 缺席表示无记录，有键且值为 null 表示用户已单独删除该集，不得拉回远端已看。
+  Future<Map<String, AnimeWatchProgress?>> loadTrackingProgress(String subjectId, Set<String> episodeIds);
   Future<List<AnimeWatchProgress>> listHistory({String keyword = '', int offset = 0, int limit = 50});
+  /// 按真实播放时间逐番取未完播分集或同一线路确认过的待看下一集。
+  Future<List<AnimeWatchProgress>> listContinueWatching(int limit);
   Future<void> deleteHistory(String subjectId, String episodeId);
   Future<void> clearHistory();
 
@@ -87,6 +111,8 @@ abstract interface class AnimeWorkspacePort {
   Future<void> saveInstalledRule(AnimeInstalledRule rule);
   Future<List<AnimeInstalledRule>> listInstalledRules();
   Future<void> deleteInstalledRule(String ruleId);
+  Future<List<AnimePendingRule>> listPendingRestoredRules({int offset = 0, int limit = 100});
+  Future<void> dismissPendingRestoredRule(AnimePendingRule rule);
 
   Future<AnimeWorkspaceStats> stats();
   Future<void> clearAll();

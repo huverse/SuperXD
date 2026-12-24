@@ -7,6 +7,7 @@ import 'package:synchronized/synchronized.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -20,7 +21,9 @@ import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
+import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
+import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_history_view.dart';
 import 'package:superxd/toolbox/manga/manga_import.dart';
 import 'package:superxd/toolbox/manga/manga_library_view.dart';
@@ -31,6 +34,7 @@ import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_settings_page.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/manga_updates_page.dart';
+import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 class MangaPage extends StatefulWidget {
@@ -38,8 +42,10 @@ class MangaPage extends StatefulWidget {
     super.key,
     required this.runtime,
     this.resumeReading = false,
+    this.target,
   });
   final bool resumeReading;
+  final MangaBookTarget? target;
 
   final ToolboxRuntime runtime;
 
@@ -84,6 +90,14 @@ class _MangaPageState extends State<MangaPage> {
   @override
   Widget build(BuildContext context) => MangaStableInsets(child: _content());
 
+  void _back() {
+    if (widget.target != null && Navigator.canPop(context)) {
+      Navigator.pop(context);
+    } else {
+      _leave(context);
+    }
+  }
+
   Widget _content() => FutureBuilder<MangaService>(
     future: _ready,
     builder: (context, snapshot) {
@@ -94,13 +108,39 @@ class _MangaPageState extends State<MangaPage> {
           key: ObjectKey(service),
           runtime: widget.runtime,
           service: service,
-          onLeave: () => _leave(context),
-          builder: (incognito) => _MangaHome(runtime: widget.runtime, service: service, incognito: incognito),
+          onLeave: _back,
+          builder: (incognito) {
+            final target = widget.target;
+            if (target == null) return _MangaHome(runtime: widget.runtime, service: service, incognito: incognito);
+            // 守卫核对密码与窗口保护后才查书。恢复可能复用编号，必须重新匹配。
+            final features = widget.runtime.features;
+            return StreamBuilder<void>(
+              stream: features?.changes,
+              builder: (context, _) {
+                if (!(features?.isOn(mangaFlag) ?? mangaFlag.fallback)) {
+                  return Scaffold(
+                    appBar: mangaAppBar(context, '漫画', onBack: _back, incognito: incognito),
+                    body: const Center(child: Text('漫画入口暂不可用')),
+                  );
+                }
+                return ListenableBuilder(
+                  listenable: service,
+                  builder: (context, _) => _MangaBookLookup(
+                    key: ValueKey((target.initialQuery, target.bangumiBookId, service.restoreRevision)),
+                    runtime: widget.runtime,
+                    service: service,
+                    target: target,
+                    onBack: _back,
+                  ),
+                );
+              },
+            );
+          },
           onEnter: widget.resumeReading ? () => unawaited(_resume(service)) : null,
         );
       }
       return Scaffold(
-        appBar: mangaAppBar(context, '漫画', onBack: () => _leave(context), incognito: false),
+        appBar: mangaAppBar(context, '漫画', onBack: _back, incognito: false),
         body: loaded && snapshot.hasError
             ? CampusLoadError(
                 message: '无法打开漫画库',
@@ -109,6 +149,61 @@ class _MangaPageState extends State<MangaPage> {
                 }),
               )
             : const CampusLoading(label: '正在打开漫画库'),
+      );
+    },
+  );
+}
+
+class _MangaBookLookup extends StatefulWidget {
+  const _MangaBookLookup({
+    super.key,
+    required this.runtime,
+    required this.service,
+    required this.target,
+    required this.onBack,
+  });
+
+  final ToolboxRuntime runtime;
+  final MangaService service;
+  final MangaBookTarget target;
+  final VoidCallback onBack;
+
+  @override
+  State<_MangaBookLookup> createState() => _MangaBookLookupState();
+}
+
+class _MangaBookLookupState extends State<_MangaBookLookup> {
+  late Future<int?> _match = _lookup();
+
+  Future<int?> _lookup() => readMangaData(() => widget.service.workspace.findLibraryManga(
+    widget.target.initialQuery,
+    bangumiBookId: widget.target.bangumiBookId,
+  ));
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<int?>(
+    future: _match,
+    builder: (context, snapshot) {
+      if (snapshot.connectionState == ConnectionState.done && !snapshot.hasError) {
+        final id = snapshot.data;
+        if (id != null) return MangaDetailPage(runtime: widget.runtime, service: widget.service, mangaId: id);
+        return MangaGlobalSearchPage(
+          runtime: widget.runtime,
+          service: widget.service,
+          initialQuery: widget.target.initialQuery,
+          searchOnOpen: false,
+        );
+      }
+      return Scaffold(
+        appBar: mangaAppBar(context, '漫画', onBack: widget.onBack, incognito: false),
+        body: snapshot.hasError
+            ? CampusLoadError(
+                message: '无法查询书架',
+                onRetry: () => setState(() {
+                  _match = _lookup();
+                }),
+              )
+            : const CampusLoading(label: '正在查询书架'),
       );
     },
   );

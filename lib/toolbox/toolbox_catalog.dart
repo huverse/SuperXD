@@ -7,6 +7,7 @@ import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_shared_list_page.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_shell_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_shell.dart';
 import 'package:superxd/toolbox/cinema/cinema_parse_section.dart';
 import 'package:superxd/toolbox/cinema/cinema_search_section.dart';
@@ -25,6 +26,7 @@ import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_shared_list_page.dart';
 import 'package:superxd/toolbox/short_video/short_video_page.dart';
 import 'package:superxd/toolbox/short_video/short_video_service.dart';
+import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
@@ -73,9 +75,14 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
     name: '电影院',
     icon: CampusIcons.cinema,
     builder: (context) => CinemaShell(runtime: runtime),
-    openShared: (card) => card is AnimeWatchListShare && (runtime.features?.isOn(animeFlag) ?? animeFlag.fallback)
-        ? AnimeSharedListPage(runtime: runtime, card: card)
-        : null,
+    openShared: (card) {
+      if (!(runtime.features?.isOn(animeFlag) ?? animeFlag.fallback)) return null;
+      return switch (card) {
+        AnimeWatchListShare() => AnimeSharedListPage(runtime: runtime, card: card),
+        AnimeSyncPlayShare() => AnimeShellPage(runtime: runtime, invitation: card),
+        _ => null,
+      };
+    },
     openService: (context) => CinemaService.open(
       context,
       feed: switch (runtime.cinemaRules) {
@@ -108,10 +115,10 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
     flag: mangaFlag,
     // 进入页面后再读自身路由。pageBuilder 的 context 仍属于上一级。
     builder: (_) => Builder(
-      builder: (context) => MangaPage(
-        runtime: runtime,
-        resumeReading: GoRouter.maybeOf(context) != null && GoRouterState.of(context).extra == 'nav.manga',
-      ),
+      builder: (context) {
+        final extra = GoRouter.maybeOf(context) == null ? null : GoRouterState.of(context).extra;
+        return MangaPage(runtime: runtime, resumeReading: extra == 'nav.manga', target: MangaBookTarget.fromExtra(extra));
+      },
     ),
     openShared: (card) => card is MangaReadingListShare ? MangaSharedListPage(runtime: runtime, card: card) : null,
     openService: (context) => MangaService.open(

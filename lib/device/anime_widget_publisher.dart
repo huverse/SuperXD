@@ -25,7 +25,7 @@ final class AnimeWidgetPublisher {
   }
 
   String _progress(AnimeWatchProgress row) {
-    if (row.completed) return '已看完';
+    if (row.playbackCompleted) return '已看完';
     if (row.durationMs <= 0) return '观看中';
     final percent =
         (row.positionMs.clamp(0, row.durationMs) / row.durationMs * 100)

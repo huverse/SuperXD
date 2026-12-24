@@ -83,7 +83,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> {
   }
 
   static String _progress(AnimeWatchProgress row) {
-    if (row.completed) return '已看完';
+    if (row.playbackCompleted) return '已看完';
     String time(int ms) => formatCinemaDuration(Duration(milliseconds: ms));
     final position = time(row.positionMs);
     return row.durationMs > 0 ? '$position / ${time(row.durationMs)}' : position;
@@ -95,13 +95,13 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> {
     final secondary = text.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant);
     final now = DateTime.now().toUtc();
     // 仅对可见记录比较前一集的校园日期，续页第一集与前页同日时无需重复标题。
-    String day(int index) => formatCampusDate(campusInstant(rows[index].updatedAt));
+    String day(int index) => formatCampusDate(campusInstant(rows[index].lastPlayedAt!));
     return SliverList.builder(
       itemCount: rows.length,
       itemBuilder: (_, index) {
         final row = rows[index];
         final first = index == 0 || day(index - 1) != day(index);
-        final play = CampusIcon(row.completed ? CampusIcons.restore : CampusIcons.resume);
+        final play = CampusIcon(row.playbackCompleted ? CampusIcons.restore : CampusIcons.resume);
         return Column(
           key: ValueKey((row.subjectId, row.episodeId)),
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -110,7 +110,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> {
               Padding(
                 padding: const EdgeInsets.all(CampusGap.small),
                 child: Text(
-                  formatCampusRelative(row.updatedAt.toUtc().toIso8601String(), now: now).split(' ').first,
+                  formatCampusRelative(row.lastPlayedAt!.toUtc().toIso8601String(), now: now).split(' ').first,
                   style: text.titleMedium,
                 ),
               ),
@@ -125,7 +125,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> {
                     subject: row.subject,
                     allowImages: service.ports.browse?.autoBrowseAllowed == true,
                     width: 64,
-                    progress: row.completed ? 1 : row.durationMs > 0 ? row.positionMs / row.durationMs : null,
+                    progress: row.playbackCompleted ? 1 : row.durationMs > 0 ? row.positionMs / row.durationMs : null,
                   ),
                   Expanded(
                     child: Column(
@@ -134,7 +134,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> {
                       children: [
                         Text(_title(row), maxLines: 2, overflow: TextOverflow.ellipsis, style: text.titleMedium),
                         Text(_episode(row), maxLines: 2, overflow: TextOverflow.ellipsis, style: secondary),
-                        DotSeparatedText('${formatCampusClock(row.updatedAt)} · ${_progress(row)}', style: secondary),
+                        DotSeparatedText('${formatCampusClock(row.lastPlayedAt!)} · ${_progress(row)}', style: secondary),
                       ],
                     ),
                   ),
@@ -142,7 +142,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       IconButton.filledTonal(
-                        tooltip: row.completed ? '重新播放' : '继续播放',
+                        tooltip: row.playbackCompleted ? '重新播放' : '继续播放',
                         onPressed: _busy ? null : () => _resume(row),
                         icon: _opening == (row.subjectId, row.episodeId)
                             ? CampusProgressRing(size: 28, child: play)

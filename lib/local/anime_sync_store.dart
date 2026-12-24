@@ -1,14 +1,25 @@
 part of 'package:superxd/local/anime_workspace.dart';
 
+AnimePendingRule _restoredRule(_Json data) => AnimePendingRule(
+  ruleId: data['ruleId'] as String,
+  kind: data['kind'] as String,
+  name: data['name'] as String,
+  version: data['version'] as String,
+  updatedAt: DateTime.parse(data['updatedAt'] as String),
+);
+
 /// 只在内存保存同步期间需要复核的本机版本，以及恢复时必须保留的设备字段。
 final class AnimeSyncState {
-  AnimeSyncState._(this._revision, this.snapshot, this.checkpoint, this._groups, this._playback);
+  AnimeSyncState._(this._revision, this.snapshot, this.checkpoint, this._groups, this._playback, this.skippedFollows);
 
   final Object _revision;
   final AnimeSyncSnapshot snapshot;
   final Map<String, Object?>? checkpoint;
   final Map<String, String> _groups;
   final Map<(String, String), AnimeWatchProgress> _playback;
+
+  /// 只保存待修复的本机编号，导出不携带这些追番，恢复不能静默丢掉原记录。
+  final Set<String> skippedFollows;
 }
 
 const _portableSettings = {
@@ -58,6 +69,7 @@ Future<AnimeSyncState> _readSyncState(Database db, Object revision, List<AnimePe
   final timestamps = _preferenceTimes(settings);
   final values = AnimeSettings.fromJson(settings).toJson();
   final groups = <String, String>{};
+  final skippedFollows = <String>{};
   final playback = <(String, String), AnimeWatchProgress>{};
   final collections = <AnimeSyncCollection>[];
   final local = <AnimeSyncLocalFollow>[];
@@ -66,15 +78,22 @@ Future<AnimeSyncState> _readSyncState(Database db, Object revision, List<AnimePe
   final danmaku = <AnimeSyncDanmaku>[];
   final shields = <String, AnimeSyncShield>{};
   final rules = <(String, String), AnimePendingRule>{};
+  final tombstones = <AnimeSyncTombstone>[];
 
   // 通过 rowid 游标分批读，禁止全库结果一次跨平台传递。
   var remaining = 100000;
-  Future<void> scan(String table, void Function(_Row) visit, {String join = '', String extra = ''}) async {
+  Future<void> scan(
+    String table,
+    void Function(_Row) visit, {
+    String join = '',
+    String columns = 'r.data',
+    String extra = '',
+  }) async {
     var cursor = 0;
     while (true) {
       final rows = await db.rawQuery(
         '''
-        SELECT r.rowid AS cursor, r.data $extra FROM $table r $join
+        SELECT r.rowid AS cursor, $columns $extra FROM $table r $join
         WHERE r.rowid>? ORDER BY r.rowid LIMIT 128''',
         [cursor],
       );
@@ -92,6 +111,10 @@ Future<AnimeSyncState> _readSyncState(Database db, Object revision, List<AnimePe
     (row) {
       final data = _decode(row['data']);
       final follow = AnimeFollowRecord.fromJson(data, subject: _subject(row));
+      if (!AnimeSyncLocalFollow.canExport(follow)) {
+        skippedFollows.add(follow.subjectId);
+        return;
+      }
       final id = follow.subject?.bangumiId;
       final status = AnimeSyncStatus.fromBangumiId(follow.status.bangumiId);
       if (follow.customGroup.isNotEmpty) groups[follow.subjectId] = follow.customGroup;
@@ -131,16 +154,22 @@ Future<AnimeSyncState> _readSyncState(Database db, Object revision, List<AnimePe
       final p = _progress(row);
       playback[(p.subjectId, p.episodeId)] = p;
       final episode = row['episode'] == null ? null : AnimeEpisode.fromJson(_decode(row['episode']));
+      // 两端季号冲突时保留播放轴归属，不把另一季的真实分集号写入快照。
+      final season = p.seasonId ?? episode?.seasonId;
       progress.add(
         AnimeSyncProgress(
           subjectId: p.subjectId,
           episodeId: p.episodeId,
-          bangumiEpisodeId: episode?.bangumiEpisodeId,
+          seasonId: season == AnimeSeason.legacyId ? null : season,
+          bangumiEpisodeId: season == episode?.seasonId ? episode?.bangumiEpisodeId : null,
           updatedAt: p.updatedAt,
+          lastPlayedAt: p.lastPlayedAt,
+          syncedAt: p.syncedAt,
           // 旧播放器末帧回调可能略过总长。未知片长时保留进度。
           positionMs: p.durationMs > 0 && p.positionMs > p.durationMs ? p.durationMs : p.positionMs,
           durationMs: p.durationMs,
           completed: p.completed,
+          playbackCompleted: p.playbackCompleted,
           cutDurationMs: p.cutDurationMs,
         ),
       );
@@ -180,18 +209,12 @@ Future<AnimeSyncState> _readSyncState(Database db, Object revision, List<AnimePe
   });
   await scan('anime_sync_pending', (row) {
     final data = _decode(row['data']);
-    final updatedAt = DateTime.parse(data['updatedAt'] as String);
     if (row['kind'] == 'shield') {
+      final updatedAt = DateTime.parse(data['updatedAt'] as String);
       final id = data['ruleId'] as String;
       shields[id] = AnimeSyncShield(ruleId: id, updatedAt: updatedAt, deleted: true);
     } else {
-      final rule = AnimePendingRule(
-        ruleId: data['ruleId'] as String,
-        kind: data['kind'] as String,
-        name: data['name'] as String,
-        version: data['version'] as String,
-        updatedAt: updatedAt,
-      );
+      final rule = _restoredRule(data);
       rules[(rule.kind, rule.ruleId)] = rule;
     }
   }, extra: ', r.kind');
@@ -218,7 +241,16 @@ Future<AnimeSyncState> _readSyncState(Database db, Object revision, List<AnimePe
   for (final rule in installed) {
     rules.putIfAbsent((rule.kind, rule.ruleId), () => rule);
   }
+  await scan(_deletions, (row) {
+    tombstones.add(AnimeSyncTombstone(
+      kind: row['kind'] as String,
+      subjectId: row['subject_id'] as String,
+      episodeId: row['episode_id'] as String,
+      updatedAt: DateTime.fromMicrosecondsSinceEpoch(row['updated_at'] as int, isUtc: true),
+    ));
+  }, columns: 'r.kind, r.subject_id, r.episode_id, r.updated_at');
   final snapshot = AnimeSyncSnapshot(
+    tombstones: tombstones,
     collections: collections,
     localFollows: local,
     progress: progress,
@@ -232,7 +264,7 @@ Future<AnimeSyncState> _readSyncState(Database db, Object revision, List<AnimePe
           AnimeSyncPreference(name: name, value: values[name]!, updatedAt: DateTime.parse(editedAt)),
     ],
   );
-  return AnimeSyncState._(revision, snapshot, checkpoint, groups, playback);
+  return AnimeSyncState._(revision, snapshot, checkpoint, groups, playback, Set.unmodifiable(skippedFollows));
 }
 
 Future<void> _restoreSnapshot(Transaction tx, AnimeSyncState previous, AnimeSyncSnapshot snapshot) async {
@@ -252,13 +284,30 @@ Future<void> _restoreSnapshot(Transaction tx, AnimeSyncState previous, AnimeSync
       },
     }),
   }, conflictAlgorithm: ConflictAlgorithm.replace);
+  if (previous.skippedFollows.isEmpty) {
+    await tx.delete('anime_follow');
+  } else {
+    // 仅替换上次参与预览的记录。旧记录数量可能超过 SQLite 的绑定参数上限。
+    final ids = [
+      for (final item in previous.snapshot.localFollows) item.subjectId,
+      for (final item in previous.snapshot.collections) 'bgm:${item.subjectId}',
+    ];
+    for (var start = 0; start < ids.length; start += 128) {
+      final part = ids.skip(start).take(128).toList();
+      await tx.delete(
+        'anime_follow',
+        where: 'subject_id IN (${List.filled(part.length, '?').join(',')})',
+        whereArgs: part,
+      );
+    }
+  }
   for (final table in [
-    'anime_follow',
     'anime_progress',
     'anime_segment',
     'anime_danmaku_map',
     'anime_shield_rule',
     'anime_sync_pending',
+    _deletions,
   ]) {
     await tx.delete(table);
   }
@@ -287,18 +336,12 @@ Future<void> _restoreSnapshot(Transaction tx, AnimeSyncState previous, AnimeSync
   }
 
   void follow(Batch batch, AnimeFollowRecord f, {bool? syncPrivate}) {
-    batch.insert('anime_follow', {
-      'subject_id': f.subjectId,
-      'status': f.status.name,
-      'updated_at': f.updatedAt.microsecondsSinceEpoch,
-      'search': _search([f.subjectId, ...f.tags, f.customGroup, f.comment]),
-      // 只供旧快照往返，不能用此标志改写追踪账号的可见性。
-      'data': jsonEncode({...f.toJson(), 'syncPrivate': ?syncPrivate}),
-    });
+    batch.insert('anime_follow', _followColumns(f, syncPrivate: syncPrivate));
   }
 
   await write(snapshot.localFollows, (batch, f) {
     final id = f.subjectId;
+    if (previous.skippedFollows.contains(id)) return;
     subject(batch, AnimeSubject(subjectId: id, title: f.title, updatedAt: f.updatedAt));
     follow(
       batch,
@@ -316,6 +359,7 @@ Future<void> _restoreSnapshot(Transaction tx, AnimeSyncState previous, AnimeSync
   final catalog = <int>{};
   await write(snapshot.collections, (batch, f) {
     final id = 'bgm:${f.subjectId}';
+    if (previous.skippedFollows.contains(id)) return;
     catalog.add(f.subjectId);
     follow(
       batch,
@@ -331,6 +375,28 @@ Future<void> _restoreSnapshot(Transaction tx, AnimeSyncState previous, AnimeSync
       syncPrivate: f.isPrivate,
     );
   });
+  // 旧库的 bgm 占位可能已有真实标题却没有 bangumiId。只补编号，否则下一次导出又退回手填分区。
+  final ids = catalog.toList();
+  for (var start = 0; start < ids.length; start += 128) {
+    final part = [for (final id in ids.skip(start).take(128)) 'bgm:$id'];
+    final rows = await tx.query(
+      'anime_subject',
+      columns: ['subject_id', 'data'],
+      where: 'subject_id IN (${List.filled(part.length, '?').join(',')})',
+      whereArgs: part,
+    );
+    final batch = tx.batch();
+    for (final row in rows) {
+      final key = row['subject_id'] as String;
+      final id = int.parse(key.substring(4));
+      catalog.remove(id);
+      final data = _decode(row['data']);
+      if (data['bangumiId'] != null) continue;
+      data['bangumiId'] = id;
+      batch.update('anime_subject', {'data': jsonEncode(data)}, where: 'subject_id=?', whereArgs: [key]);
+    }
+    if (batch.length > 0) await batch.commit(noResult: true);
+  }
   // 只看过而没追番的条目也要能重新打开详情。
   for (final row in snapshot.progress) {
     if (!row.subjectId.startsWith('bgm:')) continue;
@@ -370,6 +436,15 @@ Future<void> _restoreSnapshot(Transaction tx, AnimeSyncState previous, AnimeSync
   await write(snapshot.pendingRules, (batch, r) {
     batch.insert('anime_sync_pending', {'kind': r.kind, 'id': r.ruleId, 'data': jsonEncode(r)});
   });
+  await write(snapshot.tombstones, (batch, item) {
+    if (item.kind == AnimeSyncTombstone.follow && previous.skippedFollows.contains(item.subjectId)) return;
+    batch.insert(_deletions, {
+      'kind': item.kind,
+      'subject_id': item.subjectId,
+      'episode_id': item.episodeId,
+      'updated_at': item.updatedAt.microsecondsSinceEpoch,
+    });
+  });
   await tx.delete(
     'anime_subject',
     where: '''$_localWithoutOtherLinks
@@ -377,11 +452,56 @@ Future<void> _restoreSnapshot(Transaction tx, AnimeSyncState previous, AnimeSync
   );
 }
 
-Future<void> _restoreProgress(Transaction tx, AnimeSyncState previous, List<AnimeSyncProgress> progress) async {
+Future<void> _restoreProgress(
+  DatabaseExecutor tx,
+  AnimeSyncState previous,
+  List<AnimeSyncProgress> progress, {
+  bool validateOnly = false,
+}) async {
   final seen = <(String, int)>{};
   for (var start = 0; start < progress.length; start += 128) {
     final rows = progress.skip(start).take(128).toList();
     final episodes = await _readEpisodeBatch(tx, [for (final row in rows) (row.subjectId, row.episodeId)]);
+    // 已删历史仍可能留下下载依赖的分集。反向核对真实编号，避免同一集被绑定到不同播放键。
+    final mapped = rows.where((row) => row.bangumiEpisodeId != null).toList();
+    if (mapped.isNotEmpty) {
+      final conflicts = await tx.rawQuery(
+        '''WITH wanted(subject_id, episode_id, real_id) AS (VALUES ${List.filled(mapped.length, '(?,?,?)').join(',')})
+           SELECT 1 FROM wanted w JOIN anime_episode e
+             ON e.subject_id=w.subject_id AND e.bangumi_episode_id=w.real_id
+           WHERE e.episode_id<>w.episode_id LIMIT 1''',
+        [for (final row in mapped) ...[row.subjectId, row.episodeId, row.bangumiEpisodeId]],
+      );
+      if (conflicts.isNotEmpty) throw const FormatException('分集关联冲突');
+    }
+    for (final row in rows) {
+      final key = (row.subjectId, row.episodeId);
+      final cached = episodes[key];
+      final localSeason = cached?.seasonId ?? previous._playback[key]?.seasonId;
+      if (row.seasonId != null && localSeason != null && row.seasonId != localSeason) {
+        throw const FormatException('分集季归属冲突');
+      }
+      final realId = row.bangumiEpisodeId;
+      if (realId != null && (!seen.add((row.subjectId, realId)) ||
+          cached?.bangumiEpisodeId != null && cached!.bangumiEpisodeId != realId)) {
+        throw const FormatException('分集关联冲突');
+      }
+    }
+    if (validateOnly) continue;
+    // 旧快照没有季号，按本批番剧查一次明确的单季归属，多季条目不能按排序猜测。
+    final missing = {
+      for (final row in rows)
+        if (row.seasonId == null && !episodes.containsKey((row.subjectId, row.episodeId))) row.subjectId,
+    };
+    final soleSeasons = <String, String>{
+      if (missing.isNotEmpty)
+        for (final row in await tx.rawQuery(
+          '''SELECT subject_id, MIN(season_id) AS season_id FROM anime_season
+             WHERE subject_id IN (${List.filled(missing.length, '?').join(',')})
+             GROUP BY subject_id HAVING COUNT(*)=1''',
+          missing.toList(),
+        )) row['subject_id'] as String: row['season_id'] as String,
+    };
     final batch = tx.batch();
     for (final p in rows) {
       final key = (p.subjectId, p.episodeId);
@@ -396,50 +516,55 @@ Future<void> _restoreProgress(Transaction tx, AnimeSyncState previous, List<Anim
           AnimeEpisode(
             subjectId: p.subjectId,
             episodeId: p.episodeId,
-            seasonId: 's1',
+            seasonId: p.seasonId ?? prior?.seasonId ?? soleSeasons[p.subjectId] ?? AnimeSeason.legacyId,
             episodeNumber: prior?.episodeNumber ?? sequence,
             title: prior?.episodeTitle ?? '',
             kind: byNumber
                 ? AnimeEpisodeKind.values.firstWhere(
-                    (kind) => kind.name == parts[1],
+                    (kind) => kind.storageName == parts[1],
                     orElse: () => AnimeEpisodeKind.other,
                   )
                 : AnimeEpisodeKind.other,
             durationMs: p.durationMs,
           );
-      if (p.bangumiEpisodeId case final realId?) {
-        if (!seen.add((p.subjectId, realId)) ||
-            episode.bangumiEpisodeId != null && episode.bangumiEpisodeId != realId) {
-          throw const FormatException('分集关联冲突');
-        }
-        if (episode.bangumiEpisodeId == null) {
-          batch.insert('anime_episode', {
-            'subject_id': p.subjectId,
-            'episode_id': p.episodeId,
-            'season_id': episode.seasonId,
-            'sort_order': episode.sortOrder,
-            'data': jsonEncode({...episode.toJson(), 'bangumiEpisodeId': realId}),
-          }, conflictAlgorithm: ConflictAlgorithm.replace);
-        }
+      final realId = p.bangumiEpisodeId;
+      if (realId != null && episode.bangumiEpisodeId == null || cached == null && p.seasonId != null) {
+        batch.insert('anime_episode', {
+          'subject_id': p.subjectId,
+          'episode_id': p.episodeId,
+          'season_id': episode.seasonId,
+          'bangumi_episode_id': realId,
+          'sort_order': episode.sortOrder,
+          'data': jsonEncode({...episode.toJson(), 'bangumiEpisodeId': ?realId}),
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
       }
       final item = AnimeWatchProgress(
         subjectId: p.subjectId,
         episodeId: p.episodeId,
+        seasonId: episode.seasonId,
         sourceId: prior?.sourceId ?? '',
         roadKey: prior?.roadKey ?? '',
+        sourceDigest: prior?.sourceDigest,
+        nextEpisode: p.playbackCompleted ? prior?.nextEpisode : null,
         episodeNumber: prior?.episodeNumber ?? episode.episodeNumber,
         episodeTitle: prior?.episodeTitle ?? (episode.titleCn.isNotEmpty ? episode.titleCn : episode.title),
         positionMs: p.positionMs,
         durationMs: p.durationMs,
         completed: p.completed,
+        playbackCompleted: p.playbackCompleted,
         cutDurationMs: p.cutDurationMs,
         updatedAt: p.updatedAt,
+        lastPlayedAt: p.lastPlayedAt,
+        syncedAt: p.syncedAt,
       );
       batch.insert('anime_progress', {
         'subject_id': p.subjectId,
         'episode_id': p.episodeId,
         'updated_at': p.updatedAt.microsecondsSinceEpoch,
+        'last_played_at': item.lastPlayedAt?.microsecondsSinceEpoch,
+        'next_episode_id': item.nextEpisode?.episodeId,
         'completed': p.completed ? 1 : 0,
+        'playback_completed': p.playbackCompleted ? 1 : 0,
         'search': _search([p.subjectId, item.episodeTitle, item.episodeNumber.toString()]),
         'data': jsonEncode(item),
       });

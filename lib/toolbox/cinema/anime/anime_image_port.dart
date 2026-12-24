@@ -9,6 +9,8 @@ class AnimeImageMatch {
     this.from,
     this.to,
     this.image,
+    this.videoUrl,
+    this.anilistId,
   });
 
   final String title;
@@ -17,12 +19,14 @@ class AnimeImageMatch {
   final double? from;
   final double? to;
   final Uri? image;
+  final Uri? videoUrl;
+  final int? anilistId;
 
   bool get lowConfidence => similarity < .87;
 }
 
 abstract interface class AnimeImagePort {
   /// 工作区在上传前负责转正、脱敏与压缩，并在发送链接前检查公网 HTTPS。
-  Future<List<AnimeImageMatch>> searchByImageBytes(Uint8List bytes);
-  Future<List<AnimeImageMatch>> searchByImageUrl(String url);
+  Future<List<AnimeImageMatch>> searchByImageBytes(Uint8List bytes, {Future<void>? cancel});
+  Future<List<AnimeImageMatch>> searchByImageUrl(String url, {Future<void>? cancel});
 }

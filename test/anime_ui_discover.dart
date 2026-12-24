@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:superxd/domain/anime_catalog.dart' show AnimeGatewayError;
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
@@ -59,10 +60,34 @@ class _Local extends FakeAnimeWorkspace {
       [(await loadFollow(subject.subjectId))!];
 }
 
+class _ManyWatching extends _Local {
+  @override
+  Future<AnimeWorkspaceStats> stats() async => const AnimeWorkspaceStats(followCount: 9, watchingCount: 9);
+
+  @override
+  Future<List<AnimeFollowRecord>> listWatchingForTimeline() async => [
+    for (var i = 0; i < 8; i++)
+      AnimeFollowRecord(subjectId: 'local:${i + 2}', status: AnimeFollowStatus.watching, updatedAt: _monday),
+    (await loadFollow(subject.subjectId))!,
+  ];
+
+  @override
+  Future<List<AnimeFollowRecord>> listFollows([AnimeFollowQuery query = const AnimeFollowQuery()]) async =>
+      (await listWatchingForTimeline()).take(query.limit).toList();
+}
+
 class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
   @override
   bool autoBrowseAllowed = true;
   bool fail = false;
+  bool discoverCancelled = false;
+  bool calendarCancelled = false;
+  bool holdSeason = false;
+  bool partial = false;
+  bool? manualCalendar;
+  bool? refreshCalendar;
+  AnimeCatalogFailure? failure;
+  final heldSeason = Completer<AnimeCatalogCalendar<AnimeSubject>>();
   bool recent = false;
   bool completed = false;
   final pending = Completer<AnimeSubjectsPage>();
@@ -115,23 +140,54 @@ class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
   ];
 
   @override
-  Future<AnimeSubjectsPage> discover({String? tag, int offset = 0, bool refresh = false, bool ranked = false}) async {
+  Future<AnimeSubjectsPage> discover({
+    String? tag,
+    int offset = 0,
+    bool refresh = false,
+    bool ranked = false,
+    bool userInitiated = true,
+    AnimeCatalogSource? source,
+    Future<void>? cancel,
+  }) async {
     requests.add((tag, offset, refresh));
-    if (ranked) return (items: [_entry(6, '榜单第一')], hasMore: false, nextOffset: 1);
+    if (ranked) return AnimeSubjectsPage(items: [_entry(6, '榜单第一')], hasMore: false, nextOffset: 1);
     if (fail) throw StateError('合成故障');
-    if (tag == '日常') return pending.future;
-    if (tag != null) return (items: [_entry(5, '$tag 番剧')], hasMore: false, nextOffset: 1);
-    if (refresh) return (items: [_entry(4, '更新推荐')], hasMore: false, nextOffset: 1);
-    if (offset > 0) return (items: [_stars, _flower], hasMore: false, nextOffset: 21);
-    return (items: [_stars, _lake], hasMore: true, nextOffset: 18);
+    if (tag == '日常') {
+      unawaited(cancel?.then<void>((_) => discoverCancelled = true));
+      return pending.future;
+    }
+    if (tag != null) return AnimeSubjectsPage(items: [_entry(5, '$tag 番剧')], hasMore: false, nextOffset: 1);
+    if (refresh) return AnimeSubjectsPage(items: [_entry(4, '更新推荐')], hasMore: false, nextOffset: 1);
+    if (offset > 0) return AnimeSubjectsPage(items: [_stars, _flower], hasMore: false, nextOffset: 21);
+    return AnimeSubjectsPage(items: [_stars, _lake], hasMore: true, nextOffset: 18);
   }
 
   @override
-  Future<Map<int, List<AnimeSubject>>> calendar({int? year, int? quarter, bool refresh = false}) async {
+  Future<AnimeCatalogCalendar<AnimeSubject>> calendar({
+    int? year,
+    int? quarter,
+    bool refresh = false,
+    bool userInitiated = true,
+    Future<void>? cancel,
+  }) async {
     calendars.add((year, quarter));
+    manualCalendar = userInitiated;
+    refreshCalendar = refresh;
+    if (failure case final error?) throw error;
+    if (year != null && holdSeason) {
+      unawaited(cancel?.then<void>((_) => calendarCancelled = true));
+      return heldSeason.future;
+    }
     if (fail) throw StateError('合成故障');
-    if (year != null) return {1: [_entry(6, '季度番剧')]};
-    return {1: [_flower, _stars, _lake], 7: [_entry(7, '周末番剧')]};
+    if (year != null) {
+      return AnimeCatalogCalendar(
+        {1: [_entry(6, '季度番剧')]},
+        source: AnimeCatalogSource.api,
+        partial: partial,
+        failure: partial ? const AnimeCatalogFailure(AnimeGatewayError.timeout) : null,
+      );
+    }
+    return AnimeCatalogCalendar({1: [_flower, _stars, _lake], 7: [_entry(7, '周末番剧')]}, source: AnimeCatalogSource.next);
   }
 }
 
@@ -268,7 +324,7 @@ void discoverTests() {
     });
   });
 
-  testWidgets('同步已看分集无时长时显示满格，读屏提示重播并从头播放', (tester) async {
+  testWidgets('本机已看分集无时长时显示满格，读屏提示重播并从头播放', (tester) async {
     await _withBrowse(tester, recent: true, completed: true, (workspace, service) async {
       expect(tester.widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator)).value, 1.0);
       expect(find.bySemanticsLabel('重新播放，花开，山海相逢'), findsOneWidget);
@@ -316,7 +372,8 @@ void discoverTests() {
       await tester.pump();
       await tester.tap(find.text('原创'));
       await tester.pumpAndSettle();
-      workspace.pending.complete((items: [_stars], hasMore: false, nextOffset: 1));
+      expect(workspace.discoverCancelled, isTrue);
+      workspace.pending.complete(AnimeSubjectsPage(items: [_stars], hasMore: false, nextOffset: 1));
       await tester.pumpAndSettle();
       expect(find.text('原创 番剧'), findsOneWidget);
       expect(find.text('星轨'), findsNothing);
@@ -366,6 +423,47 @@ void discoverTests() {
       await tester.pumpWidget(const SizedBox.shrink());
       await service.close();
     }
+  });
+
+  testWidgets('时间表本机降级展示排在推荐摘要第八条以后的在看', (tester) async {
+    final workspace = _ManyWatching();
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.dispose);
+    expect(await service.load(), isTrue);
+    expect(service.watching, hasLength(8));
+    expect(service.watching.any((row) => row.subjectId == workspace.subject.subjectId), isFalse);
+    await animePump(tester, Scaffold(body: AnimeTimelineView(service: service, now: _monday, onShowWatching: () {})));
+    expect(find.text('衣橱历险记'), findsOneWidget);
+    expect(find.bySemanticsLabel('星期一，放送 1 部，有在看'), findsOneWidget);
+  });
+
+  testWidgets('隐藏栏目不自动加载，离开动漫模式取消在途请求，重新激活后加载', (tester) async {
+    final workspace = _Browse();
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.dispose);
+    final active = ValueNotifier(false);
+    addTearDown(active.dispose);
+    await animePump(tester, Scaffold(
+      body: ValueListenableBuilder(
+        valueListenable: active,
+        builder: (_, value, _) => AnimeDiscoverView(service: service, active: value, onShowWatching: () {}),
+      ),
+    ));
+    expect(workspace.requests, isEmpty);
+    active.value = true;
+    await tester.pumpAndSettle();
+    expect(workspace.requests, hasLength(1));
+    await tester.tap(find.text('日常'));
+    await tester.pump();
+    active.value = false;
+    await tester.pumpAndSettle();
+    expect(workspace.discoverCancelled, isTrue);
+    active.value = true;
+    await tester.pump();
+    workspace.pending.complete(AnimeSubjectsPage(items: [_stars], hasMore: false, nextOffset: 1));
+    await tester.pumpAndSettle();
+    expect(workspace.requests, hasLength(3));
+    expect(find.text('星轨'), findsOneWidget);
   });
 
   testWidgets('按校园日进入周一，显示放送数量和在看标记，换日不重取', (tester) async {
@@ -425,6 +523,46 @@ void discoverTests() {
       await _tap(tester, find.text('本周'));
       expect(workspace.calendars.last, (null, null));
       expect(find.text('季度番剧'), findsNothing);
+    });
+  });
+
+  testWidgets('时间表切回本周时取消旧季度，并拒收迟到结果', (tester) async {
+    await _withBrowse(tester, timeline: true, (workspace, service) async {
+      expect(workspace.manualCalendar, isFalse);
+      workspace.holdSeason = true;
+      await _tap(tester, find.byTooltip('选择季度'));
+      await tester.tap(find.text('1 月'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(workspace.manualCalendar, isTrue);
+      await tester.tap(find.text('本周'));
+      await tester.pumpAndSettle();
+      expect(workspace.calendarCancelled, isTrue);
+      workspace.heldSeason.complete(AnimeCatalogCalendar({1: [_entry(9, '过期季度')]}, source: AnimeCatalogSource.api));
+      await tester.pumpAndSettle();
+      expect(find.text('过期季度'), findsNothing);
+      expect(find.text('花开'), findsOneWidget);
+    });
+  });
+
+  testWidgets('时间表保留部分季度，分类提示重试，重试绕过旧缓存', (tester) async {
+    await _withBrowse(tester, timeline: true, (workspace, service) async {
+      workspace.partial = true;
+      await _tap(tester, find.byTooltip('选择季度'));
+      await _tap(tester, find.text('1 月'));
+      expect(find.text('季度番剧'), findsOneWidget);
+      expect(find.text('连接 Bangumi 超时'), findsOneWidget);
+      workspace.failure = const AnimeCatalogFailure(AnimeGatewayError.rateLimited, retryAfter: Duration(seconds: 8));
+      await _tap(tester, find.text('重新加载放送'));
+      expect(workspace.refreshCalendar, isTrue);
+      expect(find.text('请求过于频繁，请在 8 秒后重试'), findsOneWidget);
+      expect(find.text('季度番剧'), findsOneWidget);
+      workspace.partial = false;
+      workspace.failure = null;
+      await _tap(tester, find.text('重新加载放送'));
+      expect(workspace.refreshCalendar, isTrue);
+      expect(find.text('重新加载放送'), findsNothing);
+      expect(find.text('季度番剧'), findsOneWidget);
     });
   });
 

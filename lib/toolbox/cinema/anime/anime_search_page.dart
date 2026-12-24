@@ -19,6 +19,7 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 
@@ -28,12 +29,14 @@ class AnimeSearchPage extends StatefulWidget {
     required this.service,
     required this.onOpen,
     this.initialQuery = '',
+    this.literalTitle = false,
     this.literalTag,
   });
 
   final AnimeService service;
   final void Function(BuildContext, AnimeSubject) onOpen;
   final String initialQuery;
+  final bool literalTitle;
 
   /// 含空格、逗号或指令片段的标签需要按字面检索，不能拆成多个条件。
   final String? literalTag;
@@ -49,7 +52,10 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
   AnimeService get _service => widget.service;
   List<AnimeSubject> _subjects = const [];
   List<String> _history = const [];
-  int _request = 0;
+  Completer<void>? _pending;
+  // 将来自详情和邀请的字面值与手写表达式分开，筛选往返时不重新解释值内的指令。
+  late String? _literal = widget.literalTitle ? widget.initialQuery.trim() : widget.literalTag;
+  String get _prefix => widget.literalTitle ? '$_literal' : 'tag:$_literal';
   int _historyVersion = 0;
   int? _next;
   bool _appending = false;
@@ -71,8 +77,14 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
     if (!_service.settings.incognito) unawaited(_readHistory());
   }
 
+  void _cancel() {
+    _pending?.complete();
+    _pending = null;
+  }
+
   @override
   void dispose() {
+    _cancel();
     _field.dispose();
     _scroll.dispose();
     _focus.dispose();
@@ -80,10 +92,12 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
   }
 
   void _changed() {
-    if (_query.isEmpty || _field.text.trim() == _query) return;
+    final raw = _field.text.trim();
+    if (_literal != null && raw != _prefix && !raw.startsWith('$_prefix ')) _literal = null;
+    if (_query.isEmpty || raw == _query) return;
     if (_scroll.hasClients) _scroll.jumpTo(0);
     setState(() {
-      _request++;
+      _cancel();
       _query = '';
       _loading = false;
       _error = null;
@@ -97,7 +111,7 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
     try {
       final items = await _service.workspace.listSearchHistory();
       if (mounted && version == _historyVersion) {
-        setState(() => _history = items.take(10).map((e) => e.keyword).toList());
+        setState(() => _history = items.map((e) => e.keyword).toList());
       }
     } catch (error, stack) {
       _log('history', error, stack);
@@ -118,32 +132,65 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
 
   Future<void> _manage(BuildContext anchor) async {
     final clear = await showCampusMenu<bool>(anchor, items: const [
+      CampusMenuItem(value: false, label: '删除单条记录', icon: CampusIcons.history, destructive: true),
       CampusMenuItem(value: true, label: '清空搜索历史', icon: CampusIcons.delete, destructive: true),
     ]);
-    if (!mounted || clear != true) return;
+    if (!mounted || clear == null) return;
+    final keyword = clear ? null : await showCampusSheet<String>(
+      context: context,
+      builder: (context) => CampusSheetPanel(
+        child: ListView.builder(
+          shrinkWrap: true,
+          itemCount: _history.length,
+          itemBuilder: (context, index) {
+            final word = _history[index];
+            return ListTile(
+              title: Text(word, maxLines: 2, overflow: TextOverflow.ellipsis),
+              trailing: IconButton(
+                tooltip: '删除这条搜索记录',
+                onPressed: () => Navigator.of(context).pop(word),
+                icon: const CampusIcon(CampusIcons.delete),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    if (!mounted || !clear && keyword == null) return;
     final confirmed = await showCampusConfirm(
       context,
-      title: '清空搜索历史？',
-      message: '本机的全部动漫搜索记录将被删除。',
-      action: '清空',
+      title: clear ? '清空搜索历史？' : '删除这条搜索记录？',
+      message: clear ? '本机的全部动漫搜索记录将被删除。' : '将删除「$keyword」。',
+      action: clear ? '清空' : '删除',
       destructive: true,
     );
     if (!mounted || !confirmed) return;
     setState(() => _clearing = true);
-    final cleared = await _service.clearSearchHistory();
+    final cleared = keyword == null ? await _service.clearSearchHistory() : await _service.deleteSearchHistory(keyword);
     if (!mounted) return;
     setState(() {
       _clearing = false;
       if (cleared) {
         _historyVersion++;
-        _history = const [];
+        _history = clear ? const [] : _history.where((word) => word != keyword).toList();
       }
     });
-    showCampusToast(context, cleared ? '已清空搜索历史' : '清空搜索历史失败');
+    showCampusToast(context, cleared ? (clear ? '已清空搜索历史' : '已删除搜索记录') : '删除搜索记录失败');
   }
 
   void _log(String action, Object error, StackTrace stack) {
     campusLog('[AnimeSearch] action=$action errorType=${error.runtimeType}\n$stack');
+  }
+
+  String _expression(String raw) => _literal == null ? raw : raw.substring(_prefix.length).trim();
+
+  AnimeBangumiSearchQuery? _structured(String expression) {
+    final value = _literal;
+    if (value == null) return null;
+    final query = AnimeBangumiSearchQuery.parse(expression);
+    return widget.literalTitle
+        ? query.withKeyword(query.keyword.isEmpty ? value : '$value ${query.keyword}')
+        : query.withAdditionalTags([value]);
   }
 
   Future<void> _submit({bool more = false}) async {
@@ -152,7 +199,7 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
     if (_loading || _clearing || raw.isEmpty || start == null) return;
     _focus.unfocus();
     if (!more && _scroll.hasClients) _scroll.jumpTo(0);
-    final ticket = ++_request;
+    final pending = _pending = Completer<void>();
     final generation = _service.dataGeneration;
     setState(() {
       _loading = true;
@@ -163,26 +210,37 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
     try {
       final browse = _service.ports.browse;
       if (raw.length > 4096) throw const FormatException();
-      final tag = raw == widget.initialQuery.trim() ? widget.literalTag : null;
+      final tag = widget.literalTitle ? null : _literal;
+      final expression = _expression(raw);
       final page = switch (browse) {
         null => await _service.searchLocal(raw, offset: start),
-        _ when tag != null => await browse.discover(tag: tag, offset: start),
-        _ => await browse.searchSubjects(raw, offset: start),
+        _ when tag != null && expression.isEmpty =>
+          await browse.discover(tag: tag, offset: start, cancel: pending.future),
+        _ => await browse.searchSubjects(
+          raw,
+          offset: start,
+          structured: _structured(expression),
+          cancel: pending.future,
+        ),
       };
-      if (!mounted || ticket != _request) return;
+      if (!mounted || pending.isCompleted) return;
       final previous = more ? _subjects : const <AnimeSubject>[];
       final seen = previous.map((s) => s.subjectId).toSet();
       _subjects = [...previous, ...page.items.where((s) => seen.add(s.subjectId))];
       // 偏移量沿用上游原始条数，星期过滤和跨页去重后可能整页为空。
       _next = page.hasMore && page.nextOffset > start ? page.nextOffset : null;
-      if (!more && tag == null) await _remember(raw, generation);
+      if (!more && _literal == null) await _remember(raw, generation);
     } on FormatException {
-      if (ticket == _request) _error = '请检查检索条件和区间格式';
+      if (!pending.isCompleted) _error = '请检查检索条件和区间格式';
     } catch (error, stack) {
+      if (pending.isCompleted) return;
       _log('search', error, stack);
-      if (ticket == _request) _error = '搜索失败，请稍后重试';
+      _error = error is AnimeCatalogFailure ? error.message : '搜索失败，请稍后重试';
     } finally {
-      if (mounted && ticket == _request) setState(() => _loading = false);
+      if (mounted && !pending.isCompleted) {
+        _pending = null;
+        setState(() => _loading = false);
+      }
     }
   }
 
@@ -193,12 +251,13 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
       showCampusToast(context, '检索条件过长，请精简后重试');
       return;
     }
-    final raw = await showCampusSheet<String>(
+    final result = await showCampusSheet<_FilterResult>(
       context: context,
-      builder: (_) => _SearchFilters(initial: rawInput),
+      builder: (_) => _SearchFilters(initial: _expression(rawInput), literal: _literal),
     );
-    if (!mounted || raw == null) return;
-    _field.text = raw;
+    if (!mounted || result == null) return;
+    _literal = result.literal;
+    _field.text = [if (_literal != null) _prefix, if (result.raw.isNotEmpty) result.raw].join(' ');
     await _submit();
   }
 
@@ -231,7 +290,7 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
             spacing: CampusGap.small,
             runSpacing: CampusGap.tight,
             children: [
-              for (final raw in _history)
+              for (final raw in _history.take(10))
                 FilledButton.icon(
                   onPressed: _clearing ? null : () {
                     _field.text = raw;
@@ -275,9 +334,15 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
   }
 
   @override
-  Widget build(BuildContext context) => AnimePosterScope(
-    detail: _service.ports.detail,
-    child: Builder(builder: _content),
+  Widget build(BuildContext context) => PopScope<void>(
+    onPopInvokedWithResult: (popped, _) {
+      // 退出动画期间页面仍挂载，迟到的搜索结果不能再写历史。
+      if (popped) _cancel();
+    },
+    child: AnimePosterScope(
+      detail: _service.ports.detail,
+      child: Builder(builder: _content),
+    ),
   );
 
   Widget _content(BuildContext context) => Scaffold(
@@ -368,10 +433,13 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
   );
 }
 
+typedef _FilterResult = ({String raw, String? literal});
+
 /// 表单只映射可直接编辑的检索条件。手写的复合表达式原样交给搜索端口解析。
 class _SearchFilters extends StatefulWidget {
-  const _SearchFilters({required this.initial});
+  const _SearchFilters({required this.initial, this.literal});
   final String initial;
+  final String? literal;
 
   @override
   State<_SearchFilters> createState() => _SearchFiltersState();
@@ -388,6 +456,7 @@ class _SearchFiltersState extends State<_SearchFilters> {
     for (final key in ['keyword', 'id', 'tag', 'season', 'date', 'rank', 'score'])
       key: TextEditingController(),
   };
+  late String? _literal = widget.literal;
   final _weekdays = <int>{};
   String _sort = '';
   final _now = campusNow();
@@ -438,6 +507,7 @@ class _SearchFiltersState extends State<_SearchFilters> {
   void _reset() {
     setState(() {
       _sort = '';
+      _literal = null;
       _weekdays.clear();
       for (final item in _fields.entries) {
         if (item.key != 'keyword') item.value.clear();
@@ -461,7 +531,7 @@ class _SearchFiltersState extends State<_SearchFilters> {
     }
     if (_sort.isNotEmpty) words.add('sort:$_sort');
     if (_weekdays.isNotEmpty) words.add('weekday:${(_weekdays.toList()..sort()).join(',')}');
-    Navigator.of(context).pop(words.join(' '));
+    Navigator.of(context).pop((raw: words.join(' '), literal: _literal));
   }
 
   Widget _input(String key, String label, String hint) => Padding(
@@ -563,6 +633,13 @@ class _SearchFiltersState extends State<_SearchFilters> {
                     ],
                   ),
                   _input('keyword', '关键词', '番名或检索表达式'),
+                  if (_literal case final tag?)
+                    CampusGlassChip(
+                      label: tag,
+                      leading: const CampusIcon(CampusIcons.tag, size: 16),
+                      selected: true,
+                      onSelected: (_) => setState(() => _literal = null),
+                    ),
                   _input('tag', '标签', '多个标签用逗号分隔'),
                   _input('season', '季度', '${_now.year}Q1'),
                   _input('score', '评分区间', '7.5..10'),

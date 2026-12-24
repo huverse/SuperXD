@@ -26,7 +26,7 @@ enum _Source { embedded, external, off }
 
 /// 每路媒体一份，首帧前接管内核的字幕流。只保留最后一次成功导入的外挂轨。
 class AnimeSubtitleController extends ChangeNotifier {
-  AnimeSubtitleController({required this.clock, required this.engine}) {
+  AnimeSubtitleController({required this.clock, required this.engine, this.sidecar}) {
     if (engine.capabilities.subtitleText) {
       _source = _Source.embedded;
       _subscription = engine.takeSubtitleText().listen((text) {
@@ -44,6 +44,9 @@ class AnimeSubtitleController extends ChangeNotifier {
 
   final AnimeMediaClock clock;
   final CinemaEngine engine;
+  final AnimePlayerSidecar? Function()? sidecar;
+  AnimePlayerSidecar? _loadedSidecar;
+  Completer<void>? _reading;
   final _avoid = ValueNotifier(0.0);
   StreamSubscription<String>? _subscription;
   AnimeSubtitleTrack? _external;
@@ -66,9 +69,13 @@ class AnimeSubtitleController extends ChangeNotifier {
     _stroke = old._stroke;
     _bottom = old._bottom;
     _offsetMs = old.offsetMs;
-    _external = old._external;
-    if (old._track case final track?) {
-      await _useExternal(track, ++_revision);
+    // 手动导入可以随同集交接，扩展外挂只能跟随原媒体租约。
+    if (old._loadedSidecar == null || identical(old._loadedSidecar, sidecar?.call())) {
+      _external = old._external;
+      _loadedSidecar = old._loadedSidecar;
+    }
+    if (_external case final track? when old._track != null) {
+      await _useExternal(track, ++_revision, origin: _loadedSidecar);
     } else if (old._disabled) {
       await selectEmbedded(null);
     } else if (_offsetMs != 0) {
@@ -78,33 +85,60 @@ class AnimeSubtitleController extends ChangeNotifier {
     }
   }
 
+  void _cancelReading() {
+    _reading?.complete();
+    _reading = null;
+  }
+
+  Future<void> loadSidecar({bool automatic = false}) async {
+    final read = sidecar?.call();
+    if (_disposed || read == null || _reading != null || automatic && (_disabled || hasExternalTrack)) return;
+    final revision = ++_revision;
+    final stop = _reading = Completer<void>();
+    notifyListeners();
+    try {
+      final bytes = await read(stop.future, automatic: automatic);
+      if (bytes != null) await _decode(bytes, revision, origin: read);
+    } catch (_) {
+      if (!_disposed && revision == _revision) rethrow;
+    } finally {
+      if (_reading == stop) {
+        _reading = null;
+        if (!_disposed) notifyListeners();
+      }
+    }
+  }
+
   Future<void> loadFile(String path) async {
+    _cancelReading();
     final revision = ++_revision;
     final bytes = await readAnimeSidecar(path, AnimeSubtitleParser.maxBytes);
     await _decode(bytes, revision);
   }
 
   Future<void> _import() async {
+    _cancelReading();
     final revision = ++_revision;
     final bytes = await pickAnimeSidecar(AnimeSubtitleParser.maxBytes);
     if (bytes != null) await _decode(bytes, revision);
   }
 
-  Future<void> _decode(Uint8List bytes, int revision) async {
+  Future<void> _decode(Uint8List bytes, int revision, {AnimePlayerSidecar? origin}) async {
     if (_disposed || revision != _revision) return;
     final track = bytes.length < 64 * 1024 ? _parse(bytes) : await compute(_parse, bytes);
-    await _useExternal(track, revision);
+    await _useExternal(track, revision, origin: origin);
   }
 
   @visibleForTesting
   Future<void> loadText(String text) async => _useExternal(AnimeSubtitleParser.parse(text), ++_revision);
 
-  Future<void> _useExternal(AnimeSubtitleTrack track, int revision) async {
+  Future<void> _useExternal(AnimeSubtitleTrack track, int revision, {AnimePlayerSidecar? origin}) async {
     if (_disposed || revision != _revision) return;
     if (track.cues.isEmpty) throw const FormatException('没有有效字幕');
     if (engine.capabilities.subtitleTracks) await engine.selectSubtitleTrack(null);
     if (_disposed || revision != _revision) return;
     _external = track..offsetMs = _offsetMs;
+    _loadedSidecar = origin;
     _source = _Source.external;
     _disabled = false;
     _embedded = '';
@@ -114,6 +148,7 @@ class AnimeSubtitleController extends ChangeNotifier {
 
   Future<void> selectEmbedded(String? id) async {
     if (_disposed) return;
+    _cancelReading();
     final revision = ++_revision;
     if (id != null && engine.capabilities.subtitleText) {
       await engine.setSubtitleDelay(Duration(milliseconds: _offsetMs));
@@ -168,6 +203,7 @@ class AnimeSubtitleController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _cancelReading();
     unawaited(_subscription?.cancel().catchError((Object error, StackTrace stack) => _log('cancel', error, stack)));
     _avoid.dispose();
     super.dispose();
@@ -335,7 +371,12 @@ class _SubtitleSheetState extends State<_SubtitleSheet> {
   @override
   void initState() {
     super.initState();
+    _controller.addListener(_changed);
     if (_controller.engine.capabilities.subtitleTracks) unawaited(_enumerate());
+  }
+
+  void _changed() {
+    if (mounted) setState(() {});
   }
 
   Future<void> _enumerate() async {
@@ -357,6 +398,7 @@ class _SubtitleSheetState extends State<_SubtitleSheet> {
 
   @override
   void dispose() {
+    _controller.removeListener(_changed);
     _offset.dispose();
     super.dispose();
   }
@@ -429,7 +471,15 @@ class _SubtitleSheetState extends State<_SubtitleSheet> {
                 option(track.label, CampusIcons.video, c._selected == track.id, () => c.selectEmbedded(track.id)),
               if (c._external case final external?)
                 option('外挂 ${external.format == AnimeSubtitleFormat.webVtt ? 'VTT' : external.format.name.toUpperCase()}', CampusIcons.terms, c._track != null,
-                  () => c._useExternal(external, ++c._revision)),
+                  () => c._useExternal(external, ++c._revision, origin: c._loadedSidecar)),
+              if (c.sidecar?.call() != null && c._loadedSidecar == null)
+                OutlinedButton(
+                  onPressed: busy || c._reading != null ? null : () => _run(() => c.loadSidecar()),
+                  child: CampusBusyContent(
+                    busy: c._reading != null, label: '片源字幕', busyLabel: '正在读取',
+                    icon: const CampusIcon(CampusIcons.download),
+                  ),
+                ),
               OutlinedButton(
                 onPressed: busy ? null : () => _run(c._import, importing: true),
                 child: CampusBusyContent(

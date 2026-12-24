@@ -8,6 +8,7 @@ import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/app_anime_binding.dart';
+import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
@@ -140,12 +141,140 @@ void main() {
     expect((auto(), user()), (false, false));
   });
 
+  test('详情保留放送、标签、别名与大小图，只回填本机仍引用的占位条目', () async {
+    const medium = 'https://example.org/m.jpg';
+    const large = 'https://example.org/l.jpg';
+    reply = (_) => {
+      ..._subject,
+      'air_time': '7:05',
+      'images': {'medium': medium, 'large': large},
+      'tags': [
+        {'name': '校园', 'count': 42},
+      ],
+      'metaTags': ['TV'],
+      'infobox': [
+        {'key': '别名', 'value': ['星轨']},
+      ],
+    };
+    final item = await catalog.fetchSubjectDetail(42);
+    final workspace = catalog.workspace;
+    expect(await workspace.loadSubject(item.subjectId), isNull);
+    await workspace.saveFollow(AnimeFollowRecord(
+      subjectId: item.subjectId,
+      subject: AnimeSubject(
+        subjectId: item.subjectId, bangumiId: 42, title: item.subjectId, updatedAt: DateTime.utc(1970),
+      ),
+      status: AnimeFollowStatus.watching,
+      updatedAt: DateTime.utc(2026),
+    ));
+    await catalog.fetchSubjectDetail(42);
+    final saved = (await workspace.loadFollow(item.subjectId))!.subject!;
+    expect((saved.displayTitle, saved.airTime), ('云端之星', '07:05'));
+    expect(saved.tagCounts, {'校园': 42});
+    expect(saved.metaTags, ['TV']);
+    expect(saved.aliases, ['星轨']);
+    expect((saved.coverMediumUrl, saved.coverLargeUrl), (medium, large));
+    final tile = AnimePosterImage.cover(saved);
+    final hero = AnimePosterImage.cover(saved, large: true);
+    expect((tile.url, tile.fallbackUrl), (medium, large));
+    expect((hero.url, hero.fallbackUrl), (large, medium));
+    final legacy = saved.toJson()..removeWhere((k, _) =>
+        const {'airTime', 'coverMediumUrl', 'coverLargeUrl', 'tagCounts', 'metaTags'}.contains(k));
+    final old = AnimeSubject.fromJson(legacy);
+    expect(old.airTime, isNull);
+    expect(old.tagCounts, isEmpty);
+    expect(old.metaTags, isEmpty);
+    expect(AnimePosterImage.cover(old).url, large);
+  });
+
+  test('单集原始资料、章节类型和分集评论通过真实 ID 接到详情并可持久化', () async {
+    reply = (uri) => switch (uri.path) {
+      '/v0/episodes' => {
+        'data': [
+          {
+            'id': 201,
+            'type': 2,
+            'ep': 1,
+            'airdate': '2026-02-01',
+            'duration': '00:01:30',
+            'desc': '片头简介',
+            'comment': 9,
+          },
+          {'id': 202, 'type': 3, 'ep': 1},
+          {'id': 203, 'type': 4, 'ep': 1},
+          {'id': 204, 'type': 5, 'ep': 1},
+          {'id': 205, 'type': 1, 'name': '剧场版'},
+          {'id': 206, 'type': 1, 'name': '总集篇'},
+        ],
+      },
+      '/p1/episodes/201/comments' => [
+        {'content': '评论甲', 'replies': [{'content': '评论乙'}]},
+      ],
+      _ => throw StateError('未预期的请求'),
+    };
+    final detail = bindAnimeGatewayUi(catalog.workspace).detail!;
+    final page = await detail.fetchSubjectEpisodes(42);
+    expect(page.items.map((e) => e.kind), [
+      AnimeEpisodeKind.op, AnimeEpisodeKind.ed, AnimeEpisodeKind.pv, AnimeEpisodeKind.mad,
+      AnimeEpisodeKind.movie, AnimeEpisodeKind.recap,
+    ]);
+    final workspace = catalog.workspace;
+    await workspace.upsertEpisode(page.items.first);
+    final row = (await workspace.listEpisodes('bgm:42')).single;
+    expect(row.kind, AnimeEpisodeKind.op);
+    expect(row.airDate, campusMoment('2026-02-01', 0));
+    expect((row.duration, row.summary, row.commentCount), ('00:01:30', '片头简介', 9));
+    final comments = await detail.fetchEpisodeComments(row.bangumiEpisodeId!);
+    expect(comments.single.replies.single.content, '评论乙');
+    final all = await catalog.catalogEpisodes(42);
+    expect(all.take(4).map((e) => e.episodeId), ['bgmep:201', 'bgmep:202', 'ep:preview:1', 'bgmep:204']);
+    final legacy = all[2].toJson()..removeWhere((k, _) =>
+        const {'airDate', 'duration', 'summary', 'commentCount'}.contains(k));
+    expect(legacy['kind'], 'preview');
+    expect(AnimeEpisode.fromJson(legacy).kind, AnimeEpisodeKind.pv);
+  });
+
+  test('图搜只转交安全预览地址和独立 AniList 编号，取消不发送请求', () async {
+    final images = bindAnimeGatewayUi(catalog.workspace).images!;
+    const source = 'https://poster.example.test/query';
+    const video = 'https://poster.example.test/video';
+    reply = (_) => {
+      'result': [
+        {'similarity': .98, 'anilist': 19, 'video': video},
+        {'similarity': .97, 'anilist': 20, 'video': 'https://127.0.0.1/no'},
+      ],
+    };
+    await expectLater(
+      images.searchByImageUrl(source, cancel: Future<void>.value()),
+      throwsA(isA<AnimeGatewayException>().having((e) => e.code, '分类', AnimeGatewayError.cancelled)),
+    );
+    expect(requests, isEmpty);
+    final matches = await images.searchByImageUrl(source);
+    expect((matches.first.videoUrl, matches.first.anilistId), (Uri.parse(video), 19));
+    expect((matches.last.videoUrl, matches.last.anilistId), (null, 20));
+  });
+
+  test('详情已有本篇时不依赖 p1 再请求，错番身份拒收', () async {
+    reply = (_) => [
+      {'id': 77, 'type': 1, 'relation': '原作', 'name': '合成原作'},
+    ];
+    final root = AnimeSubject(subjectId: 'bgm:42', bangumiId: 42, title: '本篇甲', updatedAt: DateTime.utc(2026));
+    final graph = await catalog.fetchRelationGraph(42, root: root);
+    expect(graph.watchOrder.single, same(root));
+    expect(graph.books.single.bangumiId, 77);
+    await expectLater(catalog.fetchRelationGraph(99, root: root), throwsA(isA<AnimeGatewayException>()));
+    expect(requests.single.url.path, '/v0/subjects/42/subjects');
+  });
+
   test('关联图补本篇，书籍仅按明确类型分类，合并岗位与声优，评论转换 UTC', () async {
     reply = (uri) => switch (uri.path) {
       '/p1/subjects/42' => _subject,
       '/v0/subjects/42/subjects' => [
         {'id': 41, 'relation': '前传', 'name': '序曲'},
         {'id': 43, 'relation': '续集', 'name': '终章'},
+        {'id': 44, 'relation': '番外篇', 'name': '番外甲'},
+        {'id': 45, 'relation': '剧场版', 'name': '电影甲'},
+        {'id': 46, 'relation': '不同演绎', 'name': '平行篇'},
         {
           'id': 70,
           'type': 1,
@@ -190,6 +319,13 @@ void main() {
     };
     final graph = await catalog.fetchRelationGraph(42);
     expect(graph.watchOrder.map((item) => item.subjectId), ['bgm:41', 'bgm:42', 'bgm:43']);
+    expect(graph.prequels.single.bangumiId, 41);
+    expect(graph.sequels.single.bangumiId, 43);
+    expect(graph.successors[42], {43});
+    expect(graph.sideStories.single.bangumiId, 44);
+    expect(graph.moviesOva.single.bangumiId, 45);
+    expect(graph.otherAnime.single.bangumiId, 46);
+    expect(graph.books.map((b) => b.bangumiId), [70, 71, 72]);
     expect(graph.books.map((b) => b.kind), [AnimeBookKind.manga, AnimeBookKind.novel, AnimeBookKind.unknown]);
     expect((await catalog.fetchSubjectStaff(42)).single.positions, ['导演', '脚本']);
     expect((await catalog.fetchSubjectCharacters(42)).single.actors.single.name, '声优甲');

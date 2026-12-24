@@ -4,8 +4,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/domain/anime_kazumi_rule.dart' as rule;
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
+import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_discover_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_downloads_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_history_view.dart';
@@ -63,16 +65,110 @@ class _Local extends FakeAnimeWorkspace implements AnimeGatewayPort {
   Future<void> clearAll() async => records.clear();
 }
 
-class _Catalogue extends Fake implements AnimeBrowsePort {
-  @override
-  bool get autoBrowseAllowed => true;
+class _Network extends ChangeNotifier implements NetworkPolicy {
+  bool local = true;
 
   @override
-  Future<AnimeSubjectsPage> discover({String? tag, int offset = 0, bool refresh = false, bool ranked = false}) async =>
-      (items: [_sea], hasMore: false, nextOffset: 1);
+  bool allows(NetworkService service) => !local || service != NetworkService.animeAuto;
+
+  void online() {
+    local = false;
+    notifyListeners();
+  }
+}
+
+class _Catalogue extends Fake implements AnimeBrowsePort {
+  _Catalogue([this.policy = const OnlineNetworkPolicy()]);
+  final NetworkPolicy policy;
+  final offsets = <int>[];
+
+  @override
+  bool get autoBrowseAllowed => policy.allows(NetworkService.animeAuto);
+
+  @override
+  Future<AnimeSubjectsPage> discover({
+    String? tag,
+    int offset = 0,
+    bool refresh = false,
+    bool ranked = false,
+    bool userInitiated = true,
+    AnimeCatalogSource? source,
+    Future<void>? cancel,
+  }) async {
+    offsets.add(offset);
+    return AnimeSubjectsPage(items: [_sea], hasMore: offset == 0, nextOffset: offset + 1);
+  }
 }
 
 void shellTests() {
+  testWidgets('跨日续播后按播放顺序重排历史，保留已加载的多页和下一页边界', (tester) async {
+    final local = _Local();
+    AnimeWatchProgress row(int id, DateTime time) => AnimeWatchProgress(
+      subject: _sky, subjectId: _sky.subjectId, episodeId: 'ep:main:$id', updatedAt: time,
+    );
+    local.records
+      ..clear()
+      ..addAll([for (var i = 1; i <= 81; i++) row(i, _today.subtract(Duration(days: i)))]);
+    final service = AnimeService(
+      workspace: local,
+      onOpenPlayer: (request) async {
+        local.records.removeWhere((entry) => entry.episodeId == request.episodeId);
+        local.records.insert(0, row(57, _today));
+      },
+    );
+    try {
+      expect(await service.load(), isTrue);
+      expect(await service.loadMoreHistory(), isTrue);
+      expect(service.history, hasLength(80));
+      await animePump(tester, const Scaffold());
+      await service.resume(tester.element(find.byType(Scaffold)), service.history[56]);
+      expect(service.history.first.episodeId, 'ep:main:57');
+      expect(service.history.first.lastPlayedAt, _today);
+      expect(service.history, hasLength(80));
+      expect(service.hasMoreHistory, isTrue);
+      expect(await service.loadMoreHistory(), isTrue);
+      expect(service.history.map((item) => item.episodeId).toSet(), hasLength(81));
+      expect(service.hasMoreHistory, isFalse);
+    } finally {
+      await service.close();
+    }
+  });
+
+  testWidgets('恢复联网后活动栏自动读取，隐藏栏切换镜像后从头加载', (tester) async {
+    final policy = _Network();
+    addTearDown(policy.dispose);
+    final catalog = _Catalogue(policy);
+    final local = _Local()..records.clear();
+    await animePump(tester, AnimeShellPage(
+      runtime: ToolboxRuntime(catalog: (_) => [], network: policy, openAnimeGatewayWorkspace: () async => local),
+      onSwitchToNormal: () {},
+      bindUi: (_) => AnimeUiPorts(browse: catalog),
+    ));
+    expect(catalog.offsets, isEmpty);
+    policy.online();
+    await tester.pumpAndSettle();
+    expect(catalog.offsets, [0]);
+    await tester.tap(find.text('加载更多'));
+    await tester.pumpAndSettle();
+    expect(catalog.offsets, [0, 1]);
+    final service = tester.widget<AnimeDiscoverView>(find.byType(AnimeDiscoverView)).service;
+    final bar = find.byType(CampusNavigationBar);
+    await tester.tap(find.descendant(of: bar, matching: find.text('历史')));
+    await tester.pumpAndSettle();
+    await service.updateSettings((current) => current.copyWith(
+      bangumiHostMode: AnimeBangumiHostMode.apiFirst,
+      bangumiMirror: 'https://mirror.example.org',
+    ));
+    await tester.pumpAndSettle();
+    expect(catalog.offsets, [0, 1]);
+    await tester.tap(find.descendant(of: bar, matching: find.text('推荐')));
+    await tester.pumpAndSettle();
+    expect(catalog.offsets, [0, 1, 0]);
+    await service.updateSettings((current) => current.copyWith(bangumiMirror: 'https://second.example.org'));
+    await tester.pumpAndSettle();
+    expect(catalog.offsets, [0, 1, 0, 0]);
+  });
+
   testWidgets('五栏共享一次引擎绑定，续播正确保留番外身份和进度，退出后归还句柄', (tester) async {
     final local = _Local();
     final calls = <AnimePlayLaunchRequest>[];

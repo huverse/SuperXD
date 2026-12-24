@@ -284,6 +284,18 @@ void registerControlsTests() {
       expect(engine.actions, ['下一集']);
     });
 
+    testWidgets('切换来源立即取消旧倒数，面板快速返回也不会自动开下一集', (tester) async {
+      final engine = await _mount(tester);
+      engine.completed.add(true);
+      await tester.pump();
+      expect(find.text('8 秒后播放下一集'), findsOneWidget);
+      await tester.tap(find.byTooltip('换源'));
+      await tester.pump();
+      expect(find.textContaining('秒后播放下一集'), findsNothing);
+      await tester.pump(const Duration(seconds: 9));
+      expect(engine.actions, ['换源']);
+    });
+
     testWidgets('切到后台取消连播，返回后不恢复旧倒数', (tester) async {
       final engine = await _mount(tester);
       engine.completed.add(true);

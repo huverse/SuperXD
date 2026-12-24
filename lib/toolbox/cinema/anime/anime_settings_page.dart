@@ -14,6 +14,7 @@ import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_symbols.dart';
+import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
@@ -106,9 +107,16 @@ class AnimeSettingsPage extends StatelessWidget {
     ]),
     const SizedBox(height: CampusGap.section),
     _group(context, '弹幕来源', [
-      _defaultToggle(AnimeDefault.danDan, '弹弹play', CampusIcons.messages),
-      _defaultChoice(AnimeDefault.chConvert, '简繁转换', CampusIcons.swapDevice,
-          [0, 1, 2], (v) => switch (v) { 1 => '转简体', 2 => '转繁体', _ => '原文' }),
+      if (service.danDanConfigured) ...[
+        _defaultToggle(AnimeDefault.danDan, '弹弹play', CampusIcons.messages),
+        _defaultChoice(AnimeDefault.chConvert, '简繁转换', CampusIcons.swapDevice,
+            [0, 1, 2], (v) => switch (v) { 1 => '转简体', 2 => '转繁体', _ => '原文' }),
+      ] else
+        ListTile(
+          leading: _icon(context, CampusIcons.messages),
+          title: const BalancedText('弹弹play 未配置'),
+          subtitle: const Text('可导入本地弹幕'),
+        ),
       _defaultToggle(AnimeDefault.bilibili, '哔哩哔哩', CampusIcons.video),
       _defaultToggle(AnimeDefault.gamer, '巴哈姆特', CampusIcons.cinema),
       _defaultToggle(AnimeDefault.local, '本地导入', CampusIcons.folder),
@@ -258,6 +266,25 @@ class AnimeSettingsPage extends StatelessWidget {
       const SizedBox(height: CampusGap.section),
     ],
     _appearance(context),
+    if (_defaults != null) ...[
+      const SizedBox(height: CampusGap.section),
+      _group(context, 'Bangumi 目录', [
+        _Choice<AnimeBangumiHostMode>(
+          service: service,
+          label: '访问方式',
+          icon: CampusIcons.web,
+          read: (s) => s.bangumiHostMode,
+          values: AnimeBangumiHostMode.values,
+          format: (mode) => switch (mode) {
+            AnimeBangumiHostMode.auto => '自动',
+            AnimeBangumiHostMode.official => '仅官方',
+            AnimeBangumiHostMode.apiFirst => 'API 优先',
+          },
+          save: (value) => service.updateSettings((s) => s.copyWith(bangumiHostMode: value)),
+        ),
+        _MirrorPreference(service: service),
+      ]),
+    ],
   ], dataMenu: true);
 
   Widget _page(BuildContext context, String title, List<Widget> groups, {bool dataMenu = false}) => Scaffold(
@@ -285,6 +312,75 @@ class AnimeSettingsPage extends StatelessWidget {
       ),
     ),
   );
+}
+
+class _MirrorPreference extends _Preference<String> {
+  _MirrorPreference({required super.service}) : super(
+    label: '公共目录镜像',
+    icon: CampusIcons.web,
+    read: (s) => s.bangumiMirror,
+    save: (value) => service.updateSettings((s) => s.copyWith(bangumiMirror: value)),
+  );
+
+  @override
+  Widget control(BuildContext context, Widget leading, String selected, ValueChanged<String>? onChanged, GlobalKey anchor) {
+    final official = service.settings.bangumiHostMode == AnimeBangumiHostMode.official;
+    return ListTile(
+      leading: leading,
+      title: Text(label),
+      subtitle: Text(official ? '仅官方模式下停用' : selected.isEmpty ? '未设置' : selected),
+      trailing: const CampusIcon(CampusIcons.next, size: 20),
+      onTap: official || onChanged == null ? null : () async {
+        final generation = service.dataGeneration;
+        final field = GlobalKey<FormFieldState<String>>();
+        String? normalize(String? raw) => service.ports.defaults?.normalizeBangumiMirror(raw ?? '');
+        final result = await showCampusDialog<String>(
+          context: context,
+          builder: (dialog) {
+            void submit() {
+              if (ModalRoute.isCurrentOf(dialog) != true || !field.currentState!.validate()) return;
+              Navigator.pop(dialog, normalize(field.currentState!.value));
+            }
+            return CampusGlassDialog(
+              title: Text(label),
+              scrollable: true,
+              content: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: campusFieldGap(dialog),
+                children: [
+                  const Text('镜像可收到搜索词、筛选条件和日历请求。账号授权只发给官方。'),
+                  TextFormField(
+                    key: field,
+                    initialValue: selected,
+                    keyboardType: TextInputType.url,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    maxLength: 512,
+                    decoration: const InputDecoration(labelText: 'HTTPS 地址，留空停用', errorMaxLines: 2),
+                    onFieldSubmitted: (_) => submit(),
+                    validator: (input) => normalize(input) == null ? '仅填写公网 HTTPS 域名及可选端口' : null,
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton.icon(
+                  onPressed: () => Navigator.pop(dialog),
+                  icon: const CampusIcon(CampusIcons.close),
+                  label: const Text('取消'),
+                ),
+                FilledButton.icon(
+                  onPressed: submit,
+                  icon: const CampusIcon(CampusIcons.check),
+                  label: const Text('保存'),
+                ),
+              ],
+            );
+          },
+        );
+        if (context.mounted && result != null && generation == service.dataGeneration) onChanged(result);
+      },
+    );
+  }
 }
 
 class _MaintenanceGroup extends StatefulWidget {
@@ -447,6 +543,15 @@ class AnimeQuotaControl extends StatelessWidget {
   );
 }
 
+String animeStorageSize(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  final (shift, unit) = bytes >= 1 << 30 ? (30, 'GiB') : bytes >= 1 << 20 ? (20, 'MiB') : (10, 'KiB');
+  final number = (bytes / (1 << shift)).toStringAsFixed(1).replaceFirst(RegExp(r'\.0$'), '');
+  return '$number $unit';
+}
+
+enum _DataAction { covers, all }
+
 class AnimeDataMenu extends StatefulWidget {
   const AnimeDataMenu({super.key, required this.service, this.navigation = false});
   final AnimeService service;
@@ -459,15 +564,50 @@ class AnimeDataMenu extends StatefulWidget {
 class _AnimeDataMenuState extends State<AnimeDataMenu> {
   bool _clearing = false;
 
+  Future<void> _clearCovers() async {
+    final service = widget.service;
+    setState(() => _clearing = true);
+    final int bytes;
+    try {
+      bytes = await service.coverCacheBytes();
+    } catch (error, stack) {
+      campusLog('[Anime] action=cover_cache_bytes errorType=${error.runtimeType}\n$stack');
+      if (mounted) showCampusToast(context, '封面缓存统计失败，请重试');
+      return;
+    } finally {
+      if (mounted) setState(() => _clearing = false);
+    }
+    if (!mounted || service.busy) return;
+    if (bytes == 0) {
+      showCampusToast(context, '暂无封面缓存');
+      return;
+    }
+    final confirmed = await showCampusConfirm(
+      context,
+      title: '清除封面缓存？',
+      message: '动漫封面占用 ${animeStorageSize(bytes)}。已下载的剧集和普通影院海报会保留。',
+      action: '清除',
+      destructive: true,
+    );
+    if (!confirmed || !mounted || service.busy) return;
+    setState(() => _clearing = true);
+    final ok = await service.clearCoverCache();
+    if (!mounted) return;
+    setState(() => _clearing = false);
+    showCampusToast(context, ok ? '已清除封面缓存' : '封面缓存清除失败，请重试');
+  }
+
   Future<void> _manage(BuildContext anchor) async {
     final service = widget.service;
-    final clear = await showCampusMenu<bool>(
+    final action = await showCampusMenu<_DataAction>(
       anchor,
       items: const [
-        CampusMenuItem(value: true, label: '清除动漫数据', icon: CampusIcons.delete, destructive: true),
+        CampusMenuItem(value: _DataAction.covers, label: '清除封面缓存', icon: CampusIcons.images),
+        CampusMenuItem(value: _DataAction.all, label: '清除动漫数据', icon: CampusIcons.delete, destructive: true),
       ],
     );
-    if (clear != true || !mounted || service.busy) return;
+    if (action == null || !mounted || service.busy) return;
+    if (action == _DataAction.covers) return _clearCovers();
     final proceed = await showCampusConfirm(
       context,
       title: '清除动漫数据？',
@@ -494,10 +634,10 @@ class _AnimeDataMenuState extends State<AnimeDataMenu> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.service,
     builder: (anchor, _) => widget.navigation
-        ? CampusMenuButton(label: '数据管理', busy: _clearing, onOpen: widget.service.busy ? null : _manage)
+        ? CampusMenuButton(label: '数据管理', busy: _clearing, onOpen: _clearing || widget.service.busy ? null : _manage)
         : IconButton(
             tooltip: '数据管理',
-            onPressed: widget.service.busy ? null : () => _manage(anchor),
+            onPressed: _clearing || widget.service.busy ? null : () => _manage(anchor),
             icon: _icon(context, CampusIcons.manage, saving: _clearing),
           ),
   );

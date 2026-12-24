@@ -9,14 +9,19 @@
 - anime_workspace.dart 的在看分页随追番写入、导入、恢复或清空失效。番单导入在事务内去重并校验实际保留的无编号番名，见 anime_webdav_binding_test.dart。
 - anime_maintenance_store.dart 在锁内准备临时文件并确认投递状态，明确未发送时保留原水位和检查时间，见 anime_maintenance_test.dart。
 - anime_offline_store.dart 在读锁内捕获成品代次，删除、重发和清空前先撤销租约并等传输结束。导出锁定分集至原生回执，见 anime_export_test.dart。
+- anime_tombstones.dart 在删除事务内记录追番、分集或清空历史时间，按 AnimeSyncTombstone.limit 保留最近单删，不保存原文。见 anime_tombstones_local_test.dart。
+- anime_database.dart 升级分批回填自定义分组、分集编号与实际播放时间。anime_workspace.dart 负责追番状态批查、分组与批量修改、在看时间表和续播，见 anime_storage_cases.dart、anime_follow_groups_test.dart。
+- anime_episode_bangumi 用条目和真实分集编号定位季。无明确映射沿用 AnimeSeason.legacyId，跨季冲突见 anime_season_identity_test.dart。
+- 片源检索别名仅存本机。旧离线任务保留原键，明确认领才按摘要迁移，见 anime_download_identity_test.dart。
 - anime_database.dart 管独立的 toolbox/anime/anime.db。鸿蒙物理库在 RDB 同名子目录，跳过日志与同步策略设置。索引按追番分组、最近使用和季集顺序排列。
 - anime_workspace.dart 的 openAnimeWorkspace 接受应用支持目录，同一设备各入口共享连接与清理锁。按番、季、集、剪辑、源与线路保留各自最新记录，清除时回收全部动漫数据，iOS 保留带备份排除标记的空目录。
 - 离线任务恢复时 loadDownloadMetadata 只按队列中的番与集分批查元数据，同一番剧只读一份简介。
 - anime_sync_store.dart 按行游标分批建快照。commitSyncState 在同一事务核对本机版本、恢复数据并替换 anime_sync_state 的唯一基线。
+- anime_sync_store.dart 保留不适合跨设备传输的旧追番，导出和恢复预览报告跳过数量。快照同步关联分集、播放时间和删除标记。
 - anime_sync_pending 按类型和编号保留待确认规则及屏蔽词删除标记。导入上限见 AnimeSyncSnapshot，本机删除标记不含原词，保留上限见 deleteShieldRule。
 - 进度按番与集原位更新，追番和历史在分页前检索排序。搜索词保留最近 searchHistoryLimit 条，无痕时不写搜索与观看历史。见 anime_foundation_test.dart。
 - 取消追番、单删或清空历史时，同事务回收本次失去最后一个关联的手填番剧。仍有追番、进度、季集、校准、源绑定或弹幕映射的保留。
-- 动漫缓存只统计 cache 目录且不跟随符号链接。anime_offline_store.dart 按剧集、来源与线路管理 downloads。重启只读成品标签并核算占用，播放前由 readable 校验文件摘要。成品、暂存和在途预扣共用 quotaBytes，按集或整番清除。
+- 动漫缓存只统计 cache 目录且不跟随符号链接。anime_offline_store.dart 按剧集、来源、条目摘要与线路管理 downloads。附属文件单独验收和补齐。重启只读成品标签并核算占用，播放前由 readable 校验文件摘要。成品、暂存和在途预扣共用 quotaBytes，按集或整番清除。
 - anime_plugin_package.dart 预检扩展归档、清单、静态图标与网络权限，声明式规则和脚本互斥。anime_public_suffixes.dart 提供离线公共后缀表，来源与许可见文件头。
 - anime_plugin_store.dart 保留一份仓库索引和最多 animePluginInstallLimit 个扩展。每个扩展只留当前、上版和待确认包，回滚保留已核对的最高版本。
 - anime_tracker_vault.dart 在 superxd_anime_tracker 管 Bangumi 授权、换票待办和待核对写入。锁内匹配并消费系统回调，凭据提交前复核授权。自动回写绑定本次授权，换票保留，重新登录或换号默认关闭。
@@ -66,6 +71,7 @@
 - openChapter 仅排队查询位置与建立会话。每次开章重新枚举，重扫、恢复或关库会取消枚举。最近三章以弱引用复用会话页清单，最后一个阅读租约释放后才能清理章节。
 - 单页导出按探测格式暂存 JPEG、PNG 或 WebP。iOS 保存 WebP 要转 JPEG，巨图在暂存前拒绝。
 - 工作区启动与关闭时收回导入暂存及专属缓存。开库时 SQLite 报损坏则读写报错，仍允许用户在百宝箱确认清除。远端队列对账失败保留本地书架和清除能力，见 manga_database_test.dart 与 manga_download_queue_test.dart。
+- manga_database.dart 的 findLibraryManga 以 Bangumi 追踪编号优先，再匹配无冲突的同名书架条目。manga_track_media 兼容新旧远端编号。
 - manga_database.dart 管 manga.db。source 存图源，manga 按源与地址识别，chapter 按书与地址识别。category 的默认分类由触发器保护，manga_category 保存用户分类。指定分类和入架在同一事务完成。setChapters 分片提交已读和书签，每批只重算受影响的书。
 - manga_app_pref.settings 用 JSON 保存一份设备级漫画设置，含默认关闭的自动切线，旧记录缺读图上限时用默认档。升级按列补齐 manga_update_pref 的 skip_unstarted 和 refresh_metadata。删除分类同步清理入架、更新和自动下载规则中的引用。
 - manga_database.dart 分批重建检索字段与书架摘要。unreadDownloads 按选书顺序与队列容量取可下载的未读章。manga_workspace.dart 统计目录占用和清理孤立封面时不跟随符号链接，读图缓存清理交给 manga_offline_store.dart 跳过在读租约。

@@ -9,24 +9,32 @@
 - anime_offline_lease.dart 通过媒体网关提供本机分片和鸿蒙投屏 MP4 的限时访问。租约绑定首次核验的成品代次，带密钥的离线清单不交给外部应用。见 anime_offline_lease_test.dart。
 - anime_gateway_workspace.dart 的 openAnimeGatewayWorkspace 按设备目录共享服务与下载队列，最后一个入口关闭时释放。clearAll 停止旧服务后清动漫库、离线文件和独立凭据，再次访问可重建。见 anime_integration_wiring_test.dart。
 - 多入口按设备串行读改写偏好，存储成功后更新离线配额与调度并发。联调可用 createClient 独立回放各上游传输。
+- 启动离线对账不阻塞目录。写入和配额检查等待本代对账，关闭和清空等待收尾，重启不自动联网。
 - 打开与本机读写不触网。工作区逐次核对 NetworkPolicy，自动任务加查 animeAuto。仅本机保留用户主动的公网 HTTPS 浏览、下载与弹幕。见 anime_foundation_test.dart。
 - anime_gateway_http.dart 为浏览、图搜与弹幕封装公网请求、取消、超时和错误分类。AnimeTtlCache 同时限制时效、条数和总权重。
-- anime_bangumi_client.dart 管发现、搜索和条目，作品和分集按上游原始页长翻页，主动刷新绕过缓存。anime_bangumi_query.dart 合并查询条件。
+- anime_bangumi_client.dart 管发现、搜索和条目，作品和分集按上游原始页长翻页，主动刷新绕过缓存。anime_bangumi_query.dart 兼容导出领域查询条件。
+- 公共趋势和日历遇网络或 HTTP 故障可切换接口。镜像只接收公开搜索与日历，不带令牌。季度查询同享整轮预算，错误隔离和取消见 anime_catalog_gateway_test.dart。
 - anime_bangumi_graph.dart 排列前传与续集，anime_bangumi_people.dart 解析人物、吐槽与分集。
-- anime_trace_moe_client.dart 仅上传校正方向并脱敏的 JPEG 或用户选择的公网图片链接。anime_dandan_client.dart 管弹弹play 选集与弹幕缓存。构建时缺 SUPERXD_DANDAN_APPID 或 SUPERXD_DANDAN_SECRET 即停用该来源。
+- anime_trace_moe_client.dart 支持单次取消解码与传输，仅上传校正方向并脱敏的 JPEG 或用户选择的公网图片链接。anime_dandan_client.dart 管弹弹play 选集与弹幕缓存。构建时缺 SUPERXD_DANDAN_APPID 或 SUPERXD_DANDAN_SECRET 即停用该来源。
 - anime_media_resolve_guard.dart 在调用原生桥和交付候选前核对 animeWebResolve，清除时取消在途会话。
 - anime_media_gateway.dart 按授权代次签发回环租约，逐跳复核来源与签名清单权限。扩展变更时旧租约失效。anime_media_playlist.dart 按原顺序重写 HLS 引用。
+- anime_media_gateway.dart 的 readSidecar 只接受当前租约，逐跳核对来源、时限与字节数，撤权中断在途请求。见 anime_gateway_media.dart。
 - anime_extension_service.dart 管 Kazumi 规则与签名扩展，官方验签经组合根注入，第三方仓库固定公钥。安装、启用和扩权分别确认，写入前在仓库锁内复核目标。
 - 签名仓库身份、目录和一笔待登记记录原子落盘，持锁登记 SQLite 列表。中断后查询或操作前先对账，见 anime_extensions_binding_test.dart。
+- 移除仓库时清理候选并撤权，保留已装包及其签名指纹与防回退水位至卸载。排序和置顶随安装数量受限。
 - anime_extension_search.dart 在搜索、选集与解析时复查来源授权，草稿测试独立于已安装规则。
 - anime_script_arbiter.dart 按计算步骤借用 QuickJS，教务优先，等待网络或 DOM 查询前归还。anime_source_router.dart 管并发搜索、失败冷却和线路体检，与脚本共用 AnimeRequestWindow。
 - 测速保留手动锁定。未签名规则只探测授权搜索站点的根路径，不携带查询词和自定义请求头。
 - anime_download_queue.dart 管 HLS、MP4、弹幕与字幕的独立下载。任务达到 maxTasks 时拒绝新任务，移除后补入旧成品，见 anime_download_cases.dart。
 - 重启恢复成品与暂停记录，未完成的任务须重新解析直链。离线校验与配额见 lib/local/CLAUDE.md。
+- MP4 进度包含续传前缀，HLS 按实际分片计数。主视频与附属文件分开验收和重试，清完成记录保留成品。身份兼容见 anime_download_identity_test.dart。
+- anime_syncplay_client.dart 以生效倍速外推，暂停与缓冲冻结本机时钟。见 anime_syncplay_cases.dart。
 - anime_syncplay_client.dart 的一起看连接与重连均需 animeSync，默认 TLS，按统一剧集身份核对播放状态。仅传输中断和超时可触发退避重连。退出时按原会话核对，避免误关新房间。
 - anime_bangumi_sync.dart 通过 animeTracker 核对授权、同步收藏与分集。分集只用 episode.id。自动回写另查授权开关、animeAuto 和无痕。写前保存意向，结果未知先回读核对。明确未授权时至多刷新重放一次。
 - 系统回调按 state 摘要匹配后一次消费，验证与凭据提交前复核本次授权和灰度。手动粘贴仍先消费再校验，见 anime_sync_tracker_test.dart。
 - anime_webdav_sync.dart 经 animeSync 同步 SuperXD/anime/ 下的 SXDW1 加密快照，换凭据或密钥时撤销旧会话。连接测试只查所配目录属性。默认要求强 ETag，分叉返回冲突，写入结果未知不重发。
+- 合并前 validateSyncSnapshot 复核已有分集与季映射。跳过的旧追番不覆盖同编号远端，分别记录本机和远端基线。
+- 冲突预览按两端分别计算新增、修改、删除和恢复。合并先比较时间再裁剪墓碑，初版快照无墓碑仍可读取。
 - AnimeLocalBackup 的 ZIP 仅含 SuperXD/anime/snapshot.sxdw，大小上限见 maxBytes。导出与恢复无需服务器，恢复前确认覆盖并重新核对密钥指纹与本机版本。
 - anime_gateway_clients_test.dart 覆盖协议、图搜和媒体租约。anime_extension_router_test.dart 覆盖双轨扩展、脚本仲裁与线路。anime_download_syncplay_test.dart 覆盖下载和一起看。动漫追踪和同步见 anime_sync_tracker_test.dart。
 

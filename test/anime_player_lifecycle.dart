@@ -11,6 +11,7 @@ import 'anime_player_flow.dart';
 class _Room {
   final events = StreamController<AnimeRoomEvent>.broadcast();
   final published = <bool>[];
+  final clock = <({double rate, bool buffering})>[];
   late AnimeRoomIdentity current;
   bool closed = false;
 
@@ -30,7 +31,15 @@ class _Room {
       close: () async => closed = true,
       sendChat: (_) async {},
       setIdentity: (identity) async => current = identity,
-      updatePlayback: ({required positionMs, required paused, required doSeek, required fromRemote}) async {
+      updatePlayback: ({
+        required positionMs,
+        required paused,
+        required rate,
+        required buffering,
+        required doSeek,
+        required fromRemote,
+      }) async {
+        clock.add((rate: rate, buffering: buffering));
         if (!fromRemote) published.add(paused);
       },
       takeInvitation: (_, _) => const {},
@@ -238,6 +247,30 @@ void registerLifecycleTests() {
       });
     }
 
+    testWidgets('一起看手动倍速生效后立即同步，远端纠偏与缓冲不重发控制', (tester) async {
+      final flow = FlowFixture();
+      final room = _Room();
+      await room.enter(tester, flow);
+      await tester.tap(find.byTooltip('倍速'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('2×'));
+      await tester.pumpAndSettle();
+      expect(flow.engine.state.rate, 2);
+      expect(room.published, [false]);
+      expect(room.clock.last, (rate: 2.0, buffering: false));
+      flow.engine.buffering.add(true);
+      await tester.pump();
+      expect(room.clock.last, (rate: 2.0, buffering: true));
+      flow.engine.buffering.add(false);
+      await tester.pump();
+      expect(room.clock.last, (rate: 2.0, buffering: false));
+      room.playAt(6600);
+      await tester.pump();
+      expect(room.published, [false]);
+      expect(flow.engine.state.rate, 2);
+      await flow.close(tester);
+    });
+
     testWidgets('离开前台时不广播暂停，忽略远端播放，返回后只响应新指令', (tester) async {
       final flow = FlowFixture();
       final room = _Room();
@@ -247,6 +280,7 @@ void registerLifecycleTests() {
         room.playAt(6600);
         await tester.pump();
         expect(room.published, isEmpty);
+        expect(room.clock.last.buffering, isTrue);
         expect(flow.engine.seeks, isEmpty);
         expect(flow.engine.state.playing, isFalse);
         expect(flow.awake.last, isFalse);

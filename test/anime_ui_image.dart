@@ -12,6 +12,7 @@ import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/gateway/anime/anime_bangumi_client.dart';
 import 'package:superxd/gateway/anime/anime_trace_moe_client.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_image_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_image_search_page.dart';
@@ -32,6 +33,7 @@ class _Images extends FakeAnimeWorkspace implements AnimeImagePort, AnimeBrowseP
   final actions = <String>[];
   List<AnimeImageMatch> matches = const [];
   Completer<List<AnimeImageMatch>>? pending;
+  Future<void>? cancellation;
 
   @override
   Future<List<AnimeSearchHistoryItem>> listSearchHistory() async => const [];
@@ -40,20 +42,27 @@ class _Images extends FakeAnimeWorkspace implements AnimeImagePort, AnimeBrowseP
   Future<void> saveSearchHistory(AnimeSearchHistoryItem item) async {}
 
   @override
-  Future<AnimeSubjectsPage> searchSubjects(String query, {int offset = 0}) async {
+  Future<AnimeSubjectsPage> searchSubjects(
+    String query, {
+    int offset = 0,
+    AnimeBangumiSearchQuery? structured,
+    Future<void>? cancel,
+  }) async {
     searches.add(query);
-    return (items: const <AnimeSubject>[], nextOffset: 0, hasMore: false);
+    return AnimeSubjectsPage(items: const <AnimeSubject>[], nextOffset: 0, hasMore: false);
   }
 
   @override
-  Future<List<AnimeImageMatch>> searchByImageBytes(Uint8List bytes) async {
+  Future<List<AnimeImageMatch>> searchByImageBytes(Uint8List bytes, {Future<void>? cancel}) async {
+    cancellation = cancel;
     actions.add('识别');
     uploaded.add(bytes);
     return matches;
   }
 
   @override
-  Future<List<AnimeImageMatch>> searchByImageUrl(String url) async {
+  Future<List<AnimeImageMatch>> searchByImageUrl(String url, {Future<void>? cancel}) async {
+    cancellation = cancel;
     urls.add(url);
     return pending?.future ?? matches;
   }
@@ -66,8 +75,8 @@ class _ImageClients extends _Images {
   final AnimeBangumiClient bangumi;
 
   @override
-  Future<List<AnimeImageMatch>> searchByImageUrl(String url) async => [
-    for (final result in await trace.searchByImageUrl(url))
+  Future<List<AnimeImageMatch>> searchByImageUrl(String url, {Future<void>? cancel}) async => [
+    for (final result in await trace.searchByImageUrl(url, cancel: cancel))
       AnimeImageMatch(
         title: result.title,
         similarity: result.similarity,
@@ -79,8 +88,13 @@ class _ImageClients extends _Images {
   ];
 
   @override
-  Future<AnimeSubjectsPage> searchSubjects(String query, {int offset = 0}) =>
-      searchBangumiPage(bangumi, AnimeBangumiSearchQuery.parse(query), offset);
+  Future<AnimeSubjectsPage> searchSubjects(
+    String query, {
+    int offset = 0,
+    AnimeBangumiSearchQuery? structured,
+    Future<void>? cancel,
+  }) =>
+      searchBangumiPage(bangumi, structured ?? AnimeBangumiSearchQuery.parse(query), offset);
 }
 
 Future<_Images> _open(WidgetTester tester, {ToolboxImagePick? pickImage}) async {
@@ -143,7 +157,7 @@ void imageTests() {
           ? {
               'result': [
                 {
-                  'anilist': {'id': 101, 'title': {'chinese': '合成夜航', 'native': '合成原名'}},
+                  'anilist': {'id': 101, 'title': {'chinese': '合成夜航 id:1', 'native': '合成原名'}},
                   'episode': 3,
                   'from': 102.1,
                   'to': 109.2,
@@ -168,7 +182,7 @@ void imageTests() {
     await animePump(tester, AnimeImageSearchPage(service: service, onOpen: (_, subject) => opened = subject));
     const url = '$_url?frame=15&size=small';
     await _submit(tester, url);
-    await awaitAnimeSearchResult(tester, '合成夜航');
+    await awaitAnimeSearchResult(tester, '合成夜航 id:1');
     final traceRequest = requests.single;
     expect(traceRequest.method, 'POST');
     expect(traceRequest.url.origin, 'https://api.trace.moe');
@@ -177,14 +191,14 @@ void imageTests() {
     expect(traceRequest.bodyBytes, isEmpty);
     expect(findDotted('第 3 集 · 01:42–01:49'), findsOneWidget);
     expect(find.text('低置信度'), findsOneWidget);
-    await tester.tap(find.text('合成夜航'));
+    await tester.tap(find.text('合成夜航 id:1'));
     await awaitAnimeSearchResult(tester, '合成夜航 第二季');
     expect(requests, hasLength(2));
     final searchRequest = requests.last;
     expect(searchRequest.method, 'POST');
     expect(searchRequest.url.origin, 'https://api.bgm.tv');
     expect(searchRequest.url.path, '/v0/search/subjects');
-    expect(jsonDecode(searchRequest.body), containsPair('keyword', '合成夜航'));
+    expect(jsonDecode(searchRequest.body), containsPair('keyword', '合成夜航 id:1'));
     await tester.tap(find.byKey(const ValueKey('bgm:202')));
     expect(opened?.bangumiId, 202);
     expect(tester.takeException(), isNull);
@@ -247,7 +261,50 @@ void imageTests() {
     await tester.pump();
     expect(images.urls, [_url]);
     await tester.pumpWidget(const SizedBox.shrink());
+    await images.cancellation!;
     pending.complete([]);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('图搜单次取消后可发新请求，旧请求迟到不抹除新结果', (tester) async {
+    final images = await _open(tester);
+    final old = images.pending = Completer<List<AnimeImageMatch>>();
+    await _submit(tester);
+    final cancelled = images.cancellation!;
+    await tester.tap(find.text('取消识别'));
+    await tester.pump();
+    await cancelled;
+    images.pending = null;
+    images.matches = const [AnimeImageMatch(title: '合成新图', similarity: .95)];
+    await _submit(tester);
+    await tester.pumpAndSettle();
+    old.completeError(StateError('已撤销'));
+    await tester.pumpAndSettle();
+    expect(images.urls, [_url, _url]);
+    expect(find.text('合成新图'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('返回开始即撤回图搜，不等页面退出动画结束', (tester) async {
+    final images = _Images();
+    final service = AnimeService(workspace: images);
+    addTearDown(service.dispose);
+    await animePump(tester, const Scaffold());
+    final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+    unawaited(navigator.push(CampusPageRoute<void>(
+      builder: (_) => AnimeImageSearchPage(service: service, onOpen: (_, _) {}),
+    )));
+    await tester.pumpAndSettle();
+    final slow = images.pending = Completer<List<AnimeImageMatch>>();
+    await _submit(tester);
+    var cancelled = false;
+    unawaited(images.cancellation!.then((_) => cancelled = true));
+    navigator.pop();
+    await tester.pump();
+    expect(cancelled, isTrue);
+    expect(find.byType(AnimeImageSearchPage, skipOffstage: false), findsOneWidget);
+    slow.complete([]);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });

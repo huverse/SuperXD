@@ -5,6 +5,9 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
+import 'package:superxd/domain/anime_danmaku_models.dart';
+import 'package:superxd/domain/anime_models.dart' show AnimeSidecarKind;
+import 'package:superxd/domain/anime_subtitle_parser.dart';
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
@@ -177,8 +180,87 @@ final class AnimeMediaGateway {
       (isGenerationCurrent?.call(lease.generation) ?? true);
 
   void _check(_Lease lease, _Transfer transfer) {
-    if (!_current(lease) || transfer.aborted.isCompleted) {
+    if (!_current(lease) ||
+        transfer.aborted.isCompleted ||
+        transfer.authorized?.call() == false) {
       throw const _Failure(502);
+    }
+  }
+
+  /// 只给持有当前租约的组合根读取，附属资源不注册到回环地址表。沿用媒体逐跳校验，
+  /// 同时检查本次请求的用途和自动联网权限。退出、关闭弹幕和撤权均可独立取消。
+  Future<Uint8List> readSidecar(
+    AnimeMediaLease media,
+    Uri target,
+    AnimeSidecarKind kind, {
+    required bool Function() authorized,
+    required Future<void> cancel,
+  }) async {
+    final lease = _leases[media.leaseId];
+    if (lease == null ||
+        !_current(lease) ||
+        !lease.permits(target) ||
+        !authorized()) {
+      throw const AnimeGatewayException(AnimeGatewayError.denied);
+    }
+    if (_active.length >= _maxRequests) {
+      throw const AnimeGatewayException(AnimeGatewayError.rateLimited);
+    }
+    final transfer = _Transfer.sidecar(authorized);
+    lease.active.add(transfer);
+    _active.add(transfer);
+    final cancellation = cancel.asStream().listen(
+      (_) => transfer.abort(),
+      onError: (Object _) => transfer.abort(),
+    );
+    var timedOut = false;
+    final timer = Timer(_timeout, () {
+      timedOut = true;
+      transfer.abort();
+    });
+    try {
+      // 调用方可能在入队前就已取消。
+      await Future<void>.value();
+      final (_, bytes) = await _fetch(
+        lease,
+        transfer,
+        (AnimeMediaKind.stream, target),
+        null,
+        sidecar: kind,
+      );
+      _check(lease, transfer);
+      return bytes;
+    } catch (error, stack) {
+      final code = switch (error) {
+        _ when timedOut || error is TimeoutException =>
+          AnimeGatewayError.timeout,
+        _ when transfer.aborted.isCompleted || !_current(lease) =>
+          AnimeGatewayError.cancelled,
+        _ when !authorized() => AnimeGatewayError.denied,
+        CampusHttpTooLarge() => AnimeGatewayError.tooLarge,
+        AnimeGatewayException(:final code) => code,
+        _Failure(status: 429) => AnimeGatewayError.rateLimited,
+        _Failure() => AnimeGatewayError.invalidResponse,
+        _ => AnimeGatewayError.network,
+      };
+      Error.throwWithStackTrace(AnimeGatewayException(code), stack);
+    } finally {
+      timer.cancel();
+      lease.active.remove(transfer);
+      _active.remove(transfer);
+      transfer.done.complete();
+      await cancellation.cancel();
+    }
+  }
+
+  void cancelDeniedSidecars() {
+    for (final lease in _leases.values) {
+      for (final transfer in lease.active) {
+        if (transfer.authorized case final authorized?
+            when !_current(lease) || !authorized()) {
+          transfer.abort();
+        }
+      }
     }
   }
 
@@ -294,28 +376,38 @@ final class AnimeMediaGateway {
     return data;
   }
 
-  /// 仅清单与密钥累加到内存。媒体正文直接背压写回本机播放器。
+  /// 仅清单、密钥和有界附属文件累加到内存。媒体正文直接背压写回本机播放器。
   Future<(Uri, Uint8List)> _fetch(
     _Lease lease,
     _Transfer transfer,
     _Target target,
-    HttpRequest? player,
-  ) async {
+    HttpRequest? player, {
+    AnimeSidecarKind? sidecar,
+  }) async {
     final range = player == null ? null : _range(player);
     final bytes = BytesBuilder(copy: false);
     final stream = player != null;
     final limit = switch (target.$1) {
       AnimeMediaKind.key => 16,
       AnimeMediaKind.playlist => _manifestLimit,
-      AnimeMediaKind.stream => _streamLimit,
+      AnimeMediaKind.stream => switch (sidecar) {
+        AnimeSidecarKind.subtitle => AnimeSubtitleParser.maxBytes,
+        AnimeSidecarKind.danmaku => AnimeDanmakuParser.maxBytes,
+        null => _streamLimit,
+      },
     };
     var url = target.$2;
+    // 附属文件沿用离线下载的请求头边界。跨域后即使跳回，也不恢复原片源的 Referer。
+    var forwardHeaders = true;
     final visited = <Uri>{};
     for (var hop = 0; hop <= 5; hop++) {
       if (!lease.permits(url) || !visited.add(url)) {
         throw const _Failure(502);
       }
       _check(lease, transfer);
+      if (sidecar != null && url.origin != lease.targets.first.$2.origin) {
+        forwardHeaders = false;
+      }
       if (onBeforeRequest case final authorize?) {
         await checkAnimeAccess(authorize, transfer.aborted.future, _timeout);
         _check(lease, transfer);
@@ -324,7 +416,7 @@ final class AnimeMediaGateway {
         player?.method ?? 'GET',
         url,
         headers: {
-          ...lease.headers,
+          if (forwardHeaders) ...lease.headers,
           'accept-encoding': 'identity',
           'range': ?range,
         },
@@ -332,7 +424,7 @@ final class AnimeMediaGateway {
         timeout: stream ? _streamTimeout : _timeout,
         idleTimeout: _timeout,
         limit: limit,
-        logUri: Uri(path: '/anime/media/${target.$1.name}'),
+        logUri: Uri(path: '/anime/media/${sidecar?.name ?? target.$1.name}'),
         cancel: transfer.aborted.future,
         onHeaders: (head) {
           _check(lease, transfer);
@@ -383,6 +475,11 @@ final class AnimeMediaGateway {
       }
       if (stream && player.method != 'HEAD') {
         transfer.finish(result.receivedBytes);
+      }
+      if (sidecar != null &&
+          head.contentLength != null &&
+          head.contentLength != bytes.length) {
+        throw const _Failure(502);
       }
       return (url, bytes.takeBytes());
     }
@@ -554,14 +651,18 @@ String? _range(HttpRequest request) {
 }
 
 final class _Transfer {
-  _Transfer(this.response);
-  final HttpResponse response;
+  _Transfer(this._response) : authorized = null;
+  _Transfer.sidecar(this.authorized) : _response = null;
+  final HttpResponse? _response;
+  HttpResponse get response => _response!;
+  final bool Function()? authorized;
   final aborted = Completer<void>();
   final done = Completer<void>();
   bool sent = false;
   final _prefix = <int>[];
 
   void abort() {
+    if (aborted.isCompleted) return;
     aborted.complete();
     if (sent) response.deadline = Duration.zero;
   }

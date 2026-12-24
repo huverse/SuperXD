@@ -375,6 +375,15 @@ final class AnimeSyncPlayShare extends ShareCard {
   final int port;
   final bool startTls;
   Uri get endpoint => Uri(scheme: startTls ? 'starttls' : 'tls', host: host, port: port);
+
+  // v1 卡片没有番剧编号和剪辑片长。片名和集号只用于选择预填目标，
+  // 房间控制仍以播放器实际的番剧、分集和片长三项身份为准。
+  bool matchesSubject(AnimeSubject subject) =>
+      [subject.title, subject.titleCn, ...subject.aliases].any((name) => name.trim() == title.trim());
+
+  bool matchesEpisode(AnimeSubject subject, AnimeEpisode episode) =>
+      episode.subjectId == subject.subjectId && episode.episodeId == episodeId && matchesSubject(subject);
+
   @override
   String get type => typeName;
   @override

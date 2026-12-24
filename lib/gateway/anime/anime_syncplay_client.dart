@@ -181,7 +181,9 @@ final class AnimeSyncPlayClient {
     this.retryBase = const Duration(seconds: 1),
     this.timeout = const Duration(seconds: 10),
     DateTime Function()? now,
+    Stopwatch? playbackClock,
   }) : _now = now ?? DateTime.now,
+       _playing = playbackClock ?? Stopwatch(),
        _password = password == null || password.isEmpty ? null : md5.convert(utf8.encode(password)).toString() {
     // [人工决策-2026-12-23 19:05:06] 默认 TLS，明文仅供显式选择的局域网测试。
     if (!const {'syncplay', 'starttls', 'tls', 'https', 'tcp'}.contains(endpoint.scheme) ||
@@ -235,7 +237,8 @@ final class AnimeSyncPlayClient {
   SyncPlayIdentity get identity => _identity;
   int _positionMs = 0;
   bool _paused = true;
-  final _playing = Stopwatch();
+  double _rate = 1;
+  final Stopwatch _playing;
   int _clientAck = 0;
 
   Future<void> connect() {
@@ -377,30 +380,39 @@ final class AnimeSyncPlayClient {
   Future<void> updatePlayback({
     required int positionMs,
     required bool paused,
+    double? rate,
+    bool buffering = false,
     bool doSeek = false,
     bool fromRemote = false,
   }) async {
     if (positionMs < 0 || positionMs > identity.cutDurationMs) {
       throw ArgumentError('播放位置越界');
     }
+    final applied = rate ?? _rate;
+    if (!applied.isFinite || applied <= 0) throw ArgumentError.value(rate, 'rate');
     if (_disposed) throw _closed;
     final changed = doSeek || _paused != paused;
-    _setPlayback(positionMs, paused);
+    _setPlayback(positionMs, paused, rate: applied, buffering: buffering);
     if (fromRemote || !connected) return;
     if (changed) _clientAck++;
     await _session.send(_state(doSeek: doSeek, positionMs: positionMs));
   }
 
-  void _setPlayback(int position, bool paused) {
+  void _setPlayback(int position, bool paused, {double rate = 1, bool buffering = false}) {
     _positionMs = position;
     _paused = paused;
+    _rate = rate;
     _playing
       ..stop()
       ..reset();
-    if (!paused) _playing.start();
+    // 缓冲或切到后台只冻结本机时钟，不能向整个房间发出暂停命令。
+    if (!paused && !buffering) _playing.start();
   }
 
-  int get _localMs => math.min(_identity.cutDurationMs, _positionMs + _playing.elapsedMilliseconds);
+  int get _localMs {
+    final advanced = _playing.elapsedMicroseconds * _rate / Duration.microsecondsPerMillisecond;
+    return math.min(_identity.cutDurationMs, _positionMs + advanced).round();
+  }
 
   void _receive(_Wire wire, _Json frame) {
     if (_wire != wire) return;

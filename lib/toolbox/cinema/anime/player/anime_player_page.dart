@@ -13,6 +13,7 @@ import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/display_orientation.dart';
+import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -50,10 +51,12 @@ class AnimePlayerPage extends StatefulWidget {
     this.setAwake,
     this.now,
     this.searchDanDan,
+    this.matchDanDan,
     this.loadSources,
     this.autoNextAllowed,
     this.danmakuAutoAllowed,
     this.openSyncplay,
+    this.invitation,
     this.onCompleted,
     this.canSave,
     this.publishAnimeWidget,
@@ -72,9 +75,11 @@ class AnimePlayerPage extends StatefulWidget {
   final Future<void> Function(bool)? setAwake;
   final Duration Function()? now;
   final AnimeDanDanSearch? searchDanDan;
-  final Stream<List<AnimePlayerSource>> Function()? loadSources;
+  final AnimeDanDanMatch? matchDanDan;
+  final Stream<AnimePlayerSourceBatch> Function()? loadSources;
   final bool Function()? autoNextAllowed, danmakuAutoAllowed;
   final AnimeSyncplayOpen? openSyncplay;
+  final AnimeSyncPlayShare? invitation;
   final Future<void> Function(AnimeWatchProgress progress)? onCompleted;
   final bool Function()? canSave;
   final Future<void> Function()? publishAnimeWidget;
@@ -121,7 +126,8 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     state: () => _current?.engine.state ?? const CinemaEngineState(),
     seek: _seek,
     setPlaying: _play,
-    setRate: _rate,
+    setRate: (rate) => _rate(rate, fromRoom: true),
+    buffering: () => _current?.buffering ?? false,
   );
   final _wakeLock = AnimeSyncLock();
   late final CinemaSaveSchedule _saves;
@@ -149,7 +155,12 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   bool get _alive => mounted && !_leaving;
   bool get _available => _alive && !_opening && _current != null && _error == null;
   List<AnimeEpisode> get _episodes => _source?.episodes ?? [_episode];
-  int get _index => _episodes.indexWhere((e) => e.episodeId == _episode.episodeId);
+  int get _index => _episodes.indexWhere((e) => e.episodeId == _episode.episodeId && e.seasonId == _episode.seasonId);
+  AnimeEpisode? get _nextEpisode {
+    final index = _index;
+    return index >= 0 && index + 1 < _episodes.length ? _episodes[index + 1] : null;
+  }
+
   late List<CinemaEpisode> _labels = _episodeLabels();
   List<CinemaEpisode> _episodeLabels() => [for (final item in _episodes) CinemaEpisode(name: _label(item), url: '')];
 
@@ -179,7 +190,10 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       onHide: _background,
       onResume: () {
         _foreground = true;
-        if (_available && _canPlay) unawaited(_room.resume(_episode));
+        if (_available && _canPlay) {
+          unawaited(_room.resume(_episode));
+          if (_current!.duration > Duration.zero) _offerInvitation(_current!);
+        }
         _syncAwake();
       },
     );
@@ -195,9 +209,15 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     unawaited(_saves.now());
     // 播放回执可能仍在途。当前会话总是排队暂停，轮到命令执行时再读内核状态。
     if (_current case final session?) unawaited(_action(() => session.setPlaying(false)));
-    // 还未起播的候选在准备完成时按代次复核，已在恢复字幕的候选立即暂停。
-    if (_candidate case final next? when next.playing) unawaited(_action(() => next.setPlaying(false)));
+    _pauseCandidate();
     _syncCast();
+  }
+
+  void _pauseCandidate() {
+    // 等待画面或恢复字幕时，候选的媒体时钟可能还未启动，直接检查内核。
+    if (_candidate case final next? when next.engine.state.playing) {
+      unawaited(_action(() => next.setPlaying(false)));
+    }
   }
 
   void _syncAwake() {
@@ -244,7 +264,8 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   Future<Duration> _resume(AnimeEpisode episode, AnimeSettings settings) async {
     if (!settings.incognito) {
       final progress = await widget.workspace.loadProgress(episode.subjectId, episode.episodeId);
-      if (progress != null && !progress.completed && progress.positionMs > 0) {
+      if (progress != null && (progress.seasonId == null || progress.seasonId == episode.seasonId) &&
+          !progress.playbackCompleted && progress.positionMs > 0) {
         _compareDuration = Duration(
           milliseconds: progress.cutDurationMs > 0 ? progress.cutDurationMs : progress.durationMs,
         );
@@ -281,18 +302,30 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     }
     if (!seek && position <= 0 && _lastSave?.$1 != input) return;
     _lastSave = key;
+    final finished = AnimeWatchProgress.isCompleted(positionMs: position, durationMs: duration);
+    final next = finished ? _nextEpisode : null;
     final record = AnimeWatchProgress(
       subjectId: episode.subjectId,
       subject: args.subject,
       episodeId: episode.episodeId,
+      seasonId: episode.seasonId,
       sourceId: input.sourceId,
       roadKey: input.roadKey,
+      sourceDigest: input.source?.sourceDigest ?? input.download?.sourceDigest,
       episodeNumber: episode.episodeNumber,
       episodeTitle: _label(episode),
       positionMs: position,
       durationMs: duration,
       cutDurationMs: duration,
-      completed: AnimeWatchProgress.isCompleted(positionMs: position, durationMs: duration),
+      completed: finished,
+      nextEpisode:
+          next != null &&
+              next.seasonId == episode.seasonId &&
+              args.canAutoContinue(episode, next) &&
+              args.downloadFor(next)?.isCurrent?.call() != false &&
+              (input.download == null || args.downloadFor(next)?.roadKey == input.roadKey)
+          ? next
+          : null,
       updatedAt: DateTime.now().toUtc(),
     );
     final workspace = widget.workspace;
@@ -331,10 +364,29 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       _room.suspend();
     } else {
       _checkDuration(session);
+      _room.syncBuffering();
     }
     _syncAwake();
     _syncCast();
     setState(() {});
+  }
+
+  bool _offeredInvitation = false;
+
+  void _offerInvitation(AnimePlaybackSession session) {
+    final card = widget.invitation;
+    if (_offeredInvitation || card == null || !card.matchesEpisode(args.subject, _episode)) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_available ||
+          !_canPlay ||
+          _current != session ||
+          _offeredInvitation ||
+          ModalRoute.isCurrentOf(context) != true) {
+        return;
+      }
+      _offeredInvitation = true;
+      unawaited(_room.show(context, invitation: card));
+    });
   }
 
   Duration? _announced;
@@ -343,6 +395,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     if (duration <= Duration.zero || _announced == duration) return;
     _announced = duration;
     if (_canPlay) unawaited(_room.resume(_episode));
+    _offerInvitation(session);
     final diff = cinemaCutDiffers(_compareDuration ?? Duration.zero, duration);
     final undo = _undoSource;
     _compareDuration = null;
@@ -364,16 +417,27 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     AnimeEpisode episode, {
     CinemaEngineKind? kind,
     bool automatic = false,
+    bool autoNext = false,
     bool reload = false,
   }) async {
     if (!_alive || _opening) return;
     final generation = _backgroundGeneration;
     final old = _current;
     final changeEngine = kind != null && old != null && !old.failed;
-    final same = old != null && episode.episodeId == old.input.episode.episodeId;
+    final same =
+        old != null &&
+        episode.episodeId == old.input.episode.episodeId &&
+        episode.seasonId == old.input.episode.seasonId;
     final wasPlaying = old?.playing ?? false;
     final resume = !same || reload || old.failed || wasPlaying;
-    final input = changeEngine ? old.input : AnimePlayerInput(source, episode, args.offline);
+    final input = changeEngine
+        ? old.input
+        : AnimePlayerInput(
+            args.offline == null ? source : null,
+            episode,
+            args.downloadFor(episode),
+            autoNext: autoNext,
+          );
     _opening = true;
     _room.suspend();
     _syncAwake();
@@ -394,6 +458,15 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       _compareDuration = same ? old.duration : null;
       final target = same ? old.position : (old == null ? args.start : null) ?? await _resume(episode, settings);
       if (!_alive) return;
+      // 保存上一集、读取续播位置时用户可能已离开或关闭自动联网。
+      if (autoNext &&
+          (!_canResume(generation) ||
+              !settings.readDefault(AnimeDefault.autoNext) ||
+              widget.autoNextAllowed?.call() == false ||
+              !args.canAutoContinue(_episode, episode) ||
+              source?.canAutoPlayEpisode(episode) != true)) {
+        throw StateError('连播已取消');
+      }
       final selected = kind ?? _kind;
       late final AnimePlaybackSession next;
       next = AnimePlaybackSession(
@@ -414,6 +487,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
         },
         onShaderError: () => _shaderFailure(next),
         searchDanDan: widget.searchDanDan,
+        matchDanDan: widget.matchDanDan,
         danmakuAutoAllowed: () => _alive && _foreground && (widget.danmakuAutoAllowed?.call() ?? true),
         sendChat: widget.openSyncplay == null ? null : _room.sendChat,
       );
@@ -451,7 +525,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       }
       if (!_canResume(generation)) await next.setPlaying(false);
       if (!_alive) return;
-      if (next.failed) throw const CinemaEngineException('内核准备失败');
+      next.activate(() => showCampusToast(context, input.download == null ? '未能读取片源字幕' : '未能读取离线字幕'));
       _current = next;
       _candidate = null;
       _kind = selected;
@@ -462,7 +536,6 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       _error = null;
       _announced = null;
       _undoSource = automatic ? old?.input.source : null;
-      next.activate(() => showCampusToast(context, '未能读取离线字幕'));
       _syncCast();
       _wasPlaying = next.playing;
       _syncAwake();
@@ -471,6 +544,16 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       if (_preset != AnimeShaderPreset.off) unawaited(_apply(_preset));
       setState(() {});
       if (old != null) unawaited(old.close(release: !changeEngine));
+      // 交接成功才记住来源。跟进度共用串行队列，避免前一次切换晚写覆盖新绑定。
+      if (source?.onFirstFrame case final confirm? when !changeEngine && !settings.incognito) {
+        final canSave = widget.canSave;
+        await finishAnimePlayer(
+          'confirm_source',
+          () => widget._history.synchronized(() async {
+            if (canSave?.call() != false) await confirm();
+          }),
+        );
+      }
       campusLog('[AnimePlayer] action=opened engine=${selected.name}');
     } catch (error, stack) {
       if (!mounted || _leaving) return;
@@ -526,10 +609,13 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     if (_available && session == _current && generation == _backgroundGeneration) await _room.updatePlayback();
   }
 
-  Future<void> _rate(double rate) async {
+  Future<void> _rate(double rate, {bool fromRoom = false}) async {
     if (!_available) return;
-    await _current!.setRate(rate);
+    final session = _current!;
+    await session.setRate(rate);
+    if (!_available || session != _current) return;
     _syncCast();
+    if (!fromRoom) await _room.updatePlayback(rateChanged: true);
   }
 
   Future<void> _editDanmaku(AnimePlaybackSession session) async {
@@ -599,6 +685,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
         _sleepUntil = null;
         setState(() => _sleepExpired = true);
         _room.suspend();
+        _pauseCandidate();
         unawaited(
           _action(() async {
             await _current?.setPlaying(false);
@@ -681,7 +768,8 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
           _syncCast();
         }
       }
-    }));
+      }),
+    );
   }
 
   Future<void> _external(AnimePlaybackSession session) async {
@@ -767,6 +855,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
 
   Widget _stage() {
     final session = _current ?? _candidate;
+    final next = _nextEpisode;
     return ColoredBox(
       color: Colors.black,
       child: Stack(
@@ -820,6 +909,12 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
               ),
             ),
           ] else ...[
+            // 先挂候选画面让纹理就绪，交接前仍由旧画面和控件覆盖。
+            if (_candidate case final candidate? when candidate != session)
+              KeyedSubtree(
+                key: ObjectKey(candidate.engine),
+                child: candidate.engine.view(fit: _fit.fit, ratio: _fit.ratio),
+              ),
             KeyedSubtree(
               key: ObjectKey(session.engine),
               child: session.engine.view(fit: _fit.fit, ratio: _fit.ratio),
@@ -867,9 +962,15 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
               onSource: _canSwitch ? _chooseSource : null,
               onSettings: _settings,
               onEpisodes: _chooseEpisode,
-              autoNext: _canPlay && _source?.canAutoNext == true && session.settings.readDefault(AnimeDefault.autoNext),
+              autoNext:
+                  _canPlay &&
+                  next != null &&
+                  _source?.canAutoPlayEpisode(next) == true &&
+                  args.canAutoContinue(_episode, next) &&
+                  session.settings.readDefault(AnimeDefault.autoNext),
               autoNextAllowed: widget.autoNextAllowed,
-              onNext: !_opening && _index + 1 < _episodes.length
+              onAutoNext: next == null ? null : () => unawaited(_open(_source, next, autoNext: true)),
+              onNext: !_opening && next != null
                   ? () {
                       if (_foreground && ModalRoute.isCurrentOf(context) == true) _pick(_index + 1);
                     }
@@ -916,7 +1017,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
           DotSeparatedText(
             [
               _label(_episode),
-              if (source == null) '离线播放' else ...[source.name, source.roadName],
+              if (args.offline != null || source == null) '离线播放' else ...[source.name, source.roadName],
               if (_current?.settings.incognito == true) '无痕模式',
             ].where((v) => v.isNotEmpty).join(' · '),
             style: text.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant),

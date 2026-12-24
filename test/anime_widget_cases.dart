@@ -192,6 +192,8 @@ class _Cinema {
   Future<void> tab(String label, int index) async {
     final bar = find.byType(CampusNavigationBar);
     await tester.tapWhenReady(find.descendant(of: bar, matching: find.text(label)));
+    // 时间表进入时才向 SQLite 读取完整在看。等待实际结果，光推进动画时钟不会交还 isolate。
+    if (label == '时间表') await tester.see(find.text('暂无放送时间'));
     await tester.pumpAndSettle();
     expect(tester.widget<CampusNavigationBar>(bar).selected, index);
   }
@@ -483,6 +485,10 @@ void animeWidgetTests() {
       final name = find.descendant(of: find.byType(CampusGlassDialog), matching: find.byType(TextField));
       await tester.tapWhenReady(find.text('添加'));
       await tester.see(find.text('请输入番剧名称'));
+      await tester.enterText(name, '合成番.mp4');
+      await tester.tapWhenReady(find.text('添加'));
+      await tester.see(find.textContaining('请移除链接'));
+      expect(await tester.resolve(cinema.opened.single.listFollows()), isEmpty);
       await tester.enterText(name, '  $_title  ');
       await tester.tapWhenReady(find.text('添加'));
       await tester.see(find.text(_title));
@@ -495,6 +501,16 @@ void animeWidgetTests() {
       await tester.see(find.byType(AnimeFollowView));
       await tester.see(find.text(_title));
       expect(tester.widget<CampusGlassChip>(find.widgetWithText(CampusGlassChip, '在看')).selected, isTrue);
+      await tester.tapWhenReady(find.byTooltip('管理追番'));
+      await tester.tapWhenReady(find.text('修改番名'));
+      await tester.see(find.text('保存'));
+      final service = tester.widget<AnimeFollowView>(find.byType(AnimeFollowView)).service;
+      await tester.enterText(name, '合成新番');
+      await tester.tapWhenReady(find.text('保存'));
+      await tester.until(() => !service.busy && service.follows.singleOrNull?.subject?.title == '合成新番', '原位改名');
+      await tester.see(find.text('合成新番'));
+      final renamed = await tester.resolve(cinema.opened.last.loadFollow(entry.subjectId));
+      expect(renamed?.subject?.title, '合成新番');
       expect(cinema.requests, 0);
     });
   });

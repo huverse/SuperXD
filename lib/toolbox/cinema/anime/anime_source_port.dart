@@ -1,8 +1,34 @@
 import 'package:superxd/domain/anime_kazumi_rule.dart';
+import 'package:superxd/domain/campus_clock.dart';
 
-enum AnimeSourceStatus { ok, failed, timeout, cancelled, coolingDown, denied, rateLimited }
+enum AnimeSourceStatus { ok, failed, timeout, cancelled, coolingDown, denied, rateLimited, needVerify, noMatch, reselect }
 
-typedef AnimeSourceHit = ({String sourceId, AnimeSourceStatus status, AnimeRuleSearchResult? value});
+final class AnimeSourceHit {
+  const AnimeSourceHit({required this.sourceId, required this.status, this.value, this.retryAt});
+
+  final String sourceId;
+  final AnimeSourceStatus status;
+  final AnimeRuleSearchResult? value;
+  final DateTime? retryAt;
+
+  String get label {
+    final text = switch (status) {
+      AnimeSourceStatus.ok when value?.captchaDetected == true => '需要验证',
+      AnimeSourceStatus.ok => value == null || value!.items.isEmpty ? '没有匹配' : '${value!.items.length} 项匹配',
+      AnimeSourceStatus.failed => '搜索失败',
+      AnimeSourceStatus.timeout => '超时',
+      AnimeSourceStatus.cancelled => '已停止',
+      AnimeSourceStatus.coolingDown => '冷却中',
+      AnimeSourceStatus.denied => '未获授权',
+      AnimeSourceStatus.rateLimited => '请求受限',
+      AnimeSourceStatus.needVerify => '需要验证',
+      AnimeSourceStatus.noMatch => '没有匹配',
+      AnimeSourceStatus.reselect => '请重新选源确认条目',
+    };
+    final retry = retryAt;
+    return retry == null ? text : '$text · ${formatCampusClock(retry, seconds: true)} 后重试';
+  }
+}
 
 enum AnimeRouteHealth { ok, needVerify, rateLimited, timeout, unavailable, restricted }
 
@@ -16,5 +42,10 @@ abstract interface class AnimeSourcePort {
   Future<List<AnimeRouteMeasurement>> probeSource(String id, {required Future<void> cancel});
 
   /// sourceRef 只交回原扩展，由工作区重新核对授权后请求。
-  Future<AnimeRuleChaptersResult> sourceChapters(String id, String sourceRef, {required Future<void> cancel});
+  Future<AnimeRuleChaptersResult> sourceChapters(
+    String id,
+    String sourceRef, {
+    required Future<void> cancel,
+    AnimeSourceHit? hit,
+  });
 }

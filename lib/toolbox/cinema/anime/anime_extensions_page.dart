@@ -37,7 +37,7 @@ class AnimeExtensionsPage extends StatefulWidget {
 }
 
 enum _Tab { installed, repositories, kazumi }
-enum _Action { permissions, edit, copy, rollback, uninstall }
+enum _Action { permissions, edit, copy, rollback, uninstall, pin, moveUp, moveDown }
 enum _Batch { select, all, enable, disable, done }
 typedef _Update = ({String repoId, AnimeExtensionOffer offer});
 
@@ -139,7 +139,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
     if (!_isCurrent()) return;
     if (!_busy) setState(() => _operation = 'read');
     try {
-      final sources = (await _port.installedSources()).toList()..sort((a, b) => a.id.compareTo(b.id));
+      final sources = await _port.installedSources();
       if (!_isCurrent()) return;
       if (_tab == _Tab.repositories && (!_loaded || refreshCatalogs)) {
         _repos = (await widget.service.workspace.listPluginRepos()).toList()
@@ -175,6 +175,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
     Future<void> Function() write, {
     required String success,
     required String failure,
+    String Function()? completion,
     bool refreshCatalogs = false,
     AnimeSourceExpectation? expected,
   }) async {
@@ -185,6 +186,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
       if (expected != null) expected.verify(await _port.installedSources());
       if (!_isCurrent()) return;
       await write();
+      if (completion != null) result = completion();
     } on AnimeSourceChanged {
       result = '来源已变化，请重新核对';
     } catch (error, stack) {
@@ -281,6 +283,10 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
   }
 
   Future<void> _actions(BuildContext anchor, AnimeExtensionItem item) async {
+    final ids = _installed.keys.toList();
+    final index = ids.indexOf(item.id);
+    bool canMove(int to) => _tab == _Tab.installed && _query.isEmpty &&
+        to >= 0 && to < ids.length && _installed[ids[to]]!.pinned == item.pinned;
     final action = await showCampusMenu<_Action>(
       anchor,
       items: [
@@ -291,11 +297,37 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
         ],
         if (item.canRollback)
           const CampusMenuItem(value: _Action.rollback, label: '回滚上版', icon: CampusIcons.restore),
+        CampusMenuItem(
+          value: _Action.pin,
+          label: item.pinned ? '取消置顶' : '置顶来源',
+          icon: item.pinned ? CampusIcons.unpin : CampusIcons.pin,
+        ),
+        if (canMove(index - 1))
+          const CampusMenuItem(value: _Action.moveUp, label: '上移来源', icon: CampusIcons.collapse),
+        if (canMove(index + 1))
+          const CampusMenuItem(value: _Action.moveDown, label: '下移来源', icon: CampusIcons.expand),
         const CampusMenuItem(value: _Action.uninstall, label: '删除来源', icon: CampusIcons.delete, destructive: true),
       ],
     );
     if (action == null || _busy || !mounted) return;
     switch (action) {
+      case _Action.pin:
+        await _change(
+          'manage:${item.id}',
+          () => _port.pinSource(item.id, !item.pinned),
+          success: item.pinned ? '已取消置顶' : '已置顶来源',
+          failure: '置顶设置失败，请核对列表',
+        );
+      case _Action.moveUp:
+      case _Action.moveDown:
+        ids.removeAt(index);
+        ids.insert(action == _Action.moveUp ? index - 1 : index + 1, item.id);
+        await _change(
+          'manage:${item.id}',
+          () => _port.setSourceOrder(ids),
+          success: '已调整顺序',
+          failure: '调整失败，请核对列表',
+        );
       case _Action.permissions:
         await showCampusNotice(context, '${item.name}\n${animeExtensionPermissions(item)}', title: '来源权限');
       case _Action.edit:
@@ -441,6 +473,59 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
     );
   }
 
+  Future<void> _repoActions(BuildContext anchor) async {
+    final active = _repos.where((repo) => repo.enabled && repo.trust != AnimeExtensionTrust.userImported);
+    final choice = await showCampusMenu<String>(
+      anchor,
+      items: [
+        if (active.isNotEmpty)
+          const CampusMenuItem(value: '', label: '刷新全部仓库', icon: CampusIcons.sync),
+        for (final repo in _repos)
+          CampusMenuItem(value: repo.repoId, label: '移除${repo.name}', icon: CampusIcons.delete, destructive: true),
+      ],
+    );
+    if (!mounted || _busy || choice == null) return;
+    if (choice.isNotEmpty) {
+      final repo = _repos.where((item) => item.repoId == choice).firstOrNull;
+      if (repo == null) return;
+      final confirmed = await showCampusConfirm(
+        context,
+        title: '移除${repo.name}？',
+        message: '保留已安装的扩展，停用相关来源并清除待审版本。',
+        action: '移除',
+        destructive: true,
+      );
+      if (!confirmed) return;
+      await _change(
+        'repos',
+        () => _port.removePluginRepo(choice, expected: repo),
+        success: '已移除仓库',
+        failure: '移除失败，请核对仓库列表',
+        refreshCatalogs: true,
+      );
+      return;
+    }
+    final confirmed = await showCampusConfirm(
+      context,
+      title: '刷新全部仓库？',
+      message: '将访问已启用的仓库并停用撤回版本。\n${active.map((repo) => repo.url.host).join('\n')}',
+      action: '刷新',
+    );
+    if (!confirmed) return;
+    var refreshed = 0;
+    await _change(
+      'repos',
+      () async {
+        final result = await _port.refreshAllRepos(isCurrent: _isCurrent, expected: active);
+        refreshed = result.values.where((s) => s == AnimeRepoRefreshStatus.refreshed).length;
+      },
+      success: '仓库已刷新',
+      completion: () => '已刷新 $refreshed / ${active.length} 个仓库',
+      failure: '刷新失败，请核对签名和网络',
+      refreshCatalogs: true,
+    );
+  }
+
   bool _upgradable(String repoId, AnimeExtensionOffer offer) {
     final old = _installed[offer.id];
     return old?.repoId == repoId && offer.compatible &&
@@ -531,7 +616,12 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
             ],
           ),
           DotSeparatedText(
-            [item.isKazumi ? 'Kazumi' : item.repoId ?? '签名扩展', if (version.isNotEmpty) 'v$version', status].join(' · '),
+            [
+              if (item.pinned) '已置顶',
+              item.isKazumi ? 'Kazumi' : item.repoId ?? '签名扩展',
+              if (version.isNotEmpty) 'v$version',
+              status,
+            ].join(' · '),
             style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
           ),
           if (!_selecting && (canSelect || item.pending != null))
@@ -727,6 +817,8 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
       appBar: AppBar(
         title: Text(_selecting ? '已选 ${_selection.length} 项' : '动漫扩展'),
         actions: [
+          if (_tab == _Tab.repositories && _repos.isNotEmpty)
+            CampusMenuButton(label: '仓库管理', onOpen: _busy ? null : _repoActions, busy: _operation == 'repos'),
           if (_selecting || _tab != _Tab.repositories && _matching.any((item) => item.enabled || item.canEnable))
             CampusMenuButton(label: '来源管理', onOpen: _busy ? null : _batch, busy: _operation == 'batch'),
           if (_available)
