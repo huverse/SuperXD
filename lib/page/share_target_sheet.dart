@@ -33,8 +33,7 @@ class ShareGuide extends InheritedWidget {
 
 // 分享给好友：底部弹层里多选好友，点发送后每一行原地显示发送中、已发送或失败（可单独重发），完成后按钮变为“完成”。
 // 课表页、百宝箱结果页共用；百宝箱经组合根注入的回调调用这里。
-// 私信没就绪或还没有好友时弹确认框，按钮直达能处理的那一页（11-17 设计审查：以前只写「请先在“我的 › 账号”登录…」让人自己去找）；
-// 有面对面时弹层照样打开：最上面一行面对面发送，下面写私信为什么用不了与去处理的按钮。
+// [人工决策-2026-12-24 17:20:00] 私信未就绪时在分享弹层内给直达按钮，系统分享沿用单选好友和加密时限。
 Future<void> showShareSheet(BuildContext context, {required SocialService social, required ShareCard card}) async {
   final guide = ShareGuide.maybeOf(context);
   final (title, message, action, open) = switch (social.status) {
@@ -51,11 +50,6 @@ Future<void> showShareSheet(BuildContext context, {required SocialService social
     final open? => () => open(context, card),
     null => null,
   };
-  if (title != null && nearby == null) {
-    if (message == null || action == null || open == null) return showCampusNotice(context, message ?? title, title: message == null ? null : title);
-    if (await showCampusConfirm(context, title: title, message: message, action: action) && context.mounted) open(context);
-    return;
-  }
   final notice = title == null ? null : (title: title, message: message, action: action, open: open == null ? null : () => open(context));
   await showCampusSheet<void>(context: context, builder: (context) => CampusSheetPanel(child: _ShareSheet(social: social, card: card, nearby: nearby, notice: notice)));
 }
@@ -65,7 +59,7 @@ class _ShareSheet extends StatefulWidget {
   final SocialService social;
   final ShareCard card;
   final VoidCallback? nearby;
-  // 私信用不了时的说明（有面对面才走到弹层里）。
+  // 私信用不了时的说明与下一步。
   final ({String title, String? message, String? action, VoidCallback? open})? notice;
   @override
   State<_ShareSheet> createState() => _ShareSheetState();
@@ -116,17 +110,19 @@ class _ShareSheetState extends State<_ShareSheet> {
   }
 
   // [人工决策-2026-12-13 21:02:25] 保留原发送方式，单选一位好友时另可分享加密卡片。
+  // [人工决策-2026-12-24 17:20:00] 直接准备给选中好友的密文，交付前复核设备和好友状态。
   Future<void> _systemCard() async {
     if (_preparing || _selected.length != 1) return;
     final id = _selected.single;
     final sender = widget.social.deviceId;
-    final friend = _friends.singleWhere((friend) => friend.deviceId == id);
-    if (!await showCampusConfirm(context, title: '系统分享加密卡片', message: '仅「${friend.displayName}」可解密，五分钟内有效。', action: '准备分享')) return;
-    if (!mounted || sender != widget.social.deviceId) return;
+    if (sender == null || widget.social.status != SocialStatus.ready) return;
     setState(() { _preparing = true; });
     try {
       final text = await widget.social.exportSystemCard(id, widget.card);
-      if (!mounted || sender != widget.social.deviceId || !_selected.contains(id)) return;
+      if (!mounted || sender != widget.social.deviceId || _selected.length != 1 || !_selected.contains(id) ||
+          widget.social.status != SocialStatus.ready || !widget.social.friends.any((friend) => friend.deviceId == id && !friend.removed)) {
+        return;
+      }
       const title = 'SuperXD 加密卡片';
       final expires = DateTime.now().add(const Duration(minutes: 5)).millisecondsSinceEpoch;
       _armed = id;
@@ -260,10 +256,10 @@ class _ShareSheetState extends State<_ShareSheet> {
               header,
               Padding(padding: const EdgeInsets.only(top: 8), child: Text(notice.title, style: Theme.of(context).textTheme.titleMedium)),
               if (notice.message != null) Padding(padding: const EdgeInsets.only(top: 4), child: Text(notice.message!, style: TextStyle(fontSize: CampusFontSize.secondary, color: colors.onSurfaceVariant))),
-              if (notice.action != null && notice.open != null) Padding(padding: const EdgeInsets.only(top: 12), child: FilledButton(onPressed: () {
+              if (notice.action != null && notice.open != null) Padding(padding: const EdgeInsets.only(top: 12), child: FilledButton.icon(onPressed: () {
                 Navigator.pop(context);
                 notice.open!();
-              }, child: Text(notice.action!))),
+              }, icon: const CampusIcon(CampusIcons.next), label: Text(notice.action!))),
             ]),
           ))
         else ...[

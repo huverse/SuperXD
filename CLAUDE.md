@@ -58,16 +58,16 @@
 
 - 三端桌面图标与关于页使用 SuperXD 原创形象。Android 12 及以上与鸿蒙的系统启动图标保持透明，见 painting_ui_test.dart。README 横标在 assets/superxd，仅用于文档。
 - main.dart 阶段 A 显示 page/painting_splash.dart，快捷入口不展示或轮换画作。阶段 B 并行本机初始化，前台先交接再开库，恢复会话后挂应用，失败可回滚重试。启动不访问教务，同意前不联网。见 local/painting_library.dart、local/font_packs.dart、ResumeSurfaceGuard.kt。
-- app_services.dart 创建 AppServices。前后台用 openEduSchools 加载学校，删除和登录绑定共用锁。签名客户端经 RelayWiring.transportFor 按 domain/network_policy.dart 限制联网。清理、时长券和节日见 leisure.dart、pass.dart、festival_catalog.dart。
+- app_services.dart 创建 AppServices。前后台用 openEduSchools 加载学校，改址、删除和登录绑定共用锁。签名客户端经 RelayWiring.transportFor 按 domain/network_policy.dart 限制联网。清理、时长券和节日见 leisure.dart、pass.dart、festival_catalog.dart。
 - app_lifecycle.dart 的 AppHooks 登记同意、前后台及开屏后任务，联网任务注明服务。接线见 main.dart，健康回报见 app_health.dart。接线变更同步 app_lifecycle_test.dart、composition_root_test.dart。
-- app_shell.dart 管账号应用、分享与插件作用域。checkLegalNotice 核对协议，协议先于更新，其他打扰等首页停稳且无弹窗。鸿蒙 SuperXdRequestsPlugin.ets 请求限时，核对隐私和账号代次并逐次确认，见 test_requests.mjs。
+- app_shell.dart 管账号应用、分享与插件作用域。checkLegalNotice 只在首次同意前阻断启动。鸿蒙小艺查课和验签卡片接收核对同意、前台、时限与账号代次，见 ohos_drop_test.dart、social_ui_test.dart 和 test_requests.mjs。
 - app_shell.dart 向百宝箱注入 openMangaGatewayWorkspace，传入设备联网策略、外部授权浏览器、续读卡发布、排程回调和 DeviceMangaSignedVerifier。与 app_background_sync.dart 共用 DeviceMangaExternalStorage 目录端口，授权与缓存见 lib/device/CLAUDE.md。三端文件选择器、漫画深链与隔离验证窗口经 ToolboxRuntime 注入，见 lib/device/CLAUDE.md。漫画脚本按计算步骤借用 QuickJS，教务优先，等待网络前归还。漫画只经独立队列下载章节，不接入 ToolboxDownloadManager。
 - app_session.dart 把 AccountAccess 变化交给路由，expire 只作用于发起代次。app_shell.dart 按 session.generation 重建 SuperXdApp 下的账号应用，切换时丢弃旧路由和页面状态。
 - router.dart 恢复前停在 /boot。未登录只放行 /login、/legal、/toolbox、/playground 和已注册的公开入口，应用账号可独立登录。锁定游戏和隐藏工具退回各自首页，见 unlock_rules.ts。登录后 /login 回 /today。底栏四分支包 LegacyImportGate，侧栏、搜索与最近入口同门禁，见 side_drawer.dart。
 - app_diagnostics.dart：鸿蒙开发者模式额外记录系统卡顿计数，独立于异常退出。鸿蒙 Profile 构建记录无页面内容的转场起止标记，供 device_walk.py 对齐上屏时间。开发者模式的接线（[人工决策] 在文件头）：运行环境 appEnvironment（开发者模式第一次开着时才读）、按设置切换 campusDiagnostics 与卡顿内存统计（每 10 秒汇总、有慢帧才记）、前后台与页面切换记录（watchDeveloperMode 返回清理句柄供启动失败回滚撤回监听与生命周期观察者；watchRoutes 只记 go_router 的路径；命令式推入的页面由 theme 的 CampusPageRoute 按页面类名记推入与返回），切到后台时把日志写盘；recordExitReasons 每次启动记系统给的上次退出原因（异常的平时也进错误记录，异常的时刻另交给健康回报）；TextSizeWatch 在开发者模式下记字号状态（屏宽、像素密度、系统与应用字号、粗体、字体、推荐上限与会改排处），开着记一条、变了停 1 秒再记，当前这组进诊断摘要（[人工决策] 在类上，为优化字号推荐）。悬浮开发者工具由 app_shell.dart 的账号应用外壳套上（page/developer_page.dart 的 DeveloperOverlay）。开发者模式只多记日志、多给调试工具，不改任何业务行为。
 - app_shortcuts.dart：鸿蒙桌面卡与小艺经 nav.* 白名单直达课表、成绩、视频解析、漫画续读和学习通签到，纯跳转不返回业务数据。app_shell.dart 在协议同意后提示拖入内容。常用功能快捷入口的接线（人工决策在 toolbox/express/express_page.dart 的 _openIdentity）：把百宝箱注册表里登记的入口（ToolboxShortcut）画成自适应图标，经 device/app_shortcuts.dart 交给系统（长按应用图标的菜单、添加到桌面）；点了入口要去的页面记在 pending，账号应用等会话恢复好、回首页（今天或登录页）并推入（不在首页时两步在同一帧里做，只走一次转场，11-23），返回就回到首页。入口 id 是「工具 id.入口 id」、页面是 /toolbox/工具 id/入口 id，已发布的 id 不要改（桌面上的快捷方式按它找回页面）。测试在 app_shortcuts_test.dart（发布、后台点入口、添加到桌面、回首页与推入一帧做完）与 account_lifecycle_test.dart（冷启动直达与门禁）；原生 AppShortcuts.kt 只有设备实测。
 - app_background_sync.dart 合并教务、漫画和动漫的系统周期需求。经 main.dart 注入 BackgroundTaskScheduler，关闭教务只撤教务需求。前台登记后先完成 HeadlessClaim 交接再开库，鸿蒙同时等原生锁并在后台先问 ready。未确认释放时不运行漫画或动漫维护。
-- app_services.dart 的 MangaMaintenanceBinding 让前台维护借用百宝箱工作区。启动和唤醒先读 maintenance_schedule.json，关闭时不开漫画库。仅本机仍执行私有备份，见 manga_background_sync_test.dart。
+- app_services.dart 的 MangaMaintenanceBinding 让前台维护借用百宝箱工作区。启动和唤醒先读 maintenance_schedule.json，关闭时不开漫画库。仅本机仍按偏好执行维护，见 manga_background_sync_test.dart。
 - 教务先跑，未登录或本机会话恢复失败不影响后续消费者。系统停止、前台索回或超预算时中断请求并收回本轮资源，系统任务仍报成功。自动重登与重放见 domain/auto_sync.dart，交接、预算与竞争测试见 app_background_sync_test.dart。
 - 页面从路由拿到 isAccountCurrent 与 onSessionExpired：异步结果回来后先确认仍属当前账号，再写界面。
 - 编排（CampusSync、CampusReminders、CampusWidgets、AppUpdates）见 lib/application/CLAUDE.md。
@@ -91,10 +91,10 @@
    - 百宝箱不读取教务凭据或 cookie；学习通密码与 cookie 只进系统安全存储，本机不存签到记录。学习通的原始设备信息与 OAID 只在登录、补用户信息时现取，加密后只发给学习通，不落库；账号另存随机设备标识、使用机型与设备码，随代签包分享。
    - 私信身份私钥只在系统安全存储，私钥与私信库（social.db 与 social 文件夹）都排除出云备份与设备迁移；只有用户「关闭私信」（先删服务端设备，再清本机）或注销应用账号（服务端连带删）才删除。
    - 百宝箱有本机数据的工具可在首页「清除数据」（工具自己删库与凭据，框架撤同意记录），已导出的文件与上游服务器上的数据不动；工具只在 toolbox_catalog.dart 一处登记。
-   - 第三方解析来源逐个来源、按授权版本单独征得同意，自动模式只尝试已启用且已同意的来源。
+   - 短视频按用户所选来源和启用设置解析，普通影院按验签规则搜索、选集与云解析，见 lib/toolbox/CLAUDE.md 与 cinema 模块索引。
    - 开发者的话的本机记录（最近的信、读过与弹过的编号）与节日的本机记录（近 30 天打开过的日期、播过抽过的节日、奖品）属于设备；节日抽奖要登录应用账号、按人只抽一次（人工决策见 domain/festival.dart）。
 9. 对外网络：
-   - 教务目录与包由 device 层经 CampusHttp 拉取，中转失败后回退 GitHub Pages（huverse.github.io），未配中转也可用 Pages。仅本机时停自动刷新与更新，用户手动下载仍可用。
+   - 教务目录与包由 device 层经 CampusHttp 拉取，中转失败后回退 GitHub Pages（huverse.github.io），未配中转也可用 Pages。仅本机不限制教务目录与更新。
    - 外部请求只发必要字段，显式设超时和响应上限。具体值按来源查 edu、toolbox 及各工具、relay 或 device 的模块索引。
    - 默认不自动重试。会话自动恢复、时钟偏差校正、私信设备重新挂到应用账号后各至多重放一次。漫画章节下载遇临时网络错误按偏好有限重试，见 lib/gateway/CLAUDE.md。
    - 学习通明确设备码冲突或人脸确认时各至多一次续提，新线路只读请求的回退见 chaoxing 模块索引。私信收取长轮询失败后退避继续。自动同步按间隔执行，没连上网的隔 15 分钟后再试。后台任务不交给系统重试。
@@ -159,6 +159,6 @@
 - Android 最低 11，系统 SQLite 最低 3.28，见 android/app/build.gradle.kts。重进可换引擎而保留进程，本机库单实例打开，后台被叫停收回连接，见 account_store_test.dart。模拟器以 API 36 和 34 为主，证据与真机结果分开。
 - 安卓主界面和 iOS 竖屏，Android 16 大屏可能忽略锁定。影院和漫画通过 display_orientation.dart 申请方向租约。鸿蒙手机全屏默认竖向，平板、展开折叠屏和多窗口交系统。见 MainActivity.kt 和 shell_layout_test.dart。
 - iOS 最低版本见 ios/Podfile。宿主 ios/Runner/AppDelegate.swift，扩展 ios/CourseWidgets，共用代码 ios/Shared。Linux 本机不验证 iOS，CI 编译和 ios_engine_smoke.dart 启动冒烟不代表用户 iPhone 实测。未签名 ipa 用个人证书安装，单应用 ID 签不了扩展时可去掉插件。
-- iOS 新增需说明理由的接口要更新 PrivacyInfo.xcprivacy。Info.plist 的 ATS 仅放开本机网络。鸿蒙 network_config.json 仅放行内置教务和影院回环。安卓原生明文仅放行教务、构建参数指定的 HTTP 中转和 127.0.0.1 回环，Dart 请求另行约束。
+- iOS 新增需说明理由的接口要更新 PrivacyInfo.xcprivacy。Info.plist 的 ATS 放开本机网络与媒体。鸿蒙 network_config.json 仅放行内置教务和影院回环。安卓原生允许 HTTP，正式包仍检查中转地址，Dart 请求按用途校验。
 - 安卓日历、更新和动漫外播分别用 CalendarFileProvider、AppUpdateFileProvider 和 AnimeFileProvider。限 calendar_export、app_update 和单集只读 MP4，更新声明 REQUEST_INSTALL_PACKAGES。接入原生 SDK 核对 R8、android/app/proguard-rules.pro 与清单，见 legal_page_test.dart。正式包和 R8 由发版工作流验证。
 - 暂缓事项、性能观察和单校限制见模块关键规则。

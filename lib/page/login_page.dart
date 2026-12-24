@@ -1,12 +1,10 @@
 import 'dart:async';
-import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
 import 'package:superxd/theme/campus_glass_button.dart';
-import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
@@ -52,36 +50,25 @@ class LoginPage extends StatefulWidget {
 class _LoginPageState extends State<LoginPage> {
   final _account = TextEditingController();
   final _password = TextEditingController();
-  late final _generation = widget.gateway.generation;
-  bool _agreed = false;
+  late final int _generation;
   bool _remember = false;
   bool _obscure = true;
   String? _accountError;
   String? _passwordError;
-  // 没勾同意就点了登录：同意行短暂衬色提示一下（不加位移动画，同签到码输错的处理）。
-  bool _nudged = false;
-  Timer? _nudge;
 
-  Future<void> _chooseRemember(bool value) async {
-    if (!value) { setState(() => _remember = false); return; }
-    // 所选学校的教务是 HTTP 明文时才写传输不加密那句（自己添加的学校可能是 HTTPS）；没有学校注册表时是内置学校，照旧写。
-    final school = _school?.profile.id;
-    final plain = _school?.profile.origin.startsWith('http:') ?? true;
-    final confirmed = await showCampusConfirm(context, title: '记住账号', action: '同意并开启',
-      // 长文案：记住账号的授权说明。
-      message: 'SuperXD本地版的记住账号功能将会把账号鉴权数据加密存储在本地，用于会话失效后自动登录。\n\n仅在此账号成功登录后保存，你可在「我的 › 教务账号」关闭记住账号，或退出登录清除凭据。\n\n${plain ? '本地加密不等于传输加密：当前教务系统使用HTTP。' : ''}请只在你信任的设备和网络上启用。');
-    // 确认框开着时学校换了（所选的被删），这次确认是按原来那所给的，不算数。
-    if (mounted && confirmed && _school?.profile.id == school) setState(() => _remember = true);
-  }
+  // [人工决策-2026-12-24 17:20:00] 记住账号默认关闭，点一下切换；仍由网关在认证成功后保存。
+  void _chooseRemember(bool value) => setState(() => _remember = value);
 
   // 所选学校：默认上次选的（没选过是内置学校）；学校列表变了（删掉了所选的）回到默认。
   EduSchoolEntry? _school;
 
-  // [人工决策-2026-12-02 21:49:40] 换成另一所学校时清空密码、取消「记住账号」（P2 审查 R1，用户选了推荐方案）：
-  // 密码和「记住账号」的确认都是对原来那所学校的教务给的（发到哪、是不是 HTTP），换了去向要重新填、重新确认；
-  // 学号与同意协议保留（同意的是本应用的协议，与学校无关），再选同一所不清。所选学校被删、自动换回默认学校时同样处理。
+  // [人工决策-2026-12-02 21:49:40] 换成另一所学校时清空密码、取消「记住账号」，保留学号。
+  // [人工决策-2026-12-24 17:20:00] 改址也要重新输入密码。插件更新后学校 ID 可能不变，也核对去向。
+  bool _matchesSchool(EduSchoolEntry school) => _school?.profile.id == school.profile.id &&
+      _school?.profile.origin == school.profile.origin && _school?.profile.adapterId == school.profile.adapterId;
+
   void _setSchool(EduSchoolEntry? next) {
-    final changed = _school != null && next?.profile.id != _school?.profile.id;
+    final changed = _school != null && (next == null || !_matchesSchool(next));
     _school = next;
     if (!changed) return;
     _password.clear();
@@ -103,12 +90,26 @@ class _LoginPageState extends State<LoginPage> {
     final error = await schools.rememberLoginSchool(picked.profile.id);
     if (error != null && mounted) showCampusToast(context, error);
   }
+
+  Future<void> _editAddress(EduSchoolEntry school) async {
+    final schools = widget.schools;
+    if (schools == null || _busy) return;
+    final saved = await showCampusDialog<EduSchoolEntry>(
+      context: context,
+      builder: (_) => _SchoolAddressDialog(schools: schools, school: school.profile),
+    );
+    if (!mounted || saved == null || saved.profile.id == school.profile.id) return;
+    setState(() => _setSchool(saved));
+    showCampusToast(context, '教务地址已更新，请重新登录');
+  }
+
   bool _busy = false;
   bool _attemptStarted = false;
 
   @override
   void initState() {
     super.initState();
+    _generation = widget.gateway.generation;
     final schools = widget.schools;
     if (schools != null) {
       _school = schools.loaded ? schools.loginSchool : null;
@@ -124,7 +125,6 @@ class _LoginPageState extends State<LoginPage> {
   @override
   void dispose() {
     widget.schools?.changes.removeListener(_schoolsChanged);
-    _nudge?.cancel();
     _account.dispose();
     _password.dispose();
     if (_attemptStarted && _generation == widget.gateway.generation) {
@@ -135,9 +135,9 @@ class _LoginPageState extends State<LoginPage> {
     super.dispose();
   }
 
-  bool get _canLogin => _account.text.trim().isNotEmpty && _password.text.isNotEmpty && _agreed && !_busy;
+  bool get _canLogin => _account.text.trim().isNotEmpty && _password.text.isNotEmpty && !_busy;
 
-  // [人工决策-2026-10-19 17:55:48] 登录按钮常亮（用户选定，同淘宝、支付宝）：没填的项在输入框下原地写明，没勾同意时提示并给同意行衬色，
+  // [人工决策-2026-10-19 17:55:48] 登录按钮常亮（用户选定，同淘宝、支付宝）：没填的项在输入框下原地写明，
   // 不再用置灰的按钮让人猜为什么点不了；学号、密码用浮动标签，接系统自动填充，键盘「下一项」「完成」直接登录。
   void _attempt() {
     if (_busy) return;
@@ -149,16 +149,6 @@ class _LoginPageState extends State<LoginPage> {
       });
       return;
     }
-    if (!_agreed) {
-      HapticFeedback.mediumImpact();
-      showCampusToast(context, '请先阅读并同意用户协议和隐私政策');
-      _nudge?.cancel();
-      setState(() => _nudged = true);
-      _nudge = Timer(const Duration(milliseconds: 1600), () {
-        if (mounted) setState(() => _nudged = false);
-      });
-      return;
-    }
     unawaited(_login());
   }
 
@@ -166,15 +156,12 @@ class _LoginPageState extends State<LoginPage> {
     if (mounted) await showCampusNotice(context, message);
   }
 
-  // 用插件学校登录、这个插件还没同意（或新版本要的权限变多，规范 14.4）：先弹授权说明，同意了用同一组学号与密码重试一次，
-  // 只在还停在这页、账号代次与所选学校都没变时重试；没同意就停下，不再弹「请先确认」（人工决策见 edu_plugins_page.dart 文件头 12-03 22:47:01）。
-  // 返回空是这里弹不了（没有插件编排），照常写原因；真是同意了、可以重试；假是没同意或页面已变，停下不再提示。
-  Future<bool?> _consent(EduSchoolEntry? school) async {
-    final plugins = widget.schools?.plugins;
-    if (plugins == null || school == null) return null;
-    if (!mounted) return false;
-    final agreed = await showEduPluginConsent(context, plugins, school.profile.adapterId, school: school.profile);
-    return agreed && mounted && _generation == widget.gateway.generation && _school?.profile.id == school.profile.id;
+  // [人工决策-2026-12-24 17:20:00] 采用已核对的插件版本后，只对同一账号代次、同一所学校与地址重试一次。
+  bool _canRetry(EduSchoolEntry school) {
+    if (!mounted || _generation != widget.gateway.generation) return false;
+    if (_matchesSchool(school) && _password.text.isNotEmpty) return true;
+    showCampusToast(context, '学校信息已更改，请重新登录');
+    return false;
   }
 
   Future<void> _login() async {
@@ -184,15 +171,17 @@ class _LoginPageState extends State<LoginPage> {
     final account = _account.text.trim(), password = _password.text, school = _school;
     try {
       var result = await widget.gateway.loginRemembered(account, password, remember: _remember, schoolId: school?.profile.id);
-      var declined = false;
-      if (result.error?.code == GatewayCode.adapterConsentRequired) {
-        switch (await _consent(school)) {
-          case true:
-            result = await widget.gateway.loginRemembered(account, password, remember: _remember, schoolId: school?.profile.id);
-          case false:
-            declined = true;
-          case null:
+      if (!mounted) return;
+      final plugins = widget.schools?.plugins;
+      if (result.error?.code == GatewayCode.adapterConsentRequired && school != null && plugins != null) {
+        if (!_canRetry(school)) return;
+        final prepared = await showEduPluginConsent(context, plugins, school.profile.adapterId, school: school.profile);
+        if (!mounted) return;
+        if (!prepared || !_canRetry(school)) {
+          _password.clear();
+          return;
         }
+        result = await widget.gateway.loginRemembered(account, password, remember: _remember, schoolId: school.profile.id);
       }
       if (!mounted) return;
       // 登录成功时让系统的自动填充（密码管理器）有机会记下这对账号密码；其余情况不保存。
@@ -203,7 +192,7 @@ class _LoginPageState extends State<LoginPage> {
         final error = await handleLoginChallenge(context, widget.gateway, result);
         if (!mounted) return;
         if (error != null) await _notice(error);
-      } else if (!result.ok && !declined) {
+      } else if (!result.ok) {
         await _notice(result.error?.message ?? '登录未完成');
       }
       // 成功仅由账号协调器发布新的generation，不由页面自行翻loggedIn。
@@ -216,29 +205,6 @@ class _LoginPageState extends State<LoginPage> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
-  }
-
-  // 同意行：「我已阅读并同意」一段、「用户协议 和 隐私政策」一组，一行放不下时整组换到第二行，不把链接拆开、不留单独一个链接；
-  // 行距按文字排（每项上下各 4、链接的触区也是这么高），不再按链接 48 的触区撑开（以前换行后两行相隔一个按钮高、第二行还缩进一截）。
-  // 首行与左边的勾选框居中对齐。
-  Widget _agreement(BuildContext context) {
-    const style = TextStyle(fontSize: 14);
-    final line = campusTextPainter(context, '我', style: style);
-    final top = math.max(0.0, (48 - line.height - 8) / 2);
-    line.dispose();
-    final link = campusLink.copyWith(padding: const WidgetStatePropertyAll(EdgeInsets.symmetric(vertical: 4)), minimumSize: const WidgetStatePropertyAll(Size.zero), tapTargetSize: MaterialTapTargetSize.shrinkWrap);
-    // 链接的字照正文的行高与行距分配排：按钮自带 1.25 倍行高、按比例分配，衬线与系统字体下比旁边的「和」高约 1dp（11-26 查出）。
-    final body = DefaultTextStyle.of(context).style;
-    final linkText = style.copyWith(height: body.height, leadingDistribution: body.leadingDistribution);
-    return Padding(padding: EdgeInsets.only(top: top), child: Wrap(spacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
-      // 整句已在勾选框的读屏名里，这两段文字不再单独朗读；两个链接照常是按钮。
-      ExcludeSemantics(child: GestureDetector(onTap: _busy ? null : () => setState(() => _agreed = !_agreed), child: Padding(padding: const EdgeInsets.symmetric(vertical: 4), child: Text('我已阅读并同意', style: style.copyWith(color: CampusPalette.of(context).onSurfaceVariant))))),
-      Wrap(spacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
-        TextButton(style: link, onPressed: _busy ? null : () => context.push('/legal/service'), child: Text('用户协议', style: linkText)),
-        const ExcludeSemantics(child: Text('和', style: style)),
-        TextButton(style: link, onPressed: _busy ? null : () => context.push('/legal/privacy'), child: Text('隐私政策', style: linkText)),
-      ]),
-    ]));
   }
 
   @override
@@ -261,56 +227,56 @@ class _LoginPageState extends State<LoginPage> {
                   // [人工决策-2026-12-02 18:29:56] 卡片最上面是「学校」（用户看过效果图后选定）：样子同下拉字段、行尾「›」，点了推入选择学校页
                   // （page/school_pages.dart）；切换账号页同样有。学号和密码发到所选学校的教务。
                   if (_school case final school?) ...[
-                    _SchoolField(name: school.profile.name, onTap: _busy ? null : () => unawaited(_pickSchool())),
+                    Row(children: [
+                      Expanded(child: _SchoolField(name: school.profile.name, onTap: _busy ? null : () => unawaited(_pickSchool()))),
+                      if (school.isCustom) IconButton(
+                        tooltip: '修改教务地址',
+                        onPressed: _busy ? null : () => unawaited(_editAddress(school)),
+                        icon: const CampusIcon(CampusIcons.edit),
+                      ),
+                    ]),
                     SizedBox(height: campusFieldGap(context)),
                   ],
                   AutofillGroup(onDisposeAction: AutofillContextAction.cancel, child: Column(children: [
                     TextField(
                       controller: _account, enabled: !_busy, onChanged: (_) => setState(() => _accountError = null),
                       autofillHints: const [AutofillHints.username], textInputAction: TextInputAction.next, autocorrect: false, enableSuggestions: false,
-                      style: const TextStyle(fontSize: 16), decoration: InputDecoration(labelText: '学号', errorText: _accountError),
+                      style: const TextStyle(fontSize: CampusFontSize.body), decoration: InputDecoration(labelText: '学号', errorText: _accountError),
                     ),
                     SizedBox(height: campusFieldGap(context)),
                     TextField(
                       controller: _password, obscureText: _obscure, enabled: !_busy, onChanged: (_) => setState(() => _passwordError = null),
                       autofillHints: const [AutofillHints.password], textInputAction: TextInputAction.done, onSubmitted: (_) => _attempt(),
-                      style: const TextStyle(fontSize: 16),
+                      style: const TextStyle(fontSize: CampusFontSize.body),
                       decoration: InputDecoration(
                         labelText: '密码', errorText: _passwordError,
                         suffixIcon: IconButton(tooltip: _obscure ? '显示密码' : '隐藏密码', onPressed: () => setState(() => _obscure = !_obscure), icon: CampusIcon(_obscure ? CampusIcons.eye : CampusIcons.eyeClosed)),
                       ),
                     ),
                   ])),
-                  // 和下面的同意行同一种排法（48 见方的勾选框、文字紧跟其后、点字也能勾），两个勾选框与两行文字左边对齐；
-                  // 以前是列表行组件，勾选框与文字都比同意行往左偏几个点（11-19 用户截图）。读屏念勾选框的名字，文字不重复念。
+                  // 文字也能切换，读屏只读勾选框的名字。
                   Row(children: [
                     SizedBox(width: 48, height: 48, child: Checkbox(key: const ValueKey('remember-account'), semanticLabel: '记住账号', value: _remember, onChanged: _busy ? null : (value) => _chooseRemember(value == true))),
                     ExcludeSemantics(child: GestureDetector(onTap: _busy ? null : () => _chooseRemember(!_remember), child: const Padding(padding: EdgeInsets.symmetric(vertical: 4), child: Text('记住账号', style: TextStyle(fontSize: CampusFontSize.secondary))))),
                   ]),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: CampusGap.small),
                   SizedBox(width: double.infinity, child: FilledButton(
                     style: campusProminent,
                     onPressed: _busy ? null : _attempt,
                     child: CampusBusyContent(busy: _busy, label: widget.switching ? '登录并切换' : '登录', busyLabel: widget.switching ? '正在登录并切换' : '正在登录', icon: const CampusIcon(CampusIcons.login)),
                   )),
-                  // [人工决策-2026-10-18 15:18:41] 勾选框读屏读整句「我已阅读并同意用户协议和隐私政策」（以前只念“复选框”），
-                  // 点「我已阅读并同意」几个字也能勾选（同常见 App 的同意行）；两个链接仍单独可点（用户从走查清单选定）。
-                  // [人工决策-2026-11-17 21:24:25] 设计审查后用户选定：同意行从屏幕最底挪到登录按钮正下方（卡片里，同淘宝、支付宝），读按钮时就看得到；
-                  // 上一条的读屏与点字勾选、10-19 那条的按钮常亮与没勾时衬色都照旧，只改位置。
-                  const SizedBox(height: CampusGap.small),
-                  AnimatedContainer(
-                    duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 200),
-                    decoration: BoxDecoration(color: _nudged ? CampusPalette.of(context).surfaceSelected : CampusPalette.of(context).surfaceSelected.withValues(alpha: 0), borderRadius: BorderRadius.circular(12)),
-                    child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      SizedBox(width: 48, height: 48, child: Checkbox(key: const ValueKey('agree-terms'), semanticLabel: '我已阅读并同意用户协议和隐私政策', value: _agreed, onChanged: _busy ? null : (value) => setState(() => _agreed = value == true))),
-                      Expanded(child: _agreement(context)),
-                    ]),
-                  ),
+                  // [人工决策-2026-12-24 17:20:00] 首启统一同意协议，登录与切换账号只保留查阅入口。
+                  Wrap(alignment: WrapAlignment.center, spacing: CampusGap.small, runSpacing: CampusGap.small, children: [
+                    TextButton.icon(style: campusLink, onPressed: _busy ? null : () => context.push('/legal/service'),
+                      icon: const CampusIcon(CampusIcons.terms, size: 16), label: const Text('用户协议', style: TextStyle(fontSize: CampusFontSize.secondary))),
+                    TextButton.icon(style: campusLink, onPressed: _busy ? null : () => context.push('/legal/privacy'),
+                      icon: const CampusIcon(CampusIcons.privacy, size: 16), label: const Text('隐私政策', style: TextStyle(fontSize: CampusFontSize.secondary))),
+                  ]),
                 ])),
                 // [人工决策-2026-10-21 23:48:00] 登录页加「关于」入口（用户要求未登录也能进开发者模式）：进的是同一个关于页，
                 // 连点版本号开启、开着时有开发者选项，只有一种开启方式；未登录时也能检查更新、看协议。切换账号页不显示，同百宝箱。
                 // [人工决策-2026-11-12 21:00:20] 游乐场自由模式免登录（用户选定），登录页同百宝箱给一个入口。
-                // 三颗入口在屏幕最底（同意行挪进卡片后它们是最后一项）；切换账号页没有它们，留同样的底边距，卡片仍在中间。
+                // 三颗入口在屏幕最底；切换账号页没有它们，留同样的底边距，卡片仍在中间。
                 if (widget.switching) const SizedBox(height: 32) else Padding(padding: const EdgeInsets.only(top: 16), child: Wrap(alignment: WrapAlignment.center, spacing: 8, runSpacing: 8, children: [
                   OutlinedButton.icon(onPressed: _busy ? null : () => context.push('/toolbox'), icon: const CampusIcon(CampusIcons.toolbox), label: const Text('百宝箱')),
                   // 11-16 起游乐场入口一直在（娱乐与积分的开关并进联网偏好，人工决策见 domain/leisure.dart）。
@@ -363,4 +329,67 @@ class _SchoolField extends StatelessWidget {
       ),
     );
   }
+}
+
+class _SchoolAddressDialog extends StatefulWidget {
+  const _SchoolAddressDialog({required this.schools, required this.school});
+  final EduSchools schools;
+  final SchoolProfile school;
+
+  @override
+  State<_SchoolAddressDialog> createState() => _SchoolAddressDialogState();
+}
+
+class _SchoolAddressDialogState extends State<_SchoolAddressDialog> {
+  late final _address = TextEditingController(text: widget.school.origin);
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _address.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    final result = await widget.schools.updateCustomAddress(widget.school.id, _address.text);
+    if (!mounted) return;
+    if (result.entry case final entry?) {
+      Navigator.pop(context, entry);
+    } else {
+      setState(() {
+        _saving = false;
+        _error = result.error ?? result.errors.values.firstOrNull ?? '教务地址未能保存';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: !_saving,
+    child: CampusGlassDialog(
+      title: const Text('修改教务地址'),
+      scrollable: true,
+      content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        BalancedText('「${widget.school.name}」更换地址后需要重新登录。'),
+        SizedBox(height: campusFieldGap(context)),
+        TextField(
+          controller: _address, autofocus: true, enabled: !_saving, keyboardType: TextInputType.url,
+          autocorrect: false, enableSuggestions: false, textInputAction: TextInputAction.done,
+          onSubmitted: (_) => unawaited(_save()),
+          onChanged: (_) { if (_error != null) setState(() => _error = null); },
+          decoration: InputDecoration(labelText: '教务地址', errorText: _error, errorMaxLines: 4),
+        ),
+      ]),
+      actions: [
+        TextButton.icon(onPressed: _saving ? null : () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.close), label: const Text('取消')),
+        FilledButton(
+          onPressed: _saving ? null : () => unawaited(_save()),
+          child: CampusBusyContent(busy: _saving, label: '保存', busyLabel: '保存中', icon: const CampusIcon(CampusIcons.check)),
+        ),
+      ],
+    ),
+  );
 }

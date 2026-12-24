@@ -131,7 +131,6 @@ void main() {
         ..captcha = captcha;
       await enter(tester, 0, 'A');
       await enter(tester, 1, 'OldPass123');
-      await tester.tap(find.byKey(const ValueKey('agree-terms')));
       await tap(tester, '登录');
       if (captcha) {
         await enter(tester, 2, '1234');

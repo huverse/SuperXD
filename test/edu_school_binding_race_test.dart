@@ -194,7 +194,7 @@ void main() {
     final result = await settled;
     expect(completedBeforeDelete, false, reason: '登录落库等删除释放学校锁');
     expect(result.error?.code, 'ADAPTER_UNAVAILABLE');
-    expect(result.error?.message, '这所学校已被删除，请重新选择');
+    expect(result.error?.message, '学校已变更或不可用，请重新选择');
     expect(await store.currentIdentity(), isNull);
     expect(await store.bindingCountForSchool(school.id), 0);
     expect(credentials.writes, 0);
@@ -204,6 +204,27 @@ void main() {
       await accounts.exists() ? await accounts.list().toList() : <FileSystemEntity>[],
       isEmpty,
     );
+  });
+
+  test('登录途中学校改址，旧地址的结果不写入新账号、索引或凭据', () async {
+    final login = gateway.loginRemembered(
+      'synthetic',
+      'password',
+      schoolId: school.id,
+      remember: true,
+    );
+    await authenticated.future;
+    final updated = await schools.updateCustomAddress(
+      school.id,
+      'https://new.example',
+    );
+    network.complete();
+    expect(updated.ok, isTrue);
+    expect((await login).error?.code, 'ADAPTER_UNAVAILABLE');
+    expect(await store.currentIdentity(), isNull);
+    expect(await store.bindingCountForSchool(school.id), 0);
+    expect(await store.bindingCountForSchool(updated.entry!.profile.id), 0);
+    expect(credentials.writes, 0);
   });
 
   test('先绑：在账号库打开处暂停，删除必须等绑定提交后再检查占用', () async {

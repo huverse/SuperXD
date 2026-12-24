@@ -25,7 +25,7 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'form_layout_support.dart';
 import 'text_fit_support.dart';
 
-// 开发者模式的教务插件页（人工决策见 lib/page/edu_plugins_page.dart 文件头）：用仓库里青果参考适配的真实清单打包，学校都是合成的。
+// 教务插件页（人工决策见 lib/page/edu_plugins_page.dart 文件头）：用仓库里青果参考适配的真实清单打包，学校都是合成的。
 
 class _Storage implements EduPluginStorage {
   final saved = <String, InstalledEduPlugin>{};
@@ -94,37 +94,52 @@ void main() {
   });
   tearDown(() => temp.deleteSync(recursive: true));
 
-  testWidgets('开发者选项进教务插件；安装前先说明未审核，装好进详情写出能连的地址与 cookie，列表标未审核', (tester) async {
+  testWidgets('开发者选项保留教务插件入口', (tester) async {
     _tall(tester);
     final plugins = _plugins();
     await tester.runAsync(plugins.load);
-    var picks = 0;
-    Future<PickedPluginFile?> pick() async {
-      picks++;
-      return _file(_kingo());
-    }
-
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: EduPluginsScope(plugins: plugins, child: DeveloperPage(developer: DeveloperSettings.memory(enabled: true), logs: logs))));
     await tester.pumpAndSettle();
     expect(find.text('从文件安装本机插件'), findsOneWidget, reason: '没装插件时入口写怎么装');
     await _tap(tester, '教务插件');
     expect(find.text('还没有教务插件'), findsOneWidget);
+  });
+
+  // [人工决策-2026-12-24 17:20:00] 本机安装与开发者工具分开，选中一个文件只安装一次。
+  testWidgets('未开开发者模式也能从文件安装，选完进详情看来源与权限，不显示开发工具', (tester) async {
+    _tall(tester);
+    final plugins = _plugins(developerMode: () => false);
+    await tester.runAsync(plugins.load);
+    final schools = await _schools(tester, plugins);
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: SchoolPickerPage(schools: schools)));
+    await tester.pumpAndSettle();
+    await _tap(tester, '教务插件');
+    expect(find.text('从文件安装'), findsOneWidget);
+    expect(find.text('写一个插件'), findsNothing);
+
+    var picks = 0;
+    Future<PickedPluginFile?> pick() async {
+      picks++;
+      return picks == 1 ? null : _file(_kingo());
+    }
 
     // 换成可注入选文件的页面（入口默认用系统的选文件）；先清掉旧导航器里推进来的那页。
     await tester.pumpWidget(const SizedBox());
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: EduPluginsPage(plugins: plugins, pickFile: pick)));
     await tester.pumpAndSettle();
     await _tap(tester, '从文件安装');
-    expect(find.text('安装本机插件'), findsOneWidget);
-    expect(find.textContaining('学号和密码会交给插件'), findsOneWidget, reason: '装前说明插件能拿到学号和密码');
-    await _tap(tester, '取消');
-    expect(picks, 0, reason: '不同意就不去选文件');
+    expect(picks, 1, reason: '直接打开系统文件选择器');
+    expect(plugins.installed, isEmpty, reason: '在系统选择器取消时不安装');
+    expect(find.text('还没有教务插件'), findsOneWidget);
 
     await _tap(tester, '从文件安装');
-    await _tap(tester, '选择文件');
-    expect(picks, 1);
+    expect(picks, 2);
+    expect(plugins.usable.single.package.manifest.id, 'io.github.huverse.kingo');
     expect(find.byType(EduPluginDetailPage), findsOneWidget, reason: '装好直接看详情');
-    expect(find.text('本机安装，未审核'), findsOneWidget);
+    expect(find.text('从文件安装'), findsOneWidget);
+    expect(find.textContaining('未审核'), findsNothing);
+    expect(find.text('自检'), findsNothing);
+    expect(find.text('运行日志'), findsNothing);
     expect(find.text('所选学校的教务地址'), findsOneWidget);
     expect(find.text('读取 cookie'), findsOneWidget);
     expect(find.text('JSESSIONID'), findsOneWidget);
@@ -133,7 +148,8 @@ void main() {
     await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
     expect(find.text('青果参考适配'), findsOneWidget);
-    expect(find.text('本机安装，未审核'), findsOneWidget);
+    expect(find.text('本机安装'), findsOneWidget);
+    expect(find.textContaining('未审核'), findsNothing);
   });
 
   testWidgets('安装失败原样说明是哪个字段；超过 1MiB 的文件不读；两种情况都删掉选文件时的副本', (tester) async {
@@ -146,12 +162,7 @@ void main() {
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: EduPluginsPage(plugins: plugins, pickFile: () async => next)));
     await tester.pumpAndSettle();
 
-    Future<void> install() async {
-      await _tap(tester, '从文件安装');
-      await _tap(tester, '选择文件');
-    }
-
-    await install();
+    await _tap(tester, '从文件安装');
     expect(find.textContaining('readCookies[0]'), findsOneWidget);
     await _tap(tester, '知道了');
 
@@ -160,9 +171,10 @@ void main() {
       reads++;
       return const <int>[];
     }, discard: () async => _discarded++);
-    await install();
+    await _tap(tester, '从文件安装');
     expect(find.text('插件包不能超过1MiB'), findsOneWidget);
     expect(reads, 0);
+    await _tap(tester, '知道了');
     expect(_discarded, 2, reason: '太大不读也要删副本');
   });
 
@@ -226,7 +238,7 @@ void main() {
     expect(find.text('警告'), findsOneWidget);
   });
 
-  testWidgets('选择学校：插件来的学校写来源与未审核；当前所选平时不画对勾，高对比度才画', (tester) async {
+  testWidgets('选择学校：本机插件学校只标来源，当前所选高对比度才画对勾', (tester) async {
     final plugins = _plugins();
     await tester.runAsync(plugins.load);
     await tester.runAsync(() => plugins.install(_kingo(), 'kingo.sxdedu'));
@@ -243,7 +255,8 @@ void main() {
     }
 
     await pump();
-    expect(find.text('本机插件，未审核'), findsOneWidget);
+    expect(find.text('本机插件'), findsOneWidget);
+    expect(find.textContaining('未审核'), findsNothing);
     expect(find.byWidgetPredicate((widget) => widget is CampusIcon && widget.icon == CampusIcons.check), findsNothing);
     await pump(highContrast: true);
     expect(find.byWidgetPredicate((widget) => widget is CampusIcon && widget.icon == CampusIcons.check), findsOneWidget);
@@ -283,50 +296,43 @@ void main() {
     expect(find.text('请只填学校官方的教务系统。'), findsOneWidget);
   });
 
-  testWidgets('审查 R3：添加学校选着插件时关掉开发者模式或删掉插件，改回内置并提示，接着能填', (tester) async {
+  testWidgets('添加学校选着插件时关掉开发者模式保留选择，删掉插件才回到内置', (tester) async {
     var developer = true;
     final plugins = _plugins(developerMode: () => developer);
     await tester.runAsync(plugins.load);
     await tester.runAsync(() => plugins.install(_kingo(), 'kingo.sxdedu'));
     final schools = await _schools(tester, plugins);
 
-    Future<void> pickPlugin() async {
-      await tester.pumpWidget(const SizedBox());
-      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: SchoolAddPage(schools: schools)));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('青果教务（Kingo）'));
-      await tester.pumpAndSettle();
-      await _tap(tester, '青果教务 JS（本机插件）');
-      await tester.enterText(find.widgetWithText(TextField, '学校名称'), '本机测试');
-      await tester.pumpAndSettle();
-    }
-
-    await pickPlugin();
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: SchoolAddPage(schools: schools)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('青果教务（Kingo）'));
+    await tester.pumpAndSettle();
+    await _tap(tester, '青果教务 JS（本机插件）');
+    await tester.enterText(find.widgetWithText(TextField, '学校名称'), '本机测试');
+    await tester.pumpAndSettle();
     developer = false;
     plugins.developerModeChanged();
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(find.text('所选的教务插件不能用了，已改回「青果教务（Kingo）」'), findsOneWidget);
-    expect(find.text('青果教务（Kingo）'), findsOneWidget);
-    expect(find.textContaining('本机插件'), findsNothing);
+    expect(find.textContaining('所选的教务插件不能用了'), findsNothing);
+    expect(find.text('青果教务 JS（本机插件）'), findsOneWidget);
+    expect(find.text('本机测试'), findsOneWidget);
     await tester.enterText(find.widgetWithText(TextField, '学校名称'), '本机测试学校');
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(find.text('本机测试学校'), findsOneWidget, reason: '填过的留着、还能接着填');
 
-    developer = true;
-    plugins.developerModeChanged();
-    await pickPlugin();
     await tester.runAsync(() => plugins.remove('io.github.huverse.kingo'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(find.text('所选的教务插件不能用了，已改回「青果教务（Kingo）」'), findsOneWidget);
     expect(find.text('青果教务（Kingo）'), findsOneWidget);
+    expect(find.text('本机测试学校'), findsOneWidget);
   });
 
   // 外部审查 2.2（12-04，核实见 build/superxd_verify/edu-plugin/review-ext-1204/VERIFY.md）：插件停用或删掉后，按它添加的自填学校原来被藏起来、
   // 还占着 20 所的名额；现在列在「暂不可用」写原因、⋯ 里能删。
-  testWidgets('外部审查 2.2：本机插件停用或删掉后，按它添加的学校列在暂不可用、写原因，⋯ 里能删', (tester) async {
+  testWidgets('关闭开发者模式保留本机插件学校，删插件后学校列在暂不可用、写原因，⋯ 里能删', (tester) async {
     var developer = true;
     final plugins = _plugins(developerMode: () => developer);
     await tester.runAsync(plugins.load);
@@ -343,11 +349,10 @@ void main() {
     developer = false;
     plugins.developerModeChanged();
     await pump();
-    expect(find.text('暂不可用'), findsOneWidget);
-    expect(findDotted('青果教务 JS · 开发者模式关着，已停用'), findsOneWidget);
+    expect(find.text('暂不可用'), findsNothing);
+    expect(find.text('本机测试学校'), findsOneWidget);
+    expect(schools.byId(added.entry!.profile.id)?.availability, EduSchoolAvailability.available);
 
-    developer = true;
-    plugins.developerModeChanged();
     await tester.runAsync(() => plugins.remove('io.github.huverse.kingo'));
     await pump();
     expect(find.text('暂不可用'), findsOneWidget);
@@ -388,12 +393,12 @@ void main() {
     plugins.developerModeChanged();
     await tester.pumpAndSettle();
     expect(find.text('写一个插件'), findsNothing);
-    expect(find.text('从文件安装'), findsNothing);
+    expect(find.text('从文件安装'), findsOneWidget);
   });
 
   // 新页面在 360dp 大字号、宋体加粗体文本与 411dp 标准下不裁字、不剩一行标点、不留孤字（口径同 text_layout_test.dart）。
   for (final (font, width, scale, bold) in [('maple', 360.0, 1.3, false), ('serif', 360.0, 1.3, true), ('maple', 411.0, 1.0, false)]) {
-    testWidgets('排版：$font ${width.toInt()}dp ×$scale${bold ? ' 粗体文本' : ''}：插件列表、安装说明、详情、日志、选择与添加学校', (tester) async {
+    testWidgets('排版：$font ${width.toInt()}dp ×$scale${bold ? ' 粗体文本' : ''}：插件列表、详情、日志、选择与添加学校', (tester) async {
       tester.view.devicePixelRatio = 3;
       tester.view.physicalSize = Size(width * 3, 1800 * 3);
       tester.platformDispatcher.textScaleFactorTestValue = scale;
@@ -419,7 +424,7 @@ void main() {
       await page(EduPluginsPage(plugins: plugins, pickFile: () async => null));
       expect(problems(), isEmpty, reason: '插件列表');
       await _tap(tester, '从文件安装');
-      expect(problems(), isEmpty, reason: '安装说明');
+      expect(find.text('安装本机插件'), findsNothing);
       await page(EduPluginDetailPage(plugins: plugins, id: 'io.github.huverse.kingo'));
       await _tap(tester, '自检');
       expect(problems(), isEmpty, reason: '插件详情');

@@ -6,9 +6,9 @@
 
 - rollouts.dart 的 nextReview 按灰度时钟计算点名、账号满天数和规则变化的下次复核时间。targetUntil 提供有效点名的截止时刻，供 app_anime_widgets.dart 发布快照。
 
-- edu_plugins.dart：设备级插件安装、删除、契约自检、开发者模式可用性与通知；接收字节和选择器给出的文件名，按包内容校验，使用 domain 注入的存储、读包、自检端口；日志仅内存，每插件最多 eduPluginLogLimit 条。
+- edu_plugins.dart 管设备级插件的安装、删除、契约自检、可用性和通知。选择器给出的文件按包内容校验，存储、读包和自检经 domain 端口注入。开发者模式的运行日志只留内存，每插件最多 eduPluginLogLimit 条。
 
-- edu_schools.dart：设备级学校注册表 EduSchools（人工决策在类上）：本机加载、稳定排序、搜索、逐字段校验、自填增删和最近选校（自填学校所属插件停用、不兼容、下架或已删除时仍列在暂不可用并允许删除，loginSchool 只选可用学校）；删除前经注入回调查询账号占用，变更排队且保存成功后才通知；withSchoolBinding 在同一锁内核对学校并执行登录落库，人工决策在方法上。
+- edu_schools.dart 的 EduSchools 管本机学校、搜索和最近选校。自填学校允许改址，按新来源重新登录，旧绑定和凭据不迁移，见 updateCustomAddress。删除仍核对账号占用，变更与登录落库共用 withSchoolBinding 的锁，保存成功后才通知。
 
 - campus_sync.dart：显式同步的唯一编排入口 CampusSync。遇到教务要求改密立即停止，手动提示重新登录，auto_sync.dart 记为暂停。
   - 先刷新学期列表，再按所选学年依次处理：先同步全部学期的课表，再逐学期同步作息和成绩；每个实例内按顺序逐项请求。
@@ -60,7 +60,7 @@
 
 - edu_distribution_test.dart、edu_distribution_binding_test.dart：目录、安装与同意、升级回滚和下架、取消与刷新竞争、迟到下载进度不恢复状态或覆盖新任务、同步版本固定、切换账号晚到结果。
 
-- edu_schools_test.dart：学校排序搜索、地址与身份规范化一致、并发上限与写入失败、占用阻止删除、最近选校；账号联动与后台同源加载见 edu_school_account_test.dart；删除与绑定两个顺序、失败回滚与取消守护在 edu_school_binding_race_test.dart。
+- edu_schools_test.dart 覆盖排序搜索、地址校验、并发写入与失败、占用保护和最近选校。改址后的账号隔离与后台加载见 edu_school_account_test.dart，改址和删除与登录绑定的竞争见 edu_school_binding_race_test.dart。
 
 - campus_sync_test.dart、sync_ui_test.dart、transition_sync_test.dart（同步编排与同步界面）；auto_sync_test.dart（到期规则、账号库、自动同步编排与打扰时机的先后）；sync_merge_test.dart（合并页、手动同步流程、打扰时机弹窗、自动同步设置）
 - reminder_test.dart、home_widget_test.dart（课前提醒、小组件）；campus_timetable_test.dart（本应用课表今天的课）

@@ -99,8 +99,7 @@ class _AboutPageState extends State<AboutPage> {
     }
   }
 
-  // 连点版本号 7 次开启开发者模式（同 Android 系统的开发者选项，开工前已向用户说明的默认做法）：两次点按隔 2 秒以上重新数，
-  // 第 4 次起提示还差几次，第 7 次先说明会记什么、确认了才开；已经开着时点一下提示一次。开启后本页多一项「开发者选项」。
+  // [人工决策-2026-12-24 17:20:00] 连点版本号第 7 次直接开启开发者模式。间隔满 2 秒重新计数，第 4 次起提示剩余次数。
   int _taps = 0;
   DateTime? _lastTap;
   Future<void> _tapVersion() async {
@@ -118,14 +117,6 @@ class _AboutPageState extends State<AboutPage> {
       return;
     }
     _taps = 0;
-    final agreed = await showCampusConfirm(
-      context,
-      title: '开启开发者模式',
-      // 长文案：开启前写明本机日志记什么、存多久（隐私政策第十三节）。
-      message: '运行日志（页面切换、请求接口与耗时、卡顿与内存）写进本机，最多 7 天、20MB，不自动上传；不记密码、Cookie、链接与请求内容。',
-      action: '开启',
-    );
-    if (!agreed || !mounted) return;
     await developer.setEnabled(true);
     if (mounted) showCampusToast(context, '已开启开发者模式');
   }

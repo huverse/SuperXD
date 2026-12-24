@@ -66,7 +66,7 @@
 - display_orientation.dart 定义方向、系统栏租约与隐身防截屏端口。平台适配见 display_orientation_device.dart。
 
 - edu_catalog.dart：教务签名目录的严格解析、配置学校选项、下载端口与授权范围子集比较（按路径段边界判断），数量和大小上限集中在这里。
-- edu_plugin.dart：脚本插件清单严格解析、许可名单、版本、网络声明与 $school 基础路径及路径段匹配辅助（[人工决策] 在 matchesEduPathPrefix 处）；字段错误携带路径，readCookies 只声明允许读取的 Cookie 名。
+- edu_plugin.dart：脚本插件清单严格解析、单个 SPDX 许可标识符格式、版本、网络声明与 $school 基础路径及路径段匹配辅助（[人工决策] 在 matchesEduPathPrefix 处）；字段错误携带路径，readCookies 只声明允许读取的 Cookie 名。
 
 - campus_gateway.dart 的 PasswordPolicy、PasswordChangeView 表达改密规则和待输入项。edu_adapter.dart 的 EduPasswordAdapter 是内置可选端口，公开脚本能力不变。
 - edu_adapter.dart：教务协议端口、能力、会话快照、不透明学期标识与显式空结果，成绩抬头的归属标识与显示名分开传递；数据只在宿主边界转成页面视图。
@@ -145,7 +145,7 @@
 - challenge.dart：挑战与积分（人工决策见 lib/playground/challenge/challenge_rules.dart）：挑战列表 ChallengeCatalog 与 ChallengeSummary（含门票 ticket）、挑战卡带关卡图（每关档位 tiers 与边 edges）；一局 ChallengeRun（服务器时刻、罚时、终章 ChallengeFinal、关卡 ChallengeLevel 的状态（含等开门）、字母、预计用时、要求的最少步数、门 ChallengeGate、门上的数改写哪一处 ChallengeConsume（valueOf 按余数加偏移算）、加试题跟在哪一关、开着或过了时的题面、结算 ChallengeResult）、判定 ChallengeVerdict（碎片只在这里给一次、追加的加试题）、开门与终章的结果 ChallengeEntry、积分 PointsSummary（余额、要过期的、近 12 个月获得 earned、等级 level 与到下一级要的 nextLevelAt，等级档数 pointsLevelCount）与流水 PointsEntry、PointsBatch；失败 ChallengeException（ChallengeFailure，runActive 附进行中那一局、runOver 与 levelLocked 附服务器的现状、pointsShort 是积分不够付门票）；中转端口 ChallengeClient（relay 实现，按 AppAccountRef 用那个应用账号签名；deleteData 删这个账号的积分、挑战与解锁）与游乐场用的 ChallengeHub（application 实现，跟着当前的应用账号，changes 通知登录状态变化；不再要求登录教务）。
 - unlock.dart：解锁（隐藏服务与新游戏抢先玩，规则见服务端 src/modules/unlock/unlock_rules.ts，清单是 rollout.dart 的 RolloutUnlock）：这个账号此刻的状态 UnlockState（等级与能用的编号）、失败 UnlockException（UnlockFailure）、中转端口 UnlockClient（relay 实现）与页面用的 UnlockAccess（application 实现：locked、offer、purchasable、refresh、buy，changes 通知变化）。
 - nearby_radio.dart：面对面私信的传输端口 NearbyRadio（device 实现，人工决策见 social/nearby_service.dart）：状态 NearbyRadioState（没开、启动中、就绪、蓝牙关着、没权限、安卓 11 定位开关关着、不支持、失败）、附近的手机 NearbyPeer（这一次的连接标识与读到的出现标记）、发送失败 NearbyRadioException（rejected 是对方没收下）；只送字节、不认人。
-- network_policy.dart：联网偏好 NetworkMode（联网、仅本机）与仅本机要关的服务 localModeDenied、判定 networkModeAllows、本机记录端口 NetworkModeMemory（[人工决策] 在文件尾 11-16 22:24:59 那条）；漫画按用户手动访问和自动外发分开登记，见 mangaBrowse 至 mangaSync。动漫联网用途从 animeBrowse 到 animeWebResolve，按 D5 限制仅本机模式下的联网。联网服务登记表 NetworkService（11-16 起含健康回报 appHealth 与新版本反馈 appFeedback，11-19 加电影院 cinema；应用里每一项会主动联网的服务一项，名字发出后不改，新增会联网的服务先在这里登记）与联网策略 NetworkPolicy（这项服务现在能不能联网；默认 OnlineNetworkPolicy 全部允许），组合根的生命周期钩子按它决定做不做（[人工决策] 在文件头）。
+- network_policy.dart 登记 NetworkService 与按用途核对的 NetworkPolicy。仅本机按 localModeDenied 只暂停应用账号、中转私信、挑战积分、解锁、节日抽奖和健康回报。教务插件、漫画与动漫按各自偏好联网，见 network_mode_test.dart。
 - quick_nav.dart：今天页侧栏的常用与最近（人工决策见 page/side_drawer.dart 的 SideDrawerPanel）：QuickNavPrefs（常用为空表示没编辑过、用组合根给的默认；最近最新在前、最多 quickRecentLimit 个；fromJson 是本机文件的外部输入边界，常用最多 quickPinnedLimit 个）、本机记录端口 QuickNavMemory（local 实现）、搜索排序 quickNavRank（名字开头、名字里有、别名里有三档）。
 - app_health.dart：分批更新的健康回报与新版本反馈（[人工决策] 在文件头，服务端判定见 server/src/modules/app_health/app_health_rules.ts）：按校园日加版本的一项 HealthDay（11-27 起同一天每个用过的版本一项，[人工决策] 在文件头；版本、有没有致命错误、发过没有、只在本机的 since 给上次退出原因认版本，11-17 起另有本机原始数：各启动档的次数 launches 与帧数、慢帧数，发出去的只是中位启动档 launchTier 与慢帧档 frameTier，档位界线 healthLaunchBounds、healthSlowBounds、少于 healthFrameMinimum 帧不报）与本机记录 HealthRecord（另有当前版本第一次打开的日子与反馈交过没有）、只留最近几天 healthRecent（最多 healthEntryLimit 项）、某一刻在用的那一项 healthDayAt、该发的 healthDue、给不给反馈入口 healthFeedbackOpen、失败 AppHealthException（rejected 是服务器拒收）、中转端口 AppHealthClient（device 实现）与本机记录端口 AppHealthMemory（local 实现）。
 - leisure.dart：娱乐与积分开关的来由（[人工决策] 在文件头：11-15 两条，11-16 起由联网偏好取代、不再单独收起游乐场），没有代码；删除数据在 application/leisure.dart。
@@ -211,4 +211,4 @@
 - 命令：grep -rn 人工决策- lib/domain
 - 本目录的标记位于灰度（rollout.dart 文件头，含 11-16 混合判定与本机签名上传两条）、功能开关登记（feature_flags.dart 文件头）、自动同步与三方合并（auto_sync.dart 文件头）、共用请求内核（campus_http.dart 的 CampusHttp）、日志出口、节次展开、单周调整、按课名合并、版本恢复、开发者的话（developer_note.dart 文件头）、打扰时机的安静期（interruption.dart 文件头）、节日（festival.dart 文件头）、娱乐与积分的开关（leisure.dart 文件头）、诊断包上传（diagnostic_upload.dart 文件头）、字体裁剪与字体包（font_pack.dart 文件头）。
 
-- edu_plugin_manifest_test.dart：清单逐字段拒绝、许可白名单、readCookies、pacing.pathPrefixes 共用配额与版本规则。
+- edu_plugin_manifest_test.dart：清单逐字段拒绝、单个 SPDX 许可标识符格式、readCookies、pacing.pathPrefixes 共用配额与版本规则。
