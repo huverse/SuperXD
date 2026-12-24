@@ -9,6 +9,7 @@ import 'package:http/testing.dart';
 
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/life_money.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_client.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_coupons_page.dart';
@@ -47,6 +48,7 @@ class _FakeZhuli {
   final replaced = <String>{};
   // 这个账号从没用过水：查最近一单回 error_record_not_exist。
   var noRecord = false;
+  String? blockOnce;
   var captchaNext = false;
   String? captchaExpected;
   var balance = '17.4900';
@@ -59,6 +61,10 @@ class _FakeZhuli {
 
   late final client = MockClient((request) async {
     requests.add(request.url);
+    if (request.url.path == blockOnce) {
+      blockOnce = null;
+      return http.Response('<html>blocked</html>', 429);
+    }
     if (retryRead?.path == request.url.path) await retryRead!.respond();
     if (holdResponse case final gate?) await gate.future;
     final query = request.url.queryParameters;
@@ -196,6 +202,9 @@ void main() {
       expect((wrong.failure, wrong.message), (ZhuliFailure.captchaRequired, '验证码不对，换一张再输'));
       final rejected = await call({'result': false, 'msg': '密码错误，请重新输入'});
       expect((rejected.failure, rejected.message), (ZhuliFailure.rejected, '密码错误，请重新输入'));
+      final unsafe = await call({'result': false, 'err_msg': 'synthetic_secret', 'msg': '密码 123456'});
+      expect(unsafe.code, isEmpty);
+      expect(unsafe.message, isNot(anyOf(contains('synthetic_secret'), contains('123456'))));
       final sign = await call({'result': false, 'err_msg': 'api_sign_error'});
       expect((sign.failure, sign.message), (ZhuliFailure.sessionExpired, '请求校验没通过，稍后再试'), reason: '别处登录换掉了签名密钥，同会话过期去重登');
       final missing = await call({'result': false, 'err_msg': 'error_record_not_exist'});
@@ -208,7 +217,7 @@ void main() {
       expect(() => decodeZhuliProfile(raw), throwsA(isA<ZhuliException>().having((error) => error.failure, 'failure', ZhuliFailure.invalidResponse)));
     });
 
-    test('回 403、405、429 就停 30 秒（同胖乖，人工决策见 life_http_brake.dart）：这个域名这段时间里不再发请求、不读拦截页，别的域名照常', () async {
+    test('回 403、405、429 暂停这个域名的自动请求，手动可重试，其他域名照常', () async {
       for (final status in [403, 405, 429]) {
         final hosts = <String>[];
         final transport = ZhuliHttp(client: MockClient((request) async {
@@ -216,10 +225,15 @@ void main() {
           return request.url.host == 'zhuli999.whxinna.com' ? _reply('<html>blocked</html>', status) : _reply({'result': true}, 200);
         }));
         Future<Object?> call(String host) => transport.get(Uri.parse('https://$host'), '/x', {}, key: 'K');
-        await expectLater(call('zhuli999.whxinna.com'), throwsA(isA<ZhuliException>().having((error) => (error.failure, error.message), 'failure', (ZhuliFailure.blocked, '住理生活暂时拒绝访问，30 秒后再试'))), reason: '$status');
+        await expectLater(call('zhuli999.whxinna.com'), throwsA(isA<ZhuliException>().having((error) => (error.failure, error.message), 'failure', (ZhuliFailure.blocked, '住理生活拒绝访问（HTTP $status），自动请求暂停 30 秒，可手动重试'))), reason: '$status');
         await expectLater(call('zhuli999.whxinna.com'), throwsA(isA<ZhuliException>().having((error) => error.failure, 'failure', ZhuliFailure.blocked)));
         await call('mp.whxinna.com');
         expect(hosts, ['zhuli999.whxinna.com', 'mp.whxinna.com'], reason: '停着的域名第二次没发出去：$status');
+        await expectLater(LifeHttpBrake.manualRetry(() => call('zhuli999.whxinna.com')), throwsA(isA<ZhuliException>().having((error) => error.message, 'message', contains('HTTP $status'))));
+        expect(hosts.last, 'zhuli999.whxinna.com');
+        await expectLater(call('zhuli999.whxinna.com'), throwsA(isA<ZhuliException>().having((error) => error.failure, 'failure', ZhuliFailure.blocked)));
+        expect(hosts, hasLength(3), reason: '手动重试仍被拦时，自动请求继续冷却');
+        transport.close();
       }
     });
   });
@@ -328,27 +342,43 @@ void main() {
     });
     tearDown(() => fixture.close());
 
-    testWidgets('没登录时是登录表单：先取同意，登录后显示余额与券余额（服务端给的数）', (tester) async {
+    testWidgets('登录表单直接提交，不弹工具协议或写入同意记录，余额与券余额按服务端显示', (tester) async {
       await open(tester);
       expect(find.text('住理生活手机号'), findsOneWidget);
       await tester.enterText(find.widgetWithText(TextField, '住理生活手机号'), _phone);
       await tester.enterText(find.widgetWithText(TextField, '密码（6 位数字）'), _password);
       await tester.tap(find.text('登录'));
       await _settle(tester);
-      expect(find.text('使用住理生活'), findsOneWidget);
-      await tester.tap(find.text('同意并登录'));
-      await _settle(tester);
+      expect(find.text('使用住理生活'), findsNothing);
+      expect(fake.count('/webapi/users/login'), 1);
       expect(find.text('¥17.49'), findsOneWidget);
       expect(find.text('¥176.35'), findsOneWidget);
       expect(find.text('1 张可用'), findsOneWidget);
       expect(find.text('合成学院'), findsOneWidget);
       expect(find.text('138****0001'), findsOneWidget);
-      expect(await tester.runAsync(() => fixture.store.consent(ZhuliService.serviceId, ZhuliService.consentVersion)), isTrue);
+      expect(await tester.runAsync(() => fixture.store.consent(ZhuliService.serviceId, 'zhuli-2')), isFalse);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('登录遇 429 显示状态码，冷却期内允许手动重试', (tester) async {
+      fake.blockOnce = '/webapi/users/login';
+      await open(tester);
+      await tester.enterText(find.widgetWithText(TextField, '住理生活手机号'), _phone);
+      await tester.enterText(find.widgetWithText(TextField, '密码（6 位数字）'), _password);
+      await tester.tap(find.text('登录'));
+      await _settle(tester);
+      expect(find.textContaining('HTTP 429'), findsOneWidget);
+      expect(find.textContaining('blocked'), findsNothing);
+      expect(fake.count('/webapi/users/login'), 1);
+      expect((await tester.runAsync(service.state))!.accounts, isEmpty);
+      await tester.tap(find.text('登录'));
+      await _settle(tester);
+      expect(fake.count('/webapi/users/login'), 2);
+      expect(find.text('¥17.49'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
 
     testWidgets('住理要图形验证码时原地出验证码，输对了才登进去；输错写明再换一张', (tester) async {
-      await tester.runAsync(() => fixture.store.grantConsent(ZhuliService.serviceId, ZhuliService.consentVersion));
       fake
         ..captchaNext = true
         ..captchaExpected = 'AB12';
@@ -378,7 +408,6 @@ void main() {
       expect(find.text('密码错误，请重新输入'), findsOneWidget);
       final phoneField = tester.widget<TextField>(find.widgetWithText(TextField, '住理生活手机号'));
       expect((phoneField.controller!.text, phoneField.enabled), (_phone, false));
-      await tester.runAsync(() => fixture.store.grantConsent(ZhuliService.serviceId, ZhuliService.consentVersion));
       await tester.enterText(find.widgetWithText(TextField, '密码（6 位数字）'), '222222');
       await tester.tap(find.text('登录'));
       await _settle(tester);

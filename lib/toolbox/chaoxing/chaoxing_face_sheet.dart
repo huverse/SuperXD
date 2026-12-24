@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:image_picker/image_picker.dart';
 
 import 'package:superxd/toolbox/chaoxing/chaoxing_image_pick.dart';
@@ -17,7 +18,7 @@ import 'package:superxd/toolbox/chaoxing/chaoxing_models.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_store.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
-// 人脸照片：每个账号最多 5 张，照片本身在学习通云盘，这里显示预览、用过几次、有没有被判失败过。
+// 人脸照片：照片本身在学习通云盘，这里显示预览、用过几次、有没有被判失败过。
 // pick 为真时点一张就返回它的 objectId（签到时选这次用哪张）；否则是管理模式，可以删。
 Future<String?> showChaoxingFaceSheet(
   BuildContext context, {
@@ -118,6 +119,9 @@ class _ChaoxingFaceSheetState extends State<_ChaoxingFaceSheet> {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final images = _images;
+    final indexOf = <Key, int>{
+      if (images != null) for (final (index, image) in images.indexed) ValueKey(image.objectId): index,
+    };
     final full = (images?.length ?? 0) >= ChaoxingStore.faceImageLimit;
     return CampusSheetPanel(
       child: Column(
@@ -139,54 +143,64 @@ class _ChaoxingFaceSheetState extends State<_ChaoxingFaceSheet> {
             ),
           ),
           Flexible(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(24, 0, 24, 20),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (images == null && _error == null)
-                    const Padding(padding: EdgeInsets.symmetric(vertical: 24), child: CampusLoading(label: '正在读取…', inline: true))
-                  else if (images != null && images.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      child: Text('还没有人脸照片', style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant)),
-                    )
-                  else
-                    for (final image in images ?? const <ChaoxingFaceImage>[])
-                      _FaceTile(
-                        key: ValueKey(image.objectId),
-                        controller: widget.controller,
-                        image: image,
-                        onPick: widget.pick ? () => Navigator.pop(context, image.objectId) : null,
-                        onRemove: widget.pick || _working ? null : () => _remove(image),
-                      ),
-                  if (_error != null) ...[
-                    const SizedBox(height: 8),
-                    Text(_error!, style: TextStyle(fontSize: 14, color: palette.danger)),
-                  ],
-                  const SizedBox(height: 12),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      // 处理中只在点的那个按钮上原地转（取图、裁剪与上传都算），其余按钮一起禁用。
-                      for (final (source, icon, label, action) in [
-                        ('profile', CampusIcons.scanFace, '用学习通里存的那张', _fromProfile),
-                        (ImageSource.camera.name, CampusIcons.camera, '现拍一张', () => _upload(ImageSource.camera)),
-                        (ImageSource.gallery.name, CampusIcons.image, '相册选一张', () => _upload(ImageSource.gallery)),
-                      ])
-                        OutlinedButton(
-                          onPressed: _working || full ? null : action,
-                          child: CampusBusyContent(busy: _busySource == source, label: label, busyLabel: '处理中', icon: CampusIcon(icon)),
-                        ),
-                    ],
-                  ),
-                  if (full)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 8),
-                      child: Text('最多存 ${ChaoxingStore.faceImageLimit} 张，删掉一张再加', style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant)),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: CustomScrollView(
+                shrinkWrap: true,
+                // 预览要下载原图，只预取可见区域附近一行，避免打开弹层就拉完整个账号的照片。
+                scrollCacheExtent: const ScrollCacheExtent.pixels(96),
+                slivers: [
+                  if (images != null && images.isNotEmpty)
+                    SliverList.builder(
+                      itemCount: images.length,
+                      findChildIndexCallback: (key) => indexOf[key],
+                      itemBuilder: (context, index) {
+                        final image = images[index];
+                        return _FaceTile(
+                          key: ValueKey(image.objectId),
+                          controller: widget.controller,
+                          image: image,
+                          onPick: widget.pick ? () => Navigator.pop(context, image.objectId) : null,
+                          onRemove: widget.pick || _working ? null : () => _remove(image),
+                        );
+                      },
                     ),
+                  SliverList.list(children: [
+                    if (images == null && _error == null)
+                      const Padding(padding: EdgeInsets.symmetric(vertical: 24), child: CampusLoading(label: '正在读取…', inline: true))
+                    else if (images != null && images.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        child: Text('还没有人脸照片', style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant)),
+                      ),
+                    if (_error != null) ...[
+                      const SizedBox(height: 8),
+                      Text(_error!, style: TextStyle(fontSize: 14, color: palette.danger)),
+                    ],
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        // 处理中只在点的那个按钮上原地转（取图、裁剪与上传都算），其余按钮一起禁用。
+                        for (final (source, icon, label, action) in [
+                          ('profile', CampusIcons.scanFace, '用学习通里存的那张', _fromProfile),
+                          (ImageSource.camera.name, CampusIcons.camera, '现拍一张', () => _upload(ImageSource.camera)),
+                          (ImageSource.gallery.name, CampusIcons.image, '相册选一张', () => _upload(ImageSource.gallery)),
+                        ])
+                          OutlinedButton(
+                            onPressed: _working || full ? null : action,
+                            child: CampusBusyContent(busy: _busySource == source, label: label, busyLabel: '处理中', icon: CampusIcon(icon)),
+                          ),
+                      ],
+                    ),
+                    if (full)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Text('最多存 ${ChaoxingStore.faceImageLimit} 张，删掉一张再加', style: TextStyle(fontSize: 14, color: palette.onSurfaceVariant)),
+                      ),
+                    const SizedBox(height: 20),
+                  ]),
                 ],
               ),
             ),

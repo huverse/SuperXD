@@ -6,7 +6,6 @@ import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/anime_kazumi_rule.dart';
 import 'package:superxd/domain/anime_media_resolve.dart';
-import 'package:superxd/domain/anime_rule_origins.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
@@ -147,22 +146,19 @@ class _AnimeRuleDiagnosticsState extends State<AnimeRuleDiagnostics> {
     _cancel();
   });
 
-  Future<bool> _allow(AnimeRuleRequest request, String stage) async {
-    if (!_online) return true;
-    if (request.url.scheme != 'https') throw const FormatException();
-    return showCampusConfirm(
-      context,
-      title: '允许草稿测试$stage？',
-      message: '${request.method} ${request.url.origin}\n将向此来源发送$stage参数。先检查请求内容。',
-      action: '允许这次',
-    );
-  }
-
-  Future<T> _parse<T>(T Function(_Sample) parser, _Sample sample) async {
+  Future<T> _parse<T extends Object>(T Function(_Sample) parser, _Sample sample) async {
     if (sample.text.isEmpty || sample.text.length > 128 * 1024) {
       throw const FormatException();
     }
-    return sample.text.length > 4096 ? await compute(parser, sample) : parser(sample);
+    // 短样本也可能触发耗时正则。工作区会在停止或到期时结束解析线程。
+    final captcha = sample.rule.antiCrawlerConfig;
+    if (sample.text.length > 4096 || captcha.enabled && captcha.captchaDetectType == 3) {
+      const timeout = Duration(seconds: 2);
+      final run = widget.service.ports.runRuleSample;
+      if (run != null) return run(sample, parser, cancel: _stop!, timeout: timeout);
+      return compute(parser, sample).timeout(timeout);
+    }
+    return parser(sample);
   }
 
   Future<void> _test({bool first = false, AnimeRuleSearchItem? item}) async {
@@ -181,14 +177,13 @@ class _AnimeRuleDiagnosticsState extends State<AnimeRuleDiagnostics> {
       _draft.testing = true;
       _active = stage;
     });
-    // 网关合并请求和解析，只报本机实测总耗时。计时排除等待用户确认的时间。
+    // [人工决策-2026-12-24 17:20:00] 主动测试直接执行，仍通过网关检查联网策略和对端。
     final watch = Stopwatch();
     try {
       final draft = _draft.build(saving: false, chapters: first || item != null);
       final rule = _online ? importKazumiRules(exportRuleForShare(draft).json).single : draft;
       if (item == null) {
         final request = buildSearchRequest(rule, keyword);
-        if (!await _allow(request, '搜索') || stop.isCompleted) return;
         watch.start();
         if (!_online) {
           _report(stage, '本机样本，未联网');
@@ -223,7 +218,6 @@ class _AnimeRuleDiagnosticsState extends State<AnimeRuleDiagnostics> {
       }
       final ref = item.sourceRef;
       final request = buildChaptersRequest(rule, ref);
-      if (!await _allow(request, '选集') || stop.isCompleted) return;
       watch
         ..reset()
         ..start();
@@ -297,11 +291,9 @@ class _AnimeRuleDiagnosticsState extends State<AnimeRuleDiagnostics> {
 
     try {
       final rule = _draft.build(saving: false, chapters: true);
-      final origins = animeRuleOrigins(rule);
-      final hosts = {for (final origin in origins) Uri.parse(origin).host};
-      final page = campusPublicUrl(episode.url, allowedHosts: hosts);
-      if (page == null || !origins.contains(page.origin)) {
-        result('播放地址不在规则声明的来源内', failed: true);
+      final page = campusPublicUrl(episode.url);
+      if (page == null) {
+        result('播放地址不是有效的公网地址', failed: true);
         return;
       }
       final path = page.path.toLowerCase();
@@ -324,7 +316,7 @@ class _AnimeRuleDiagnosticsState extends State<AnimeRuleDiagnostics> {
         return;
       }
       final resolver = workspace.mediaResolver;
-      // 草稿只授权本次确认的播放页主机，不带规则的请求头、脚本或其他域名。
+      // [人工决策-2026-12-24 17:20:00] 动态播放器和 CDN 可跨域。入口仍须公网且不带脚本或凭据。
       final input = AnimeMediaResolveRequest(
         episodePageUrl: page,
         allowedHosts: {page.host},
@@ -334,13 +326,6 @@ class _AnimeRuleDiagnosticsState extends State<AnimeRuleDiagnostics> {
         result('检查播放页地址', failed: true);
         return;
       }
-      final confirmed = await showCampusConfirm(
-        context,
-        title: '允许草稿测试取流？',
-        message: '将在隔离窗口访问 ${page.origin}，检查首集媒体地址。',
-        action: '允许这次',
-      );
-      if (!confirmed || stop.isCompleted) return;
       if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
           !mounted ||
           ModalRoute.of(context)?.isCurrent != true) {
@@ -373,12 +358,7 @@ class _AnimeRuleDiagnosticsState extends State<AnimeRuleDiagnostics> {
               },
             );
         if (stop.isCompleted) return;
-        final found = outcome.candidates
-            .where(
-              (c) =>
-                  c.url.origin == page.origin && (c.format == AnimeMediaFormat.mp4 || c.format == AnimeMediaFormat.hls),
-            )
-            .length;
+        final found = outcome.candidates.length;
         if (outcome.status == AnimeMediaResolveStatus.found && found > 0) {
           result('找到 $found 个媒体地址，未试播');
         } else {

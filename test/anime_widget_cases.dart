@@ -237,12 +237,8 @@ void animeWidgetTests() {
         await tester.see(find.text('合成片名'));
         await tester.tapWhenReady(find.text('搜索'));
         await tester.pumpAndSettle();
-        if (consented) {
-          expect(service.searches, ['合成片名']);
-        } else {
-          expect(find.text('同意并搜索'), findsOneWidget);
-          await tester.tapWhenReady(find.text('取消'));
-        }
+        expect(find.text('同意并搜索'), findsNothing);
+        expect(service.searches, ['合成片名']);
       });
     });
   }
@@ -618,7 +614,7 @@ void animeWidgetTests() {
     });
   });
 
-  testWidgets('更多页开启无痕，二次确认清除只影响动漫，不破坏普通影院', (tester) async {
+  testWidgets('更多页开启无痕，确认清除只影响动漫，不破坏普通影院', (tester) async {
     await _withCinema(tester, (cinema) async {
       await tester.resolve(cinema.seed());
       await cinema.show();
@@ -644,7 +640,6 @@ void animeWidgetTests() {
       await tester.tapWhenReady(find.byTooltip('返回'));
       await tester.tapWhenReady(find.text('隐私与高级'));
       await tester.tapWhenReady(find.text('清除全部动漫数据'));
-      await tester.tapWhenReady(find.text('继续'));
       await tester.see(find.text('确认清除动漫数据？'));
       expect(await tester.resolve(workspace.listHistory()), hasLength(2));
       await tester.tapWhenReady(find.text('确认清除'));

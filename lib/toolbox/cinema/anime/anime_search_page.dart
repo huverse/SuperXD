@@ -78,14 +78,7 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
   _SearchTerms? _query;
   List<_Filter> _draft = const [];
 
-  bool _localOnly({bool manualTag = false}) {
-    try {
-      return _browse?.autoBrowseAllowed != true;
-    } on UnimplementedError {
-      // 未提供自动浏览策略时，仅详情中主动点选的这次标签可沿用手动浏览权限。
-      return !manualTag || _service.ports.detail?.browseAllowed != true;
-    }
-  }
+  bool get _localOnly => _browse?.autoBrowseAllowed != true;
 
   @override
   void initState() {
@@ -101,8 +94,7 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
           : tag == null
           ? _SearchTerms.parse(input)
           : _SearchTerms(input == 'tag:$tag' ? '' : input, [('literal', tag)]);
-      final manualTag = !widget.literalTitle && (tag != null || terms.has('tag')) && terms.keyword.isEmpty;
-      unawaited(_submit(terms, local: _localOnly(manualTag: manualTag)));
+      unawaited(_submit(terms));
     }
     if (!_service.settings.incognito) unawaited(_readHistory());
   }
@@ -214,7 +206,7 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
     setState(() {
       _query = terms;
       _pending = pending;
-      _local = browse == null || (local ?? _localOnly());
+      _local = browse == null || (local ?? _localOnly);
       _direct = direct;
       _appending = more;
       _error = null;
@@ -278,7 +270,7 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
     }
     final result = await _service.pushSheet<_FilterResult>(
       context,
-      (_) => AnimeSearchFiltersSheet._(initial: _input(), local: _localOnly()),
+      (_) => AnimeSearchFiltersSheet._(initial: _input(), local: _localOnly),
     );
     if (!mounted || result == null) return;
     if (result.replaced) showCampusToast(context, '相同条件已改用点选的值');
@@ -682,7 +674,7 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
                         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                         physics: const AlwaysScrollableScrollPhysics(),
                         slivers: [
-                          if (_query == null ? _localOnly() : _local) SliverToBoxAdapter(child: _localNotice()),
+                          if (_query == null ? _localOnly : _local) SliverToBoxAdapter(child: _localNotice()),
                           if (_draft.isNotEmpty)
                             SliverPadding(
                               padding: const EdgeInsets.only(bottom: CampusGap.medium),

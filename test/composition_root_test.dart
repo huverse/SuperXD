@@ -138,7 +138,7 @@ void main() {
     expect(_logged.where((line) => line.startsWith('[RelayEgress]')), isEmpty);
   }
 
-  test('教务目录接线：首次同意前与仅本机不刷新，恢复联网后补做', () async {
+  test('教务目录接线：首次同意前不刷新，同意后仅本机也检查，改回联网不重复检查', () async {
     final support = await Directory.systemTemp.createTemp('edu-hook-');
     addTearDown(() => support.delete(recursive: true));
     final store = await AccountStore.open(directory: path.join(support.path, 'db'));
@@ -158,19 +158,20 @@ void main() {
       if (distribution.refreshing && distribution.refreshError == null) starts++;
     });
     final hooks = AppHooks(agreed: agreed.future, policy: network);
+    addTearDown(hooks.dispose);
     watchEduDistribution(distribution, hooks);
     _cycle();
     await _settle();
     expect(starts, 0);
     await network.setMode(NetworkMode.local);
     agreed.complete();
-    await _settle();
+    await _until(() => !distribution.refreshing && distribution.refreshError != null, '仅本机也应发起一次目录检查');
+    expect(starts, 1);
     _cycle();
     await _settle();
-    expect(starts, 0);
-    expect(distribution.refreshError, isNull);
+    expect(starts, 1, reason: '失败冷却期内回前台不重复检查');
     await network.setMode(NetworkMode.online);
-    await _until(() => !distribution.refreshing && distribution.refreshError != null, '恢复联网应补做一次目录检查');
+    await _settle();
     expect(starts, 1);
     expectNoHookErrors();
   });

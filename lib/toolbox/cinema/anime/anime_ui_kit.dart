@@ -35,6 +35,8 @@ abstract final class AnimeWidth {
 }
 
 /// 内容列只负责限宽。横向留白由各自的 sliver 或横滚条提供。
+/// 使用顶部居中且 heightFactor: 1，在松高度弹层（如 CampusSheetPanel）中紧贴顶部不产生大段留白，
+/// 在紧高度容器（Scaffold/Expanded）中照常铺满可用高度。
 class AnimeContent extends StatelessWidget {
   const AnimeContent({super.key, required this.width, required this.child});
 
@@ -42,7 +44,9 @@ class AnimeContent extends StatelessWidget {
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => Center(
+  Widget build(BuildContext context) => Align(
+    alignment: Alignment.topCenter,
+    heightFactor: 1,
     child: ConstrainedBox(
       constraints: BoxConstraints(maxWidth: width),
       child: child,
@@ -321,7 +325,7 @@ class _AnimeErrorCardState extends State<AnimeErrorCard> {
     final unsupported = widget.error is UnsupportedError;
     if (code == AnimeGatewayError.cancelled) return const SizedBox.shrink();
     final (title, subtitle) = switch (code) {
-      AnimeGatewayError.denied => ('仅本机模式未联网', '点一下只加载这一次'),
+      AnimeGatewayError.denied => ('联网设置已关闭动漫浏览', null),
       AnimeGatewayError.timeout => ('番剧库响应太慢', null),
       AnimeGatewayError.rateLimited ||
       AnimeGatewayError.quotaExceeded => ('请求太频繁', _remaining > 0 ? '$_remaining 秒后可以重试' : null),
@@ -333,7 +337,6 @@ class _AnimeErrorCardState extends State<AnimeErrorCard> {
       null || AnimeGatewayError.cancelled => ('加载失败', '稍后再试'),
     };
     final (action, icon) = switch (code) {
-      AnimeGatewayError.denied => ('加载', CampusIcons.download),
       AnimeGatewayError.invalidInput => ('修改条件', CampusIcons.filter),
       _ => ('重试', CampusIcons.sync),
     };

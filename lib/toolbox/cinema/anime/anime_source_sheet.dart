@@ -138,6 +138,8 @@ class _SourceRow {
   final AnimeExtensionItem item;
   String query = '';
   AnimeSourceHit? hit;
+  AnimeRuleSearchItem? challengedMatch;
+  bool verifying = false;
   Completer<void>? probe;
   List<AnimeRouteMeasurement> routes = const [];
 
@@ -147,6 +149,7 @@ class _SourceRow {
 
   int? elapsedMs;
   AnimeSourceStatus? get status => switch (hit?.status) {
+    _ when challengedMatch != null => AnimeSourceStatus.needVerify,
     AnimeSourceStatus.ok when hit?.value?.captchaDetected == true => AnimeSourceStatus.needVerify,
     AnimeSourceStatus.ok when matches.isEmpty => AnimeSourceStatus.noMatch,
     final status => status,
@@ -207,6 +210,8 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
   late final int _workspaceGeneration;
   AnimeRuleSearchItem? _match;
   Completer<void>? _fetching;
+  Completer<void>? _verification;
+  _SourceRow? _verified;
   _Selection? _selection;
   Future<void>? _preparation;
   Map<String, AnimeEpisode>? _savedEpisodes;
@@ -215,6 +220,7 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
   int _generation = 0;
 
   AnimeSourcePort get _port => widget.service.ports.sources!;
+  bool get _verificationOverlay => _verification != null || _verified != null;
   bool get _foreground =>
       !_closed &&
       mounted &&
@@ -241,7 +247,8 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
     if (_closed) return;
     if (state == AppLifecycleState.resumed) {
       setState(_scheduleUnlock);
-    } else {
+      if (_verified case final row?) _retryVerified(row);
+    } else if (state != AppLifecycleState.inactive || !_verificationOverlay) {
       setState(_cancelAll);
     }
   }
@@ -261,10 +268,14 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
 
   void _cancelAll() {
     _generation++;
+    _verified = null;
+    _verification?.complete();
+    _verification = null;
     _stopSearch();
     for (final source in _sources) {
       source.probe?.complete();
       source.probe = null;
+      source.verifying = false;
     }
     _cancelChapters();
   }
@@ -367,6 +378,7 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       for (final row in rows) {
         row.query = query;
         row.hit = null;
+        row.challengedMatch = null;
         row.elapsedMs = null;
       }
     });
@@ -387,7 +399,8 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       job = stream.listen(
         (hit) {
           final row = pending.remove(hit.sourceId);
-          if (!_foreground || row == null) return;
+          // 用户验证期间，保留同时搜索的其他番源回执；真正退入后台会撤销订阅。
+          if (row == null || !_foreground && !_verificationOverlay) return;
           setState(() {
             row.hit = hit;
             row.elapsedMs = clock.elapsedMilliseconds;
@@ -464,16 +477,45 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
     _search([row], query ?? row.query);
   }
 
+  // [人工决策-2026-12-24 17:20:00] 仅点按验证时打开原生网页，手动完成后只重试这一项。
   Future<void> _verify(_SourceRow row) async {
-    // 搜索端口不交付验证地址或网页会话，不复用仅为播放页授权的观察桥。
+    if (!_foreground || _verification != null || row.cooling) return;
     if (_fetching != null) setState(_cancelChapters);
-    final retry = await showCampusConfirm(
-      context,
-      title: '番源需要验证',
-      message: '当前番源没有提供验证入口。可重新检测，或换一个番源。',
-      action: '重新检测',
-    );
-    if (_foreground && retry && !row.cooling) _retry(row);
+    final port = _port;
+    if (port is! AnimeSourceChallengePort) {
+      showCampusToast(context, '当前设备不支持网页验证');
+      return;
+    }
+    final pending = _verification = Completer<void>();
+    setState(() => row.verifying = true);
+    try {
+      final done = await port.verifySource(row.id, cancel: pending.future);
+      if (pending.isCompleted || !mounted || !done) return;
+      // 原生对话框关闭时可能先送达结果，稍后才恢复 Flutter 窗口焦点。
+      _verified = row;
+      if (_foreground) _retryVerified(row);
+    } catch (error, stack) {
+      if (pending.isCompleted) return;
+      _log('verify_source', error, stack);
+      if (mounted && _foreground) showCampusToast(context, '验证未完成，请重试');
+    } finally {
+      if (mounted && _verification == pending) {
+        _verification = null;
+        setState(() => row.verifying = false);
+      }
+    }
+  }
+
+  void _retryVerified(_SourceRow row) {
+    _verified = null;
+    if (!_foreground || row.cooling || !_sources.contains(row) || row.status != AnimeSourceStatus.needVerify) return;
+    final match = row.challengedMatch;
+    if (match != null && _selected == row) {
+      row.challengedMatch = null;
+      unawaited(_chapters(row, match));
+    } else {
+      _retry(row);
+    }
   }
 
   Future<void> _probe(_SourceRow row) async {
@@ -519,6 +561,7 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
     final pending = Completer<void>();
     setState(() {
       _match = match;
+      source.challengedMatch = null;
       _fetching = pending;
     });
     try {
@@ -531,6 +574,8 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       final seasons = await widget.service.workspace.listSeasons(widget.subject.subjectId);
       if (pending.isCompleted || !mounted) return;
       _selection = _Selection(widget.subject, source.id, match, result.roads, seasons.singleOrNull?.seasonId);
+    } on AnimeSourceChallenge {
+      if (!pending.isCompleted && mounted) source.challengedMatch = match;
     } catch (error, stack) {
       if (pending.isCompleted) return;
       _log('source_chapters', error, stack);
@@ -855,7 +900,7 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
           return Column(
             spacing: CampusGap.small,
             children: [
-              const Text('仅本机模式未联网'),
+              const Text('动漫浏览未联网'),
               if (tasks.isEmpty) const Text('还没有下载这部番'),
               if (ports.sources != null && ports.extensions != null && ports.detail?.browseAllowed != false)
                 FilledButton.icon(
@@ -1164,9 +1209,11 @@ class _SourceCard extends StatelessWidget {
                           Text('${formatCampusClock(row.hit!.retryAt!, seconds: true)} 后重试', style: secondary)
                         else if (verify || retry)
                           TextButton.icon(
-                            onPressed: verify ? onVerify : onRetry,
-                            icon: CampusIcon(verify ? CampusIcons.shieldAlert : CampusIcons.sync, size: 16),
-                            label: Text(verify ? '验证' : '重试'),
+                            onPressed: row.verifying ? null : verify ? onVerify : onRetry,
+                            icon: row.verifying
+                                ? const CampusLoader(size: 16)
+                                : CampusIcon(verify ? CampusIcons.shieldAlert : CampusIcons.sync, size: 16),
+                            label: Text(row.verifying ? '验证中' : verify ? '验证' : '重试'),
                           ),
                       ],
                     ),

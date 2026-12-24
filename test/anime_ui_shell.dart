@@ -88,13 +88,13 @@ class _Local extends FakeAnimeWorkspace implements AnimeGatewayPort {
 }
 
 class _Network extends ChangeNotifier implements NetworkPolicy {
-  bool local = true;
+  bool browse = false;
 
   @override
-  bool allows(NetworkService service) => !local || service != NetworkService.animeAuto;
+  bool allows(NetworkService service) => service != NetworkService.animeBrowse || browse;
 
   void online() {
-    local = false;
+    browse = true;
     notifyListeners();
   }
 }
@@ -105,7 +105,7 @@ class _Catalogue extends Fake implements AnimeBrowsePort {
   final offsets = <int>[];
 
   @override
-  bool get autoBrowseAllowed => policy.allows(NetworkService.animeAuto);
+  bool get autoBrowseAllowed => policy.allows(NetworkService.animeBrowse);
 
   @override
   Future<AnimeCatalogCalendar<AnimeSubject>> calendar({
@@ -559,7 +559,7 @@ void shellTests() {
     }
   });
 
-  testWidgets('恢复联网后活动栏自动读取，隐藏栏切换镜像后从头加载', (tester) async {
+  testWidgets('恢复动漫浏览后活动栏自动读取，隐藏栏切换镜像后从头加载', (tester) async {
     final policy = _Network();
     addTearDown(policy.dispose);
     final catalog = _Catalogue(policy);
@@ -592,6 +592,12 @@ void shellTests() {
     await service.updateSettings((current) => current.copyWith(bangumiMirror: 'https://second.example.org'));
     await tester.pumpAndSettle();
     expect(catalog.offsets, [0, 1, 0, 1, 0, 1]);
+    await service.updateSettings((current) => current.copyWith(showNsfw: true));
+    await tester.pumpAndSettle();
+    expect(catalog.offsets, [0, 1, 0, 1, 0, 1, 0, 1]);
+    await service.updateSettings((current) => current.copyWith(showNsfw: false));
+    await tester.pumpAndSettle();
+    expect(catalog.offsets, [0, 1, 0, 1, 0, 1, 0, 1, 0, 1]);
   });
 
   testWidgets('五栏共享一次引擎绑定，续播正确保留番外身份和进度，退出后归还句柄', (tester) async {

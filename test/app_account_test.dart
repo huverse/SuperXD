@@ -802,10 +802,11 @@ void main() {
     }
 
     // 联网偏好与删除游乐场与积分（人工决策见 domain/network_policy.dart 的 11-16 22:24:59 那条；11-17 21:24:25 改叫「联网 / 仅本机」、加组标题，见 app_account_page.dart 文件头）。
-    testWidgets('联网偏好：组标题读屏是小节标题；改为仅本机先确认，确认后登录保留但账号管理收起、写暂停；改回联网不用确认；最底下删除游乐场与积分', (tester) async {
+    testWidgets('联网偏好直接切换，就地说明暂停范围，保留登录和删除确认', (tester) async {
       client.session = _session;
       await appAccounts.load();
       final network = NetworkPreference(memory: FileNetworkModeMemory.memory());
+      addTearDown(network.dispose);
       final cleared = <String>[];
       final leisure = Leisure(clearLocal: () async => cleared.add('local'), deleteRemote: () async => cleared.add('remote'), signedIn: () => network.online);
       await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: AppAccountPage(appAccounts: appAccounts, network: network, leisure: leisure)));
@@ -817,15 +818,10 @@ void main() {
       expect(tester.getTopLeft(find.text('联网偏好')).dy, lessThan(tester.getTopLeft(find.text('联网')).dy));
       await tester.tap(find.text('仅本机'));
       await tester.pumpAndSettle();
-      expect(find.text('改为仅本机？'), findsOneWidget);
-      await tester.tap(find.text('取消'));
-      await tester.pumpAndSettle();
-      expect(network.mode, NetworkMode.online, reason: '取消不改');
-      await tester.tap(find.text('仅本机'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('改为仅本机'));
-      await tester.pumpAndSettle();
+      expect(find.text('改为仅本机？'), findsNothing);
       expect(network.mode, NetworkMode.local);
+      expect(find.textContaining('应用账号、中转私信、挑战与积分、解锁、节日抽奖和健康回报'), findsOneWidget);
+      expect(find.textContaining('第三方工具仍可联网'), findsOneWidget);
       expect(find.text('仅本机时暂停使用'), findsOneWidget);
       expect(find.text('tester_one'), findsOneWidget, reason: '登录保留');
       expect(find.text('修改密码'), findsNothing);
@@ -845,7 +841,21 @@ void main() {
       await tester.tap(find.text('联网'));
       await tester.pumpAndSettle();
       expect(network.mode, NetworkMode.online);
+      expect(find.textContaining('第三方工具仍可联网'), findsNothing);
       expect(find.text('修改密码'), findsOneWidget);
+      await clearToast(tester);
+    });
+
+    testWidgets('仅本机即时生效，写入失败时说明偏好没有保存', (tester) async {
+      final network = NetworkPreference(memory: _UnsavedNetworkMode());
+      addTearDown(network.dispose);
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: AppAccountPage(appAccounts: appAccounts, network: network)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('仅本机'));
+      await tester.pumpAndSettle();
+      expect(network.mode, NetworkMode.local);
+      expect(find.textContaining('联网偏好保存失败'), findsOneWidget);
+      expect(find.text('已改为仅本机'), findsNothing);
       await clearToast(tester);
     });
 
@@ -1196,6 +1206,17 @@ Future<List<int>> _open(SimpleKeyPair recipient, List<int> sealed, String device
   final aes = AesGcm.with256bits();
   await expectLater(aes.decrypt(box, secretKey: key, aad: [...header, ...ephemeral, ...utf8.encode('CCCCCCCCCCCCCCCCCCCCCC')]), throwsA(isA<SecretBoxAuthenticationError>()));
   return aes.decrypt(box, secretKey: key, aad: [...header, ...ephemeral, ...utf8.encode(deviceId)]);
+}
+
+class _UnsavedNetworkMode implements NetworkModeMemory {
+  @override
+  NetworkMode mode = NetworkMode.online;
+
+  @override
+  Future<void> saveMode(NetworkMode value) async {
+    mode = value;
+    throw StateError('合成写入失败');
+  }
 }
 
 class _Request {

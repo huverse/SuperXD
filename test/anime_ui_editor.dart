@@ -94,7 +94,7 @@ class _WithResolver extends _Online implements AnimeGatewayPort, AnimeMediaResol
       elapsedMs: 14,
       candidates: [
         AnimeMediaCandidate(
-          url: Uri.parse('$_site/media/video.mp4?token=secret'),
+          url: Uri.parse('https://cdn.example.test:8443/media/video.mp4?token=secret'),
           format: AnimeMediaFormat.mp4,
           httpMethod: 'GET',
           discoveredBy: 'dom',
@@ -191,8 +191,6 @@ class _Editor {
     await open(workspace: online, diagnostics: true, width: 320);
     await type('keyword', '星空');
     await tap('联测首条');
-    await tap('允许这次');
-    await tap('允许这次');
   }
 
   Future<void> save() async {
@@ -404,6 +402,27 @@ void editorTests() {
     expect(page.saves, isEmpty);
   });
 
+  testWidgets('短样本在隔离线程匹配验证正则，识别后提示用户手动完成', (tester) async {
+    final page = _Editor(tester);
+    await page.open(
+      rule: AnimeKazumiRule.fromJson({
+        ..._rule.toJson(),
+        'antiCrawlerConfig': {'enabled': true, 'captchaDetectType': 3, 'captchaDetectValue': r'(验证|确认)\s*身份'},
+      }),
+    );
+    await page.samples('<p>验证 身份</p><article><a href="/entry">甲</a></article>');
+    await tester.tap(find.text('测试搜索'));
+    final verified = find.textContaining('需要手动验证');
+    // 隔离线程按真实时钟交还解析结果，动画与检查走测试时钟。
+    for (var i = 0; i < 500 && verified.evaluate().isEmpty; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 4)));
+      await tester.pump(const Duration(milliseconds: 2));
+    }
+    await tester.pumpAndSettle();
+    expect(verified, findsWidgets);
+    expect(find.text('测试选集'), findsNothing);
+  });
+
   testWidgets('API 草稿可分步测试搜索与分集，改词后撤销旧结果', (tester) async {
     final page = _Editor(tester);
     await page.open();
@@ -477,7 +496,6 @@ void editorTests() {
     await page.tap('测试搜索');
     expect(find.textContaining('disabledSample'), findsNothing);
     expect(find.textContaining('sample'), findsNothing);
-    await page.tap('允许这次');
     final draft = online.testedRules.single;
     expect(draft.searchApiConfig.request.headers, {'Accept': 'application/json'});
     expect(draft.chapterApiConfig.request.headers, isEmpty);
@@ -485,22 +503,16 @@ void editorTests() {
     expect(page.saves, isEmpty);
   });
 
-  testWidgets('联网联测逐次确认来源，取消时不调用网关', (tester) async {
+  testWidgets('联网联测一次完成搜索和选集，不出现二次确认', (tester) async {
     final online = _Online();
     final page = _Editor(tester);
     await page.open(workspace: online);
     await page.tap('测试');
     await page.type('keyword', '星空');
-    await page.tap('测试搜索');
-    expect(find.textContaining(_site), findsOneWidget);
-    await page.tap('取消');
-    expect(online.searches, isEmpty);
     await page.tap('联测首条');
-    await page.tap('允许这次');
     expect(online.searches, ['星空']);
-    expect(online.chapters, isEmpty);
-    await page.tap('允许这次');
     expect(online.chapters, ['$_site/item/42']);
+    expect(find.text('允许这次'), findsNothing);
     expect(find.textContaining('有效分集'), findsOneWidget);
     expect(page.saves, isEmpty);
   });
@@ -512,8 +524,7 @@ void editorTests() {
     await page.open(workspace: online);
     await page.tap('测试');
     await page.type('keyword', '星空');
-    await page.tap('测试搜索');
-    await tester.tap(find.text('允许这次'));
+    await tester.tap(find.text('测试搜索'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 550));
     await tester.pump();
@@ -554,11 +565,6 @@ void editorTests() {
     expect(find.textContaining('secret'), findsNothing);
     expect(online.requests, isEmpty);
     await page.tap('测试首集取流');
-    expect(online.requests, isEmpty);
-    await page.tap('取消');
-    expect(online.requests, isEmpty);
-    await page.tap('测试首集取流');
-    await page.tap('允许这次');
     expect(find.text('停止测试'), findsNothing);
     expect(online.requests.single.allowedHosts, {'anime.example.test'});
     expect(find.textContaining('找到 1 个媒体地址'), findsOneWidget);
@@ -580,12 +586,23 @@ void editorTests() {
     expect(copied, isNot(contains(RegExp('星空|Cookie|secret|example|/|token|[?]'))));
   });
 
-  testWidgets('返回的播放页超出草稿来源时阻止取流，不能扩展授权范围', (tester) async {
+  testWidgets('草稿取流接受跨域播放器和非默认端口，不展示其参数', (tester) async {
     final page = _Editor(tester);
-    final online = _WithResolver()..episode = 'https://other.example.test/player?token=secret';
+    final online = _WithResolver()..episode = 'https://other.example.test:8443/player?token=secret';
     await page.onlineResults(online);
     await page.tap('测试首集取流');
-    expect(find.textContaining('播放地址不在规则声明的来源内'), findsOneWidget);
+    expect(online.requests.single.allowedHosts, {'other.example.test'});
+    expect(online.requests.single.episodePageUrl.port, 8443);
+    expect(find.textContaining('找到 1 个媒体地址'), findsOneWidget);
+    expect(find.textContaining('secret'), findsNothing);
+  });
+
+  testWidgets('草稿播放页为私网时阻止取流', (tester) async {
+    final page = _Editor(tester);
+    final online = _WithResolver()..episode = 'https://192.168.1.120/player?token=secret';
+    await page.onlineResults(online);
+    await page.tap('测试首集取流');
+    expect(find.textContaining('播放地址不是有效的公网地址'), findsOneWidget);
     expect(find.textContaining('secret'), findsNothing);
     expect(online.requests, isEmpty);
   });
@@ -595,8 +612,10 @@ void editorTests() {
     final online = _WithResolver();
     final gate = online.resolving = Completer<AnimeMediaResolveOutcome>();
     await page.onlineResults(online);
-    await page.tap('测试首集取流');
-    await tester.tap(find.text('允许这次'));
+    final resolve = find.text('测试首集取流');
+    await tester.ensureVisible(resolve);
+    await tester.pump();
+    await tester.tap(resolve);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 550));
     await tester.pump();

@@ -135,18 +135,29 @@ void main() {
   Future<List<String>> faceIds(ChaoxingStore target, String phoneNumber) async =>
       [for (final image in await target.faceImages(phoneNumber)) image.objectId];
 
-  test('人脸照片按账号各留最近 5 张', () async {
-    for (var index = 0; index < 7; index++) {
+  test('人脸照片按账号各留最近 15 张，旧索引重开后保留使用记录', () async {
+    for (var index = 0; index < 5; index++) {
       await store.putFaceImage('138', 'obj-$index');
     }
-    expect(await faceIds(store, '138'), ['obj-6', 'obj-5', 'obj-4', 'obj-3', 'obj-2']);
+    await store.markFaceImageUsed('138', 'obj-4', failed: true);
+    await store.close();
+    store = await ChaoxingStore.open(path.join(directory.path, 'chaoxing.db'));
+    expect(await faceIds(store, '138'), ['obj-4', 'obj-3', 'obj-2', 'obj-1', 'obj-0']);
+    for (var index = 5; index < 17; index++) {
+      await store.putFaceImage('138', 'obj-$index');
+    }
+    final recent = [for (var index = 16; index >= 2; index--) 'obj-$index'];
+    expect(await faceIds(store, '138'), recent);
 
     await store.putFaceImage('138', 'obj-4');
-    expect(await faceIds(store, '138'), ['obj-4', 'obj-6', 'obj-5', 'obj-3', 'obj-2']);
+    expect(await faceIds(store, '138'), ['obj-4', ...recent.where((id) => id != 'obj-4')]);
+    final previous = (await store.faceImages('138')).first;
+    expect(previous.useCount, 1);
+    expect(previous.failedBefore, isTrue);
 
     await store.putFaceImage('139', 'other');
     expect(await faceIds(store, '139'), ['other']);
-    expect(await store.faceImages('138'), hasLength(5));
+    expect(await store.faceImages('138'), hasLength(15));
 
     await store.removeFaceImage('138', 'obj-4');
     expect(await faceIds(store, '138'), isNot(contains('obj-4')));

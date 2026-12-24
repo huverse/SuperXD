@@ -40,7 +40,10 @@ import 'dart:io';
 // 12-23 动漫模式 A0–A7 累计增长（零新增第三方依赖：双模式外壳与 anime.db PR #507、纯 Dart XPath/Kazumi Level 10/弹幕字幕/三端原生嗅探桥/双轨扩展/离线队列/SyncPlay/Bangumi 与 WebDAV 同步 PR #509、
 // 超级播放器与 10 份 MIT Anime4K GLSL 着色器 809,314 B 原始资产及五栏液态玻璃全链路界面 PR #510；CI 同口径实测 102,829,475 B / 98.07 MiB，较漫画 M11 基线增加 2,427,127 B / 2.31 MiB）：
 // 按实测值更新基数并保留 1MiB 工具链余量。
-const apkBudgetBytes = 102829475 + apkBudgetSlack;
+// 12-24 累计功能与圣诞特别资源增长（零新增第三方依赖：罗曼望远镜实时着色器开屏《初光》与原创新形象、动漫模式 Wave 2 重构 #529、漫画放宽与并行下载 #531、
+// 本轮全应用减负/Kazumi 生态商店与跨帧嗅探/学习通 Wave A 协议同步/圣诞特别版五密度自适应图标 #535；CI 同口径实测 103,965,569 B / 99.15 MiB，较 12-23 A0–A7 基线增加 1,136,094 B / 1.08 MiB）：
+// 按 CI 实测值更新基数并保留 1MiB 工具链余量。
+const apkBudgetBytes = 103965569 + apkBudgetSlack;
 const apkBudgetSlack = 1024 * 1024;
 
 void main(List<String> args) {

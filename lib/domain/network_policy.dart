@@ -6,7 +6,7 @@ enum NetworkService {
   edu,
   // 教务自动同步（含系统后台任务）。
   eduAuto,
-  // 教务插件目录与下载（仅本机时只允许用户主动下载）。
+  // 教务插件目录、下载与更新。
   eduPlugins,
   // 应用账号：注册、登录、扫码登录、找回、隔一天核一次账号。
   appAccount,
@@ -44,7 +44,7 @@ enum NetworkService {
   appHealth,
   // 新版本的匿名意见反馈（用户点了提交才发）。
   appFeedback,
-  // [人工决策-2026-12-18 17:20:23] 3A 仅本机保留用户明确发起的公网 HTTPS 访问。
+  // 漫画各项用途分开登记，联网偏好见 localModeDenied。
   mangaBrowse, // 浏览、搜索和读图
   mangaDownload, // 手动下载章节
   mangaRemote, // 手动读取指定的自托管书库
@@ -52,7 +52,7 @@ enum NetworkService {
   mangaTracker, // 自动上报追踪
   mangaAuto, // 自动更新、下载和后台预取
   mangaSync, // WebDAV 同步
-  // [人工决策-2026-12-23 19:05:06] D5 仅本机只保留用户主动发起的公网 HTTPS 浏览、下载和弹幕。
+  // 动漫各项用途分开登记，联网偏好见 localModeDenied。
   animeBrowse,
   animeDownload,
   animeExtensions,
@@ -84,10 +84,15 @@ class OnlineNetworkPolicy implements NetworkPolicy {
 // 界面、提示、隐私政策与文档一起改，规则与修订号都不变；代码里的名字照旧（online 即联网、local 即仅本机），注释里旧的「本地化」就是仅本机。
 enum NetworkMode { online, local }
 
+// [人工决策-2026-12-24 17:20:00] 仅本机只暂停以下六项，取代 12-18 和 12-23 对漫画与动漫的额外限制。
+// 教务插件、漫画和动漫仍按各自的设置联网，包括扩展、追踪、后台任务、同步与网页解析。
 const localModeDenied = {
-  NetworkService.appAccount, NetworkService.social, NetworkService.challenge, NetworkService.unlock, NetworkService.festival, NetworkService.appHealth, NetworkService.eduPlugins,
-  NetworkService.mangaExtensions, NetworkService.mangaTracker, NetworkService.mangaAuto, NetworkService.mangaSync,
-  NetworkService.animeExtensions, NetworkService.animeTracker, NetworkService.animeAuto, NetworkService.animeSync, NetworkService.animeWebResolve,
+  NetworkService.appAccount,
+  NetworkService.social,
+  NetworkService.challenge,
+  NetworkService.unlock,
+  NetworkService.festival,
+  NetworkService.appHealth,
 };
 
 bool networkModeAllows(NetworkMode mode, NetworkService service) => mode == NetworkMode.online || !localModeDenied.contains(service);

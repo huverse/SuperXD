@@ -1003,6 +1003,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort, An
         episodeTitle: episode.titleCn.isEmpty ? episode.title : episode.titleCn,
         sourceId: progress.sourceId,
         sourceDigest: progress.sourceDigest,
+        sourceRef: progress.sourceRef,
         roadKey: progress.roadKey,
         updatedAt: progress.lastPlayedAt!,
       );

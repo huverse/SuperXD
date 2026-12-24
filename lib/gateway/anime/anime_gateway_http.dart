@@ -6,9 +6,10 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:superxd/domain/anime_catalog.dart'
     show AnimeCatalogFailure, AnimeGatewayError;
+import 'package:superxd/domain/anime_kazumi_rule.dart' show AnimeKazumiRule;
+import 'package:superxd/domain/anime_media_resolve.dart' show campusPublicUrl;
+import 'package:superxd/domain/anime_rule_origins.dart';
 import 'package:superxd/domain/campus_http.dart';
-import 'package:superxd/domain/manga_remote_models.dart'
-    show validMangaDnsHost, validMangaHttpAuthority;
 
 export 'package:superxd/domain/anime_catalog.dart'
     show AnimeCatalogFailure, AnimeGatewayError;
@@ -19,7 +20,14 @@ typedef AnimeBeforeRequest = FutureOr<bool> Function();
 
 /// 原始网络异常可能包含请求路径、带签名的地址或响应正文，跨层只传分类。
 final class AnimeGatewayException extends AnimeCatalogFailure {
-  const AnimeGatewayException(super.code, {super.statusCode, super.retryAfter});
+  const AnimeGatewayException(
+    super.code, {
+    super.statusCode,
+    super.retryAfter,
+    this.requiresVerification = false,
+  });
+
+  final bool requiresVerification;
 
   @override
   String toString() => 'AnimeGatewayException(${code.name}, $statusCode)';
@@ -49,48 +57,20 @@ Future<void> checkAnimeAccess(
   if (!allowed) throw const AnimeGatewayException(AnimeGatewayError.denied);
 }
 
-/// 先查原文，拒绝 Uri 可能规范化掉的反斜线、空用户与异常端口。
-Uri? animePublicUri(String raw) {
-  if (raw.length > 8192 ||
-      raw.contains(RegExp(r'[\x00-\x20\x7f\\]')) ||
-      !validMangaHttpAuthority(raw)) {
-    return null;
-  }
-  final uri = Uri.tryParse(raw);
-  return uri != null && animePublicHttps(uri) ? uri : null;
+/// [人工决策-2026-12-24 17:20:00] 旧番源和动态 CDN 支持公网 HTTP 与非默认端口。
+/// 与原生观察桥共用地址校验。连接时仍由 CampusHttp.publicOnly 检查实际对端。
+Uri? animePublicUri(String raw, {bool allowHttp = false}) {
+  final target = campusPublicUrl(raw, allowHttpMedia: allowHttp);
+  return target == null || target.hasFragment ? null : target;
 }
 
-/// [人工决策-2026-12-23 19:05:06] 仅放行公网 HTTPS。这里只做地址校验，
-/// 连接时仍由 CampusHttp.publicOnly 根据实际对端拦截解析到内网的域名。
-bool animePublicHttps(Uri uri) {
-  try {
-    if (!uri.isScheme('https') ||
-        !uri.hasAuthority ||
-        uri.userInfo.isNotEmpty ||
-        uri.hasFragment ||
-        uri.port < 1 ||
-        uri.port > 65535 ||
-        uri.toString().length > 8192) {
-      return false;
-    }
-    final host = uri.host;
-    if (host.isEmpty || host.contains('%')) return false;
-    final address = InternetAddress.tryParse(host);
-    if (address != null) return campusPublicAddress(address);
-    if (!host.contains('.') || !validMangaDnsHost(host)) return false;
-    return !const {
-      'localhost',
-      'local',
-      'localdomain',
-      'internal',
-      'lan',
-      'home',
-      'arpa',
-    }.contains(host.split('.').last);
-  } on FormatException {
-    return false;
-  }
-}
+bool animePublicHttps(Uri uri) => uri.isScheme('https') && animePublicHttp(uri);
+
+/// 播放页可能依赖锚点路由，实际取流时由媒体网关移除。
+Uri? animePublicMediaUri(String raw) => campusPublicUrl(raw);
+
+bool animePublicHttp(Uri uri) =>
+    !uri.hasFragment && campusPublicUrl(uri.toString()) != null;
 
 /// 注入的传输不一定像 IOClient 一样统一将响应头转为小写。
 String? animeHeader(Map<String, String> headers, String name) {
@@ -119,6 +99,159 @@ Duration? animeRetryAfter(String? value) {
         .difference(DateTime.now().toUtc());
     return remaining.isNegative ? Duration.zero : remaining;
   } on Exception {
+    return null;
+  }
+}
+
+// [人工决策-2026-12-24 17:20:00] 规则使用浏览器默认头，手动验证后使用与 Cookie 配对的真实 UA。
+const animeBrowserUserAgent =
+    'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36';
+const animeBrowserLanguage = 'zh-CN,zh;q=0.9,en;q=0.7';
+final _unsafeHeader = RegExp(r'[^\x20-\x7e]');
+
+Map<String, String> animeBrowserHeaders(AnimeKazumiRule rule, Uri target) {
+  final agent = rule.userAgent.trim();
+  final base = animePublicMediaUri(rule.baseUrl.trim());
+  final referer = animePublicMediaUri(rule.referer.trim())?.removeFragment();
+  final home = base == null || base.hasQuery
+      ? base?.origin ?? target.origin
+      : base.removeFragment().toString().replaceFirst(RegExp(r'/+$'), '');
+  return {
+    'user-agent':
+        agent.isNotEmpty &&
+            agent.length <= 512 &&
+            !_unsafeHeader.hasMatch(agent)
+        ? agent
+        : animeBrowserUserAgent,
+    'accept-language': animeBrowserLanguage,
+    'referer': referer?.toString() ?? '$home/',
+  };
+}
+
+/// 验证会话仅保留在工作区内存，精确匹配番源、协议、主机和端口。跳到其他站点不能沿用。
+final class AnimeSourceCookieJar {
+  AnimeSourceCookieJar({DateTime Function()? now})
+    : _sessions = AnimeTtlCache(
+        capacity: 128,
+        ttl: const Duration(hours: 2),
+        maxWeight: 512 << 10,
+        now: now,
+      );
+
+  final AnimeTtlCache<(String, String, String?), Map<String, String>> _sessions;
+
+  // [人工决策-2026-12-24 17:20:00] API 规则声明的 Cookie 仅用于原站原阶段。
+  // 不写入规则库，不交给网页与媒体，用户手动验证的新会话优先。
+  void rememberRule(String id, AnimeKazumiRule rule) {
+    void remember(String action, String? origin, Map<String, Object?> headers) {
+      if (origin == null) return;
+      final fields = headers.entries.where((e) => e.key.toLowerCase() == 'cookie');
+      if (fields.length != 1) return;
+      final value = fields.single.value;
+      if (value is! String || value.length > 8192 || !value.contains('=') || _unsafeHeader.hasMatch(value)) return;
+      _sessions.put((id, origin, action), Map.unmodifiable({'cookie': value}), weight: value.length);
+    }
+
+    if (rule.searchMode == 'api') {
+      remember('anime/search', animeRuleSearchOrigin(rule), rule.searchApiConfig.request.headers);
+    }
+    if (rule.chapterMode == 'api') {
+      remember('anime/chapters', animeRuleChapterApiOrigin(rule), rule.chapterApiConfig.request.headers);
+    }
+  }
+
+  bool save(
+    String sourceId,
+    Uri url, {
+    required String cookie,
+    required String userAgent,
+  }) {
+    if (sourceId.isEmpty ||
+        !animePublicHttp(url) ||
+        cookie.length > 8192 ||
+        userAgent.length > 512 ||
+        userAgent.trim().isEmpty ||
+        _unsafeHeader.hasMatch(cookie) ||
+        _unsafeHeader.hasMatch(userAgent)) {
+      return false;
+    }
+    _sessions.put(
+      (sourceId, url.origin, null),
+      Map.unmodifiable({
+        if (cookie.trim().isNotEmpty) 'cookie': cookie,
+        'user-agent': userAgent,
+      }),
+      weight: cookie.length + userAgent.length,
+    );
+    return true;
+  }
+
+  Map<String, String> headersFor(String sourceId, Uri url, {String? action}) {
+    if (!animePublicHttp(url.removeFragment())) return const {};
+    final session = _sessions.get((sourceId, url.origin, null));
+    if (session != null || action == null) return session ?? const {};
+    return _sessions.get((sourceId, url.origin, action)) ?? const {};
+  }
+
+  void clearSource(String id) => _sessions.removeWhere((key) => key.$1 == id);
+  void clear() => _sessions.clear();
+}
+
+/// 只识别验证页，不执行规则中的验证码脚本，不解析或回传页面凭据。
+bool animeRequiresVerification(
+  int status,
+  Map<String, String> headers,
+  String body,
+) {
+  if (animeHeader(headers, 'cf-mitigated')?.toLowerCase() == 'challenge') {
+    return true;
+  }
+  if (status != 403 && status != 503 && status != 200) return false;
+  final preview = body.substring(0, body.length.clamp(0, 64 << 10)).trimLeft();
+  final html =
+      preview.startsWith('<') ||
+      (animeHeader(
+            headers,
+            'content-type',
+          )?.toLowerCase().contains('text/html') ??
+          false);
+  if (status == 403 && (html || preview.isEmpty)) return true;
+  if (status == 200 && !html) return false;
+  final prefix = preview.toLowerCase();
+  return prefix.contains('_cf_chl_opt') ||
+      prefix.contains('cf-chl-widget') ||
+      prefix.contains('/cdn-cgi/challenge-platform/') ||
+      prefix.contains('<title>just a moment') ||
+      prefix.contains('<title>attention required') ||
+      prefix.contains('verify you are human') ||
+      prefix.contains('cf-turnstile') ||
+      prefix.contains('g-recaptcha') ||
+      prefix.contains('h-captcha') ||
+      prefix.contains('<title>captcha') ||
+      prefix.contains('<title>人机验证') ||
+      prefix.contains('<title>安全验证') ||
+      status != 200 && (prefix.contains('captcha') || prefix.contains('验证码'));
+}
+
+const _redirects = {301, 302, 303, 307, 308};
+const _portableHeaders = {'accept', 'accept-language', 'user-agent'};
+
+Uri? _resolveRedirect(Uri from, String? location, bool allowHttp) {
+  if (location == null ||
+      location.isEmpty ||
+      location.length > 8192 ||
+      location.contains(RegExp(r'[\x00-\x20\x7f\\]'))) {
+    return null;
+  }
+  try {
+    final relative = Uri.parse(location);
+    final raw = relative.hasScheme
+        ? location
+        : relative.hasAuthority
+        ? '${from.scheme}:$location'
+        : from.resolveUri(relative).toString();
+    return campusPublicUrl(raw, allowHttpMedia: allowHttp)?.removeFragment();
+  } on FormatException {
     return null;
   }
 }
@@ -167,7 +300,7 @@ final class AnimeGatewayHttp {
     _http.close();
   }
 
-  /// [action] 只传固定动作名。禁止自动跳转，防止把凭据转交其他主机。
+  /// [action] 只传固定动作名。跨站仅保留公开浏览器头，重新匹配该站点的验证会话。
   Future<String> send(
     String method,
     Uri uri, {
@@ -179,10 +312,15 @@ final class AnimeGatewayHttp {
     bool Function()? allowed,
     Duration timeout = const Duration(seconds: 15),
     int limit = 4 << 20,
+    bool allowHttp = false,
+    bool followRedirects = true,
+    Map<String, String> Function(Uri target, String method)? beforeSend,
+    void Function(Uri target)? onResponseUri,
+    void Function(String body)? onRestrictedBody,
   }) async {
     final start = generation;
     checkGeneration(start);
-    if (!animePublicHttps(uri)) {
+    if (allowHttp ? !animePublicHttp(uri) : !animePublicHttps(uri)) {
       throw const AnimeGatewayException(AnimeGatewayError.invalidInput);
     }
     final stop = Completer<void>();
@@ -203,52 +341,111 @@ final class AnimeGatewayHttp {
         await Future<void>.value();
         checkCancelled();
       }
-      final guard = onBeforeRequest;
-      if (guard != null) {
-        await checkAnimeAccess(guard, stop.future, timeout);
-        checkCancelled();
-      }
-      if (allowed != null) {
-        await checkAnimeAccess(allowed, stop.future, timeout - elapsed.elapsed);
-        checkCancelled();
-      }
-      final remaining = timeout - elapsed.elapsed;
-      if (remaining <= Duration.zero) {
-        throw const AnimeGatewayException(AnimeGatewayError.timeout);
-      }
-
-      // 先验响应头。即使限流页声明了超大正文，也保留状态和冷却时间。
-      final bytes = BytesBuilder(copy: false);
-      final response = await _http.sendStream(
-        method,
-        uri,
-        timeout: remaining,
-        limit: limit,
-        cancel: stop.future,
-        logUri: Uri(path: '/$action'),
-        headers: headers,
-        body: body,
-        bodyBytes: bodyBytes,
-        followRedirects: false,
-        onHeaders: (head) => head.statusCode >= 200 && head.statusCode < 300
-            ? CampusHttpStreamDecision.accept
-            : CampusHttpStreamDecision.reject,
-        onChunk: bytes.add,
-      );
-      checkCancelled();
-      if (response.decision == CampusHttpStreamDecision.reject) {
-        final head = response.head;
-        throw AnimeGatewayException(
-          switch (head.statusCode) {
-            429 => AnimeGatewayError.rateLimited,
-            402 => AnimeGatewayError.quotaExceeded,
-            _ => AnimeGatewayError.http,
+      // [人工决策-2026-12-24 17:20:00] 允许站点与目录跳转。由网关逐跳跟随，
+      // 使请求窗口、实际对端检查以及不同来源的凭据隔离在重定向后仍然有效。
+      final visited = <(String, Uri)>{};
+      while (true) {
+        final guard = onBeforeRequest;
+        for (final check in [guard, allowed]) {
+          if (check == null) continue;
+          await checkAnimeAccess(check, stop.future, timeout - elapsed.elapsed);
+          checkCancelled();
+        }
+        final remaining = timeout - elapsed.elapsed;
+        if (remaining <= Duration.zero) {
+          throw const AnimeGatewayException(AnimeGatewayError.timeout);
+        }
+        if (visited.length > 5 || !visited.add((method, uri))) {
+          throw const AnimeGatewayException(AnimeGatewayError.http);
+        }
+        final bytes = BytesBuilder(copy: false);
+        final response = await _http.sendStream(
+          method,
+          uri,
+          timeout: remaining,
+          limit: limit,
+          cancel: stop.future,
+          logUri: Uri(path: '/$action'),
+          headers: {...headers, ...?beforeSend?.call(uri, method)},
+          body: body,
+          bodyBytes: bodyBytes,
+          onHeaders: (head) {
+            final status = head.statusCode;
+            // 429 只读响应头，403 和 503 需要正文才能区分验证页与上游故障。
+            return status >= 200 && status < 300 ||
+                    (status == 403 || status == 503) &&
+                        (head.contentLength ?? 0) <= limit
+                ? CampusHttpStreamDecision.accept
+                : CampusHttpStreamDecision.reject;
           },
-          statusCode: head.statusCode,
-          retryAfter: animeRetryAfter(animeHeader(head.headers, 'retry-after')),
+          onChunk: bytes.add,
         );
+        checkCancelled();
+        final head = response.head;
+        final status = head.statusCode;
+        if (followRedirects && _redirects.contains(status)) {
+          final next = _resolveRedirect(
+            uri,
+            animeHeader(head.headers, 'location'),
+            allowHttp,
+          );
+          if (next == null) {
+            throw AnimeGatewayException(
+              AnimeGatewayError.denied,
+              statusCode: status,
+            );
+          }
+          if (status == 303 ||
+              method == 'POST' && (status == 301 || status == 302)) {
+            method = 'GET';
+            body = null;
+            bodyBytes = null;
+            headers = {...headers}
+              ..removeWhere((k, _) => k.toLowerCase().startsWith('content-'));
+          }
+          if (next.origin != uri.origin) {
+            // 307/308 保留方法和正文，不向跨站点重放用户提交的内容。
+            if (method != 'GET' && method != 'HEAD' ||
+                body != null ||
+                bodyBytes != null) {
+              throw AnimeGatewayException(
+                AnimeGatewayError.denied,
+                statusCode: status,
+              );
+            }
+            headers = {...headers}
+              ..removeWhere(
+                (k, _) => !_portableHeaders.contains(k.toLowerCase()),
+              );
+          }
+          uri = next;
+          continue;
+        }
+        onResponseUri?.call(uri);
+        final ok = status >= 200 && status < 300;
+        final text = utf8.decode(bytes.takeBytes(), allowMalformed: !ok);
+        final challenge = animeRequiresVerification(status, head.headers, text);
+        if (!ok || challenge) {
+          if (!challenge &&
+              (status == 403 || status == 503) &&
+              text.isNotEmpty) {
+            onRestrictedBody?.call(text);
+          }
+          throw AnimeGatewayException(
+            switch (status) {
+              429 => AnimeGatewayError.rateLimited,
+              402 => AnimeGatewayError.quotaExceeded,
+              _ => AnimeGatewayError.http,
+            },
+            statusCode: status,
+            requiresVerification: challenge,
+            retryAfter: animeRetryAfter(
+              animeHeader(head.headers, 'retry-after'),
+            ),
+          );
+        }
+        return text;
       }
-      return utf8.decode(bytes.takeBytes());
     } on AnimeGatewayException {
       checkCancelled();
       rethrow;
@@ -320,6 +517,14 @@ final class AnimeTtlCache<K, V> {
     }
     _entries[key] = (value: value, expires: _now().add(ttl), weight: weight);
     _weight += weight;
+  }
+
+  void removeWhere(bool Function(K key) test) {
+    _entries.removeWhere((key, item) {
+      if (!test(key)) return false;
+      _weight -= item.weight;
+      return true;
+    });
   }
 
   void clear() {

@@ -13,15 +13,16 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_models.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_service.dart';
 
 // 胖乖生活的登录表单：手机号加短信验证码（没注册过的号胖乖直接注册）；胖乖要人机验证时先弹易盾的验证。
-// consent 是第一次发验证码前的同意（由页面给，没同意不发请求）；phone 给了时是重新登录这个账号，手机号不能改。登录成功交回手机号。
+// [人工决策-2026-12-24 17:20:00] 发码与登录沿用首次启动时的同意，含鸿蒙在内均保留胖乖要求的易盾交互。
+// phone 给了时是重新登录这个账号，手机号不能改。登录成功交回手机号。
 class PangguaiLoginForm extends StatefulWidget {
-  const PangguaiLoginForm({super.key, required this.service, required this.consent, required this.onSignedIn, this.phone, this.reason});
+  const PangguaiLoginForm({super.key, required this.service, required this.onSignedIn, this.phone, this.reason});
   final PangguaiService service;
-  final Future<bool> Function() consent;
   final ValueChanged<String> onSignedIn;
   final String? phone;
   // 为什么要重新登录（凭据失效时带过来的原话），写在表单上面。
@@ -56,18 +57,20 @@ class _PangguaiLoginFormState extends State<PangguaiLoginForm> {
   String? _checkPhone(String phone) => RegExp(r'^1\d{10}$').hasMatch(phone) ? null : '手机号是 11 位数字';
 
   Future<void> _send() async {
+    if (_sending || _busy || _wait.value > 0) return;
     final phone = _phone.text.trim();
     if (_checkPhone(phone) case final problem?) {
       setState(() => _error = problem);
       return;
     }
+    final retry = _error != null;
     setState(() {
       _sending = true;
       _error = null;
     });
     try {
-      if (!await widget.consent()) return;
-      await widget.service.sendCode(phone, dark: _dark);
+      Future<void> send() => widget.service.sendCode(phone, dark: _dark);
+      await (retry ? LifeHttpBrake.manualRetry(send) : send());
       if (!mounted) return;
       _countdown();
       _codeFocus.requestFocus();
@@ -96,19 +99,21 @@ class _PangguaiLoginFormState extends State<PangguaiLoginForm> {
   }
 
   Future<void> _submit() async {
+    if (_sending || _busy) return;
     final phone = _phone.text.trim(), code = _code.text.trim();
     final problem = _checkPhone(phone) ?? (RegExp(r'^\d{4,6}$').hasMatch(code) ? null : '输入短信验证码');
     if (problem != null) {
       setState(() => _error = problem);
       return;
     }
+    final retry = _error != null;
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      if (!await widget.consent()) return;
-      await widget.service.signIn(phone, code, dark: _dark);
+      Future<void> signIn() => widget.service.signIn(phone, code, dark: _dark);
+      await (retry ? LifeHttpBrake.manualRetry(signIn) : signIn());
       TextInput.finishAutofillContext();
       if (mounted) widget.onSignedIn(phone);
     } on PangguaiException catch (error) {
@@ -135,7 +140,7 @@ class _PangguaiLoginFormState extends State<PangguaiLoginForm> {
           ],
           TextField(
             controller: _phone,
-            enabled: widget.phone == null && !_busy,
+            enabled: widget.phone == null && !_busy && !_sending,
             keyboardType: TextInputType.phone,
             maxLength: 11,
             inputFormatters: [FilteringTextInputFormatter.digitsOnly],
@@ -179,7 +184,7 @@ class _PangguaiLoginFormState extends State<PangguaiLoginForm> {
           const SizedBox(height: CampusGap.section),
           FilledButton(
             style: campusProminent,
-            onPressed: _busy ? null : () => unawaited(_submit()),
+            onPressed: _sending || _busy ? null : () => unawaited(_submit()),
             child: CampusBusyContent(busy: _busy, label: '登录', busyLabel: '登录中', icon: const CampusIcon(CampusIcons.login)),
           ),
         ],
@@ -190,9 +195,8 @@ class _PangguaiLoginFormState extends State<PangguaiLoginForm> {
 
 // 加账号或重新登录某个账号的页面：登录成功交回手机号。
 class PangguaiLoginPage extends StatelessWidget {
-  const PangguaiLoginPage({super.key, required this.service, required this.consent, this.phone, this.reason});
+  const PangguaiLoginPage({super.key, required this.service, this.phone, this.reason});
   final PangguaiService service;
-  final Future<bool> Function() consent;
   final String? phone;
   final String? reason;
 
@@ -210,7 +214,7 @@ class PangguaiLoginPage extends StatelessWidget {
           children: [
             CampusSurface(
               padding: EdgeInsets.fromLTRB(16, campusFieldGap(context), 16, 16),
-              child: PangguaiLoginForm(service: service, consent: consent, phone: phone, reason: reason, onSignedIn: (phone) => Navigator.pop(context, phone)),
+              child: PangguaiLoginForm(service: service, phone: phone, reason: reason, onSignedIn: (phone) => Navigator.pop(context, phone)),
             ),
           ],
         ),

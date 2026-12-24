@@ -113,7 +113,7 @@ void main() {
     'pacing': [List.filled(17, <String, Object?>{})],
     'userAgent': ['a' * 301],
     'charset': ['utf16'],
-    'license': ['GPL-2.0-only', 'AGPL-3.0-only'],
+    'license': [null, 42, '', '  ', ' MIT', 'MIT\n', 'MIT OR ISC', 'a/b', '+'],
     'repository': ['http://example.org'],
     'maintainers': [[], List.filled(6, <String, Object?>{})],
     'verified': ['a' * 201],
@@ -162,9 +162,16 @@ void main() {
       ),
     );
   });
-  test('许可名单逐项接受，名单唯一', () {
-    expect(eduPluginLicenses, hasLength(10));
-    for (final license in eduPluginLicenses) {
+  test('SPDX 许可标识符不限于原名单，保留原值', () {
+    for (final license in [
+      ...eduPluginLicenses,
+      'GPL-2.0-only',
+      'AGPL-3.0-only',
+      'GPL-2.0+',
+      '0BSD',
+      'CC0-1.0',
+      'Zlib',
+    ]) {
       expect(
         parse(sampleManifest()..['license'] = license).json['license'],
         license,

@@ -138,4 +138,37 @@ void main() {
     progress['sourceDigest'] = 'https://media.example.test/show/1';
     expect(() => AnimeWatchProgress.fromJson(progress), throwsFormatException);
   });
+
+  test('公开条目仅供本机恢复，不改变离线任务键，敏感引用或摘要不匹配时只保留摘要', () async {
+    for (final (ref, keep) in [
+      ('https://source.example.org/show/1', true),
+      ('http://source.example.org:8080/show?id=7', true),
+      ('series-1', true),
+      ('https://source.example.org/show?token=example', false),
+      ('https://source.example.org/show/session/example', false),
+      ('https://source.example.org/show#private', false),
+      ('https://source.example.org/play/video.mp4', false),
+      ('https://127.0.0.1/show', false),
+    ]) {
+      final digest = animeSourceRefDigest(ref);
+      final binding = AnimeSourceBinding(
+        subjectId: 'show', sourceId: 'src', sourceSubjectId: digest, sourceRef: ref, updatedAt: DateTime.utc(2026),
+      );
+      final json = binding.toJson();
+      expect(json['sourceRef'], keep ? ref : null);
+      expect(AnimeSourceBinding.fromJson(json).sourceRef, keep ? ref : null);
+      json['sourceRef'] = 'different';
+      expect(AnimeSourceBinding.fromJson(json).sourceRef, isNull);
+      final id = AnimeOfflineId(
+        subjectId: original.subjectId, episodeId: original.episodeId, sourceId: original.sourceId,
+        roadKey: original.roadKey, sourceDigest: digest, sourceRef: ref, searchAlias: 'token=example',
+      );
+      expect(id.taskKey, _identity(digest).taskKey);
+      await store.stage(id);
+      final meta = File('${store.root.path}/.staging/${id.taskKey}/meta.json');
+      final saved = jsonDecode(await meta.readAsString());
+      expect(saved['sourceRef'], keep ? ref : null);
+      expect(saved['searchAlias'], isNull);
+    }
+  });
 }

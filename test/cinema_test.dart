@@ -30,7 +30,6 @@ import 'package:superxd/toolbox/cinema/cinema_detail_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 import 'package:superxd/toolbox/cinema/cinema_episodes.dart';
 import 'package:superxd/toolbox/cinema/cinema_cloud_parse.dart';
-import 'package:superxd/toolbox/cinema/cinema_consent.dart';
 import 'package:superxd/toolbox/cinema/cinema_http.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/cinema_models.dart';
@@ -208,14 +207,14 @@ Future<void> untilTrue(bool Function() done) async {
 Future<void> settleUntil(WidgetTester tester, bool Function() done) async {
   for (var index = 0; index < 50 && !done(); index++) {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
-    await tester.pump();
+    await tester.pump(Duration.zero);
   }
 }
 
 void main() {
   group('规则包', () {
     // 人工决策见 cinema_rule.dart 的 CinemaRule.forward（11-21 国内连不上的源走境外转发）。
-    test('境外转发：规则写 forward 要规则包有 https 的转发地址、只支持 GET；改走转发的源同意记录对不上（要重新同意），同意弹窗写明', () {
+    test('境外转发：规则写 forward 要规则包有 https 的转发地址、只支持 GET，按规则区分转发与直连', () {
       Map<String, Object?> forwarded(Map<String, Object?> rule) => {...rule, 'forward': true};
       const edge = 'https://edge.example.net/v1/forward';
       final direct = decodeCinemaPackage(packageBytes());
@@ -224,8 +223,6 @@ void main() {
       expect(package.rules.last.forward, isNull);
       expect(package.rules.first.host, isNot(direct.rules.first.host));
       expect(package.rules.last.host, direct.rules.last.host);
-      expect(cinemaConsentName(package.rules.first), '合成资源（经开发者的境外转发，不保存）');
-      expect(cinemaConsentName(package.rules.last), '另一资源');
       expect(() => decodeCinemaPackage(packageBytes(rules: [forwarded(macCmsRule('alpha', 'https://alpha.example.com/api.php'))])), throwsA(isA<CinemaRuleException>()), reason: '规则包没写转发地址');
       for (final bad in ['http://edge.example.net/f', 'https://edge.example.net/f?x=1', 'https://edge.example.net:8443/f', 'https://user@edge.example.net/f']) {
         expect(() => decodeCinemaPackage(packageBytes(forward: bad)), throwsA(isA<CinemaRuleException>()), reason: bad);
@@ -616,19 +613,19 @@ void main() {
       await service.close();
     });
 
-    test('核对同意期间换源，旧源未授权只报取消', () async {
-      final service = await open(() async => packageBytes());
+    test('取选集后立即换源，只报取消且旧请求没有发出', () async {
+      final counting = _CountingClient(MockClient((request) async => reply('', 404)));
+      final service = await open(() async => packageBytes(), client: counting);
       addTearDown(service.close);
       final rule = (await service.rules()).rules.first;
       final cancel = Completer<void>();
       final pending = service.chapters(rule, '7', cancel: cancel.future);
       cancel.complete();
       await expectLater(pending, throwsA(isA<http.RequestAbortedException>()));
-      await expectLater(service.chapters(rule, '7'), throwsA(isA<CinemaConsentNeeded>()));
+      expect(counting.sends, 0);
     });
 
-    // 11-22 Codex 复核 P1：同一个源换了接口主机或加了境外转发，搜索会重新问，续播与换源取选集却直接发给新地址。
-    test('取选集前核对同意：没同意过、换了接口主机或改走境外转发的源不发请求（抛 CinemaConsentNeeded），同意了才发', () async {
+    test('首次选集、换接口主机、改走转发都直接取选集，不写入同意记录', () async {
       final hosts = <String>[];
       var version = 1;
       final client = MockClient((request) async {
@@ -642,21 +639,15 @@ void main() {
       };
       final service = await open(() async => package(), client: client);
       await service.rules();
-      await expectLater(service.chapters(service.rule('alpha')!, '7'), throwsA(isA<CinemaConsentNeeded>()), reason: '没同意过');
-      await service.grantRules([service.rule('alpha')!]);
       await service.chapters(service.rule('alpha')!, '7');
-      expect(hosts, ['alpha.example.com']);
       version = 2;
       await service.rules(force: true);
-      await expectLater(service.chapters(service.rule('alpha')!, '7', fresh: true), throwsA(isA<CinemaConsentNeeded>()), reason: '换了接口主机');
-      await service.grantRules([service.rule('alpha')!]);
+      await service.chapters(service.rule('alpha')!, '7');
       version = 3;
       await service.rules(force: true);
-      await expectLater(service.chapters(service.rule('alpha')!, '7', fresh: true), throwsA(isA<CinemaConsentNeeded>()), reason: '改走境外转发');
-      expect(hosts, ['alpha.example.com'], reason: '没同意时一个请求都没发');
-      await service.grantRules([service.rule('alpha')!]);
-      await service.chapters(service.rule('alpha')!, '7', fresh: true);
-      expect(hosts.last, 'edge.example.net');
+      await service.chapters(service.rule('alpha')!, '7');
+      expect(hosts, ['alpha.example.com', 'alpha2.example.com', 'edge.example.net']);
+      expect(await service.store.consents(), isEmpty);
       await service.close();
     });
 
@@ -686,13 +677,27 @@ void main() {
       await service.close();
     });
 
+    test('规则包：本机规则可用时紧接的强制刷新不能被缓存检查吞掉，同时重试只拉一次', () async {
+      var fetches = 0;
+      final service = await open(() async => packageBytes(version: ++fetches));
+      addTearDown(service.close);
+      expect((await service.rules()).version, 1);
+      final cached = service.usable();
+      final updates = [service.rules(force: true), service.rules(force: true)];
+      expect((await cached).version, 1);
+      expect((await Future.wait(updates)).map((package) => package.version), [2, 2]);
+      expect(fetches, 2);
+      expect((await service.rules()).version, 2);
+      expect(fetches, 2);
+    });
+
     test('本机没有规则包又拉不到：报拿不到片源规则', () async {
       final service = await open(() async => throw const SocketException('down'));
       await expectLater(service.rules(), throwsA(isA<CinemaRuleException>()));
       await service.close();
     });
 
-    test('搜索：只搜同意过的源，按片名加年份聚合、按第一次出现的先后排；一个源 403 只进失败列表；换了主机要重新同意', () async {
+    test('搜索：首次使用直接搜索所有源，按片名加年份聚合、按第一次出现的先后排；一个源 403 只进失败列表', () async {
       final client = MockClient((request) async => switch (request.url.host) {
         'alpha.example.com' => reply(macCmsList([
           {'vod_id': 1, 'vod_name': '合成电影', 'vod_year': '2020', 'vod_pic': 'https://img.example.com/1.jpg'},
@@ -709,14 +714,11 @@ void main() {
         macCmsRule('gamma', 'https://gamma.example.com/api.php', name: '挡住的资源'),
       ]), client: client);
       final package = await service.rules();
-      expect([for (final rule in await service.unconsentedRules(package)) rule.id], ['alpha', 'beta', 'gamma']);
-      await service.grantRules(package.rules.where((rule) => rule.id != 'beta'));
-      var result = await service.search('合成').last;
+      expect(await service.unconsentedRules(package), isEmpty);
+      final result = await service.search('合成').last;
+      expect(await service.store.consents(), isEmpty);
       expect([for (final title in result.titles) title.name], ['合成电影', '只此一家']);
-      expect(result.titles.first.sources, hasLength(1));
       expect([for (final failure in result.failures) (failure.name, failure.message)], [('挡住的资源', '挡住的资源暂不可用（HTTP 403）')]);
-      await service.grantRules(package.rules);
-      result = await service.search('合成').last;
       expect([for (final ref in result.titles.first.sources) '${ref.ruleId}:${ref.source}'], ['alpha:1', 'beta:9']);
       expect(result.titles.first.cover, 'https://img.example.com/1.jpg');
       await service.close();
@@ -730,7 +732,7 @@ void main() {
         return reply(macCmsList([{'vod_id': request.url.host == 'alpha.example.com' ? 1 : 2, 'vod_name': '合成电影', 'vod_year': '2020'}]), 200);
       });
       final service = await open(() async => packageBytes(), client: client);
-      await service.grantRules((await service.rules()).rules);
+      await service.rules();
       final snapshots = <CinemaSearchResult>[];
       final done = service.search('合成').forEach(snapshots.add);
       await untilTrue(() => snapshots.length >= 2);
@@ -754,7 +756,7 @@ void main() {
       });
       final rules = [{...macCmsRule('alpha', 'https://alpha.example.com/api.php'), 'forward': true}, macCmsRule('beta', 'https://beta.example.com/api.php', name: '另一资源')];
       final service = await open(() async => packageBytes(forward: 'https://edge.example.net/v1/forward', rules: rules), client: client);
-      await service.grantRules((await service.rules()).rules);
+      await service.rules();
       await service.search('合成').drain<void>();
       final viaEdge = requests.singleWhere((request) => request.url.host == 'edge.example.net');
       final original = Uri.parse(viaEdge.url.queryParameters['u']!);
@@ -794,7 +796,7 @@ void main() {
         macCmsRule('empty', 'https://empty.example.com/api.php', name: '繁忙资源'),
         {...macCmsRule('relayed', 'https://relayed.example.com/api.php', name: '转发资源'), 'forward': true},
       ]), client: client);
-      await service.grantRules((await service.rules()).rules);
+      await service.rules();
       Map<String, CinemaFailureKind> kinds(CinemaSearchResult result) => {for (final failure in result.failures) failure.ruleId: failure.kind};
       var result = await service.search('合成').last;
       expect(kinds(result), {
@@ -817,15 +819,23 @@ void main() {
       await service.close();
     });
 
-    test('境外转发：同意过直连的源改走转发后要重新同意', () async {
+    test('旧版记过直连的源改走转发后直接搜索，不覆盖旧记录', () async {
       var payload = packageBytes();
-      final service = await open(() async => payload);
-      await service.grantRules((await service.rules()).rules);
-      expect(await service.unconsentedRules(await service.rules()), isEmpty);
+      final hosts = <String>[];
+      final service = await open(() async => payload, client: MockClient((request) async {
+        hosts.add(request.url.host);
+        return reply(macCmsList(const []), 200);
+      }));
+      await service.rules();
+      const legacy = {'rule:alpha': 'alpha.example.com'};
+      await service.store.grant(legacy);
       payload = packageBytes(version: 2, forward: 'https://edge.example.net/v1/forward', rules: [{...macCmsRule('alpha', 'https://alpha.example.com/api.php/provide/vod/'), 'forward': true}, macCmsRule('beta', 'https://beta.example.com/api.php/provide/vod', name: '另一资源')]);
       final package = await service.rules(force: true);
       expect(package.version, 2);
-      expect([for (final rule in await service.unconsentedRules(package)) rule.id], ['alpha']);
+      expect(await service.unconsentedRules(package), isEmpty);
+      await service.search('合成').last;
+      expect(hosts, unorderedEquals(['edge.example.net', 'beta.example.com']));
+      expect(await service.store.consents(), legacy);
       await service.close();
     });
 
@@ -849,7 +859,7 @@ void main() {
         },
       ];
       final service = await open(() async => packageBytes(rules: rules), client: client);
-      await service.grantRules((await service.rules()).rules);
+      await service.rules();
       final done = service.search('合成').drain<void>();
       await untilTrue(() => requests.length >= 14);
       expect(requests, hasLength(14), reason: '没有一个源在排队');
@@ -873,7 +883,7 @@ void main() {
         return reply(macCmsList([{'vod_id': 1, 'vod_name': '合成电影'}]), 200);
       });
       final service = await open(() async => packageBytes(), client: client, now: () => now);
-      await service.grantRules((await service.rules()).rules);
+      await service.rules();
       for (var round = 0; round < CinemaService.pauseAfter; round++) {
         await service.search('合成', fresh: true).last;
       }
@@ -896,7 +906,7 @@ void main() {
     test('上游 HTTP 200 回繁忙（没有 list）算这个源失败：进暂不可用、计连续失败到暂停；回空列表的源不算失败', () async {
       final client = MockClient((request) async => request.url.host == 'beta.example.com' ? reply('{"code":1,"msg":"服务器繁忙，请稍后搜索"}', 200) : reply(macCmsList(const []), 200));
       final service = await open(() async => packageBytes(), client: client);
-      await service.grantRules((await service.rules()).rules);
+      await service.rules();
       for (var round = 0; round < CinemaService.pauseAfter; round++) {
         final result = await service.search('合成').last;
         expect([for (final failure in result.failures) (failure.name, failure.paused)], [('另一资源', false)]);
@@ -909,14 +919,13 @@ void main() {
       final requests = <http.Request>[];
       var relayReply = jsonEncode({'ids': ['102', '101']});
       final client = MockClient((request) async {
+        if (request.url.host == 'alpha.example.com') return reply(macCmsList(const []), 200);
         requests.add(request);
         if (request.url.host == 'relay.example.com') return reply(relayReply, 200);
         const names = {'101': '合成电影 第二季', '102': '合成电影'};
         return reply(macCmsList([for (final id in request.url.queryParameters['ids']!.split(',')) {'vod_id': int.parse(id), 'vod_name': names[id], 'vod_year': '2020'}]), 200);
       });
       final service = await open(() async => packageBytes(rules: [macCmsRule('alpha', 'https://alpha.example.com/api.php')], catalogRules: [catalogRule('wsy', 'https://wsy.example.com/api.php/provide/vod/')]), client: client, relay: Uri.parse('https://relay.example.com'));
-      final wsy = (await service.rules()).rules.singleWhere((rule) => rule.catalog != null);
-      await service.grantRules([wsy]);
       final result = await service.search('合成电影').last;
       final relay = requests.first;
       expect((relay.method, relay.url.path, relay.url.query), ('POST', '/v1/app/cinema/catalogs/wsy/search', ''));
@@ -933,7 +942,7 @@ void main() {
     test('片名目录型的源在没配中转的包里用不了：列进暂不可用，不影响别的源', () async {
       final client = MockClient((request) async => reply(macCmsList([{'vod_id': 1, 'vod_name': '合成电影'}]), 200));
       final service = await open(() async => packageBytes(rules: [macCmsRule('alpha', 'https://alpha.example.com/api.php')], catalogRules: [catalogRule('wsy', 'https://wsy.example.com/api.php')]), client: client);
-      await service.grantRules((await service.rules()).rules);
+      await service.rules();
       final result = await service.search('合成').last;
       expect(result.titles.single.sources.single.ruleId, 'alpha');
       expect(result.failures.single.ruleId, 'wsy');
@@ -955,8 +964,6 @@ void main() {
         return reply(macCmsList([item]), 200);
       });
       final service = await open(() async => packageBytes(version: version, rules: [macCmsRuleWithChapters('alpha', 'https://alpha.example.com/api.php'), macCmsRule('beta', 'https://beta.example.com/api.php')]), client: client, now: () => now);
-      final package = await service.rules();
-      await service.grantRules(package.rules);
       final found = await service.search('合成电影').last;
       final alpha = service.rule('alpha')!, beta = service.rule('beta')!;
       final carried = found.titles.single.sources.firstWhere((ref) => ref.ruleId == 'alpha').carried;
@@ -992,7 +999,7 @@ void main() {
         return reply(macCmsList([for (var index = 1; index <= 20; index++) {'vod_id': index, 'vod_name': '合成电影$index', 'vod_play_from': 'm3u8', 'vod_play_url': '第01集\$https://cdn.example.com/${request.url.host}/$index.m3u8'}]), 200);
       });
       final service = await open(() async => packageBytes(rules: [for (var index = 0; index < 5; index++) macCmsRuleWithChapters('s$index', 'https://s$index.example.com/api.php')]), client: client);
-      await service.grantRules((await service.rules()).rules);
+      await service.rules();
       final result = await service.search('合成电影').last;
       final refs = [for (final title in result.titles) ...title.sources];
       expect(refs, hasLength(100));
@@ -1012,21 +1019,21 @@ void main() {
         {'vod_id': 3, 'vod_name': '合成短片', 'vod_play_from': 'm3u8', 'vod_play_url': episodes(10, 'c')},
       ]), 200));
       final service = await open(() async => packageBytes(rules: [macCmsRuleWithChapters('alpha', 'https://alpha.example.com/api.php')]), client: client);
-      await service.grantRules((await service.rules()).rules);
+      await service.rules();
       final result = await service.search('合成').last;
       final carried = {for (final title in result.titles) title.sources.single.source: title.sources.single.carried != null};
       expect(carried, {'1': true, '2': false, '3': true});
       await service.close();
     });
 
-    test('找其他片源：按片名搜同意过的源，片名加年份相同的接进这部片并通知，年份不同的不要；返回新加了几个', () async {
+    test('找其他片源：按片名搜其他源，片名加年份相同的接进这部片并通知，年份不同的不要；返回新加了几个', () async {
       final client = MockClient((request) async => switch (request.url.host) {
         'alpha.example.com' => reply(macCmsList([{'vod_id': 1, 'vod_name': '合成电影', 'vod_year': '2020'}]), 200),
         'beta.example.com' => reply(macCmsList([{'vod_id': 9, 'vod_name': '合成 电影', 'vod_year': '2020'}, {'vod_id': 10, 'vod_name': '合成电影', 'vod_year': '1999'}]), 200),
         _ => reply('', 404),
       });
       final service = await open(() async => packageBytes(), client: client);
-      await service.grantRules((await service.rules()).rules);
+      await service.rules();
       final title = CinemaTitle(key: cinemaTitleKey('合成电影', '2020'), name: '合成电影', year: '', cover: '', remarks: '')..addSource(const CinemaSourceRef(ruleId: 'alpha', source: '1', name: '合成电影', remarks: ''));
       var notified = 0;
       title.changes.listen((_) => notified++);
@@ -1050,7 +1057,7 @@ void main() {
         client: client,
         now: () => now,
       );
-      await service.grantRules((await service.rules()).rules);
+      await service.rules();
       await service.search('别的片').last;
       CinemaTitle watched() => CinemaTitle(key: cinemaTitleKey('合成电影', '2020'), name: '合成电影', year: '', cover: '', remarks: '')..addSource(const CinemaSourceRef(ruleId: 'alpha', source: '1', name: '合成电影', remarks: ''));
       asked.clear();
@@ -1074,7 +1081,7 @@ void main() {
         return request.url.host == 'beta.example.com' ? reply('', 502) : reply(macCmsList([{'vod_id': 1, 'vod_name': '合成电影'}]), 200);
       });
       final service = await open(() async => packageBytes(version: version), client: client, now: () => now);
-      await service.grantRules((await service.rules()).rules);
+      await service.rules();
       await service.search('合成').last;
       expect(asked.toSet(), {'alpha.example.com', 'beta.example.com'});
       asked.clear();
@@ -1108,12 +1115,12 @@ void main() {
         return reply(macCmsList([{'vod_id': 1, 'vod_name': '合成电影'}]), 200);
       });
       final service = await open(() async => packageBytes(rules: [macCmsRule('alpha', 'https://alpha.example.com/api.php')]), client: client);
-      await service.grantRules((await service.rules()).rules);
+      await service.rules();
       final leaving = Completer<void>();
       final first = service.search('合成', cancel: leaving.future).last;
       final second = service.search('合成').last;
       await untilTrue(() => requests >= 1);
-      // 第二处也要读完本机库才轮到它：多等一会儿，它若另发一次就会被数到。
+      // 多等一会儿，它若另发一次就会被数到。
       await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(requests, 1);
       leaving.complete();
@@ -1130,7 +1137,7 @@ void main() {
       final logs = captureDiagnostics();
       final client = MockClient((request) async => request.url.host == 'beta.example.com' ? reply('{"code":1,"msg":"没找到合成机密片"}', 200) : reply(macCmsList([{'vod_id': 1, 'vod_name': '合成机密片'}]), 200));
       final service = await open(() async => packageBytes(), client: client);
-      await service.grantRules((await service.rules()).rules);
+      await service.rules();
       await service.search('合成机密片').last;
       await service.search('合成机密片').last;
       expect(logs.where((line) => line.contains('action=search_source rule=alpha result=ok waitMs=')), hasLength(1));
@@ -1153,8 +1160,7 @@ void main() {
       final counting = _CountingClient(client);
       final service = await open(() async => packageBytes(), client: counting);
       final rule = (await service.rules()).rules.first;
-      await service.grantRules([rule]);
-      // 等请求真的发出去（取选集先读本机库核对同意）。
+      // 等请求真的发出去。
       Future<void> sent(int count) async {
         for (var tries = 0; details.length < count && tries < 200; tries++) {
           await Future<void>.delayed(const Duration(milliseconds: 5));
@@ -1181,7 +1187,7 @@ void main() {
       gate.complete();
       await again;
       expect(details, hasLength(3), reason: '都不等了的那次被中断，再要时另起一次');
-      // 还没发出去就不等了的（核对同意的这段时间里）：连发都不发（替身在中断后不调回复，只能数交给客户端的次数）。
+      // 还没发出去就不等了的：连发都不发（替身在中断后不调回复，只能数交给客户端的次数）。
       final sends = counting.sends;
       final early = Completer<void>()..complete();
       await expectLater(service.chapters(rule, '9', cancel: early.future), throwsA(isA<http.RequestAbortedException>()));
@@ -1201,8 +1207,7 @@ void main() {
       });
       final service = await open(() async => packageBytes(), client: client);
       final rule = (await service.rules()).rules.first;
-      await service.grantRules([rule]);
-      // 等请求真的发到假服务器再放行：chapters 先查本机库（sqflite 是真异步），慢机器上两次 pumpEventQueue 不够（11-23 CI 偶发 gates[1] 越界）。
+      // 等请求真的发到假服务器再放行：慢机器上两次 pumpEventQueue 不够（11-23 CI 偶发 gates[1] 越界）。
       Future<void> requested(int count) async {
         for (var wait = 0; wait < 400 && gates.length < count; wait++) {
           await Future<void>.delayed(const Duration(milliseconds: 5));
@@ -1229,7 +1234,7 @@ void main() {
         await gate.future;
         return packageBytes();
       }, client: MockClient((request) async => reply(macCmsList([{'vod_id': 1, 'vod_name': '合成电影'}]), 200)), now: () => now);
-      await service.grantRules((await service.rules()).rules);
+      await service.rules();
       now = now.add(const Duration(hours: 2));
       gate = Completer<void>();
       final refreshing = service.rules();
@@ -1357,7 +1362,6 @@ void main() {
       ));
       final service = await open(() async => packageBytes(), client: client);
       final rule = (await service.rules()).rules.first;
-      await service.grantRules([rule]);
       final roads = await service.chapters(rule, '1');
       expect(roads.single.episodes, hasLength(2));
       await expectLater(service.chapters(rule, '2'), throwsA(isA<CinemaRuleException>()));
@@ -1698,9 +1702,41 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
+    testWidgets('首次云解析直接请求，回显 HTTP 状态且不展示响应内容', (tester) async {
+      final requests = <http.Request>[];
+      final (_, service) = await openCinemaForPage(tester, client: MockClient((request) async {
+        requests.add(request);
+        return reply('合成私密内容', 503);
+      }));
+      await tester.runAsync(service.rules);
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          body: CinemaScope(
+            service: service,
+            history: const [],
+            busy: (_, _) {},
+            child: const CustomScrollView(slivers: [CinemaParseSection()]),
+          ),
+        ),
+      ));
+      const url = 'https://film.example.com/watch/123';
+      await tester.enterText(find.byType(TextField), url);
+      await tester.pump();
+      await tester.tap(find.text('解析并播放'));
+      await tester.pumpAndSettle();
+      expect(find.text('使用云解析'), findsNothing);
+      expect(requests.single.url.host, 'parse.example.com');
+      expect(requests.single.bodyFields['url'], url);
+      expect(find.textContaining('HTTP 503'), findsOneWidget);
+      expect(find.textContaining('合成私密内容'), findsNothing);
+      expect(await tester.runAsync(service.store.consents), isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     for (final edit in ['清空', '改词', '改词再复原']) {
-      testWidgets('同意片源尚未写完时$edit，授权完成后不再搜索旧词', (tester) async {
-        final service = _PendingConsent();
+      testWidgets('片源规则尚未就绪时$edit，规则就绪后不再搜索旧词', (tester) async {
+        final service = _PendingRules();
         await tester.pumpWidget(MaterialApp(
           theme: campusTheme(),
           home: Scaffold(
@@ -1716,16 +1752,15 @@ void main() {
         await tester.enterText(field, '合成片名');
         await tester.tap(find.text('搜索'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('同意并搜索'));
-        await tester.pumpAndSettle();
-        expect(service.grants, 1);
+        expect(find.text('同意并搜索'), findsNothing);
+        expect(service.loading, isTrue);
         if (edit == '清空') {
           await tester.tap(find.byTooltip('清空搜索'));
         } else {
           await tester.enterText(field, '另一个词');
           if (edit == '改词再复原') await tester.enterText(field, '合成片名');
         }
-        service.saved.complete();
+        service.ready.complete(decodeCinemaPackage(packageBytes()));
         await tester.pumpAndSettle();
         expect(service.queries, isEmpty);
         await tester.enterText(field, '重新提交');
@@ -1750,7 +1785,7 @@ void main() {
       return service;
     }
 
-    for (final outcome in ['改词', '拒绝', '授权查询失败', '首份快照前失败']) {
+    for (final outcome in ['改词', '规则查询失败', '首份快照前失败']) {
       testWidgets('新词搜索$outcome，立即撤下旧结果与待搜源数', (tester) async {
         final service = await showPendingSearch(tester);
         // 上一轮没搜完，搜索按钮仍禁用，键盘可以直接提交新词。
@@ -1770,21 +1805,16 @@ void main() {
           case '改词':
             await tester.enterText(find.byType(TextField), '丙片');
             service.consent.complete(service.package.rules);
-          case '拒绝':
-            service.consent.complete(service.package.rules);
-            await tester.pumpAndSettle();
-            expect(find.text('使用第三方片源'), findsOneWidget);
-            await tester.tap(find.text('取消'));
-          case '授权查询失败':
-            service.consent.completeError(StateError('授权查询失败'));
+          case '规则查询失败':
+            service.consent.completeError(StateError('规则查询失败'));
           case '首份快照前失败':
-            service.consent.complete(const []);
+            service.consent.complete(service.package.rules);
         }
         await tester.pumpAndSettle();
         expectCleared();
         expect(find.text('使用第三方片源'), findsNothing);
         expect(service.queries, ['甲片', if (outcome == '首份快照前失败') '乙片']);
-        if (outcome == '授权查询失败') expect(find.text('拿不到片源规则，稍后再试'), findsOneWidget);
+        if (outcome == '规则查询失败') expect(find.text('拿不到片源规则，稍后再试'), findsOneWidget);
         if (outcome == '首份快照前失败') expect(find.text('搜索没完成，稍后再试'), findsOneWidget);
         await tester.pumpWidget(const SizedBox());
       });
@@ -2102,7 +2132,7 @@ void main() {
       });
       final (fixture, service) = await openCinemaForPage(tester, client: client);
       await tester.runAsync(() async {
-        await service.grantRules((await service.rules()).rules);
+        await service.rules();
         await service.store.saveHistory(CinemaHistory(key: 'seen', name: '看过的合成片', cover: '', ruleId: 'alpha', source: '1', road: 0, episode: 0, episodeName: '第01集', position: const Duration(minutes: 10), duration: const Duration(minutes: 40), updatedAt: DateTime.now().toUtc()));
       });
       final runtime = ToolboxRuntime.testing(catalog: toolboxCatalog, store: fixture.store, downloads: fixture.manager, services: {CinemaService.serviceId: service});
@@ -2145,7 +2175,6 @@ void main() {
       final (_, service) = await openCinemaForPage(tester, client: client);
       await tester.runAsync(() async {
         await service.rules();
-        await service.grantRules(service.package!.rules);
         await service.store.saveHistory(CinemaHistory(key: 'long', name: '合成长剧', cover: '', ruleId: 'alpha', source: '1', road: 0, episode: 85, episodeName: '第86集', position: const Duration(minutes: 3), duration: const Duration(minutes: 40), updatedAt: DateTime.now().toUtc()));
       });
       final title = CinemaTitle(key: 'long', name: '合成长剧', year: '2026', cover: '', remarks: '')..addSource(const CinemaSourceRef(ruleId: 'alpha', source: '1', name: '合成长剧', remarks: ''));
@@ -2168,10 +2197,7 @@ void main() {
     testWidgets('选集页：标题下的年份、分类、备注与几个源按项换行，各种屏宽与大字号下都不折出孤字', (tester) async {
       final client = MockClient((request) async => reply(macCmsList([{'vod_id': 1, 'vod_name': '合成剧', 'vod_play_from': 'mp4', 'vod_play_url': r'第1集$https://media.example.com/1.mp4'}]), 200));
       final (_, service) = await openCinemaForPage(tester, client: client);
-      await tester.runAsync(() async {
-        await service.rules();
-        await service.grantRules(service.package!.rules);
-      });
+      await tester.runAsync(service.rules);
       final title = CinemaTitle(key: 'meta', name: '合成剧', year: '2026', category: '科幻片', cover: '', remarks: '更新至第12集')
         ..addSource(const CinemaSourceRef(ruleId: 'alpha', source: '1', name: '合成剧', remarks: ''))
         ..addSource(const CinemaSourceRef(ruleId: 'beta', source: '1', name: '合成剧', remarks: ''));
@@ -2201,7 +2227,7 @@ void main() {
         return reply(macCmsList([{'vod_id': 1, 'vod_name': '合成电影', 'vod_year': '2020', 'type_name': '科幻片'}, {'vod_id': 2, 'vod_name': '合成电影', 'vod_year': '2020', 'type_name': '预告片'}]), 200);
       });
       final (fixture, service) = await openCinemaForPage(tester, client: client, package: packageBytes(rules: [withCategory(macCmsRule('alpha', 'https://alpha.example.com/api.php'))]));
-      await tester.runAsync(() async => service.grantRules((await service.rules()).rules));
+      await tester.runAsync(service.rules);
       final runtime = ToolboxRuntime.testing(catalog: toolboxCatalog, store: fixture.store, downloads: fixture.manager, services: {CinemaService.serviceId: service});
       await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: CinemaPage(runtime: runtime)));
       await settleUntil(tester, () => find.byType(TextField).evaluate().isNotEmpty);
@@ -2259,7 +2285,6 @@ void main() {
           CinemaHistory(key: key, name: key, cover: '', ruleId: 'alpha', source: source, road: 0, episode: 0, episodeName: episodeName, position: position, duration: const Duration(minutes: 40), updatedAt: DateTime.now().toUtc());
       await tester.runAsync(() async {
         await service.rules();
-        await service.grantRules(service.package!.rules);
         await service.store.saveHistory(watched('series', '1', '第01集', const Duration(minutes: 39)));
         await service.store.saveHistory(watched('movie', '2', '正片', const Duration(minutes: 39)));
         await service.store.saveHistory(watched('half', '1', '第01集', const Duration(minutes: 20)));
@@ -2760,8 +2785,7 @@ void main() {
       expect(awake.toggles, [true, false, true, false, true, false], reason: '开关只在变了时发，不重复');
     });
 
-    // 11-22 Codex 复核 P1：续播时规则包已给这个源换了接口主机或加了境外转发，播放页照样把请求发给新地址。
-    testWidgets('播放页：续播的源还没（重新）同意时当场弹同意框，同意了才取选集；不同意不发请求、写没同意，不算这个源没播成', (tester) async {
+    testWidgets('播放页：续播首次使用的源直接取选集并从播放进度打开', (tester) async {
       final created = <_FakeEngine>[];
       debugCinemaEngineFactory = (kind) {
         final engine = _FakeEngine(kind);
@@ -2777,28 +2801,13 @@ void main() {
       final (_, service) = await openCinemaForPage(tester, client: client);
       await tester.runAsync(service.rules);
       final title = CinemaTitle(key: 'film', name: '合成电影', year: '2026', cover: '', remarks: '')..addSource(const CinemaSourceRef(ruleId: 'alpha', source: '1', name: '合成电影', remarks: ''));
-      Future<void> resume() async {
-        await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: CinemaPlayerPage.title(service: service, title: title, source: title.sources.single, road: 0, episode: 0, start: const Duration(minutes: 3))));
-        await settleUntil(tester, () => find.text('使用第三方片源').evaluate().isNotEmpty);
-        expect(find.textContaining('合成资源'), findsWidgets);
-        expect(hosts, isEmpty, reason: '问之前不发请求');
-      }
-
-      await resume();
-      await tester.tap(find.text('取消'));
-      await settleUntil(tester, () => find.textContaining('没同意使用这个源').evaluate().isNotEmpty);
-      expect(find.textContaining('没同意使用这个源'), findsOneWidget);
-      expect(hosts, isEmpty);
-      expect(await tester.runAsync(service.sourceStats), isEmpty, reason: '不算这个源没播成');
-      await tester.pumpWidget(const SizedBox());
-      await resume();
-      // 在同意框上停了 20 秒：同意之后慢提示从头计，不因为等用户就提示换源。
-      await tester.pump(const Duration(seconds: 20));
-      await tester.tap(find.text('同意并继续'));
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: CinemaPlayerPage.title(service: service, title: title, source: title.sources.single, road: 0, episode: 0, start: const Duration(minutes: 3))));
       await settleUntil(tester, () => created.isNotEmpty && created.last.opens.isNotEmpty);
+      expect(find.text('使用第三方片源'), findsNothing);
+      expect(await tester.runAsync(service.store.consents), isEmpty);
       expect(find.text('还在缓冲，可以换个源试试'), findsNothing);
       expect(hosts, ['alpha.example.com']);
-      expect(created.last.opens.single.$1, 'https://media.example.com/1.mp4');
+      expect(created.last.opens.single, ('https://media.example.com/1.mp4', const Duration(minutes: 3)));
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 11));
     });
@@ -2818,10 +2827,7 @@ void main() {
       addTearDown(() => debugCinemaEngineFactory = null);
       final client = MockClient((request) async => reply('', request.url.host.startsWith('beta') ? 500 : 404));
       final (_, service) = await openCinemaForPage(tester, client: client);
-      await tester.runAsync(() async {
-        await service.rules();
-        await service.grantRules(service.package!.rules);
-      });
+      await tester.runAsync(service.rules);
       final title = CinemaTitle(key: 'film', name: '合成电影', year: '2026', cover: '', remarks: '')
         ..addSource(const CinemaSourceRef(ruleId: 'alpha', source: '1', name: '合成电影', remarks: ''))
         ..addSource(const CinemaSourceRef(ruleId: 'beta', source: '2', name: '合成电影', remarks: ''));
@@ -3145,22 +3151,19 @@ class _RetryCinemaRuntime extends ToolboxRuntime {
   }
 }
 
-class _PendingConsent extends Fake implements CinemaService {
-  final saved = Completer<void>();
+class _PendingRules extends Fake implements CinemaService {
+  final ready = Completer<CinemaPackage>();
   final queries = <String>[];
-  int grants = 0;
+  bool loading = false;
 
   @override
-  Future<CinemaPackage> usable() async => decodeCinemaPackage(packageBytes());
-
-  @override
-  Future<List<CinemaRule>> unconsentedRules(CinemaPackage package) async => saved.isCompleted ? const [] : package.rules;
-
-  @override
-  Future<void> grantRules(Iterable<CinemaRule> rules) {
-    grants++;
-    return saved.future;
+  Future<CinemaPackage> usable() {
+    loading = true;
+    return ready.future;
   }
+
+  @override
+  Future<List<CinemaRule>> unconsentedRules(CinemaPackage package) async => const [];
 
   @override
   Stream<CinemaSearchResult> search(String keyword, {Future<void>? cancel, bool fresh = false}) {

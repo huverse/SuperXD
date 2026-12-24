@@ -148,7 +148,7 @@ void main() {
       expect(sent, 1);
     });
 
-    test('拒绝跳转与限流大正文时保留状态并解析 Retry-After', () async {
+    test('跟随公网跳转且限流大正文保留状态并解析 Retry-After', () async {
       var sent = 0;
       final gateway = AnimeGatewayHttp(
         'Test',
@@ -171,10 +171,6 @@ void main() {
       addTearDown(gateway.close);
       await expectLater(
         gateway.send('GET', url, action: 'detail', limit: 1),
-        throwsA(_error(AnimeGatewayError.http)),
-      );
-      await expectLater(
-        gateway.send('GET', url, action: 'detail', limit: 1),
         throwsA(
           isA<AnimeGatewayException>()
               .having((e) => e.statusCode, 'statusCode', 429)
@@ -186,6 +182,101 @@ void main() {
         ),
       );
       expect(sent, 2);
+    });
+
+    test('跨站跳转仅保留浏览器公开头，遇到内网地址立即停止', () async {
+      final seen = <http.Request>[];
+      final gateway = AnimeGatewayHttp(
+        'Test',
+        client: MockClient((req) async {
+          seen.add(req);
+          return http.Response(
+            '',
+            302,
+            headers: {
+              'location': seen.length == 1
+                  ? 'https://other.example/detail'
+                  : 'https://127.0.0.1/private',
+            },
+          );
+        }),
+      );
+      addTearDown(gateway.close);
+      await expectLater(
+        gateway.send(
+          'GET',
+          url,
+          action: 'detail',
+          headers: {
+            'Authorization': 'Bearer sample',
+            'Cookie': 'a=b',
+            'X-Private': 'sample',
+            'User-Agent': 'Browser',
+          },
+        ),
+        throwsA(_error(AnimeGatewayError.denied)),
+      );
+      expect(seen, hasLength(2));
+      expect(seen.last.headers['authorization'], isNull);
+      expect(seen.last.headers['cookie'], isNull);
+      expect(seen.last.headers['x-private'], isNull);
+      expect(seen.last.headers['user-agent'], 'Browser');
+    });
+
+    test('同站 POST 303 改为 GET 并保留会话，307 不跨站重发正文', () async {
+      final seen = <http.Request>[];
+      final gateway = AnimeGatewayHttp(
+        'Test',
+        client: MockClient((req) async {
+          seen.add(req);
+          if (seen.length == 1) {
+            return http.Response('', 303, headers: {'location': '/landing'});
+          }
+          if (seen.length == 2) return http.Response('ok', 200);
+          return http.Response(
+            '',
+            307,
+            headers: {'location': 'https://other.example/detail'},
+          );
+        }),
+      );
+      addTearDown(gateway.close);
+      Future<String> send() => gateway.send(
+        'POST',
+        url,
+        action: 'search',
+        body: 'sample',
+        headers: const {'Cookie': 'a=b', 'Content-Type': 'application/json'},
+      );
+      expect(await send(), 'ok');
+      expect(seen.last.url.path, '/landing');
+      expect(seen.last.method, 'GET');
+      expect(seen.last.headers['cookie'], 'a=b');
+      expect(seen.last.headers['content-type'], isNull);
+      expect(seen.last.body, isEmpty);
+      await expectLater(send(), throwsA(_error(AnimeGatewayError.denied)));
+      expect(seen, hasLength(3));
+    });
+
+    test('规则浏览器会话不跨端口或协议，拒绝注入换行且按时过期', () {
+      var now = DateTime.utc(2026, 12, 24);
+      final jar = AnimeSourceCookieJar(now: () => now);
+      expect(
+        jar.save('id', url, cookie: 'a=b\r\n', userAgent: 'Browser'),
+        isFalse,
+      );
+      expect(jar.save('id', url, cookie: 'a=b', userAgent: 'Browser'), isTrue);
+      expect(jar.headersFor('id', url)['cookie'], 'a=b');
+      expect(jar.headersFor('id', url.replace(port: 8443)), isEmpty);
+      expect(jar.headersFor('id', url.replace(scheme: 'http')), isEmpty);
+      now = now.add(const Duration(hours: 3));
+      expect(jar.headersFor('id', url), isEmpty);
+      expect(
+        animePublicMediaUri('http://media.example:8080/abc.mp4'),
+        isNotNull,
+      );
+      expect(animePublicMediaUri('http://10.0.0.1:8080/abc.mp4'), isNull);
+      expect(animePublicMediaUri('http://127.1:8080/abc.mp4'), isNull);
     });
 
     test('Retry-After 兼容 HTTP 日期，畸形、负值、溢出与缺失不伪造冷却', () {

@@ -74,8 +74,6 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> implements AnimeS
   Completer<void>? _pending;
   bool get _loading => _pending != null;
   Object? _error;
-  bool _manual = false;
-  bool _manualImages = false;
 
   @override
   void initState() {
@@ -100,13 +98,13 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> implements AnimeS
 
   void _syncAccess() {
     final allowed = _browse?.autoBrowseAllowed ?? true;
-    if (!widget.active || !allowed && !_manual) _cancel();
+    if (!widget.active || !allowed) _cancel();
     if (!widget.active || _loading) return;
     if (_week == null) {
-      if (allowed && _error == null) unawaited(_load(manual: false));
+      if (allowed && _error == null) unawaited(_load(userInitiated: false));
     } else if (_followRevision != widget.service.followRevision) {
       if (_browse == null) {
-        unawaited(_load(manual: false));
+        unawaited(_load(userInitiated: false));
       } else {
         unawaited(_refreshStatuses(_week!));
       }
@@ -156,7 +154,7 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> implements AnimeS
     unawaited(_load());
   }
 
-  // 仅未接入番剧库的构建保留本机在看预览。目录访问失败和仅本机模式各有独立入口。
+  // 仅未接入番剧库的构建保留本机在看预览。
   Future<_Week> _localWeek(AnimeTimelineSeason? season) async {
     final week = <int, List<AnimeSubject>>{};
     for (final row in await widget.service.listWatchingForTimeline()) {
@@ -193,13 +191,12 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> implements AnimeS
     }
   }
 
-  Future<void> _load({bool refresh = false, bool manual = true}) async {
-    if (!widget.active || _loading) return;
+  Future<void> _load({bool refresh = false, bool userInitiated = true}) async {
     final browse = _browse;
+    if (!widget.active || _loading || browse?.autoBrowseAllowed == false) return;
     final pending = Completer<void>();
     setState(() {
       _pending = pending;
-      _manual = manual;
       _error = null;
     });
     try {
@@ -210,7 +207,7 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> implements AnimeS
               year: _season?.year,
               quarter: _season?.quarter,
               refresh: refresh,
-              userInitiated: manual,
+              userInitiated: userInitiated,
               cancel: pending.future,
             );
       if (!mounted || pending.isCompleted) return;
@@ -223,7 +220,6 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> implements AnimeS
         _loadedAt = DateTime.now().toUtc();
         _statuses = statuses;
         _followRevision = revision;
-        _manualImages = manual && browse != null;
         _hasTime = data.values.any((items) => items.any((s) => s.airTime?.isNotEmpty == true));
         if (!_hasTime && _options.sort == AnimeTimelineSort.airing) {
           _options = AnimeTimelineOptions(filters: _options.filters, grid: _options.grid);
@@ -445,7 +441,6 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> implements AnimeS
               subjects: items,
               statuses: _statuses,
               allowImages: !local,
-              manualFrom: _manualImages ? 0 : null,
               onOpen: (subject) => AnimeRoutes.detail(context, service, subject),
             )
           else
@@ -462,7 +457,6 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> implements AnimeS
                     status: _statuses[item.subjectId],
                     progress: progress[item.subjectId],
                     allowImages: !local,
-                    manualImages: _manualImages,
                   );
                 },
                 separatorBuilder: (_, _) => const SizedBox(height: CampusGap.medium),

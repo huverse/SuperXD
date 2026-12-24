@@ -506,3 +506,45 @@ test('创建与选择失败释放会话，远端控制器空值、投播异常�
     assert.equal(mock.all('destroy').length, 1);
   }
 });
+
+test('导出仅为本应用回执改名，拒绝路径、链接和异种后缀，同名独占移动', async () => {
+  const resolve = read('plugins/SuperXdAnimeResolvePlugin');
+  const source = resolve.slice(resolve.indexOf('const renameAnimeExport'), resolve.indexOf('export class SuperXdAnimeResolvePlugin'));
+  const moves = [];
+  const bundle = 'com.superxd.sample';
+  const folder = '/Download/' + bundle;
+  const filename = 'Anime_' + 'a'.repeat(32) + '.mp4';
+  const uri = 'file://docs' + folder + '/' + filename;
+  const displayName = '繁星 - 第1集.mp4';
+  let link = false, occupied = false;
+  const rename = runInNewContext(stripTypeScriptTypes(source) + '\nrenameAnimeExport', {
+    fileUri: { FileUri: class { constructor(raw) { this.path = decodeURIComponent(raw.slice(11)); } } },
+    fileIo: {
+      access: async () => occupied,
+      lstat: async path => ({
+        isDirectory: () => path === folder, isSymbolicLink: () => link,
+        isFile: () => path === folder + '/' + filename, size: 1234,
+      }),
+      moveFile: async (...args) => moves.push(args),
+    },
+  });
+  const invoke = (options = {}) => rename({ argument: key => ({ uri, filename, displayName, ...options })[key] }, bundle);
+  for (const bad of [
+    { uri: uri.replace('docs', 'other') }, { uri: uri.replace(bundle, 'other') },
+    { uri: uri.replace('Download', '%2e%2e/Download') }, { uri: uri + '?query' },
+    { displayName: '../别处 - 第1集.mp4' }, { displayName: '繁星 - 第1集.zip' },
+    { displayName: '繁星 - 第1集.mp4\n' }, { displayName: '.隐藏 - 第1集.mp4' },
+    { filename: 'Anime_' + 'b'.repeat(32) + '.mp4' },
+  ]) assert.equal(await invoke(bad), false);
+  link = true;
+  assert.equal(await invoke(), false);
+  assert.deepEqual(moves, []);
+  link = false;
+  assert.equal(await invoke(), true);
+  occupied = true;
+  assert.equal(await invoke(), true);
+  assert.deepEqual(moves, [
+    [folder + '/' + filename, folder + '/' + displayName, 1],
+    [folder + '/' + filename, folder + '/繁星 - 第1集 (aaaaaaaa).mp4', 1],
+  ]);
+});

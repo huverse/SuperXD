@@ -14,7 +14,8 @@ final class AnimeSubjectsPage {
   final AnimeCatalogSource? source;
 }
 
-/// 工作区按需提供的浏览能力。仅本机时，推荐和时间表须由用户主动请求。
+/// [人工决策-2026-12-24 17:20:00] 前台打开动漫页面即读取推荐、放送表和图片。
+/// autoBrowseAllowed 只反映动漫浏览服务是否可用，与后台任务的自动联网偏好分开。
 abstract interface class AnimeBrowsePort {
   bool get autoBrowseAllowed;
 

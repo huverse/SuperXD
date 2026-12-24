@@ -45,6 +45,7 @@ class _MediaPreviewState extends State<MediaPreview>
     if (!mounted || generation != _generation) return;
     final video = VideoPlayerController.networkUrl(
       widget.media.url,
+      formatHint: widget.media.isHls ? VideoFormat.hls : null,
       videoPlayerOptions: VideoPlayerOptions(mixWithOthers: false),
     );
     _video = video;
@@ -61,7 +62,7 @@ class _MediaPreviewState extends State<MediaPreview>
         allowMuting: true,
         allowPlaybackSpeedChanging: true,
         errorBuilder: (context, error) =>
-            const Center(child: Text('播放未完成，请重新解析或下载后打开')),
+            Center(child: Text(widget.media.isHls ? '播放未完成，请重新解析' : '播放未完成，请重新解析或下载后打开')),
       );
     } catch (error, stack) {
       campusLog(

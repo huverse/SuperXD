@@ -50,15 +50,18 @@ void main() {
     );
   });
 
-  test('第 2 版带人脸照片，第 1 版的包照样能解', () {
+  test('旧版凭据包的照片段和设备信息仍可读', () {
     const withFaces = ChaoxingCredentialPack(
       phoneNumber: '13800138000',
       encryptedPassword: 'x',
       name: '甲',
       deviceCode: 'd',
-      faceObjectIds: ['face-1', 'face_2'],
+      faceObjectIds: ['face-1', 'face_2', 'face3', 'face4', 'face5'],
     );
-    expect(decodeChaoxingCredentialPack(encodeChaoxingCredentialPack(withFaces)).faceObjectIds, ['face-1', 'face_2']);
+    final encoded = encodeChaoxingCredentialPack(withFaces);
+    expect(decodeChaoxingCredentialPack(encoded).faceObjectIds, withFaces.faceObjectIds);
+    final legacyFaces = [2, ...encoded.sublist(1, encoded.length - 6)];
+    expect(decodeChaoxingCredentialPack(legacyFaces).faceObjectIds, withFaces.faceObjectIds);
 
     // 第 1 版：版本号 1，四个字段后面没有人脸照片段。
     final v3 = encodeChaoxingCredentialPack(_pack);
@@ -68,7 +71,14 @@ void main() {
     final legacy = decodeChaoxingCredentialPack(v1);
     expect(legacy.deviceCode, 'device-code-1');
     expect(legacy.faceObjectIds, isEmpty);
+  });
 
+  test('凭据包拒绝超过人脸照片上限和非法 objectId', () {
+    expect(chaoxingPackFaceLimit, 15);
+    // 旧版的照片数量紧跟四个字符串，不能信任对方发来的计数。
+    final empty = encodeChaoxingCredentialPack(_pack);
+    final tooMany = [2, ...empty.sublist(1, empty.length - 7), 16, for (var i = 0; i < 16; i++) ...[0, 1, 65 + i]];
+    expect(() => decodeChaoxingCredentialPack(tooMany), throwsA(isA<ChaoxingFailure>()));
     for (final faces in [
       List.generate(chaoxingPackFaceLimit + 1, (index) => 'f$index'),
       ['带中文'],

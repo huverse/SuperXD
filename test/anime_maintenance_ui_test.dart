@@ -188,17 +188,15 @@ void main() {
     expect(find.textContaining('桌面卡片撤下未确认'), findsNothing);
   }, section: AnimeSettingsSection.privacy);
 
-  _case('追番更新提醒默认关闭，启用须确认自动联网，关闭直接撤回', (tester, store) async {
+  _case('追番更新提醒默认关闭，开关直接生效并说明定时联网', (tester, store) async {
     expect(_value(tester, '新集播出时提醒'), isFalse);
     expect(_value(tester, '仅 Wi-Fi'), isTrue);
     expect(_value(tester, '校园免打扰时段静音'), isTrue);
     expect(find.text('每 12 小时'), findsOneWidget);
-    await _tap(tester, '新集播出时提醒');
-    expect(find.textContaining('Bangumi'), findsOneWidget);
-    await _tap(tester, '取消');
+    expect(find.textContaining('定时查询 Bangumi'), findsOneWidget);
     expect(store.saves, 0);
     await _tap(tester, '新集播出时提醒');
-    await _tap(tester, '允许');
+    expect(find.text('允许自动联网？'), findsNothing);
     expect(store.saved.enabled, isTrue);
     expect(_value(tester, '新集播出时提醒'), isTrue);
     await _tap(tester, '新集播出时提醒');
@@ -231,13 +229,11 @@ void main() {
   _case('通知权限被拒保留原值，排程失败回显已保存的值', (tester, store) async {
     store.denied = true;
     await _tap(tester, '新集播出时提醒');
-    await _tap(tester, '允许');
     expect(find.textContaining('未获得通知权限'), findsOneWidget);
     expect(_value(tester, '新集播出时提醒'), isFalse);
     store.denied = false;
     store.failSchedule = true;
     await _tap(tester, '新集播出时提醒');
-    await _tap(tester, '允许');
     expect(find.text('设置已保存，后台排程未确认'), findsOneWidget);
     expect(_value(tester, '新集播出时提醒'), isTrue);
     expect(find.text('设置未保存，请重试'), findsNothing);
@@ -467,14 +463,14 @@ void _managementTests() {
     }
   });
 
-  testWidgets('存储页清除全部须双重确认，清除期间旧下载事件不读取已关闭的队列', (tester) async {
+  testWidgets('存储页清除全部一次确认涵盖凭据，清除期间旧下载事件不读取已关闭的队列', (tester) async {
     final local = _Management();
     final service = AnimeService(workspace: local);
     try {
       await animePump(tester, AnimeStoragePage(service: service));
       await _tap(tester, '清除全部动漫数据');
       expect(find.textContaining('离线文件'), findsWidgets);
-      await _tap(tester, '继续');
+      expect(find.text('继续'), findsNothing);
       expect(find.textContaining('同步凭据'), findsOneWidget);
       expect(local.cleared, 0);
       await _tap(tester, '确认清除');

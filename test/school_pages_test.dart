@@ -84,6 +84,7 @@ void main() {
     final accounts = await _pumpLogin(tester, schools);
     expect(find.byType(LoginPage), findsOneWidget);
     expect(find.text('学校'), findsOneWidget);
+    expect(find.byTooltip('修改教务地址'), findsNothing);
     expect(find.text('山东现代学院'), findsOneWidget);
 
     await _tapText(tester, '山东现代学院');
@@ -111,7 +112,6 @@ void main() {
 
     await tester.enterText(find.widgetWithText(TextField, '学号'), '20260001');
     await tester.enterText(find.widgetWithText(TextField, '密码'), 'synthetic');
-    await tester.tap(find.byKey(const ValueKey('agree-terms')));
     await tester.pump();
     await _tapText(tester, '登录');
     expect(accounts.schoolIds, [memory.state.custom.single.id]);
@@ -159,23 +159,20 @@ void main() {
   });
 
   // [人工决策-2026-12-02 21:49:40] 见 login_page.dart 的 _setSchool（P2 审查 R1）。
-  testWidgets('换成另一所学校：清空密码、取消记住账号，学号与同意保留；再选同一所不清；所选学校被删换回默认时同样清', (tester) async {
+  testWidgets('换成另一所学校：清空密码、取消记住账号，保留学号；再选同一所不清；所选学校被删换回默认时同样清', (tester) async {
     final memory = _Memory(EduSchoolMemoryState(custom: [_otherSchool], lastSelectedSchoolId: _otherSchool.id));
     final schools = await _schools(memory);
     await _pumpLogin(tester, schools);
     expect(find.text('示例理工学院'), findsOneWidget);
     bool remembered() => tester.widget<Checkbox>(find.byKey(const ValueKey('remember-account'))).value == true;
-    bool agreed() => tester.widget<Checkbox>(find.byKey(const ValueKey('agree-terms'))).value == true;
     String field(String label) => tester.widget<TextField>(find.widgetWithText(TextField, label)).controller!.text;
 
     Future<void> fill() async {
       await tester.enterText(find.widgetWithText(TextField, '学号'), '20260001');
       await tester.enterText(find.widgetWithText(TextField, '密码'), 'synthetic');
-      if (!agreed()) await tester.tap(find.byKey(const ValueKey('agree-terms')));
       await tester.tap(find.byKey(const ValueKey('remember-account')));
       await tester.pumpAndSettle();
-      expect(find.textContaining('当前教务系统使用HTTP'), findsNothing, reason: 'HTTPS 的学校不写明文那句');
-      await _tapText(tester, '同意并开启');
+      expect(find.text('同意并开启'), findsNothing);
       expect(remembered(), isTrue);
     }
 
@@ -191,11 +188,7 @@ void main() {
     expect(field('密码'), isEmpty);
     expect(remembered(), isFalse, reason: '换了去向，记住账号要按新学校重新确认');
     expect(field('学号'), '20260001');
-    expect(agreed(), isTrue, reason: '同意的是本应用的协议，与学校无关');
-    await tester.tap(find.byKey(const ValueKey('remember-account')));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('当前教务系统使用HTTP'), findsOneWidget, reason: '重新确认时按新学校写');
-    await _tapText(tester, '取消');
+    expect(find.byTooltip('修改教务地址'), findsNothing);
 
     await _tapText(tester, '山东现代学院');
     await _tapText(tester, '示例理工学院');
@@ -205,6 +198,39 @@ void main() {
     expect(find.text('山东现代学院'), findsOneWidget, reason: '所选学校被删，换回默认学校');
     expect(field('密码'), isEmpty);
     expect(remembered(), isFalse);
+  });
+
+  testWidgets('已有账号的自填学校可改址，错误可原地纠正，保存后清密码并按新地址登录', (tester) async {
+    final memory = _Memory(EduSchoolMemoryState(custom: [_usedSchool], lastSelectedSchoolId: _usedSchool.id));
+    final schools = await _schools(memory, used: {_usedSchool.id: 1});
+    final accounts = await _pumpLogin(tester, schools);
+    final remember = find.byKey(const ValueKey('remember-account'));
+    final password = find.widgetWithText(TextField, '密码');
+    await tester.enterText(find.widgetWithText(TextField, '学号'), '20260001');
+    await tester.enterText(password, 'synthetic');
+    await tester.tap(remember);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('修改教务地址'));
+    await tester.pumpAndSettle();
+    final address = find.widgetWithText(TextField, '教务地址');
+    expect(tester.widget<TextField>(address).controller!.text, _usedSchool.origin);
+    await tester.enterText(address, 'invalid');
+    await _tapText(tester, '保存');
+    expect(find.text('请输入有效的 http 或 https 教务地址'), findsOneWidget);
+    expect(memory.state.custom.single.id, _usedSchool.id);
+
+    const next = 'https://new.example.edu:8443';
+    await tester.enterText(address, next);
+    await _tapText(tester, '保存');
+    expect(memory.state.custom.single.origin, next);
+    expect(memory.state.lastSelectedSchoolId, memory.state.custom.single.id);
+    expect(tester.widget<TextField>(password).controller!.text, isEmpty);
+    expect(tester.widget<Checkbox>(remember).value, isFalse);
+    expect(accounts.schoolIds, isEmpty);
+    await tester.enterText(password, 'synthetic-new');
+    await _tapText(tester, '登录');
+    expect(accounts.schoolIds, [customSchoolId('builtin.kingo', next)]);
   });
 
   testWidgets('删除学校时那一行原地转圈、点不了，删完收起', (tester) async {

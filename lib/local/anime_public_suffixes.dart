@@ -4,8 +4,8 @@
 // https://github.com/publicsuffix/list/blob/823beb1425def931c8b0b170a6bc33b424c3f9b0/public_suffix_list.dat
 //
 // 由上述版本的 OpenJDK public_suffix_list.dat 离线生成。合并 ICANN 与私有区，
-// 去掉例外规则，转 ASCII 后按字典序去重。单标签和国家、地区、国际化顶级域下
-// 不足三段的名称及其直接租户已由清单规则统一拒收，这里仅保留其余公共后缀和通配规则。
+// 去掉例外规则和单标签后转 ASCII。首段是原多级后缀，末段补齐国家和地区、
+// 国际化顶级域下的二级后缀。各段按字典序去重。
 final _suffixes =
     '''
 *.001.test.code-builder-stg.platform.salesforce.com *.0e.vc *.0emm.com *.advisor.ws
@@ -876,6 +876,389 @@ yugawara.kanagawa.jp yuki.ibaraki.jp yukuhashi.fukuoka.jp yura.wakayama.jp yurih
 yusuhara.kochi.jp yusui.kagoshima.jp yuu.yamaguchi.jp yuza.yamagata.jp yuzawa.niigata.jp za.com za.net za.org
 zama.kanagawa.jp zamami.okinawa.jp zao.miyagi.jp zap.cloud zapto.org zeabur.app zentsuji.kagawa.jp zp.gov.pl
 zpisdn.gov.pl zushi.kanagawa.jp
+
+*.bd *.ck *.er *.fk *.jm *.kh *.mm *.np *.pg 0.bg 0am.jp 0g0.jp 0j0.jp 0t0.jp 1.bg 123hjemmeside.dk
+123hjemmeside.no 123homepage.it 123kotisivu.fi 123minsida.se 123miweb.es 123paginaweb.pt 123siteweb.fr
+123webseite.at 123webseite.de 123website.be 123website.ch 123website.lu 123website.nl 12chars.it 12hp.at
+12hp.ch 12hp.de 16-b.it 2-d.jp 2.bg 2000.hu 2038.io 2ix.at 2ix.ch 2ix.de 3.bg 32-b.it 4.bg 4lima.at 4lima.ch
+4lima.de 5.bg 5g.in 6.bg 611.to 64-b.it 6g.in 7.bg 8.bg 9.bg 9guacu.br a.bg a.se aa.no aarborte.no ab.ca
+abc.br abkhazia.su abo.pa abr.it abruzzo.it ac.ae ac.at ac.be ac.bw ac.ci ac.cn ac.cr ac.cy ac.eg ac.fj
+ac.gn ac.id ac.il ac.im ac.in ac.ir ac.jp ac.ke ac.kr ac.lk ac.ls ac.ma ac.me ac.ml ac.mu ac.mw ac.mz ac.ni
+ac.nz ac.pa ac.pk ac.pr ac.rs ac.ru ac.rw ac.se ac.sz ac.th ac.tj ac.tz ac.ug ac.uk ac.vn ac.za ac.zm ac.zw
+academia.bo act.au ad.jp adm.br adult.ht adv.br adv.mz adygeya.ru adygeya.su aejrie.no aero.mv aeroport.fr
+afjord.no africa.bj ag.it agdenes.no agr.br agrar.hu agri.jo agric.za agrigento.it agro.bj agro.bo agro.pl
+ah.cn ah.no ai.in ai.jo ai.kr ai.vn aichi.jp aid.pl aip.ee airkitapps.eu aju.br ak.us akita.jp aknoluokta.no
+akrehamn.no aktyubinsk.su al.it al.no al.us alaheadju.no aland.fi alessandria.it alesund.no algard.no
+alstahaug.no alt.na alt.za alta.no alto-adige.it altoadige.it alvdal.no am.br am.in amli.no amot.no an.it
+anani.br ancona.it andasuolo.no andebu.no andoy.no andria-barletta-trani.it andria-trani-barletta.it
+andriabarlettatrani.it andriatranibarletta.it angiang.vn angry.jp ao.it aomori.jp aosta-valley.it aosta.it
+aostavalley.it aoste.it ap.it aparecida.br apigee.io app.br aq.it aquila.it ar.it ar.us architectes.bj
+ardal.no aremark.no arendal.no arezzo.it arkhangelsk.su armenia.su arna.no arq.br art.br art.do art.dz
+art.ht art.ml art.pl art.sn arte.bo arts.nf arts.ro arts.ve arvanedge.ir as.us ascoli-piceno.it
+ascolipiceno.it aseral.no ashgabad.su asker.no askim.no askoy.no askvoll.no asn.au asn.lv asnes.no ass.km
+assessments.cx assn.lk asso.ci asso.dz asso.fr asso.gp asso.ht asso.km asso.mc asso.ml asso.nc asso.re
+assur.bj asti.it at.it ath.cx atm.pl ato.br audnedaln.no augustow.pl aukra.no aure.no aurland.no
+aurskog-holand.no austevoll.no austrheim.no auto.pl av.it av.tr avellino.it averoy.no avocat.fr avocats.bj
+avoues.fr az.us azerbaijan.su b-data.io b.bg b.br b.se ba.it babia-gora.pl babyblue.jp babymilk.jp
+bacgiang.vn backan.vn backdrop.jp baclieu.vn bacninh.vn badaddja.no bahcavuotna.no bahccavuotna.no baidar.no
+bajddar.no balashov.su balat.no balestrand.no ballangen.no balsan-sudtirol.it balsan-suedtirol.it balsan.it
+balsfjord.no bambina.jp bamble.no bardu.no bari.it baria-vungtau.vn barletta-trani-andria.it
+barlettatraniandria.it barsy.bg barsy.ca barsy.de barsy.eu barsy.gr barsy.in barsy.io barsy.me barsy.ro
+barsy.rs barsy.uk barueri.br barum.no bas.it base.ec bashkiria.ru bashkiria.su basicserver.io basilicata.it
+batsfjord.no bbs.tr bc.ca bd.se beagleboard.io bearalvahki.no beardu.no bedzin.pl beep.pl beiarn.no bel.tr
+belem.br belluno.it benevento.it bentre.vn berg.no bergamo.it bergen.no berlevag.no beskidy.pl bet.ar bet.br
+better-than.tv bg.it bhz.br bi.it bialowieza.pl bialystok.pl bib.br bib.ve bielawa.pl biella.it bielsko.pl
+bieszczady.pl bievat.no bihar.in bindal.no binhdinh.vn binhduong.vn binhphuoc.vn binhthuan.vn bio.br bir.ru
+birkenes.no bitbucket.io bitter.jp biz.at biz.az biz.bb biz.cy biz.dk biz.et biz.fj biz.gl biz.id biz.in
+biz.ki biz.ls biz.mv biz.mw biz.my biz.ng biz.ni biz.nr biz.pk biz.pl biz.pr biz.ss biz.tj biz.tr biz.tt
+biz.ua biz.vn biz.wf biz.zm bj.cn bjarkoy.no bjerkreim.no bjugn.no bl.it blog.bo blog.br bluebite.io
+blush.jp bmd.br bn.it bnr.la bo.it boavista.br bodo.no bokn.no boleslawiec.pl bolivia.bo bologna.it bolt.hu
+bolzano-altoadige.it bolzano.it bomlo.no bona.jp boo.jp botda.sh botdash.gg box.ca boxfuse.io boy.jp
+boyfriend.jp bozen-sudtirol.it bozen-suedtirol.it bozen.it bplaced.de br.it brand.se brasilia.me brave.io
+bremanger.no brescia.it brindisi.it bronnoy.no bronnoysund.no browsersafetymark.io brumunddal.no bryansk.su
+bryne.no bs.it bsb.br bt.it bu.no bubbleapps.io budejju.no bukhara.su bulsan-sudtirol.it bulsan-suedtirol.it
+bulsan.it busan.kr business.in but.jp buyshop.jp bydgoszcz.pl bygland.no bykle.no bytom.pl bz.it c.bg c.se
+c01.kr c66.me ca.in ca.it ca.us cagliari.it cahcesuolo.no cal.it calabria.it calculators.cx caltanissetta.it
+cam.it camau.vn campania.it campidano-medio.it campidanomedio.it campinagrande.br campinas.br campobasso.it
+can.re candypop.jp cantho.vn canva-apps.cn caobang.vn capoo.jp carbonia-iglesias.it carboniaiglesias.it
+carrara-massa.it carraramassa.it carrd.co caserta.it casino.hu catania.it catanzaro.it catfood.jp caxias.br
+cb.it cbg.ru cc.ua cci.fr ce.it cesena-forli.it cesenaforli.it cfolks.pl ch.it chambagri.fr cheap.jp
+cherkassy.ua cherkasy.ua chernigov.ua chernihiv.ua chernivtsi.ua chernovtsy.ua chiba.jp chicappa.jp
+chieti.it chillout.jp chimkent.su chips.jp chirurgiens-dentistes-en-france.fr chirurgiens-dentistes.fr
+chowder.jp chu.jp chungbuk.kr chungnam.kr ci.it ciao.jp ciencia.bo cieszyn.pl cim.br cistron.nl city.hu
+ck.ua cl.it cleverapps.cc cleverapps.io cloud66.ws cloudbeesusercontent.io cloudns.be cloudns.cc cloudns.ch
+cloudns.cl cloudns.cx cloudns.eu cloudns.in cloudns.nz cloudns.ph cloudns.pw cloudns.us club.tw cn.in cn.it
+cn.ua cng.br cnt.br co.ae co.ag co.am co.ao co.at co.az co.bb co.bi co.bj co.bn co.bw co.bz co.ca co.ci
+co.cl co.cm co.cr co.cz co.dk co.dm co.gg co.gl co.gy co.hu co.id co.il co.im co.in co.io co.ir co.it co.je
+co.jp co.ke co.kr co.lc co.ls co.ma co.me co.mg co.mu co.mw co.mz co.na co.ni co.nl co.no co.nz co.om co.pl
+co.pn co.ro co.rs co.rw co.ss co.st co.sz co.th co.tj co.tm co.tt co.tz co.ua co.ug co.uk co.us co.uz co.ve
+co.vi co.za co.zm co.zw cocotte.jp col.ng com.ac com.af com.ag com.ai com.al com.am com.ar com.au com.aw
+com.az com.ba com.bb com.bh com.bi com.bj com.bm com.bn com.bo com.br com.bs com.bt com.by com.bz com.ci
+com.cm com.cn com.co com.cu com.cv com.cw com.cy com.de com.dm com.do com.dz com.ec com.ee com.eg com.es
+com.et com.fj com.fm com.fr com.ge com.gh com.gi com.gl com.gn com.gp com.gr com.gt com.gu com.gy com.hk
+com.hn com.hr com.ht com.im com.in com.io com.iq com.jo com.kg com.ki com.km com.kp com.kw com.ky com.kz
+com.la com.lb com.lc com.lk com.lr com.lv com.ly com.mg com.mk com.ml com.mo com.ms com.mt com.mu com.mv
+com.mw com.mx com.my com.na com.nf com.ng com.ni com.nr com.om com.pa com.pe com.pf com.ph com.pk com.pl
+com.pr com.ps com.pt com.py com.qa com.re com.ro com.ru com.sa com.sb com.sc com.sd com.se com.sg com.sh
+com.sl com.sn com.so com.ss com.st com.sv com.sy com.tj com.tm com.tn com.to com.tr com.tt com.tw com.ua
+com.ug com.uy com.uz com.vc com.ve com.vi com.vn com.vu com.ws com.ye com.zm commune.am community-pro.de
+como.it conf.au conf.lv conn.uk consulado.st contagem.br coolblog.jp coop.ar coop.br coop.ht coop.in coop.km
+coop.mv coop.mw coop.py coop.rw cooperativa.bo copro.uk cosenza.it coz.br cq.cn cr.it cr.ua craft.me
+cranky.jp crap.jp crd.co cremona.it cri.br cri.nz crimea.ua crotone.it cs.in cs.it csx.cc ct.it ct.us
+cuiaba.br cuneo.it curitiba.br cutegirl.jp cv.ua cx.ua cz.it czeladz.pl czest.pl d.bg d.se daa.jp daegu.kr
+daejeon.kr dagestan.ru dagestan.su daklak.vn daknong.vn danang.vn darklang.io davvenjarga.no davvesiida.no
+daynight.jp dc.us dd-dns.de ddns.me ddnss.de de.us deatnu.no deca.jp deci.jp dedibox.fr dedyn.io def.br
+definima.io delhi.in dell-ogliastra.it dellogliastra.it democracia.bo demon.nl dep.no deporte.bo des.br
+desa.id det.br dev.br dfirma.pl dielddanuorri.no dienbien.vn digick.jp diskstation.eu diskstation.me
+diskussionsbereich.de divtasvuodna.no divttasvuotna.no dkonto.pl dlugoleka.pl dn.ua dnepropetrovsk.ua dni.us
+dnipropetrovsk.ua dnsfor.me dnshome.de dnsking.ch dnsupdater.de donetsk.ua dongnai.vn dongthap.vn donna.no
+dovre.no dp.ua dr.in dr.tr drammen.no drangedal.no dray-dns.de draydns.de drobak.no drr.ac dscloud.me dy.fi
+dyn-berlin.de dyn-ip24.de dyn-vpn.de dynamisches-dns.de dyndns.tv dyndns.ws dyndns1.de dynvpn.de dyroy.no
+e.bg e.se e12.ve e4.cz east-kazakhstan.su ebiz.tw ecn.br eco.bj eco.br ecologia.bo ecommerce-shop.pl
+econo.bj economia.bo ed.ao ed.ci ed.cr ed.jp edgestack.me editorx.io edu.ac edu.af edu.al edu.ao edu.ar
+edu.au edu.az edu.ba edu.bb edu.bh edu.bi edu.bj edu.bm edu.bn edu.bo edu.br edu.bs edu.bt edu.bz edu.ci
+edu.cn edu.co edu.cu edu.cv edu.cw edu.dm edu.do edu.dz edu.ec edu.ee edu.eg edu.es edu.et edu.fm edu.gd
+edu.ge edu.gh edu.gi edu.gl edu.gn edu.gp edu.gr edu.gt edu.gu edu.gy edu.hk edu.hn edu.ht edu.in edu.io
+edu.iq edu.it edu.jo edu.kg edu.ki edu.km edu.kn edu.kp edu.kw edu.ky edu.kz edu.la edu.lb edu.lc edu.lk
+edu.lr edu.ls edu.lv edu.ly edu.me edu.mg edu.mk edu.ml edu.mn edu.mo edu.ms edu.mt edu.mv edu.mw edu.mx
+edu.my edu.mz edu.ng edu.ni edu.nr edu.om edu.pa edu.pe edu.pf edu.ph edu.pk edu.pl edu.pn edu.pr edu.ps
+edu.pt edu.py edu.qa edu.rs edu.ru edu.sa edu.sb edu.sc edu.sd edu.sg edu.sl edu.sn edu.so edu.ss edu.st
+edu.sv edu.sy edu.tj edu.tm edu.to edu.tr edu.tt edu.tw edu.ua edu.ug edu.uy edu.vc edu.ve edu.vg edu.vn
+edu.vu edu.ws edu.ye edu.za edu.zm edugit.io eek.jp egersund.no egoism.jp ehime.jp eid.no eidfjord.no
+eidsberg.no eidskog.no eidsvoll.no eigersund.no ekloges.cy elblag.pl eliv-dns.kr elk.pl elverum.no emb.kw
+embaixada.st emilia-romagna.it emiliaromagna.it emp.br emprende.ve empresa.bo emr.it en-root.fr en.it
+enebakk.no enf.br eng.br eng.jo engerdal.no enna.it ens.tn enscaled.sg enterprisecloud.nu er.in erotica.hu
+erotika.hu es.kr esp.br est.pr etc.br eti.br etne.no etnedal.no eun.eg eurodir.ru evenassi.no evenes.no
+evje-og-hornnes.no exnet.su experts-comptables.fr f.bg f.se f5.si fakefur.jp fam.pk fantasyleague.cc far.br
+farsund.no fashionstore.jp fauske.no fbx-os.fr fbxos.fr fc.it fe.it fedje.no feedback.ac feira.br fem.jp
+fermo.it ferrara.it fet.no fetsund.no fg.it fh-muenster.io fh.se fhs.no fhsk.se fhv.se fi.cr fi.it fie.ee
+filegear-sg.me filegear.me film.hu fin.ec fin.tn finnoy.no firenze.it firewall-gateway.de
+firewalledreplit.co firm.dk firm.ht firm.in firm.nf firm.ng firm.ro firm.ve fitjar.no fj.cn fjaler.no
+fjell.no fl.us fla.no flakstad.no flatanger.no flekkefjord.no flesberg.no flier.jp flog.br flop.jp floppy.jp
+flora.no florence.it floripa.br floro.no fm.br fm.it fm.jo fm.no fnd.br foggia.it folkebibl.no folldal.no
+fool.jp forde.no forli-cesena.it forlicesena.it forms.ac forsand.no fortal.br forum.hu fosnes.no fot.br
+foz.br fr.it framer.ai frana.no fredrikstad.no freebox-os.fr freeboxos.fr freeddns.us frei.no frenchkiss.jp
+friuli-v-giulia.it friuli-ve-giulia.it friuli-vegiulia.it friuli-venezia-giulia.it friuli-veneziagiulia.it
+friuli-vgiulia.it friuliv-giulia.it friulive-giulia.it friulivegiulia.it friulivenezia-giulia.it
+friuliveneziagiulia.it friulivgiulia.it frogn.no froland.no from.hr from.tv frosinone.it frosta.no froya.no
+fst.br ftpaccess.cc fuettertdasnetz.de fukui.jp fukuoka.jp fukushima.jp funnels.cx fuoisku.no fuossko.no
+fusa.no futurehosting.at futuremailing.at fvg.it fylkesbibl.no fyresdal.no g.bg g.se g12.br ga.us
+gaivuotna.no galsa.no game-server.cc game.tw games.hu gamvik.no gangaviika.no gangwon.kr gaular.no
+gausdal.no gc.ca gd.cn gda.pl gdansk.pl gdynia.pl ge.it geek.nz gen.in gen.ng gen.nz gen.tr genoa.it
+genova.it geo.br georgia.su ggf.br gialai.vn giehtavuoatna.no gifu.jp gildeskal.no girlfriend.jp girly.jp
+giske.no git-repos.de gitapp.si github.io gitlab.io gitpage.si gjemnes.no gjerdrum.no gjerstad.no gjesdal.no
+gjovik.no gkp.pk glitch.me gliwice.pl glogow.pl gloomy.jp gloppen.no gmina.pl gniezno.pl go.ci go.cr go.id
+go.it go.jp go.ke go.kr go.th go.tj go.tz go.ug gob.ar gob.bo gob.cl gob.cu gob.do gob.ec gob.es gob.gt
+gob.hn gob.mx gob.ni gob.pa gob.pe gob.pk gob.sv gob.ve gog.pk goiania.br goip.de gok.pk gol.no golffan.us
+gonna.jp gop.pk gorizia.it gorlice.pl gos.pk gotdns.ch goupile.fr gouv.ci gouv.fr gouv.ht gouv.km gouv.ml
+gouv.sn gov.ac gov.ae gov.af gov.al gov.ao gov.ar gov.as gov.au gov.az gov.ba gov.bb gov.bf gov.bh gov.bm
+gov.bn gov.br gov.bs gov.bt gov.bw gov.by gov.bz gov.cd gov.cl gov.cm gov.cn gov.co gov.cx gov.cy gov.dm
+gov.do gov.dz gov.ec gov.ee gov.eg gov.et gov.fj gov.gd gov.ge gov.gh gov.gi gov.gn gov.gr gov.gu gov.gy
+gov.hk gov.ie gov.il gov.in gov.io gov.iq gov.ir gov.it gov.jo gov.kg gov.ki gov.km gov.kn gov.kp gov.kw
+gov.kz gov.la gov.lb gov.lc gov.lk gov.lr gov.ls gov.lt gov.lv gov.ly gov.ma gov.me gov.mg gov.mk gov.ml
+gov.mn gov.mo gov.mr gov.ms gov.mu gov.mv gov.mw gov.my gov.mz gov.na gov.ng gov.nl gov.nr gov.om gov.ph
+gov.pk gov.pl gov.pn gov.pr gov.ps gov.pt gov.pw gov.py gov.qa gov.rs gov.ru gov.rw gov.sa gov.sb gov.sc
+gov.sd gov.sg gov.sh gov.sl gov.so gov.ss gov.sx gov.sy gov.tj gov.tl gov.tm gov.tn gov.to gov.tr gov.tt
+gov.tw gov.ua gov.ug gov.uk gov.vc gov.ve gov.vn gov.ws gov.ye gov.za gov.zm gov.zw govt.nz gr.it gr.jp
+grajewo.pl gran.no grane.no granvin.no gratangen.no greater.jp greta.fr grimstad.no grondar.za grong.no
+grosseto.it grozny.ru grozny.su grp.lk gru.br grue.no gs.cn gsj.bz gsm.pl gu.us guam.gu gub.uy gujarat.in
+gulen.no gunma.jp guovdageaidnu.no gv.ao gv.at gv.vc gwangju.kr gx.cn gyeongbuk.kr gyeonggi.kr gyeongnam.kr
+gz.cn h.bg h.se ha.cn ha.no habmer.no hacca.jp hadsel.no hagebostad.no hagiang.vn haiduong.vn haiphong.vn
+halden.no halfmoon.jp halsa.no hamar.no hamaroy.no hammarfeasta.no hammerfest.no hanam.vn handcrafted.jp
+hanoi.vn hapmir.no haram.no hareid.no harstad.no hashbang.sh hasura-app.io hasvik.no hateblo.jp
+hatenablog.jp hatenadiary.jp hatinh.vn hattfjelldal.no haugesund.no haugiang.vn hb.cn he.cn health.nz
+health.vn heavy.jp helioho.st heliohost.us hemne.no hemnes.no hemsedal.no her.jp herad.no hi.cn hi.us
+hiho.jp hippy.jp hiroshima.jp hitra.no hjartdal.no hjelmeland.no hk.cn hl.cn hl.no hm.no hn.cn hoabinh.vn
+hobol.no hof.no hokkaido.jp hokksund.no hol.no hole.no holmestrand.no holtalen.no holy.jp home-webserver.de
+homesklep.pl honefoss.no hopto.me hornindal.no horten.no hosp.uk hosting-cluster.nl hostyhosting.io hotel.hu
+hotel.lk hotel.tz hoyanger.no hoylandet.no hs.kr huissier-justice.fr hungry.jp hungyen.vn hurdal.no hurum.no
+hvaler.no hyllestad.no hyogo.jp hypernode.io hzc.io i.bg i.ng i.ph i.se i234.me ia.us ibaraki.jp ibestad.no
+ibxos.it icurus.jp id.au id.cv id.ir id.lv id.ly id.us id.vn idf.il idrett.no idv.hk idv.tw if.ua
+iglesias-carbonia.it iglesiascarbonia.it iki.fi il.us ilawa.pl iliadboxos.it im.it imb.br imperia.it
+in-berlin.de in-brb.de in-butter.de in-dsl.de in-vpn.de in.ni in.rs in.th in.ua in.us inc.hk incheon.kr
+ind.br ind.gt ind.in ind.kw ind.tn independent-commission.uk independent-inquest.uk independent-inquiry.uk
+independent-panel.uk independent-review.uk inderoy.no indigena.bo industria.bo inf.br inf.cu inf.mk inf.ua
+info.at info.az info.bb info.bj info.bo info.cx info.ec info.eg info.et info.fj info.gu info.ht info.hu
+info.in info.ke info.ki info.la info.ls info.ml info.mv info.nf info.ni info.nr info.pl info.pr info.ro
+info.sd info.tn info.tr info.tt info.tz info.ve info.vn info.zm ing.pa ingatlan.hu inst.ml int.ar int.az
+int.bo int.ci int.cv int.in int.la int.lk int.mv int.mw int.ni int.pt int.ru int.tj int.ve int.vn
+internet-dns.de internet.in intl.tn io.in io.kr io.vn iopsys.se ir.md is-by.us is.it isa.us isernia.it
+iservschule.de ishikawa.jp isla.pr isteingeek.de istmein.de it.ao it.kr itcouldbewor.se itigo.jp its.me
+ivano-frankivsk.ua ivanovo.su iveland.no ivgu.no iwate.jp iwi.nz iz.hr j.bg jab.br jambyl.su jampa.br
+jan-mayen.no jaworzno.pl jcloud.kz jdf.br jeez.jp jeju.kr jele.io jelenia-gora.pl jellybean.jp jeonbuk.kr
+jeonnam.kr jessheim.no jevnaker.no jgora.pl jl.cn jogasz.hu joinville.br jolster.no jondal.no jor.br
+jorpeland.no js.cn ju.mp jus.br jx.cn k.bg k.se k12.ec k12.il k12.tr k12.vi kaas.gg kafjord.no kagawa.jp
+kagoshima.jp kalisz.pl kalmykia.ru kalmykia.su kaluga.su kanagawa.jp kapsi.fi karacol.su karaganda.su
+karasjohka.no karasjok.no karelia.su karlsoy.no karmoy.no karpacz.pl kartuzy.pl kaszuby.pl katowice.pl
+kautokeino.no kawaiishop.jp kazimierz-dolny.pl kep.tr kepno.pl ketrzyn.pl keymachine.de kg.kr kh.ua
+khakassia.su khanhhoa.vn kharkiv.ua kharkov.ua kherson.ua khmelnitskiy.ua khmelnytskyi.ua khplay.nl
+kiengiang.vn kiev.ua kikirara.jp kill.jp kilo.jp kirara.st kirkenes.no kirovograd.ua kiwi.nz klabu.no
+klepp.no klodzko.pl km.ua kobierzyce.pl kochi.jp kolobrzeg.pl komforb.se kommunalforbund.se kommune.no
+komvux.se kongsberg.no kongsvinger.no konin.pl konskowola.pl kontum.vn konyvelo.hu kopervik.no kr.it kr.ua
+kraanghke.no kragero.no krakow.pl krasnik.pl krasnodar.su kristiansand.no kristiansund.no krodsherad.no
+krokstadelva.no kropyvnytskyi.ua krym.ua ks.ua ks.us kumamoto.jp kurgan.su kuron.jp kustanai.ru kustanai.su
+kutno.pl kv.ua kvafjord.no kvalsund.no kvam.no kvanangen.no kvinesdal.no kvinnherad.no kviteseid.no
+kvitsoy.no ky.us kyiv.ua kyoto.jp l-o-g-i-n.de l.bg l.se la-spezia.it la.us laakesvuemie.no lahppi.no
+laichau.vn lakas.hu lamdong.vn lanbib.se land-4-sale.us langevag.no langson.vn laocai.vn lapy.pl laquila.it
+lardal.no larvik.no laspezia.it latina.it lavagis.no lavangen.no law.za laz.it lazio.it lc.it
+lcube-server.de le.it leadpages.co leangaviika.no lebesby.no lebork.pl lebtimnetz.de lecce.it lecco.it
+leczna.pl leg.br legnica.pl leikanger.no leilao.br leirfjord.no leirvik.no leitungsen.de leka.no leksvik.no
+lel.br lenug.su lenvik.no lerdal.no lesja.no levanger.no lezajsk.pl lg.jp lg.ua li.it lib.ee lier.no
+lierne.no lig.it liguria.it lillehammer.no lillesand.no lima-city.at lima-city.ch lima-city.de limanowa.pl
+lindas.no lindesnes.no linkyard-cloud.ch littlestar.jp livorno.it lk3.ru ln.cn lo.it loabat.no lodi.it
+lodingen.no lodz.pl log.br loginline.io loginto.me logoip.de lohmus.me loisirs.bj lolipop.io lolipopmc.jp
+lolitapunk.jp lom.it lom.no lombardia.it lombardy.it lomo.jp lomza.pl londrina.br longan.vn loppa.no
+lorenskog.no loten.no lovepop.jp lovesick.jp lowicz.pl lpages.co lt.it lt.ua ltd.cy ltd.gi ltd.hk ltd.lk
+ltd.ng ltd.ua ltd.uk lu.it lubartow.pl lubin.pl lublin.pl lucania.it lucca.it lugansk.ua luhansk.ua lukow.pl
+lund.no lunner.no luroy.no luster.no lutsk.ua lv.ua lviv.ua lyngdal.no lyngen.no m.bg m.se ma.us macapa.br
+maceio.br macerata.it mail.pl main.jp malatvuopmi.no malbork.pl malopolska.pl malselv.no malvik.no manaus.br
+mandal.no mangyshlak.su mantova.it maori.nz mar.it marche.it marine.ru maringa.br marker.no marnardal.no
+masfjorden.no masoy.no massa-carrara.it massacarrara.it mat.br matera.it matrix.jp matta-varjjat.no
+mazowsze.pl mazury.pl mb.ca mb.it mc.it mcdir.me mcdir.ru mcpre.ru md.us me.eg me.in me.it me.ke me.kr me.so
+me.ss me.tz me.uk me.us med.br med.ec med.ee med.ht med.ly med.om med.pa med.pl med.sa med.sd medecin.fr
+medecin.km media.hu media.pl mediatech.by medicina.bo medio-campidano.it mediocampidano.it mein-iserv.de
+mein-vigor.de meland.no meldal.no melhus.no meloy.no meraker.no merseine.nu messina.it mi.it mi.th mi.us
+miasta.pl midsund.no midtre-gauldal.no mie.jp mielec.pl mielno.pl mil.ac mil.ae mil.al mil.ar mil.az mil.ba
+mil.bo mil.br mil.by mil.cl mil.cn mil.co mil.cy mil.do mil.ec mil.eg mil.fj mil.gh mil.gt mil.hn mil.id
+mil.in mil.io mil.iq mil.jo mil.kg mil.km mil.kr mil.kz mil.lv mil.mg mil.mv mil.my mil.mz mil.ng mil.ni
+mil.no mil.nz mil.pe mil.ph mil.pl mil.py mil.qa mil.ru mil.rw mil.sh mil.st mil.sy mil.tj mil.tm mil.to
+mil.tr mil.tt mil.tw mil.tz mil.ug mil.uy mil.vc mil.ve mil.ye mil.za mil.zm mil.zw milan.it milano.it
+mimoza.jp mincom.tn mine.nu minisite.ms mircloud.ru mircloud.us miyagi.jp miyazaki.jp mjondalen.no mk.ua
+mmv.kr mn.it mn.us mo-i-rana.no mo-siemens.io mo.cn mo.it mo.us moareke.no mobi.gp mobi.ke mobi.ng mobi.tz
+mod.gi modalen.no modena.it mods.jp modum.no mol.it molde.no molise.it mond.jp money.bj mongolian.jp
+monza-brianza.it monza-e-della-brianza.it monza.it monzabrianza.it monzaebrianza.it monzaedellabrianza.it
+moo.jp mordovia.ru mordovia.su morena.br mosjoen.no moskenes.no moss.no mosvik.no movimiento.bo mp.br mr.no
+mragowo.pl ms.it ms.kr ms.us msk.ru msk.su mt.it mt.us muni.il muosat.no murmansk.su mus.br museum.mv
+museum.no museum.om musica.ar musica.bo musician.io mutual.ar my-gateway.de my-router.de my-vigor.de
+my-wan.de my.id myaddr.io mydns.bz mydns.jp mydns.tw mydns.vc myds.me myhome-server.de myjino.ru mykolaiv.ua
+mypets.ws myphotos.cc mypi.co myqnapcloud.cn myrdbx.io myspreadshop.at myspreadshop.be myspreadshop.ca
+myspreadshop.ch myspreadshop.de myspreadshop.dk myspreadshop.es myspreadshop.fi myspreadshop.fr
+myspreadshop.ie myspreadshop.it myspreadshop.nl myspreadshop.no myspreadshop.pl myspreadshop.se mytis.ru
+n.bg n.se na.it na4u.ru naamesjevuemie.no nagano.jp nagasaki.jp naklo.pl nalchik.ru nalchik.su namaste.jp
+namdalseid.no namdinh.vn name.az name.eg name.et name.fj name.hr name.mk name.mv name.my name.ng name.pm
+name.pr name.qa name.tj name.tr name.tt name.vn namsos.no namsskogan.no nannestad.no naples.it napoli.it
+nara.jp naroy.no narviika.no narvik.no nat.cu nat.tn natal.br natural.bo naturbruksgymn.se naustdal.no
+navoi.su navuotna.no nb.ca nc.tr nc.us nd.us ne.jp ne.ke ne.kr ne.tz ne.ug ne.us nedre-eiker.no nesna.no
+nesodden.no nesoddtangen.no nesseby.no nesset.no net.ac net.ae net.af net.ag net.ai net.al net.am net.ar
+net.au net.az net.ba net.bb net.bh net.bj net.bm net.bn net.bo net.br net.bs net.bt net.bw net.bz net.ci
+net.cm net.cn net.co net.cu net.cv net.cw net.cy net.dm net.do net.dz net.ec net.eg net.et net.fj net.fm
+net.ge net.gg net.gl net.gn net.gp net.gr net.gt net.gu net.gy net.hk net.hn net.ht net.id net.il net.im
+net.in net.io net.iq net.ir net.je net.jo net.kg net.ki net.kn net.kw net.ky net.kz net.la net.lb net.lc
+net.lk net.lr net.ls net.lv net.ly net.ma net.me net.mk net.ml net.mo net.ms net.mt net.mu net.mv net.mw
+net.mx net.my net.mz net.na net.nf net.ng net.ni net.nr net.nz net.om net.pa net.pe net.ph net.pk net.pl
+net.pn net.pr net.ps net.pt net.py net.qa net.ru net.rw net.sa net.sb net.sc net.sd net.sg net.sh net.sl
+net.so net.ss net.st net.sy net.th net.tj net.tm net.tn net.to net.tr net.tt net.tw net.ua net.uk net.uy
+net.uz net.vc net.ve net.vi net.vn net.vu net.ws net.ye net.za net.zm netgamers.jp netlib.re news.hu nf.ca
+nghean.vn ngo.lk ngo.ng ngo.ph ngo.us ngo.za ngrok.io nh.us nhs.uk nic.in nic.tj nic.za nieruchomosci.pl
+niigata.jp nikita.jp nikolaev.ua nimsite.uk ninhbinh.vn ninhthuan.vn nis.za nissedal.no niteroi.br
+nittedal.no nj.us nl.ca nl.no nm.cn nm.us no-ip.ca no.it nobushi.jp noho.st nohost.me noip.me noip.us nom.ag
+nom.co nom.es nom.fr nom.io nom.km nom.mg nom.nc nom.ni nom.pa nom.pe nom.pl nom.ro nom.tm nom.ve nom.za
+nombre.bo nome.cv nome.pt noor.jp nord-aurdal.no nord-fron.no nord-odal.no norddal.no nordkapp.no
+nordre-land.no nordreisa.no nore-og-uvdal.no north-kazakhstan.su not.br notaires.fr notaires.km noticias.bo
+notodden.no notteroy.no nov.ru nov.su novara.it now.sh nowaruda.pl ns.ca nsn.us nsw.au nt.au nt.ca nt.no
+nt.ro ntr.br nu.ca nu.it nuoro.it nv.us nx.cn ny.us nyanta.jp nyc.mn nysa.pl o.bg o.se o0o0.jp obj.ag
+obninsk.su od.ua odda.no odesa.ua odessa.ua odo.br of.by of.je of.no off.ai official.ec og.ao og.it
+ogliastra.it oh.us oita.jp ok.us okayama.jp okinawa.jp oksnes.no ol.no olawa.pl olbia-tempio.it
+olbiatempio.it olecko.pl olkusz.pl olsztyn.pl omasvuotna.no on-the-web.tv on-web.fr on.ca ong.br onid.ca
+online.th oops.jp opoczno.pl opole.pl oppdal.no oppegard.no or.at or.bi or.ci or.cr or.id or.it or.jp or.ke
+or.kr or.mu or.th or.tz or.ug or.us orangecloud.tn org.ac org.ae org.af org.ag org.ai org.al org.am org.ao
+org.ar org.au org.az org.ba org.bb org.bh org.bi org.bj org.bm org.bn org.bo org.br org.bs org.bt org.bw
+org.bz org.ci org.cn org.co org.cu org.cv org.cw org.cy org.dm org.do org.dz org.ec org.ee org.eg org.es
+org.et org.fj org.fm org.ge org.gg org.gh org.gi org.gl org.gn org.gp org.gr org.gt org.gu org.gy org.hk
+org.hn org.ht org.hu org.il org.im org.in org.io org.iq org.ir org.je org.jo org.kg org.ki org.km org.kn
+org.kp org.kw org.ky org.kz org.la org.lb org.lc org.lk org.lr org.ls org.lv org.ly org.ma org.me org.mg
+org.mk org.ml org.mn org.mo org.ms org.mt org.mu org.mv org.mw org.mx org.my org.mz org.na org.ng org.ni
+org.nr org.nz org.om org.pa org.pe org.pf org.ph org.pk org.pl org.pn org.pr org.ps org.pt org.py org.qa
+org.ro org.rs org.ru org.rw org.sa org.sb org.sc org.sd org.se org.sg org.sh org.sl org.sn org.so org.ss
+org.st org.sv org.sy org.sz org.tj org.tm org.tn org.to org.tr org.tt org.tw org.ua org.ug org.uk org.uy
+org.uz org.vc org.ve org.vi org.vn org.vu org.ws org.ye org.yt org.za org.zm org.zw oristano.it orkanger.no
+orkdal.no orland.no orskog.no orsta.no osaka.jp osasco.br osen.no oslo.no osoyro.no osteroy.no
+ostre-toten.no ostroda.pl ostroleka.pl ostrowiec.pl ostrowwlkp.pl ot.it ote.bj other.nf overhalla.no
+ovre-eiker.no own.pm ox.rs oy.lc oya.to oyer.no oygarden.no oystre-slidre.no oz.au p.bg p.se pa.it pa.us
+pabianice.pl padova.it padua.it palermo.it palmas.br panel.gg pantheonsite.io parallel.jp parasite.jp
+parliament.nz parma.it parti.se patria.bo pavia.it paynow.cx pb.ao pc.it pc.pl pd.it pe.ca pe.it pe.kr
+pecori.jp peewee.jp penne.jp penza.su pepper.jp per.jo per.la per.nf perma.jp perso.ht perso.sn perso.tn
+perugia.it pesaro-urbino.it pesarourbino.it pescara.it pg.in pg.it pgw.jp pharmacien.fr pharmaciens.km
+phd.jo phutho.vn phuyen.vn pi.it piacenza.it piedmont.it piemonte.it pigboat.jp pila.pl pinoko.jp pisa.it
+pistoia.it pisz.pl pl.ua platterp.us plc.ly plc.ng plc.uk plo.ps plock.pl plurinacional.bo pmn.it pn.it
+po.it poa.br podhale.pl podlasie.pl pointto.us pokrovsk.su pol.dz pol.ht pol.tr police.uk politica.bo
+polkowice.pl poltava.ua pomorskie.pl pomorze.pl poniatowa.pl ponpes.id pordenone.it porsanger.no porsangu.no
+porsgrunn.no port.fr post.in potenza.it powiat.pl poznan.pl pp.az pp.ru pp.se pp.ua ppg.br pr.it pr.ml pr.us
+prato.it prd.fr prd.km prd.mg press.cy press.ma press.se presse.km presse.ml pri.ee principe.st priv.at
+priv.hu priv.me priv.no priv.pl pro.az pro.br pro.cy pro.ec pro.fj pro.ht pro.in pro.mv pro.om pro.pr pro.tt
+pro.vn prochowice.pl prof.pr profesional.bo protonet.io pruszkow.pl przeworsk.pl psc.br psi.br pstmn.io
+pt.it pu.it pub.sa publ.cv publ.pt public-inquiry.uk pueblo.bo pug.it puglia.it pulawy.pl punyu.jp pupu.jp
+pussycat.jp pv.it pvh.br pvt.ge pya.jp pyatigorsk.ru pymnt.uk pz.it q.bg qc.ca qcx.io qh.cn qld.au qoto.io
+qsl.br quangbinh.vn quangnam.vn quangngai.vn quangninh.vn quangtri.vn quizzes.cx qzz.io r.bg r.se ra.it
+rade.no radio.am radio.br radio.fm radom.pl radoy.no ragusa.it rahkkeravju.no raholt.no raindrop.jp raisa.no
+rakkestad.no ralingen.no rana.no randaberg.no rar.ve ras.ru rauma.no ravenna.it rawa-maz.pl rc.it rdy.jp
+re.it re.kr readthedocs.io readymade.jp realestate.pl realm.cz rec.br rec.nf rec.ro rec.ve recife.br red.sv
+reg.dk reggio-calabria.it reggio-emilia.it reggiocalabria.it reggioemilia.it reklam.hu rel.ht rel.pl
+rendalen.no rennebu.no rennesoy.no rep.br rep.kp repl.co res.in researched.cx resindevice.io restaurant.bj
+resto.bj revista.bo rg.it rgr.jp ri.it ri.us ribeirao.br rieti.it riik.ee rimini.it rindal.no ringebu.no
+ringerike.no ringsaker.no rio.br riobranco.br riopreto.br risor.no rissa.no rivne.ua rl.no rm.it rn.it ro.it
+roan.no rodoy.no rollag.no roma.it rome.it romsa.no romskog.no roros.no rost.no rovigo.it rovno.ua
+royal-commission.uk royken.no royrvik.no rs.ba rt.ht rub.de ruhr-uni-bochum.de rulez.jp ruovat.no rv.ua
+rybnik.pl rygge.no rzeszow.pl s.bg s.se sa.au sa.cr sa.it sadist.jp saga.jp saitama.jp sakura.tv salangen.no
+salat.no salerno.it saloon.jp saltdal.no salud.bo salvador.br samnanger.no sampa.br sandcats.io
+sandefjord.no sandnes.no sandnessjoen.no sandoy.no sanok.pl santamaria.br santoandre.br saobernardo.br
+saogonca.br saotome.st sar.it sardegna.it sardinia.it sarpsborg.no sassari.it sauda.no sauherad.no savona.it
+sb.ua sblo.jp sc.cn sc.ke sc.kr sc.ls sc.tz sc.ug sc.us sch.ae sch.id sch.ir sch.jo sch.lk sch.ly sch.ng
+sch.qa sch.sa sch.ss sch.tf sch.wf sch.zm school.ge school.nz school.za schoolbus.jp schulplattform.de
+schulserver.de sci.eg scrapping.cc sd.cn sd.us sdscloud.pl sebastopol.ua sec.ps secret.jp seg.ar seg.br
+sejny.pl sel.no selbu.no selje.no seljord.no senasa.ar seoul.kr servername.us sevastopol.ua sex.hu sex.pl
+sf.no sh.cn shacknet.nu shiga.jp shimane.jp shizuoka.jp shop.ht shop.hu shop.pl shop.ro shop.th shoparena.pl
+shw.io si.it sic.it sicilia.it sicily.it siellak.no siena.it sieradz.pl sigdal.no siljan.no simplesite.gr
+simplesite.pl siracusa.it sirdal.no sjc.br sk.ca skanit.no skanland.no skaun.no skedsmo.no skedsmokorset.no
+ski.no skien.no skierniewice.pl skierva.no skiptvet.no skjak.no skjervoy.no sklep.pl skoczow.pl skodje.no
+skr.jp slask.pl slattum.no sld.do sld.pa slg.br slupsk.pl slz.br sm.ua smola.no sn.cn snaase.no snasa.no
+snillfjord.no snoasa.no so.it soc.dz soc.lk sochi.su soctrang.vn sogndal.no sogne.no sokndal.no sola.no
+solund.no somna.no sondre-land.no sondrio.it songdalen.no sonla.vn sopot.pl sor-aurdal.no sor-fron.no
+sor-odal.no sor-varanger.no sorfold.no sorocaba.br sorreisa.no sortland.no sorum.no sos.pl sosnowiec.pl
+soundcast.me sp.it spb.ru spb.su spdns.de spdns.eu spjelkavik.no sport.eg sport.hu spydeberg.no square7.ch
+square7.de sr.it srv.br srv.us ss.it st.no staba.jp stackit.gg stalowa-wola.pl stange.no starachowice.pl
+stargard.pl stat.no stathelle.no stavanger.no stavern.no steigen.no steinkjer.no stjordal.no
+stjordalshalsen.no stokke.no stor-elvdal.no stord.no stordal.no store.bb store.dk store.nf store.ro store.st
+store.ve storfjord.no strand.no stranda.no stripper.jp stryn.no stuff-4-sale.us sub.jp suedtirol.it sula.no
+suldal.no suli.hu sumy.ua sund.no sunndal.no sunnyday.jp supabase.co supabase.in supersale.jp surnadal.no
+surveys.so suwalki.pl sv.it svalbard.no sveio.no svelvik.no svn-repos.de swidnica.pl swidnik.pl
+swiebodzin.pl swinoujscie.pl sx.cn sykkylven.no syncloud.it syno-ds.de synology-diskstation.de
+synology-ds.de synology.me szczecin.pl szczytno.pl szex.hu szkola.pl t.bg t.se ta.it taa.it taifun-dns.de
+tana.no tananger.no tank.jp taranto.it targi.pl tarnobrzeg.pl tas.au tashkent.su taxi.br tayninh.vn tc.br
+tcp4.me te.it te.ua tec.br tec.ve tecnologia.bo tel.tr telebit.io tempio-olbia.it tempioolbia.it teo.br
+teramo.it termez.su terni.it ternopil.ua test-iserv.de test.tj tests.cx tgory.pl thaibinh.vn thainguyen.vn
+thanhhoa.vn thanhphohochiminh.vn the.br theshop.jp thick.jp thuathienhue.vn tickets.io tiengiang.vn time.no
+tingvoll.no tinn.no tj.cn tjeldsund.no tjome.no tksat.bo tm.cy tm.dz tm.fr tm.hu tm.km tm.mc tm.no tm.pl
+tm.ro tm.se tm.za tmp.br tn.it tn.us to.it tochigi.jp togliatti.su tokke.no tokushima.jp tokyo.jp tolga.no
+tonkotsu.jp tonsberg.no torino.it torsken.no torun.pl tos.it toscana.it tottori.jp tourism.bj tourism.pl
+tourism.tn toyama.jp tozsde.hu tp.it tr.it tr.no tra.kp traeumtgerade.de trana.no tranby.no
+trani-andria-barletta.it trani-barletta-andria.it traniandriabarletta.it tranibarlettaandria.it tranoy.no
+transporte.bo trapani.it travel.in travel.pl travinh.vn trd.br trentin-sud-tirol.it trentin-sudtirol.it
+trentin-sued-tirol.it trentin-suedtirol.it trentino-a-adige.it trentino-aadige.it trentino-alto-adige.it
+trentino-altoadige.it trentino-s-tirol.it trentino-stirol.it trentino-sud-tirol.it trentino-sudtirol.it
+trentino-sued-tirol.it trentino-suedtirol.it trentino.it trentinoa-adige.it trentinoaadige.it
+trentinoalto-adige.it trentinoaltoadige.it trentinos-tirol.it trentinostirol.it trentinosud-tirol.it
+trentinosudtirol.it trentinosued-tirol.it trentinosuedtirol.it trentinsud-tirol.it trentinsudtirol.it
+trentinsued-tirol.it trentinsuedtirol.it trento.it treviso.it trieste.it troandin.no trogstad.no troitsk.su
+tromsa.no tromso.no trondheim.no trysil.no ts.it tselinograd.su tsk.tr tt.im tula.su tur.ar tur.br turek.pl
+turin.it turystyka.pl tuscany.it tuva.su tuyenquang.vn tv.bb tv.bo tv.br tv.eg tv.im tv.in tv.it tv.jo tv.sd
+tv.tr tv.tz tvedestrand.no tw.cn twmail.cc tx.us tychy.pl tydal.no tynset.no tysfjord.no tysnes.no tysvar.no
+u.bg u.se ud.it udi.br udine.it uh-oh.jp uk.in ullensaker.no ullensvang.no ulsan.kr ulvik.no umb.it
+umbria.it under.jp undo.jp unicloud.pl univ.bj univ.sn unjarga.no up.in upper.jp urbino-pesaro.it
+urbinopesaro.it url.tw us.in us.kg us.ug usercontent.jp ustka.pl ut.us utazas.hu utsira.no utwente.io uwu.ai
+uz.ua uzhgorod.ua uzhhorod.ua v.bg v.ua va.it va.no va.us vaapste.no vadso.no vaga.no vagan.no vagsoy.no
+vaksdal.no val-d-aosta.it val-daosta.it vald-aosta.it valdaosta.it valle-aosta.it valle-d-aosta.it
+valle-daosta.it valle.no valleaosta.it valled-aosta.it valledaosta.it vallee-aoste.it vallee-d-aoste.it
+valleeaoste.it valleedaoste.it vang.no vanylven.no vao.it vaporcloud.io vardo.no varese.it varggat.no
+varoy.no vb.it vc.it vda.it ve.it vefsn.no vega.no vegarshei.no velvet.jp ven.it veneto.it venezia.it
+venice.it vennesla.no verbania.it vercelli.it verdal.no verona.it verran.no verse.jp versus.jp vestby.no
+vestnes.no vestre-slidre.no vestre-toten.no vestvagoy.no vet.br veterinaire.fr veterinaire.km vevelstad.no
+vf.no vgs.no vi.it vi.us vibo-valentia.it vibovalentia.it vic.au vicenza.it video.hu vik.no vikna.no
+vindafjord.no vinhlong.vn vinhphuc.vn vinnica.ua vinnytsia.ua virtual-user.de virtualserver.io
+virtualuser.de viterbo.it vivian.jp vix.br vki.kr vladikavkaz.ru vladikavkaz.su vladimir.ru vladimir.su
+vlog.br vn.ua voagat.no volda.no vologda.su volyn.ua voss.no vossevangen.no vp4.me vpnplus.to vr.it vs.it
+vt.it vt.us vv.it w.bg w.se wa.au wa.us wakayama.jp walbrzych.pl warmia.pl warszawa.pl watson.jp waw.pl
+we.bs web.bo web.do web.gu web.id web.in web.lk web.nf web.ni web.pk web.tj web.tr web.ve web.za webflow.io
+webflowtest.io webhop.me webhosting.be weblike.jp websozai.jp webspaceconfig.de webthings.io wegrow.pl
+whitesnow.jp wi.us wielun.pl wiki.bo wiki.br wixstudio.io wjg.jp wlocl.pl wloclawek.pl wodzislaw.pl
+wolomin.pl worse-than.tv wroc.pl wroclaw.pl wv.us www.ro wy.us x.bg x.se x0.to x443.pw xii.jp xj.cn
+xn--0trq7p7nn.jp xn--12c1fe0br.xn--o3cw4h xn--12cfi8ixb8l.xn--o3cw4h xn--12co0c3b4eva.xn--o3cw4h
+xn--1ctwo.jp xn--1lqs03n.jp xn--1lqs71d.jp xn--2m4a15e.jp xn--32vp30h.jp xn--41a.xn--p1acf
+xn--4dbgdty6c.xn--4dbrk0ce xn--4it168d.jp xn--4it797k.jp xn--4pvxs.jp xn--55qx5d.cn xn--55qx5d.hk
+xn--55qx5d.xn--j6w193g xn--5dbhl8d.xn--4dbrk0ce xn--5js045d.jp xn--5rtp49c.jp xn--5rtq34k.jp xn--6btw5a.jp
+xn--6orx2r.jp xn--7t0a264c.jp xn--80aaa0cvac.xn--p1acf xn--80au.xn--90a3ac xn--8dbq2a.xn--4dbrk0ce
+xn--8ltr62k.jp xn--8pvr4u.jp xn--90a1af.xn--p1acf xn--90amc.xn--p1acf xn--90azh.xn--90a3ac xn--andy-ira.no
+xn--aroport-bya.ci xn--asky-ira.no xn--aurskog-hland-jnb.no xn--avery-yua.no xn--balsan-sdtirol-nsb.it
+xn--bdddj-mrabd.no xn--bearalvhki-y4a.no xn--berlevg-jxa.no xn--bhcavuotna-s4a.no xn--bhccavuotna-k7a.no
+xn--bidr-5nac.no xn--bievt-0qa.no xn--bjarky-fya.no xn--bjddar-pta.no xn--blt-elab.no xn--bmlo-gra.no
+xn--bod-2na.no xn--bozen-sdtirol-2ob.it xn--brnny-wuac.no xn--brnnysund-m8ac.no xn--brum-voa.no
+xn--btsfjord-9za.no xn--bulsan-sdtirol-nsb.it xn--c1avg.xn--90a3ac xn--c1avg.xn--p1acf xn--c3s14m.jp
+xn--cesena-forl-mcb.it xn--cesenaforl-i8a.it xn--ciqpn.hk xn--d1at.xn--90a3ac xn--d5qv7z876c.jp
+xn--davvenjrga-y4a.no xn--djrs72d6uy.jp xn--djty4k.jp xn--dnna-gra.no xn--drbak-wua.no xn--dyry-ira.no
+xn--efvn9s.jp xn--ehqz56n.jp xn--elqq16h.jp xn--eveni-0qa01ga.no xn--f6qx53a.jp xn--finny-yua.no
+xn--fjord-lra.no xn--fl-zia.no xn--flor-jra.no xn--forl-cesena-fcb.it xn--forlcesena-c8a.it xn--frde-gra.no
+xn--frna-woa.no xn--frya-hra.no xn--ggaviika-8ya47h.no xn--gildeskl-g0a.no xn--givuotna-8ya.no
+xn--gjvik-wua.no xn--gls-elac.no xn--gmq050i.hk xn--gmqw5a.hk xn--gmqw5a.xn--j6w193g
+xn--gnstigbestellen-zvb.de xn--gnstigliefern-wob.de xn--h-2fa.no xn--h1ahn.xn--p1acf xn--h1aliz.xn--p1acf
+xn--h3cuzk1di.xn--o3cw4h xn--hbmer-xqa.no xn--hcesuolo-7ya35b.no xn--hebda8b.xn--4dbrk0ce
+xn--hgebostad-g3a.no xn--hkkinen-5wa.fi xn--hmmrfeasta-s4ac.no xn--hnefoss-q1a.no xn--hobl-ira.no
+xn--holtlen-hxa.no xn--hpmir-xqa.no xn--hyanger-q1a.no xn--hylandet-54a.no xn--indery-fya.no xn--io0a7i.cn
+xn--io0a7i.hk xn--j1adp.xn--p1acf xn--j1aef.xn--p1acf xn--j1ael8b.xn--p1acf xn--jlster-bya.no
+xn--jrpeland-54a.no xn--k7yn95e.jp xn--karmy-yua.no xn--kbrq7o.jp xn--kfjord-iua.no xn--klbu-woa.no
+xn--klt787d.jp xn--kltp7d.jp xn--kltx9a.jp xn--klty5x.jp xn--koluokta-7ya57h.no xn--krager-gya.no
+xn--kranghke-b0a.no xn--krdsherad-m8a.no xn--krehamn-dxa.no xn--krjohka-hwab49j.no xn--ksnes-uua.no
+xn--kvfjord-nxa.no xn--kvitsy-fya.no xn--kvnangen-k0a.no xn--l-1fa.no xn--laheadju-7ya.no xn--langevg-jxa.no
+xn--lcvr32d.hk xn--ldingen-q1a.no xn--leagaviika-52b.no xn--lesund-hua.no xn--lgrd-poac.no xn--lhppi-xqa.no
+xn--linds-pra.no xn--loabt-0qa.no xn--lrdal-sra.no xn--lrenskog-54a.no xn--lt-liac.no xn--lten-gra.no
+xn--lury-ira.no xn--m3ch0j3a.xn--o3cw4h xn--mely-ira.no xn--merker-kua.no xn--mgba3a4f16a.ir
+xn--mgba3a4fra.ir xn--mjndalen-64a.no xn--mk0axi.hk xn--mkru45i.jp xn--mlatvuopmi-s4a.no xn--mli-tla.no
+xn--mlselv-iua.no xn--moreke-jua.no xn--mori-qsa.nz xn--mosjen-eya.no xn--mot-tla.no xn--msy-ula0h.no
+xn--mtta-vrjjat-k7af.no xn--muost-0qa.no xn--mxtq1m.hk xn--mxtq1m.xn--j6w193g xn--nit225k.jp
+xn--nmesjevuemie-tcba.no xn--nry-yla5g.no xn--ntso0iqx3a.jp xn--ntsq17g.jp xn--nttery-byae.no
+xn--nvuotna-hwa.no xn--o1ac.xn--90a3ac xn--o1ach.xn--90a3ac xn--o3cyx2a.xn--o3cw4h xn--od0alg.cn
+xn--od0alg.hk xn--od0alg.xn--j6w193g xn--od0aq3b.hk xn--oppegrd-ixa.no xn--ostery-fya.no xn--osyro-wua.no
+xn--porsgu-sta26f.no xn--pssu33l.jp xn--qqqt11m.jp xn--rady-ira.no xn--rdal-poa.no xn--rde-ula.no
+xn--rdy-0nab.no xn--rennesy-v1a.no xn--rhkkervju-01af.no xn--rholt-mra.no xn--rht27z.jp xn--rht3d.jp
+xn--rht61e.jp xn--risa-5na.no xn--risr-ira.no xn--rland-uua.no xn--rlingen-mxa.no xn--rmskog-bya.no
+xn--rny31h.jp xn--rros-gra.no xn--rskog-uua.no xn--rst-0na.no xn--rsta-fra.no xn--ryken-vua.no
+xn--ryrvik-bya.no xn--s-1fa.no xn--sandnessjen-ogb.no xn--sandy-yua.no xn--sdtirol-n2a.it xn--seral-lra.no
+xn--sgne-gra.no xn--skierv-uta.no xn--skjervy-v1a.no xn--skjk-soa.no xn--sknit-yqa.no xn--sknland-fxa.no
+xn--slat-5na.no xn--slt-elab.no xn--smla-hra.no xn--smna-gra.no xn--snase-nra.no xn--sndre-land-0cb.no
+xn--snes-poa.no xn--snsa-roa.no xn--sr-aurdal-l8a.no xn--sr-fron-q1a.no xn--sr-odal-q1a.no
+xn--sr-varanger-ggb.no xn--srfold-bya.no xn--srreisa-q1a.no xn--srum-gra.no xn--stjrdal-s1a.no
+xn--stjrdalshalsen-sqb.no xn--stre-toten-zcb.no xn--tjme-hra.no xn--tn0ag.hk xn--tnsberg-q1a.no
+xn--tor131o.jp xn--trany-yua.no xn--trentin-sd-tirol-rzb.it xn--trentin-sdtirol-7vb.it
+xn--trentino-sd-tirol-c3b.it xn--trentino-sdtirol-szb.it xn--trentinosd-tirol-rzb.it
+xn--trentinosdtirol-7vb.it xn--trentinsd-tirol-6vb.it xn--trentinsdtirol-nsb.it xn--trgstad-r1a.no
+xn--trna-woa.no xn--troms-zua.no xn--tysvr-vra.no xn--uc0atv.hk xn--uc0atv.xn--j6w193g xn--uc0ay4a.hk
+xn--uist22h.jp xn--uisz3g.jp xn--unjrga-rta.no xn--uuwu58a.jp xn--vads-jra.no xn--valle-aoste-ebb.it
+xn--valle-d-aoste-ehb.it xn--valleaoste-e7a.it xn--valledaoste-ebb.it xn--vard-jra.no xn--vegrshei-c0a.no
+xn--vestvgy-ixa6o.no xn--vg-yiab.no xn--vgan-qoa.no xn--vgsy-qoa0j.no xn--vgu402c.jp xn--vre-eiker-k8a.no
+xn--vrggt-xqad.no xn--vry-yla5g.no xn--wcvs22d.hk xn--wcvs22d.xn--j6w193g xn--yer-zna.no xn--ygarden-p1a.no
+xn--ystre-slidre-ujb.no xn--zbx025d.jp xn--zf0avx.hk xx.kg xz.cn y.bg y.se yalta.ua yamagata.jp yamaguchi.jp
+yamanashi.jp yenbai.vn yk.ca yn.cn ynh.fr you2.pl z.bg z.se za.bz zachpomor.pl zagan.pl zakarpattia.ua
+zakopane.pl zaporizhzhe.ua zaporizhzhia.ua zarow.pl zgierz.pl zgora.pl zgorzelec.pl zhitomir.ua zhytomyr.ua
+zj.cn zlg.br zombie.jp zone.id zp.ua zt.ua
 '''
         .trim()
         .split(RegExp(r'\s+'))

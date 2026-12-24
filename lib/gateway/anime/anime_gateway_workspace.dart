@@ -22,6 +22,8 @@ import 'package:superxd/gateway/anime/anime_dandan_client.dart';
 import 'package:superxd/gateway/anime/anime_download_queue.dart';
 import 'package:superxd/gateway/anime/anime_extension_search.dart';
 import 'package:superxd/gateway/anime/anime_extension_service.dart';
+import 'package:superxd/gateway/anime/anime_gateway_http.dart' show AnimeSourceCookieJar;
+import 'package:superxd/gateway/anime/anime_kazumi_catalog.dart';
 import 'package:superxd/gateway/anime/anime_media_gateway.dart';
 import 'package:superxd/gateway/anime/anime_media_resolve_guard.dart';
 import 'package:superxd/gateway/anime/anime_script_arbiter.dart';
@@ -162,9 +164,8 @@ final class _DeviceWorkspace {
     if (!network.allows(NetworkService.animeBrowse)) {
       engines.bangumi.cancelPending();
       engines.traceMoe.cancelPending();
-    } else if (!network.allows(NetworkService.animeAuto)) {
-      engines.bangumi.cancelAutomatic();
     }
+    if (!network.allows(NetworkService.animeExtensions)) engines.kazumiCatalog.cancelPending();
     engines.media.cancelDeniedSidecars();
     if (!network.allows(NetworkService.animeDanmaku)) engines.downloads.cancelDanmaku();
     if (!network.allows(NetworkService.animeDownload)) _track(engines.downloads.pauseAll());
@@ -236,6 +237,7 @@ final class _Engines {
       onBeforeRequest: browse,
       hostMode: settings.bangumiHostMode,
       mirror: settings.bangumiMirror,
+      showNsfw: settings.showNsfw,
     );
     traceMoe = AnimeTraceMoeClient(client: createClient?.call(), onBeforeRequest: browse);
     const appId = String.fromEnvironment('SUPERXD_DANDAN_APPID');
@@ -248,9 +250,16 @@ final class _Engines {
             onBeforeRequest: () => allows(NetworkService.animeDanmaku),
           )
         : null;
-    media = AnimeMediaGateway(client: createClient?.call(), onBeforeRequest: browse);
+    // [人工决策-2026-12-24 17:20:00] 交互验证仅在当前工作区内按来源共用，不写入偏好或同步快照。
+    final cookies = AnimeSourceCookieJar();
+    media = AnimeMediaGateway(client: createClient?.call(), onBeforeRequest: browse, cookieJar: cookies);
+    kazumiCatalog = AnimeKazumiCatalog(
+      client: createClient?.call(),
+      onBeforeRequest: () => allows(NetworkService.animeExtensions),
+    );
     plugins = AnimePluginStore(device.root);
     extensions = AnimeExtensionService(
+      cookieJar: cookies,
       store: plugins,
       repositoryIndex: device.local,
       client: createClient?.call(),
@@ -275,6 +284,7 @@ final class _Engines {
       quotaBytes: settings.offlineQuotaBytes,
     );
     downloads = AnimeDownloadQueue(
+      cookieJar: cookies,
       store: offline,
       client: createClient?.call(),
       episodeConcurrency: settings.readDefault(AnimeDefault.episodeConcurrency),
@@ -295,6 +305,7 @@ final class _Engines {
   late final StreamSubscription<String> _extensionChanges;
   late final AnimePluginStore plugins;
   late final AnimeExtensionService extensions;
+  late final AnimeKazumiCatalog kazumiCatalog;
   late final AnimeSourceRouter router;
   late final AnimeExtensionSearch search;
   late final AnimeOfflineStore offline;
@@ -356,6 +367,7 @@ final class _Engines {
     resetTracker();
     closeWebDav();
     extensions.close();
+    kazumiCatalog.close();
     await Future.wait([
       _extensionChanges.cancel(),
       leases,
@@ -400,6 +412,7 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
   AnimeDanDanClient? get danDan => _engines.danDan;
   AnimeMediaGateway get media => _engines.media;
   AnimeExtensionService get extensions => _engines.extensions;
+  AnimeKazumiCatalog get kazumiCatalog => _engines.kazumiCatalog;
   AnimeSourceRouter get router => _engines.router;
   AnimeExtensionSearch get extensionSearch => _engines.search;
   AnimeDownloadQueue get downloads => _engines.downloads;
@@ -528,6 +541,7 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
     final engines = _engines;
     await engines.leaveRoom();
     final client = AnimeSyncPlayClient(
+      allowPlainTcp: endpoint.scheme == 'tcp',
       endpoint: endpoint,
       username: username,
       room: room,
@@ -589,7 +603,11 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
       _device.clearing || _closing != null ? const AnimeSettings() : _device.engines.settings;
 
   void _applySettings(_Engines engines, AnimeSettings settings) {
-    engines.bangumi.configure(hostMode: settings.bangumiHostMode, mirror: settings.bangumiMirror);
+    engines.bangumi.configure(
+      hostMode: settings.bangumiHostMode,
+      mirror: settings.bangumiMirror,
+      showNsfw: settings.showNsfw,
+    );
     engines.settings = settings;
     if (!settings.danmakuEnabled) engines.downloads.cancelDanmaku();
     engines.offline.quotaBytes = settings.offlineQuotaBytes > 0

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' show min;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show MissingPluginException, PlatformException;
@@ -32,6 +33,12 @@ final _supplementalMediaTypes = MimeTypeResolver.empty()
   ..addMagicNumber([0xFF, 0xE2], 'audio/mpeg', mask: [0xFF, 0xE6]);
 
 class ToolboxDownloadManager extends ChangeNotifier {
+  // [人工决策-2026-12-24 17:20:00] 放宽待处理组数与并发。启动、回前台均按任务状态恢复，不因创建满一天取消。
+  static const _maxJobs = 100;
+  static const _maxTransfers = 6;
+  // ToolboxStore.downloads 的读取上限，超过后重启可能把未加载的临时文件视作孤立文件。
+  static const _maxRecoveryRows = 1120;
+
   ToolboxDownloadManager({
     required this.store,
     required this.transfer,
@@ -104,13 +111,13 @@ class ToolboxDownloadManager extends ChangeNotifier {
     await transfer.initialize();
     await resources.restore();
     for (final snapshot in List<ToolboxDownload>.of(_downloads.values)) {
-      final item = _downloads[snapshot.id]!;
+      final item = _downloads[snapshot.id];
+      if (item == null) continue; // 恢复前面的任务时可能已清理过期的终态组。
       if (item.terminal) {
         await _clean(item);
         continue;
       }
-      if (item.state == ToolboxDownloadState.cancelling ||
-          item.createdAt.isBefore(DateTime.now().toUtc().subtract(const Duration(hours: 24)))) {
+      if (item.state == ToolboxDownloadState.cancelling) {
         await _cancelOnRecovery(item);
         continue;
       }
@@ -184,7 +191,8 @@ class ToolboxDownloadManager extends ChangeNotifier {
 
   // [人工决策-2026-10-10 16:22:46] 下载管理是百宝箱的通用能力，不认识任何工具的数据（以前写死短视频与它的媒体模型）；用户选定「通用化」。
   // 任何工具都可以下载：toolId 决定记录归谁（下载页、清除数据按它分），identity 加每项 id 去重，
-  // origin 是工具自己的附加信息（原样存取）。同一批 1–100 项，地址必须是公网 https。
+  // origin 是工具自己的附加信息（原样存取）。同一批 1–100 项。
+  // [人工决策-2026-12-24 17:20:00] 公网媒体可用 HTTP，工具资源仍要求 HTTPS 并核验哈希。
   Future<List<String>> enqueue({
     required String toolId,
     required String title,
@@ -198,33 +206,28 @@ class ToolboxDownloadManager extends ChangeNotifier {
     final existing = <String>[];
     final fresh = <ToolboxDownloadRequest>[];
     final selected = <String>{};
+    final known = {
+      for (final item in _downloads.values)
+        if (item.toolId == toolId &&
+            item.identity == identity &&
+            (!item.terminal || item.state == ToolboxDownloadState.saved))
+          item.resourceId: item.id,
+    };
     for (final resource in items) {
-      toolboxPublicUrl(resource.url.toString(), httpsOnly: true);
+      toolboxPublicUrl(
+        resource.url.toString(),
+        httpsOnly: resource.kind == ToolboxDownloadKind.resource,
+      );
       if (!selected.add(resource.id)) continue;
-      final duplicate = _downloads.values
-          .where(
-            (item) =>
-                item.toolId == toolId &&
-                item.identity == identity &&
-                item.resourceId == resource.id &&
-                (!item.terminal || item.state == ToolboxDownloadState.saved),
-          )
-          .firstOrNull;
+      final duplicate = known[resource.id];
       if (duplicate != null) {
-        existing.add(duplicate.id);
+        existing.add(duplicate);
       } else {
         fresh.add(resource);
       }
     }
     if (fresh.isEmpty) return existing;
-    if (_downloads.values
-            .where((item) => !item.terminal)
-            .map((item) => item.jobId)
-            .toSet()
-            .length >=
-        10) {
-      throw const ToolboxException('待处理任务已满，请先完成或取消现有任务');
-    }
+    _checkCapacity(fresh.length);
     await transfer.requestNotifications();
     final groupId = const Uuid().v4();
     final now = DateTime.now().toUtc();
@@ -266,14 +269,7 @@ class ToolboxDownloadManager extends ChangeNotifier {
             .where((item) => item.toolId == toolId && !item.terminal)
             .firstOrNull;
         if (duplicate != null) return duplicate.id;
-        if (_downloads.values
-                .where((item) => !item.terminal)
-                .map((item) => item.jobId)
-                .toSet()
-                .length >=
-            10) {
-          throw const ToolboxException('待处理任务已满');
-        }
+        _checkCapacity(1);
         toolboxPublicUrl(spec.url.toString(), httpsOnly: true);
         await transfer.requestNotifications();
         final id = const Uuid().v4();
@@ -298,17 +294,33 @@ class ToolboxDownloadManager extends ChangeNotifier {
         return id;
       });
 
+  void _checkCapacity(int additions) {
+    final pendingJobs = {
+      for (final item in _downloads.values)
+        if (!item.terminal) item.jobId,
+    };
+    if (pendingJobs.length >= _maxJobs) {
+      throw const ToolboxException('待处理任务已满，请先完成或取消现有任务');
+    }
+    if (_downloads.length + additions > _maxRecoveryRows) {
+      throw const ToolboxException('下载记录已满，请先清理已完成的任务或减少选择');
+    }
+  }
+
+  int get _activeTransfers => _downloads.values
+      .where(
+        (item) =>
+            item.submitted &&
+            (item.transferring ||
+                item.state == ToolboxDownloadState.pausing ||
+                item.state == ToolboxDownloadState.cancelling),
+      )
+      .length;
+
   Future<void> _pump() => _pumpLock.synchronized(() async {
     if (!_ready || _closed) return;
-    var count = _downloads.values
-        .where(
-          (item) =>
-              item.submitted &&
-              (item.transferring ||
-                  item.state == ToolboxDownloadState.pausing ||
-                  item.state == ToolboxDownloadState.cancelling),
-        )
-        .length;
+    var count = _activeTransfers;
+    if (count >= _maxTransfers) return;
     final queued = _downloads.values
         .where(
           (item) =>
@@ -318,7 +330,7 @@ class ToolboxDownloadManager extends ChangeNotifier {
         )
         .toList();
     for (final snapshot in queued) {
-      if (count >= 2) break;
+      if (count >= _maxTransfers) break;
       await _lock(snapshot.id).synchronized(() async {
         final item = _downloads[snapshot.id];
         if (item == null ||
@@ -337,7 +349,12 @@ class ToolboxDownloadManager extends ChangeNotifier {
           await _save(
             item.change(
               state: ToolboxDownloadState.failed,
-              error: '未能启动下载，请重新解析',
+              error: switch (error) {
+                TimeoutException() => '启动下载超时，请稍后重试',
+                SocketException() => '下载连接失败，请检查网络',
+                FileSystemException() => '无法写入下载文件，请检查存储空间',
+                _ => '未能启动下载，请重新解析',
+              },
               clearUrl: true,
             ),
           );
@@ -575,14 +592,7 @@ class ToolboxDownloadManager extends ChangeNotifier {
   Future<void> resume() async {
     foreground = true;
     for (final item in List<ToolboxDownload>.of(_downloads.values)) {
-      if (campusIsOhos && item.state == ToolboxDownloadState.cancelling) continue;
-      if (!item.terminal &&
-          item.createdAt.isBefore(
-            DateTime.now().toUtc().subtract(const Duration(hours: 24)),
-          )) {
-        await _cancelOnRecovery(item);
-        continue;
-      }
+      if (item.state == ToolboxDownloadState.cancelling) continue;
       if (_pendingLookups.remove(item.id)) {
         if (identical(_downloads[item.id], item)) await _restoreTransfer(item);
         continue;
@@ -619,11 +629,8 @@ class ToolboxDownloadManager extends ChangeNotifier {
           await _save(item.change(state: ToolboxDownloadState.queued));
           return;
         }
-        if (_downloads.values
-                .where((other) => other.submitted && other.transferring)
-                .length >=
-            2) {
-          throw const ToolboxException('已有两个传输任务，请稍后继续');
+        if (_activeTransfers >= _maxTransfers) {
+          throw const ToolboxException('已有 $_maxTransfers 个传输任务，请稍后继续');
         }
         if (!await transfer.resume(id)) {
           throw const ToolboxException('无法继续下载，请重新解析');
@@ -701,7 +708,7 @@ class ToolboxDownloadManager extends ChangeNotifier {
       _downloads.remove(item.id);
       _locks.remove(item.id);
     }
-    await store.removeDownloads([for (final item in items) item.id]);
+    await _removeRecords(items);
     _notify();
     await _pump();
   });
@@ -731,6 +738,15 @@ class ToolboxDownloadManager extends ChangeNotifier {
     await transfer.forget(item.id);
   }
 
+  // 旧版 SQLite 的单条语句可能只支持 999 个绑定参数，批量清理按片传给 IN 查询。
+  Future<void> _removeRecords(List<ToolboxDownload> items) async {
+    const batch = 500;
+    for (var start = 0; start < items.length; start += batch) {
+      final end = min(start + batch, items.length);
+      await store.removeDownloads([for (var i = start; i < end; i++) items[i].id]);
+    }
+  }
+
   Future<void> _prune() async {
     final groups = <String, List<ToolboxDownload>>{};
     for (final item in _downloads.values) {
@@ -756,7 +772,7 @@ class ToolboxDownloadManager extends ChangeNotifier {
       _downloads.remove(item.id);
       _locks.remove(item.id);
     }
-    await store.removeDownloads(obsolete.map((item) => item.id).toList());
+    await _removeRecords(obsolete);
   }
 
   Future<void> close() async {

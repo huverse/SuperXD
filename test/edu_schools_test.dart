@@ -246,6 +246,61 @@ void main() {
     );
   });
 
+  test('在用学校可改址，沿用校名和适配，重复与坏地址拒绝，失败不改已选学校', () async {
+    final previous = (await schools.addCustom(
+      'builtin.kingo',
+      '合成',
+      'https://old.example',
+    )).entry!.profile;
+    await schools.rememberLoginSchool(previous.id);
+    count = 2;
+    final writes = memory.writes;
+    var notifications = 0;
+    schools.addListener(() => notifications++);
+    expect(
+      (await schools.updateCustomAddress(
+        builtinKingoSchool.id,
+        'https://new.example',
+      )).ok,
+      isFalse,
+    );
+    for (final address in [builtinKingoOrigin, 'https://a:b@example.edu']) {
+      final result = await schools.updateCustomAddress(previous.id, address);
+      expect(result.errors, contains('address'));
+    }
+    final same = await schools.updateCustomAddress(
+      previous.id,
+      'https://OLD.example:443/',
+    );
+    expect(same.entry!.profile.id, previous.id);
+    expect(memory.writes, writes);
+    memory.fail = true;
+    expect(
+      (await schools.updateCustomAddress(previous.id, 'https://new.example')).ok,
+      isFalse,
+    );
+    expect(notifications, 0);
+    expect(schools.loginSchool.profile.id, previous.id);
+    memory.fail = false;
+    final updates = await Future.wait([
+      schools.updateCustomAddress(previous.id, 'https://NEW.example/base/'),
+      schools.updateCustomAddress(previous.id, 'https://late.example'),
+    ]);
+    expect(updates.last.ok, isFalse);
+    final current = updates.first.entry!.profile;
+    expect(current.origin, 'https://new.example/base');
+    expect(current.id, customSchoolId(previous.adapterId, current.origin));
+    expect(current.name, previous.name);
+    expect(current.adapterId, previous.adapterId);
+    expect(schools.byId(previous.id), isNull);
+    expect(schools.search('old.example'), isEmpty);
+    expect(schools.search('new.example').single.profile, current);
+    expect(schools.loginSchool.profile, current);
+    expect(memory.state.lastSelectedSchoolId, current.id);
+    expect(memory.state.custom.single, current);
+    expect(notifications, 1);
+  });
+
   test('占用检查、删掉即移除、最近选校回退；查询或写盘失败原状态保留', () async {
     final entry = (await schools.addCustom(
       'builtin.kingo',

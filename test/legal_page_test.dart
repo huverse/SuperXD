@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
@@ -19,9 +20,9 @@ import 'form_layout_support.dart';
 import 'text_fit_support.dart';
 
 void main() {
-  test('修订 27 提示已有用户动漫模式默认开启和品牌图标更换', () async {
+  test('修订 27 仅推进已读记录，保留首次同意版本', () async {
     expect(legalUpdated, '2026 年 12 月 24 日');
-    expect(legalChanges, allOf(contains('「动漫模式」现已默认开启'), contains('用户协议与隐私政策'), contains('启动图标'), contains('「关于」页图标'), contains('SuperXD 原创品牌形象')));
+    expect(legalRevision, 27);
     final memory = LegalNoticeMemory.memory(agreedRevision: 26, seenRevision: 26);
     addTearDown(memory.dispose);
     memory.check(legalRevision);
@@ -29,6 +30,28 @@ void main() {
     await memory.markSeen(legalRevision);
     memory.check(legalRevision);
     expect(memory.takePending(), isNull);
+    expect((memory.agreedRevision, memory.seenRevision), (26, 27));
+  });
+
+  testWidgets('首次同意页系统返回直接请求退出，系统未退出时未同意仍不能进入应用', (tester) async {
+    var exits = 0;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'SystemNavigator.pop') exits++;
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold()));
+    final accepted = askLegalConsent(tester.element(find.byType(Scaffold)));
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(exits, 1);
+    expect(find.text('用户协议与隐私政策'), findsOneWidget);
+    expect(find.text('需要你的同意'), findsNothing);
+    await tester.tap(find.text('同意'));
+    await tester.pumpAndSettle();
+    expect(await accepted, isTrue);
+    expect(exits, 1);
   });
 
   testWidgets('窄屏大字号下两份协议的更新日期不留孤字', (tester) async {
@@ -97,6 +120,8 @@ void main() {
       ('一、处理者与服务器', '你同意本政策之前，应用不会自动联网'),
       ('一、处理者与服务器', '服务器能看到你的 IP 地址，只用来限流'),
       ('二、教务账号、课表与成绩', '教务系统是 HTTP 明文连接时'),
+      ('二、教务账号、课表与成绩', '可访问的地址和可读的 Cookie 见插件详情'),
+      ('二、教务账号、课表与成绩', '可以从文件安装未经审核的插件'),
       // 11-15 应用账号改为自己的账号体系（人工决策见 domain/app_account.dart）：服务器只存哈希、不提供人工找回，都要写明。
       ('三、应用账号', '服务器只保存它们的不可逆哈希'),
       ('三、应用账号', '开发者不提供人工找回'),
@@ -105,23 +130,27 @@ void main() {
       ('四、私信', '番单和一起看邀请在手机上加密后经中转服务器转交'),
       ('四、私信', '所以服务器知道哪些应用账号互为好友'),
       ('四、私信', '新手机的好友名单和公钥由服务器给出'),
+      ('六、百宝箱：视频解析', '自动模式把作品链接同时发给已启用的来源'),
       ('七、百宝箱：学习通签到', '本机不存签到记录和群消息'),
       ('七、百宝箱：学习通签到', '打开位置签到时申请定位权限（仅使用期间）'),
       ('七、百宝箱：学习通签到', '在本机换算，不发给高德'),
       ('八、百宝箱：快递（拼多多）', '会让你其他设备上的拼多多下线'),
       ('八、百宝箱：快递（拼多多）', '身份码是取件凭证，不写入文件，也不进日志'),
-      // 11-20 电影院（人工决策见 lib/page/legal_page.dart 的 11-20 12:15:42 那条）：片名同意后才发给第三方、境外转发写明、视频不经开发者的服务器。
-      ('九、百宝箱：电影院', '你同意后才把片名直接发给它们'),
+      ('八、百宝箱：快递（拼多多）', '直接显示身份码的设置随会话存在系统安全存储'),
+      ('九、百宝箱：电影院', '按片源规则把片名或影片编号发给片源站'),
       ('九、百宝箱：电影院', '片名和你的 IP 地址会传到境外'),
+      ('九、百宝箱：电影院', '把播放页地址发给规则指定的解析服务'),
       ('九、百宝箱：电影院', '视频本身由播放器直接从第三方服务器取，不经开发者的服务器'),
       ('十、百宝箱：生活', '手机号和密码存在系统安全存储，会话过期时用来自动重新登录'),
       ('十、百宝箱：生活', '余额、券和订单只在页面上显示，不保存'),
-      ('十、百宝箱：生活', '打开洗浴页和点「关水」时先连上，20 秒没用就断开'),
+      ('十、百宝箱：生活', '开水前可预先连接，20 秒没用就断开'),
       ('十、百宝箱：生活', '付款信息开发者拿不到'),
       ('十、百宝箱：生活', '手机号和短信验证码直接发给胖乖生活（userapi.qiekj.com）'),
-      ('十、百宝箱：生活', '找附近门店和打开设备时读一次手机位置，下单时才发给胖乖'),
+      ('十、百宝箱：生活', '找附近门店时把手机位置发给胖乖。打开可用设备时按已有权限预读位置，下单时提交位置'),
+      ('十、百宝箱：生活', '扫码打开设备后定位失败，可留空经纬度提交订单'),
       ('十、百宝箱：生活', '水卡的充值档位从胖乖的合作方 apwork.cn 读取'),
       ('十（续）、百宝箱：实验室 › 手写文档', '终态后 30 分钟自动清理'),
+      ('十（续）、百宝箱：实验室 › 手写文档', '使用 HTTP 时，文档和访问令牌都会明文传输'),
       ('十（三）、百宝箱：漫画', '核对签名并确认公钥指纹后固定公钥'),
       ('十（三）、百宝箱：漫画', '只把白名单域名会话 Cookie 与 User-Agent 存进系统安全存储'),
       ('十（三）、百宝箱：漫画', '服务器仅见文件大小、时间、摘要、书目和章节数量及密钥指纹'),
@@ -164,9 +193,11 @@ void main() {
       ('十三、本机存储、日志与诊断包', '只在你点「导出日志」时存到 Download/SuperXD'),
       ('十三、本机存储、日志与诊断包', '只有你点「上传诊断包」并确认后才发送'),
       ('十四、你的选择与权利', '这时应用账号、经服务器的私信、挑战与积分、解锁和节日抽奖都不联网'),
-      ('十四、你的选择与权利', '动漫模式在「仅本机」时停止自动联网、仓库联网、网页解析'),
+      ('十四、你的选择与权利', '「仅本机」不影响教务插件和第三方工具'),
+      ('十四、你的选择与权利', '追踪和 WebDAV 同步仍按各自的设置联网'),
       ('十四、你的选择与权利', '撤回同意'),
       ('十五、未成年人', '未满 14 周岁'),
+      ('十六、政策更新与联系方式', '在「关于」查看最新全文和更新日期'),
       ('十六、政策更新与联系方式', '私下联系开发者：QQ 209320162，邮箱 vbhcchhvvvhh@gmail.com'),
       ('附录一 第三方 SDK 与服务', '当前位置由手机系统定位提供、不经高德'),
       ('附录一 第三方 SDK 与服务', 'https://lbs.amap.com/pages/privacy/'),
@@ -185,17 +216,19 @@ void main() {
       ('附录一 第三方 SDK 与服务', 'trace.moe（api.trace.moe）、弹弹play（api.dandanplay.net）'),
       ('附录一 第三方 SDK 与服务', 'SyncPlay 和 WebDAV 服务器'),
       ('附录二 系统权限', '相机：扫码（加好友、签到二维码、代签码、住理生活和胖乖生活的设备码）'),
-      ('附录二 系统权限', '位置：学习通位置签到、胖乖生活找附近门店和打开设备，仅使用期间、用到时读一次'),
+      ('附录二 系统权限', '位置：学习通位置签到、胖乖生活找附近门店、打开设备和下单，仅使用期间按需读取'),
       ('附录二 系统权限', '安卓 11 上扫描蓝牙'),
       ('附录二 系统权限', '追番通知只显示更新数量'),
       ('附录二 系统权限', 'Wi-Fi 状态与厂商标识服务'),
       ('附录二 系统权限', '包括以图搜番的图片'),
       ('附录三 保存期限', '课表：每学期最多 100 个历史版本'),
+      ('附录三 保存期限', '最多保留 100 组待处理下载'),
       ('附录三 保存期限', '开发者模式日志 7 天、20MB'),
       ('附录三 保存期限', '读图页缓存（默认上限 128MB、7 天自动清理）'),
       ('附录三 保存期限', '搜索历史保留最近 100 条，观看进度按集更新，离线下载默认上限 8 GiB'),
       ('附录三 保存期限', '追番与历史单删标记共保留最近 10000 条'),
       ('附录三 保存期限', 'SyncPlay 房间聊天只在本次会话内保留最近 100 条'),
+      ('附录三 保存期限', '共用图片缓存最多 128 MB、1200 个文件，单张最多 10 MB'),
       ('附录三 保存期限', '注销应用账号不提前删除抽签结果'),
       ('附录三 保存期限', '诊断包 30 天后删除'),
       ('附录三 保存期限', '手写文档服务：任务元数据与渲染成品在结束后 30 分钟自动删除'),
@@ -212,7 +245,8 @@ void main() {
       ('附录五 原生鸿蒙版的不同之处', '漫画续读卡片：开启后在本机桌面展示最近阅读书名、进度与封面'),
       ('附录五 原生鸿蒙版的不同之处', '追番桌面卡片：可在本机桌面展示最近续播的番名、集数、进度和本周播出安排'),
       ('附录五 原生鸿蒙版的不同之处', '网页解析使用无痕 ArkWeb'),
-      ('附录五 原生鸿蒙版的不同之处', '小艺'),
+      ('附录五 原生鸿蒙版的不同之处', '应用直接向小艺提供课名、时间和地点'),
+      ('附录五 原生鸿蒙版的不同之处', '接收时核对签名和接收人'),
     ]) {
       if (title != lastTitle) {
         await tester.scrollUntilVisible(find.text(title), 300, scrollable: scrollable);
@@ -516,33 +550,28 @@ void main() {
     });
   });
 
-  // 明文 HTTP 只对教务与中转放行（P2-10）：清单不再全局允许明文，网络安全配置由 android/app/build.gradle.kts 在构建时生成
-  // （教务地址写在脚本里，中转地址取构建参数 SUPERXD_RELAY）。CI 不打安卓包，这里只核对清单与脚本里的那几处；生成结果在本机构建时核过。
-  test('安卓只对教务与中转放行明文：清单引用生成的网络安全配置，脚本里的教务地址同内置学校配置', () {
+  // [人工决策-2026-12-24 17:20:00] 允许媒体和自建服务的 HTTP 地址；中转构建参数与签名约束仍生效。
+  test('安卓按构建生成网络安全配置，允许 HTTP 并保留正式包的中转地址检查', () {
     final manifest = File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
     expect(manifest, isNot(contains('usesCleartextTraffic')));
     expect(manifest, contains('android:networkSecurityConfig="@xml/network_security_config"'));
     final gradle = File('android/app/build.gradle.kts').readAsStringSync();
-    final edu = Uri.parse(builtinKingoSchool.origin);
-    expect(edu.scheme, 'http', reason: '教务改成 https 后把它从放行名单里拿掉');
-    expect(gradle, contains('val superxdEduHost = "${edu.host}"'));
-    expect(gradle, contains('<base-config cleartextTrafficPermitted="false" />'));
-    expect(gradle, contains('"SUPERXD_RELAY="'));
+    expect(gradle, contains('<base-config cleartextTrafficPermitted="true" />'));
     expect(gradle, contains('xml/network_security_config.xml'));
-    expect(gradle, contains('val superxdLoopbackHost = "127.0.0.1"'), reason: '系统播放器经电影院的本机代理取清单（只监听回环地址）');
-    expect(gradle, contains('listOfNotNull(superxdEduHost, superxdRelayHost, superxdLoopbackHost)'));
-    expect(gradle, contains('variant.buildType == "release"'), reason: '正式包禁止将公网明文 IP 写入网络安全配置');
+    expect(gradle, contains('"SUPERXD_RELAY="'));
+    expect(gradle, contains('variant.buildType == "release"'));
+    expect(gradle, contains('check(superxdRelayHost == null || superxdRelayHost in setOf("127.0.0.1", "localhost", "10.0.2.2"))'));
     expect(Directory('android/app/src/main/res/xml').listSync().map((file) => file.uri.pathSegments.last), isNot(contains('network_security_config.xml')), reason: '只用生成的那份');
   });
 
-  // iOS 的 ATS 只开本机网络（[人工决策] 在 ios/Runner/Info.plist）：系统播放器经电影院的本机代理取清单，iOS 17 起 ATS 默认拦直连 IP 地址。
-  test('iOS 只给本机网络开 ATS 例外：有 NSAllowsLocalNetworking，没有全局或媒体的任意加载', () {
+  test('iOS 只给本机网络和媒体开 ATS 例外，无全局或网页任意加载', () {
     final plist = File('ios/Runner/Info.plist').readAsStringSync();
     final ats = RegExp(r'<key>NSAppTransportSecurity</key>\s*<dict>(.*?)</dict>', dotAll: true).firstMatch(plist)?.group(1);
     expect(ats, isNotNull);
     expect(ats, matches(RegExp(r'<key>NSAllowsLocalNetworking</key>\s*<true/>')));
-    expect(RegExp('<key>').allMatches(ats!).length, 1, reason: '只此一项例外');
-    for (final key in ['NSAllowsArbitraryLoads', 'NSAllowsArbitraryLoadsForMedia', 'NSAllowsArbitraryLoadsInWebContent', 'NSExceptionDomains']) {
+    expect(ats, matches(RegExp(r'<key>NSAllowsArbitraryLoadsForMedia</key>\s*<true/>')));
+    expect(RegExp('<key>').allMatches(ats!).length, 2, reason: '只此两项例外');
+    for (final key in ['NSAllowsArbitraryLoads', 'NSAllowsArbitraryLoadsInWebContent', 'NSExceptionDomains']) {
       expect(plist, isNot(contains('<key>$key</key>')), reason: key);
     }
   });

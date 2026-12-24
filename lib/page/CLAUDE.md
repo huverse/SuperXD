@@ -25,7 +25,7 @@
   - friend_schedule_page.dart：好友课表与「共同空闲」（读本机同学期课表按日期对齐）；TA 的课表复用 schedule_week_grid.dart 的垂直周网格；没有同学期课表或缺开学日时如实说明；顶栏可导入到自己的课表。
   - schedule_merge_view.dart：逐项合并的列表行（MergeCheckRow、MergeChangedCourse、MergeWholeCourse），好友课表导入与教务课表合并共用。
   - schedule_import.dart：好友课表导入 importSharedSchedule：先读好本机课表再打开导入页（推入根导航器），顶部分段「逐项合并 / 整份替换」：逐项合并按 domain 的 planScheduleMerge 列出有改动的课（每处差异一行、原来的划掉，整门可半选）、TA有你没有的课、你有TA没有的课（勾上会删掉），默认只勾有同一个教学班的那几门课的改动；应用按钮原地转圈，与其余课重叠时先确认；都存成当前账号的新版本、可在历史版本恢复，开学日与作息不动，成功的提示条回到发起页显示；本机没有那个学期时说明原因、不联网（[人工决策] 在文件内）。会话卡片与好友课表页共用。
-  - share_target_sheet.dart：加密卡片随弹层作用域恢复或撤销。鸿蒙单选好友后可授权系统传送加密卡片。分享弹层 showShareSheet（有面对面时最上面一行「面对面发送」推入面对面页，私信没就绪时弹层照样打开、下面写原因与去处理的按钮；私信没就绪或没有好友时按状态弹确认框，按钮经组合根套的 ShareGuide 直达应用账号页（登录、改为联网）或消息页（开启、加好友、接管、重试），去不了的只提示）：多选好友后逐个发送，每行原地显示状态，失败的可重发；课表页、百宝箱结果页共用。
+  - share_target_sheet.dart 管分享给好友和面对面入口。私信未就绪时原地给下一步，发送按好友显示进度。鸿蒙单选好友后直接准备限时加密卡片，随弹层恢复或撤销，见 social_ui_test.dart。
   - social_dialogs.dart：错误码文案 socialErrorText、列表时间 socialShortTime、单行输入弹窗 showSocialTextInput。
 - 今天：
   - today_page.dart：今天页 TodayPage（顶栏高按两行日期在当前字号与字体下量，至少 56、切日不跳；顶栏两侧玻璃圆钮、日期居中：左边拉出侧栏（有侧栏时，三道横线同 Claude，theme 的 CampusMenuGlyph）、右边同步，[人工决策] 在 _layout 的顶栏行；顶栏除日期与星期外显示当前周次「第X周」，长按激活 today_compass.dart 的双半球光感玻璃罗盘，上半圆滑动旋转切周次、下半圆滑动旋转切「日程」卡片与 schedule_week_grid.dart 的垂直「周课表」，展示模式持久保存在 DisplaySettings.todayScheduleMode）：读当前学期的课表与作息按日或按周浏览；同步按钮走 chooseSyncSelection → CampusSync.run → showCampusSyncReport，没同步时正中给「同步课表」；课表页的「去同步」经 TodaySyncRequest 回到这里打开同步范围（组合根创建，[人工决策] 在类上）；含作息来源确认与缺开学日引导；同步中离开时结果暂存、回来再提示；切回本页、回到前台或前台的自动同步记下结果时重读本地，学期、课表版本、开学日与作息都没变时不刷新内容（不整页重排）。顶部「此刻」卡（_ClassNow）显示上课中或下一节，课上完或没课时大字写状态、下面一行预告下一节（以后没课的日子也预告，不放右侧大号时刻，免得像课程卡），没课只在这张卡里说；到点换状态平滑过渡、开课前 15 分钟强调倒计时、开课前与下课前 5 分钟内按秒倒数、剩余时长一律带单位（「1小时29分」「4分59秒」）、倒计时换数字时滚动、上课中此刻点定时漾开；此刻卡能收成一条（11-26 傍晚去掉把手：没有跳转的卡（上课中、下一节）点一下展开或收起，不再看详情；有跳转的卡（课上完与没课、有下一节）点一下照旧跳到那天；所有状态长按展开或收起（带系统长按反馈），卡片上的上下滑一律归页面切日（11-26 晚：同一屏不要两种上下滑）；跳转的卡读屏另有收起与展开两个动作；收起记在显示设置的 classNowCollapsed、重开还是条；收着时开课前 5 分钟自动展开一次；条里「课名 · 教室」放不下时滚动播放，11-27 用户选定，见 theme 的 campus_marquee.dart）（[人工决策] 都在 _ClassNow 上方）；看别的日子时底栏上方居中显示回「今天」胶囊（[人工决策] 见 _layout，显示时也是提示条的锚点）；上课中此刻点的漾开跟云雾同一节拍（[人工决策] 在 _TimeTrack）；单击有课卡弹只读详情（_openCourse）。
@@ -62,16 +62,16 @@
   - auto_sync_dialog.dart 点选即存开关、间隔、学年和内容，至少保留一项。上次自动时刻从记录读取，运行、失败和暂停如实显示。
   - campus_sync_dialogs.dart 的 showCampusSyncReport 列本轮变化与未处理项，可重登或重同步。限流时说明稍后再试，不给立即重试。chooseBellsSource 负责跨学期作息确认。
 - 账号与设置：
-  - login_page.dart 登录与切换账号共用。换学校或所选学校被删时清密码并取消记住，保留学号和同意。ADAPTER_CONSENT_REQUIRED 经授权后同组输入只重试一次，拒绝即停。学校选择见 school_pages.dart，决策见 _setSchool 和 _consent。
-  - 登录按钮常亮，缺项原地说明。下方同意行整句读屏、可点勾选，协议与政策整组换行。支持自动填充、验证码和记住账号确认，未登录仍可进百宝箱、游乐场、关于与法务。
-  - school_pages.dart 的 SchoolPickerPage 按目录间隔检查，按校名、简称、首字母或自填地址搜索。可用、需下载和暂不可用按首次出现分组且顺序稳定。显示来源、审核、维护者、大小与不可用原因，本机插件标未审核。下载、进度、取消都留在原行。
-  - 需要新版才支持的学校若已有待同意候选就直接展示说明。授权后才选中，拒绝留在本页。高对比度才画对勾。自填项删除先确认，在用时写阻止原因，适配已删仍允许移除学校。
+  - login_page.dart 登录与切换账号共用。自填学校可改址，换校或去向变化时清密码与记住状态，保留学号。插件准备好后核对账号代次和学校来源，只重试一次，见 _canRetry。
+  - 登录按钮常亮，缺项原地说明。协议只留查阅入口，记住账号默认关闭。支持自动填充、验证码，未登录仍可进百宝箱、游乐场、关于与法务。
+  - school_pages.dart 的 SchoolPickerPage 按目录间隔检查，按校名、简称、首字母或自填地址搜索。可用、需下载和暂不可用按首次出现分组且顺序稳定。显示来源、审核、维护者、大小与不可用原因，本机插件标明来源。下载、进度、取消都留在原行。
+  - 选择学校时按需安装并核对候选包，失败留在本页。高对比度才画对勾。自填项删除先确认，在用时写阻止原因，适配已删仍允许移除学校。
   - SchoolAddPage 显示账号交给谁、教务和插件固定地址。失效适配改回首项并提示，保留输入。校验错误就地完整显示，添加后直接选中。只通过 EduSchools 和 EduPlugins 操作，插件入口见 edu_plugins_page.dart。
   - account_dialogs.dart 的 handleLoginChallenge 串联验证码和强制改密。主动改密按能力开放，可刷新验证码，见 edu_password_ui_test.dart。LegacyImportGate 负责旧数据认领，askEduPassword 供记住账号和换适配核对密码。
-  - account_page.dart 的教务账号卡显示学校、学号和班级。关闭记住立即删凭据，重开先核对密码，有未同意插件先授权再核对。旧数据存在才显示导入。切换与退出经会话处理，应用账号只从「我的」进入。
+  - account_page.dart 的教务账号卡显示学校、学号和班级。关闭记住立即删凭据，重开先核对密码，待启用的插件先核对包摘要。旧数据存在才显示导入。切换与退出经会话处理，应用账号只从「我的」进入。
   - _adapterRows 区分内置和插件，注明账号当前版本、审核、不可用原因和下次同步待切版本，跨主版本须重登。切换同源适配重新核对教务密码。回滚确认区分继续用当前版、换到较新版和恢复旧版。
   - app_account_page.dart 处理独立应用账号，见 domain/app_account.dart。未登录或仅本机时仍可读已有信与奖品。凭据格式先在本机校验。登录、注册、找回和扫码分开。恢复码分组显示，经 sensitive_clipboard.dart 复制，点「我已保存」才关闭。
-  - 换恢复码、退出、注销、仅本机和删除游乐场与积分均先确认。仅本机保留登录、暂停管理。仅本机或未登录只删本机娱乐数据。已登录时按服务能力显示诊断包，退出、注销和删除各自独立。
+  - 换恢复码、退出、注销和删除游乐场与积分先确认。联网偏好直接切换，暂停范围见 localModeDenied。仅本机或未登录只删本机娱乐数据。已登录时按服务能力显示诊断包，退出、注销和删除各自独立。
   - app_account_join_page.dart 新机出示五分钟有效的二维码、六位核对码和倒计时，三秒询问一次。刷新或离开作废票据并恢复亮度。approveAppAccountJoin 批准前展示机型、属地、核对码与非本人勿确认，见函数上决定。
   - sensitive_clipboard.dart 经 SensitiveClipboard.kt 标记敏感并在一分钟后核对原内容再清，失焦等回来。iOS 见 AppDelegate.swift，只放本机并到期清除，实机待核。缺通道回退普通复制。决策见 domain/app_account.dart。
   - diagnostic_uploads_page.dart 打开才按应用账号联网列诊断包，展示编号、时间、大小和保留期。可复制编号，确认后连服务器包和记录一起删。见 domain/diagnostic_upload.dart。
@@ -79,8 +79,8 @@
   - 字体预览由 tool/font_previews.dart 预制。系统字体明确用平台默认族。衬线包见 domain/font_pack.dart，原地下载、取消与重试，成功才切换。缺包暂用 Maple，删使用中字体先确认并回退。设置即时生效，DisplaySettings 串行落盘。
   - 玻璃自动、完整、简化、关闭四档，限档时选完整解除限制。显示自检见 campus_glass_probe.dart，iOS 不显示选项。自定义壁纸只走系统选择器。
   - image_copy_pick.dart：通用取图 pickImageCopy 与多选 pickImagesCopy，返回副本路径与 discard；只删插件这次新留在缓存里的副本，鸿蒙也清理拍照取消时预建的文件。壁纸、相册识别二维码共用，并经组合根注入百宝箱。
-  - developer_page.dart：鸿蒙演示页的分享也随可见作用域切换。开发者选项 DeveloperPage（开关（关闭时装了本机教务插件就写明会停用；签名发布的不跟开发者模式）、日志卡下面的「教务插件」入口（组合根给了插件编排才有，从 edu_plugins_page.dart 的 EduPluginsScope 取；下面一行写本机插件个数）、日志导出与清除、上传诊断包（配了中转才有；每次先确认写明内容、去向与保留期，按钮上原地显示加密中与上传百分比，传完换成诊断编号、点了复制，记到了应用账号下时提示条写明，人工决策见 domain/diagnostic_upload.dart）、复制诊断摘要、连电脑的拉取命令 developerPullLogsCommand（安卓 `adb pull`，原生鸿蒙映射为 `hdc file recv`）、性能浮层、节日预览（播登记的每一次节日动画与两种红包揭晓，不改日期、不抽签）、运行环境、原生鸿蒙专属「鸿蒙底栏对比」（真机同屏 A/B 对照原生 `HdsTabs` 与自绘 `DragNavigationBar`）；关闭开发者模式删开发者模式日志）、日志查看 DeveloperLogPage（全部或错误、错误按种类合并写出现几次、搜索、点开看全文与复制）与悬浮开发者工具 DeveloperOverlay（开发者模式下浮在所有页面上、可拖动贴边，点开可标记当前页面与一句说明、查看日志、导出、进开发者选项；自带一层 Overlay，开关时不改页面的父级结构，按钮用轻量高透实色圆钮避免顶层无分组模糊拖慢全应用光栅，性能浮层也画在这层里、不用 MaterialApp 的开关（那个会给整页加一层 Stack、换父级重建），[人工决策] 在类上）。
-  - edu_plugins_page.dart：鸿蒙只分享固定的公开适配教程链接。鸿蒙导入后只清理选择器副本。教务插件（[人工决策] 在文件头：17:58:14 是 P3 的开发者页，22:47:01 是 P4 合成一页与三处入口，12-04 15:27:04 是 P5 的投稿入口）：作用域 EduPluginsScope（组合根套在导航器外面）；入口显隐 eduPluginsVisible（装着签名插件、目录里有插件或开着开发者模式，选择学校页与教务账号页用）；授权说明 showEduPluginConsent（底部弹层：插件名、版本、维护者与审核（本机插件写维护者与「本机安装，未审核」），一句学号和密码会交给插件，能连的地址原样写协议与路径（$school 写所选学校的教务地址并列它的地址）、能读的 cookie，新版本多出来的标「新增」；按这次给人看的 digest 同意，权限变多的新版本同意时由编排重新下载、核对后换上，已装的版本没同意过时按第一次用写、不标新增（外部审查 2.3），这时按钮的位置原地显示进度与取消、不让关弹层（取消不弹窗、留在说明里，旧版照用）；插件中心点的更新另写不同意就继续用旧版）；列表页 EduPluginsPage（打开时让目录按一小时间隔检查；「已安装」「可下载」两组（只有一组时不写组名），这一页开着时每个插件留在第一次出现的组；已装的写教务系统与版本、维护者与审核（本机的写「本机安装，未审核」）、下架或要新版应用写原因，有新版本写「待同意」或「待更新」，「更新」放在文字下面（updateEduPlugin：待同意的先看授权说明；待更新的先下载，权限变多再问，后台已下好多要权限的候选时直接问（eduCandidate：只认多要了权限的候选，主版本更新没多要的照常下载换上），换上主版本不同的提示要重新登录）；可下载的写大小（不满 1MB 按 KB，eduSize）与维护者，点了在那一行原地下载（进度、取消），装好先弹授权说明；最下面一行小字写目录检查时刻，没查成写一句（原因只在开发者模式下写）；本机插件、列表末尾一行「写一个插件」（外链样式同关于页「源代码」，打开适配仓库的教程 eduPluginTutorialUrl，打不开写出地址）、页底「从文件安装」（文件图标 CampusIcons.installFile；先说明本机插件未审核、登录时能拿到学号和密码，再经系统选文件（file_selector，不按类型过滤，超过插件包上限的不读），装好直接进详情，失败原样写编排给的原因）只在开发者模式下）；详情页 EduPluginDetailPage（有新版本时一张卡写多要了什么或要重新登录、给「查看并更新」或「更新」，下载中原地显示进度；权限：能连的地址原样写出协议、端口与来源里的路径，路径前缀写「这个地址下的全部路径」或「只限…开头的路径」，与能读的 cookie；信息（来源、维护者、上一版本等）；有上一版时「回滚到 x.y.z」（rollbackEduPlugin，先确认，教务账号页共用；上一版比现在的新时写「换成 x」，eduRollbackLabel，12-04 [人工决策] 在函数上）；开发者模式下「自检」原地转圈，通过只写插件本身检查通过、没有联网，与运行日志；最底下单独一组红字删除、带图标，先确认、还有账号在用时原样写原因）；运行日志页 EduPluginLogsPage（最新在上，只在内存里）。只经 application 的 EduPlugins 与它的签名分发 EduDistribution。学校列表里插件学校的「本机插件，未审核」一行、原地下载进度 EduDownloadProgress、只读提醒 EduAttention 与组名 EduGroupTitle 也从这里取。
+  - developer_page.dart：鸿蒙演示页的分享也随可见作用域切换。开发者选项 DeveloperPage（开关（关闭时确认删除开发者日志，保留错误记录）、日志卡下面的「教务插件」入口（组合根给了插件编排才有，从 edu_plugins_page.dart 的 EduPluginsScope 取；下面一行写本机插件个数）、日志导出与清除、上传诊断包（配了中转才有；每次先确认写明内容、去向与保留期，按钮上原地显示加密中与上传百分比，传完换成诊断编号、点了复制，记到了应用账号下时提示条写明，人工决策见 domain/diagnostic_upload.dart）、复制诊断摘要、连电脑的拉取命令 developerPullLogsCommand（安卓 `adb pull`，原生鸿蒙映射为 `hdc file recv`）、性能浮层、节日预览（播登记的每一次节日动画与两种红包揭晓，不改日期、不抽签）、运行环境、原生鸿蒙专属「鸿蒙底栏对比」（真机同屏 A/B 对照原生 `HdsTabs` 与自绘 `DragNavigationBar`）；关闭开发者模式删开发者模式日志）、日志查看 DeveloperLogPage（全部或错误、错误按种类合并写出现几次、搜索、点开看全文与复制）与悬浮开发者工具 DeveloperOverlay（开发者模式下浮在所有页面上、可拖动贴边，点开可标记当前页面与一句说明、查看日志、导出、进开发者选项；自带一层 Overlay，开关时不改页面的父级结构，按钮用轻量高透实色圆钮避免顶层无分组模糊拖慢全应用光栅，性能浮层也画在这层里、不用 MaterialApp 的开关（那个会给整页加一层 Stack、换父级重建），[人工决策] 在类上）。
+  - edu_plugins_page.dart 通过 EduPluginsScope 提供目录和本机安装入口。按包摘要启用，详情保留来源、权限和回滚，删除需确认。投稿教程、自检和内存日志只在开发者模式显示。鸿蒙导入只清理选择器副本。
   - developer_notes_page.dart：开发者的话（人工决策见 domain/developer_note.dart）：列表页 DeveloperNotesPage（从新到旧、没读的标小圆点、下拉刷新、没有信时写「还没有内容」；标题均衡折行）、读信页（标题、正文原样显示可复制、落款写日期）与弹出的信 showDeveloperNoteLetter（玻璃弹窗里读全文，还有别的没读时多一个「查看全部」）；点开一封即记成读过。什么时候弹由组合根按打扰时机决定（application/app_moments.dart）。信的附件按类型取 NoteAttachmentScope 里组合根登记的渲染（app_shell.dart 登记 reward），没登记或返回空的不显示。
   - festival/reward_attachment.dart 按活动和应用账号检查资格。未登录引导登录，没资格不显示，领取原地等待，领过再问服务器。活动结束、未抽中、批次用尽与天数不足区分说明。
   - festival/festival_stage.dart 的 showFestivalCelebration 走独立浮层，不改下层转场和弹窗深度。点击或返回淡出，减少动画时用静态问候。festivalSystemOverlay 保持浅图标和透明导航栏。见 domain/festival.dart。
@@ -89,7 +89,7 @@
   - festival/reward_kit.dart 提供 RewardTheme、RewardPalette、RewardSurface、RewardLook 与 RewardScene。按 CampusTone 取色。shaders/reward_aurora.frag 由 RewardShaders 缓存，未就绪走退路。RewardSprites 在 CPU 生成像素再上传，未加载不画粒子。
   - festival/reward_card.dart 的 RewardContainer 允许外圈流光溢出，内容卡高至少为宽的 1.3 倍。口令置半透明白框，二维码白底，节日名有宋体包时才用宋体。
   - festival/reward_glow.dart 以种子和相邻色相产生默认流光。festival/reward_stardust.dart 画星尘盘、发光核心和蓄力收放，粒子用 drawRawAtlas 批绘。
-  - about_page.dart 以原创图标 assets/app_icon.webp 和随主题变色的应用名展示品牌，汇总版本、更新、法务、开屏画作、开源许可、源码和反馈。连点版本七次开开发者模式。按注入能力显示入口，新版安装 14 天内未反馈才给新版本反馈，见 app_feedback_dialog.dart。
+  - about_page.dart 以原创图标 assets/app_icon.webp 和随主题变色的应用名展示品牌，汇总版本、更新、法务、开屏画作、开源许可、源码和反馈。连点版本七次直接开开发者模式。按注入能力显示入口，新版安装 14 天内未反馈才给新版本反馈，见 app_feedback_dialog.dart。
   - painting_splash.dart 的 PaintingSplash 贴底铺画，只缩小取样区域推近，顶边渐隐至天空。只显示应用签名，按明暗选择墨色。paintingSplashImage 按实际像素解码，系统启动颜色与遮罩见 MainActivity.kt、styles.xml 和 painting_ui_test.dart。
   - dynamic_splash.dart 的 DynamicSplash 与 DynamicSplashReplayRoute 按模式分发限时动态开屏，视频模式保留极夜羽化、落雪与签名回退，着色器模式转交 RomanChristmasSplash。
   - roman_christmas_splash.dart 的 RomanChristmasSplash 实时绘制「初光」限时开屏，曲线集中在 RomanSplashScore，构图在 RomanSplashLayout，着色器不可用或减少动画时画静态版。SplashSkipPill 与视频开屏共用。
@@ -98,7 +98,7 @@
   - paintings_page.dart 按用户顺序展示，允许勾选和拖动即存，至少一幅参与开屏。保存进度和成功原位呈现，点图放大全屏、双指缩放、点按或返回缩回。限时卡片与排序页从 LimitedSplash 取天数，重温与冷启动开关只在档期内出现，见 domain/painting.dart 和 domain/limited_splash.dart。
   - app_update_dialog.dart 的可选更新能稍后或跳过，用户点更新才下载，核验、授权与安装原地切换。强制更新不可关闭。
   - legal_page.dart 对应 /legal/service 与 /legal/privacy。正文用 CampusProse，鸿蒙进场分段绘制，更新日期数字和单位不拆。隐私政策按功能写接收方、存储和删除。学习通看第七节，普通影院看第九节，动漫模式看第十节（四）。附录依次列第三方、权限、期限、iOS 和鸿蒙差异。服务端共性只在首节写，期限与上限只在附录三写。
-  - 改处理方式、SDK、权限或上限时同步正文、附录和 legalUpdated。实质变化递增 legalRevision 并更新 legalChanges。首次由 askLegalConsent 征同意，拒绝二次确认后退出。更新用 showLegalUpdateNotice，点「知道了」才算已读。鸿蒙首次附迁移说明。决策见文件头及函数，守护见 legal_page_test.dart。
+  - 改处理方式、SDK、权限或上限时同步正文、附录和 legalUpdated。首次由 askLegalConsent 征同意，拒绝或返回直接请求退出，鸿蒙附迁移说明。已有同意记录时静默推进已读修订号，原版同意记录保留。见 legal_page_test.dart 和 account_lifecycle_test.dart。
   - app_feedback_dialog.dart 要求明确选择好用与否，附言可选且最多 200 字。原地等待，成功回关于页提示，失败写原因。见 domain/app_health.dart。
   - licenses_page.dart：全部依赖许可 CampusLicensesPage 与应用署名 GalaxyousAttribution。
   - third_party_page.dart 按段懒载 assets/third_party_notices.txt。鸿蒙进场分片绘制仍允许整段选择，见 about_page_test.dart。
@@ -109,7 +109,7 @@
 - 异步结果写界面前先检查 mounted，涉及账号的再检查 isAccountCurrent；遇到 SESSION_EXPIRED 交给 onSessionExpired。
 - 分支页用 TickerMode 判断是否可见；今天分支重新可见时只刷新本地数据、不联网，并展示暂存的同步报告。
 - 页面通常只读本地，联网由用户发起。成绩页只同步成绩，刷新学期需点击。自动更新与已启用的自动同步由组合根或后台任务触发。私信由 SocialService 前台长轮询收取，refresh 同步通知，禁止在构建期间调用。
-- 好友分享的课表可查看、对比，写进自己的课表只经 schedule_import.dart（用户确认后存成新版本）；视频交给百宝箱重新解析，首次使用来源仍由本人同意。
+- 好友分享的课表可查看、对比，写进自己的课表只经 schedule_import.dart（用户确认后存成新版本）；视频交给百宝箱按本机来源设置重新解析。
 - 今天页只读课表，编辑入口只在课表页；课表页的有课卡与空档只在长按时展开，今天页单击有课卡看详情。
 - 弹窗统一走 showCampusDialog 系列：确认用 showCampusConfirm，提示用 showCampusNotice，耗时操作用 showCampusWaiting。setState 回调不得返回 Future。
 - 切日、底栏拖动等手势：拖动中只预览不提交，正常松手和系统取消分别处理；方向或手势类改动先对照 today_page.dart、today_day_navigation.dart 的人工决策，以及记忆里被否决的视觉方案。
@@ -125,12 +125,12 @@
 - 今天与课表：side_drawer_test.dart（今天页顶栏与三道横线、按钮与右滑拉出、点压暗处与返回关上、常用默认与编辑（勾上取消时滑到新位置、空了的分组标题淡出）、最近、下拉进搜索与搜索结果、按返回退出搜索后圈从头算、签名跟着滚动换成 Newsreader、从侧栏打开页面后合上、入口目录的显隐、常用与最近的规则与本机记录）、today_navigation_test.dart、today_date_transition_test.dart、schedule_experience_test.dart、schedule_editor_ui_test.dart、schedule_calendar_test.dart、course_clock_performance_test.dart、calendar_export_test.dart。
 - grades_ui_test.dart、sync_ui_test.dart、sync_merge_test.dart、academic_test.dart 检查成绩、同步与冲突、自动设置、待处理和撤回。
 - navigation_drag_test.dart、shell_layout_test.dart 验证分支、底栏和平台切换。form_spacing_test.dart 使用 form_layout_support.dart。排版、文案和字号改动跑 text_layout_test.dart，text_fit_support.dart 扫描 360dp 大字号、宋体粗体和 411dp 标准下的裁切及孤字。
-- login_page_test.dart 查学校选择器按压与描边圆角一致。school_pages_test.dart 查选校、换校清密、自填校验和在用不可删。edu_password_ui_test.dart 查改密和验证码。
+- login_page_test.dart 查学校选择器按压与描边圆角一致。school_pages_test.dart 查选校、换校或改址清密、自填校验和在用不可删。edu_password_ui_test.dart 查改密和验证码。
 - appearance_settings_test.dart、wallpaper_test.dart、legal_page_test.dart、about_page_test.dart、app_update_ui_test.dart 查外观、协议、许可与更新。painting_ui_test.dart 查透明启动窗、预挂、首帧溶解和顺序调整。dynamic_splash_test.dart 用合成档期查开关、重温、退场与静态回退。
 - app_account_test.dart 查注册、恢复码、扫码批准、诊断包、联网偏好与删除边界。account_lifecycle_test.dart 查账号入口、切换、节日、新信和游乐场门禁。
 - festival_test.dart 和 reward_sprites_test.dart 查舞台、红包、信件附件、按钮和贴图。领奖时仅显示一个进度图标。nearby_ui_test.dart 查面对面状态与分享，已发送的好友行没有重复发送动作。
 - social_ui_test.dart、share_card_test.dart 和 schedule_merge_test.dart 查接管、换设备、分享引导、卡片、好友课表合并及替换。
-- developer_mode_test.dart 查诊断包授权、状态与编号。edu_distribution_ui_test.dart 查目录分组、下载取消、授权重试、候选版本、切换和回滚。edu_plugins_ui_test.dart 查本机导入、权限与目的地、文件上限、删除、自检与运行日志。
+- developer_mode_test.dart 查诊断包授权、状态与编号。edu_distribution_ui_test.dart 查目录分组、下载取消、按摘要启用、候选版本、切换和回滚。edu_plugins_ui_test.dart 查本机导入、权限与目的地、文件上限、删除、自检与运行日志。
 - qr_scan_test.dart 查权限、模式、去重、超时提示、手势、测光与生命周期。qr_tracking_test.dart 查选码、限幅、坐标和手动接管。qr_decode_test.dart 查真实模型、候选、限频和关闭，使用 qr_distant_blurred.png、qr_small_candidate.png、qr_tiny_candidate.png、qr_tight_edge.png 合成样本。
 - qr_exposure_test.dart 查偏心过曝、明暗区分和收敛。AmbientLight.kt 与夜间真实效果只认设备测试，tool/qr_night_sim.py 供离线比较。
 - 页面测试的合成数据网关是 fixture_campus_gateway.dart（读 assets/fixtures）。

@@ -196,22 +196,13 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
     return uri;
   }
 
-  Future<void> _toggle(bool value, {required bool lan}) async {
+  // [人工决策-2026-12-24 17:20:00] 风险随开关显示，保存配置时才应用，地址变化即撤回授权。
+  void _toggle(bool value, {required bool lan}) {
     if (!_idle) return;
     final origin = _endpoint?.origin;
-    if (value) {
-      if (origin == null) {
-        showCampusToast(context, '请先填写完整的 WebDAV 地址');
-        return;
-      }
-      final ok = await showCampusConfirm(
-        context,
-        title: lan ? '允许访问局域网？' : '兼容弱 ETag？',
-        // 长文案：局域网授权绑定地址，需明确告知明文风险。
-        message: lan ? '仅授权 $origin。若使用 HTTP，账号和密码会明文传输，请只连接可信服务器。' : '将额外核对密文，但同时写入仍可能覆盖其他设备的快照。',
-        action: lan ? '允许' : '开启兼容',
-      );
-      if (!mounted || !ok || origin != _endpoint?.origin) return;
+    if (value && origin == null) {
+      showCampusToast(context, '请先填写完整的 WebDAV 地址');
+      return;
     }
     setState(() {
       if (lan) {
@@ -289,18 +280,12 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
       code = await askAnimeWebDavCode(context, widget.service);
     }
     if (!mounted || code == null || ModalRoute.isCurrentOf(context) != true) return null;
-    if (generate) setState(() => _prompting = true);
-    if (fingerprint.isNotEmpty) {
-      final replace = await showCampusConfirm(
-        context,
-        title: '替换当前密钥？',
-        message: '没有原恢复码，将无法再打开旧密钥加密的快照。',
-        action: '确认替换',
-        destructive: true,
-      );
-      if (!mounted || !replace) return null;
+    if (generate) {
+      setState(() => _prompting = true);
+      if (await showAnimeWebDavCode(context, widget.service, code, replacing: fingerprint.isNotEmpty) != true) {
+        return null;
+      }
     }
-    if (generate && await showAnimeWebDavCode(context, widget.service, code) != true) return null;
     if (!mounted || ModalRoute.isCurrentOf(context) != true) return null;
     setState(() => _prompting = false);
     await _port!.importWebDavCode(code, expectedFingerprint: fingerprint);
@@ -349,25 +334,13 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
   }
 
   Future<String?> _checkRemote() async {
+    // [人工决策-2026-12-24 17:20:00] 检查结果原位显示，不弹确认，也不自动补写。
     // PROPFIND 只能核对目录是否可达，绝不能借 syncWebDav 探测，它可能发出 PUT。
     final port = _port;
     if (port case final AnimeBackupPort backup) await backup.testWebDavConnection();
     if (!mounted || ModalRoute.isCurrentOf(context) != true) return null;
-    setState(() => _prompting = true);
-    final checked = await showCampusConfirm(
-      context,
-      title: '检查远端',
-      // 长文案：只读目录探测不能核实快照写入，列出人工核对的文件。
-      message:
-          '${port is AnimeBackupPort ? '远端目录可访问，' : ''}没能确认是否写入。'
-          '请在服务器核对 SuperXD/anime/snapshot.sxdw 的修改时间和大小。',
-      action: '已核对',
-      cancel: '稍后检查',
-    );
-    if (mounted && checked) {
-      _writeUnknown = false;
-      _status = '上次写入结果未知';
-    }
+    _writeUnknown = false;
+    _status = '${port is AnimeBackupPort ? '远端目录可访问，' : ''}写入结果仍未知。请核对服务器上的 snapshot.sxdw。';
     return null;
   }
 
@@ -512,6 +485,7 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
                   contentPadding: EdgeInsets.zero,
                   leading: const CampusIcon(CampusIcons.web),
                   title: const BalancedText('允许局域网'),
+                  subtitle: _lanOrigin == null ? null : BalancedText('仅授权 $_lanOrigin，HTTP 会明文传输账号和密码。'),
                   value: _lanOrigin != null,
                   onChanged: (value) => _toggle(value, lan: true),
                 ),
@@ -519,6 +493,7 @@ class _AnimeWebDavPanelState extends State<AnimeWebDavPanel> {
                   contentPadding: EdgeInsets.zero,
                   leading: const CampusIcon(CampusIcons.shieldAlert),
                   title: const BalancedText('兼容弱 ETag'),
+                  subtitle: _weakEtag ? const BalancedText('同时写入可能覆盖其他设备的快照。') : null,
                   value: _weakEtag,
                   onChanged: (value) => _toggle(value, lan: false),
                 ),

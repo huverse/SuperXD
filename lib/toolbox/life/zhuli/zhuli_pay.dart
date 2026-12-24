@@ -9,6 +9,7 @@ import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/life_money.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_coupons_page.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_models.dart';
@@ -120,7 +121,7 @@ class _ZhuliCheckoutState extends State<ZhuliCheckout> with WidgetsBindingObserv
     if (!mounted || !_canStart || !widget.enabled || widget.cents != cents || ModalRoute.of(context)?.isCurrent == false) return;
     if (widget.tryLock?.call(cents) == false) return;
     final service = widget.service, phone = widget.phone, goodsId = widget.goodsId;
-    final payment = service.createPayment(phone, goodsId, cents);
+    final payment = service.createPayment(phone, goodsId, cents, retry: _step == _Step.failed);
     if (payment == null) return setState(_restore);
     final receipt = payment.receipt;
     _receipt = receipt;
@@ -171,7 +172,7 @@ class _ZhuliCheckoutState extends State<ZhuliCheckout> with WidgetsBindingObserv
     widget.onUnlock?.call();
   }
 
-  Future<void> _check() async {
+  Future<void> _check({bool manual = false}) async {
     final receipt = _receipt;
     final orderId = receipt?.orderId;
     if (receipt == null || orderId == null || (_step != _Step.paying && _step != _Step.unknown)) return;
@@ -188,8 +189,14 @@ class _ZhuliCheckoutState extends State<ZhuliCheckout> with WidgetsBindingObserv
       final ZhuliPayment result;
       var failure = '已关闭';
       try {
+        // [人工决策-2026-12-24 17:20:00] 主动核对只放行第一次查单，轮询、回到前台与 SDK 回调仍遵守冷却。
+        Future<T> read<T>(Future<T> Function(ZhuliSession) action) {
+          Future<T> run() => service.run(phone, action);
+          return manual && attempt == 1 ? LifeHttpBrake.manualRetry(run) : run();
+        }
+
         if (goodsId == null) {
-          final order = await service.run(phone, (session) => service.client.rechargeOrder(session, orderId));
+          final order = await read((session) => service.client.rechargeOrder(session, orderId));
           if (order.value != receipt.cents) {
             campusLog('[Zhuli] action=pay_check errorType=amount_mismatch');
             break;
@@ -197,7 +204,7 @@ class _ZhuliCheckoutState extends State<ZhuliCheckout> with WidgetsBindingObserv
           result = order.payment;
           failure = zhuliRechargeStatus(order.status);
         } else {
-          result = await service.run(phone, (session) => service.client.couponPayment(session, orderId));
+          result = await read((session) => service.client.couponPayment(session, orderId));
         }
       } catch (error, stack) {
         campusLog('[Zhuli] action=pay_check attempt=$attempt errorType=${error.runtimeType}\n$stack');
@@ -247,7 +254,7 @@ class _ZhuliCheckoutState extends State<ZhuliCheckout> with WidgetsBindingObserv
         _Step.paying => [
           Text('在支付宝里付款，付完回到这里', style: secondary),
           const SizedBox(height: CampusGap.medium),
-          FilledButton.icon(onPressed: () => unawaited(_check()), icon: const CampusIcon(CampusIcons.check), label: const Text('我已付款，查结果')),
+          FilledButton.icon(onPressed: () => unawaited(_check(manual: true)), icon: const CampusIcon(CampusIcons.check), label: const Text('我已付款，查结果')),
         ],
         _Step.checking => [
           FilledButton(onPressed: null, child: CampusBusyContent(busy: true, label: '确认中', busyLabel: '确认中', icon: const CampusIcon(CampusIcons.check))),
@@ -269,7 +276,7 @@ class _ZhuliCheckoutState extends State<ZhuliCheckout> with WidgetsBindingObserv
         _Step.unknown => [
           Text(widget.pendingHint, style: secondary),
           const SizedBox(height: CampusGap.medium),
-          FilledButton.icon(onPressed: () => unawaited(_check()), icon: const CampusIcon(CampusIcons.sync), label: const Text('再查一次')),
+          FilledButton.icon(onPressed: () => unawaited(_check(manual: true)), icon: const CampusIcon(CampusIcons.sync), label: const Text('再查一次')),
         ],
       },
     );

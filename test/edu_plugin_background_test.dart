@@ -19,7 +19,7 @@ void main() {
   });
   test('后台入口加载本机插件及自填学校，按绑定恢复并执行 JS', () async {
     final dir = await Directory.systemTemp.createTemp('edu-plugin-background-');
-    final developer = DeveloperSettings.memory(enabled: true);
+    final developer = DeveloperSettings.memory();
     final store = await AccountStore.open(directory: '${dir.path}/db');
     final schools = await openEduSchools(
       dir,
@@ -57,8 +57,6 @@ void main() {
       );
       await accounts.close();
       schools.dispose();
-      await File('${dir.path}/developer.json')
-          .writeAsString(jsonEncode({'enabled': true}));
       await File('${dir.path}/legal_notice.json')
           .writeAsString(jsonEncode({'agreedRevision': 19}));
       var opened = false, executed = false;

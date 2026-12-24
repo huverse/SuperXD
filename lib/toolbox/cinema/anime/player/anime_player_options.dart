@@ -14,6 +14,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart' show AnimeContent, AnimeWidth;
 import 'package:superxd/toolbox/cinema/anime/player/anime_ohos_media_engine.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart' show AnimePlayerRequest;
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_controls.dart' show AnimePlayerGestures;
 import 'package:superxd/toolbox/cinema/anime/player/anime_shader_assets.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
@@ -27,7 +28,26 @@ final class AnimePlayerDiagnostics {
   final List<(String, String)> _rows;
   final int? _sourceNumber;
 
-  factory AnimePlayerDiagnostics.capture(CinemaEngine player, {int? sourceNumber, bool? hardwareDecoding}) {
+  // [人工决策-2026-12-24 17:20:00] 仅显示网关观测到的阶段、主机和 HTTP 状态，不从原始错误中取地址。
+  static List<(String, String)> _upstream(AnimePlayerRequest? request) {
+    if (request == null) return const [];
+    final (:stage, :host, :status) = request;
+    return [
+      if (const {'清单', '视频流', '分片', '密钥'}.contains(stage)) ('阶段', stage),
+      if (RegExp(r'^[a-zA-Z0-9.:-]{1,253}$').hasMatch(host)) ('主机', host),
+      if (status == null) ('HTTP', '未收到响应') else if (status >= 100 && status <= 599) ('HTTP', status.toString()),
+    ];
+  }
+
+  static String failure(AnimePlayerRequest? request) =>
+      ['这条线路打不开', for (final (label, value) in _upstream(request)) label == 'HTTP' ? 'HTTP $value' : value].join(' · ');
+
+  factory AnimePlayerDiagnostics.capture(
+    CinemaEngine player, {
+    int? sourceNumber,
+    bool? hardwareDecoding,
+    AnimePlayerRequest? request,
+  }) {
     final state = player.state;
     final buffered = state.buffer - state.position;
     final rate = player.inputRate;
@@ -39,6 +59,7 @@ final class AnimePlayerDiagnostics {
       if (state.buffer > Duration.zero)
         ('缓冲', '${(buffered.isNegative ? 0.0 : buffered.inMilliseconds / 1000).toStringAsFixed(1)} 秒'),
       if (rate != null && rate >= 0) ('下载速率', '${(rate / 1024).toStringAsFixed(1)} KiB/s'),
+      ..._upstream(request),
     ], sourceNumber);
   }
 
@@ -70,6 +91,7 @@ Future<void> showAnimePlayerOptions(
   VoidCallback? onSleepAtEnd,
   bool sleepAtEnd = false,
   int? sourceNumber,
+  AnimePlayerRequest? Function()? lastRequest,
   VoidCallback? onSyncplay,
   VoidCallback? onOpEd,
   VoidCallback? onReload,
@@ -99,6 +121,7 @@ Future<void> showAnimePlayerOptions(
         onSleepAtEnd: onSleepAtEnd == null ? null : () => Navigator.pop(sheet, onSleepAtEnd),
         sleepAtEnd: sleepAtEnd,
         sourceNumber: sourceNumber,
+        lastRequest: lastRequest,
         onSyncplay: onSyncplay == null ? null : () => Navigator.pop(sheet, onSyncplay),
         onOpEd: onOpEd == null ? null : () => Navigator.pop(sheet, onOpEd),
         onReload: onReload == null ? null : () => Navigator.pop(sheet, onReload),
@@ -131,11 +154,14 @@ class AnimePlayerOptionsPanel extends StatefulWidget {
     this.onSleepAtEnd,
     this.sleepAtEnd = false,
     this.sourceNumber,
+    this.lastRequest,
     this.onSyncplay,
     this.onOpEd,
     this.onReload,
     this.autoNext,
     this.onAutoNext,
+    this.filterHlsAds,
+    this.onFilterHlsAds,
     this.fit,
     this.onFit,
     this.onRate,
@@ -156,6 +182,7 @@ class AnimePlayerOptionsPanel extends StatefulWidget {
   final ValueNotifier<AnimePlayerGestures>? gestures;
   final Future<void> Function(bool)? onRotationLock;
   final int? sourceNumber;
+  final AnimePlayerRequest? Function()? lastRequest;
   final AnimeShaderPreset preset;
   final ValueListenable<AnimeShaderPreset>? activePreset;
   final Future<bool> Function(AnimeShaderPreset) onPreset;
@@ -163,8 +190,8 @@ class AnimePlayerOptionsPanel extends StatefulWidget {
   final ValueChanged<Duration?> onSleep;
   final DateTime? sleepUntil;
   final VoidCallback? onSleepAtEnd, onSyncplay, onOpEd, onReload;
-  final bool? autoNext, mirrored;
-  final Future<bool> Function(bool)? onAutoNext;
+  final bool? autoNext, mirrored, filterHlsAds;
+  final Future<bool> Function(bool)? onAutoNext, onFilterHlsAds;
   final CinemaFit? fit;
   final ValueChanged<CinemaFit>? onFit;
   final Future<void> Function(double)? onRate;
@@ -176,12 +203,13 @@ class AnimePlayerOptionsPanel extends StatefulWidget {
   State<AnimePlayerOptionsPanel> createState() => _OptionsState();
 }
 
-enum _Action { preset, audio, video, capture, save, external, copy, autoNext, rate, rotation }
+enum _Action { preset, audio, video, capture, save, external, copy, autoNext, filterAds, rate, rotation }
 
 class _OptionsState extends State<AnimePlayerOptionsPanel> {
   CinemaEngine get _player => widget.player;
   late AnimeShaderPreset _preset = widget.preset;
   late bool? _autoNext = widget.autoNext, _mirrored = widget.mirrored;
+  late bool? _filterHlsAds = widget.filterHlsAds;
   late CinemaFit? _fit = widget.fit;
   bool? _hardwareDecoding;
   final _tracks = <_Action, List<CinemaTrack>?>{};
@@ -205,6 +233,7 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
   void didUpdateWidget(AnimePlayerOptionsPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.autoNext != widget.autoNext) _autoNext = widget.autoNext;
+    if (oldWidget.filterHlsAds != widget.filterHlsAds) _filterHlsAds = widget.filterHlsAds;
     if (oldWidget.mirrored != widget.mirrored) _mirrored = widget.mirrored;
     if (oldWidget.fit != widget.fit) _fit = widget.fit;
   }
@@ -407,6 +436,7 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
     final diagnostics = AnimePlayerDiagnostics.capture(
       _player,
       sourceNumber: widget.sourceNumber,
+      request: widget.lastRequest?.call(),
       hardwareDecoding: _hardwareDecoding,
     );
     return _section('视频信息', [
@@ -539,6 +569,17 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
               }),
             );
           }, busy: _busy == _Action.autoNext),
+        if (widget.onFilterHlsAds case final save? when _filterHlsAds != null)
+          _switch('过滤 HLS 插播广告', CampusIcons.filter, _filterHlsAds!, (next) {
+            unawaited(
+              _run(_Action.filterAds, () async {
+                final saved = await save(next);
+                if (!mounted) return;
+                if (saved) _filterHlsAds = next;
+                showCampusToast(context, saved ? '下次载入时生效' : '过滤设置未保存');
+              }),
+            );
+          }, busy: _busy == _Action.filterAds),
         if (widget.onOpEd != null || widget.onSyncplay != null)
           _section('播放', [
             if (widget.onOpEd case final edit?) _button('片头片尾', CampusIcons.skipIntro, edit),

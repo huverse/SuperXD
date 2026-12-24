@@ -235,15 +235,18 @@ void main() {
     expect(kept.deviceCodeBound, isTrue);
   });
 
-  test('代签码可以附带人脸照片，导入方记进本机', () async {
+  test('代签码可附带 15 张人脸照片，导入方按原顺序记进本机', () async {
     final first = controllerFor(store, vault, hub: hub());
     await first.signIn('13800138000', 'myPassword123');
-    final ticket = (await first.delegate.createTicket(faceObjectIds: ['face-a', 'face-b'])).ticket;
+    final faces = List.generate(15, (index) => 'face-$index');
+    final ticket = (await first.delegate.createTicket(faceObjectIds: faces)).ticket;
 
     final otherStore = await ChaoxingStore.open(path.join(directory.path, 'f.db'));
     final second = controllerFor(otherStore, MemoryChaoxingVault(), hub: hub());
     final imported = await second.importCredentialTicket(ticket);
-    expect((await second.faces.faceImages(imported)).map((image) => image.objectId), ['face-a', 'face-b']);
+    expect((await second.faces.faceImages(imported)).map((image) => image.objectId), faces);
+    second.dispose();
+    first.dispose();
     await otherStore.close();
   });
 

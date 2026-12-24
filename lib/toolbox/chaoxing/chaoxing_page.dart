@@ -11,7 +11,6 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_refresh.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
-import 'package:superxd/theme/campus_prose.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -70,16 +69,6 @@ Future<void> importChaoxingTicket(
   }
 }
 
-// 首次登录前的第三方说明；条款版本变了要重新征得同意（第 2 版加了设备信息上传与 OAID，第 3 版加了地图页「定位到我」按需申请定位权限，第 4 版改为打开位置签到就申请定位权限）。
-// [人工决策-2026-10-18 13:07:53] 第 5 版：推断正在上的课会读本应用课表，原来的「本功能与教务账号无关」不再严格成立，
-// 改写成只在本机读本应用课表比对课名与时间、不发给任何人、不读教务密码；升版本让已同意过的人重新确认（用户选定）。
-// [人工决策-2026-11-24 13:24:06] 第 6 版：用户要求面向用户的文字一起重写得简洁（见 lib/page/legal_page.dart 同一时刻那条），
-// 第 4 条改正为网页版高德与系统定位（11-10 起已是网页版，旧文还写高德 SDK 与高德定位，与隐私政策不符）；升版本让已同意过的人重新确认。
-// 同意记录按工具 id 存，清除数据时框架按同一个 id 撤掉。
-const chaoxingConsentService = ChaoxingService.serviceId;
-// [人工决策-2026-12-01 21:45:28] 用户同意同步设备信息与分享格式；说明新增按账号保存标识/机型、设备码冲突恢复和学习通新线路，再次同意后才联网。
-const chaoxingConsentVersion = 'chaoxing-sign-7';
-
 class ChaoxingPage extends StatefulWidget {
   const ChaoxingPage({super.key, required this.runtime});
   final ToolboxRuntime runtime;
@@ -112,6 +101,7 @@ class _ChaoxingPageState extends State<ChaoxingPage> {
       await widget.runtime.initialize();
       // 学习通的服务由本工具自己打开（框架只给目录与公共能力）。
       final service = await widget.runtime.service<ChaoxingService>(ChaoxingService.serviceId);
+      if (!mounted) return;
       _service = service;
       final controller = ChaoxingController(
         accounts: service.accounts,
@@ -119,21 +109,8 @@ class _ChaoxingPageState extends State<ChaoxingPage> {
         filePublisher: service.filePublisher,
         timetable: widget.runtime.campusTimetable,
       );
-      if (!mounted) {
-        controller.dispose();
-        return;
-      }
-      // 本机已有学习通账号、但还没同意过当前版本的说明（比如新加了设备信息上传）时，先重新征得同意再联网；
-      // 不同意就退出这个工具，已存的账号原样保留。
-      if ((await service.accounts.list()).isNotEmpty && !await _grantConsent(updated: true)) {
-        controller.dispose();
-        if (mounted) Navigator.of(context).maybePop();
-        return;
-      }
-      if (!mounted) {
-        controller.dispose();
-        return;
-      }
+      // [人工决策-2026-12-24 17:20:00] 学习通沿用应用启动时的协议与隐私同意，
+      // 恢复账号和登录都不再按工具说明版本重复询问。导入代签账号仍单独确认。
       setState(() => _controller = controller);
       await controller.initialize();
     } catch (failure, stack) {
@@ -142,42 +119,10 @@ class _ChaoxingPageState extends State<ChaoxingPage> {
     }
   }
 
-  Future<bool> _grantConsent({bool updated = false}) async {
-    final store = widget.runtime.store;
-    if (await store.consent(chaoxingConsentService, chaoxingConsentVersion)) return true;
-    if (!mounted) return false;
-    await waitForCampusRouteSettle(context);
-    if (!mounted) return false;
-    // [人工决策-2026-10-19 17:55:48] 说明的文字不变，按存在哪、发给谁、设备信息、地图与定位、读本应用课表拆成分点（用户选定）；
-    // 只改排版，同意版本不升，不用重新征得同意。11-24 第 6 版起文字照上面那条重写，分点不变。
-    final agreed = await showCampusDialog<bool>(
-      context: context,
-      builder: (context) => CampusGlassDialog(
-        title: Text(updated ? '学习通签到的说明更新了' : '登录学习通'),
-        content: const SingleChildScrollView(child: CampusProse(
-          // 长文案：学习通签到的同意说明。
-          '1. 学习通账号和密码存在本机的系统安全存储，用来登录超星学习通（chaoxing.com）并提交签到。\n'
-          '2. 签到时的位置、照片和账号信息发给学习通。\n'
-          '3. 登录时加密发送设备信息，读取 OAID 算设备码。每个账号保存设备标识和机型，代签码会带上；设备码冲突时换成固定随机码再试一次，可能被标为更换设备。请求发给学习通 chaoxing.com 和 data-xxt.aichaoxing.com。\n'
-          '4. 位置签到用网页版高德地图选点。打开位置签到时申请定位权限，由手机系统定位取当前位置作默认选点，不发给高德；不授权也能手动选。\n'
-          '5. 推断正在上的课时，在本机读本应用里当前教务账号的课表，不发给任何人，也不读教务密码。',
-          gap: 6,
-        )),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.pop(context, true), child: Text(updated ? '同意' : '同意并登录')),
-        ],
-      ),
-    ) == true;
-    if (!agreed || !mounted) return false;
-    await store.grantConsent(chaoxingConsentService, chaoxingConsentVersion);
-    return true;
-  }
-
-  // 返回登录失败的原因（交给表单原地显示）；登录成功或没同意说明时返回空。
+  // 登录失败时把原因交给表单原地显示。
   Future<String?> _signIn(String phoneNumber, String password) async {
     final controller = _controller;
-    if (controller == null || !await _grantConsent()) return null;
+    if (controller == null) return null;
     final message = await controller.signIn(phoneNumber, password);
     if (message == null && mounted) showCampusToast(context, '已登录');
     return message;

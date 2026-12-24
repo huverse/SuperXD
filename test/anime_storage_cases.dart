@@ -18,10 +18,10 @@ import 'package:superxd/local/cinema_mode_store.dart';
 final _date = DateTime.utc(2026, 12, 23);
 
 class _Network implements NetworkPolicy {
-  NetworkMode mode = NetworkMode.local;
+  final denied = <NetworkService>{};
 
   @override
-  bool allows(NetworkService service) => networkModeAllows(mode, service);
+  bool allows(NetworkService service) => !denied.contains(service) && networkModeAllows(NetworkMode.local, service);
 }
 
 AnimeWatchProgress _progress(String episode, int seconds, {String subject = 'a', bool completed = false}) =>
@@ -115,15 +115,21 @@ void animeStorageTests() {
           workspace.allowsRequest(service, Uri.parse(url), userInitiated: user);
       for (final service in [NetworkService.animeBrowse, NetworkService.animeDownload, NetworkService.animeDanmaku]) {
         expect(allowed(service), isTrue);
+        expect(allowed(service, user: false), isTrue);
+        network.denied.add(NetworkService.animeAuto);
         expect(allowed(service, user: false), isFalse);
+        expect(allowed(service), isTrue);
+        network.denied.clear();
         expect(allowed(service, url: 'http://example.org/'), isFalse);
         expect(allowed(service, url: 'https://192.168.0.1/'), isFalse);
         expect(allowed(service, url: 'https://[::1]/'), isFalse);
       }
       expect(allowed(NetworkService.cinema), isFalse);
+      network.denied.add(NetworkService.animeTracker);
       expect(allowed(NetworkService.animeTracker), isFalse);
-      network.mode = NetworkMode.online;
+      network.denied.clear();
       expect(allowed(NetworkService.animeTracker), isTrue);
+      expect(allowed(NetworkService.animeWebResolve), isTrue);
       expect(allowed(NetworkService.animeWebResolve, user: false), isFalse);
       expect(allowed(NetworkService.cinema), isFalse);
     });
@@ -220,6 +226,7 @@ void animeStorageTests() {
       expect(before.snapshot.preferences, isEmpty);
       await other.saveProgress(AnimeWatchProgress(
         subjectId: 'bgm:42', episodeId: 'ep:main:257', sourceId: 'existing',
+        sourceDigest: animeSourceRefDigest('original'), sourceRef: 'original',
         roadKey: 'road:2', episodeNumber: 257, updatedAt: _date,
       ));
       await expectLater(workspace.commitSyncState(before, before.snapshot, null), throwsStateError);
@@ -242,6 +249,7 @@ void animeStorageTests() {
       expect((await workspace.loadSubject('bgm:42'))?.bangumiId, 42);
       final previous = await workspace.loadProgress('bgm:42', 'ep:main:257');
       expect((previous?.sourceId, previous?.roadKey), ('existing', 'road:2'));
+      expect(previous?.sourceRef, 'original');
       expect((await workspace.loadProgress('bgm:42', 'ep:main:200'))?.episodeNumber, 200);
       expect(await workspace.listInstalledRules(), isEmpty);
       expect((await workspace.readSyncState()).snapshot.toJson(), backup.toJson());
@@ -507,7 +515,7 @@ void animeStorageTests() {
       const next = AnimeEpisode(
         subjectId: 'bgm:18', seasonId: 's2', episodeId: 'ep:main:2', episodeNumber: 2, titleCn: '下一集',
       );
-      final digest = 'sha256:${'a' * 64}';
+      final digest = animeSourceRefDigest('original');
       await workspace.saveProgress(AnimeWatchProgress(
         subjectId: next.subjectId,
         episodeId: 'ep:main:1',
@@ -515,6 +523,7 @@ void animeStorageTests() {
         completed: true,
         sourceId: 'sample',
         sourceDigest: digest,
+        sourceRef: 'original',
         roadKey: 'main',
         updatedAt: _date.add(const Duration(hours: 1)),
         nextEpisode: next,
@@ -525,6 +534,7 @@ void animeStorageTests() {
       final first = rows.first;
       expect((first.episodeId, first.episodeTitle, first.seasonId), ('ep:main:2', '下一集', 's2'));
       expect((first.sourceId, first.roadKey, first.sourceDigest), ('sample', 'main', digest));
+      expect(first.sourceRef, 'original');
       expect((first.positionMs, first.completed), (0, false));
       expect(await workspace.loadProgress(next.subjectId, next.episodeId), isNull);
       expect((await workspace.listContinueWatching(1)).single.episodeId, next.episodeId);

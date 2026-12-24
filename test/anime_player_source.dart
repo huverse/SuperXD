@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
+import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
@@ -31,6 +32,15 @@ class _ProbePort extends Fake implements AnimeSourcePort {
     calls.add(id);
     unawaited(cancel.then((_) => cancelled.add(id)));
     return response.future;
+  }
+}
+
+class _ChallengePort extends Fake implements AnimeSourcePort, AnimeSourceChallengePort {
+  final calls = <String>[];
+  @override
+  Future<bool> verifySource(String id, {required Future<void> cancel}) async {
+    calls.add(id);
+    return true;
   }
 }
 
@@ -86,7 +96,12 @@ Future<({_RouteWorkspace workspace, Future<_Choice?> result})> _open(
   tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
   final current = _source('甲源');
   final workspace = _RouteWorkspace()..rows.addAll(stats);
-  await tester.pumpWidget(const MaterialApp(home: Scaffold(body: Text('播放画面'))));
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: campusTheme(),
+      home: const Scaffold(body: Text('播放画面')),
+    ),
+  );
   final result = showAnimeSwitchSourceSheet(
     tester.element(find.text('播放画面')),
     sources: [current, ...alternatives],
@@ -117,6 +132,61 @@ void main() => registerSourceTests();
 
 void registerSourceTests() {
   group('动漫换源', () {
+    testWidgets('未拿到线路时只能由用户点开验证，成功后只重查该源', (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final current = _source('甲源');
+      final port = _ChallengePort();
+      final retries = <String>[];
+      var scans = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: Scaffold(
+            body: AnimePlayerSourcesPanel(
+              current: current,
+              episode: current.episodes.single,
+              sources: [current],
+              workspace: _RouteWorkspace(),
+              port: port,
+              loadSources: () {
+                scans++;
+                return Stream.value((
+                  name: '待验证',
+                  hit: const AnimeSourceHit(sourceId: 'verify', status: AnimeSourceStatus.needVerify),
+                  sources: const <AnimePlayerSource>[],
+                ));
+              },
+              retrySource: (id) {
+                retries.add(id);
+                return Stream.value(_batch([_source('乙源', id: id)]));
+              },
+              onSwitch: (_, {automatic = false}) async => false,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重新检测'));
+      await tester.pumpAndSettle();
+      expect(port.calls, isEmpty);
+      await tester.tap(find.text('去验证'));
+      await tester.pumpAndSettle();
+      expect(scans, 1);
+      expect(port.calls, ['verify']);
+      expect(retries, ['verify']);
+      expect(find.text('乙源'), findsOneWidget);
+      expect(find.text('去验证'), findsNothing);
+    });
+
+    testWidgets('需验证的测速结果仍可直接切换，不弹出额外确认', (tester) async {
+      final source = _source('乙源', health: AnimePlayerHealth.needVerify);
+      final sheet = await _open(tester, [source]);
+      await tester.tap(find.text('验证'));
+      await tester.pumpAndSettle();
+      expect(find.text('继续打开这个番源？'), findsNothing);
+      expect(await sheet.result, (source: source, automatic: false));
+    });
+
     testWidgets('只读已启用清单，检测结果反序到达仍按置顶排序，超时保留已找到线路', (tester) async {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       final current = _source('甲源');

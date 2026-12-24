@@ -205,6 +205,24 @@ class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine {
   }
 }
 
+class _HlsEngine extends FlowEngine {
+  _HlsEngine() : super(CinemaEngineKind.system);
+
+  @override
+  Future<void> open(
+    String uri,
+    Map<String, String> headers, {
+    Duration start = Duration.zero,
+    bool playlist = false,
+  }) async {
+    if (!playlist) {
+      super.fail();
+      throw const CinemaEngineException('无扩展名，无法识别清单');
+    }
+    await super.open(uri, headers, start: start, playlist: true);
+  }
+}
+
 class _Lease implements DisplayLease {
   int releases = 0;
   @override
@@ -505,7 +523,61 @@ void registerFlowTests() {
       await flow.close(tester);
     });
 
-    testWidgets('混合线路逐集连播，下一集需网页解析时只允许手选', (tester) async {
+    testWidgets('无后缀媒体实际为 HLS 时按清单重建同种内核，保留租约与起点且仅解析一次', (tester) async {
+      final flow = FlowFixture();
+      var resolved = 0, released = 0;
+      final local = Uri.parse('http://127.0.0.1:10240/token/lease/0.bin');
+      final source = AnimePlayerSource(
+        sourceId: 'source',
+        name: '甲源',
+        roadKey: 'a',
+        roadName: '主线路',
+        episodes: const [flowEpisode],
+        resolve: (episode, cancel) async {
+          resolved++;
+          return AnimePlayerMedia(
+            url: local,
+            detectedPlaylist: () => local.resolve('0.m3u8'),
+            release: () async => released++,
+          );
+        },
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: AnimePlayerPage(
+            args: AnimePlayerArgs.online(
+              subject: flowSubject,
+              episode: flowEpisode,
+              current: source,
+              sources: [source],
+              start: position,
+            ),
+            workspace: flow.workspace,
+            setAwake: flow.setAwake,
+            initialEngine: CinemaEngineKind.system,
+            createEngine: (kind) {
+              expect(kind, CinemaEngineKind.system);
+              final engine = _HlsEngine();
+              flow.engines.add(engine);
+              return engine;
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(flow.engines, hasLength(2));
+      expect(flow.engines.first.disposed, isTrue);
+      expect(flow.engine.playlist, isTrue);
+      expect(flow.engine.currentUri, local.resolve('0.m3u8').toString());
+      expect(flow.engine.start, position);
+      expect(resolved, 1);
+      expect(released, 0);
+      await flow.close(tester);
+      expect(released, 1);
+    });
+
+    testWidgets('混合线路连续两次交给自动解析，网页和脚本都能自动下一集', (tester) async {
       final flow = FlowFixture();
       final automatic = <String>[];
       const third = AnimeEpisode(subjectId: 'series', seasonId: 'season', episodeId: 'ep3', episodeNumber: 3);
@@ -515,7 +587,7 @@ void registerFlowTests() {
         roadName: '混合线路',
         roadKey: 'road-a',
         episodes: const [flowEpisode, _second, third],
-        canAutoPlay: (episode) => episode != third,
+        canAutoNext: true,
         resolveAuto: (episode, cancel) {
           automatic.add(episode.episodeId);
           return flow.args().current!.resolve(episode, cancel);
@@ -534,10 +606,9 @@ void registerFlowTests() {
       flow.engine.completed.add(true);
       await tester.pump();
       await tester.pump(const Duration(seconds: 10));
-      expect(flow.resolved, ['a/ep1', 'a/ep2']);
-      await _tap(tester, '下一集');
+      await tester.pumpAndSettle();
       expect(flow.resolved, ['a/ep1', 'a/ep2', 'a/ep3']);
-      expect(automatic, ['ep2']);
+      expect(automatic, ['ep2', 'ep3']);
       await flow.close(tester);
     });
 

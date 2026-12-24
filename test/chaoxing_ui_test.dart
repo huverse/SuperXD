@@ -36,6 +36,8 @@ import 'package:superxd/toolbox/chaoxing/chaoxing_models.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_pack_client.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_page.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_service.dart';
+import 'package:superxd/toolbox/chaoxing/chaoxing_sign_flow.dart';
+import 'package:superxd/toolbox/chaoxing/chaoxing_sign_sheet.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_store.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_vault.dart';
 import 'package:superxd/toolbox/toolbox_page.dart';
@@ -45,6 +47,15 @@ import 'package:superxd/toolbox/toolbox_runtime.dart';
 import 'chaoxing_fake_hub.dart';
 import 'chaoxing_fake_server.dart';
 import 'toolbox_test_support.dart';
+
+class _FaceTestController extends ChaoxingController {
+  _FaceTestController({required super.accounts});
+
+  late final _flow = ChaoxingSignFlow(super.signFlow.context, decodeClientId: decodeSyntheticClientId);
+
+  @override
+  ChaoxingSignFlow get signFlow => _flow;
+}
 
 class _PhotoAccount extends Fake implements ChaoxingAccountRecord {}
 
@@ -94,9 +105,11 @@ Future<void> login(WidgetTester tester) async {
   await tester.enterText(find.byType(TextField).at(1), 'myPassword123');
   await tester.pump();
   await tester.tap(find.widgetWithText(FilledButton, '登录'));
-  await waitUntil(tester, () => find.text('同意并登录').evaluate().isNotEmpty);
-  await tester.tap(find.text('同意并登录'));
   await tester.pump();
+  await waitForActivities(tester);
+}
+
+Future<void> waitForActivities(WidgetTester tester) async {
   await waitUntil(tester, () => find.widgetWithText(FilledButton, '去签到').evaluate().isNotEmpty);
   // 登录后有一轮后台刷新用户信息（跨几个库与网络回合），给它走完，免得测试结束时还挂着计时器。
   for (var attempt = 0; attempt < 20; attempt++) {
@@ -649,7 +662,7 @@ void main() {
     await tester.pump();
     await waitUntil(tester, () => find.text('签到成功').evaluate().isNotEmpty);
     expect(fake.signQuery!['validate'], 'captcha-validate');
-    expect(fake.signQuery!['enc2'], 'enc-two');
+    expect(fake.signQueries.last, {...fake.signQueries.first, 'validate': 'captcha-validate'});
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -922,11 +935,22 @@ void main() {
     const cropper = MethodChannel('plugins.hunghd.vn/image_cropper');
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(cropper, (call) async => (call.arguments as Map)['source_path']);
     addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(cropper, null));
-    runtime = buildRuntime(pickImage: ({required source, required maxSide, required quality}) async => (path: shot.path, discard: () async {}));
-    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ChaoxingPage(runtime: runtime)));
-    await login(tester);
-
-    await openSignSheet(tester);
+    fake.clientId = 'synthetic-device';
+    final service = await tester.runAsync(() => runtime.service<ChaoxingService>(ChaoxingService.serviceId));
+    final controller = _FaceTestController(accounts: service!.accounts);
+    addTearDown(controller.dispose);
+    await tester.runAsync(() async {
+      await controller.signIn('13800138000', 'myPassword123');
+      await controller.refresh();
+    });
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold()));
+    final sheet = showChaoxingSignSheet(
+      tester.element(find.byType(Scaffold)),
+      controller: controller,
+      activity: controller.activities.single,
+      pickImage: ({required source, required maxSide, required quality}) async => (path: shot.path, discard: () async {}),
+    );
+    await waitUntil(tester, () => find.widgetWithText(FilledButton, '签到').evaluate().isNotEmpty);
     await tapSign(tester);
     await waitUntil(tester, () => find.text('收藏这次的位置？').evaluate().isNotEmpty);
     await tester.tap(find.text('不收藏'));
@@ -934,6 +958,10 @@ void main() {
     await waitUntil(tester, () => find.text('保存刚拍的人脸照片？').evaluate().isNotEmpty);
     // 签到用的是现拍上传的那张，但问之前还没进人脸照片列表。
     expect(fake.signQuery!['currentFaceId'], 'obj-1');
+    expect(fake.signQuery!['faceEnc'], fake.faceEnc);
+    expect(fake.signQuery!['ifCFP'], '0');
+    expect(fake.faceQuery!['activeId'], '501');
+    expect(jsonDecode(fake.faceQuery!['faceResult']!), containsPair('currentFaceId', 'obj-1'));
     expect(await tester.runAsync(() => store.faceImages('13800138000')), isEmpty);
     await tester.tap(find.widgetWithText(FilledButton, '保存'));
     await tester.pump();
@@ -945,6 +973,8 @@ void main() {
       faces = await tester.runAsync(() => store.faceImages('13800138000')) ?? const [];
     }
     expect([for (final face in faces) (face.objectId, face.useCount)], [('obj-1', 1)]);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect((await sheet)?.succeeded, 1);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -975,9 +1005,6 @@ void main() {
       await accounts.signIn(phoneNumber: '13800138000', password: 'myPassword123');
     });
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ChaoxingPage(runtime: runtime)));
-    await waitUntil(tester, () => find.text('学习通签到的说明更新了').evaluate().isNotEmpty);
-    await tester.tap(find.widgetWithText(FilledButton, '同意'));
-    await tester.pump();
     await waitUntil(tester, () => find.widgetWithText(FilledButton, '去签到').evaluate().isNotEmpty);
     await openSignSheet(tester);
     // 只勾了本人、只缺一张时不给一次多选。
@@ -1044,8 +1071,6 @@ void main() {
     await tester.enterText(find.byType(TextField).at(1), 'wrongPassword9');
     await tester.pump();
     await tester.tap(find.widgetWithText(FilledButton, '登录'));
-    await waitUntil(tester, () => find.text('同意并登录').evaluate().isNotEmpty);
-    await tester.tap(find.text('同意并登录'));
     await tester.pump();
     // 以前原因只写在控制器上，整页表单不显示，输错密码界面上什么都没有。
     await waitUntil(tester, () => find.text('用户名或密码错误').evaluate().isNotEmpty);
@@ -1172,7 +1197,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('要人脸识别的位置签到会带上学习通里的人脸照片与 faceEnc', (tester) async {
+  testWidgets('需要人脸识别但未下发设备信息时提示刷新，不发人脸校验或签到请求', (tester) async {
     await rememberLocation(tester);
     usePhoneScreen(tester);
     fake.activities = [
@@ -1191,20 +1216,11 @@ void main() {
     await openSignSheet(tester, button: '去签到');
     expect(find.textContaining('人脸识别'), findsOneWidget);
     await tapSign(tester);
-    // 开签前补给：本机没存人脸照片时先问，选重处理学习通存的默认照片（下载→随机裁剪旋转→重新上传换新 id）。
-    await waitUntil(tester, () => find.text('重处理默认照片').evaluate().isNotEmpty);
-    await tester.tap(find.text('重处理默认照片'));
-    await tester.pump();
-    // 位置签到成功后先弹「收藏这次的位置？」（附近无收藏时），点不收藏后再等主页面的成功提示。
-    await waitUntil(tester, () => find.text('收藏这次的位置？').evaluate().isNotEmpty);
-    await tester.tap(find.text('不收藏'));
-    await tester.pump();
-    await waitUntil(tester, () => find.text('签到成功').evaluate().isNotEmpty);
-    // 用的是重处理上传后的新 objectId（fake 的云盘上传固定回 obj-1），不再是学习通里那张的原 objectId。
-    expect(fake.signQuery!['currentFaceId'], 'obj-1');
-    expect(fake.signQuery!['faceEnc'], 'FACE-ENC');
-    expect(fake.signQuery!['ifCFP'], '0');
-    expect(fake.faceQuery!['activeId'], '501');
+    await waitUntil(tester, () => find.textContaining('刷新账号信息').evaluate().isNotEmpty);
+    expect(find.text('重处理默认照片'), findsNothing);
+    expect(fake.uploadQuery, isNull);
+    expect(fake.faceQuery, isNull);
+    expect(fake.signQueries, isEmpty);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -1238,38 +1254,16 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('checkFace_ 是校验没完成：带着 enc2 自动重发，不给人脸照片记失败', (tester) async {
-    await rememberLocation(tester);
+  testWidgets('签到环境异常时原位提示重新进页验证，不自动重发', (tester) async {
     usePhoneScreen(tester);
-    fake.activities = [
-      {'id': 501, 'type': 2, 'otherId': '4', 'nameOne': '签到', 'nameFour': '高等数学', 'startTime': 1760000000000, 'status': 1, 'userStatus': 0},
-    ];
-    fake.activeInfo = {
-      'openCheckFaceFlag': 1,
-      'ifopenAddress': 1,
-      'locationLatitude': 36.6,
-      'locationLongitude': 117.0,
-      'signOutPublishTimeStamp': 4999,
-    };
-    fake.signResponses.addAll(['checkFace_enc-next', 'success']);
+    fake.signResponses.addAll(['签到环境异常，请重新进入签到页', 'success']);
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ChaoxingPage(runtime: runtime)));
     await login(tester);
-
-    await openSignSheet(tester, button: '去签到');
-    await tapSign(tester);
-    await waitUntil(tester, () => find.text('重处理默认照片').evaluate().isNotEmpty);
-    await tester.tap(find.text('重处理默认照片'));
-    await tester.pump();
-    // 位置签到成功后先弹「收藏这次的位置？」（附近无收藏时），点不收藏后再等主页面的成功提示。
-    await waitUntil(tester, () => find.text('收藏这次的位置？').evaluate().isNotEmpty);
-    await tester.tap(find.text('不收藏'));
-    await tester.pump();
-    await waitUntil(tester, () => find.text('签到成功').evaluate().isNotEmpty);
-    // 第二次提交把 checkFace_ 的后缀作为 enc2 续传上去。
-    expect(fake.signQuery!['enc2'], 'enc-next');
-    // 校验没完成不算人脸未通过：照片不该被标失败（失败标记只在 [face] 时打）。
-    final faces = await tester.runAsync(() => store.faceImages('13800138000')) ?? [];
-    expect(faces.where((face) => face.failedBefore), isEmpty);
+    await openSignSheet(tester);
+    await enterCode(tester, '1234');
+    await waitUntil(tester, () => find.text(chaoxingSignEnvironmentMessage).evaluate().isNotEmpty);
+    expect(fake.signQueries, hasLength(1));
+    expect(find.text('强制签到'), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -1443,9 +1437,6 @@ void main() {
       await accounts.store.setAccountTags('13900139000', {(await accounts.store.tags()).single.id});
     });
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ChaoxingPage(runtime: runtime)));
-    await waitUntil(tester, () => find.text('学习通签到的说明更新了').evaluate().isNotEmpty);
-    await tester.tap(find.widgetWithText(FilledButton, '同意'));
-    await tester.pump();
     await waitUntil(tester, () => find.widgetWithText(FilledButton, '去签到').evaluate().isNotEmpty);
     await openSignSheet(tester);
     final chip = find.widgetWithText(CampusGlassChip, '室友');
@@ -1492,13 +1483,7 @@ void main() {
       ),
     );
     await tester.runAsync(() => accounts.signIn(phoneNumber: '13800138000', password: 'myPassword123'));
-    final callsBefore = fake.calls.length;
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ChaoxingPage(runtime: runtime)));
-    // 本机已有账号但没同意过当前版本的说明：先重新征得同意才联网。
-    await waitUntil(tester, () => find.text('学习通签到的说明更新了').evaluate().isNotEmpty);
-    expect(fake.calls.skip(callsBefore), isEmpty);
-    await tester.tap(find.widgetWithText(FilledButton, '同意'));
-    await tester.pump();
     // 本人账号排在前面，打开就是本人；代签账号在签到对象里，默认不勾。
     await waitUntil(tester, () => find.widgetWithText(FilledButton, '去签到').evaluate().isNotEmpty);
     await openSignSheet(tester);
@@ -1553,9 +1538,6 @@ void main() {
     );
     await tester.runAsync(() => accounts.signIn(phoneNumber: '13800138000', password: 'myPassword123'));
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ChaoxingPage(runtime: runtime)));
-    await waitUntil(tester, () => find.text('学习通签到的说明更新了').evaluate().isNotEmpty);
-    await tester.tap(find.widgetWithText(FilledButton, '同意'));
-    await tester.pump();
     await waitUntil(tester, () => find.widgetWithText(FilledButton, '去签到').evaluate().isNotEmpty);
     await openSignSheet(tester);
     await waitUntil(tester, () => find.text('为其他账号签到').evaluate().isNotEmpty);
@@ -1573,7 +1555,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('打开时被检查拦下、关掉提示后点这一行的「强制签到」：直接给这个人签，不再提示「请先选要签到的人」', (tester) async {
+  testWidgets('行内强制签到取消时不改勾选，确认后只给这个人签', (tester) async {
     usePhoneScreen(tester);
     fake.activities = [
       {'id': 501, 'type': 2, 'otherId': '0', 'nameOne': '签到', 'startTime': 1760000000000, 'status': 1, 'userStatus': 0},
@@ -1589,9 +1571,6 @@ void main() {
     );
     await tester.runAsync(() => accounts.signIn(phoneNumber: '13800138000', password: 'myPassword123'));
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ChaoxingPage(runtime: runtime)));
-    await waitUntil(tester, () => find.text('学习通签到的说明更新了').evaluate().isNotEmpty);
-    await tester.tap(find.widgetWithText(FilledButton, '同意'));
-    await tester.pump();
     await waitUntil(tester, () => find.widgetWithText(FilledButton, '去签到').evaluate().isNotEmpty);
     await openSignSheet(tester);
     await waitUntil(tester, () => find.text('这场已经签过了').evaluate().isNotEmpty);
@@ -1605,10 +1584,22 @@ void main() {
     await tester.pump();
     await tester.tap(force);
     await tester.pump();
-    await waitUntil(tester, () => find.widgetWithText(FilledButton, '强制签到').evaluate().isNotEmpty);
+    final confirm = find.widgetWithText(FilledButton, '强制签到');
+    await waitUntil(tester, () => confirm.evaluate().isNotEmpty);
+    expect(find.text('强制签到？'), findsOneWidget);
+    expect(fake.signQuery, isNull);
+    await tester.tap(find.widgetWithText(TextButton, '取消'));
+    await tester.pump();
+    await waitUntil(tester, () => confirm.evaluate().isEmpty);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(fake.signQuery, isNull);
+    expect(tester.widgetList<Checkbox>(find.byType(Checkbox)).any((box) => box.value == true), isFalse);
+    await tester.tap(force);
+    await tester.pump();
+    await waitUntil(tester, () => confirm.evaluate().isNotEmpty);
     int activityLists() => fake.calls.where((call) => call.endsWith('/activelist')).length;
     final before = activityLists();
-    await tester.tap(find.widgetWithText(FilledButton, '强制签到'));
+    await tester.tap(confirm);
     await tester.pump();
     await waitUntil(tester, () => fake.signQuery != null);
     expect(find.text('请先选要签到的人'), findsNothing);
@@ -1634,9 +1625,6 @@ void main() {
         child: MaterialApp(theme: campusTheme(), home: ChaoxingPage(runtime: runtime)),
       ),
     );
-    await waitUntil(tester, () => find.text('学习通签到的说明更新了').evaluate().isNotEmpty);
-    await tester.tap(find.widgetWithText(FilledButton, '同意'));
-    await tester.pump();
     await waitUntil(tester, () => find.widgetWithText(FilledButton, '去签到').evaluate().isNotEmpty);
 
     await tester.tap(find.byTooltip('账号操作'));
@@ -1673,8 +1661,6 @@ void main() {
     await tester.enterText(find.byType(TextField).at(1), 'myPassword123');
     await tester.pump();
     await tester.tap(find.widgetWithText(FilledButton, '登录'));
-    await waitUntil(tester, () => find.text('同意并登录').evaluate().isNotEmpty);
-    await tester.tap(find.text('同意并登录'));
     await tester.pump();
     await waitUntil(tester, () => find.text('往期签到（1）').evaluate().isNotEmpty);
 
@@ -1875,7 +1861,7 @@ void main() {
     await tester.pump();
     expect(chip('乙培训').selected, isTrue);
     expect(chip('示例大学').selected, isFalse);
-    for (final label in ['示例大学', '乙培训', '学习通', '学在西电', '自定义']) {
+    for (final label in ['示例大学', '乙培训', '学习通', '学在西电', '华理在线', '自定义']) {
       expect(chip(label).onSelected, isNotNull, reason: label);
     }
     // 存好后首页旧列表清空，列表位置显示加载（只此一处在转）；放行后换上新列表。
@@ -2099,42 +2085,22 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('本机已有账号时不同意新版说明就退出工具，不联网', (tester) async {
+  testWidgets('旧版学习通说明不阻挡账号恢复，也不替用户写入新版同意', (tester) async {
     usePhoneScreen(tester);
-    await tester.runAsync(() async => (await runtime.service<ChaoxingService>(ChaoxingService.serviceId)).accounts
-        .signIn(phoneNumber: '13800138000', password: 'myPassword123'));
-    final callsBefore = fake.calls.length;
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: campusTheme(),
-        home: Builder(
-          builder: (context) => Scaffold(
-            body: Center(
-              child: TextButton(
-                onPressed: () => Navigator.of(context).push<void>(MaterialPageRoute(builder: (_) => ChaoxingPage(runtime: runtime))),
-                child: const Text('打开'),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-    await tester.tap(find.text('打开'));
-    await tester.pump();
-    await waitUntil(tester, () => find.text('学习通签到的说明更新了').evaluate().isNotEmpty);
-    // 第 5 版起写明在本机读本应用课表，不再说「与教务账号无关」；第 6 版地图写网页版高德与系统定位，不再说高德 SDK。
-    expect(find.textContaining('在本机读本应用里当前教务账号的课表'), findsOneWidget);
-    expect(find.textContaining('本功能与教务账号无关'), findsNothing);
-    expect(find.textContaining('网页版高德地图'), findsOneWidget);
-    expect(find.textContaining('高德 SDK'), findsNothing);
-    await tester.tap(find.widgetWithText(TextButton, '取消'));
-    await tester.pump();
-    await waitUntil(tester, () => find.byType(ChaoxingPage).evaluate().isEmpty);
-    expect(fake.calls.skip(callsBefore), isEmpty);
+    const legacyVersion = 'chaoxing-sign-6';
+    await tester.runAsync(() async {
+      await fixture.store.grantConsent(ChaoxingService.serviceId, legacyVersion);
+      final service = await runtime.service<ChaoxingService>(ChaoxingService.serviceId);
+      await service.accounts.signIn(phoneNumber: '13800138000', password: 'myPassword123');
+    });
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ChaoxingPage(runtime: runtime)));
+    await waitForActivities(tester);
+    expect(find.text('学习通签到的说明更新了'), findsNothing);
+    expect(await tester.runAsync(() => fixture.store.consent(ChaoxingService.serviceId, legacyVersion)), isTrue);
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('百宝箱首页清除学习通数据：左滑只揭示入口（读屏菜单里也有），取消不动；确认后删库、删凭据、撤同意', (tester) async {
+  testWidgets('百宝箱首页清除学习通数据：左滑只揭示入口（读屏菜单里也有），取消不动；确认后删库、删凭据、撤旧版同意', (tester) async {
     usePhoneScreen(tester);
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ChaoxingPage(runtime: runtime)));
     await login(tester);
@@ -2144,7 +2110,10 @@ void main() {
     final database = File(path.join(fixture.directory.path, 'chaoxing.db'));
     expect(vault.passwords, isNotEmpty);
     expect(database.existsSync(), isTrue);
-    expect(await tester.runAsync(() => fixture.store.consent(chaoxingConsentService, chaoxingConsentVersion)), isTrue);
+    const legacyVersion = 'chaoxing-sign-7';
+    expect(await tester.runAsync(() => fixture.store.consent(ChaoxingService.serviceId, legacyVersion)), isFalse);
+    // 模拟旧版留下的同意记录，仍应随工具数据一并清理。
+    await tester.runAsync(() => fixture.store.grantConsent(ChaoxingService.serviceId, legacyVersion));
 
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ToolboxPage(runtime: runtime)));
     await tester.pumpAndSettle();
@@ -2160,6 +2129,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(vault.passwords, isNotEmpty);
     expect(database.existsSync(), isTrue);
+    expect(await tester.runAsync(() => fixture.store.consent(ChaoxingService.serviceId, legacyVersion)), isTrue);
 
     // 读屏用户经卡片的读屏操作菜单进同一个确认；确认后清掉本工具在本机的全部数据。
     final semantics = tester.ensureSemantics();
@@ -2172,7 +2142,7 @@ void main() {
     expect(vault.passwords, isEmpty);
     expect(vault.cookies, isEmpty);
     expect(database.existsSync(), isFalse);
-    expect(await tester.runAsync(() => fixture.store.consent(chaoxingConsentService, chaoxingConsentVersion)), isFalse);
+    expect(await tester.runAsync(() => fixture.store.consent(ChaoxingService.serviceId, legacyVersion)), isFalse);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -2209,7 +2179,6 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     await tester.runAsync(() async {
-      await fixture.store.grantConsent(chaoxingConsentService, chaoxingConsentVersion);
       final accounts = (await runtime.service<ChaoxingService>(ChaoxingService.serviceId)).accounts;
       await accounts.signIn(phoneNumber: '13800138000', password: 'myPassword123');
       for (var i = 1; i <= 7; i++) {

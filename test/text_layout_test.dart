@@ -88,21 +88,17 @@ void main() {
       await tester.pumpWidget(SuperXdApp(session: loggedOut, backgroundPhase: .18, services: AppServices(display: display, toolbox: fixture.runtime, schools: schools)));
       await tester.pumpAndSettle();
       expect(_problems(tester), isEmpty, reason: '登录页');
-      // 同意行：「用户协议 和 隐私政策」整组在同一行，换行后行距按文字排，不按 48 的按钮触区撑开。
+      // 两个查阅入口在常用宽度与字号下仍能并排。
       expect(tester.getTopLeft(find.text('隐私政策')).dy, closeTo(tester.getTopLeft(find.text('用户协议')).dy, 1));
-      expect(tester.getTopLeft(find.text('用户协议')).dy - tester.getTopLeft(find.text('我已阅读并同意')).dy, lessThan(40 * system * app));
       // 登录按钮的图标紧挨着文字（以前按「正在登录」占位，图标与「登录」之间空出两个字宽）。
       final icon = find.descendant(of: find.byType(FilledButton), matching: find.byType(Icon)).first;
       expect(tester.getTopLeft(find.text('登录')).dx - tester.getCenter(icon).dx, closeTo(12 + 8, 1));
-      // [人工决策-2026-11-17 21:24:25] 见 login_page.dart：同意行在登录卡片里、登录按钮正下方，百宝箱等入口在卡片下面。
-      final agree = find.text('我已阅读并同意'), button = find.byType(FilledButton);
-      expect(tester.getTopLeft(agree).dy, greaterThan(tester.getBottomLeft(button).dy));
-      expect(tester.getTopLeft(agree).dy - tester.getBottomLeft(button).dy, lessThan(48 * system * app));
-      expect(find.ancestor(of: agree, matching: find.byType(CampusSurface)), findsOneWidget);
-      expect(tester.getTopLeft(find.text('百宝箱')).dy, greaterThan(tester.getBottomLeft(agree).dy));
-      // 记住账号与同意行的勾选框中心、文字左边对齐（11-19 用户截图里两行各偏几个点）。
-      expect(tester.getCenter(find.byKey(const ValueKey('remember-account'))).dx, closeTo(tester.getCenter(find.byKey(const ValueKey('agree-terms'))).dx, .5));
-      expect(tester.getTopLeft(find.text('记住账号')).dx, closeTo(tester.getTopLeft(agree).dx, .5));
+      // [人工决策-2026-12-24 17:20:00] 登录卡片保留查阅入口，移除重复同意行。
+      final terms = find.text('用户协议'), button = find.byType(FilledButton);
+      expect(tester.getTopLeft(terms).dy, greaterThan(tester.getBottomLeft(button).dy));
+      expect(find.ancestor(of: terms, matching: find.byType(CampusSurface)), findsOneWidget);
+      expect(tester.getTopLeft(find.text('百宝箱')).dy, greaterThan(tester.getBottomLeft(terms).dy));
+      expect(tester.getCenter(find.byKey(const ValueKey('remember-account'))).dy, closeTo(tester.getCenter(find.text('记住账号')).dy, .5));
       // 选择学校与添加学校（人工决策见 school_pages.dart 文件头）。
       await tester.tap(find.text('山东现代学院'));
       await tester.pumpAndSettle();

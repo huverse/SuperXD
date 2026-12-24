@@ -366,7 +366,8 @@ class _QueueState extends State<_Queue> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) _cancelRecovery();
+    // [人工决策-2026-12-24 17:20:00] 弹层和分屏短暂失焦不打断网页取流。
+    if (state != AppLifecycleState.resumed && state != AppLifecycleState.inactive) _cancelRecovery();
   }
 
   @override
@@ -769,7 +770,13 @@ class _QueueState extends State<_Queue> with WidgetsBindingObserver {
       ],
     );
     if (selected == null || !current()) return;
-    final saved = await exporter.exportEpisode(key, selected, current: current);
+    final bool saved;
+    try {
+      saved = await exporter.exportEpisode(key, selected, current: current);
+    } on AnimeExportRenameFailed {
+      if (mounted && _canPlay(key)) showCampusToast(context, '文件已导出，未能确认文件名');
+      return;
+    }
     if (!mounted || !_canPlay(key)) return;
     showCampusToast(context, saved ? '已导出到本地文件' : '已取消导出');
   }
@@ -814,13 +821,7 @@ class _QueueState extends State<_Queue> with WidgetsBindingObserver {
             ModalRoute.isCurrentOf(context) == false) {
           return;
         }
-        final confirm = await showCampusConfirm(
-          context,
-          title: '需要重新选源',
-          message: '未能恢复原线路。要手动选择来源和分集吗？',
-          action: '重新选源',
-        );
-        if (!confirm || cancel.isCompleted || _tasks[item.taskKey]?.state != item.state) return;
+        showCampusToast(context, '未能恢复原线路，请重新选源');
       } finally {
         _finishRecovery(cancel);
       }

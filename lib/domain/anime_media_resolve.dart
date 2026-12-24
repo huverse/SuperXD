@@ -1,19 +1,22 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:superxd/domain/campus_crypto.dart';
+import 'package:superxd/domain/campus_http.dart' show campusPublicAddress;
 
 enum AnimeMediaFormat { hls, mp4, other, unknown }
 
 enum AnimeMediaResolveStatus { found, cancelled, timedOut, blocked, unsupported, error }
 
-String newAnimeResolveSessionId() =>
-    secureRandomBytes(16).map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+String newAnimeResolveSessionId() => secureRandomBytes(16).map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
 
 final class AnimeMediaResolveRequest {
   AnimeMediaResolveRequest({
     String? sessionId,
     required this.episodePageUrl,
     required Set<String> allowedHosts,
+    this.sourceId,
+    this.cookie,
     this.userAgent,
     this.referer,
     this.useLegacyIframeParser = false,
@@ -25,8 +28,11 @@ final class AnimeMediaResolveRequest {
   final String sessionId;
   final Uri episodePageUrl;
   final Set<String> allowedHosts;
+  final String? sourceId;
+  final String? cookie;
   final String? userAgent;
   final Uri? referer;
+  String? get refererHeader => _refererHeader(referer, episodePageUrl);
   final bool useLegacyIframeParser;
   final Duration timeout;
 
@@ -38,8 +44,10 @@ final class AnimeMediaResolveRequest {
       allowedHosts.length <= 16 &&
       allowedHosts.every(_publicHost) &&
       campusPublicUrl(episodePageUrl.toString(), allowedHosts: allowedHosts) != null &&
-      (referer == null || campusPublicUrl(referer.toString(), allowedHosts: allowedHosts) != null) &&
-      (userAgent == null || _userAgent.hasMatch(userAgent!) && userAgent!.trim().isNotEmpty);
+      (referer == null || campusPublicUrl(referer.toString()) != null) &&
+      (sourceId == null || sourceId!.length <= 1024) &&
+      (cookie == null || _header(cookie, 8192) != null) &&
+      (userAgent == null || _header(userAgent, 512) != null);
 }
 
 final class AnimeMediaCandidate {
@@ -49,6 +57,8 @@ final class AnimeMediaCandidate {
     required this.httpMethod,
     required this.discoveredBy,
     this.manifestBody,
+    this.origin,
+    this.cookie,
     this.referer,
     this.userAgent,
   });
@@ -57,12 +67,22 @@ final class AnimeMediaCandidate {
   final AnimeMediaFormat format;
   final String httpMethod;
 
-  /// 仅供本机播放器读取，不能重放原请求或继承页面凭据。
+  /// 本机播放与下载直接消费清单，不重放 POST。
   /// 正文仍不可信，取流时须逐项核对子清单、分片、密钥地址及实际连接对端。
   final String? manifestBody;
   final Uri? referer;
+  final Uri? origin;
   final String? userAgent;
+  final String? cookie;
   final String discoveredBy;
+
+  /// Cookie 只供当前媒体所在站点使用。租约在跨域重定向和子资源请求时另行过滤。
+  Map<String, String> get headers => {
+    'referer': ?_refererHeader(referer, url),
+    'origin': ?origin?.origin,
+    'user-agent': ?userAgent,
+    'cookie': ?cookie,
+  };
 }
 
 final class AnimeMediaResolveOutcome {
@@ -79,77 +99,114 @@ final class AnimeMediaResolveOutcome {
   final String? diagnosticCode;
 }
 
-// [人工决策-2026-12-23 19:05:06] D5 仅前台手动触发隔离观察，规则没有脚本入口，也拿不到 WebView 会话。
+// [人工决策-2026-12-24 17:20:00] 播放与续集可复用隔离观察，规则不能注入脚本。站点验证只由用户交互完成。
 abstract interface class AnimeMediaResolvePort {
   bool get isSupported;
   Future<AnimeMediaResolveOutcome> resolve(AnimeMediaResolveRequest request);
   Future<void> cancel(String sessionId);
 }
 
+/// 验证窗口关闭后仅在本次工作区按番源、站点留存，禁止写入日志或离线元数据。
+final class AnimeSourceVerification {
+  const AnimeSourceVerification({required this.cookie, required this.userAgent});
+
+  final String cookie;
+  final String userAgent;
+
+  static AnimeSourceVerification? fromReply(Map<Object?, Object?> reply) {
+    final cookie = reply['cookie'] == '' ? '' : _header(reply['cookie'], 8192);
+    final agent = _header(reply['userAgent'], 512);
+    if (cookie == null || agent == null) return null;
+    return AnimeSourceVerification(cookie: cookie, userAgent: agent);
+  }
+}
+
+abstract interface class AnimeSourceVerificationPort implements AnimeMediaResolvePort {
+  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId});
+}
+
+extension AnimeInteractiveResolver on AnimeMediaResolvePort {
+  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId}) {
+    final resolver = this;
+    if (resolver is AnimeSourceVerificationPort) {
+      return resolver.verifySource(url, sessionId: sessionId);
+    }
+    return Future.value();
+  }
+}
+
 const _maxManifestBytes = 2 * 1024 * 1024;
 final _sessionId = RegExp(r'^[a-zA-Z0-9_.:-]{1,128}$');
-final _userAgent = RegExp(r'^[\x20-\x7e]{1,512}$');
+final _invalidHeader = RegExp(r'[^\x20-\x7e]');
+
+String? _header(Object? value, int limit) =>
+    value is String && value.length <= limit && !_invalidHeader.hasMatch(value) && value.trim().isNotEmpty
+    ? value
+    : null;
+
 final _label = RegExp(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$');
 final _dnsSuffix = RegExp(r'^[a-z]');
-final _authority = RegExp(r'^(https?)://([a-zA-Z0-9.-]{1,253})(?::([0-9]{1,5}))?(?:[/?#]|$)');
+final _authority = RegExp(r'^(https?)://(\[[0-9:.a-fA-F]{2,45}\]|[a-zA-Z0-9.-]{1,253})(?::([0-9]{1,5}))?(?:[/?#]|$)');
 final _unsafeUrl = RegExp(r'[\s\\\x00-\x1f\x7f]|%(?![\da-f]{2})|%(?:0[\da-f]|1[\da-f]|7f|5c)', caseSensitive: false);
-final _directPath = RegExp(r'\.(?:m3u8|mp4)$', caseSensitive: false);
 final _manifestHeader = RegExp(r'^\uFEFF?#EXTM3U(?:\r?\n|$)');
 
 bool _publicHost(String host) {
-  if (host.length > 253 || !host.contains('.')) return false;
+  if (host.length > 253 || host.contains('%')) return false;
+  // 拒绝 WebView 会按八进制、十六进制或省略段还原的歧义数字地址。
+  final ip = InternetAddress.tryParse(host);
+  if (ip != null) return (host.contains(':') || host == ip.address) && campusPublicAddress(ip);
+  if (!host.contains('.')) return false;
   final labels = host.split('.');
-  // WebView 会把十六进制、八进制和省略段的数字主机还原为 IP。此端口只授权完整 DNS 名。
   return labels.every(_label.hasMatch) &&
       _dnsSuffix.hasMatch(labels.last) &&
       !const {'localhost', 'local', 'internal', 'lan', 'localdomain', 'home', 'arpa', 'onion'}.contains(labels.last);
 }
 
-/// 先核对原始 authority，再按确切主机授权。仅做 URL 层判断，后续代理取流仍须核对连接对端。
-Uri? campusPublicUrl(String value, {required Set<String> allowedHosts, bool allowHttpMedia = false}) {
+/// [人工决策-2026-12-24 17:20:00] 只对初始来源页核对授权。媒体允许动态公网 CDN 和自定义端口，代理另查连接对端。
+Uri? campusPublicUrl(String value, {Set<String>? allowedHosts, bool allowHttpMedia = true}) {
   if (value.length > 8192 || _unsafeUrl.hasMatch(value)) return null;
   final match = _authority.firstMatch(value);
-  if (match == null) return null;
-  final host = match[2]!.toLowerCase();
-  final secure = match[1] == 'https';
-  if (!allowedHosts.contains(host) || !_publicHost(host) ||
-      match[3] != null && match[3] != (secure ? '443' : '80')) {
-    return null;
-  }
+  if (match == null || !allowHttpMedia && match[1] != 'https') return null;
+  final authority = match[2]!.toLowerCase();
+  final host = authority.startsWith('[') ? authority.substring(1, authority.length - 1) : authority;
+  if (allowedHosts != null && !allowedHosts.contains(host) || !_publicHost(host)) return null;
   final uri = Uri.tryParse(value);
-  if (uri == null || uri.host != host || uri.userInfo.isNotEmpty || uri.authority.contains('@') ||
-      !secure && (!allowHttpMedia || !_directPath.hasMatch(uri.path))) {
-    return null;
-  }
+  if (uri == null || uri.host != host || uri.userInfo.isNotEmpty || uri.port < 1 || uri.port > 65535) return null;
   return uri;
 }
 
-AnimeMediaCandidate? _readCandidate(
-  Map<Object?, Object?> raw,
-  AnimeMediaResolveRequest request,
-  bool allowHttpMedia,
-) {
+// 播放页可能带一次性签名。跨站点请求只保留来源和路径，片段从不作为请求头发送。
+String? _refererHeader(Uri? source, Uri target) {
+  if (source == null) return null;
+  if (source.origin == target.origin) return source.removeFragment().toString();
+  return '${source.origin}${source.path}';
+}
+
+Uri? _referrer(Object? value) => value is String ? campusPublicUrl(value)?.removeFragment() : null;
+
+AnimeMediaCandidate? _readCandidate(Map<Object?, Object?> raw, AnimeMediaResolveRequest request, bool allowHttpMedia) {
   final text = raw['url'];
   final source = raw['discoveredBy'];
   final method = raw['httpMethod'];
   final reportedFormat = raw['format'];
-  if (text is! String || !const {'hls', 'mp4', 'other', 'unknown'}.contains(reportedFormat) ||
-      source is! String || !const {'fetch', 'xhr', 'dom', 'intercept', 'iframe'}.contains(source) ||
-      source == 'iframe' && !request.useLegacyIframeParser ||
-      method is! String || method != 'GET' && method != 'POST') {
+  if (text is! String ||
+      !const {'hls', 'mp4', 'other', 'unknown'}.contains(reportedFormat) ||
+      source is! String ||
+      !const {'fetch', 'xhr', 'dom', 'intercept', 'iframe'}.contains(source) ||
+      method is! String ||
+      method != 'GET' && method != 'POST') {
     return null;
   }
-  final url = campusPublicUrl(
-    text,
-    allowedHosts: request.allowedHosts,
-    allowHttpMedia: allowHttpMedia && method == 'GET',
-  )?.removeFragment();
+  final url = campusPublicUrl(text, allowHttpMedia: allowHttpMedia)?.removeFragment();
   if (url == null) return null;
   final body = raw['manifestBody'];
   if (method == 'POST') {
-    if (reportedFormat != 'hls' || source != 'fetch' && source != 'xhr' ||
-        body is! String || body.length > _maxManifestBytes ||
-        !_manifestHeader.hasMatch(body) || utf8.encode(body).length > _maxManifestBytes) {
+    if (reportedFormat != 'hls' ||
+        source != 'fetch' && source != 'xhr' ||
+        body is! String ||
+        body.length > _maxManifestBytes ||
+        !_manifestHeader.hasMatch(body) ||
+        utf8.encode(body).length > _maxManifestBytes) {
       return null;
     }
   }
@@ -162,14 +219,17 @@ AnimeMediaCandidate? _readCandidate(
     'other' => AnimeMediaFormat.other,
     _ => AnimeMediaFormat.unknown,
   };
-  // 不接受网页伪造的头、Cookie、诊断信息。回放只沿用宿主核准的头。
+  // 原生仅取目标站的 Cookie，禁止页面向观察桥自行填入。来源与 UA 按请求头格式二次校验。
+  final origin = _referrer(raw['origin']);
   return AnimeMediaCandidate(
     url: url,
     format: format,
     httpMethod: method,
     manifestBody: method == 'POST' ? body as String : null,
-    referer: url.scheme == 'https' ? request.referer?.removeFragment() : null,
-    userAgent: request.userAgent,
+    referer: _referrer(raw['referer']) ?? request.referer?.removeFragment(),
+    origin: origin == null ? null : Uri.parse(origin.origin),
+    userAgent: _header(raw['userAgent'], 512) ?? request.userAgent,
+    cookie: _header(raw['cookie'], 8192),
     discoveredBy: source,
   );
 }
@@ -178,7 +238,7 @@ AnimeMediaCandidate? _readCandidate(
 List<AnimeMediaCandidate> sanitizeAnimeResolveCandidates(
   Iterable<Object?> raw, {
   required AnimeMediaResolveRequest request,
-  bool allowHttpMedia = false,
+  bool allowHttpMedia = true,
 }) {
   if (!request.isValid) return const [];
   final buckets = <AnimeMediaFormat, List<AnimeMediaCandidate>>{};
@@ -196,8 +256,7 @@ List<AnimeMediaCandidate> sanitizeAnimeResolveCandidates(
   );
 }
 
-/// 三端校验模板摘要后只替换十六进制会话号和布尔开关。只旁观原请求，不读凭据、不另发请求。
-/// 变更模板须同步三端 SHA-256，见 tool/ohos/test_anime_resolve.mjs。
+/// 三端只注入宿主随包携带的模板。观察原请求，不再发起网络请求，不访问页面凭据。
 const animeMediaObserverScript = r'''(() => {
   'use strict';
   const sessionId = '__ANIME_SESSION__';
@@ -211,24 +270,31 @@ const animeMediaObserverScript = r'''(() => {
 
   const maxBytes = 2097152;
   const header = /^\uFEFF?#EXTM3U(?:\r?\n|$)/;
+  const playlistType = /^application\/(?:vnd\.apple\.mpegurl|x-mpegurl)\b/i;
+  const mediaPath = /\.(m3u8|mp4)$/i;
   const seen = new Set();
-  const report = (address, httpMethod, discoveredBy, body, mime = '') => {
+  const report = (address, httpMethod, discoveredBy, body, mime = '', range = false) => {
     try {
       if (!address || address.length > 8192 || seen.size >= 8) return;
       const url = new URL(address, document.baseURI);
-      if (url.username || url.password || url.port) return;
-      if (url.protocol !== 'https:' && !(allowHttpMedia && url.protocol === 'http:' &&
-          httpMethod === 'GET' && /\.(m3u8|mp4)$/i.test(url.pathname))) return;
+      if (url.username || url.password || url.port === '0') return;
+      if (url.protocol !== 'https:' && !(allowHttpMedia && url.protocol === 'http:')) return;
+      url.hash = '';
       const manifest = typeof body === 'string' && header.test(body);
-      const format = manifest || /\.m3u8$/i.test(url.pathname) ? 'hls' :
+      const format = manifest || playlistType.test(mime) || /\.m3u8$/i.test(url.pathname) ? 'hls' :
         /\.mp4$/i.test(url.pathname) || /^video\/mp4\b/i.test(mime) ? 'mp4' : 'other';
-      if (format === 'other' && discoveredBy !== 'dom') return;
+      if (format === 'other' && discoveredBy !== 'dom' && !range && !/^video\//i.test(mime)) return;
       const message = {__proto__: null, sessionId, url: url.href, httpMethod, format, discoveredBy};
       if (httpMethod !== 'GET') {
         if (httpMethod !== 'POST' || !manifest || body.length > maxBytes ||
             new TextEncoder().encode(body).length > maxBytes) return;
         message.manifestBody = body;
       }
+      if (window.location?.href) {
+        message.referer = window.location.href.split('#')[0];
+        message.origin = window.location.origin;
+      }
+      message.userAgent = window.navigator?.userAgent;
       const key = httpMethod + ' ' + url.href;
       if (seen.has(key)) return;
       seen.add(key);
@@ -236,18 +302,18 @@ const animeMediaObserverScript = r'''(() => {
     } catch (_) {}
   };
 
-  // 流式读取克隆分支。首行不符即停，不把媒体文件或超大响应读入内存。
+  // 克隆流只读到清单末尾。普通响应首行不符即停，原始请求照常交给页面。
   let reading = 0;
-  const inspect = async (response, method) => {
+  const inspect = async (response, method, range) => {
     if (!response.ok || !response.url || (method !== 'GET' && method !== 'POST')) return;
     const mime = response.headers.get('content-type') || '';
-    if (method === 'GET') report(response.url, method, 'fetch', null, mime);
-    if (reading >= 4 || !response.body || /^video\/mp4\b/i.test(mime) ||
+    if (method === 'GET') report(response.url, method, 'fetch', null, mime, range || response.status === 206);
+    if (reading >= 4 || !response.body || /^video\//i.test(mime) ||
         Number(response.headers.get('content-length')) > maxBytes) return;
     const reader = response.clone().body.getReader();
     reading++;
     try {
-      const decoder = new TextDecoder('utf-8', {fatal: true});
+      const decoder = new TextDecoder();
       let size = 0;
       let text = '';
       while (true) {
@@ -269,25 +335,59 @@ const animeMediaObserverScript = r'''(() => {
       reader.cancel().catch(() => {});
     }
   };
+  const byteRange = value => /^\s*bytes\s*=/i.test(value);
+  const hasRange = headers => {
+    if (!headers) return false;
+    if (typeof headers.get === 'function') return byteRange(headers.get('range'));
+    const entries = Array.isArray(headers) ? headers : Object.entries(headers);
+    return entries.some(([name, value]) => /^range$/i.test(name) && byteRange(value));
+  };
   if (typeof window.fetch === 'function') {
     const fetch = window.fetch;
+    const methods = new WeakMap();
     window.fetch = function(input, init) {
       const result = fetch.apply(this, arguments);
       try {
         const method = String(init?.method || input?.method || 'GET').toUpperCase();
-        result.then(response => inspect(response, method)).catch(() => {});
+        const range = hasRange(init?.headers ?? input?.headers);
+        result.then(response => {
+          methods.set(response, method);
+          return inspect(response, method, range);
+        }).catch(() => {});
       } catch (_) {}
       return result;
     };
+    // 旧 WebView 只有 Response.text()，页面主动取正文时也能捕获 POST 清单。
+    const prototype = window.Response?.prototype;
+    if (typeof prototype?.text === 'function') {
+      const text = prototype.text;
+      prototype.text = function() {
+        const result = text.apply(this, arguments);
+        const method = methods.get(this);
+        if (method && this.ok) {
+          result.then(body => report(this.url, method, 'fetch', body)).catch(() => {});
+        }
+        return result;
+      };
+    }
   }
 
   if (window.XMLHttpRequest) {
     const prototype = window.XMLHttpRequest.prototype;
     const open = prototype.open;
-    const methods = new WeakMap();
+    const setHeader = prototype.setRequestHeader;
+    const requests = new WeakMap();
+    if (typeof setHeader === 'function') {
+      prototype.setRequestHeader = function(name, value) {
+        const result = setHeader.apply(this, arguments);
+        const request = requests.get(this);
+        if (request && /^range$/i.test(name) && byteRange(value)) request.range = true;
+        return result;
+      };
+    }
     prototype.open = function(method) {
       const result = open.apply(this, arguments);
-      if (!methods.has(this)) {
+      if (!requests.has(this)) {
         this.addEventListener('load', () => {
           try {
             if (this.status < 200 || this.status >= 300) return;
@@ -296,33 +396,72 @@ const animeMediaObserverScript = r'''(() => {
             if (type === 'arraybuffer' && this.response?.byteLength <= maxBytes) {
               text = new TextDecoder().decode(this.response);
             }
-            report(this.responseURL, methods.get(this), 'xhr', text, this.getResponseHeader('content-type') || '');
+            const request = requests.get(this);
+            report(this.responseURL, request.method, 'xhr', text,
+              this.getResponseHeader('content-type') || '', request.range || this.status === 206);
           } catch (_) {}
         });
       }
-      methods.set(this, String(method).toUpperCase());
+      requests.set(this, {method: String(method).toUpperCase(), range: false});
       return result;
     };
   }
 
-  const selector = legacy ? 'video,video source,iframe' : 'video,video source';
-  const scan = (element, loaded = false) => {
-    if (!element.matches?.(selector)) return;
-    const frame = element.tagName === 'IFRAME';
-    const address = loaded ? element.currentSrc : element.getAttribute('src')?.trim();
-    if (address) report(address, 'GET', frame ? 'iframe' : 'dom', null, element.type);
-    if (frame && legacy && address && address.length <= 8192) {
-      try {
-        const player = new URL(address, document.baseURI);
-        if (player.protocol !== 'https:') return;
-        for (const name of ['url', 'src', 'file']) {
-          const link = player.searchParams.get(name);
-          if (link && /^https?:\/\//i.test(link)) report(link, 'GET', 'iframe');
+  // 父页只能猜出参数中的媒体地址。先让子页以实际来源和 Cookie 上报，加载失败再用父页兜底。
+  const pendingFrames = new Map();
+  const inspectPlayer = (address, frame) => {
+    if (!address || address.length > 8192 || seen.size >= 8) return;
+    try {
+      const player = new URL(address, document.baseURI);
+      if (player.protocol !== 'https:' && player.protocol !== 'http:') return;
+      if (mediaPath.test(player.pathname)) report(player.href, 'GET', 'iframe');
+      if (!player.search) return;
+      if (frame) {
+        const previous = pendingFrames.get(frame);
+        if (previous?.address === address || (!previous && pendingFrames.size >= 16)) return;
+        if (previous) clearTimeout(previous.timer);
+        const timer = setTimeout(() => {
+          pendingFrames.delete(frame);
+          if (frame.isConnected !== false && frame.getAttribute('src')?.trim() === address) inspectPlayer(address);
+        }, 1500);
+        pendingFrames.set(frame, {address, timer});
+        return;
+      }
+      // 不猜参数名，兼容绝对、相对地址和多重编码。
+      for (const parameter of player.searchParams.values()) {
+        let value = parameter.trim();
+        for (let depth = 0; depth < (legacy ? 4 : 3); depth++) {
+          if (seen.size >= 8) return;
+          if (!/^(?:https?%3a)?%2f/i.test(value) && /\.(?:m3u8|mp4)(?:[?#\s"'<>]|$)/i.test(value)) {
+            const links = value.match(/(?:https?:)?\/\/[^\s"'<>]+/gi);
+            for (const link of links || [value]) {
+              try {
+                const target = new URL(link, player);
+                if (mediaPath.test(target.pathname)) report(target.href, 'GET', 'iframe');
+              } catch (_) {}
+            }
+            break;
+          }
+          if (!value.includes('%')) break;
+          try { value = decodeURIComponent(value); } catch (_) { break; }
         }
-      } catch (_) {}
+      }
+    } catch (_) {}
+  };
+  const selector = 'video,source,iframe';
+  const scan = (element, loaded = false) => {
+    if (seen.size >= 8 || !element.matches?.(selector)) return;
+    // 离屏观察窗口没有可见区域，懒加载的播放器可能永远不触发。
+    if (element.tagName === 'IFRAME' && element.loading === 'lazy') element.loading = 'eager';
+    const address = loaded ? element.currentSrc : element.getAttribute('src')?.trim();
+    if (!address) return;
+    if (element.tagName === 'IFRAME') inspectPlayer(address, element);
+    else if (element.tagName !== 'SOURCE' || element.parentElement?.tagName !== 'PICTURE') {
+      report(address, 'GET', 'dom', null, element.type);
     }
   };
   const subtree = root => {
+    if (seen.size >= 8) return;
     scan(root);
     root.querySelectorAll?.(selector).forEach(element => scan(element));
   };
@@ -333,5 +472,6 @@ const animeMediaObserverScript = r'''(() => {
     }
   }).observe(document, {subtree: true, childList: true, attributes: true, attributeFilter: ['src']});
   document.addEventListener('loadedmetadata', event => scan(event.target, true), true);
+  inspectPlayer(window.location?.href);
   subtree(document);
 })();''';

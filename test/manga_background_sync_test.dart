@@ -27,6 +27,14 @@ import 'package:superxd/local/network_mode_memory.dart';
 import 'fixture_campus_gateway.dart';
 import 'page_fixture_support.dart';
 
+class _Policy extends NetworkPreference {
+  _Policy({required super.memory});
+  NetworkService? denied;
+
+  @override
+  bool allows(NetworkService service) => service != denied && super.allows(service);
+}
+
 class _Scheduler implements BackgroundSyncScheduler, BackgroundPlanScheduler {
   BackgroundSchedulePlan? plan;
   int cancels = 0;
@@ -83,7 +91,7 @@ void main() {
   late Directory support;
   late Directory base;
   late MangaAutoBackupStore store;
-  late NetworkPreference policy;
+  late _Policy policy;
   late int opened;
   late int requests;
 
@@ -94,7 +102,7 @@ void main() {
     store = MangaAutoBackupStore(base);
     await File(path.join(support.path, 'legal_notice.json')).writeAsString('{"seenRevision":1,"agreedRevision":1}');
     final memory = await FileNetworkModeMemory.open(File(path.join(support.path, 'network_mode.json')));
-    policy = NetworkPreference(memory: memory);
+    policy = _Policy(memory: memory);
     addTearDown(policy.dispose);
     opened = requests = 0;
   });
@@ -137,7 +145,7 @@ void main() {
     expect(await File(path.join(base.path, 'manga.db')).exists(), isFalse);
   });
 
-  test('只开 WebDAV 也能调度，仅本机或未到期不开库，过期快照不能授权上传', () async {
+  test('仅本机可调度 WebDAV，未到期或禁用同步不开库，过期快照不能授权上传', () async {
     const sync = MangaMaintenancePreferences(autoSyncEnabled: true);
     final now = DateTime.now().toUtc();
     final demand = sync.toBackgroundDemand(now: now)!;
@@ -148,16 +156,18 @@ void main() {
     expect(opened, 0);
     await store.writeSchedule(sync);
     await policy.setMode(NetworkMode.local);
+    policy.denied = NetworkService.mangaSync;
     await run();
     expect(opened, 0);
-    await policy.setMode(NetworkMode.online);
+    policy.denied = null;
     await run();
     expect(opened, 1);
     expect(requests, 0);
   });
 
-  test('仅本机跳过更新和追踪，教务恢复失败仍执行到期的私有备份，下一次不重复', () async {
+  test('禁用漫画自动联网时跳过更新和追踪，教务恢复失败仍执行到期的私有备份，下一次不重复', () async {
     await policy.setMode(NetworkMode.local);
+    policy.denied = NetworkService.mangaAuto;
     const onlyNetwork = MangaMaintenancePreferences(autoUpdate: true, autoTrack: true, wifiOnly: false);
     await store.writeSchedule(onlyNetwork);
     await run();
@@ -200,7 +210,7 @@ void main() {
     expect(schedule.backupDue(entry.createdAt), isFalse);
   });
 
-  test('生产维护工厂读取仅本机偏好，独立开库，离线备份后立即归还工作区', () async {
+  test('生产维护工厂在仅本机下仍执行已启用的更新、追踪与备份并归还工作区', () async {
     await policy.setMode(NetworkMode.local);
     final local = await openLocalMangaWorkspace(base);
     await local.saveMaintenancePreferences(
@@ -218,8 +228,8 @@ void main() {
     addTearDown(check.close);
     expect(await check.autoBackups(), hasLength(1));
     final prefs = await check.maintenancePreferences();
-    expect(prefs.lastUpdateAt, isNull);
-    expect(prefs.lastTrackAt, isNull);
+    expect(prefs.lastUpdateAt, isNotNull);
+    expect(prefs.lastTrackAt, isNotNull);
     expect(prefs.lastBackupAt, isNotNull);
   });
 

@@ -19,6 +19,7 @@ Future<Uint8List> _sealAnimeCatalog(
   int serial,
   List<Map<String, Object?>> plugins, {
   String repoId = 'demo',
+  String? name,
   String domain = _animeSigningDomain,
   String keyId = 'official',
   required cryptography.SimpleKeyPair signer,
@@ -29,6 +30,7 @@ Future<Uint8List> _sealAnimeCatalog(
     jsonEncode({
       'format': 1,
       'repoId': repoId,
+      'name': ?name,
       'version': serial,
       'publishedAt': publishedAt.toIso8601String(),
       if (expiresAt != null) 'expiresAt': expiresAt.toIso8601String(),
@@ -191,15 +193,15 @@ void animeExtensionTests() {
       addTearDown(() => service.close());
     });
 
-    test('官方签名包只从目录指定位置下载，安装后保持停用', () async {
+    test('官方签名包允许发行站重定向，验签安装后直接启用', () async {
       await publish(1, first);
       await service.install(repo, id);
       expect(requests.single.url.toString(), _animePackageUrl);
-      expect(requests.single.followRedirects, isFalse);
+      expect(requests.single.followRedirects, isTrue);
       final item = await source();
       expect(item.id, id);
       expect(item.package!.sha256, sha256.convert(first).toString());
-      expect(item.enabled, isFalse);
+      expect(item.enabled, isTrue);
       expect(item.revoked, isFalse);
       expect(item.pending, isNull);
     });
@@ -230,7 +232,7 @@ void animeExtensionTests() {
       expect((await source()).enabled, isFalse);
     });
 
-    test('联网拒绝不发请求，重定向不跟随也不安装', () async {
+    test('联网拒绝不发请求，传输层未完成重定向时不能把响应当包安装', () async {
       await publish(1, first);
       online = false;
       await expectLater(
@@ -277,7 +279,7 @@ void animeExtensionTests() {
       );
       expect(requests, isEmpty);
       await local.install(repo, id, bytes: first);
-      expect((await local.installed()).single.enabled, isFalse);
+      expect((await local.installed()).single.enabled, isTrue);
     });
 
     test('目录也经联网门禁，验签后才公开可安装条目', () async {
@@ -298,11 +300,104 @@ void animeExtensionTests() {
       online = true;
       await service.fetchRepository(repo, endpoint);
       expect(requests.single.url, endpoint);
-      expect(requests.single.followRedirects, isFalse);
+      expect(requests.single.followRedirects, isTrue);
       final plugin = (await service.catalog(repo)).single;
       expect(plugin.id, id);
       expect(plugin.sha256, sha256.convert(first).toString());
       expect(await service.installed(), isEmpty);
+    });
+
+    test('仓库预览先验签，核对公钥字节指纹后才提供用于添加的身份', () async {
+      final endpoint = Uri.https('source.example.test', '/index.json');
+      final icon = Uri.https('source.example.test', '/icons/cover.png');
+      final offer = {
+        ..._animeOffer(first),
+        'name': '合成动画',
+        'lang': 'zh',
+        'summary': '合成简介',
+        'changelog': '修订一\n修订二',
+        'maxContentRating': 'teen',
+        'iconUrl': icon.toString(),
+        'iconSha256': 'a' * 64,
+      };
+      final raw = await _sealAnimeCatalog(
+        7,
+        [offer],
+        signer: thirdParty,
+        keyId: pin.keyId,
+        name: '合成仓库',
+        publishedAt: now,
+      );
+      final envelope = jsonDecode(utf8.decode(raw)) as Map<String, Object?>;
+      final signer = {'keyId': pin.keyId, 'publicKey': pin.publicKey};
+      envelope['signers'] = [signer];
+      final bytes = utf8.encode(jsonEncode(envelope));
+      response = http.Response.bytes(bytes, 200);
+      final fingerprint = sha256.convert((await thirdParty.extractPublicKey()).bytes).toString();
+      final preview = await service.inspectExtensionRepo(endpoint, expectedFingerprint: fingerprint);
+      expect(preview.repo.repoId, repo);
+      expect(preview.repo.name, '合成仓库');
+      expect(preview.repo.url, endpoint);
+      expect(preview.repo.pinnedPublicKey, pin.publicKey);
+      expect(preview.repo.enabled, isTrue);
+      expect(preview.keyId, pin.keyId);
+      expect(preview.fingerprint, fingerprint.toUpperCase());
+      expect(preview.version, 7);
+      expect(preview.pluginCount, 1);
+      expect(await store.readRegistry(), isEmpty);
+
+      await expectLater(service.inspectExtensionRepo(endpoint, expectedFingerprint: 'f' * 64), throwsFormatException);
+      for (final values in [
+        [signer, signer],
+        [{...signer, 'keyId': 'alias'}],
+        [{...signer, 'publicKey': officialKey}],
+      ]) {
+        envelope['signers'] = values;
+        response = http.Response.bytes(utf8.encode(jsonEncode(envelope)), 200);
+        await expectLater(service.inspectExtensionRepo(endpoint), throwsFormatException);
+      }
+      expect(await store.readRegistry(), isEmpty);
+      await service.refreshRepository(repo, bytes, pinnedKey: pin);
+      final item = (await service.catalog(repo)).single;
+      expect(item.name, offer['name']);
+      expect(item.summary, offer['summary']);
+      expect(item.changelog, offer['changelog']);
+      expect(item.lang, offer['lang']);
+      expect(item.maxContentRating, offer['maxContentRating']);
+      expect(item.iconUrl, icon);
+      expect(item.iconSha256, offer['iconSha256']);
+    });
+
+    test('无 signers 时只按内置公钥预览，不能替代带指定指纹的第三方仓库', () async {
+      final endpoint = Uri.https('source.example.test', '/index.json');
+      response = http.Response.bytes(await seal(1, [_animeOffer(first)]), 200);
+      final preview = await service.inspectExtensionRepo(endpoint);
+      expect(preview.repo.repoId, repo);
+      expect(preview.repo.name, repo);
+      expect(preview.repo.pinnedPublicKey, isNull);
+      expect(preview.keyId, isNull);
+      await expectLater(service.inspectExtensionRepo(endpoint, expectedFingerprint: 'a' * 64), throwsFormatException);
+      response = http.Response.bytes(await thirdPartyCatalog(1), 200);
+      await expectLater(service.inspectExtensionRepo(endpoint), throwsFormatException);
+      expect(await store.readRegistry(), isEmpty);
+    });
+
+    test('仓库和规则按新容量校验，重开保留排序及启用位', () async {
+      for (var i = 0; i < 50; i++) {
+        final key = 'repo$i';
+        await service.refreshRepository(key, await seal(1, [], repoId: key));
+      }
+      await expectLater(service.refreshRepository(repo, await seal(1, [])), throwsStateError);
+      final ids = await service.importKazumi(jsonEncode([for (var i = 0; i < 500; i++) {'name': '规则$i'}]));
+      await service.setSourceOrder(ids);
+      service.close();
+      open();
+      final sources = await service.installed();
+      expect(sources, hasLength(500));
+      expect(sources.map((row) => row.id), ids);
+      expect(sources.every((row) => row.enabled), isTrue);
+      await expectLater(service.importKazumi('{"name":"新规则"}'), throwsStateError);
+      expect(await service.catalog('repo49'), isEmpty);
     });
 
     test('包下载中目录仍可撤销，迟到的合法包不能写入', () async {
@@ -393,7 +488,7 @@ void animeExtensionTests() {
         conflict,
       );
       await service.install(repo, id, bytes: first);
-      expect((await source()).enabled, isFalse);
+      expect((await source()).enabled, isTrue);
     });
 
     test('第三方公钥和标识必须同时匹配，拒绝换钥、重命名和冒签', () async {
@@ -485,6 +580,15 @@ void animeExtensionTests() {
         [
           {...item, 'sha256': 'ff'},
         ],
+        [
+          {...item, 'iconUrl': 'https://127.0.0.1/icon.png'},
+        ],
+        [
+          {...item, 'name': '不可\n显示'},
+        ],
+        [
+          {...item, 'summary': '长' * 161},
+        ],
         [item, item],
       ]) {
         await expectLater(
@@ -522,7 +626,7 @@ void animeExtensionTests() {
       await service.uninstall(id);
       await service.refreshRepository(repo, envelope, pinnedKey: pin);
       await service.install(repo, id, bytes: first);
-      expect((await source()).enabled, isFalse);
+      expect((await source()).enabled, isTrue);
     });
 
     test('缓存内容和摘要同时变化仍须复验签名', () async {
@@ -640,16 +744,43 @@ void animeExtensionTests() {
       expect((await source()).package!.manifest.version, 1);
     });
 
+    test('网页会话按来源与授权代次隔离，换版、停用、重启均不可复用', () async {
+      await install(1, first);
+      final other = (await service.importKazumi('{"name":"合成来源"}')).single;
+      expect(() => service.mediaPartition(id), throwsStateError);
+      await service.requireEnabled(id);
+      final partition = service.mediaPartition(id);
+      await service.requireEnabled(other);
+      expect(service.mediaPartition(other), isNot(partition));
+      await service.requireEnabled(id);
+      expect(service.mediaPartition(id), partition);
+      await install(2, pack(2));
+      expect(() => service.mediaPartition(id), throwsStateError);
+      await service.requireEnabled(id);
+      final next = service.mediaPartition(id);
+      expect(next, isNot(partition));
+      await service.setEnabled(id, false);
+      await service.setEnabled(id, true);
+      expect(() => service.mediaPartition(id), throwsStateError);
+      await service.requireEnabled(id);
+      final restored = service.mediaPartition(id);
+      expect(restored, isNot(next));
+      service.close();
+      expect(() => service.mediaPartition(id), throwsStateError);
+      open();
+      await service.requireEnabled(id);
+      expect(service.mediaPartition(id), isNot(restored));
+    });
+
     test('变更只通知一次，按最新授权读取执行包，吊销后立即失效', () async {
       final changes = <String>[];
       final watch = service.changes.listen(changes.add);
       addTearDown(watch.cancel);
       await install(1, first);
-      await expectLater(service.requireEnabled(id), throwsStateError);
-      await service.setEnabled(id, true);
+      expect((await service.requireEnabled(id)).enabled, isTrue);
       await install(2, pack(2));
       expect((await service.requireEnabled(id)).package!.manifest.version, 2);
-      expect(changes, [id, id, id]);
+      expect(changes, [id, id]);
       final later = <String>[];
       final watchLater = service.changes.listen(later.add);
       addTearDown(watchLater.cancel);
@@ -657,7 +788,7 @@ void animeExtensionTests() {
       await expectLater(service.requireEnabled(id), throwsStateError);
       await service.uninstall(id);
       expect(later, [id, id]);
-      expect(changes, [id, id, id, id, id]);
+      expect(changes, [id, id, id, id]);
     });
 
     test('目录已提交但槽位尚未撤销时重启，在读取授权前重放', () async {
@@ -779,14 +910,21 @@ void animeExtensionTests() {
       expect((await source()).id, otherId);
     });
 
-    test('Kazumi 分享导入去除凭据和验证脚本，重启仍默认停用', () async {
+    test('Kazumi 分享导入保留公开头并清理凭据和验证脚本，重启仍启用', () async {
+      const headers = {
+        'Accept': 'keep',
+        'Referer': 'https://source.example.test/',
+        'Origin': 'https://source.example.test',
+        'X-Requested-With': 'XMLHttpRequest',
+        'X-Public': 'public',
+      };
       final raw = jsonEncode({
         'name': '合成来源',
         'api': 10,
         'baseURL': 'https://source.example.test',
         'searchApiConfig': {
           'request': {
-            'headers': {'X-Token': 'remove', 'Accept': 'keep'},
+            'headers': {'X-Token': 'remove', 'Cookie': 'remove', ...headers},
           },
         },
         'antiCrawlerConfig': {'captchaScript': 'remove'},
@@ -799,14 +937,14 @@ void animeExtensionTests() {
       final item = await source();
       expect(item.id, imported.single);
       expect(item.package, isNull);
-      expect(item.enabled, isFalse);
+      expect(item.enabled, isTrue);
       final rule = item.rule!;
-      expect(rule.searchApiConfig.request.headers, {'Accept': 'keep'});
+      expect(rule.searchApiConfig.request.headers, headers);
       expect(rule.antiCrawlerConfig.captchaScript, isEmpty);
       expect(exportRuleForShare(rule).warnings, isEmpty);
     });
 
-    test('无签名规则同名覆盖后重新停用，批次内坏项整批拒绝', () async {
+    test('无签名规则同名更新保留手动开关，批次内坏项整批拒绝', () async {
       final original = (await service.importKazumi(
         '{"name":"Rule","version":"1"}',
       )).single;
@@ -821,8 +959,12 @@ void animeExtensionTests() {
         '{"name":"rule","version":"2"}',
       )).single;
       expect(replacement, original);
-      expect((await source()).enabled, isFalse);
+      expect((await source()).enabled, isTrue);
       expect((await source()).rule!.version, '2');
+      await service.setEnabled(original, false);
+      await service.importKazumi('{"name":"Rule","version":"3"}');
+      expect((await source()).enabled, isFalse);
+      expect((await source()).rule!.version, '3');
       await service.uninstall(original);
       expect(await service.installed(), isEmpty);
     });
@@ -851,6 +993,7 @@ void animeExtensionTests() {
 
     test('整批启用预检包含不兼容规则时，不会先启用另一轨来源', () async {
       await install(1, first);
+      await service.setEnabled(id, false);
       final imported = await service.importKazumi('{"name":"未来规则","api":11}');
       await expectLater(
         service.setEnabledAll([id, ...imported], true),

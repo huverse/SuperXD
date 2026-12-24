@@ -1,9 +1,7 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import 'package:superxd/device/anime_cast.dart';
@@ -107,9 +105,11 @@ Future<void> openAnimePlayer(
     workspace: workspace,
     service: service,
     displayOrientation: displayOrientation,
-    createEngine: createEngine ?? (kind) => campusIsOhos
-        ? AnimeOhosMediaEngine(DeviceAnimeOhosMedia(offlineRoot: root))
-        : createCinemaEngine(kind),
+    createEngine:
+        createEngine ??
+        (kind) => campusIsOhos
+            ? AnimeOhosMediaEngine(DeviceAnimeOhosMedia(offlineRoot: root))
+            : createAnimeCinemaEngine(kind),
     cast: cast ?? (campusIsOhos || campusIsAndroid || campusIsIos ? DeviceAnimeCast(offlineRoot: root) : null),
     offlineHls: publication != null && (campusIsOhos || campusIsAndroid || campusIsIos)
         ? (path) async {
@@ -117,7 +117,7 @@ Future<void> openAnimePlayer(
             return AnimePlayerMedia(url: lease.url, playlist: true, canCast: lease.canCast, release: lease.close);
           }
         : null,
-    castMp4: publication != null && campusIsOhos
+    castMp4: publication != null && (campusIsOhos || campusIsIos)
         ? (path) async {
             final lease = await AnimeOfflineLease.openMp4(publication(path), path);
             return AnimePlayerMedia(url: lease.url, release: lease.close);
@@ -126,6 +126,7 @@ Future<void> openAnimePlayer(
     setAwake: setAwake,
     savePng: savePng,
     loadSources: offline ? null : () => sources.alternatives(args),
+    retrySource: offline ? null : (id) => sources.alternatives(args, only: id),
     autoNextAllowed: () => current() && (offline || workspace.allows(NetworkService.animeBrowse, userInitiated: false)),
     danmakuAutoAllowed: () => current() && workspace.allows(NetworkService.animeDanmaku, userInitiated: false),
     canSave: current,
@@ -239,6 +240,7 @@ AnimeSyncplayOpen _roomFactory(AnimeGatewayWorkspace workspace, AnimeService ser
       );
       return AnimeSyncplayRoom(
         shareCard: service.shareCard,
+        configureFile: client.configureFile,
         events: client.events.map((event) {
           final id = event.identity;
           return AnimeRoomEvent(
@@ -280,8 +282,6 @@ typedef AnimeResolvedMedia = ({
 const _sourceDenied = AnimeGatewayException(AnimeGatewayError.denied);
 const _sourceMissing = AnimeGatewayException(AnimeGatewayError.invalidResponse);
 
-String _refDigest(String ref) => 'sha256:${sha256.convert(utf8.encode(ref))}';
-
 /// 仅随选集表保留本次所有线路，规则停用、覆盖、回滚或工作区清除均撤销授权。
 typedef _AnimeSelection = ({String id, String ref, String query, bool Function() valid, List<rule.AnimeRuleRoad> roads});
 
@@ -300,9 +300,14 @@ AnimeSourceHit _sourceHit(AnimeSearchHit<Object?> hit, [rule.AnimeRuleSearchResu
   retryAt: hit.retryAt,
 );
 
-final class AnimeSourcesBinding implements AnimeSourcePort {
+final class AnimeSourcesBinding implements AnimeSourcePort, AnimeSourceChallengePort {
   AnimeSourcesBinding(this.workspace);
   final AnimeGatewayWorkspace workspace;
+
+  @override
+  Future<bool> verifySource(String id, {required Future<void> cancel}) =>
+      workspace.extensionSearch.verifySource(id, workspace.mediaResolver, cancel: cancel);
+
   final _selections = Expando<_AnimeSelection>();
   // 选源面板按结果对象绑定检索词和授权，多个番并发搜同一来源也不会串词。
   // 旧调用方只交回来源编号时，仍按该来源最近一次成功查询复核授权。
@@ -382,7 +387,12 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
     }
     final grant = hit == null ? _searchGrants[id] : _hitGrants[hit];
     if (grant == null) throw _sourceDenied;
-    return _chapters(id, sourceRef, grant.valid, grant.query, cancel);
+    try {
+      return await _chapters(id, sourceRef, grant.valid, grant.query, cancel);
+    } on AnimeGatewayException catch (error) {
+      if (error.requiresVerification) throw const AnimeSourceChallenge();
+      rethrow;
+    }
   }
 
   Future<rule.AnimeRuleChaptersResult> _chapters(
@@ -419,7 +429,7 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
     return selected;
   }
 
-  // 首帧确认后才保存摘要和改过的检索词，不落库网页地址、直链或临时授权参数。
+  // [人工决策-2026-12-24 17:20:00] 首帧确认后保存公开条目标识。直链、会话与临时参数不落库。
   Future<void> _remember(AnimeSubject subject, _AnimeSelection selection, String roadKey) async {
     try {
       if (!selection.valid() || workspace.currentSettings.incognito) return;
@@ -428,7 +438,8 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
           subjectId: subject.subjectId,
           sourceId: selection.id,
           roadKey: roadKey,
-          sourceSubjectId: _refDigest(selection.ref),
+          sourceSubjectId: animeSourceRefDigest(selection.ref),
+          sourceRef: selection.ref,
           searchAlias: selection.query == subject.displayTitle ? '' : selection.query,
           updatedAt: DateTime.now().toUtc(),
         ),
@@ -449,7 +460,9 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
     final String ref;
     if (binding != null) {
       // 已确认的条目消失时，即便只剩一部同名作品也必须重新认领。
-      final original = results.items.where((e) => _refDigest(e.sourceRef) == binding.sourceSubjectId).firstOrNull;
+      final original = results.items
+          .where((e) => animeSourceRefDigest(e.sourceRef) == binding.sourceSubjectId)
+          .firstOrNull;
       if (original == null) return outcome(AnimeSourceStatus.reselect);
       ref = original.sourceRef;
     } else {
@@ -477,7 +490,36 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
   ) async {
     final search = StreamIterator(
       workspace.router.search<_SourceMatch>(subject.displayTitle, {
-        id: (_, stop) => _find(subject, id, binding, stop),
+        id: (_, stop) async {
+          final ref = binding.sourceRef;
+          // 优先直接取回原集表，旧记录或条目已失效时才按原检索词与摘要回查。
+          if (ref != null) {
+            try {
+              await workspace.extensions.requireEnabled(id);
+            } on StateError {
+              throw _sourceDenied;
+            }
+            final valid = workspace.extensions.validWhileUnchanged(id);
+            try {
+              final chapters = await _chapters(id, ref, valid, binding.searchAlias, stop);
+              if (chapters.roads.isNotEmpty) {
+                return (
+                  hit: AnimeSourceHit(sourceId: id, status: AnimeSourceStatus.ok),
+                  selection: _selections[chapters.roads.first],
+                );
+              }
+            } on AnimeGatewayException catch (error) {
+              // 重开工作区后，站点跳转授权需要先重新搜索获取。
+              final recheck =
+                  error.code == AnimeGatewayError.invalidResponse ||
+                  error.code == AnimeGatewayError.denied ||
+                  error.statusCode == 404 ||
+                  error.statusCode == 410;
+              if (!recheck || !valid() || error.requiresVerification) rethrow;
+            }
+          }
+          return _find(subject, id, binding, stop);
+        },
       }),
     );
     try {
@@ -494,7 +536,7 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
           throw const AnimeGatewayException(AnimeGatewayError.timeout);
         case AnimeSearchStatus.failed:
           throw const AnimeGatewayException(AnimeGatewayError.network);
-        case AnimeSearchStatus.ok || AnimeSearchStatus.denied:
+        case AnimeSearchStatus.ok || AnimeSearchStatus.denied || AnimeSearchStatus.needVerify:
           return hit.value?.selection ?? (throw StateError('原片源不可用，请重新选择片源'));
       }
     } finally {
@@ -511,12 +553,29 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
       selection = _selection(request);
     } else {
       if (id.isEmpty) throw StateError('请在此设备选择片源');
-      final bindings = await workspace.listSourceBindings(subject.subjectId);
-      final binding = bindings.where((item) => item.sourceId == id).firstOrNull;
-      final digest = request.progress?.sourceDigest;
-      if (binding == null || digest != null && binding.sourceSubjectId != digest) {
-        throw StateError('请重新确认原片源条目');
+      final key = (subject.subjectId, id);
+      final latest = (await workspace.loadDownloadBindings({key}))[key];
+      final progress = request.progress;
+      final digest = progress?.sourceDigest;
+      final original = latest != null && (digest == null || latest.sourceSubjectId == digest) ? latest : null;
+      final ref = progress?.sourceRef;
+      // [人工决策-2026-12-24 17:20:00] 逐集保留历史条目，同番同源换过版本也能按旧进度恢复。
+      var binding = original;
+      if (ref != null &&
+          digest != null &&
+          progress != null &&
+          progress.sourceId == id &&
+          progress.subjectId == subject.subjectId) {
+        binding = AnimeSourceBinding(
+          subjectId: subject.subjectId,
+          sourceId: id,
+          sourceSubjectId: digest,
+          sourceRef: ref,
+          searchAlias: original?.searchAlias ?? '',
+          updatedAt: progress.updatedAt,
+        );
       }
+      if (binding == null) throw StateError('请重新确认原片源条目');
       selection = await _recoverSelection(subject, id, binding, cancel);
     }
     final episodes = await workspace.listEpisodes(subject.subjectId);
@@ -538,10 +597,12 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
   }
 
   // 打开换源面板才触发搜索。每个来源从匹配到取集共用一个路由名额和取消信号。
-  Stream<AnimePlayerSourceBatch> alternatives(AnimePlayerArgs args) async* {
+  Stream<AnimePlayerSourceBatch> alternatives(AnimePlayerArgs args, {String? only}) async* {
     if (!workspace.allows(NetworkService.animeBrowse)) throw _sourceDenied;
     final subject = args.subject;
-    final installed = await workspace.extensions.installed();
+    final installed = only == null
+        ? await workspace.extensions.installed()
+        : [await workspace.extensions.requireEnabled(only)];
     final names = {for (final e in installed) if (e.enabled && e.id != args.current!.sourceId) e.id: e.name};
     final bindings = {
       for (final value in await workspace.listSourceBindings(subject.subjectId)) value.sourceId: value,
@@ -593,10 +654,10 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
     final installed = await workspace.extensions.requireEnabled(selection.id);
     if (!selection.valid()) throw _sourceDenied;
     final name = installed.name;
-    final direct = installed.package?.script == null;
     final router = workspace.router;
     final routes = _measurements(selection.id);
-    final digest = _refDigest(selection.ref);
+    final digest = animeSourceRefDigest(selection.ref);
+    final sourceRef = animeResumableSourceRef(selection.ref, digest);
     final names = {for (final route in installed.package?.manifest.routes ?? const []) route.id: route.name};
     final options = <AnimePlayerSource>[];
     for (final (index, road) in selection.roads.indexed) {
@@ -628,6 +689,7 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
           roadName: road.name,
           episodes: List.unmodifiable(episodes),
           sourceDigest: digest,
+          sourceRef: sourceRef,
           ruleName: installed.rule?.name ?? installed.package?.manifest.name ?? name,
           rank: rank,
           score: router.playbackScore(selection.id),
@@ -639,8 +701,9 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
             }
           },
           onFirstFrame: () => _remember(subject, selection, 'road:$index'),
-          canAutoPlay: (episode) =>
-              direct && selection.valid() && _mediaFormat(road.episodes[requests[episode.episodeId]!.episodeIndex].url) != null,
+          // [人工决策-2026-12-24 17:20:00] 脚本、网页和直链共用逐集授权与解析。
+          canAutoNext: true,
+          canAutoPlay: (episode) => selection.valid() && requests.containsKey(episode.episodeId),
           resolveAuto: (episode, cancel) => _play(requests[episode.episodeId]!, cancel, autoNext: true),
           resolve: (episode, cancel) => _play(requests[episode.episodeId]!, cancel),
         ),
@@ -670,6 +733,8 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
           (url, {required allowedHosts, required generation, required headers, required cancel, required body}) =>
               media.registerHls(
                 url,
+                sourceId: selection.id,
+                filterAds: workspace.currentSettings.filterHlsAds,
                 allowedHosts: allowedHosts,
                 generation: generation,
                 headers: headers,
@@ -681,6 +746,8 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
       registerStream: (url, {required allowedHosts, required generation, required headers, required cancel}) =>
           media.registerStream(
             url,
+            sourceId: selection.id,
+            filterAds: workspace.currentSettings.filterHlsAds,
             allowedHosts: allowedHosts,
             generation: generation,
             headers: headers,
@@ -689,6 +756,9 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
             isAuthorized: authorized,
           ),
       url: (lease) => lease.url,
+      lastRequest: (lease) => lease.lastRequest,
+      detectedPlaylist: (lease) => lease.detectedPlaylist,
+      isAuthorized: authorized,
       release: (lease) => media.releaseLease(lease.leaseId),
       subtitle: (lease) => sidecar(lease, input.subtitle, AnimeSidecarKind.subtitle),
       danmaku: (lease) => sidecar(lease, input.danmaku, AnimeSidecarKind.danmaku),
@@ -696,15 +766,14 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
     return player.direct((_) => input.candidate, input.allowedHosts)(request.episode, cancel);
   }
 
-  Future<AnimeResolvedMedia> downloadMedia(AnimePlayLaunchRequest request, {Future<void>? cancel, bool recover = false}) async =>
-      _media(request, _selection(request), cancel ?? Completer<void>().future, download: true, recover: recover);
+  Future<AnimeResolvedMedia> downloadMedia(AnimePlayLaunchRequest request, {Future<void>? cancel}) async =>
+      _media(request, _selection(request), cancel ?? Completer<void>().future, download: true);
 
   Future<AnimeResolvedMedia> _media(
     AnimePlayLaunchRequest request,
     _AnimeSelection selection,
     Future<void> cancel, {
     bool download = false,
-    bool recover = false,
     bool autoNext = false,
   }) async {
     final purpose = download ? NetworkService.animeDownload : NetworkService.animeBrowse;
@@ -716,7 +785,6 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
     final config = installed.rule;
     final entry = request.road!.episodes[request.episodeIndex];
     var address = entry.url;
-    if (autoNext && (installed.package?.script != null || _mediaFormat(address) == null)) throw _sourceDenied;
     Map<String, Object?> result = const {};
     if (installed.package?.script != null && manifest!.capabilities.contains('resolve')) {
       final output = await workspace.extensionSearch.resolve(id, {
@@ -729,7 +797,8 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
       result = output;
       address = output['url'] as String;
     }
-    final url = animePublicUri(address);
+    // [人工决策-2026-12-24 17:20:00] 解析出的媒体可以在动态公网 CDN。字幕、弹幕仍按原扩展授权。
+    final url = animePublicMediaUri(address);
     if (url == null || !selection.valid()) throw _sourceDenied;
     final origins = config == null ? const <String>{} : animeRuleOrigins(config);
     final hosts = <String>{
@@ -741,58 +810,57 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
           if (entry.methods.contains('GET')) entry.origin.host,
       ],
     };
-    final agent = config?.userAgent.trim() ?? '';
-    final ref = config?.referer.trim() ?? '';
-    final referer = ref.isEmpty ? null : animePublicUri(ref) ?? (throw _sourceDenied);
     final headers = <String, String>{
-      if (agent.isNotEmpty) 'user-agent': agent,
-      if (referer != null) 'referer': referer.toString(),
+      if (config != null) ...animeBrowserHeaders(config, url),
+      if (result['headers'] case final Map<String, Object?> fields)
+        for (final field in fields.entries)
+          if (field.value is String &&
+              const {'referer', 'user-agent', 'origin', 'cookie'}.contains(field.key.toLowerCase()))
+            field.key.toLowerCase(): field.value as String,
+      ...workspace.extensionSearch.cookieJar.headersFor(id, url),
     };
+    final agent = headers['user-agent'] ?? animeBrowserUserAgent;
+    final ref = headers['referer'];
+    final referer = ref == null ? null : animePublicMediaUri(ref) ?? (throw _sourceDenied);
+    final origin = headers['origin'];
     final valid = selection.valid;
-    bool allowed(Uri target) =>
-        valid() && (manifest?.allows(target, 'GET', headers) ?? origins.contains(target.origin));
-    if (!allowed(url)) throw _sourceDenied;
+    bool allowed(Uri target) => valid() && (manifest?.allows(target, 'GET') ?? origins.contains(target.origin));
 
     final type = switch (result['format']) {
       'mp4' => AnimeMediaFormat.mp4,
-      'hls' => AnimeMediaFormat.hls,
+      'hls' || 'm3u8' => AnimeMediaFormat.hls,
+      'other' || 'stream' => AnimeMediaFormat.other,
       null => _mediaFormat(address),
       _ => throw _sourceMissing,
     };
     final AnimeMediaCandidate candidate;
     if (type == null && config?.useWebview == true) {
-      if (recover) throw StateError('网页线路须重新手选');
-      // 原生观察桥只识别 HTTPS 默认端口的整站授权。受限路径或方法不能放大成整站权限。
-      hosts.retainWhere((host) {
-        final site = Uri.https(host, '/');
-        if (manifest == null) return origins.contains(site.origin);
-        return manifest.capabilities.contains('resolve') &&
-            manifest.allows(site, 'GET', headers) &&
-            manifest.allows(site, 'POST', headers);
-      });
-      if (!hosts.contains(url.host)) throw _sourceDenied;
+      // 只核对签名扩展的首个导航。页面内第三方播放器和重定向交给隔离浏览器复查公网地址。
+      if (manifest != null && (!manifest.capabilities.contains('resolve') || !allowed(url))) throw _sourceDenied;
       candidate = await _observe(
         AnimeMediaResolveRequest(
+          sourceId: workspace.extensions.mediaPartition(id),
           episodePageUrl: url,
-          allowedHosts: hosts,
-          userAgent: agent.isEmpty ? null : agent,
+          allowedHosts: {url.host},
+          userAgent: agent,
           referer: referer,
+          cookie: headers['cookie'],
           useLegacyIframeParser: config!.useLegacyParser,
         ),
         id,
-        allowed,
         cancel,
         download: download,
       );
     } else {
-      if (type == null) throw _sourceMissing;
       candidate = AnimeMediaCandidate(
         url: url,
-        format: type,
+        format: type ?? AnimeMediaFormat.other,
         httpMethod: 'GET',
         discoveredBy: 'direct',
-        userAgent: agent.isEmpty ? null : agent,
+        userAgent: agent,
         referer: referer,
+        origin: origin == null ? null : animePublicMediaUri(origin) ?? (throw _sourceDenied),
+        cookie: headers['cookie'],
       );
     }
     Uri? sidecar(String key) {
@@ -826,13 +894,13 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
   Future<AnimeMediaCandidate> _observe(
     AnimeMediaResolveRequest input,
     String id,
-    bool Function(Uri) allowed,
     Future<void> cancel, {
     required bool download,
   }) async {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
     if (!workspace.allows(NetworkService.animeWebResolve) ||
         !input.isValid ||
-        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+        lifecycle != AppLifecycleState.resumed && lifecycle != AppLifecycleState.inactive) {
       throw _sourceDenied;
     }
     final bridge = workspace.mediaResolver;
@@ -857,13 +925,12 @@ final class AnimeSourcesBinding implements AnimeSourcePort {
               throw const AnimeGatewayException(AnimeGatewayError.timeout);
             },
           );
+      if (outcome.status == AnimeMediaResolveStatus.timedOut) {
+        throw const AnimeGatewayException(AnimeGatewayError.timeout);
+      }
       if (outcome.status != AnimeMediaResolveStatus.found) throw _sourceMissing;
       for (final item in outcome.candidates) {
-        if (allowed(item.url) &&
-            input.allowedHosts.contains(item.url.host) &&
-            (!download ||
-                item.httpMethod == 'GET' &&
-                    (item.format == AnimeMediaFormat.hls || item.format == AnimeMediaFormat.mp4))) {
+        if (animePublicHttp(item.url) && (!download || item.format != AnimeMediaFormat.unknown)) {
           return item;
         }
       }
@@ -970,8 +1037,10 @@ final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort,
       episodeId: request.episodeId,
       sourceId: request.sourceId,
       roadKey: request.roadKey,
+      sourceRef: request.sourceRef,
+      searchAlias: request.road == null || workspace.currentSettings.incognito ? '' : sources._selection(request).query,
       sourceDigest: switch (request.sourceRef) {
-        final ref? => _refDigest(ref),
+        final ref? => animeSourceRefDigest(ref),
         null when request.offlinePath != null => _verified?.id.sourceDigest,
         null => request.progress?.sourceDigest,
       },
@@ -1022,13 +1091,16 @@ final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort,
     }
     if (old?.status == AnimeDownloadStatus.queued || old?.status == AnimeDownloadStatus.running) return true;
     if (!valid() || !workspace.allows(NetworkService.animeDownload)) return false;
-    final media = await sources.downloadMedia(request, cancel: cancel, recover: expectedId != null);
+    final media = await sources.downloadMedia(request, cancel: cancel);
     final candidate = media.candidate;
-    // POST 只授权本次播放读取观察到的正文，不能交给下载队列重放。
-    if (candidate.httpMethod != 'GET' || !identical(queue, workspace.downloads)) return false;
+    // [人工决策-2026-12-24 17:20:00] 下载也能复用观察到的 POST 清单，不重放原始请求。
+    final postHls =
+        candidate.httpMethod == 'POST' && candidate.format == AnimeMediaFormat.hls && candidate.manifestBody != null;
+    if (candidate.httpMethod != 'GET' && !postHls || !identical(queue, workspace.downloads)) return false;
     final kind = switch (candidate.format) {
       AnimeMediaFormat.hls => AnimeDownloadKind.hls,
       AnimeMediaFormat.mp4 => AnimeDownloadKind.mp4,
+      AnimeMediaFormat.other => AnimeDownloadKind.auto,
       _ => null,
     };
     if (kind == null) return false;
@@ -1048,7 +1120,10 @@ final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort,
       allowedHosts: media.allowedHosts,
       allowTarget: media.allowTarget,
       authorized: media.valid,
-      headers: {'user-agent': ?candidate.userAgent, 'referer': ?candidate.referer?.toString()},
+      manifestBody: postHls ? candidate.manifestBody : null,
+      refreshOnResume: candidate.discoveredBy != 'direct',
+      filterAds: settings.filterHlsAds,
+      headers: candidate.headers,
       danmaku: comments && mapped == null ? media.danmaku : null,
       invalidDanmaku: comments && mapped == null && media.invalidDanmaku,
       invalidSubtitle: media.invalidSubtitle,
@@ -1108,7 +1183,7 @@ final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort,
     for (final task in queue.tasks) {
       final id = task.id;
       final digest = id.sourceDigest;
-      if (!task.needsSource || digest == null || task.metadata?.subject == null) continue;
+      if (!task.needsSource || digest == null || task.metadata?.subject == null && id.sourceRef == null) continue;
       if (taskKey == null ? task.status != AnimeDownloadStatus.paused : task.taskKey != taskKey) continue;
       if (sidecar == null && task.status == AnimeDownloadStatus.completed ||
           sidecar != null && task.sidecarStatus[sidecar] != AnimeSidecarStatus.failed) {
@@ -1122,18 +1197,30 @@ final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort,
     for (final entry in groups.entries) {
       if (!current()) break;
       final (subjectId, sourceId, digest) = entry.key;
-      final subject = entry.value.first.metadata!.subject!;
-      if (subject.displayTitle.trim().isEmpty || subject.displayTitle == subjectId) continue;
+      final subject =
+          entry.value.first.metadata?.subject ??
+          AnimeSubject(
+            subjectId: subjectId,
+            title: subjectId,
+            updatedAt: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+          );
       try {
         final saved = aliases[(subjectId, sourceId)];
-        final binding = saved != null && saved.sourceSubjectId == digest
-            ? saved
-            : AnimeSourceBinding(
-                subjectId: subjectId,
-                sourceId: sourceId,
-                sourceSubjectId: digest,
-                updatedAt: subject.updatedAt,
-              );
+        final original = entry.value.first.id;
+        final history = saved?.sourceSubjectId == digest ? saved : null;
+        final binding = AnimeSourceBinding(
+          subjectId: subjectId,
+          sourceId: sourceId,
+          sourceSubjectId: digest,
+          sourceRef: original.sourceRef ?? history?.sourceRef,
+          searchAlias: original.searchAlias.isEmpty ? history?.searchAlias ?? '' : original.searchAlias,
+          updatedAt: subject.updatedAt,
+        );
+        if (binding.sourceRef == null &&
+            binding.searchAlias.isEmpty &&
+            (subject.displayTitle.trim().isEmpty || subject.displayTitle == subjectId)) {
+          continue;
+        }
         final selected = await sources._recoverSelection(subject, sourceId, binding, cancel);
         final wanted = {
           for (final task in entry.value) (task.id.roadKey, task.id.episodeId): task,
@@ -1218,11 +1305,18 @@ final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort,
     await downloadsReady();
     if (!current()) return false;
     final id = _completed(taskKey);
+    final metadata = workspace.downloads.task(taskKey)?.metadata;
+    final episode = metadata?.episode ?? _offlineEpisode(id);
+    final number = episode.episodeNumber;
+    final label = number > 0 && number.isFinite
+        ? '第${number == number.truncate() ? number.toInt() : number}集'
+        : episode.title;
     final generation = workspace.captureGeneration();
     final store = workspace.offlineStore;
     bool valid() => current() && generation() && identical(workspace.downloads.task(taskKey)?.id, id);
     return store.readForExport(taskKey, kind, (file) {
-      return AnimeExternalExport(store.root.parent).episode(taskKey, kind, file, current: valid);
+      return AnimeExternalExport(store.root.parent)
+          .episode(taskKey, kind, file, current: valid, title: metadata?.subject?.displayTitle, episodeLabel: label);
     });
   }
 

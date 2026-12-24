@@ -52,6 +52,37 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('图集支持公网 HTTP 非标准端口，跳转到内网时停止请求', (tester) async {
+    for (final external in [true, false]) {
+      final initial = Uri.parse('http://cdn.example.com:8080/image.png');
+      final next = Uri.parse(external
+          ? 'http://assets.example.com:8081/image.png'
+          : 'http://192.168.1.2:8081/image.png');
+      final requests = <Uri>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Material(
+            child: MediaImage(
+              url: initial,
+              createClient: () => MockClient((request) async {
+                requests.add(request.url);
+                if (request.url == initial) {
+                  return http.Response('', 302, headers: {'location': next.toString()}, isRedirect: true);
+                }
+                return http.Response.bytes(png, 200);
+              }),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(requests, [initial, if (external) next]);
+      expect(find.byType(Image), external ? findsOneWidget : findsNothing);
+      expect(find.text('重试图片'), external ? findsNothing : findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
+
   testWidgets('同一组件换图片时取消旧请求并忽略迟到响应', (tester) async {
     final oldResponse = Completer<http.Response>();
     final key = GlobalKey();

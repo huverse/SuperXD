@@ -44,14 +44,20 @@ MangaRemoteServerConfig _config({
 
 class _Policy extends ChangeNotifier implements NetworkPolicy {
   NetworkMode _mode = NetworkMode.local;
+  NetworkService? _denied;
 
   set mode(NetworkMode mode) {
     _mode = mode;
     notifyListeners();
   }
 
+  set denied(NetworkService? value) {
+    _denied = value;
+    notifyListeners();
+  }
+
   @override
-  bool allows(NetworkService service) => networkModeAllows(_mode, service);
+  bool allows(NetworkService service) => service != _denied && networkModeAllows(_mode, service);
 }
 
 void main() {
@@ -383,7 +389,7 @@ void main() {
       expect(imageRequests, 0);
     });
 
-    test('切到仅本机时中止自动下载，不影响本地备份，迟到响应不能发布', () async {
+    test('禁用自动维护时中止自动下载，不影响本地备份，迟到响应不能发布', () async {
       await prepare(1);
       await workspace.saveMaintenancePreferences(
         const MangaMaintenancePreferences(autoUpdate: true, autoDownloadNewChapters: true, autoBackup: true),
@@ -397,7 +403,7 @@ void main() {
       booksWithNewChapters.add('b1');
       final pending = workspace.runMaintenanceNow(deadline: DateTime.now().add(const Duration(minutes: 2)));
       await started.future.timeout(const Duration(seconds: 5));
-      policy.mode = NetworkMode.local;
+      policy.denied = NetworkService.mangaAuto;
       final result = await pending.timeout(const Duration(seconds: 3));
       expect(result.lastBackupAt, isNotNull);
       expect((await workspace.downloads()).single.status, MangaDownloadStatus.paused);
@@ -405,7 +411,7 @@ void main() {
       expect(await workspace.offlineChapterIds((await workspace.library()).single.id), isEmpty);
     });
 
-    test('中途索回打断网络，迟到章节不入库，后续仅本机禁止自动维护联网', () async {
+    test('中途索回打断网络，迟到章节不入库，后续禁用自动维护禁止联网', () async {
       await prepare(2);
       final started = Completer<void>();
       final late = Completer<void>();
@@ -419,7 +425,7 @@ void main() {
       workspace.cancelMaintenance();
       expect((await pending.timeout(const Duration(seconds: 2))).lastUpdateAt, isNull);
       late.complete();
-      policy.mode = NetworkMode.local;
+      policy.denied = NetworkService.mangaAuto;
       await workspace.runMaintenanceNow();
       expect(updated, ['b1']);
       expect(await workspace.downloads(), isEmpty);
@@ -475,7 +481,9 @@ void main() {
     expect(requests.last.url.path, '/book');
   });
 
-  test('仅本机限制自动刷新，手动阅读可预取，删除后解绑且无法复用旧编号', () async {
+  test('禁用自动刷新时不自动更新，手动阅读可预取，删除后解绑且无法复用旧编号', () async {
+    await workspace.close();
+    await open(_Policy()..denied = NetworkService.mangaAuto);
     final book = await seed();
     final blocked = throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.restricted));
     final count = requests.length;

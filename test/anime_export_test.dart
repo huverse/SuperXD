@@ -12,6 +12,7 @@ import 'package:superxd/app_anime_binding.dart';
 import 'package:superxd/device/anime_external_export.dart';
 import 'package:superxd/domain/anime_danmaku_models.dart';
 import 'package:superxd/domain/anime_export.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
 import 'package:superxd/gateway/anime/anime_webdav_sync.dart';
@@ -20,6 +21,8 @@ import 'package:superxd/local/anime_sync_vault.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav_port.dart';
 
 const _files = MethodChannel('superxd/toolbox_files');
+const _cast = MethodChannel('superxd/anime_cast');
+const _resolve = MethodChannel('superxd/anime_resolve');
 const _episode = AnimeOfflineId(subjectId: 'bgm:42', episodeId: 'ep:1', sourceId: 'src', roadKey: 'line');
 const _video = '\x00\x00\x00\x14ftypisom12345678';
 const _vtt = 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n测试\n';
@@ -42,6 +45,7 @@ void main() {
   late AnimeBackupPort backup;
   late MemoryAnimeSyncKeyVault keys;
   final sent = <({File file, String mime, Uint8List bytes})>[];
+  final names = <String>[];
   var reject = false;
 
   setUpAll(() {
@@ -54,6 +58,22 @@ void main() {
     anime = await Directory(p.join(root.path, 'toolbox', 'anime')).create(recursive: true);
     episode = Directory(p.join(anime.path, 'downloads', key));
     sent.clear();
+    names.clear();
+    for (final channel in [_cast, _resolve]) {
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'renameExport');
+        final args = call.arguments as Map<Object?, Object?>;
+        expect(args.keys, unorderedEquals(['uri', 'filename', 'displayName']));
+        expect(args['filename'], matches(RegExp(r'^Anime_[0-9a-f]{32}\.[a-z0-9]+$')));
+        final name = args['displayName']! as String;
+        expect(name, isNot(contains(RegExp(r'[/\\:*?"<>|#%\n]'))));
+        expect(p.extension(name), p.extension(args['filename']! as String));
+        expect(channel, campusIsOhos ? _resolve : _cast);
+        names.add(name);
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    }
     reject = false;
     messenger.setMockMethodCallHandler(_files, (call) async {
       expect(call.method, 'publishAnime');
@@ -110,10 +130,51 @@ void main() {
     expect(await export(AnimeExportKind.mp4), isTrue);
     expect(await export(AnimeExportKind.subtitle), isTrue);
     expect(sent.map((item) => item.mime), ['video/mp4', 'text/vtt']);
+    expect(names, ['动漫 - 第1集.mp4', '动漫 - 第1集.vtt']);
     expect(sent.first.bytes, utf8.encode(_video));
     expect(utf8.decode(sent.last.bytes), _vtt);
     expect(await sent.first.file.exists(), isTrue);
     expect(await sent.last.file.exists(), isTrue);
+  });
+
+  test('三端仅按本轮导出的回执改名，番名与集号不能写出文件路径或凭据', () async {
+    await open({'video.mp4': _video});
+    final file = File(p.join(episode.path, 'video.mp4'));
+    final device = AnimeExternalExport(anime);
+    addTearDown(() => debugCampusOsOverride = null);
+    for (final os in [CampusOs.android, CampusOs.ios, CampusOs.ohos]) {
+      debugCampusOsOverride = os;
+      await device.episode(
+        key,
+        AnimeExportKind.mp4,
+        file,
+        title: '...繁星:远方/日记?',
+        episodeLabel: '第12集',
+        current: () => true,
+      );
+      expect(names.last, '繁星 远方 日记 - 第12集.mp4');
+      await device.episode(
+        key,
+        AnimeExportKind.mp4,
+        file,
+        title: 'https://host.example/token=a',
+        episodeLabel: 'Cookie: sample',
+        current: () => true,
+      );
+      expect(names.last, '动漫 - 正片.mp4');
+    }
+    expect(names, hasLength(sent.length));
+  });
+
+  test('改名失败明确区分已落盘的成品，不重发导出请求', () async {
+    await open({'video.mp4': _video});
+    messenger.setMockMethodCallHandler(_cast, (call) async {
+      final args = call.arguments as Map<Object?, Object?>;
+      expect(args['uri'], 'content://downloads/${args['filename']}');
+      return false;
+    });
+    await expectLater(export(AnimeExportKind.mp4), throwsA(isA<AnimeExportRenameFailed>()));
+    expect(sent, hasLength(1));
   });
 
   test('弹幕按 XML 和 JSON 往返，文本转义且去掉上游额外字段', () async {
@@ -122,6 +183,7 @@ void main() {
     expect(await export(AnimeExportKind.danmakuJson), isTrue);
     expect(await export(AnimeExportKind.danmakuXml), isTrue);
     expect(sent.map((item) => item.mime), ['application/json', 'application/xml']);
+    expect(names, ['动漫 - 第1集.json', '动漫 - 第1集.xml']);
     for (final item in sent) {
       final body = utf8.decode(item.bytes);
       expect(body, isNot(contains('omit')));
@@ -281,6 +343,7 @@ void main() {
     await open();
     final active = await keys.generate();
     expect(await backup.exportBackupToFile(active.fingerprint, current: () => true), isTrue);
+    expect(names, isEmpty);
     expect(sent.single.mime, 'application/zip');
     final entry = ZipDecoder().decodeBytes(sent.single.bytes, verify: true).single;
     expect(entry.name, 'SuperXD/anime/snapshot.sxdw');

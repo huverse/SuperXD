@@ -13,6 +13,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/life_money.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_devices.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_location.dart';
@@ -32,7 +33,7 @@ IconData pangguaiCategoryIcon(String category) => switch (category) {
 // 被占用的程序与位置照样列出、标「暂不可用」（11-28 用户：被占用的属于暂时不可用，要一眼看得出；藏起来时只剩一个位置会直接选上、连位置那行都不显示，看不出付的是哪边）。
 // 选好就试算，按钮上写服务端算的实付；点「下单并付款」时整串重发并核对实付，变了写明新价请人再点一次；下好单换成订单页并开始付。
 class PangguaiDevicePage extends StatefulWidget {
-  const PangguaiDevicePage({super.key, required this.service, required this.phone, this.goodsId, this.code, this.onClose}) : assert(goodsId != null || code != null);
+  const PangguaiDevicePage({super.key, required this.service, required this.phone, this.goodsId, this.code, this.onClose}) : assert((goodsId == null) != (code == null));
   final PangguaiService service;
   final String phone;
   final String? goodsId;
@@ -186,7 +187,15 @@ class _PangguaiDevicePageState extends State<PangguaiDevicePage> {
       _location = null;
     });
     try {
-      final orderId = await widget.service.place(widget.phone, goodsId: device.goodsId, skuId: sku.id, minutes: _minutes, expected: price, quotedItems: pangguaiItems(device, sku, _minutes));
+      final orderId = await widget.service.place(
+        widget.phone,
+        goodsId: device.goodsId,
+        skuId: sku.id,
+        minutes: _minutes,
+        expected: price,
+        quotedItems: pangguaiItems(device, sku, _minutes),
+        scanned: widget.goodsId == null && widget.code != null,
+      );
       if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
       _openOrder(orderId, expectedCents: price);
     } on PangguaiPriceChanged catch (changed) {
@@ -244,7 +253,7 @@ class _PangguaiDevicePageState extends State<PangguaiDevicePage> {
         child: SafeArea(
           bottom: false,
           child: device == null && _placement == null
-              ? (_error == null ? const Center(child: CampusLoading(label: '正在读取设备', network: true, remote: '胖乖生活')) : CampusLoadError(message: _error!, onRetry: () => unawaited(_load())))
+              ? (_error == null ? const Center(child: CampusLoading(label: '正在读取设备', network: true, remote: '胖乖生活')) : CampusLoadError(message: _error!, onRetry: () => unawaited(LifeHttpBrake.manualRetry(_load))))
               : ListView(
                   padding: campusScrollPadding(context, const EdgeInsets.all(16)),
                   children: [
@@ -415,10 +424,16 @@ class _PangguaiDevicePageState extends State<PangguaiDevicePage> {
       children: [
         FilledButton(
           style: campusProminent,
-          onPressed: price != null && !_locked && !_quoting ? () => unawaited(_place(price, generation)) : null,
+          onPressed: price != null && !_locked && !_quoting
+              ? () => unawaited(error == null ? _place(price, generation) : LifeHttpBrake.manualRetry(() => _place(price, generation)))
+              : null,
           child: CampusBusyContent(busy: _placing || _quoting, label: label, busyLabel: _placing ? '下单中' : '正在算价', icon: const CampusIcon(CampusIcons.wallet)),
         ),
         if (error != null) ...[const SizedBox(height: CampusGap.medium), Text(error, style: TextStyle(color: palette.danger))],
+        if (error != null && price == null && !_quoting && _ready) ...[
+          const SizedBox(height: CampusGap.small),
+          Align(child: OutlinedButton.icon(onPressed: () => unawaited(LifeHttpBrake.manualRetry(_quote)), icon: const CampusIcon(CampusIcons.sync), label: const Text('重试'))),
+        ],
         if (location == PangguaiLocationProblem.denied || location == PangguaiLocationProblem.disabled) ...[
           const SizedBox(height: CampusGap.small),
           Align(child: OutlinedButton.icon(onPressed: () => unawaited(widget.service.locator.openSettings(location!)), icon: const CampusIcon(CampusIcons.settings), label: const Text('去设置'))),

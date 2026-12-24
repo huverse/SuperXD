@@ -38,13 +38,25 @@ picture.Image? decodeChaoxingPhoto(List<int> bytes) {
   }
 }
 
-// 上传前把照片随机裁一刀、转一个小角度，再按旋转后的安全内接矩形裁齐：
-// 同一张照片反复用会被教师端比对出来，转过的像素也骗过按文件哈希查重的做法。
-Uint8List chaoxingStylizePhoto(List<int> bytes, {Random? random}) {
+picture.Image _readPhoto(List<int> bytes) {
   final source = decodeChaoxingPhoto(bytes);
   if (source == null || source.width < 16 || source.height < 16) {
     throw const ChaoxingFailure(ChaoxingFailureCode.invalidInput, chaoxingPhotoUnreadableMessage);
   }
+  return source;
+}
+
+// [人工决策-2026-12-24 17:20:00] 普通拍照签到保留用户选取的整幅画面，只按原方向转成云盘要求的 JPEG。
+Uint8List chaoxingPrepareSignPhoto(List<int> bytes) {
+  final source = _readPhoto(bytes);
+  final photo = source.exif.imageIfd.hasOrientation ? picture.bakeOrientation(source) : source;
+  photo.exif = picture.ExifData();
+  return picture.encodeJpg(photo, quality: 92);
+}
+
+// 只用于用户主动选择的「重处理默认照片」。
+Uint8List chaoxingStylizePhoto(List<int> bytes, {Random? random}) {
+  final source = _readPhoto(bytes);
   final dice = random ?? Random();
   final cropRatio = 0.90 + dice.nextDouble() * 0.09;
   final cropWidth = max(1, (source.width * cropRatio).round());

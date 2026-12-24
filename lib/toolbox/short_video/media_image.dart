@@ -30,7 +30,7 @@ class MediaImage extends StatefulWidget {
 }
 
 class _MediaImageState extends State<MediaImage> {
-  static final _sharedHttp = CampusHttp('short_video_image');
+  static final _sharedHttp = CampusHttp.publicOnly('short_video_image');
   static final _fetchPool = Pool(4);
   static const _cacheMaxEntries = 40;
   static const _cacheMaxBytes = 24 * 1024 * 1024;
@@ -147,11 +147,11 @@ class _MediaImageState extends State<MediaImage> {
     }
   }
 
-  // 逐跳只认公网 https，最多跳 5 次；总共 15 秒、图片上限 12MB。每一跳经共用内核 CampusHttp 发：
+  // 逐跳只认公网 HTTP(S)，最多跳 5 次；总共 15 秒、图片上限 12MB。每一跳经共用内核 CampusHttp 发：
   // 到点或换图、离开时中断连接，开发者模式下每跳记一条状态、耗时与字节数（路径不带域名与查询串）。
   Future<Uint8List> _fetch(CampusHttp client, Future<void> abort) async {
     final watch = Stopwatch()..start();
-    var uri = toolboxPublicUrl(widget.url.toString(), httpsOnly: true);
+    var uri = toolboxPublicUrl(widget.url.toString());
     try {
       for (var redirect = 0; redirect < 5; redirect++) {
         final response = await client.send(
@@ -165,10 +165,7 @@ class _MediaImageState extends State<MediaImage> {
         if (response.isRedirect) {
           final location = response.headers['location'];
           if (location == null) throw const FormatException('缺少图片跳转地址');
-          uri = toolboxPublicUrl(
-            uri.resolve(location).toString(),
-            httpsOnly: true,
-          );
+          uri = toolboxPublicUrl(uri.resolve(location).toString());
           continue;
         }
         if (response.statusCode != 200) {

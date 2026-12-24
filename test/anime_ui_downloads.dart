@@ -234,10 +234,11 @@ class _Queue extends Fake implements AnimeWorkspacePort, AnimeDownloadsPort, Ani
 
   @override
   Future<void> resumeDownload(String taskKey) async => actions.add('resume/$taskKey');
+  bool recoveryAvailable = true;
   @override
   Future<bool> recoverDownload(String taskKey, {required Future<void> cancel, AnimeSidecarKind? sidecar}) async {
     actions.add('recover/$taskKey');
-    return true;
+    return recoveryAvailable;
   }
 
   @override
@@ -868,6 +869,18 @@ void downloadsTests() {
       await _press(tester, find.byTooltip('继续下载'));
       expect(queue.actions, ['recover/task1']);
       expect(find.byTooltip('关闭选源'), findsNothing);
+    },
+  );
+
+  _downloadTest(
+    '原条目不可用时直接打开选源，取消不会续传其它条目',
+    [_task(1, AnimeDownloadState.paused, needsSource: true, sourceDigest: 'sha256:${'b' * 64}')],
+    (tester, queue) async {
+      queue.recoveryAvailable = false;
+      await _press(tester, find.byTooltip('继续下载'));
+      expect(find.byTooltip('关闭选源'), findsOneWidget);
+      await _press(tester, find.byTooltip('关闭选源'));
+      expect(queue.actions, ['recover/task1']);
     },
   );
 

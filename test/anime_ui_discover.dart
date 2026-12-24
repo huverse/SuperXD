@@ -25,7 +25,15 @@ AnimeSubject _entry(int id, String title, {double score = 0, int votes = 0}) =>
 
 final _stars = _entry(1, '星轨', score: 9.1, votes: 20);
 final _lake = _entry(2, '湖畔', score: 7.5, votes: 40);
-final _flower = _entry(3, '花开', score: 8.3, votes: 3);
+final _flower = AnimeSubject(
+  subjectId: 'bgm:3',
+  bangumiId: 3,
+  title: '花开',
+  coverUrl: 'https://poster.example.test/3.jpg',
+  updatedAt: _now,
+  ratingScore: 8.3,
+  votes: 3,
+);
 
 class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
   @override
@@ -159,7 +167,7 @@ Future<void> _withBrowse(
   WidgetTester tester,
   Future<void> Function(_Browse workspace, AnimeService service) body, {
   bool fail = false,
-  bool manual = false,
+  bool denyBrowse = false,
   bool recent = false,
   bool completed = false,
   bool incognito = false,
@@ -167,7 +175,7 @@ Future<void> _withBrowse(
   double scale = 1.3,
 }) async {
   final workspace = _Browse()
-    ..autoBrowseAllowed = !manual
+    ..autoBrowseAllowed = !denyBrowse
     ..fail = fail
     ..recent = recent
     ..completed = completed;
@@ -277,6 +285,8 @@ void main() {
       expect(find.text('继续观看'), findsOneWidget);
       expect(tester.widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator)).value, .25);
       final card = find.byKey(ValueKey(('continue', _flower.subjectId)));
+      final cover = find.descendant(of: card, matching: find.byType(AnimePosterImage));
+      expect(tester.widget<AnimePosterImage>(cover).url, _flower.coverUrl);
       await _tap(tester, card);
       expect(workspace.launch?.episodeId, 'ep:12');
       expect(workspace.launch?.resumeMs, 30000);
@@ -299,29 +309,31 @@ void main() {
     });
   });
 
-  testWidgets('仅本机不自动请求，无痕隐藏历史，点按仍能浏览', (tester) async {
-    await _withBrowse(tester, manual: true, recent: true, incognito: true, (workspace, service) async {
-      expect(workspace.requests, isEmpty);
+  testWidgets('前台进入各栏直接加载，无痕仍隐藏历史', (tester) async {
+    await _withBrowse(tester, recent: true, incognito: true, (workspace, service) async {
       expect(find.byType(AnimeContinueStrip), findsNothing);
       expect(find.text('无痕中，不会新增记录'), findsOneWidget);
-      await _tap(tester, find.text('加载'));
-      expect(workspace.requests, [(null, 0, false)]);
-      expect(tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid)).manualFrom, 0);
+      expect(find.text('加载'), findsNothing);
       expect(find.text('星轨'), findsOneWidget);
       await _tap(tester, find.text('本季新番'));
-      expect(workspace.searches, isEmpty);
-      expect(find.text('仅本机模式未联网'), findsOneWidget);
-      await _tap(tester, find.text('加载'));
       expect(workspace.searches, hasLength(1));
       expect(find.text('当季番剧'), findsOneWidget);
       await _tap(tester, find.text('历年经典'));
-      expect(workspace.searches, hasLength(1));
+      expect(workspace.searches, hasLength(2));
+    });
+  });
+
+  testWidgets('明确关闭动漫浏览后不请求推荐和跨栏检索', (tester) async {
+    await _withBrowse(tester, denyBrowse: true, (workspace, service) async {
+      expect(workspace.requests, isEmpty);
+      await _tap(tester, find.text('本季新番'));
+      expect(workspace.searches, isEmpty);
+      expect(find.text('联网设置已关闭动漫浏览'), findsOneWidget);
     });
   });
 
   testWidgets('首屏不足时推荐预取沿用上游偏移与来源，合并重复结果', (tester) async {
     await _withBrowse(tester, (workspace, service) async {
-      expect(tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid)).manualFrom, isNull);
       expect(workspace.requests, [(null, 0, false), (null, 18, false)]);
       expect(workspace.sources, [null, AnimeCatalogSource.next]);
       expect(workspace.manual, [false, false]);
@@ -400,15 +412,17 @@ void main() {
   });
 
   testWidgets('推荐分页失败后原位重试，保留已有海报', (tester) async {
-    await _withBrowse(tester, manual: true, (workspace, service) async {
-      await _tap(tester, find.text('加载'));
+    await _withBrowse(tester, (workspace, service) async {
+      await _tap(tester, find.text('奇幻'));
       workspace.fail = true;
-      await _tap(tester, find.text('加载更多'));
-      expect(find.text('星轨'), findsOneWidget);
+      final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+      scroll.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      expect(find.text('长列表第38部'), findsOneWidget);
       workspace.fail = false;
       await _tap(tester, find.text('加载失败，点按重试'));
-      expect(workspace.requests.last, (null, 18, false));
-      expect(find.text('花开'), findsOneWidget);
+      expect(workspace.requests.last, ('奇幻', 40, false));
+      expect(find.text('加载失败，点按重试'), findsNothing);
     });
   });
 

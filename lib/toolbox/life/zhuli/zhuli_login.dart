@@ -15,15 +15,15 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_models.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_service.dart';
 
 // 住理生活的登录表单：手机号加 6 位数字密码；住理要图形验证码时原地出验证码（SVG，可换一张）再登；忘了密码进短信找回（人工决策见 zhuli_service.dart 文件头）。
-// consent 是第一次登录前的同意（由页面给，没同意不发请求）；phone 给了时是重新登录这个账号，手机号不能改。登录成功交回手机号。
+// phone 给了时是重新登录这个账号，手机号不能改。登录成功交回手机号。
 class ZhuliLoginForm extends StatefulWidget {
-  const ZhuliLoginForm({super.key, required this.service, required this.consent, required this.onSignedIn, this.phone, this.reason});
+  const ZhuliLoginForm({super.key, required this.service, required this.onSignedIn, this.phone, this.reason});
   final ZhuliService service;
-  final Future<bool> Function() consent;
   final ValueChanged<String> onSignedIn;
   final String? phone;
   // 为什么要重新登录（会话恢复不了时带过来的原话），写在表单上面。
@@ -68,6 +68,7 @@ class _ZhuliLoginFormState extends State<ZhuliLoginForm> {
   }
 
   Future<void> _submit() async {
+    if (_busy) return;
     final phone = _phone.text.trim(), password = _password.text.trim(), captcha = _captcha.text.trim();
     final problem = !RegExp(r'^1\d{10}$').hasMatch(phone)
         ? '手机号是 11 位数字'
@@ -80,13 +81,14 @@ class _ZhuliLoginFormState extends State<ZhuliLoginForm> {
       setState(() => _error = problem);
       return;
     }
+    final retry = _error != null;
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      if (!await widget.consent()) return;
-      await widget.service.signIn(phone, password, captcha: _needsCaptcha ? captcha : '');
+      Future<ZhuliSession> signIn() => widget.service.signIn(phone, password, captcha: _needsCaptcha ? captcha : '');
+      await (retry ? LifeHttpBrake.manualRetry(signIn) : signIn());
       TextInput.finishAutofillContext();
       if (mounted) widget.onSignedIn(phone);
     } on ZhuliException catch (error) {
@@ -188,7 +190,7 @@ class _ZhuliLoginFormState extends State<ZhuliLoginForm> {
                     null => _loadingCaptcha ? const CampusLoader(size: 24) : const SizedBox.shrink(),
                   },
                 ),
-                IconButton(tooltip: '换一张', onPressed: _loadingCaptcha || _busy ? null : () => unawaited(_refreshCaptcha()), icon: const CampusIcon(CampusIcons.sync)),
+                IconButton(tooltip: '换一张', onPressed: _loadingCaptcha || _busy ? null : () => unawaited(LifeHttpBrake.manualRetry(_refreshCaptcha)), icon: const CampusIcon(CampusIcons.sync)),
               ],
             ),
           ],
@@ -214,9 +216,8 @@ class _ZhuliLoginFormState extends State<ZhuliLoginForm> {
 
 // 加账号或重新登录某个账号的页面：登录成功交回手机号。
 class ZhuliLoginPage extends StatelessWidget {
-  const ZhuliLoginPage({super.key, required this.service, required this.consent, this.phone, this.reason});
+  const ZhuliLoginPage({super.key, required this.service, this.phone, this.reason});
   final ZhuliService service;
-  final Future<bool> Function() consent;
   final String? phone;
   final String? reason;
 
@@ -234,7 +235,7 @@ class ZhuliLoginPage extends StatelessWidget {
           children: [
             CampusSurface(
               padding: EdgeInsets.fromLTRB(16, campusFieldGap(context), 16, 16),
-              child: ZhuliLoginForm(service: service, consent: consent, phone: phone, reason: reason, onSignedIn: (phone) => Navigator.pop(context, phone)),
+              child: ZhuliLoginForm(service: service, phone: phone, reason: reason, onSignedIn: (phone) => Navigator.pop(context, phone)),
             ),
           ],
         ),
@@ -277,16 +278,19 @@ class _ZhuliResetPageState extends State<ZhuliResetPage> {
   bool get _phoneValid => RegExp(r'^1\d{10}$').hasMatch(_phone.text.trim());
 
   Future<void> _send() async {
+    if (_sending || _saving || _wait.value > 0) return;
     if (!_phoneValid) {
       setState(() => _error = '手机号是 11 位数字');
       return;
     }
+    final retry = _error != null;
     setState(() {
       _sending = true;
       _error = null;
     });
     try {
-      await widget.service.client.sendResetCode(_phone.text.trim());
+      Future<void> send() => widget.service.client.sendResetCode(_phone.text.trim());
+      await (retry ? LifeHttpBrake.manualRetry(send) : send());
       if (!mounted) return;
       _timer?.cancel();
       setState(() => _wait.value = 60);
@@ -312,6 +316,7 @@ class _ZhuliResetPageState extends State<ZhuliResetPage> {
   }
 
   Future<void> _save() async {
+    if (_sending || _saving) return;
     final code = _code.text.trim(), password = _password.text.trim();
     final problem = !_phoneValid
         ? '手机号是 11 位数字'
@@ -326,12 +331,14 @@ class _ZhuliResetPageState extends State<ZhuliResetPage> {
       setState(() => _error = problem);
       return;
     }
+    final retry = _error != null;
     setState(() {
       _saving = true;
       _error = null;
     });
     try {
-      await widget.service.client.resetPassword(_phone.text.trim(), code: code, password: password);
+      Future<void> save() => widget.service.client.resetPassword(_phone.text.trim(), code: code, password: password);
+      await (retry ? LifeHttpBrake.manualRetry(save) : save());
       if (mounted) Navigator.pop(context, _phone.text.trim());
     } on ZhuliException catch (error) {
       if (mounted) setState(() => _error = error.message);

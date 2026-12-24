@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -6,6 +8,7 @@ import 'package:superxd/app_services.dart';
 import 'package:superxd/app_session.dart';
 import 'package:superxd/app_shell.dart';
 import 'package:superxd/device/ohos_drop.dart';
+import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/local/legal_notice_memory.dart';
 import 'package:superxd/page/legal_page.dart';
 import 'package:superxd/page/today_page.dart';
@@ -13,6 +16,13 @@ import 'package:superxd/domain/campus_platform.dart';
 
 import 'fixture_campus_gateway.dart';
 import 'page_fixture_support.dart';
+
+class _SwitchingAccounts extends FixtureAccounts {
+  _SwitchingAccounts(super.inner) : super(signedIn: true);
+
+  @override
+  int generation = 1;
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -69,6 +79,75 @@ void main() {
     }
     expect(received.single.mimeType, 'application/pdf');
     expect(received.single.path, '/cache/ohos_drop/drop-1.pdf');
+  });
+
+  testWidgets('小艺直接查询下一节课，首次同意、有效期、前台和账号代次仍生效', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    const requests = MethodChannel('superxd/ohos_requests');
+    const drops = MethodChannel('superxd/ohos_drop');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    debugCampusOsOverride = CampusOs.ohos;
+    for (final channel in [requests, drops]) {
+      messenger.setMockMethodCallHandler(channel, (_) async => null);
+    }
+    addTearDown(() {
+      debugCampusOsOverride = null;
+      for (final channel in [requests, drops]) {
+        messenger.setMockMethodCallHandler(channel, null);
+      }
+    });
+    final fixtures = pageFixtures();
+    VoidCallback? onRead;
+    final accounts = _SwitchingAccounts(FixtureCampusGateway(readText: (name) async {
+      onRead?.call();
+      return fixtures[name]!;
+    }));
+    final today = campusNow();
+    await accounts.inner.setTermStart(pageTerm, formatCampusDate(today.subtract(Duration(days: today.weekday - 1))));
+    final session = AppSession(accounts);
+    await session.restore();
+    final legal = LegalNoticeMemory.memory();
+    await tester.pumpWidget(SuperXdApp(session: session, backgroundPhase: .18, services: AppServices(legal: legal)));
+    await tester.pumpAndSettle();
+    Future<Object?> query({int ttl = 30000}) async {
+      final call = MethodCall('receive', {'value': 'course', 'expires': DateTime.now().millisecondsSinceEpoch + ttl});
+      final result = Completer<Object?>();
+      unawaited(messenger.handlePlatformMessage(requests.name, requests.codec.encodeMethodCall(call), (data) {
+        result.complete(requests.codec.decodeEnvelope(data!));
+      }));
+      await tester.pumpAndSettle();
+      expect(find.text('允许小艺查询下一节课？'), findsNothing);
+      expect(result.isCompleted, isTrue);
+      return result.future;
+    }
+
+    expect(await query(), isNull);
+    await legal.markAgreed(legalRevision - 1);
+    expect(await query(ttl: -1), isNull);
+    expect(await query(ttl: 60000), isNull);
+    for (var i = 0; i < 2; i++) {
+      final answer = await query();
+      expect(answer, matches(RegExp(r'^.+，\d+月\d+日 \d\d:\d\d，.+$')));
+      expect(answer, isNot(contains(pageStudent.loginId)));
+      expect(answer, isNot(contains('合成教师')));
+    }
+    onRead = () {
+      onRead = null;
+      for (final state in [AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+    };
+    expect(await query(), isNull);
+    expect(onRead, isNull);
+    onRead = () {
+      onRead = null;
+      accounts.generation++;
+    };
+    expect(await query(), isNull);
+    expect(accounts.generation, 2);
+    await tester.pumpWidget(const SizedBox());
+    session.dispose();
+    legal.dispose();
   });
 
   testWidgets('同意前丢弃冷启动拖入，同意后只提示，主动复制才写入剪贴板', (tester) async {

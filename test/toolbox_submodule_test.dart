@@ -149,7 +149,7 @@ void main() {
       expect((life.name, life.flag, life.builder), ('生活', null, null));
       expect(toolboxVisible(life), isTrue);
       final lab = roots.singleWhere((module) => module.id == 'lab');
-      expect((lab.name, lab.flag, lab.builder, lab.notice != null), ('实验室', null, null, true));
+      expect((lab.name, lab.flag, lab.builder, lab.notice), ('实验室', null, null, null));
       // 实验室本身不挂开关，子模块手写文档默认开启，因此默认可见；远程关停后实验室同步隐藏。
       expect(toolboxVisible(lab), isTrue);
       final panache = lab.children.singleWhere((module) => module.id == 'lab.panache');
@@ -271,13 +271,13 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('实验室页面显示顶部实验提示与开启的测试子模块', (tester) async {
+    testWidgets('实验室页面显示开启的测试子模块且不再展示冗余实验提示', (tester) async {
       final runtime = ToolboxRuntime.testing(catalog: toolboxCatalog, store: fixture.store, downloads: fixture.manager);
       final lab = runtime.module('lab')!;
+      expect(lab.notice, isNull);
       await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ToolboxPage(runtime: runtime, parent: lab, features: _Gate({panacheFlag.id}))));
       await tester.pumpAndSettle();
       expect(find.text('实验室'), findsOneWidget);
-      expect(find.text(lab.notice!), findsOneWidget);
       expect(find.text('手写文档'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });

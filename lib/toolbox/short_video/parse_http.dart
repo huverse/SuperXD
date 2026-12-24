@@ -37,12 +37,12 @@ class ParseHttp {
         final seconds = int.tryParse(response.headers['retry-after'] ?? '');
         throw ParseFailure(
           ParseFailureCode.rateLimited,
-          '解析服务限流，请稍后再试',
+          '解析服务限流（HTTP 429），请稍后再试',
           retryAfter: Duration(seconds: (seconds ?? 30).clamp(1, 300)),
         );
       }
       if (response.statusCode != 200) {
-        throw const ParseFailure(ParseFailureCode.provider, '解析服务暂不可用');
+        throw ParseFailure(ParseFailureCode.provider, '解析请求失败（HTTP ${response.statusCode}）');
       }
       final result = jsonDecode(utf8.decode(response.bodyBytes));
       if (result is! Map<String, dynamic>) {

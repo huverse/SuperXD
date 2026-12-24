@@ -118,7 +118,8 @@ class ChaoxingLocation {
     'latitude': double.parse(formattedLatitude),
     'longitude': double.parse(formattedLongitude),
     'address': address,
-    if (mock) 'mockData': jsonEncode({'strategy': 0, 'probability': -1}),
+    // [人工决策-2026-12-24 17:20:00] locationResult 的 mockData 是内嵌对象，只在外层编码一次。
+    if (mock) 'mockData': {'strategy': 0, 'probability': -1},
   });
 }
 

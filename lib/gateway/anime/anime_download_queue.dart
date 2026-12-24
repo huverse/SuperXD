@@ -14,10 +14,11 @@ import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/gateway/anime/anime_dandan_client.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
+import 'package:superxd/gateway/anime/anime_media_gateway.dart';
 import 'package:superxd/gateway/anime/anime_media_playlist.dart';
 import 'package:superxd/local/anime_offline_store.dart';
 
-enum AnimeDownloadKind { hls, mp4 }
+enum AnimeDownloadKind { hls, mp4, auto }
 
 typedef AnimeDownloadMetadata = ({
   AnimeSubject? subject,
@@ -52,6 +53,9 @@ final class AnimeDownloadRequest {
     Set<String>? allowedHosts,
     Map<String, String> headers = const {},
     this.bandwidth,
+    this.manifestBody,
+    this.filterAds = false,
+    this.refreshOnResume = false,
     this.metadata,
     this.sourceName = '',
     this.roadName = '',
@@ -64,10 +68,15 @@ final class AnimeDownloadRequest {
     this.invalidDanmaku = false,
     this.invalidSubtitle = false,
     this.subtitleFormat = 'srt',
-  }) : headers = _safeHeaders(headers),
+  }) : headers = Map.unmodifiable(animeMediaHeaders(headers)),
        allowedHosts = Set.unmodifiable(
          (allowedHosts ?? {url.host}).map((host) => host.toLowerCase()),
        ) {
+    if (manifestBody case final body?) {
+      if (kind != AnimeDownloadKind.hls || body.length > _manifestLimit || utf8.encode(body).length > _manifestLimit) {
+        throw ArgumentError('离线清单无效或过大');
+      }
+    }
     if ((bandwidth != null && bandwidth! <= 0) ||
         danDanEpisodeId != null && (danDanEpisodeId! <= 0 || danmaku != null) ||
         chConvert < 0 ||
@@ -90,6 +99,11 @@ final class AnimeDownloadRequest {
   final Set<String> allowedHosts;
   final Map<String, String> headers;
   final int? bandwidth;
+  // [人工决策-2026-12-24 17:20:00] 只使用观察到的 POST 清单响应，不重放请求或落盘原文。
+  final String? manifestBody;
+  int get _manifestWeight => (manifestBody?.length ?? 0) * 2;
+
+  final bool filterAds, refreshOnResume;
   final AnimeDownloadMetadata? metadata;
   final String sourceName, roadName;
   final bool Function(Uri)? allowTarget;
@@ -107,28 +121,10 @@ final class AnimeDownloadRequest {
     if (subtitle != null || invalidSubtitle) AnimeSidecarKind.subtitle,
   };
 
-  static Map<String, String> _safeHeaders(Map<String, String> headers) {
-    final safe = <String, String>{};
-    for (final entry in headers.entries) {
-      final key = entry.key.toLowerCase();
-      final value = entry.value;
-      if (safe.containsKey(key) ||
-          !const {'user-agent', 'referer'}.contains(key) ||
-          value.isEmpty ||
-          value.length > 4096 ||
-          value.codeUnits.any((n) => n < 32 || n > 126) ||
-          key == 'referer' && animePublicUri(value) == null) {
-        throw ArgumentError('媒体请求头无效');
-      }
-      safe[key] = value;
-    }
-    return Map.unmodifiable(safe);
-  }
-
-  void _check(Uri target) {
-    if (!animePublicHttps(target) ||
-        !allowedHosts.contains(target.host) ||
-        allowTarget?.call(target) == false) {
+  // 主媒体允许动态 CDN，附属文件仍逐跳核对扩展的路径和站点授权。
+  void _check(Uri target, {bool sidecar = false}) {
+    if (!animePublicHttp(target) ||
+        sidecar && (!allowedHosts.contains(target.host) || allowTarget?.call(target) == false)) {
       throw AnimeDownloadError.restricted;
     }
   }
@@ -181,6 +177,16 @@ final class _Job {
   int? totalBytes;
   int completedSegments = 0;
   int? totalSegments;
+  // 暂停后丢弃可能已失效的 WebView 会话。直链过期时重试也从条目重新取流。
+  void releaseStaleRequest() {
+    final previous = request;
+    if (previous == null) return;
+    if (previous.manifestBody != null ||
+        id.sourceDigest != null && (previous.refreshOnResume || error == AnimeDownloadError.http)) {
+      request = null;
+    }
+  }
+
   AnimeDownloadTask get snapshot => AnimeDownloadTask._(
     id,
     taskKey,
@@ -209,6 +215,7 @@ final class AnimeDownloadQueue {
     required this.onBeforeRequest,
     this.onBeforeDanmakuRequest,
     this.danDan,
+    this.cookieJar,
     this.loadMetadata,
     http.Client? client,
     int episodeConcurrency = 2,
@@ -237,11 +244,16 @@ final class AnimeDownloadQueue {
     };
   }
 
-  static const maxTasks = 512;
+  // [人工决策-2026-12-24 17:20:00] 长篇番剧可分批入队，现有并发和磁盘配额保持独立。
+  static const maxTasks = 2000;
+  // 按 UTF-16 最坏占用计，已提交但仍在等待指令队列的清单也要算入。
+  static const manifestBudgetBytes = 32 << 20;
+  int _pendingManifestBytes = 0;
   final AnimeOfflineStore _store;
   final AnimeBeforeRequest onBeforeRequest;
   final AnimeBeforeRequest? onBeforeDanmakuRequest;
   final AnimeDanDanClient? danDan;
+  final AnimeSourceCookieJar? cookieJar;
   final Future<Map<(String, String), AnimeDownloadMetadata>> Function(
     Set<(String, String)>,
   )?
@@ -354,11 +366,23 @@ final class AnimeDownloadQueue {
     }
   }
 
-  Future<void> _command(Future<void> Function() action) {
+  Future<void> _command(Future<void> Function() action, {AnimeDownloadRequest? request}) {
     if (_closing != null) return Future.error(StateError('下载队列已关闭'));
+    final weight = request?._manifestWeight ?? 0;
+    if (weight > 0) {
+      final retained = _jobs.values.fold<int>(0, (sum, job) => sum + (job.request?._manifestWeight ?? 0));
+      if (retained + _pendingManifestBytes + weight > manifestBudgetBytes) {
+        return Future.error(StateError('等待中的网页清单较多，请稍后继续'));
+      }
+      _pendingManifestBytes += weight;
+    }
     final result = _commands.then((_) async {
-      await (_reconcileReady ??= _initialize());
-      await action();
+      try {
+        await (_reconcileReady ??= _initialize());
+        await action();
+      } finally {
+        _pendingManifestBytes -= weight;
+      }
     });
     // 当前指令的失败交调用方处理，后续指令仍可运行。
     _commands = result.catchError((Object _) {});
@@ -409,7 +433,8 @@ final class AnimeDownloadQueue {
     final restored = old ?? _Job(request.id, AnimeDownloadStatus.completed);
     if (await _store.readable(key, onSidecars: old == null ? restored.sidecarStatus.addAll : null) != null) {
       restored.metadata = request.metadata ?? old?.metadata;
-      if (restored.hasFailedSidecars && !_active.containsKey(key) && !_pending.contains(key)) {
+      if (restored.hasFailedSidecars && !_active.containsKey(key) && !_pending.contains(key) &&
+          request.manifestBody == null) {
         restored.request = request;
       }
       _jobs[key] = restored;
@@ -418,7 +443,7 @@ final class AnimeDownloadQueue {
     }
     final job = _Job(request.id, AnimeDownloadStatus.queued, request);
     await _queue(job);
-  });
+  }, request: request);
 
   Future<void> _queue(_Job job) async {
     job.metadata = job.request?.metadata ?? job.metadata;
@@ -435,6 +460,10 @@ final class AnimeDownloadQueue {
     } on AnimeOfflineQuotaExceeded {
       job.status = AnimeDownloadStatus.failed;
       job.error = AnimeDownloadError.quota;
+      job.releaseStaleRequest();
+    } catch (_) {
+      job.releaseStaleRequest();
+      rethrow;
     }
     _jobs[key] = job;
     _changes.add(job.snapshot);
@@ -492,6 +521,7 @@ final class AnimeDownloadQueue {
       }
     } finally {
       _active.remove(key);
+      job.releaseStaleRequest();
       _changes.add(job.snapshot);
       transfer.done.complete();
       _pump();
@@ -610,6 +640,7 @@ final class AnimeDownloadQueue {
       } else {
         job.status = AnimeDownloadStatus.paused;
       }
+      job.releaseStaleRequest();
       _changes.add(job.snapshot);
     }
     final running = _active[key];
@@ -698,7 +729,7 @@ final class AnimeDownloadQueue {
     _pending.add(key);
     _changes.add(job.snapshot);
     _pump();
-  });
+  }, request: request);
 
   Future<void> _reschedule(
     String key,
@@ -714,7 +745,7 @@ final class AnimeDownloadQueue {
     }
     job.request = request ?? job.request;
     await _queue(job);
-  });
+  }, request: request);
 
   Future<void> prioritize(String key) => _command(() async {
     if (_pending.remove(key)) _pending.insert(0, key);
@@ -809,13 +840,14 @@ final class _Transfer {
     FutureOr<void> Function(CampusHttpStreamHead, Uri)? onHeaders,
     Map<String, String> Function(Uri)? headers,
     bool streaming = false,
+    bool sidecar = false,
     bool danmaku = false,
   }) async {
     final visited = <Uri>{};
-    var forwardHeaders = url.origin == request.url.origin;
+    var forwardHeaders = !sidecar || url.origin == request.url.origin;
     for (var hop = 0; hop <= 5; hop++) {
       check();
-      request._check(url);
+      request._check(url, sidecar: sidecar);
       if (!visited.add(url)) throw _invalid;
       final call = Completer<void>();
       _pending.add(call);
@@ -830,18 +862,28 @@ final class _Transfer {
           await checkAnimeAccess(guard, call.future, _idleTimeout);
         }
         check();
-        request._check(url);
+        request._check(url, sidecar: sidecar);
+        final decoder = AnimeMediaDecoder(limit, (chunk) async {
+          check();
+          await onChunk(chunk);
+        });
         final result = await queue._http.sendStream(
           'GET',
           url,
           headers: {
-            if (forwardHeaders) ...request.headers,
+            if (forwardHeaders)
+              ...animeMediaTargetHeaders(
+                request.headers,
+                request.url,
+                url,
+                session: queue.cookieJar?.headersFor(request.id.sourceId, url) ?? const {},
+              ),
             'accept-encoding': 'identity',
             ...?headers?.call(url),
           },
           timeout: streaming ? const Duration(hours: 3) : _idleTimeout,
           idleTimeout: _idleTimeout,
-          limit: limit,
+          limit: limit < 1024 ? 1024 : limit,
           cancel: call.future,
           followRedirects: false,
           logUri: Uri(path: '/anime/download'),
@@ -851,22 +893,17 @@ final class _Transfer {
                 !(head.statusCode == 206 && headers != null)) {
               return CampusHttpStreamDecision.reject;
             }
-            final encoding = animeHeader(head.headers, 'content-encoding');
-            if (encoding != null && encoding.toLowerCase() != 'identity') {
-              throw _invalid;
-            }
+            decoder.encoding = animeHeader(head.headers, 'content-encoding')?.trim().toLowerCase() ?? 'identity';
+            if (decoder.compressed && head.statusCode == 206) throw _invalid;
             if (head.statusCode == 200 &&
                 animeHeader(head.headers, 'content-range') != null) {
               throw _invalid;
             }
-            if ((head.contentLength ?? 0) > limit) throw _invalid;
+            if (!decoder.compressed && (head.contentLength ?? 0) > limit) throw _invalid;
             await onHeaders?.call(head, url);
             return CampusHttpStreamDecision.accept;
           },
-          onChunk: (chunk) async {
-            check();
-            await onChunk(chunk);
-          },
+          onChunk: decoder.add,
         );
         check();
         final head = result.head;
@@ -878,8 +915,8 @@ final class _Transfer {
             throw _invalid;
           }
           final next = url.resolve(location).removeFragment();
-          request._check(next);
-          forwardHeaders &= next.origin == url.origin;
+          request._check(next, sidecar: sidecar);
+          if (sidecar && next.origin != url.origin) forwardHeaders = false;
           url = next;
           continue;
         }
@@ -887,8 +924,9 @@ final class _Transfer {
           if (head.statusCode == 206) throw _invalid;
           throw AnimeDownloadError.http;
         }
-        if (result.receivedBytes == 0 ||
-            (head.contentLength != null &&
+        await decoder.finish();
+        if (decoder.received == 0 ||
+            (!decoder.compressed && head.contentLength != null &&
                 result.receivedBytes != head.contentLength)) {
           throw _invalid;
         }
@@ -903,6 +941,7 @@ final class _Transfer {
   Future<(Uri, Uint8List)> _bytes(
     Uri target,
     int limit, {
+    bool sidecar = false,
     bool danmaku = false,
   }) async {
     final bytes = BytesBuilder(copy: false);
@@ -910,45 +949,40 @@ final class _Transfer {
       target,
       limit: limit,
       onChunk: bytes.add,
+      sidecar: sidecar,
       danmaku: danmaku,
     );
     return (finalUrl, bytes.takeBytes());
   }
 
+  String _fingerprint(_Plan? plan) => _digest(jsonEncode([
+    plan == null ? AnimeDownloadKind.mp4.name : AnimeDownloadKind.hls.name,
+    request.url.toString(),
+    request.headers,
+    plan?.fingerprint,
+    request.danmaku?.toString(),
+    request.subtitle?.toString(),
+    request.subtitleFormat,
+    if (request.danDanEpisodeId != null) ...[request.danDanEpisodeId, request.chConvert],
+  ]));
+
   Future<void> download() async {
     request._check(request.url);
-    final plan = request.kind == AnimeDownloadKind.hls
-        ? await _playlist()
-        : null;
     check();
-    // 直链、分片清单或附件变化均不能与旧暂存拼接。磁盘只持有指纹。
-    await store.prepare(
-      key,
-      _digest(
-        jsonEncode([
-          request.kind.name,
-          request.url.toString(),
-          request.headers,
-          plan?.fingerprint,
-          request.danmaku?.toString(),
-          request.subtitle?.toString(),
-          request.subtitleFormat,
-          if (request.danDanEpisodeId != null) ...[
-            request.danDanEpisodeId,
-            request.chConvert,
-          ],
-        ]),
-      ),
-    );
+    // 无后缀的地址只发一次请求。识别成 HLS 时把最终响应地址和正文交给原分片流程。
+    (Uri, String)? detected;
+    if (request.kind != AnimeDownloadKind.hls) {
+      detected = await _binary(request.url, 'video.mp4', mp4: true);
+      if (detected == null) return;
+    }
+    final plan = await _playlist(detected);
     check();
-    if (plan == null) {
-      await _binary(request.url, 'video.mp4', mp4: true);
-    } else {
-      await _segments(plan);
-      check();
-      if (!await store.hasFile(key, 'playlist.m3u8')) {
-        await store.write(key, 'playlist.m3u8', utf8.encode(plan.text));
-      }
+    await store.prepare(key, _fingerprint(plan));
+    check();
+    await _segments(plan);
+    check();
+    if (!await store.hasFile(key, 'playlist.m3u8')) {
+      await store.write(key, 'playlist.m3u8', utf8.encode(plan.text));
     }
   }
 
@@ -993,6 +1027,7 @@ final class _Transfer {
     final (_, data) = await _bytes(
       url,
       json ? 8 << 20 : 2 << 20,
+      sidecar: true,
       danmaku: json,
     );
     await Isolate.run(() {
@@ -1068,17 +1103,22 @@ final class _Transfer {
   }
 
   /// 续传的验证器绑定最终地址。重定向到别处时不外发原服务器的 ETag。
-  Future<void> _binary(Uri url, String name, {bool mp4 = false}) async {
-    final saved = await store.verifiedLength(key, name);
+  Future<(Uri, String)?> _binary(Uri url, String name, {bool mp4 = false}) async {
+    final auto = mp4 && request.kind == AnimeDownloadKind.auto;
+    final fingerprint = mp4 ? _fingerprint(null) : '';
+    // 未判明格式时不能误删旧 HLS 暂存。已有匹配的 MP4 计划才可尝试断点。
+    final prepared = !auto || store.matchesPlan(key, fingerprint);
+    if (prepared && mp4) await store.prepare(key, fingerprint);
+    final saved = prepared ? await store.verifiedLength(key, name) : null;
     if (saved != null) {
       job.received += saved;
       if (mp4) {
         job.totalBytes = saved;
         _report(force: true);
       }
-      return;
+      return null;
     }
-    final partial = mp4 ? await store.partial(key, check: check) : null;
+    final partial = mp4 && prepared ? await store.partial(key, check: check) : null;
     final etag = partial?.etag;
     bool canResume(Uri target) =>
         partial != null &&
@@ -1090,8 +1130,10 @@ final class _Transfer {
     AnimeOfflineWriter? writer;
     int? remaining;
     final prefix = <int>[];
+    final probe = auto ? _MediaProbe() : null;
+    late Future<void> Function() openWriter;
     try {
-      await _get(
+      final base = await _get(
         url,
         streaming: true,
         limit: _videoLimit,
@@ -1101,7 +1143,10 @@ final class _Transfer {
                   ? {'range': 'bytes=${partial!.length}-', 'if-range': etag!}
                   : const {},
         onHeaders: (head, target) async {
-          final responseTag = animeHeader(head.headers, 'etag');
+          final encoding = animeHeader(head.headers, 'content-encoding')?.trim().toLowerCase();
+          final compressed = encoding != null && encoding.isNotEmpty && encoding != 'identity';
+          // 上游压缩字节偏移与落盘明文字节不同，不能用来续传。
+          final responseTag = compressed ? null : animeHeader(head.headers, 'etag');
           final strong =
               responseTag != null &&
                   AnimeOfflineStore.strongTag.hasMatch(responseTag)
@@ -1113,6 +1158,11 @@ final class _Transfer {
                 'content-type',
               )?.split(';').first.trim().toLowerCase() ??
               '';
+          if (auto && head.statusCode == 200 && type.contains('mpegurl')) {
+            if (!compressed && (head.contentLength ?? 0) > _manifestLimit) throw _invalid;
+            probe!.manifest = true;
+            return;
+          }
           if (type.contains('mpegurl') ||
               type.contains('dash+xml') ||
               type == 'text/html' ||
@@ -1120,7 +1170,7 @@ final class _Transfer {
             throw _invalid;
           }
           var offset = 0;
-          remaining = head.contentLength;
+          remaining = compressed ? null : head.contentLength;
           if (head.statusCode == 206) {
             if (!canResume(target) || strong != etag) throw _invalid;
             final match = _contentRange.firstMatch(
@@ -1142,22 +1192,33 @@ final class _Transfer {
             remaining = total - offset;
             prefix.addAll(partial.prefix);
           }
-          writer = await store.open(
-            key,
-            name,
-            expectedBytes: remaining,
-            appendOffset: offset,
-            etag: mp4 ? strong : null,
-            targetHash: mp4 ? _digest(target.toString()) : null,
-          );
-          if (mp4) {
-            // 206 校验通过才计入前缀。上游改回 200 时从零计算。
-            job.received = offset;
-            job.totalBytes = remaining == null ? null : offset + remaining!;
-            _report(force: true);
-          }
+          openWriter = () async {
+            if (!prepared) await store.prepare(key, fingerprint);
+            check();
+            writer = await store.open(
+              key,
+              name,
+              expectedBytes: remaining,
+              appendOffset: offset,
+              etag: mp4 ? strong : null,
+              targetHash: mp4 ? _digest(target.toString()) : null,
+            );
+            if (mp4) {
+              // 206 校验通过才计入前缀。上游改回 200 时从零计算。
+              job.received = offset;
+              job.totalBytes = remaining == null ? null : offset + remaining!;
+              _report(force: true);
+            }
+          };
+          if (!auto || offset != 0) await openWriter();
         },
         onChunk: (chunk) async {
+          if (writer == null) {
+            final video = probe!.read(chunk);
+            if (video == null) return;
+            await openWriter();
+            chunk = video;
+          }
           if (remaining != null) {
             remaining = remaining! - chunk.length;
             if (remaining! < 0) throw _invalid;
@@ -1183,28 +1244,47 @@ final class _Transfer {
           _report(force: job.received == chunk.length);
         },
       );
+      if (writer == null) return (base, probe!.playlist());
       if (remaining != null && remaining != 0) throw _invalid;
+      // Range 命中也可能是字体或其它静态资源。没有文件后缀时确认是 ISO BMFF 再发布。
+      if (mp4 && !url.path.toLowerCase().endsWith('.mp4') && !_isMp4(prefix)) throw _invalid;
       await writer!.finish();
+      return null;
     } finally {
       await writer?.close();
     }
   }
 
-  Future<_Plan> _playlist() async {
-    var url = request.url;
+  Future<_Plan> _playlist((Uri, String)? detected) async {
+    var url = detected?.$1 ?? request.url;
+    final initial = detected?.$2 ?? request.manifestBody;
     final visited = <Uri>{};
+    Map<String, String> imports = const {};
     for (var depth = 0; depth <= 3; depth++) {
       if (!visited.add(url)) throw _invalid;
-      final (base, bytes) = await _bytes(url, _manifestLimit);
+      final Uri base;
+      final String raw;
+      if (depth == 0 && initial != null) {
+        base = url;
+        raw = initial.trimLeft();
+      } else {
+        final (target, bytes) = await _bytes(url, _manifestLimit);
+        base = target;
+        raw = utf8.decode(bytes, allowMalformed: true);
+      }
       final plan = _Plan();
-      final raw = utf8.decode(bytes);
+      final exports = <String, String>{};
       final rewritten = rewriteAnimeMediaPlaylist(raw, base, (target, kind) {
         request._check(target);
         return plan.localize(target, kind);
-      });
+      }, filterAds: request.filterAds, imports: imports, exports: exports);
+      imports = exports;
       final child = plan.select(rewritten.text, request.bandwidth);
       if (child == null) {
-        plan.fingerprint = _digest(jsonEncode([base.toString(), raw]));
+        // 子清单原文相同也可能引用主清单中的新变量。只在完整分片映射一致时续用暂存。
+        plan.fingerprint = _digest(jsonEncode([
+          base.toString(), plan.text, for (final uri in plan.resources.values) uri.toString(),
+        ]));
         return plan;
       }
       url = child;
@@ -1249,6 +1329,37 @@ final class _Transfer {
       for (var i = 0; i < queue.segmentConcurrency; i++) worker(),
     ]);
     if (failure != null) Error.throwWithStackTrace(failure!, trace!);
+  }
+}
+
+bool _isMp4(List<int> prefix) => prefix.length >= 8 &&
+    const {'ftyp', 'moov', 'mdat', 'free', 'wide'}.contains(String.fromCharCodes(prefix, 4, 8));
+
+// [人工决策-2026-12-24 17:20:00] 无后缀视频只预读短前缀。确认是清单才累积有界正文。
+final class _MediaProbe {
+  bool manifest = false;
+  final _buffer = BytesBuilder(copy: false);
+
+  List<int>? read(List<int> chunk) {
+    if (!manifest) {
+      final prefix = _buffer.takeBytes();
+      if (prefix.isNotEmpty) chunk = Uint8List.fromList([...prefix, ...chunk]);
+      final sample = utf8.decode(chunk.take(64).toList(), allowMalformed: true).trimLeft();
+      manifest = sample.startsWith('#EXTM3U');
+      if (!manifest && chunk.length >= 8 && !'#EXTM3U'.startsWith(sample)) {
+        if (!_isMp4(chunk)) throw _invalid;
+        return chunk;
+      }
+      if (!manifest && chunk.length >= 64) throw _invalid;
+    }
+    if (_buffer.length + chunk.length > _manifestLimit) throw _invalid;
+    _buffer.add(chunk);
+    return null;
+  }
+
+  String playlist() {
+    if (!manifest) throw _invalid;
+    return utf8.decode(_buffer.takeBytes(), allowMalformed: true);
   }
 }
 
@@ -1345,6 +1456,9 @@ final class _Plan {
         case '#EXTINF':
           if (ended || expectingSegment || selected != null) throw _invalid;
           media = expectingSegment = true;
+          // 分片标题可能携带来源参数。离线只保留时长。
+          output.writeln('${line.split(',').first},');
+          continue;
         case '#EXT-X-KEY':
           final attr = _attributes(line);
           if (attr['METHOD'] == 'NONE') {

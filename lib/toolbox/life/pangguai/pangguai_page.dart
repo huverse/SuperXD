@@ -5,7 +5,6 @@ import 'package:go_router/go_router.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
-import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/theme/campus_animated_list.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
@@ -19,6 +18,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/life_money.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_device_page.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_devices.dart';
@@ -96,27 +96,6 @@ class _PangguaiPageState extends State<PangguaiPage> {
     }
   }
 
-  // 第一次发验证码前取同意：发给谁、存什么、用到位置与人机验证（胖乖是新来源）。
-  Future<bool> _consent() async {
-    if (await widget.runtime.store.consent(PangguaiService.serviceId, PangguaiService.consentVersion)) return true;
-    if (!mounted) return false;
-    await waitForCampusRouteSettle(context);
-    if (!mounted) return false;
-    // 长文案：首次使用易盾前明确披露验证用途和信息类别。
-    final verification = campusIsOhos ? '验证会用到网络类型、连接状态、IP 地址和运营商信息，也可能使用设备品牌、名称、型号与系统配置。' : '';
-    final agreed = await showCampusConfirm(
-      context,
-      title: '使用胖乖生活',
-      // 长文案：第三方账号的同意说明，写清发给谁、存什么、用到什么权限。
-      message: '手机号和短信验证码直接发给胖乖生活（qiekj.com），登录凭据存在本机的系统安全存储。胖乖要人机验证时，由网易易盾的验证组件弹出。$verification\n\n'
-          '找附近门店和打开设备时读一次手机位置，下单时才发给胖乖。饮水机的水卡由胖乖的合作方 apwork.cn 提供，充值在支付宝小程序里完成。订单和余额不在本机保存。\n\n'
-          '胖乖生活是第三方服务，与本应用无关。只用本人的账号，并遵守它的服务条款。',
-      action: '同意并继续',
-    );
-    if (agreed) await widget.runtime.store.grantConsent(PangguaiService.serviceId, PangguaiService.consentVersion);
-    return agreed;
-  }
-
   // 登录、切换或退出账号之后：换成新的账号状态重画（退出了最后一个账号就回登录表单），还在路上的旧账号结果作废。
   Future<void> _signedIn() async {
     final state = await _service.state();
@@ -162,7 +141,7 @@ class _PangguaiPageState extends State<PangguaiPage> {
     ]);
     if (picked == null || !mounted) return;
     if (picked == '+') {
-      final added = await Navigator.of(context).push<String>(CampusPageRoute(builder: (_) => PangguaiLoginPage(service: _service, consent: _consent)));
+      final added = await Navigator.of(context).push<String>(CampusPageRoute(builder: (_) => PangguaiLoginPage(service: _service)));
       if (added != null) await _signedIn();
     } else if (picked == '-') {
       final agreed = await showCampusConfirm(context, title: '退出这个账号', message: '本机删掉 ${pangguaiMaskedPhone(phone)} 的登录凭据，再用要重新收验证码登录。', action: '退出', destructive: true);
@@ -200,7 +179,7 @@ class _PangguaiPageState extends State<PangguaiPage> {
                 children: [
                   CampusSurface(
                     padding: EdgeInsets.fromLTRB(16, campusFieldGap(context), 16, 16),
-                    child: PangguaiLoginForm(service: _service, consent: _consent, onSignedIn: (_) => unawaited(_signedIn())),
+                    child: PangguaiLoginForm(service: _service, onSignedIn: (_) => unawaited(_signedIn())),
                   ),
                 ],
               );
@@ -208,7 +187,7 @@ class _PangguaiPageState extends State<PangguaiPage> {
             return CustomScrollView(
               physics: const AlwaysScrollableScrollPhysics(),
               slivers: [
-                CampusRefreshControl(onRefresh: _load),
+                CampusRefreshControl(onRefresh: () => LifeHttpBrake.manualRetry(_load)),
                 SliverPadding(
                   padding: campusScrollPadding(context, const EdgeInsets.all(16)),
                   sliver: SliverList.list(
@@ -218,7 +197,7 @@ class _PangguaiPageState extends State<PangguaiPage> {
                       if (_relogin case final reason?)
                         CampusSurface(
                           padding: EdgeInsets.fromLTRB(16, campusFieldGap(context), 16, 16),
-                          child: PangguaiLoginForm(key: ValueKey(phone), service: _service, consent: _consent, phone: phone, reason: reason, onSignedIn: (_) => unawaited(_signedIn())),
+                          child: PangguaiLoginForm(key: ValueKey(phone), service: _service, phone: phone, reason: reason, onSignedIn: (_) => unawaited(_signedIn())),
                         )
                       else ...[
                         ..._ongoing(context, phone),
@@ -266,7 +245,7 @@ class _PangguaiPageState extends State<PangguaiPage> {
     final palette = CampusPalette.of(context);
     final orders = _orders;
     if (orders == null) {
-      if (_error case final error?) return [CampusLoadError(message: error, onRetry: () => unawaited(_load())), const SizedBox(height: CampusGap.large)];
+      if (_error case final error?) return [CampusLoadError(message: error, onRetry: () => unawaited(LifeHttpBrake.manualRetry(_load))), const SizedBox(height: CampusGap.large)];
       return const [];
     }
     return [

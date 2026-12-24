@@ -21,8 +21,9 @@ import 'package:superxd/local/manga_sync_vault.dart';
 
 class _Policy implements NetworkPolicy {
   NetworkMode mode = NetworkMode.online;
+  NetworkService? denied;
   @override
-  bool allows(NetworkService service) => networkModeAllows(mode, service);
+  bool allows(NetworkService service) => service != denied && networkModeAllows(mode, service);
 }
 
 const _url = 'https://dav.example.org/dav/account';
@@ -289,12 +290,14 @@ void main() {
     expect((await workspace.webDavSummary()).lastEtag, server.tag);
   });
 
-  test('仅本机阻断测试和同步，私网需要启用开关，跨来源不跟随也不复用密码', () async {
-    policy.mode = NetworkMode.local;
+  test('禁用 WebDAV 时阻断测试和同步，私网需要启用开关，跨来源不跟随也不复用密码', () async {
+    policy.denied = NetworkService.mangaSync;
     expect((await workspace.syncWebDav()).status, MangaSyncStatus.blockedLocalMode);
     await expectLater(workspace.testWebDavConnection(_config), throwsA(isA<MangaRemoteException>()));
     expect(server.requests, isEmpty);
-    policy.mode = NetworkMode.online;
+    policy
+      ..denied = null
+      ..mode = NetworkMode.local;
     for (final url in [
       'http://127.0.0.1',
       'http://dav.example.org',
@@ -361,10 +364,12 @@ void main() {
     );
     expect((await credentials.read())!.password, _config.password);
     expect((await MangaAutoBackupStore(base).readSchedule()).syncDue(DateTime.now()), isTrue);
-    policy.mode = NetworkMode.local;
+    policy.denied = NetworkService.mangaAuto;
     await workspace.runMaintenanceNow();
     expect(server.requests, isEmpty);
-    policy.mode = NetworkMode.online;
+    policy
+      ..denied = null
+      ..mode = NetworkMode.local;
     await workspace.runMaintenanceNow();
     expect(server.puts, hasLength(1));
     server.tag = '"changed"';

@@ -34,7 +34,7 @@ void main() {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
   });
-  test('插件同主版本保留会话、主版本清会话但保留本机，禁用再开启恢复', () async {
+  test('插件同主版本保留会话、主版本清会话但保留本机，切换开发者模式仍可同步', () async {
     final dir = await Directory.systemTemp.createTemp('edu-upgrade-');
     final developer = DeveloperSettings.memory(enabled: true);
     final store = await AccountStore.open(directory: '${dir.path}/db');
@@ -86,7 +86,7 @@ void main() {
       expect((await accounts.syncTerms()).ok, true, reason: '当前已登录实例升级后也用新适配');
       expect((await store.bindingOf(identity))!.adapterVersion, '1.1.0');
       await developer.setEnabled(false);
-      expect((await accounts.syncTerms()).error!.code, 'ADAPTER_UNAVAILABLE');
+      expect((await accounts.syncTerms()).ok, true);
       expect((await accounts.listTerms()).ok, true);
       await developer.setEnabled(true);
       expect((await accounts.syncTerms()).ok, true);

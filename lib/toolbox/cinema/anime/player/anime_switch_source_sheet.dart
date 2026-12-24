@@ -71,6 +71,7 @@ class AnimePlayerSourcesPanel extends StatefulWidget {
     required this.workspace,
     required this.onSwitch,
     this.loadSources,
+    this.retrySource,
     this.port,
     this.extensions,
     this.onInvalidate,
@@ -86,6 +87,7 @@ class AnimePlayerSourcesPanel extends StatefulWidget {
   final List<AnimePlayerSource> sources;
   final AnimeWorkspacePort workspace;
   final Stream<AnimePlayerSourceBatch> Function()? loadSources;
+  final Stream<AnimePlayerSourceBatch> Function(String id)? retrySource;
   final AnimeSourcePort? port;
   final AnimeExtensionsPort? extensions;
   final ValueChanged<String>? onInvalidate;
@@ -110,7 +112,7 @@ class _Option {
   int? get rttMs => probe == null ? source.rttMs : probe!.rttMs;
 }
 
-typedef _Report = ({String name, AnimeSourceStatus? status, DateTime? retryAt});
+typedef _Report = ({String id, String name, AnimeSourceStatus? status, DateTime? retryAt});
 
 class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBindingObserver {
   // 只按首次出现的顺序展示。每个番源保留最近一轮命中的线路或未命中原因。
@@ -121,13 +123,15 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
   final _reads = <String, Object>{};
   final _seen = <String>{};
   final _probes = <String, Completer<void>>{};
+  Completer<void>? _verification;
+  String? _verifying, _verified;
   StreamSubscription<AnimePlayerSourceBatch>? _search;
   Timer? _timeout;
   String? _message;
   AnimePlayerSource? _pending;
   bool _cancelled = false;
   int _catalogGeneration = 0;
-  bool get _busy => widget.busy || _pending != null || widget.switching != null;
+  bool get _busy => widget.busy || _pending != null || widget.switching != null || _verification != null;
   bool get _foreground => mounted && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
 
   @override
@@ -156,7 +160,7 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
           final id = item.id;
           _canProbe[id] = item.canProbe;
           ordered[id] = _groups[id] ?? {};
-          if (ordered[id]!.isEmpty) _reports[id] ??= (name: item.name, status: null, retryAt: null);
+          if (ordered[id]!.isEmpty) _reports[id] ??= (id: id, name: item.name, status: null, retryAt: null);
         }
         ordered.addAll(_groups);
         _groups
@@ -244,13 +248,35 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
     }
   }
 
-  void _detect() {
+  Future<void> _verify(String id, AnimeSourceChallengePort port) async {
+    if (!_foreground || _busy || _search != null || _probes.isNotEmpty) return;
+    final pending = _verification = Completer<void>();
+    setState(() => _verifying = id);
+    try {
+      final done = await port.verifySource(id, cancel: pending.future);
+      if (done && mounted && !pending.isCompleted) _verified = id;
+    } catch (error, stack) {
+      if (pending.isCompleted) return;
+      _log('verify_source', error, stack);
+      if (mounted) showCampusToast(context, '验证未完成，请重试');
+    } finally {
+      if (mounted && _verification == pending) {
+        _verification = null;
+        setState(() => _verifying = null);
+        if (_foreground && _verified == id) _detect(id);
+      }
+    }
+  }
+
+  void _detect([String? retry]) {
     final load = widget.loadSources;
     if (load == null || !_foreground || _search != null || _busy) return;
     _seen.clear();
+    _verified = null;
     _message = null;
     try {
-      _search = load().listen(
+      final batches = retry == null ? load() : widget.retrySource!(retry);
+      _search = batches.listen(
         (batch) {
           _resetTimeout();
           final id = batch.hit.sourceId;
@@ -264,7 +290,7 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
           if (status == AnimeSourceStatus.ok) _append(batch.sources, replace: true);
           if (_groups[id]?.isNotEmpty != true) {
             _groups[id] ??= {};
-            _reports[id] = (name: batch.name, status: status, retryAt: batch.hit.retryAt);
+            _reports[id] = (id: id, name: batch.name, status: status, retryAt: batch.hit.retryAt);
           }
           setState(() {});
           if (status == AnimeSourceStatus.ok && _groups[id]!.isNotEmpty && batch.sources.isNotEmpty) {
@@ -339,6 +365,7 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _verified != null) _detect(_verified);
     if (state != AppLifecycleState.resumed && (_search != null || _probes.isNotEmpty)) _cancelSearch();
   }
 
@@ -356,6 +383,9 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
       cancel.complete();
     }
     _probes.clear();
+    _verification?.complete();
+    _verification = null;
+    _verified = _verifying = null;
   }
 
   @override
@@ -368,10 +398,7 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
   Future<void> _select(_Option option, {bool automatic = false}) async {
     if (_busy || !_foreground || ModalRoute.isCurrentOf(context) != true) return;
     final source = option.source;
-    if (option.health == AnimeRouteHealth.needVerify) {
-      final allowed = await showCampusConfirm(context, title: '继续打开这个番源？', message: '如需网页验证，将在隔离窗口中打开。', action: '继续');
-      if (!allowed || !_foreground || _busy || _groups[source.sourceId]?[source.route] != option) return;
-    }
+    // [人工决策-2026-12-24 17:20:00] 允许直接切换，验证只在用户打开验证窗口后进行。
     _stop();
     setState(() {
       _pending = source;
@@ -490,6 +517,13 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
             final status => AnimeSourceStateBadge(state: status),
           },
           if (row.retryAt case final retry?) Text('${formatCampusClock(retry, seconds: true)} 后重试'),
+          if (row.status == AnimeSourceStatus.needVerify && widget.retrySource != null)
+            if (widget.port case final AnimeSourceChallengePort port)
+              FilledButton.tonalIcon(
+                icon: _verifying == row.id ? const CampusLoader(size: 18) : const CampusIcon(CampusIcons.web),
+                label: Text(_verifying == row.id ? '验证中' : '去验证'),
+                onPressed: _busy || _search != null || _probes.isNotEmpty ? null : () => _verify(row.id, port),
+              ),
         ],
       ),
     );

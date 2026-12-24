@@ -46,13 +46,13 @@ void main() {
         media,
       );
 
-  test('图集子项最多两项传输，完成后继续排队，部分失败重试不重复成功文件', () async {
-    final ids = await download(images(3));
-    expect(fixture.transfer.enqueueCount, 2);
+  test('图集子项最多六项传输，完成后继续排队，部分失败重试不重复成功文件', () async {
+    final ids = await download(images(7));
+    expect(fixture.transfer.enqueueCount, 6);
     await fixture.finish(ids[0], png, mimeType: 'image/png');
     await fixture.waitFor(ids[0], ToolboxDownloadState.saved);
-    await fixture.waitForEnqueued(3);
-    expect(fixture.transfer.enqueueCount, 3);
+    await fixture.waitForEnqueued(7);
+    expect(fixture.transfer.enqueueCount, 7);
     await fixture.finish(
       ids[1],
       '<html>expired</html>'.codeUnits,
@@ -61,10 +61,10 @@ void main() {
     await fixture.waitFor(ids[1], ToolboxDownloadState.failed);
     await fixture.finish(ids[2], png, mimeType: 'image/png');
     await fixture.waitFor(ids[2], ToolboxDownloadState.saved);
-    final retry = await download(images(3));
+    final retry = await download(images(7));
     expect(retry.where((id) => id == ids[0] || id == ids[2]), hasLength(2));
     expect(fixture.publisher.published, hasLength(2));
-    expect(fixture.transfer.enqueueCount, 4);
+    expect(fixture.transfer.enqueueCount, 8);
   });
   test('暂停释放传输位，不能暂停时保留真实状态，继续不假报', () async {
     final id = await fixture.downloadVideo();
@@ -96,9 +96,10 @@ void main() {
     expect(fixture.publisher.published.containsKey(id), isTrue);
   });
   test('整组取消保留已保存项，未提交队列也停止', () async {
-    final ids = await download(images(4));
+    final ids = await download(images(8));
     await fixture.finish(ids[0], png);
     await fixture.waitFor(ids[0], ToolboxDownloadState.saved);
+    expect(fixture.manager.byId(ids.last)!.submitted, isFalse);
     await fixture.manager.cancelJob(fixture.manager.byId(ids[0])!.jobId);
     expect(fixture.manager.byId(ids[0])!.state, ToolboxDownloadState.saved);
     expect(

@@ -45,7 +45,7 @@ AnimeSourceHit _hit(String sourceId, {bool captcha = false}) => AnimeSourceHit(
 );
 
 class _Workspace extends FakeAnimeWorkspace
-    implements AnimeSourcePort, AnimeExtensionsPort, AnimeDownloadsPort, AnimeBrowsePort {
+    implements AnimeSourcePort, AnimeSourceChallengePort, AnimeExtensionsPort, AnimeDownloadsPort, AnimeBrowsePort {
   final sources = <AnimeExtensionItem>[
     const AnimeExtensionItem(
       id: 'alpha',
@@ -57,6 +57,16 @@ class _Workspace extends FakeAnimeWorkspace
     const AnimeExtensionItem(id: 'disabled', name: '已禁用', enabled: false),
   ];
   final searches = <(String, List<String>)>[];
+  final verifications = <String>[];
+  final verify = Completer<bool>();
+  bool challengeChapters = false;
+
+  @override
+  Future<bool> verifySource(String id, {required Future<void> cancel}) {
+    verifications.add(id);
+    return verify.future;
+  }
+
   final bindings = <AnimeSourceBinding>[];
   @override
   bool autoBrowseAllowed = true;
@@ -147,6 +157,7 @@ class _Workspace extends FakeAnimeWorkspace
   }) async {
     expect(hit?.sourceId, id);
     chapters.add((id, sourceRef));
+    if (challengeChapters) throw const AnimeSourceChallenge();
     if (holdChapters) {
       await cancel;
       chaptersCancelled = true;
@@ -371,7 +382,7 @@ void sourceTests() {
     expect(find.descendant(of: find.byKey(const ValueKey('alpha')), matching: find.text('推荐')), findsOneWidget);
   });
 
-  testWidgets('超时重试只发当前番源，验证码没有验证端口时仅由用户重新检测', (tester) async {
+  testWidgets('验证仅点按后发起，原生对话框关闭恢复焦点后只重试当前番源', (tester) async {
     final scene = _Scene(tester);
     final stream = scene.workspace.holdSearch();
     await scene.open(width: 320, scale: 1.3);
@@ -385,12 +396,36 @@ void sourceTests() {
     await scene.tap(find.text('重试'));
     expect(scene.workspace.searches.last.$2, ['alpha']);
     expect(find.text('可用'), findsOneWidget);
+    expect(scene.workspace.verifications, isEmpty);
     await scene.tap(find.text('验证'));
+    expect(scene.workspace.verifications, ['beta']);
+    expect(find.text('验证中'), findsOneWidget);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    scene.workspace.verify.complete(true);
+    await scene.frame();
     expect(scene.workspace.searches, hasLength(2));
-    await scene.tap(find.text('重新检测'));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await scene.frame();
     expect(scene.workspace.searches.last.$2, ['beta']);
     expect(find.text('可用'), findsNWidgets(2));
     expect(find.text('合成正片'), findsNothing);
+    scene.checkLayout();
+  });
+
+  testWidgets('分集遇验证保留原条目，完成后只重试分集', (tester) async {
+    final scene = _Scene(tester);
+    scene.workspace.challengeChapters = true;
+    await scene.open();
+    await scene.tap(find.text('合成正片'));
+    expect(find.text('需验证'), findsOneWidget);
+    expect(scene.workspace.verifications, isEmpty);
+    await scene.tap(find.text('验证'));
+    scene.workspace.challengeChapters = false;
+    scene.workspace.verify.complete(true);
+    await scene.frame();
+    expect(scene.workspace.searches, hasLength(1));
+    expect(scene.workspace.chapters, [('alpha', 'ref-alpha'), ('alpha', 'ref-alpha')]);
+    expect(scene.workspace.verifications, ['alpha']);
     scene.checkLayout();
   });
 
@@ -542,7 +577,7 @@ void sourceTests() {
     expect(scene.workspace.writes, isEmpty);
   });
 
-  testWidgets('仅本机先列出本番已下载，显式联网后才发起搜索', (tester) async {
+  testWidgets('自动浏览关闭时先列出已下载，显式联网后才发起搜索', (tester) async {
     final scene = _Scene(tester);
     scene.workspace.autoBrowseAllowed = false;
     scene.workspace.downloadTasks.addAll([
@@ -559,7 +594,7 @@ void sourceTests() {
         ),
     ]);
     await scene.open();
-    expect(find.text('仅本机模式未联网'), findsOneWidget);
+    expect(find.text('动漫浏览未联网'), findsOneWidget);
     expect(find.text('不可播放'), findsNothing);
     await scene.tap(find.text('本机正片'));
     expect(scene.played.single.offlinePath, 'sample.mp4');

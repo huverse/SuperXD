@@ -786,6 +786,7 @@ class _AnimePlayerEpisodesPanelState extends State<AnimePlayerEpisodesPanel> wit
                 updatedAt: subject.updatedAt,
                 sourceId: _road.sourceId,
                 sourceDigest: _road.sourceDigest,
+                sourceRef: _road.sourceRef,
                 roadKey: _road.roadKey,
               ),
             ))

@@ -13,6 +13,7 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/toolbox/download/channel_file_publisher.dart';
 import 'package:superxd/toolbox/download/download_status.dart';
 import 'package:superxd/toolbox/download/downloads_page.dart';
+import 'package:superxd/toolbox/short_video/media_json.dart';
 import 'package:superxd/toolbox/short_video/parse_history_page.dart';
 import 'package:superxd/toolbox/short_video/short_video_page.dart';
 import 'package:superxd/toolbox/toolbox_page.dart';
@@ -173,7 +174,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('拒绝授权不解析，同意后解析与下载状态可见', (tester) async {
+  testWidgets('首次点解析直接得到结果，不弹窗或写来源同意记录，下载状态可见', (tester) async {
     await tester.pumpWidget(
       MaterialApp(
         theme: campusTheme(),
@@ -188,20 +189,12 @@ void main() {
     );
     await tester.pump();
     await tester.tap(find.text('解析'));
-    await waitForWidget(tester, find.text('第三方解析'));
-    await tester.pumpAndSettle();
-    expect(find.text('第三方解析'), findsOneWidget);
-    await tester.tap(find.text('取消'));
-    await tester.pumpAndSettle();
-    expect(fixture.parser.calls, 0);
-    await tester.tap(find.text('解析'));
-    await waitForWidget(tester, find.text('第三方解析'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('同意并解析'));
     await tester.pump();
+    expect(find.text('第三方解析'), findsNothing);
     await waitForWidget(tester, find.text('下载视频'));
     await tester.pumpAndSettle();
     expect(fixture.parser.calls, 1);
+    expect(await tester.runAsync(() => fixture.store.consent('bugpk', 'bugpk-short-video-1')), isFalse);
     expect(find.text('下载视频'), findsOneWidget);
     await tester.tap(find.text('下载视频'));
     await waitForWidget(tester, find.text('等待下载'));
@@ -231,9 +224,6 @@ void main() {
     );
     await tester.pump();
     await tester.tap(find.text('解析'));
-    await waitForWidget(tester, find.text('同意并解析'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('同意并解析'));
     await tester.pump();
     await waitForWidget(tester, find.text('下载视频'));
     await tester.pumpAndSettle();
@@ -334,6 +324,27 @@ void main() {
     await tester.runAsync(() async => rows = await fixture.shortVideo.store.history());
     expect(rows, isEmpty);
     expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('HTTP 的 HLS 清单可预览和复制，不当成单文件下载', (tester) async {
+    final result = normalizeMediaJson({
+      'url': 'http://cdn.example.com:8080/media/index.m3u8?version=2',
+    }, Uri.parse('https://example.com/work'), 'bugpk');
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: MediaResultPage(
+          service: fixture.shortVideo,
+          runtime: fixture.runtime,
+          outcome: ParseOutcome(result, attempts: const []),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('预览'), findsOneWidget);
+    expect(find.text('复制链接'), findsOneWidget);
+    expect(find.text('下载视频'), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -570,7 +581,7 @@ void main() {
     expect(find.text('全部下载'), findsOneWidget);
     await tester.tap(find.text('全部下载'));
     await waitForWidget(tester, findDotted('已保存 0/3 · 进行中 3'));
-    await waitUntil(tester, () => fixture.transfer.enqueueCount == 2);
+    await waitUntil(tester, () => fixture.transfer.enqueueCount == 3);
     expect(find.text('全部下载'), findsNothing);
     final failed = fixture.manager
         .forTool('short_video')

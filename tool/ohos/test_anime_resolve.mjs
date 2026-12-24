@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { test } from 'node:test';
@@ -23,21 +22,30 @@ const request = {
 const ready = () => new Promise(resolve => setImmediate(resolve));
 const post = (session, overrides = {}) => session.proxy.postMessage(JSON.stringify({ sessionId, ...candidate, ...overrides }));
 const empty = (status, id = sessionId) => ({ sessionId: id, status, candidates: [] });
-const releaseEvents = ['unregister', 'stop', 'close', 'dispose', 'cookies', 'storage'];
+const releaseEvents = ['stop', 'unregister', 'remove', 'dispose', 'cookies', 'storage'];
 
 const setup = ({
   incognito = true, foreground = true, attach = true, onLoad = () => {}, close = async () => {},
+  onBlank = session => session.blank(), lookup = async () => [{ address: '8.8.8.8' }],
+  cookie = () => '', launch = '', now = () => 1000,
 } = {}) => {
   const events = [];
   const timers = new Map();
   const listeners = new Set();
   const replies = [];
+  const links = [];
+  const lookupCookies = [];
+  const headersSet = [];
   let sequence = 0;
   let session;
   let callbacks;
   let handler;
+  let inbox;
+  let listener;
   let mangaResult;
   let origin = episodePageUrl;
+  let thirdParty = false;
+  const want = uri => ({ action: 'ohos.want.action.viewData', uri });
   const dialogs = {
     async openCustomDialog(content, options) {
       events.push('open');
@@ -51,8 +59,19 @@ const setup = ({
       callbacks.onDidDisappear();
     },
   };
+  const overlay = {
+    addComponentContent(content) {
+      events.push('add');
+      session = content.session;
+      if (attach) session.ready();
+    },
+    removeComponentContent(content) {
+      assert.equal(session, content.session);
+      events.push('remove');
+    },
+  };
   const main = {
-    getUIContext: () => ({ getPromptAction: () => dialogs }),
+    getUIContext: () => ({ getPromptAction: () => dialogs, getOverlayManager: () => overlay }),
   };
   const host = {
     isForeground: () => foreground,
@@ -70,26 +89,38 @@ const setup = ({
     SuperXdMangaChallengePlugin: class {
       onMethodCall(_call, result) { mangaResult = result; }
     },
-    Date: { now: () => 1000 },
+    Date: { now },
+    systemDateTime: { getUptime: now, TimeType: { STARTUP: 0 } },
+    connection: { getAddressesByName: lookup },
     MethodChannel: class {
-      constructor(_messenger, name) { assert.equal(name, 'superxd/anime_resolve'); }
-      setMethodCallHandler(value) { handler = value; }
+      constructor(_messenger, name) { this.name = name; }
+      setMethodCallHandler(value) {
+        if (this.name === 'superxd/anime_links') inbox = value;
+        else {
+          assert.equal(this.name, 'superxd/anime_resolve');
+          handler = value;
+        }
+      }
+      invokeMethod(method, value) {
+        assert.equal(this.name, 'superxd/anime_links');
+        assert.equal(method, 'callback');
+        links.push(value);
+      }
     },
     util: {
       TextEncoder: class { encodeInto(text) { return new TextEncoder().encode(text); } },
     },
-    cryptoFramework: {
-      createMd(algorithm) {
-        const hash = createHash(algorithm);
-        return {
-          updateSync: ({ data }) => hash.update(data),
-          digestSync: () => ({ data: hash.digest() }),
-        };
-      },
-    },
     webview: {
       WebCookieManager: {
         clearAllCookiesSync(privateOnly) { assert.equal(privateOnly, true); events.push('cookies'); },
+        isThirdPartyCookieAllowed() { return thirdParty; },
+        putAcceptThirdPartyCookieEnabled(value) { thirdParty = value; },
+        configCookieSync(...parameters) { headersSet.push(parameters); },
+        fetchCookieSync(url, privateOnly) {
+          assert.equal(privateOnly, true);
+          lookupCookies.push(url);
+          return cookie(url);
+        },
       },
       WebStorage: {
         deleteAllData(privateOnly) { assert.equal(privateOnly, true); events.push('storage'); },
@@ -98,11 +129,20 @@ const setup = ({
         isIncognitoMode() { events.push('incognito'); return incognito; }
         getLastJavascriptProxyCallingFrameUrl() { return origin; }
         setCustomUserAgent(value) { events.push(['agent', value]); }
+        getUserAgent() { return 'ArkWeb'; }
+        enableSafeBrowsing(enabled) { assert.equal(enabled, false); }
+        setAudioMuted(muted) { assert.equal(muted, true); }
         loadUrl(url, headers) {
-          assert.equal(url, episodePageUrl);
+          if (url === 'about:blank') {
+            events.push('blank');
+            onBlank(session);
+            return;
+          }
           events.push('load');
-          onLoad(session, headers);
+          assert.equal(thirdParty, true);
+          onLoad(session, headers, url);
         }
+        clearHistory() { events.push('clearHistory'); }
         deleteJavaScriptRegister(name) {
           assert.equal(name, 'SuperXdAnime');
           events.push('unregister');
@@ -122,6 +162,11 @@ const setup = ({
   const plugin = new Plugin();
   const guard = new Guard();
   plugin.onAttachedToEngine({ getBinaryMessenger() {} });
+  plugin.onAttachedToAbility({
+    getAbility: () => ({ launchWant: want(launch) }),
+    addOnNewWantListener(value) { listener = value; },
+    removeOnNewWantListener(value) { assert.equal(value, listener); listener = null; },
+  });
   const call = (method, parameters, receiver = handler) => new Promise((resolve, reject) => {
     receiver.onMethodCall({ method, argument: key => parameters[key] }, {
       success(value) {
@@ -137,8 +182,12 @@ const setup = ({
     });
   });
   return {
-    events, timers, listeners, replies, plugin, host, call,
+    events, timers, listeners, replies, plugin, host, call, lookupCookies, headersSet, links,
+    thirdParty: () => thirdParty,
+    deliver(uri) { listener?.onNewWant(want(uri), {}); },
+    takePending: () => call('takePending', {}, inbox),
     resolve: overrides => call('resolve', { ...request, ...overrides }),
+    verify: overrides => call('verifySource', { sessionId, url: episodePageUrl, timeoutMs: 300000, ...overrides }),
     cancel: (id = sessionId) => call('cancel', { sessionId: id }),
     manga: () => call('open', {}, guard),
     finishManga: () => mangaResult.success({ completed: false }),
@@ -152,143 +201,188 @@ const setup = ({
 
 const invalidUrls = [
   'file:///video.mp4', 'javascript:void(0)', 'blob:https://media.example/id', 'intent://media.example/play',
-  'http://media.example/file.mp4', 'https://media.example:8443/', 'https://series.example.evil.example/',
+  'content://video', 'http://127.1/', 'https://media.example:0/', 'https://media.example:65536/',
   'https://series.example@media.example/', 'https://series.example\\@media.example/', 'https://%73eries.example/',
-  'https://series.example./', 'https://series.example\n.other.example/', 'https://unlisted.example/',
+  'https://series.example./', 'https://series.example\n.other.example/', 'http://[::ffff:7f00:1]',
+  'https://[64:ff9b::a00:1]', 'https://[::ffff:10.0.0.1]', 'https://[1.1.1.1]/',
+  'https://198.18.0.1', 'https://[fc00:1234::1]', 'https://[fd00::1]',
+  'http://127.0.0.1', 'https://0x7f.0x0.0x0.0x1/', 'https://192.168.0.1/x', 'https://[fd00::1]/',
+  'http://[::1]', 'http://10.0.0.1', 'http://localhost', 'http://169.254.169.254', 'http://172.16.0.7:8080',
 ];
 
-test('仅前台接受白名单 HTTPS 入口，非法主机、端口与来源头均在创建前拒绝', async () => {
+test('前台入口核对番源，拦截私网字面量、DNS 非公网答案和危险协议', async () => {
   const bridge = setup();
   for (const url of invalidUrls) {
     assert.deepEqual(await bridge.resolve({ episodePageUrl: url }), empty('blocked'));
     assert.deepEqual(await bridge.resolve({ referer: url }), empty('blocked'));
+    assert.deepEqual(await bridge.verify({ url }), empty('blocked'));
   }
   for (const host of ['127.0.0.1', '10.0.0.1', '0x7f.1', 'nas.local', 'intranet', 'local.internal']) {
     assert.deepEqual(await bridge.resolve({ allowedHosts: [host], episodePageUrl: 'https://' + host }), empty('blocked'));
   }
+  assert.deepEqual(await bridge.resolve({ episodePageUrl: 'https://unlisted.example/' }), empty('blocked'));
   assert.deepEqual(bridge.events, []);
   const background = setup({ foreground: false });
   assert.deepEqual(await background.resolve(), empty('blocked'));
   assert.deepEqual(background.events, []);
+  const dns = setup({ lookup: async () => [{ address: '1.1.1.1' }, { address: '192.168.1.2' }] });
+  assert.deepEqual(await dns.verify(), empty('blocked'));
+  assert.deepEqual(await dns.resolve(), empty('blocked'));
+  assert.deepEqual(dns.events, []);
 });
 
-test('拒绝篡改过的观察脚本、异常参数与请求头注入，通道没有任意脚本入口', async () => {
+test('DNS 结果兼容代理 fake-ip 和公网 NAT64，合成内网仍然拦截', async () => {
+  const bridge = setup({
+    lookup: async () => [
+      { address: '198.19.0.10' }, { address: 'fc00:1234::1' }, { address: '64:ff9b::808:808' },
+      { address: '::ffff:8.8.8.8' },
+    ],
+  });
+  const result = bridge.resolve();
+  await ready();
+  assert.ok(bridge.window().allows('https://[64:ff9b::808:808]/'));
+  assert.ok(bridge.window().allows('https://[::ffff:8.8.8.8]/'));
+  post(bridge.window());
+  assert.equal((await result).status, 'found');
+  for (const address of ['64:ff9b::c0a8:1', '::ffff:172.18.1.1', 'fd00::1', 'fe80::1']) {
+    const blocked = setup({ lookup: async () => [{ address }] });
+    assert.deepEqual(await blocked.resolve(), empty('blocked'));
+  }
+});
+
+test('拒绝缺失模板、异常参数与请求头注入，通道没有任意脚本入口', async () => {
   const bridge = setup();
   await assert.rejects(bridge.call('evaluateJavaScript', {}), /notImplemented/);
   for (const overrides of [
-    { observerScript: observerScript + 'void(0)' }, { observerScript: '' }, { allowedHosts: [] },
+    { observerScript: 'void(0)' }, { observerScript: '' }, { allowedHosts: [] }, { cookie: 'test\nOrigin: injected' },
     { timeoutMs: 0 }, { timeoutMs: 60001 }, { userAgent: 'test\r\nCookie: sample' }, { userAgent: 'a'.repeat(513) },
   ]) assert.deepEqual(await bridge.resolve(overrides), empty('blocked'));
   assert.equal((await bridge.resolve({ sessionId: sessionId + '"' })).status, 'blocked');
   assert.deepEqual(bridge.events, []);
 });
 
-test('固定脚本只代入会话和旧式 iframe 开关，加载同步回报也能收到且只完成一次', async () => {
+test('后台观察无弹窗，加载同步回报只完成一次并复位空白页', async () => {
   for (const legacy of [true, false]) {
     const bridge = setup({ onLoad: session => {
+      assert.equal(session.proxy.sessionId(), sessionId);
       post(session);
       post(session, { url: 'https://media.example/second.m3u8' });
     } });
     const result = await bridge.resolve({ useLegacyIframeParser: legacy });
-    assert.equal(bridge.window().script, observerScript.replace('__ANIME_SESSION__', sessionId)
-      .replace('__ANIME_LEGACY__', String(legacy)).replace('__ANIME_HTTP__', 'false'));
-    assert.deepEqual([...bridge.window().origins], ['https://series.example', 'https://media.example']);
+    assert.equal(bridge.window().script, observerScript.replace("'__ANIME_SESSION__'", 'window.SuperXdAnime.sessionId()')
+      .replace('__ANIME_LEGACY__', String(legacy)).replace('__ANIME_HTTP__', 'true'));
     assert.equal(result.status, 'found');
     assert.equal(result.sessionId, sessionId);
     assert.deepEqual(result.candidates.map(item => item.url), [candidate.url]);
     assert.deepEqual(bridge.replies, ['resolve']);
     assert.equal(bridge.timers.size, 0);
-    assert.deepEqual(bridge.events, [
-      'open', 'incognito', 'cookies', 'storage', 'load', ...releaseEvents,
-    ]);
+    assert.equal(bridge.thirdParty(), false);
+    assert.deepEqual(bridge.events, ['add', 'incognito', 'cookies', 'storage', 'load', 'stop', 'blank', 'clearHistory']);
   }
 });
 
 test('无痕核验不通过时不开页，不清默认分区并销毁组件', async () => {
   const bridge = setup({ incognito: false });
   assert.deepEqual(await bridge.resolve(), empty('unsupported'));
-  assert.deepEqual(bridge.events, ['open', 'incognito', 'unregister', 'close', 'dispose']);
+  assert.deepEqual(bridge.events, ['add', 'incognito', 'remove', 'dispose']);
   assert.equal(bridge.timers.size, 0);
 });
 
-test('页面只能收到宿主核准的 UA 和 Referer，回传的 Cookie 和任意附加字段不进入结果', async () => {
+test('按目标注入与读取 Cookie，回放只用真实框架和宿主请求头', async () => {
   let headers;
-  const bridge = setup({ onLoad: (_session, values) => { headers = structuredClone(values); } });
+  const bridge = setup({
+    onLoad: (_session, values) => { headers = structuredClone(values); },
+    cookie: url => url === candidate.url ? 'cdn=synthetic' : 'source=synthetic',
+  });
   const referer = 'https://series.example/index';
-  const result = bridge.resolve({ userAgent: 'SampleAgent', referer, cookies: 'secret' });
+  const result = bridge.resolve({ userAgent: 'SampleAgent', referer, cookie: 'sample=1; other=2' });
   await ready();
   assert.ok(bridge.events.some(event => event[0] === 'agent' && event[1] === 'SampleAgent'));
   assert.deepEqual(headers, [{ headerKey: 'Referer', headerValue: referer }]);
+  assert.deepEqual(bridge.headersSet, ['sample=1', 'other=2'].map(value =>
+    [episodePageUrl, value + '; Path=/; Secure; HttpOnly', true, true]));
+  bridge.setOrigin('https://player.example:8443/page?code=sample');
   post(bridge.window(), { cookie: 'secret', userAgent: 'secret', referer: 'secret', diagnosticCode: 'secret' });
   const outcome = await result;
   assert.equal(outcome.status, 'found');
   assert.doesNotMatch(JSON.stringify(outcome), /secret/);
+  assert.deepEqual(outcome.candidates, [{
+    ...candidate, userAgent: 'SampleAgent', origin: 'https://player.example:8443',
+    referer: 'https://player.example:8443/page?code=sample', cookie: 'cdn=synthetic',
+  }]);
+  assert.deepEqual(bridge.lookupCookies, [candidate.url]);
 });
 
-test('只开放授权域内的导航和媒体候选，损坏消息或过期会话不提前结束解析', async () => {
+test('任意公网框架可回报，损坏消息、私网地址或过期会话不提前结束解析', async () => {
   const bridge = setup();
   const result = bridge.resolve();
   await ready();
   const session = bridge.window();
-  assert.equal(session.allows(episodePageUrl), true);
-  assert.equal(session.allows(candidate.url), true);
+  for (const url of [episodePageUrl, candidate.url, 'http://js.example:8080/app.js', 'https://other.example/a.css',
+    'https://[2606:4700:4700::1111]/', 'https://1.1.1.1:8443/']) assert.equal(session.allows(url), true, url);
+  for (const url of ['about:srcdoc', 'blob:https://media.example/id', 'data:text/plain,example']) {
+    assert.equal(session.allows(url, true), false);
+    assert.equal(session.intercept(url, 'GET', [], false), false);
+  }
   session.proxy.postMessage('{');
   session.proxy.postMessage('null');
   post(session, { sessionId: nextSessionId });
-  post(session, { discoveredBy: 'iframe' });
   post(session, { discoveredBy: 'intercept' });
-  bridge.setOrigin('https://unlisted.example/frame');
+  bridge.setOrigin('https://localhost/frame');
   post(session);
-  bridge.setOrigin('https://media.example/frame');
+  bridge.setOrigin('https://player.example/frame');
   for (const url of invalidUrls) {
     assert.equal(session.allows(url), false);
     post(session, { url });
   }
-  post(session, { url: 'https://media.example/file.mp4', format: 'mp4', discoveredBy: 'dom' });
+  post(session, { url: 'https://unlisted.example/file.mp4', format: 'mp4', discoveredBy: 'iframe' });
   const outcome = await result;
   assert.equal(outcome.status, 'found');
-  assert.deepEqual(outcome.candidates.map(item => item.discoveredBy), ['dom']);
+  assert.deepEqual(outcome.candidates.map(item => item.discoveredBy), ['iframe']);
   assert.equal(session.allows(episodePageUrl), false);
 });
 
-test('仅截取授权媒体路径的 GET 请求，POST 和查询参数中的后缀不会抢先完成', async () => {
-  for (const [extension, format] of [['m3u8', 'hls'], ['mp4', 'mp4']]) {
+test('原生拦截公开媒体路径、Range 和 Content-Type，POST 留给正文观察', async () => {
+  for (const [path, format, hint, value] of [
+    ['file.m3u8', 'hls'], ['file.mp4', 'mp4'], ['stream', 'other', 'Range', 'bytes=0-'],
+    ['master', 'hls', 'Content-Type', 'application/vnd.apple.mpegurl;charset=utf-8'],
+    ['master', 'hls', 'Content-type', 'application/x-mpegurl'], ['video', 'other', 'content-type', 'video/webm'],
+  ]) {
     const bridge = setup();
     const result = bridge.resolve();
     await ready();
     const session = bridge.window();
-    assert.equal(session.intercept(candidate.url, 'POST'), false);
-    assert.equal(session.intercept('https://media.example/image?param=.mp4', 'GET'), false);
-    assert.equal(session.intercept('https://unlisted.example/private.mp4', 'GET'), true);
-    const url = 'https://media.example/file.' + extension + '?key=sample';
-    assert.equal(session.intercept(url, 'GET'), true);
+    assert.equal(session.intercept(candidate.url, 'POST', []), false);
+    assert.equal(session.intercept('https://media.example/image?param=.mp4', 'GET', []), false);
+    assert.equal(session.intercept('https://js.example/devtools-detector.js', 'GET', []), true);
+    assert.equal(session.intercept('https://js.example/live.js', 'GET', []), false);
+    const url = 'http://cdn.example:8080/' + path + '?key=sample';
+    const headers = [
+      { headerKey: 'referer', headerValue: 'https://frame.example/watch' },
+      { headerKey: 'Origin', headerValue: 'https://frame.example' },
+      { headerKey: 'User-Agent', headerValue: 'NativeAgent' },
+    ];
+    if (hint) headers.push({ headerKey: hint, headerValue: value });
+    assert.equal(session.intercept(url, 'GET', headers), true);
     const outcome = await result;
     assert.equal(outcome.status, 'found');
-    const [entry] = outcome.candidates;
-    assert.equal(entry.url, url);
-    assert.equal(entry.format, format);
-    assert.equal(entry.httpMethod, 'GET');
-    assert.equal(entry.discoveredBy, 'intercept');
+    assert.deepEqual(outcome.candidates, [{
+      url, format, httpMethod: 'GET', discoveredBy: 'intercept', referer: 'https://frame.example/watch',
+      origin: 'https://frame.example', userAgent: 'NativeAgent',
+    }]);
   }
 });
 
-test('允许 HTTP 直链只放行回传的 GET 媒体，不允许明文导航或来源头', async () => {
+test('显式关闭明文媒体仍可发现 HTTPS 无后缀视频', async () => {
   const bridge = setup();
-  const url = 'http://media.example/clip.mp4';
-  const policy = { allowHttpMedia: true };
-  assert.deepEqual(await bridge.resolve({ ...policy, episodePageUrl: url }), empty('blocked'));
-  assert.deepEqual(await bridge.resolve({ ...policy, referer: url }), empty('blocked'));
-  const result = bridge.resolve(policy);
+  const result = bridge.resolve({ allowHttpMedia: false });
   await ready();
   const session = bridge.window();
-  assert.equal(session.allows(url), false);
-  assert.equal(session.intercept(url, 'GET'), true);
+  assert.equal(session.intercept('http://media.example/file.mp4', 'GET', []), true);
   post(session, { url: 'http://media.example/playlist' });
-  post(session, { url, httpMethod: 'POST', manifestBody: '#EXTM3U\nfile.ts' });
-  post(session, { url, format: 'mp4', discoveredBy: 'dom' });
-  const outcome = await result;
-  assert.equal(outcome.candidates[0].url, url);
-  assert.equal(outcome.candidates[0].discoveredBy, 'dom');
+  const url = 'https://media.example:8443/video';
+  post(session, { url, format: 'other' });
+  assert.equal((await result).candidates[0].url, url);
 });
 
 test('非 GET 清单必须有 HLS 正文，按 UTF-8 字节限制 2 MiB', async () => {
@@ -350,31 +444,67 @@ test('创建和观察阶段共用一次总预算，超时后迟到挂载不能�
   }
 });
 
-test('连续换集在上一轮清理完毕后才加载下一集，等待期间不会混用无痕存储', async () => {
-  const gate = Promise.withResolvers();
-  const bridge = setup({ close: () => gate.promise });
-  const first = bridge.resolve();
+test('连续换集复用空白页，原文档消息不影响新集，切换番源清理数据', async () => {
+  const bridge = setup();
+  const source = { sourceId: 'A', cookie: 'sample=initial' };
+  const first = bridge.resolve(source);
   await ready();
-  const cancel = bridge.cancel();
-  const second = bridge.resolve({ sessionId: nextSessionId });
+  const browser = bridge.window();
+  post(browser);
+  assert.equal((await first).status, 'found');
+  const second = bridge.resolve({ ...source, sessionId: nextSessionId, episodePageUrl: 'https://series.example/2' });
   await ready();
-  assert.equal(bridge.events.at(-1), 'close');
-  assert.deepEqual(bridge.replies, []);
-  gate.resolve();
-  await cancel;
-  assert.deepEqual(await first, empty('cancelled'));
+  assert.equal(browser, bridge.window());
+  assert.equal(browser.proxy.sessionId(), nextSessionId);
+  post(browser);
+  post(browser, { sessionId: nextSessionId, url: 'https://cdn.example/new.m3u8' });
+  assert.equal((await second).candidates[0].url, 'https://cdn.example/new.m3u8');
+  assert.equal(bridge.events.filter(event => event === 'add').length, 1);
+  assert.equal(bridge.events.filter(event => event === 'cookies').length, 1);
+  assert.equal(bridge.headersSet.length, 1);
+  const third = bridge.resolve({ sourceId: 'B' });
   await ready();
-  assert.equal(bridge.events.at(-1), 'load');
-  assert.equal(bridge.events.filter(event => event === 'open').length, 2);
-  post(bridge.window(), { sessionId: nextSessionId });
-  const outcome = await second;
-  assert.equal(outcome.sessionId, nextSessionId);
-  assert.equal(outcome.status, 'found');
+  assert.notEqual(browser, bridge.window());
+  assert.ok(bridge.events.indexOf('dispose') < bridge.events.lastIndexOf('add'));
+  post(bridge.window());
+  assert.equal((await third).status, 'found');
+  bridge.host.background();
+  assert.equal(bridge.events.filter(event => event === 'dispose').length, 2);
   assert.equal(bridge.timers.size, 0);
 });
 
-test('入后台、解绑、按钮与系统关窗均释放组件，后续事件不重复结算', async () => {
-  for (const action of ['background', 'detach', 'cancel', 'dismiss']) {
+test('等待空白页期间解绑不会遗留闲置 Web 与新的回放凭据', async () => {
+  const bridge = setup({ onBlank: () => {} });
+  const first = bridge.resolve();
+  await ready();
+  post(bridge.window());
+  await ready();
+  bridge.plugin.onDetachedFromEngine({});
+  bridge.window().blank();
+  assert.deepEqual(await first, empty('cancelled'));
+  assert.deepEqual(bridge.events.slice(-3), ['dispose', 'cookies', 'storage']);
+  assert.equal(bridge.timers.size, 0);
+});
+
+test('空白页复位无回执则限时回收，换集和重新建窗仍可工作', async () => {
+  const bridge = setup({ onBlank: () => {} });
+  const first = bridge.resolve();
+  await ready();
+  post(bridge.window());
+  const second = bridge.resolve({ sessionId: nextSessionId });
+  await ready();
+  assert.equal(bridge.events.at(-1), 'blank');
+  [...bridge.timers.values()].find(timer => timer.delay === 400).callback();
+  assert.equal((await first).status, 'found');
+  await ready();
+  assert.ok(bridge.events.indexOf('dispose') < bridge.events.lastIndexOf('load'));
+  await bridge.cancel(nextSessionId);
+  assert.deepEqual(await second, empty('cancelled', nextSessionId));
+  assert.equal(bridge.timers.size, 0);
+});
+
+test('入后台、解绑和取消释放观察组件，后续事件不重复结算', async () => {
+  for (const action of ['background', 'detach', 'cancel']) {
     const bridge = setup();
     const result = bridge.resolve();
     await ready();
@@ -384,7 +514,6 @@ test('入后台、解绑、按钮与系统关窗均释放组件，后续事件�
       assert.equal(bridge.listeners.size, 0);
     }
     if (action === 'cancel') bridge.window().cancel();
-    if (action === 'dismiss') bridge.dismiss();
     bridge.window().cancel();
     post(bridge.window());
     assert.deepEqual(await result, empty('cancelled'));
@@ -394,32 +523,73 @@ test('入后台、解绑、按钮与系统关窗均释放组件，后续事件�
   }
 });
 
-test('系统已先行收窗时不重复关闭，仍卸载组件、清库并允许下次解析', async () => {
-  const bridge = setup();
-  const result = bridge.resolve();
+test('只有用户点击完成验证才读取原网址 Cookie，保留查询串，不注入观察脚本', async () => {
+  const target = 'https://verify.example:8443/search?query=synthetic';
+  const bridge = setup({
+    onLoad: (session, _headers, url) => {
+      assert.equal(url, target);
+      assert.equal(session.script, '');
+      assert.equal(session.interactive, true);
+    },
+    cookie: () => 'site=synthetic',
+  });
+  const result = bridge.verify({ url: target });
   await ready();
-  bridge.disappear();
-  assert.deepEqual(await result, empty('cancelled'));
-  assert.ok(!bridge.events.includes('close'));
-  assert.deepEqual(bridge.events.slice(-3), ['dispose', 'cookies', 'storage']);
-  const next = bridge.resolve({ sessionId: nextSessionId });
+  const session = bridge.window();
+  assert.ok(bridge.events.includes('open'));
+  assert.ok(!bridge.events.includes('add'));
+  post(session);
+  assert.equal(session.intercept(candidate.url, 'GET', []), false);
+  assert.equal(session.intercept('https://third.example/res.js', 'GET', []), false);
+  assert.equal(session.intercept('file:///video', 'GET', []), true);
+  assert.deepEqual(bridge.lookupCookies, []);
+  assert.deepEqual(bridge.replies, []);
+  session.confirm();
+  assert.deepEqual(await result, { ...empty('found'), userAgent: 'ArkWeb', cookie: 'site=synthetic' });
+  assert.deepEqual(bridge.lookupCookies, [target]);
+  assert.equal(bridge.thirdParty(), false);
+  assert.deepEqual(bridge.events.slice(-5), ['stop', 'close', 'dispose', 'cookies', 'storage']);
+});
+
+test('用户取消、系统关窗、验证超时、内核异常均不读凭据，下一次能重开', async () => {
+  for (const action of ['cancel', 'dismiss', 'disappear', 'timeout', 'exit']) {
+    const bridge = setup();
+    const result = bridge.verify();
+    await ready();
+    if (action === 'cancel') await bridge.cancel();
+    if (action === 'dismiss') bridge.dismiss();
+    if (action === 'disappear') bridge.disappear();
+    if (action === 'timeout') [...bridge.timers.values()][0].callback();
+    if (action === 'exit') bridge.window().exited();
+    const status = action === 'exit' ? 'error' : action === 'timeout' ? 'timedOut' : 'cancelled';
+    assert.deepEqual(await result, empty(status));
+    bridge.window().confirm();
+    assert.deepEqual(bridge.lookupCookies, []);
+    if (action === 'disappear') assert.ok(!bridge.events.includes('close'));
+    assert.deepEqual(bridge.events.slice(-3), ['dispose', 'cookies', 'storage']);
+    const next = bridge.resolve({ sessionId: nextSessionId });
+    await ready();
+    post(bridge.window(), { sessionId: nextSessionId });
+    assert.equal((await next).status, 'found');
+  }
+});
+
+test('系统收窗失败仍清理无痕数据并丢弃回执，异常不透传敏感地址', async () => {
+  const bridge = setup({ close: async () => { throw new Error(episodePageUrl); } });
+  const result = bridge.verify();
   await ready();
-  post(bridge.window(), { sessionId: nextSessionId });
+  bridge.window().confirm();
+  assert.deepEqual(await result, empty('error'));
+  assert.deepEqual(bridge.events.slice(-5), ['stop', 'close', 'dispose', 'cookies', 'storage']);
+  const next = bridge.resolve();
+  await ready();
+  post(bridge.window());
   assert.equal((await next).status, 'found');
 });
 
-test('系统收窗失败仍清理无痕数据并丢弃候选，异常不透传敏感地址', async () => {
-  const bridge = setup({ close: async () => { throw new Error(episodePageUrl); } });
-  const result = bridge.resolve();
-  await ready();
-  post(bridge.window());
-  assert.deepEqual(await result, empty('error'));
-  assert.deepEqual(bridge.events.slice(-releaseEvents.length), releaseEvents);
-});
-
-test('收窗无回调时限时销毁并拒绝下一轮复用，无痕区未释放前等待换集也计入总预算', async () => {
+test('收窗无回调时限时销毁，等待换集计入总预算，不永久封锁漫画或动漫', async () => {
   const bridge = setup({ close: () => new Promise(() => {}) });
-  const first = bridge.resolve();
+  const first = bridge.verify();
   await ready();
   const cancel = bridge.cancel();
   const second = bridge.resolve({ sessionId: nextSessionId, timeoutMs: 105 });
@@ -431,9 +601,9 @@ test('收窗无回调时限时销毁并拒绝下一轮复用，无痕区未释�
   assert.deepEqual(await first, empty('error'));
   await cancel;
   assert.equal(bridge.timers.size, 0);
-  assert.deepEqual(bridge.events.slice(-releaseEvents.length), releaseEvents);
-  assert.deepEqual(await bridge.resolve(), empty('blocked'));
-  await assert.rejects(bridge.manga(), /BUSY/);
+  const manga = bridge.manga();
+  bridge.finishManga();
+  assert.deepEqual(await manga, { completed: false });
 });
 
 test('漫画与动漫窗口互斥，关窗清理尚未完成时不允许另一方触碰无痕数据', { timeout: 3000 }, async () => {
@@ -444,7 +614,7 @@ test('漫画与动漫窗口互斥，关窗清理尚未完成时不允许另一�
   assert.deepEqual(bridge.events, []);
   bridge.finishManga();
   await manga;
-  const result = bridge.resolve();
+  const result = bridge.verify();
   await ready();
   assert.equal(bridge.events.at(-1), 'load');
   await assert.rejects(bridge.manga(), /BUSY/);
@@ -460,34 +630,60 @@ test('漫画与动漫窗口互斥，关窗清理尚未完成时不允许另一�
   assert.deepEqual(await next, { completed: false });
 });
 
-test('漫画窗口未确认清理时停用动漫嗅探，漫画仍能自行处理验证请求', async () => {
+test('漫画窗口异常后仍可重新初始化无痕分区，漫画再接管前销毁闲置 Web', async () => {
   const bridge = setup();
   const previous = bridge.manga();
   bridge.failManga();
   await assert.rejects(previous, /UNAVAILABLE/);
-  assert.deepEqual(await bridge.resolve(), empty('blocked'));
+  const result = bridge.resolve();
+  await ready();
+  post(bridge.window());
+  assert.equal((await result).status, 'found');
   const next = bridge.manga();
+  assert.deepEqual(bridge.events.slice(-3), ['dispose', 'cookies', 'storage']);
   bridge.finishManga();
   assert.deepEqual(await next, { completed: false });
-  assert.deepEqual(bridge.events, []);
 });
 
-test('前台注册轻桥和互斥验证桥，页面限制文件、权限、窗口与脚本接口，不读取 Cookie 或记日志', () => {
+test('kazumi 系统链接原文保留大小写，冷启动限四条和十分钟，热启动按原文交付', async () => {
+  const launch = 'kazumi://AxYz+/=';
+  let now = 0;
+  const bridge = setup({ launch, now: () => now });
+  bridge.deliver(launch);
+  bridge.deliver('https://example/test');
+  bridge.deliver('kazumi://' + 'x'.repeat(131072));
+  assert.deepEqual(await bridge.takePending(), [launch]);
+  assert.deepEqual(await bridge.takePending(), []);
+  bridge.deliver('kazumi://next');
+  assert.deepEqual(bridge.links, ['kazumi://next']);
+  bridge.plugin.onDetachedFromEngine({});
+  bridge.deliver('kazumi://ignored');
+  assert.deepEqual(bridge.links, ['kazumi://next']);
+  const pending = setup({ launch, now: () => now });
+  for (const item of ['A', 'B', 'C', 'D']) pending.deliver('kazumi://' + item);
+  assert.deepEqual(await pending.takePending(), ['A', 'B', 'C', 'D'].map(item => 'kazumi://' + item));
+  const expired = setup({ launch, now: () => now });
+  now += 600001;
+  assert.deepEqual(await expired.takePending(), []);
+  assert.equal(expired.timers.size, 0);
+});
+
+test('鸿蒙前台使用透明浮层观察和手动验证框，文件、权限、窗口及日志仍受限', () => {
   const entry = read('entryability/EntryAbility.ets');
   assert.match(entry, /plugins\.add\(new SuperXdAnimeResolvePlugin\(\)\)/);
   assert.match(entry, /GuardedMangaChallengePlugin as SuperXdMangaChallengePlugin/);
   const page = read('pages/AnimeResolveDialog.ets');
   for (const guard of [
-    'incognitoMode: true', '.fileAccess(false)', '.allowWindowOpenMethod(false)', '.mixedMode(MixedMode.None)',
+    'incognitoMode: true', '.fileAccess(false)', '.allowWindowOpenMethod(false)', '.mixedMode(MixedMode.Compatible)',
     '.onLoadIntercept(', '.onOverrideUrlLoading(', '.onShowFileSelector(', '.onConsole(() => true)',
     '.onPermissionRequest(', '.runJavaScriptOnDocumentStart(', '.javaScriptProxy(', '.onInterceptRequest(',
-    "Button('取消')",
+    '.domStorageAccess(true)', '.mediaPlayGestureAccess(false)', '.imageAccess(session.interactive)',
+    "scriptRules: ['*']", "Button('取消')", "Button('完成验证')", '.getRequestHeader()', 'HitTestMode.None',
   ]) assert.ok(page.includes(guard), guard);
-  assert.doesNotMatch(source + page, /fetchCookie|[Cc]onsole\.log|hilog\.|openLink|startAbility/);
+  assert.doesNotMatch(source + page, /正在解析视频|mangaCleanupUncertain|[Cc]onsole\.log|hilog\.|openLink|startAbility/);
 });
 
-test('三端只认同一份宿主脚本摘要与受限占位符', () => {
-  const digest = createHash('sha256').update(observerScript).digest('hex');
+test('三端使用宿主观察模板和受限占位符，支持验证及独立规则原文通道', () => {
   const android = readFileSync(new URL(
     '../../android/app/src/main/kotlin/com/superxd/superxd/AnimeMediaResolveBridge.kt', import.meta.url,
   ), 'utf8');
@@ -496,21 +692,27 @@ test('三端只认同一份宿主脚本摘要与受限占位符', () => {
     '../../android/app/src/main/kotlin/com/superxd/superxd/MainActivity.kt', import.meta.url,
   ), 'utf8');
   for (const host of [android + activity, ios, source]) {
-    assert.ok(host.includes(digest));
-    assert.ok(host.includes('__ANIME_SESSION__'));
-    assert.ok(host.includes('__ANIME_LEGACY__'));
-    assert.ok(host.includes('__ANIME_HTTP__'));
-    assert.ok(host.includes('superxd/anime_resolve'));
+    assert.doesNotMatch(host, /(?:SCRIPT|OBSERVER)_SHA256/i);
+    for (const field of ['__ANIME_SESSION__', '__ANIME_LEGACY__', '__ANIME_HTTP__', 'superxd/anime_resolve',
+      'verifySource', 'superxd/anime_links', 'takePending', 'callback']) {
+      assert.ok(host.includes(field), field);
+    }
   }
   assert.doesNotMatch(observerScript, /eval\(|new Function|document\.cookie|localStorage|sessionStorage/);
 });
 
-const observe = ({ legacy = false, allowHttpMedia = false, ios = false, responses = [], elements = [] } = {}) => {
+const observe = ({ legacy = false, allowHttpMedia = false, ios = false, responses = [], elements = [], location, userAgent, Response } = {}) => {
   const messages = [];
+  const pendingFrames = new Set();
+  const flushFrames = () => {
+    for (const callback of pendingFrames) callback();
+    pendingFrames.clear();
+  };
   let mutate;
   let metadata;
   class Request {
     open() {}
+    setRequestHeader() {}
     addEventListener(name, listener) {
       assert.equal(name, 'load');
       this.loaded = listener;
@@ -521,7 +723,7 @@ const observe = ({ legacy = false, allowHttpMedia = false, ios = false, response
   const window = {
     ...(ios ? { webkit: { messageHandlers: { SuperXdAnime: bridge } } } : { SuperXdAnime: bridge }),
     fetch: () => responses.shift(),
-    XMLHttpRequest: Request,
+    XMLHttpRequest: Request, location, navigator: { userAgent }, Response,
   };
   const document = {
     baseURI: episodePageUrl,
@@ -533,6 +735,12 @@ const observe = ({ legacy = false, allowHttpMedia = false, ios = false, response
   };
   const context = {
     window, document, URL, TextDecoder, TextEncoder,
+    setTimeout(callback, delay) {
+      assert.ok(delay >= 500 && delay <= 3000);
+      pendingFrames.add(callback);
+      return callback;
+    },
+    clearTimeout: callback => pendingFrames.delete(callback),
     MutationObserver: class {
       constructor(listener) { mutate = listener; }
       observe(target, options) {
@@ -549,7 +757,7 @@ const observe = ({ legacy = false, allowHttpMedia = false, ios = false, response
   runInNewContext(template, context);
   assert.equal(window.fetch, installed);
   assert.ok(!Object.values(window).includes(sessionId));
-  return { messages, window, mutate, metadata, bridge };
+  return { messages, window, mutate, metadata, bridge, flushFrames };
 };
 
 const mediaElement = (tagName, src, currentSrc = '') => ({
@@ -563,10 +771,11 @@ test('挂载、批量插入和切源均读实际媒体节点，空 src 与旧 cu
   const child = mediaElement('SOURCE', candidate.url);
   const frame = mediaElement('IFRAME', '/legacy.m3u8');
   const observer = observe({ elements: [video, frame] });
-  assert.deepEqual(observer.messages, []);
+  assert.deepEqual(observer.messages.map(message => message.url), ['https://series.example/legacy.m3u8']);
   observer.mutate([{ type: 'attributes', target: next }, { type: 'childList', addedNodes: [child, child] }]);
   observer.metadata({ target: mediaElement('VIDEO', null, 'blob:sample') });
   assert.deepEqual(observer.messages.map(value => [value.url, value.format, value.discoveredBy]), [
+    ['https://series.example/legacy.m3u8', 'hls', 'iframe'],
     ['https://series.example/next.mp4', 'mp4', 'dom'], [candidate.url, 'hls', 'dom'],
   ]);
   const legacy = observe({ elements: [frame, mediaElement('IFRAME', '/player')], legacy: true, ios: true });
@@ -575,13 +784,17 @@ test('挂载、批量插入和切源均读实际媒体节点，空 src 与旧 cu
   assert.equal(legacy.messages[0].sessionId, sessionId);
 });
 
-test('旧版播放器参数只读提取媒体直链，显式允许后才上报 HTTP', () => {
+test('默认扫描每个框架的入口参数，HTTP 由宿主决定', () => {
   const nested = mediaElement('IFRAME', '/player?url=' + encodeURIComponent(candidate.url));
   const clear = mediaElement('VIDEO', 'http://media.example/video.mp4');
-  assert.equal(observe({ elements: [nested, clear] }).messages.length, 0);
-  const { messages } = observe({ legacy: true, allowHttpMedia: true, elements: [nested, clear] });
+  const first = observe({ elements: [nested, clear] });
+  assert.equal(first.messages.length, 0);
+  first.flushFrames();
+  assert.equal(first.messages.length, 1);
+  const { messages, flushFrames } = observe({ legacy: true, allowHttpMedia: true, elements: [nested, clear] });
+  flushFrames();
   assert.deepEqual(messages.map(value => [value.discoveredBy, value.url]), [
-    ['iframe', candidate.url], ['dom', 'http://media.example/video.mp4'],
+    ['dom', 'http://media.example/video.mp4'], ['iframe', candidate.url],
   ]);
 });
 
@@ -654,6 +867,84 @@ test('脚本不报告本地协议、明文地址与重复媒体，每个文档�
   assert.ok(messages.every(message => message.url.startsWith('https://series.example/')));
 });
 
+
+test('任意参数名、嵌套编码、跨域 iframe 与端口保留真实页面来源，去掉片段', () => {
+  const url = 'https://cdn.example:8443/video.m3u8?sig=abc%3D';
+  const location = new URL('https://player.example/?custom=' + encodeURIComponent(encodeURIComponent(url)) + '#state');
+  const frame = mediaElement('IFRAME', 'https://site.example/embed?x=1&playback=%2Fclip.mp4');
+  frame.loading = 'lazy';
+  const { messages, flushFrames } = observe({ location, elements: [frame], userAgent: 'Test/1' });
+  assert.equal(frame.loading, 'eager');
+  assert.deepEqual(messages.map(message => message.url), [url]);
+  flushFrames();
+  assert.deepEqual(messages.map(message => message.url), [url, 'https://site.example/clip.mp4']);
+  for (const message of messages) {
+    assert.equal(message.origin, location.origin);
+    assert.equal(message.referer, location.href.split('#')[0]);
+    assert.equal(message.userAgent, 'Test/1');
+    assert.equal(message.discoveredBy, 'iframe');
+  }
+});
+
+test('动态 iframe 父页暂缓上报参数，真实请求先到时优先，已移除的框架不回报', async () => {
+  const frame = mediaElement('IFRAME', 'https://player.example/?source=' + encodeURIComponent(candidate.url));
+  const removed = mediaElement('IFRAME', 'https://player.example/?source=/old.mp4');
+  const response = { ok: true, url: candidate.url, headers: new Headers() };
+  const parent = observe({ location: new URL(episodePageUrl), responses: [Promise.resolve(response)] });
+  parent.mutate([{ type: 'childList', addedNodes: [frame, removed] }]);
+  assert.deepEqual(parent.messages, []);
+  removed.isConnected = false;
+  const child = observe({ location: new URL(frame.getAttribute('src')) });
+  assert.equal(child.messages[0].url, candidate.url);
+  assert.equal(child.messages[0].origin, 'https://player.example');
+  await parent.window.fetch(candidate.url);
+  parent.flushFrames();
+  assert.equal(parent.messages.length, 1);
+  assert.equal(parent.messages[0].discoveredBy, 'fetch');
+});
+
+test('无后缀媒体由响应类型或 Range 判定，非视频普通请求不回报', async () => {
+  const make = (name, type) => Promise.resolve({
+    ok: true, url: 'https://media.example/' + name, headers: new Headers({ 'content-type': type }),
+  });
+  const { messages, window } = observe({ responses: [
+    make('playlist', 'application/vnd.apple.mpegurl; charset=utf-8'),
+    make('video', 'video/webm'), make('part', 'application/octet-stream'), make('json', 'application/json'),
+  ] });
+  await window.fetch('/playlist');
+  await window.fetch('/video');
+  await window.fetch('/part', { headers: { Range: 'bytes=0-' } });
+  await window.fetch('/json');
+  const xhr = new window.XMLHttpRequest();
+  Object.assign(xhr, { status: 200, responseURL: 'https://media.example/stream', responseType: 'blob' });
+  xhr.open('GET');
+  xhr.setRequestHeader('range', 'bytes=1024-');
+  xhr.loaded();
+  xhr.open('GET');
+  xhr.responseURL = 'https://media.example/data';
+  xhr.loaded();
+  assert.deepEqual(messages.map(message => [message.url.split('/').at(-1), message.format]), [
+    ['playlist', 'hls'], ['video', 'other'], ['part', 'other'], ['stream', 'other'],
+  ]);
+});
+
+test('没有克隆流的 WebView 通过原始 Response.text 旁观 POST 清单', async () => {
+  const body = '#EXTM3U\n#EXTINF:8,\npart.ts\n';
+  class TextResponse {
+    ok = true;
+    headers = new Headers();
+    url = 'https://media.example/post';
+    text() { return Promise.resolve(body); }
+  }
+  const response = new TextResponse();
+  const { messages, window } = observe({ Response: TextResponse, responses: [Promise.resolve(response)] });
+  const result = await window.fetch('/play', { method: 'POST' });
+  assert.equal(await result.text(), body);
+  assert.deepEqual(messages, [{
+    sessionId, url: response.url, format: 'hls', httpMethod: 'POST', manifestBody: body, discoveredBy: 'fetch',
+  }]);
+});
+
 test('Android 独立进程只对应用内绑定开放，订阅先于加载，退出清除 WebView 与共享内存', () => {
   const android = path => readFileSync(new URL('../../android/app/src/main/' + path, import.meta.url), 'utf8');
   const manifest = android('AndroidManifest.xml');
@@ -665,11 +956,12 @@ test('Android 独立进程只对应用内绑定开放，订阅先于加载，退
   assert.match(bridge, /observe\(web, script\)[\s\S]*?web\.loadUrl\(/);
   for (const guard of [
     'setDirectoryBasePaths(', 'noBackupFilesDir', 'deleteBrowsingData(', 'WebViewCompat.addWebMessageListener(',
-    'safeBrowsingEnabled = true', 'allowFileAccess = false', 'allowContentAccess = false',
+    'safeBrowsingEnabled = false', 'getCookie(', 'SurfaceControlViewHost', 'verifySource', 'about:blank',
+    'mediaPlaybackRequiresUserGesture = false', 'domStorageEnabled = true', 'setOf("*")', 'allowFileAccess = false', 'allowContentAccess = false',
     'WebViewCompat.addDocumentStartJavaScript(', 'shouldInterceptRequest(', 'onPageStarted(', 'onPageFinished(',
     'removeWebMessageListener(', 'web.destroy()', 'SharedMemory.unmap(', 'activity.unbindService(',
   ]) assert.ok(bridge.includes(guard), guard);
-  assert.doesNotMatch(bridge, /addJavascriptInterface|getCookie\(|safeBrowsingEnabled = false|Log\.[diwe]\(/);
+  assert.doesNotMatch(bridge, /addJavascriptInterface|hasWindowFocus\(|safeBrowsingEnabled = true|Log\.[diwe]\(/);
 });
 
 test('iOS 动漫桥在 Runner 组登记并由 Runner 的 Sources 编译', () => {
@@ -702,8 +994,10 @@ test('iOS 独立无痕数据区覆盖所有框架，绑定消息先于加载，�
   assert.match(bridge, /controller\.add\(self, name: Self\.handler\)[\s\S]*?web\.load\(page\)/);
   for (const guard of [
     'WKWebsiteDataStore.nonPersistent()', 'atDocumentStart', 'atDocumentEnd', 'forMainFrameOnly: false',
-    'message.frameInfo.securityOrigin', 'message.webView === browser', 'UIScene.willDeactivateNotification',
+    'about:blank', 'httpCookieStore', 'getAllCookies', 'WKContentRuleList', 'devtools-detector',
+    'mediaTypesRequiringUserActionForPlayback = []', 'application/vnd.apple.mpegurl', 'Range',
+    'message.frameInfo.securityOrigin', 'message.webView === browser', 'UIScene.didEnterBackgroundNotification',
     'removeScriptMessageHandler(', 'removeAllUserScripts()', 'stopLoading()', 'removeFromSuperview()', 'browser = nil',
   ]) assert.ok(bridge.includes(guard), guard);
-  assert.doesNotMatch(bridge, /httpCookieStore|evaluateJavaScript|NSLog\(|print\(/);
+  assert.doesNotMatch(bridge, /willDeactivateNotification|NSLog\(|print\(/);
 });

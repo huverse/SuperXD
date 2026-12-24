@@ -90,7 +90,10 @@ class ChaoxingDeviceChannel(private val context: Context) : MethodChannel.Method
         val packageInfo = targetPackage(packageName)
         val metrics = context.resources.displayMetrics
         return mapOf(
-            "androidId" to Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID).orEmpty(),
+            // [人工决策-2026-12-24 17:20:00] 系统限制读取 ANDROID_ID 时仍返回其余设备信息。
+            "androidId" to runCatching {
+                Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+            }.getOrNull().orEmpty(),
             "fingerprint" to Build.FINGERPRINT.orEmpty(),
             "mediaDrmId" to mediaDrmId(),
             "osVersion" to Build.VERSION.RELEASE.orEmpty(),

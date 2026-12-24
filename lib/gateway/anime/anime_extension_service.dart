@@ -5,11 +5,13 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:superxd/domain/anime_kazumi_rule.dart';
+import 'package:superxd/domain/anime_media_resolve.dart' show newAnimeResolveSessionId;
 import 'package:superxd/domain/anime_plugin_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_crypto.dart';
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_plugin_models.dart' show MangaCatalogPlugin, MangaRepoSigningKey;
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/local/anime_plugin_package.dart';
 import 'package:superxd/local/anime_plugin_store.dart';
@@ -22,6 +24,8 @@ typedef AnimeEnvelopeVerifier = Future<Uint8List> Function(
 typedef _Json = Map<String, Object?>;
 const _invalid = FormatException('动漫仓库签名或数据无效');
 const _maxEnvelope = 2 << 20;
+// [人工决策-2026-12-24 17:20:00] 同步提升仓库、规则和对应的排序容量。
+const _repoLimit = 50;
 const _timeout = Duration(seconds: 20);
 final _keyId = RegExp(r'^[a-z0-9][a-z0-9._-]{0,31}$');
 final _hash = RegExp(r'^[0-9a-f]{64}$');
@@ -36,6 +40,18 @@ int _integer(Object? raw, {int min = 1, int max = 0x7fffffff}) {
 
 String _id(Object? raw) {
   if (raw is! String || !validAnimePluginId(raw)) throw _invalid;
+  return raw;
+}
+
+String _catalogName(Object? raw, String fallback) {
+  if (raw == null) return fallback;
+  if (raw is! String ||
+      raw.isEmpty ||
+      raw.length > 80 ||
+      raw.trim() != raw ||
+      RegExp(r'[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069<>]').hasMatch(raw)) {
+    throw _invalid;
+  }
   return raw;
 }
 
@@ -121,9 +137,26 @@ final class AnimeEd25519Verifier {
 }
 
 final class AnimeCatalogPlugin {
-  const AnimeCatalogPlugin._(this.id, this.version, this.url, this.size, this.sha256, this.minAppBuild);
+  const AnimeCatalogPlugin._({
+    required this.id,
+    required this.version,
+    required this.url,
+    required this.size,
+    required this.sha256,
+    required this.minAppBuild,
+    required this.name,
+    required this.summary,
+    required this.changelog,
+    required this.lang,
+    required this.maxContentRating,
+    this.iconUrl,
+    this.iconSha256,
+  });
   final String id, sha256;
+  final String name, summary, changelog, lang, maxContentRating;
   final Uri url;
+  final Uri? iconUrl;
+  final String? iconSha256;
   final int version, size, minAppBuild;
 
   void _checkPackage(AnimePluginPackage package, int appBuild) {
@@ -131,6 +164,9 @@ final class AnimeCatalogPlugin {
     if (package.sha256 != sha256 ||
         manifest.id != id ||
         manifest.version != version ||
+        maxContentRating.isNotEmpty && maxContentRating != manifest.maxContentRating ||
+        lang.isNotEmpty && lang != manifest.lang ||
+        iconSha256 != null && package.iconBytes != null && _digest(package.iconBytes!) != iconSha256 ||
         package.bytes.length != size ||
         manifest.minAppBuild > appBuild ||
         minAppBuild > appBuild) {
@@ -140,9 +176,11 @@ final class AnimeCatalogPlugin {
 }
 
 final class _Catalog {
-  _Catalog(_Json data, String repoId, DateTime now)
-    : version = _integer(data['version'], max: 0x1fffffffffffff) {
-    if (_integer(data['format']) != 1 || _id(data['repoId']) != repoId) throw _invalid;
+  _Catalog(_Json data, String? expectedId, DateTime now)
+    : repoId = _id(data['repoId']),
+      version = _integer(data['version'], max: 0x1fffffffffffff) {
+    if (_integer(data['format']) != 1 || expectedId != null && repoId != expectedId) throw _invalid;
+    name = _catalogName(data['name'], repoId);
     final published = _time(data['publishedAt']);
     final expiry = data['expiresAt'] == null ? null : _time(data['expiresAt']);
     if (published.isAfter(now.add(const Duration(minutes: 5))) ||
@@ -167,19 +205,43 @@ final class _Catalog {
       final uri = animePublicUri(_string(row['url']));
       final hash = _string(row['sha256']);
       if (uri == null || !_hash.hasMatch(hash)) throw _invalid;
+      final notes = MangaCatalogPlugin.parseMetadata(row);
+      final lang = row['lang'] ?? '';
+      final rating = row['maxContentRating'] ?? '';
+      if (lang is! String ||
+          lang.length > 32 ||
+          lang.isNotEmpty && !RegExp(r'^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$').hasMatch(lang) ||
+          rating is! String ||
+          !const {'', 'everyone', 'teen', 'mature', 'adults'}.contains(rating)) {
+        throw _invalid;
+      }
+      final iconUrl = row['iconUrl'] == null ? null : animePublicUri(_string(row['iconUrl'])) ?? (throw _invalid);
+      final iconSha256 = row['iconSha256'];
+      if (iconSha256 != null && (iconUrl == null || iconSha256 is! String || !_hash.hasMatch(iconSha256))) {
+        throw _invalid;
+      }
       current[id] = AnimeCatalogPlugin._(
-        id,
-        version,
-        uri,
-        _integer(row['size'], max: animePluginByteLimit),
-        hash,
-        _integer(row['minAppBuild'] ?? 0, min: 0),
+        id: id,
+        version: version,
+        url: uri,
+        size: _integer(row['size'], max: animePluginByteLimit),
+        sha256: hash,
+        minAppBuild: _integer(row['minAppBuild'] ?? 0, min: 0),
+        name: _catalogName(row['name'], id),
+        summary: notes['summary'] ?? '',
+        changelog: notes['changelog'] ?? '',
+        iconUrl: iconUrl,
+        iconSha256: iconSha256 as String?,
+        lang: lang,
+        maxContentRating: rating,
       );
     }
     // 仓库撤回最新版后可能重新推荐旧版。先执行吊销，降版仅能由用户手动回滚本机上版。
     current.removeWhere((id, item) => withdrawn[id]?.any((v) => v > item.version) ?? false);
   }
 
+  final String repoId;
+  late final String name;
   final int version;
   final current = <String, AnimeCatalogPlugin>{};
   final withdrawn = <String, Set<int>>{};
@@ -254,7 +316,10 @@ final class _Registry {
       detached = _object(data['detached'] ?? <String, Object?>{}),
       order = _ids(data['order']),
       pinned = _ids(data['pinned']) {
-    if (data['format'] != 1 || repos.length > 20 || rules.length > 100 || detached.length > animePluginInstallLimit) {
+    if (data['format'] != 1 ||
+        repos.length > _repoLimit ||
+        rules.length > animeKazumiRuleLimit ||
+        detached.length > animePluginInstallLimit) {
       throw _invalid;
     }
   }
@@ -264,7 +329,7 @@ final class _Registry {
 
   static Set<String> _ids(Object? value) {
     if (value == null) return {};
-    if (value is! List<Object?> || value.length > animePluginInstallLimit + 100) throw _invalid;
+    if (value is! List<Object?> || value.length > animePluginInstallLimit + animeKazumiRuleLimit) throw _invalid;
     final result = <String>{};
     for (final id in value) {
       if (id is! String || id.length > 128 || !result.add(id)) throw _invalid;
@@ -303,7 +368,7 @@ final class _Registry {
   }
 }
 
-/// [人工决策-2026-12-23 19:05:06] 两轨分开授权。安装、启停、扩权批准互相独立。
+/// [人工决策-2026-12-24 17:20:00] 两轨安装即启用，升级保留已有开关，扩权批准独立。
 /// 同一设备工作区共用一个实例。下载和策略等待在互斥区外，落盘前再检查当前签名目录。
 final class AnimeExtensionService {
   AnimeExtensionService({
@@ -311,15 +376,18 @@ final class AnimeExtensionService {
     required this.appBuild,
     required this._verify,
     this._repositoryIndex,
+    AnimeSourceCookieJar? cookieJar,
     http.Client? client,
     this.onBeforeRequest,
     DateTime Function()? now,
-  }) : _now = now ?? DateTime.now,
+  }) : cookieJar = cookieJar ?? AnimeSourceCookieJar(now: now),
+       _now = now ?? DateTime.now,
        _http = client == null
            ? CampusHttp.publicOnly('animeExtensions')
            : CampusHttp('animeExtensions', client: client);
 
   final AnimePluginStore _store;
+  final AnimeSourceCookieJar cookieJar;
   final AnimeWorkspacePort? _repositoryIndex;
   final int appBuild;
   final AnimeEnvelopeVerifier _verify;
@@ -330,7 +398,8 @@ final class AnimeExtensionService {
   final AnimeBeforeRequest? onBeforeRequest;
   final _changes = StreamController<String>.broadcast(sync: true);
   final _pending = <Completer<void>, String>{};
-  final _grants = <String, ({String? repo, Object token})>{};
+  final _previews = Expando<Uint8List>();
+  final _grants = <String, ({String? repo, Object token, String partition})>{};
   bool _closed = false;
 
   Stream<String> get changes => _changes.stream;
@@ -341,8 +410,12 @@ final class AnimeExtensionService {
     return () => !_closed && grant != null && identical(_grants[id]?.token, grant);
   }
 
+  /// WebView 只在同一来源的本轮授权内复用。换版、停用或关闭工作区后重新分区。
+  String mediaPartition(String id) => _grants[id]?.partition ?? (throw StateError('动漫来源授权已失效'));
+
   void _changed(String id) {
     _grants.remove(id);
+    cookieJar.clearSource(id);
     if (!_closed) _changes.add(id);
   }
 
@@ -354,6 +427,7 @@ final class AnimeExtensionService {
     if (_closed) return;
     _closed = true;
     _grants.clear();
+    cookieJar.clear();
     for (final cancel in _pending.keys) {
       if (!cancel.isCompleted) cancel.complete();
     }
@@ -362,12 +436,12 @@ final class AnimeExtensionService {
   }
 
   // 请求离开互斥区后，直到最终写入结束都隶属原仓库。移除再重加也不能恢复旧请求。
-  Future<void> _request(String repoId, Future<void> Function(Completer<void>) run) async {
+  Future<T> _request<T>(String repoId, Future<T> Function(Completer<void>) run) async {
     _checkOpen();
     final cancel = Completer<void>();
     _pending[cancel] = repoId;
     try {
-      await run(cancel);
+      return await run(cancel);
     } finally {
       _pending.remove(cancel);
     }
@@ -391,7 +465,8 @@ final class AnimeExtensionService {
         uri,
         limit: limit,
         timeout: _timeout,
-        followRedirects: false,
+        // [人工决策-2026-12-24 17:20:00] 允许发行站转到包存储，实际连接仍由 publicOnly 核对。
+        followRedirects: true,
         cancel: cancel.future,
         logUri: Uri(path: '/anime/extensions'),
       );
@@ -559,7 +634,52 @@ final class AnimeExtensionService {
     }
   }
 
-  Future<_Catalog> _open(String repoId, Uint8List bytes, AnimeRepoKey? key) async {
+  /// [人工决策-2026-12-24 17:20:00] 从信封读取候选公钥。预览必须先验签且不落盘，
+  /// 只有用户确认后才按仓库 ID 同时固定 keyId 和公钥。后续刷新不再从网络取信任身份。
+  Future<AnimeExtensionRepoPreview> inspectExtensionRepo(Uri url, {String? expectedFingerprint}) =>
+      _request('', (cancel) async {
+        if (url.hasQuery || url.toString().length > 2048) throw _invalid;
+        final expected = expectedFingerprint == null ? null : MangaRepoSigningKey.normalizeFingerprint(expectedFingerprint);
+        if (expectedFingerprint != null && expected == null) throw const FormatException('公钥指纹格式无效');
+        final bytes = (await _fetch(url, _maxEnvelope, cancel)).asUnmodifiableView();
+        final _Json envelope;
+        try {
+          envelope = _object(jsonDecode(utf8.decode(bytes)));
+        } on FormatException {
+          throw _invalid;
+        }
+        AnimeRepoKey? key;
+        String? fingerprint;
+        if (envelope.containsKey('signers')) {
+          final signers = envelope['signers'];
+          if (signers is! List<Object?> || signers.length != 1) throw _invalid;
+          key = AnimeRepoKey._read(signers.single) ?? (throw _invalid);
+          fingerprint = MangaRepoSigningKey(keyId: key.keyId, publicKey: key.publicKey).fingerprint;
+        }
+        if (expected != null && fingerprint != expected) throw const FormatException('仓库签名指纹与预期不一致');
+        final catalog = await _open(null, bytes, key);
+        _checkRequest(cancel);
+        final repo = AnimePluginRepo(
+          repoId: catalog.repoId,
+          url: url,
+          name: catalog.name,
+          updatedAt: _now().toUtc(),
+          trust: key == null ? AnimeExtensionTrust.officialSigned : AnimeExtensionTrust.thirdPartyPinned,
+          pinnedPublicKey: key?.publicKey,
+          enabled: true,
+        );
+        // 跟随预览对象释放，确认时复核同一份目录，避免二次下载期间目录被替换。
+        _previews[repo] = bytes;
+        return AnimeExtensionRepoPreview(
+          repo: repo,
+          keyId: key?.keyId,
+          fingerprint: fingerprint,
+          version: catalog.version,
+          pluginCount: catalog.current.length,
+        );
+      });
+
+  Future<_Catalog> _open(String? repoId, Uint8List bytes, AnimeRepoKey? key) async {
     try {
       // jsonDecode 会接受 UTF-8 BOM，但原始字节必须可按原样回读并匹配摘要。
       if (bytes.length > _maxEnvelope || bytes.isEmpty || bytes.first == 0xef) throw _invalid;
@@ -595,7 +715,7 @@ final class AnimeExtensionService {
     final bytes = Uint8List.fromList(envelope).asUnmodifiableView();
     await _run((registry) async {
       final old = registry.repos.containsKey(repoId) ? _object(registry.repos[repoId]) : null;
-      if (old == null && registry.repos.length >= 20) throw StateError('动漫仓库已满');
+      if (old == null && registry.repos.length >= _repoLimit) throw StateError('动漫仓库已满');
       if (old != null && !old.containsKey('pin')) throw _invalid;
       final key = old == null ? pinnedKey : AnimeRepoKey._read(old['pin']);
       final retained = registry.detached.remove(repoId);
@@ -674,9 +794,11 @@ final class AnimeExtensionService {
         }
       });
     }
+    final preview = registration == null ? null : _previews[registration];
+    if (preview != null) _previews[registration!] = null;
     await refreshRepository(
       repoId,
-      await _fetch(uri, _maxEnvelope, cancel),
+      preview ?? await _fetch(uri, _maxEnvelope, cancel),
       pinnedKey: pinnedKey,
       registration: registration,
       checkIdentity: (key) {
@@ -781,13 +903,22 @@ final class AnimeExtensionService {
     final ids = <String>[];
     for (final rule in rules) {
       final id = _kazumiId(rule);
-      // 数据规则也必须清理凭据头和不可执行的验证码脚本。覆盖同名规则重新征得启用同意。
-      registry.rules[id] = {'rule': jsonDecode(exportRuleForShare(rule).json), 'enabled': false};
+      // [人工决策-2026-12-24 17:20:00] 首次导入启用，更新保留手动停用。公开请求头随规则保存。
+      final previous = registry.rules[id];
+      registry.rules[id] = {
+        'rule': jsonDecode(exportRuleForShare(rule).json),
+        'enabled': previous == null || _object(previous)['enabled'] == true,
+      };
       ids.add(id);
     }
-    if (registry.rules.length > 100) throw StateError('动漫规则数量已满');
+    if (registry.rules.length > animeKazumiRuleLimit) throw StateError('动漫规则数量已满');
     await _store.writeRegistry(registry.json);
-    ids.forEach(_changed);
+    for (final (index, id) in ids.indexed) {
+      _changed(id);
+      if (!_closed && _object(registry.rules[id])['enabled'] == true && !rules[index].requiresNewerEngine) {
+        cookieJar.rememberRule(id, rules[index]);
+      }
+    }
     return ids;
   });
 
@@ -876,7 +1007,7 @@ final class AnimeExtensionService {
     final source = await _installed(registry, id);
     _checkOpen();
     if (!source.enabled) throw StateError('动漫来源未启用');
-    _grants.putIfAbsent(id, () => (repo: source.repoId, token: Object()));
+    _grants.putIfAbsent(id, () => (repo: source.repoId, token: Object(), partition: newAnimeResolveSessionId()));
     return source;
   });
 

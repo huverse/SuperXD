@@ -6,6 +6,8 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:superxd_qjs/superxd_qjs.dart';
+import 'package:superxd/domain/anime_kazumi_rule.dart'
+    show animeSensitiveHeader;
 import 'package:superxd/domain/anime_xpath.dart';
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/manga_script_crypto.dart';
@@ -21,6 +23,7 @@ enum AnimeScriptError {
   hostExited,
   network,
   rateLimited,
+  needVerify,
 }
 
 /// 只向调用方暴露分类。脚本抛出的值、HTTP 异常和解析错误都可能包含原文或凭据。
@@ -138,6 +141,16 @@ const _bootstrap = r'''
   expose('SharedArrayBuffer', undefined);
   for (const value of [Object.prototype, Array.prototype, Object, JSON, globalThis]) Object.freeze(value);
   return (script, name, input, state) => {
+    // [人工决策-2026-12-24 17:20:00] 让引擎区分代码与注释、字符串、模板和正则。
+    // 探针仅编译：替换为代码中非法的控制字符，在字面量和注释中不影响词法边界。
+    const probe = script.replace(/\b(?:async|import)\b/g, '\x01');
+    if (probe !== script) {
+      try {
+        compile('"use strict";\n' + probe);
+      } catch (_) {
+        return -1;
+      }
+    }
     try {
       compile('"use strict";\n' + script)();
       if (!source || !own(source, name)) return null;
@@ -158,9 +171,8 @@ typedef _Query = (String, String);
 String _evaluateQuery(_Query query) {
   final args = (jsonDecode(query.$2) as List<Object?>).cast<String>();
   final text = args[0];
-  if (text.length > 512 << 10 || '<'.allMatches(text).skip(8192).isNotEmpty) {
-    throw _exhausted;
-  }
+  // HTML 元素可能按每集多对标签组织。由 parseAnimeHtml 和 XPath 分别限制构树和结果数。
+  if (text.length > 512 << 10) throw _exhausted;
   final document = parseAnimeHtml(text);
   final value = switch (query.$1) {
     'domText' => queryText(document, args[1]),
@@ -366,6 +378,7 @@ _Outcome _compute(_Job job) {
         job.state,
       ]);
       final elapsed = engine.executionTime;
+      if (value == -1) return _Outcome(elapsed, error: _restricted);
       if (bridge.exceeded ||
           elapsed >= job.budget ||
           engine.hasPendingTasks ||
@@ -470,6 +483,8 @@ final class _Invocation {
 final class AnimeScriptArbiter {
   AnimeScriptArbiter({
     required this.onBeforeRequest,
+    this.sourceHeaders,
+    this.onChallenge,
     http.Client? client,
     AnimeRequestWindow? window,
     DateTime Function()? now,
@@ -479,6 +494,8 @@ final class AnimeScriptArbiter {
            : CampusHttp('anime', client: client);
 
   final AnimeBeforeRequest onBeforeRequest;
+  final Map<String, String> Function(String pluginId, Uri url)? sourceHeaders;
+  final void Function(String pluginId, Uri url)? onChallenge;
   final AnimeRequestWindow window;
   final CampusHttp _http;
   final _calls = <_Invocation>{};
@@ -540,11 +557,7 @@ final class AnimeScriptArbiter {
     if (_closing != null) throw _cancelled;
     final script = package.script;
     final manifest = package.manifest;
-    // 同步入口禁用产生 Promise 的语法。引擎拒绝回调会先尝试转换异常对象，
-    // 所以在编译前即拒收这两个保留字，包括注释和字符串中的独立单词。
-    if (script == null ||
-        !manifest.capabilities.contains(entrypoint) ||
-        RegExp(r'\b(?:async|import)\b').hasMatch(script)) {
+    if (script == null || !manifest.capabilities.contains(entrypoint)) {
       throw _restricted;
     }
     if (_calls.length >= 32) throw _exhausted;
@@ -601,7 +614,12 @@ final class AnimeScriptArbiter {
       Error.throwWithStackTrace(
         task.signal.isCompleted
             ? _cancelled
-            : AnimeScriptException(code, retryAfter: error is AnimeGatewayException ? error.retryAfter : null),
+            : AnimeScriptException(
+                code,
+                retryAfter: error is AnimeGatewayException
+                    ? error.retryAfter
+                    : null,
+              ),
         stack,
       );
     } finally {
@@ -747,10 +765,17 @@ final class AnimeScriptArbiter {
       const redirects = {301, 302, 303, 307, 308};
       final CampusHttpStreamResult stream;
       try {
+        // 用户手动验证后的会话只由宿主逐跳注入，不写回脚本的请求计划和响应。
+        final session = sourceHeaders?.call(manifest.id, uri);
         stream = await _http.sendStream(
           method,
           uri,
-          headers: headers,
+          headers: {
+            for (final entry in headers.entries)
+              entry.key.toLowerCase(): entry.value,
+            'cookie': ?session?['cookie'],
+            'user-agent': ?session?['user-agent'],
+          },
           bodyBytes: body == null ? null : utf8.encode(body),
           followRedirects: false,
           limit: 2 << 20,
@@ -783,23 +808,22 @@ final class AnimeScriptArbiter {
           animeHeader(response.headers, 'retry-after'),
         );
         final wait = window.coolDown(uri, delay ?? const Duration(seconds: 30));
-        throw AnimeScriptException(AnimeScriptError.rateLimited, retryAfter: wait);
+        throw AnimeScriptException(
+          AnimeScriptError.rateLimited,
+          retryAfter: wait,
+        );
       }
       if (!redirects.contains(status)) {
+        final text = utf8.decode(bytes.takeBytes(), allowMalformed: true);
+        if (animeRequiresVerification(status, response.headers, text)) {
+          onChallenge?.call(manifest.id, uri);
+          throw const AnimeScriptException(AnimeScriptError.needVerify);
+        }
         return {
           'status': status,
           'uri': uri.toString(),
-          'body': utf8.decode(bytes.takeBytes()),
-          'headers': {
-            for (final key in const [
-              'content-type',
-              'date',
-              'etag',
-              'last-modified',
-              'retry-after',
-            ])
-              key: ?animeHeader(response.headers, key),
-          },
+          'body': text,
+          'headers': _responseHeaders(response.headers),
         };
       }
       final location = animeHeader(response.headers, 'location');
@@ -824,6 +848,27 @@ final class AnimeScriptArbiter {
       uri = next;
     }
     throw _restricted;
+  }
+
+  Map<String, String> _responseHeaders(Map<String, String> headers) {
+    final result = <String, String>{};
+    for (final entry in headers.entries) {
+      final name = entry.key.toLowerCase();
+      if (name.length > 128 ||
+          entry.value.length > 4096 ||
+          animeSensitiveHeader(name) ||
+          name.startsWith('proxy-') ||
+          name == 'authentication-info' ||
+          name == 'location' ||
+          name == 'connection' ||
+          name == 'transfer-encoding' ||
+          RegExp(r'[\x00-\x1f\x7f]').hasMatch(entry.value)) {
+        continue;
+      }
+      result[name] = entry.value;
+      if (result.length == 64) break;
+    }
+    return result;
   }
 
   Future<void> close() => _closing ??= _shutdown();

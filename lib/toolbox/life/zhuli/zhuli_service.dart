@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/toolbox/life/life_alipay.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_client.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_devices.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_models.dart';
@@ -69,10 +70,11 @@ class ZhuliService implements ToolboxService {
   }
 
   // 请求发出前占住这笔。离开页面时仍收尾，账号已移除时晚回的结果不能重新登记。
-  ({ZhuliReceipt receipt, Future<ZhuliPayOrder> order})? createPayment(String phone, String? goodsId, int cents) {
+  ({ZhuliReceipt receipt, Future<ZhuliPayOrder> order})? createPayment(String phone, String? goodsId, int cents, {bool retry = false}) {
     if (pendingPayment(phone, goodsId) != null) return null;
     final receipt = rememberPayment(phone, goodsId, ZhuliReceipt._placing(cents));
-    return (receipt: receipt, order: _createOrder(phone, goodsId, receipt));
+    Future<ZhuliPayOrder> create() => _createOrder(phone, goodsId, receipt);
+    return (receipt: receipt, order: retry ? LifeHttpBrake.manualRetry(create) : create());
   }
 
   Future<ZhuliPayOrder> _createOrder(String phone, String? goodsId, ZhuliReceipt receipt) async {
@@ -112,12 +114,8 @@ class ZhuliService implements ToolboxService {
     _pending.remove((phone, goodsId));
   }
 
-  // 子模块 id：路由（/toolbox/life/zhuli）、服务与同意记录共用，发出后不改。
+  // [人工决策-2026-12-24 17:20:00] 沿用首次启动的协议同意，登录不再读取或写入 zhuli-2。路由和服务共用的 id 保持不变。
   static const serviceId = 'life.zhuli';
-  // 第一次登录前的同意说明的版本，说明有实质变化就加一档。
-  // [人工决策-2026-11-24 13:24:06] zhuli-2：用户要求面向用户的文字一起重写得简洁（见 lib/page/legal_page.dart 同一时刻那条），
-  // 补写在这里登录与官方 App 会互相要求重新登录（11-24 修复后两边都会自动重登），升一档。
-  static const consentVersion = 'zhuli-2';
 
   static Future<ZhuliService> open(ToolboxServiceContext context) async => ZhuliService(vault: SecureZhuliVault(), devices: ZhuliDeviceStore.file(File('${context.base.path}/zhuli_devices.json')));
 

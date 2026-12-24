@@ -61,6 +61,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   );
   AnimeService get service => widget.service;
   late int _index = _states.indexOf(widget.target?.value);
+  int? _animatingTo;
   late final _pages = PageController(initialPage: _index);
   final _scrolls = List.generate(_states.length, (_) => ScrollController());
   final _searchScroll = ScrollController();
@@ -189,10 +190,20 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
     if (_selecting || !_pages.hasClients) return;
     final next = _states.indexOf(value);
     if (next == _index) return;
-    if (!CampusMotion.allowed(context) || (next - _index).abs() > 1) {
+    if (!CampusMotion.allowed(context)) {
+      _animatingTo = null;
       _pages.jumpToPage(next);
     } else {
-      unawaited(_pages.animateToPage(next, duration: const Duration(milliseconds: 320), curve: Curves.easeOutCubic));
+      final delta = next - _index;
+      _animatingTo = next;
+      if (delta.abs() > 2) _pages.jumpToPage(next - delta.sign);
+      unawaited(
+        _pages
+            .animateToPage(next, duration: const Duration(milliseconds: 280), curve: Curves.easeOutCubic)
+            .whenComplete(() {
+              if (mounted && _animatingTo == next) _animatingTo = null;
+            }),
+      );
     }
   }
 
@@ -771,7 +782,6 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
 
   Widget _content(List<AnimeFollowRecord> rows, int? page) {
     final key = _contentKeys[page ?? _states.length];
-    final allowImages = service.ports.browse?.autoBrowseAllowed == true;
     final progress = <String, AnimeWatchProgress>{
       for (final row in animePlaybackHistory(service).reversed) row.subjectId: row,
       for (final row in service.recentHistory) row.subjectId: row,
@@ -787,7 +797,6 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
             row: row,
             service: service,
             progress: progress[row.subjectId],
-            allowImages: allowImages,
             selected: _selecting ? _selected.containsKey(row.subjectId) : null,
             onTap: () => _selecting ? _toggle(row) : _open(row),
             onLongPress: () => _selecting ? _toggle(row) : _startSelection(row),
@@ -830,7 +839,6 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
               row.subject ?? AnimeSubject(subjectId: row.subjectId, title: '未知番剧', updatedAt: row.updatedAt),
           ],
           statuses: {for (final row in rows) row.subjectId: row.status},
-          allowImages: allowImages,
           density: density,
           selection: _selecting ? _selected.keys.toSet() : null,
           onOpen: (subject) => _open(records[subject.subjectId]!),
@@ -975,6 +983,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
                       itemCount: _states.length,
                       physics: _selecting ? const NeverScrollableScrollPhysics() : null,
                       onPageChanged: (index) {
+                        if (_animatingTo != null && index != _animatingTo) return;
                         setState(() => _index = index);
                         _readPage(index);
                       },
@@ -1025,7 +1034,6 @@ class _FollowRow extends StatelessWidget {
     required this.service,
     required this.row,
     required this.progress,
-    required this.allowImages,
     required this.selected,
     required this.onTap,
     required this.onLongPress,
@@ -1034,7 +1042,6 @@ class _FollowRow extends StatelessWidget {
   final AnimeService service;
   final AnimeFollowRecord row;
   final AnimeWatchProgress? progress;
-  final bool allowImages;
   final bool? selected;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
@@ -1067,7 +1074,7 @@ class _FollowRow extends StatelessWidget {
         child: Row(
           spacing: CampusGap.medium,
           children: [
-            AnimeCollectionCover(subject: subject, width: 56, allowImages: allowImages),
+            AnimeCollectionCover(subject: subject, width: 56),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,

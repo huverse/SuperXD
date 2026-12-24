@@ -518,7 +518,6 @@ void main() {
     addTearDown(() => tester.runAsync(fixture.close));
 
     await tester.runAsync(() async {
-      await fixture.store.grantConsent('pending', '1');
       final gate = Completer<ParseResult>();
       final slowProvider = _PendingParseProvider(gate);
       final coordinator = ParseCoordinator([slowProvider]);
@@ -777,7 +776,6 @@ class _PendingParseProvider implements ParseProvider {
     name: '慢源',
     host: 'example.com',
     version: '1',
-    consentVersion: '1',
     interval: Duration.zero,
   );
 

@@ -9,8 +9,9 @@ import 'package:path/path.dart' as p;
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/local/anime_plugin_package.dart';
 
-const animePluginInstallLimit = 20;
-const _registryLimit = 4 << 20;
+// [人工决策-2026-12-24 17:20:00] 增加已安装扩展容量，索引同时容纳仓库目录与设备规则。
+const animePluginInstallLimit = 100;
+const _registryLimit = 16 << 20;
 const _headerLimit = 4096;
 const _invalid = FormatException('动漫扩展存储异常');
 final _hash = RegExp(r'^[0-9a-f]{64}$');
@@ -282,7 +283,14 @@ final class AnimePluginStore {
     final version = package.manifest.version;
     if (old == null) {
       if ((await _list()).length >= animePluginInstallLimit) throw StateError('动漫扩展存储已满');
-      return _save(AnimePluginState._(repoId: repoId, current: package, highest: version, digest: package.sha256));
+      // [人工决策-2026-12-24 17:20:00] 首次安装直接启用。升级沿用用户开关，不恢复已撤销的授权。
+      return _save(AnimePluginState._(
+        repoId: repoId,
+        current: package,
+        enabled: true,
+        highest: version,
+        digest: package.sha256,
+      ));
     }
     if (old.repoId != repoId || version < old._highest || version == old._highest && package.sha256 != old._digest) {
       throw StateError('扩展来源或版本不符');

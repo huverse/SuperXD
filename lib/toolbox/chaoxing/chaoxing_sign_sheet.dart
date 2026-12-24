@@ -532,7 +532,7 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
           break;
         } on ChaoxingFailure catch (failure) {
           if (failure.code != ChaoxingFailureCode.faceRequired || !mounted) {
-            if (mounted) setState(() => _error = failure.message);
+            if (mounted) setState(() => _error = _multi ? '${target.record.displayName}，${failure.message}' : failure.message);
             return false;
           }
           if (!await _supplyMissingFace(target)) {
@@ -904,14 +904,13 @@ class _ChaoxingSignSheetState extends State<_ChaoxingSignSheet> {
     Navigator.pop(context, ChaoxingSignSummary(succeeded: succeeded.length, late: succeeded.any((target) => target.late), locationSaved: _locationSaved));
   }
 
-  // 单独重试一个人；强制签到先说明后果再确认。
+  // [人工决策-2026-12-24 17:20:00] 行内强制签到保留一次简短的风险确认。
   Future<void> _retry(ChaoxingSignTarget target, {required bool force}) async {
     if (force) {
       final agreed = await showCampusConfirm(
         context,
-        title: '强制签到',
-        // 长文案：强制签到的后果说明。
-        message: '会跳过签到前的检查（已签到、已截止、是否在班级）直接提交。检查判断没错时，老师那边可能出现不在班级的名单或重复记录。',
+        title: '强制签到？',
+        message: '跳过检查后，老师可能看到重复记录或班外人员的签到。',
         action: '强制签到',
       );
       if (!agreed || !mounted) return;

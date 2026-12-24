@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_kit/media_kit.dart' as kit;
 import 'package:superxd/domain/campus_platform.dart';
@@ -96,6 +97,57 @@ void registerEngineTests() {
         expect(platform.opened?.uri, local.path);
         expect(platform.opened?.httpHeaders, isEmpty);
         expect(platform.opened?.start, start);
+        expect(platform.commands, isEmpty);
+        expect(platform.properties, isNot(contains('demuxer-cache-dir')));
+        expect(platform.properties, isNot(contains('af')));
+      });
+
+      test('动漫 mpv 首次打开前设置临时目录和变速保调，追加重连选项只执行一轮', () async {
+        const paths = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(paths, (_) async => Directory.systemTemp.path);
+        addTearDown(() => messenger.setMockMethodCallHandler(paths, null));
+        final anime = _MpvPlatform();
+        final player = CinemaMpvEngine.wrap(kit.Player(platformPlayer: anime), anime: true);
+        addTearDown(player.dispose);
+        await player.open('https://cdn.example.test/stream.m3u8', const {}, playlist: true);
+        expect(anime.properties['demuxer-cache-dir'], Directory.systemTemp.path);
+        expect(anime.properties['af'], 'scaletempo2=max-speed=8');
+        await player.openLocal(local.path);
+        expect(anime.commands, [
+          for (final key in ['stream-lavf-o', 'demuxer-lavf-o'])
+            ['change-list', key, 'add', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5'],
+        ]);
+      });
+
+      test('动漫 mpv 取缓存目录期间离开，不再打开迟到的媒体', () async {
+        const paths = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        final directory = Completer<String>();
+        messenger.setMockMethodCallHandler(paths, (_) => directory.future);
+        addTearDown(() => messenger.setMockMethodCallHandler(paths, null));
+        final anime = _MpvPlatform();
+        final player = CinemaMpvEngine.wrap(kit.Player(platformPlayer: anime), anime: true);
+        final opening = player.openLocal(local.path);
+        final closing = player.dispose();
+        directory.complete(Directory.systemTemp.path);
+        await Future.wait([opening, closing]);
+        expect(anime.opened, isNull);
+        expect(anime.commands, isEmpty);
+      });
+
+      test('动漫 mpv 部分选项不可用时继续保调和起播', () async {
+        const paths = MethodChannel('plugins.flutter.io/path_provider');
+        final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(paths, (_) async => Directory.systemTemp.path);
+        addTearDown(() => messenger.setMockMethodCallHandler(paths, null));
+        final anime = _MpvPlatform()..failStreamOption = true;
+        final player = CinemaMpvEngine.wrap(kit.Player(platformPlayer: anime), anime: true);
+        addTearDown(player.dispose);
+        await player.openLocal(local.path);
+        expect(anime.opened?.uri, local.path);
+        expect(anime.properties['af'], 'scaletempo2=max-speed=8');
+        expect(anime.properties['demuxer-lavf-o'], contains('reconnect=1'));
       });
 
       test('排除虚拟轨与封面，选音轨、字幕、清晰度，关闭字幕与恢复自动', () async {
@@ -196,7 +248,9 @@ class _MpvPlatform extends Fake implements kit.NativePlayer {
   kit.Media? opened;
   String? audio, video, subtitle, format;
   List<String>? lastCommand;
+  final commands = <List<String>>[];
   bool ignoreCommand = false;
+  bool failStreamOption = false;
 
   @override
   kit.PlayerStream get stream => _streams.stream;
@@ -228,6 +282,8 @@ class _MpvPlatform extends Fake implements kit.NativePlayer {
   @override
   Future<void> command(List<String> command, {bool waitForInitialization = true}) async {
     lastCommand = command;
+    commands.add(command);
+    if (failStreamOption && command[1] == 'stream-lavf-o') throw UnsupportedError('stream-lavf-o');
     if (!ignoreCommand) properties[command[1]] = command.last;
   }
   @override

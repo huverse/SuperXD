@@ -80,6 +80,7 @@ Future<_OptionsEngine> _open(
   ValueNotifier<AnimeShaderPreset>? activePreset,
   DateTime? sleepUntil,
   VoidCallback? onSleepAtEnd,
+  ({String stage, String host, int? status})? Function()? lastRequest,
 }) async {
   final engine = _OptionsEngine(kind);
   await tester.pumpWidget(
@@ -96,6 +97,7 @@ Future<_OptionsEngine> _open(
               sleepUntil: sleepUntil,
               onSleepAtEnd: onSleepAtEnd,
               sourceNumber: 1,
+              lastRequest: lastRequest,
               onSleep: engine.timers.add,
               onEngine: engine.engines.add,
               onPreset: (preset) async {
@@ -136,6 +138,21 @@ bool _selected(WidgetTester tester, String label) =>
 
 void registerOptionsTests() {
   group('动漫播放设置', () {
+    testWidgets('网关诊断展示最近的阶段、真实上游状态和主机，过滤伪造的地址与响应正文', (tester) async {
+      var current = (stage: '分片', host: 'cdn.example.test', status: 403);
+      final engine = await _open(tester, lastRequest: () => current);
+      expect(find.text('分片'), findsOneWidget);
+      expect(find.text('cdn.example.test'), findsOneWidget);
+      expect(find.text('403'), findsOneWidget);
+      expect(AnimePlayerDiagnostics.failure(current), contains('分片 · cdn.example.test · HTTP 403'));
+      current = (stage: 'auth=demo', host: engine.currentUri, status: 999);
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('403'), findsNothing);
+      expect(find.textContaining('secret'), findsNothing);
+      expect(find.textContaining('auth='), findsNothing);
+      expect(AnimePlayerDiagnostics.capture(engine, request: current).text, isNot(contains('999')));
+    });
+
     testWidgets('mpv 有四档，切档和关闭交给同一回调', (tester) async {
       final engine = await _open(tester);
       for (final preset in AnimeShaderPreset.values) {
@@ -281,6 +298,8 @@ void registerOptionsTests() {
                   sleepUntil: null,
                   autoNext: false,
                   onAutoNext: (_) async => saved,
+                  filterHlsAds: false,
+                  onFilterHlsAds: (_) async => saved,
                 ),
               ),
             ),
@@ -293,10 +312,15 @@ void registerOptionsTests() {
       await _tap(tester, CinemaEngineKind.system.label);
       expect(engine.engines.single, CinemaEngineKind.system);
       await _tap(tester, '自动播放下一集');
-      expect(tester.widget<CampusSwitchTile>(find.byType(CampusSwitchTile)).value, isFalse);
+      final autoNext = find.widgetWithText(CampusSwitchTile, '自动播放下一集');
+      expect(tester.widget<CampusSwitchTile>(autoNext).value, isFalse);
       saved = true;
       await _tap(tester, '自动播放下一集');
-      expect(tester.widget<CampusSwitchTile>(find.byType(CampusSwitchTile)).value, isTrue);
+      expect(tester.widget<CampusSwitchTile>(autoNext).value, isTrue);
+      await _tap(tester, '过滤 HLS 插播广告');
+      final filter = find.widgetWithText(CampusSwitchTile, '过滤 HLS 插播广告');
+      expect(tester.widget<CampusSwitchTile>(filter).value, isTrue);
+      expect(find.text('下次载入时生效'), findsOneWidget);
       expect(find.byType(AnimePlayerOptionsPanel), findsOneWidget);
     });
 

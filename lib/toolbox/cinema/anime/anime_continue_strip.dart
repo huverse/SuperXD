@@ -181,9 +181,7 @@ class _ContinueCardState extends State<_ContinueCard> {
                 height: _coverHeight,
                 child: _busy
                     ? const Center(child: CampusProgressRing(size: 32, child: CampusIcon(CampusIcons.resume)))
-                    : AnimePosterImage.cover(
-                        widget.service.ports.browse?.autoBrowseAllowed == true ? row.subject : null,
-                      ),
+                    : AnimePosterImage.cover(row.subject),
               ),
             ),
             Expanded(

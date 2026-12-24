@@ -9,8 +9,9 @@ import 'package:http/testing.dart';
 import 'package:image/image.dart' as img;
 
 import 'package:superxd/toolbox/toolbox_image.dart';
+import 'package:superxd/toolbox/toolbox_models.dart';
 
-// 百宝箱的小网络图（学习通头像、课程封面）：经请求内核取（超时、上限、只认公网 https），按显示大小解码（性能审查 P1-4、P2-8）。
+// 百宝箱的小网络图（学习通头像、课程封面）：经请求内核取（超时、上限、逐跳检查公网地址），按显示大小解码（性能审查 P1-4、P2-8）。
 void main() {
   final wide = Uint8List.fromList(img.encodePng(img.Image(width: 400, height: 200)..clear(img.ColorRgb8(90, 120, 160))));
 
@@ -90,36 +91,57 @@ void main() {
       (image as ImageInfo).dispose();
     }
 
-    test('首次检查未超量，后续写入超过 24 MiB 仍回收到低水位', () async {
+    test('首次检查未超量，后续写入超过 128 MiB 仍回收到低水位', () async {
       final dir = await Directory('${root.path}/Anime').create();
       final old = File('${dir.path}/old.img');
       final handle = await old.open(mode: FileMode.write);
-      await handle.truncate((24 << 20) - wide.length);
+      await handle.truncate((128 << 20) - wide.length);
       await handle.close();
       await old.setLastModified(DateTime.utc(2020));
       await loadCover('first');
-      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), 24 << 20);
+      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), 128 << 20);
       await loadCover('second');
       expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), wide.length * 2);
       expect(await old.exists(), isFalse);
     });
 
-    test('并发写入越过文件数上限，按总目录清理最旧文件，周期复查遗留临时文件', () async {
+    test('并发写入越过 1200 个文件，按总目录清理最旧文件，周期复查遗留临时文件', () async {
       final dir = await Directory('${root.path}/Anime').create();
-      for (var i = 0; i < 239; i++) {
+      for (var i = 0; i < 1199; i++) {
         await File('${dir.path}/$i.img').writeAsBytes([1]);
       }
       await loadCover('start');
-      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), 239 + wide.length);
+      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), 1199 + wide.length);
       await Future.wait([for (var i = 0; i < 4; i++) loadCover('extra$i', module: 'cinema')]);
       expect(await ToolboxRemoteImage.diskCacheBytes('cinema'), 4 * wide.length);
-      expect(await dir.list().length, 179);
+      expect(await dir.list().length, 899);
       final stale = await File('${dir.path}/old.tmp').writeAsBytes([1]);
       for (var i = 0; i < 32; i++) {
         await loadCover('period$i');
       }
       await ToolboxRemoteImage.diskCacheBytes('Anime');
       expect(await stale.exists(), isFalse);
+    });
+
+    test('允许 HTTP 的跳转图片不能由仅 HTTPS 的请求从内存或磁盘复用', () async {
+      final calls = <String>[];
+      ToolboxRemoteImage provider({required bool allowHttp}) => ToolboxRemoteImage(
+        'https://poster.example.test/redirect',
+        module: 'cinema',
+        side: 44,
+        allowHttp: allowHttp,
+        client: () => MockClient((request) async {
+          calls.add(request.url.scheme);
+          if (request.url.scheme == 'https') {
+            return http.Response('', 302, headers: {'location': 'http://cdn.example.test:8080/cover.png'}, isRedirect: true);
+          }
+          return http.Response.bytes(wide, 200);
+        }),
+      );
+      (await load(provider(allowHttp: true)) as ImageInfo).dispose();
+      expect(await ToolboxRemoteImage.diskCacheBytes('cinema'), wide.length);
+      expect(await load(provider(allowHttp: false)), isA<ToolboxException>());
+      expect(calls, ['https', 'http', 'https']);
     });
 
     test('动漫统计和清理不碰普通影院，清理前发起的请求不会回填旧缓存', () async {
@@ -226,7 +248,33 @@ void main() {
     });
   });
 
-  testWidgets('只认公网 https：明文、内网与跳到内网的都不取', (tester) async {
+  test('按需接受 HTTP 首跳和备选图片，仍拒绝内网与带凭据的链接', () async {
+    final paths = <String>[];
+    Future<Object> fetch(String url, {String? fallback}) => load(ToolboxRemoteImage(
+      url,
+      module: 'cinema',
+      side: 44,
+      fallbackUrl: fallback,
+      allowHttp: true,
+      client: () => MockClient((request) async {
+        paths.add(request.url.path);
+        if (request.url.path == '/broken') return http.Response('', 404);
+        if (request.url.path == '/redirect') {
+          return http.Response('', 302, headers: {'location': 'http://127.0.0.1/image.png'}, isRedirect: true);
+        }
+        return http.Response.bytes(wide, 200);
+      }),
+    ));
+    const base = 'http://poster.example.test:8080';
+    (await fetch('$base/cover') as ImageInfo).dispose();
+    (await fetch('$base/broken', fallback: '$base/other') as ImageInfo).dispose();
+    for (final url in ['http://user@poster.example.test/a', 'http://192.168.1.2/b', '$base/redirect']) {
+      expect(await fetch(url), isA<ToolboxException>());
+    }
+    expect(paths, ['/cover', '/broken', '/other', '/redirect']);
+  });
+
+  testWidgets('默认只认公网 https，明文、内网与跳到内网的都不取', (tester) async {
     var calls = 0;
     final client = MockClient((request) async {
       calls++;
@@ -260,6 +308,7 @@ void main() {
   });
 
   testWidgets('超过上限的不收；一直不回的到时限放弃', (tester) async {
+    expect(ToolboxRemoteImage.limit, 10 << 20);
     final huge = MockClient((request) async => http.Response.bytes(Uint8List(ToolboxRemoteImage.limit + 1), 200));
     final error = await tester.runAsync(() => load(ToolboxRemoteImage('https://p.example.com/huge.png', module: 'chaoxing_image', side: 44, client: () => huge)));
     expect(error, isNot(isA<ImageInfo>()));

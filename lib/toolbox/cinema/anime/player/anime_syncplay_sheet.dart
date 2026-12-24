@@ -4,10 +4,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:uuid/uuid.dart';
 
+import 'package:superxd/domain/anime_media_resolve.dart' show campusPublicUrl;
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/share_card.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -65,6 +67,7 @@ final class AnimeSyncplayRoom {
     required this.setIdentity,
     required this.updatePlayback,
     required this.takeInvitation,
+    this.configureFile,
     this.shareCard,
   });
 
@@ -74,6 +77,7 @@ final class AnimeSyncplayRoom {
   final Future<void> Function() connect, close;
   final Future<void> Function(String message) sendChat;
   final Future<void> Function(AnimeRoomIdentity identity) setIdentity;
+  final void Function(List<String> titles, AnimeEpisode episode)? configureFile;
   final Future<void> Function({
     required int positionMs,
     required bool paused,
@@ -95,11 +99,47 @@ void _log(String action, Object error, StackTrace stack) {
 
 enum _Phase { idle, joining, connected, disconnected, reconnecting }
 
-// [人工决策-2026-12-23 19:05:06] D10 仅建立 TLS 房间，统一剧集身份不符时不执行远端控制。
+// 明文链接只能提示用户打开开关，不能替用户决定。链接只预填地址与房间，不能嵌入密码。
+({Uri endpoint, String? room})? _roomTarget(String input) {
+  final raw = input.trim();
+  if (raw.length > 2048 || raw.contains(RegExp(r'[\s\\\x00-\x1f\x7f]'))) return null;
+  try {
+    final link = Uri.parse(raw.contains('://') ? raw : 'syncplay://$raw');
+    if (!const {'syncplay', 'starttls', 'tls', 'https', 'tcp'}.contains(link.scheme) ||
+        link.host.isEmpty ||
+        link.host.contains('%') ||
+        link.authority.contains('@') ||
+        link.hasFragment ||
+        !{'', '/'}.contains(link.path) ||
+        link.hasPort && (link.port < 1 || link.port > 65535)) {
+      return null;
+    }
+    if (campusPublicUrl(Uri(scheme: 'https', host: link.host).toString()) == null) return null;
+    if (!link.hasQuery) return (endpoint: link, room: null);
+    final fields = link.queryParametersAll;
+    final name = fields['room']?.singleOrNull;
+    final mode = fields['transport']?.singleOrNull ?? 'starttls';
+    if (link.scheme != 'syncplay' ||
+        name == null ||
+        name.trim() != name ||
+        !isPublicAnimeLabel(name, maxLength: 128) ||
+        !{'starttls', 'tls', 'tcp'}.contains(mode) ||
+        fields.entries.any((e) => !{'room', 'transport'}.contains(e.key) || e.value.length != 1)) {
+      return null;
+    }
+    final server = Uri(scheme: mode, host: link.host, port: link.hasPort ? link.port : 8999);
+    return (endpoint: server, room: name);
+  } on FormatException {
+    return null;
+  }
+}
+
+// [人工决策-2026-12-24 17:20:00] 默认 TLS，可按会话选公网明文，剧集不符时不执行远端控制。
 class AnimeSyncplayController extends ChangeNotifier {
   AnimeSyncplayController({
     required this.open,
     required this.title,
+    this.aliases = const [],
     required this.episode,
     required this.state,
     required this.seek,
@@ -110,6 +150,7 @@ class AnimeSyncplayController extends ChangeNotifier {
 
   final AnimeSyncplayOpen? open;
   final String title;
+  final List<String> aliases;
   AnimeEpisode episode;
   final CinemaEngineState Function() state;
   final Future<void> Function(Duration) seek;
@@ -183,6 +224,7 @@ class AnimeSyncplayController extends ChangeNotifier {
     try {
       if (_announced != identity) {
         _announced = null;
+        client.configureFile?.call([title, ...aliases], episode);
         await client.setIdentity(identity);
       }
       if (!current()) return;
@@ -212,22 +254,31 @@ class AnimeSyncplayController extends ChangeNotifier {
     required String room,
     String? password,
     bool createdHere = false,
+    bool plainTcp = false,
   }) async {
     final factory = open;
     if (_disposed || _phase != _Phase.idle || factory == null) return;
-    final endpoint = Uri.tryParse(address.trim());
-    if (endpoint == null ||
-        !const {'syncplay', 'starttls', 'tls', 'https'}.contains(endpoint.scheme) ||
-        endpoint.host.isEmpty ||
-        endpoint.userInfo.isNotEmpty ||
-        endpoint.hasQuery ||
-        endpoint.hasFragment ||
-        !{'', '/'}.contains(endpoint.path) ||
-        endpoint.hasPort && (endpoint.port < 1 || endpoint.port > 65535)) {
-      _warning = '请填写支持 TLS 的 SyncPlay 服务器地址';
+    final target = _roomTarget(address);
+    if (target == null || !plainTcp && target.endpoint.scheme == 'tcp') {
+      _warning = target == null ? '请填写公网 TLS 服务器地址或房间邀请链接' : '此房间使用明文 TCP，请手动开启或换用 TLS';
       notifyListeners();
       return;
     }
+    if (plainTcp &&
+        ((password?.isNotEmpty ?? false) ||
+            target.room != null && target.endpoint.scheme != 'tcp' ||
+            const {'tls', 'https', 'starttls'}.contains(target.endpoint.scheme))) {
+      _warning = '明文 TCP 不支持密码，请核对地址或改用 TLS';
+      notifyListeners();
+      return;
+    }
+    final endpoint = plainTcp ? target.endpoint.replace(scheme: 'tcp') : target.endpoint;
+    if (target.room != null && (createdHere || room.isNotEmpty && room.trim() != target.room)) {
+      _warning = '房间名与邀请链接不一致';
+      notifyListeners();
+      return;
+    }
+    room = target.room ?? room;
     if (_switching || username.trim().isEmpty || room.trim().isEmpty || _identity.cutDurationMs <= 0) {
       _warning = _switching || _identity.cutDurationMs <= 0 ? '请等待播放器读取片长' : '请填写昵称和房间名';
       notifyListeners();
@@ -254,6 +305,7 @@ class AnimeSyncplayController extends ChangeNotifier {
         return;
       }
       _room = client;
+      client.configureFile?.call([title, ...aliases], episode);
       _endpoint = endpoint;
       _announced = identity;
       void failed(Object error, StackTrace stack) {
@@ -440,9 +492,27 @@ class AnimeSyncplayController extends ChangeNotifier {
     await _room!.sendChat(text);
   }
 
+  // [人工决策-2026-12-24 17:20:00] 可复用链接只带公开服务器、连接方式和房号。
+  String invitation() {
+    if (!connected || _switching || _announced != _identity) throw StateError('请等待剧集身份同步');
+    if (!isPublicAnimeLabel(_roomName, maxLength: 128)) throw StateError('房间名包含私密信息');
+    final endpoint = _endpoint!;
+    return Uri(
+      scheme: 'syncplay',
+      host: endpoint.host,
+      port: endpoint.hasPort || endpoint.scheme == 'https' ? endpoint.port : 8999,
+      queryParameters: {
+        'room': _roomName,
+        if (endpoint.scheme == 'tcp') 'transport': 'tcp',
+        if (endpoint.scheme == 'tls' || endpoint.scheme == 'https') 'transport': 'tls',
+      },
+    ).toString();
+  }
+
   AnimeSyncPlayShare invitationCard() {
     if (!connected || _switching || _announced != _identity) throw StateError('请等待剧集身份同步');
     final endpoint = _endpoint!;
+    if (endpoint.scheme == 'tcp') throw StateError('明文房间请使用邀请链接');
     final label = episode.titleCn.trim().isNotEmpty ? episode.titleCn : episode.title;
     final card = _room!.takeInvitation(title, label.trim().isEmpty ? '第 ${episode.episodeNumber} 集' : label);
     return AnimeSyncPlayShare(
@@ -454,12 +524,6 @@ class AnimeSyncplayController extends ChangeNotifier {
       episodeId: episode.episodeId,
       episodeLabel: card['episode']!,
     );
-  }
-
-  String invitation() {
-    // 直接复制保持精简，完整的服务器与分集信息只在用户打开预览后交付。
-    final card = invitationCard();
-    return 'SuperXD 一起看\n${card.title} · ${card.episodeLabel}\n房间「${card.room}」';
   }
 
   Future<void> leave() async {
@@ -512,6 +576,7 @@ class _RoomSheetState extends State<_RoomSheet> {
   final _name = TextEditingController();
   final _text = TextEditingController();
   bool _sending = false;
+  bool _plainTcp = false;
   Timer? _poll;
   int? _rtt;
 
@@ -541,7 +606,10 @@ class _RoomSheetState extends State<_RoomSheet> {
 
   Future<void> _join({required bool create}) async {
     if (widget.invitation case final card?) {
-      if (create || room._switching || card.episodeId != _initialIdentity.episodeId || room._identity != _initialIdentity) {
+      if (create ||
+          room._switching ||
+          card.episodeId != _initialIdentity.episodeId ||
+          room._identity != _initialIdentity) {
         showCampusToast(context, '当前剧集已变化，请重新打开邀请');
         return;
       }
@@ -549,24 +617,12 @@ class _RoomSheetState extends State<_RoomSheet> {
         showCampusToast(context, '请填写昵称');
         return;
       }
-      final version = room._mediaVersion;
-      final confirmed = await showCampusConfirm(
-        context,
-        title: '确认加入房间「${card.room}」？',
-        message: '${room.title} · ${card.episodeLabel}\n'
-            '${_initialIdentity.subjectId} · ${_initialIdentity.episodeId}\n'
-            '${card.endpoint}\n仅在信任此服务器时继续。',
-        action: '确认加入',
-      );
-      if (!mounted || !confirmed || room._disposed) return;
-      if (room._switching || room._mediaVersion != version || room._identity != _initialIdentity) {
-        showCampusToast(context, '当前剧集已变化，请重新打开邀请');
-        return;
-      }
     }
-    if (create) _name.text = 'SXD-${const Uuid().v4()}';
+    // [人工决策-2026-12-24 17:20:00] 预填邀请不主动入房，点加入后直接连接。
+    if (create && _name.text.trim().isEmpty) _name.text = 'SXD-${const Uuid().v4()}';
     final joining = room.join(
       createdHere: create,
+      plainTcp: _plainTcp,
       address: widget.invitation?.endpoint.toString() ?? _address.text,
       username: _nickname.text,
       room: widget.invitation?.room ?? _name.text,
@@ -579,10 +635,10 @@ class _RoomSheetState extends State<_RoomSheet> {
   Future<void> _copy() async {
     try {
       await Clipboard.setData(ClipboardData(text: room.invitation()));
-      if (mounted) showCampusToast(context, '邀请卡已复制');
+      if (mounted) showCampusToast(context, '邀请链接已复制');
     } catch (error, stack) {
       _log('invite', error, stack);
-      if (mounted) showCampusToast(context, '无法复制邀请卡');
+      if (mounted) showCampusToast(context, '无法复制邀请链接');
     }
   }
 
@@ -635,6 +691,16 @@ class _RoomSheetState extends State<_RoomSheet> {
         child: TextField(
           controller: controller,
           readOnly: widget.invitation != null && (controller == _address || controller == _name),
+          onChanged: controller == _address && widget.invitation == null
+              ? (text) {
+                  _password.clear();
+                  final target = _roomTarget(text);
+                  if (target?.room case final name?) {
+                    _name.text = name;
+                    _address.text = target!.endpoint.toString();
+                  }
+                }
+              : null,
           obscureText: secret,
           autocorrect: false,
           enableSuggestions: false,
@@ -643,12 +709,24 @@ class _RoomSheetState extends State<_RoomSheet> {
       );
 
   List<Widget> _entry() => [
-    _field(_address, 'TLS 服务器', CampusIcons.web, hint: 'syncplay://服务器:端口'),
+    _field(_address, '服务器或邀请链接', CampusIcons.web, hint: 'syncplay://服务器:端口'),
     _field(_nickname, '昵称', CampusIcons.account),
-    _field(_password, '服务器密码（可选）', CampusIcons.lock, secret: true),
-    _field(_name, widget.invitation == null ? '房间名（建房时自动生成）' : '房间名', CampusIcons.switchAccount),
+    if (!_plainTcp) _field(_password, '服务器密码（可选）', CampusIcons.lock, secret: true),
+    _field(_name, widget.invitation == null ? '房间名（留空建房时自动生成）' : '房间名', CampusIcons.switchAccount),
+    if (widget.invitation == null)
+      CampusSwitchTile(
+        leading: const CampusIcon(CampusIcons.web),
+        contentPadding: EdgeInsets.zero,
+        title: const Text('使用明文 TCP'),
+        subtitle: _plainTcp ? const Text('连接不加密，请勿发送私密信息') : null,
+        value: _plainTcp,
+        onChanged: (value) => setState(() {
+          _password.clear();
+          _plainTcp = value;
+        }),
+      ),
     const SizedBox(height: CampusGap.medium),
-    const Text('服务器会收到昵称、剧集编号、片长、播放进度和房间聊天。'),
+    const Text('服务器会收到昵称、片名或编号、集号、片长、进度和聊天。'),
     const SizedBox(height: CampusGap.medium),
     Wrap(
       spacing: CampusGap.small,
@@ -677,7 +755,7 @@ class _RoomSheetState extends State<_RoomSheet> {
         _Phase.joining => '连接中',
         _Phase.reconnecting => '正在重新连接',
         _Phase.disconnected => '连接已断开',
-        _ => 'TLS 已连接 · RTT ${rtt == null ? '测量中' : '$rtt ms'}',
+        _ => '${room._endpoint?.scheme == 'tcp' ? '明文 TCP' : 'TLS'} 已连接 · RTT ${rtt == null ? '测量中' : '$rtt ms'}',
       }),
       const SizedBox(height: CampusGap.small),
       Text('房间「${room._roomName}」'),
@@ -698,16 +776,18 @@ class _RoomSheetState extends State<_RoomSheet> {
             FilledButton.tonalIcon(
               onPressed: _copy,
               icon: const CampusIcon(CampusIcons.copy),
-              label: const Text('复制邀请卡'),
+              label: const Text('复制邀请链接'),
             ),
-            FilledButton.tonalIcon(
-              onPressed: _share,
-              icon: const CampusIcon(CampusIcons.share),
-              label: const Text('分享一起看邀请'),
-            ),
+            if (room._endpoint?.scheme != 'tcp')
+              FilledButton.tonalIcon(
+                onPressed: _share,
+                icon: const CampusIcon(CampusIcons.share),
+                label: const Text('分享一起看邀请'),
+              ),
           ],
           TextButton.icon(
             onPressed: () {
+              _plainTcp = false;
               _text.clear();
               unawaited(room.leave());
             },
@@ -749,7 +829,7 @@ class _RoomSheetState extends State<_RoomSheet> {
         if (room.open == null)
           const Text('当前工作区未启用一起看')
         else if (room._phase == _Phase.idle)
-          ..._entry()
+          Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: _entry())
         else
           ..._session(),
       ];

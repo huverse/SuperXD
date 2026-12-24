@@ -32,11 +32,6 @@ import 'package:superxd/toolbox/express/express_service.dart';
 import 'package:superxd/toolbox/express/express_track_sheet.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
-// 首次使用拼多多这个来源要单独征得同意；说明版本变了就加一档，旧同意失效、再次征询。
-// pdd-2：登录改成在应用里输手机号与验证码（[人工决策] 见 express_models.dart 的登录常量），用户选升一档，同意过的下次登录前再问一次。
-// [人工决策-2026-11-24 13:24:06] pdd-3：用户要求面向用户的文字一起重写得简洁（见 lib/page/legal_page.dart 同一时刻那条），内容不变、只改写法，升一档。
-const expressConsentVersion = 'pdd-3';
-
 class ExpressPage extends StatefulWidget {
   const ExpressPage({super.key, required this.runtime, this.openIdentity = false});
   final ToolboxRuntime runtime;
@@ -77,30 +72,9 @@ class _ExpressPageState extends State<ExpressPage> {
     }
   }
 
-  // 登录前先取同意（拼多多是新来源），短信登录与网页登录共用；同意过这一版的直接过。
-  Future<bool> _consent() async {
-    if (await widget.runtime.store.consent(ExpressService.serviceId, expressConsentVersion)) return true;
-    if (!mounted) return false;
-    await waitForCampusRouteSettle(context);
-    if (!mounted) return false;
-    final agreed = await showCampusConfirm(
-      context,
-      title: '使用拼多多快递',
-      // 长文案：拼多多登录的同意说明。
-      message: '手机号和短信验证码直接发给拼多多，不保存；登录后的会话存在本机的系统安全存储，只用来查快递和生成身份码。\n\n'
-          '拼多多同一账号不能多台设备同时在线，在这里登录会让你其他设备上的拼多多下线。可以用小号登录，再用「绑定手机号」绑上大号的手机号，用小号的身份码取大号的快递。\n\n'
-          '身份码是取件凭证，不要分享或截图外传。只用于你本人已授权的账号，并遵守拼多多的服务条款。',
-      action: '同意并登录',
-    );
-    if (!agreed) return false;
-    await widget.runtime.store.grantConsent(ExpressService.serviceId, expressConsentVersion);
-    return true;
-  }
-
   // 后备入口：打开拼多多官方 H5 登录页（用户选保留，见 express_models.dart 的登录常量）；登录态只从原生 Cookie 读、只存本机安全存储。
   Future<void> _webLogin() async {
     final controller = _controller!;
-    if (!await _consent() || !mounted) return;
     await Navigator.of(context).push<void>(
       CampusPageRoute(
         builder: (_) => ExpressLoginWebView(
@@ -184,7 +158,7 @@ class _ExpressPageState extends State<ExpressPage> {
   Future<void> _scanStation() async {
     final scan = widget.runtime.scanQrCode;
     if (scan == null) {
-      await showCampusNotice(context, '当前版本不能扫码');
+      showCampusToast(context, '当前版本不能扫码');
       return;
     }
     final raw = await scan(context, '把驿站的二维码放入框内', (value) => parseStationScan(value) == null ? '不是驿站的二维码' : null);
@@ -197,23 +171,26 @@ class _ExpressPageState extends State<ExpressPage> {
   // 提示在微信「扫一扫」里从相册选它，再用公开的 weixin:// 拉起微信；没扫过驿站码就提示扫驿站墙上的码。
   // [人工决策-2026-10-21 18:55:20] 用户看真机后定文案：微信是用来「查询待取件、查询取件」的，标题写「这个账号目前只能用微信查询待取件」，
   // 弹窗写「查询取件」；删去「拼多多暂停了它在 App 里取件」说明行与身份码上方的「驿站可能不认」提醒（身份码照常可生成）。
+  // [人工决策-2026-12-24 17:20:00] 扫码指引移到操作旁，点「去微信取件」直接打开微信。
+  bool _openingWeChat = false;
   Future<void> _toWeChat() async {
-    final stationCode = _controller!.stationCode;
-    final saved = stationCode.isNotEmpty && await _saveStationQr(stationCode);
-    if (!mounted) return;
-    final go = await showCampusConfirm(
-      context,
-      title: saved ? (campusIsOhos ? '驿站码已存到下载目录' : '驿站码已存到相册') : '去微信取件',
-      // 按步骤分行写：整句在窄弹窗里会把「扫一扫」拆到两行。
-      message: saved && campusIsOhos ? '可在「文件管理」中找到驿站码，或用微信扫一扫直接扫驿站的二维码。' : saved ? '打开微信，点右上角＋\n→「扫一扫」→ 相册\n选这张驿站码查询取件。' : '打开微信，点右上角＋\n→「扫一扫」\n扫驿站的二维码查询取件。',
-      action: '打开微信',
-    );
-    if (!go || !mounted) return;
-    final opened = await _service.launchExternal(Uri.parse(PddConstants.weChatScheme)).catchError((Object error, StackTrace stack) {
+    if (_openingWeChat) return;
+    setState(() => _openingWeChat = true);
+    try {
+      final stationCode = _controller!.stationCode;
+      if (stationCode.isNotEmpty) {
+        final saved = await _saveStationQr(stationCode);
+        if (!mounted) return;
+        if (!saved) showCampusToast(context, '驿站码保存失败，请用微信扫驿站的二维码');
+      }
+      final opened = await _service.launchExternal(Uri.parse(PddConstants.weChatScheme));
+      if (!opened && mounted) showCampusToast(context, '没有找到微信');
+    } catch (error, stack) {
       campusLog('[Express] action=open_wechat errorType=${error.runtimeType}\n$stack');
-      return false;
-    });
-    if (!opened && mounted) showCampusToast(context, '没有找到微信');
+      if (mounted) showCampusToast(context, '无法打开微信');
+    } finally {
+      if (mounted) setState(() => _openingWeChat = false);
+    }
   }
 
   // 驿站的微信取件链接画成纯黑白二维码（四周留白），经百宝箱的一次性导出存进公共目录（相册里可见，同名不重复存）；临时文件用完即删。
@@ -429,9 +406,9 @@ class _ExpressPageState extends State<ExpressPage> {
     )),
   );
 
-  // [人工决策-2026-10-31 21:34:45] 用户嫌登录页文字多、信息冗杂，选「胶囊框、验证码按钮嵌在框里」的精简版：删掉「手机号与验证码只发给拼多多、不保存」那段说明
-  //（首次使用的同意弹窗里写着）；多端登录提醒从卡片缩成登录按钮下一行（10-20 定的「弹窗加落地页都提醒」仍成立，小号绑大号的建议只留在同意弹窗里）；
-  // 拼多多协议勾选、网页登录后备保留。输入框的样子见 express_login_form.dart。
+  // [人工决策-2026-10-31 21:34:45] 胶囊框、框内发码按钮与多端登录提醒，保留网页登录后备。
+  // [人工决策-2026-11-24 13:24:06] 旧版快递来源授权曾独立升版，现由下一条取代。
+  // [人工决策-2026-12-24 17:20:00] 短信与网页版登录都直接进入，不再弹出拼多多来源授权。
   Widget _buildLogin(ExpressController controller) {
     final palette = CampusPalette.of(context);
     final quiet = TextStyle(fontSize: 14, color: palette.onSurfaceVariant);
@@ -448,7 +425,7 @@ class _ExpressPageState extends State<ExpressPage> {
           Center(child: Text(controller.error!, textAlign: TextAlign.center, style: TextStyle(fontSize: 14, color: palette.danger))),
         ],
         const SizedBox(height: 32),
-        ExpressLoginForm(controller: controller, consent: _consent, verify: _openVerify, openTerms: _openPddTerms),
+        ExpressLoginForm(controller: controller, verify: _openVerify, openTerms: _openPddTerms),
         const SizedBox(height: 12),
         // 多端登录提醒：拼多多不支持多端同时在线，这里登录会把其他设备挤下线。只读说明，不用主色。
         Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -489,7 +466,7 @@ class _ExpressPageState extends State<ExpressPage> {
         ? ''
         : '${noPackage.mobileList.take(2).join('、')}${noPackage.largerThanTwo || noPackage.mobileList.length > 2 ? '等' : ''}';
     final identityCode = controller.identityCode;
-    final locked = controller.busy || controller.refreshing;
+    final locked = controller.busy || controller.refreshing || _openingWeChat;
     final session = controller.session!;
     final nickname = session.nickname ?? '';
     final pickup = session.pickupMobile ?? '';
@@ -546,7 +523,18 @@ class _ExpressPageState extends State<ExpressPage> {
             children: [
               Text('这个账号目前只能用微信查询待取件', style: TextStyle(fontSize: 16, height: 1.5, color: palette.onSurface)),
               const SizedBox(height: 12),
-              OutlinedButton.icon(onPressed: locked ? null : _toWeChat, icon: const CampusIcon(CampusIcons.open), label: const Text('去微信取件')),
+              Text(
+                controller.stationCode.isEmpty
+                    ? '请用微信扫一扫，扫驿站的二维码查询取件'
+                    : campusIsOhos
+                    ? '将保存驿站码到下载目录，再打开微信'
+                    : '将保存驿站码到相册，请在微信扫一扫中从相册选取',
+                style: secondary,
+              ),
+              OutlinedButton(
+                onPressed: locked ? null : _toWeChat,
+                child: CampusBusyContent(busy: _openingWeChat, label: '去微信取件', busyLabel: '正在打开', icon: const CampusIcon(CampusIcons.open)),
+              ),
             ],
           )
         else ...[

@@ -84,9 +84,9 @@ Uint8List _zip(
 }
 
 class _Policy implements NetworkPolicy {
-  NetworkMode mode = NetworkMode.online;
+  NetworkService? denied;
   @override
-  bool allows(NetworkService service) => networkModeAllows(mode, service);
+  bool allows(NetworkService service) => service != denied && networkModeAllows(NetworkMode.local, service);
 }
 
 final class _SessionStorage extends MapView<String, String> {
@@ -493,14 +493,14 @@ void main() {
       expect((await workspace.extensionRepos()).single.official, isTrue);
     });
 
-    test('仅本机和未同意均零请求，签名不可跨域，过期拒绝，重开后仍防回退', () async {
+    test('禁用扩展联网和未同意均零请求，签名不可跨域，过期拒绝，重开后仍防回退', () async {
       expect(SignedContent.mangaPlugin.domain, 'SXD1-mangaplugin\n');
       expect((await workspace.installedPlugins()).single.enabled, isFalse);
       await expectLater(workspace.addExtensionRepo(_repo, consent: false), throwsA(isA<MangaRemoteException>()));
-      policy.mode = NetworkMode.local;
+      policy.denied = NetworkService.mangaExtensions;
       await expectLater(add(), throwsA(isA<MangaRemoteException>()));
       expect(calls, isEmpty);
-      policy.mode = NetworkMode.online;
+      policy.denied = null;
       await publish(1, '1.0.0', content: SignedContent.eduPlugin);
       await expectLater(add(), throwsA(isA<MangaRemoteException>()));
       await publish(1, '1.0.0', expired: true);
@@ -584,10 +584,10 @@ void main() {
       distribution = null;
       await workspace.installPlugin(repo, _id);
       calls.clear();
-      policy.mode = NetworkMode.local;
+      policy.denied = NetworkService.mangaAuto;
       expect(await updates.checkExtensionUpdates(automatic: true), (total: 0, failed: 0, changed: false));
       expect(calls, isEmpty);
-      policy.mode = NetworkMode.online;
+      policy.denied = null;
       expect(await updates.checkExtensionUpdates(automatic: true), (total: 1, failed: 0, changed: false));
       expect(calls, [_repo]);
       await publish(2, '1.1.0', withdrawn: ['1.0.0']);
