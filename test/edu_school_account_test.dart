@@ -155,6 +155,70 @@ void main() {
     expect(access.activeSchool!.id, builtinKingoSchool.id);
   });
 
+  test('在用学校改址后重启仍能读旧课表，新来源须重新登录并使用独立账号库', () async {
+    final old = (await schools.addCustom(
+      'builtin.kingo',
+      '合成学校',
+      'https://old.example',
+    )).entry!.profile;
+    await schools.rememberLoginSchool(old.id);
+    expect(
+      (await gateway.loginRemembered(
+        'same',
+        'synthetic',
+        remember: true,
+        schoolId: old.id,
+      )).ok,
+      isTrue,
+    );
+    await gateway.syncSchedule(_term);
+    final key = store.keyOf(gateway.activeIdentity!);
+    final credentials = gateway.credentials!;
+    expect(await credentials.read(key), isNotNull);
+    final updated = (await schools.updateCustomAddress(
+      old.id,
+      'https://new.example',
+    )).entry!.profile;
+    expect(gateway.activeIdentity!.source, old.origin);
+    expect(await store.bindingCountForSchool(old.id), 1);
+    expect(await store.bindingCountForSchool(updated.id), 0);
+    await gateway.close();
+    schools.dispose();
+    store = await AccountStore.open(directory: '${directory.path}/databases');
+    schools = await openEduSchools(directory, store, appBuild: 51);
+    gateway = AccountGateway(
+      schoolBindingGuard: schools.withSchoolBinding,
+      store: store,
+      credentials: credentials,
+      adaptersFactory: () => EduAdapters(
+        schools: schools.profiles,
+        factories: {'builtin.kingo': adapter},
+      ),
+    );
+    expect(schools.loginSchool.profile.id, updated.id);
+    expect((await gateway.restoreSession()).ok, isTrue);
+    expect(gateway.activeIdentity!.source, old.origin);
+    const scope = ScheduleScope.term(_term);
+    expect(
+      (await gateway.readSchedule(scope)).data!.courses.single.courseName,
+      old.name,
+    );
+    expect((await gateway.syncSchedule(_term)).error?.code, 'ADAPTER_UNAVAILABLE');
+    expect(logins, [old.origin]);
+    expect(queried, [old.origin]);
+    final login = await gateway.login('same', 'fresh', schoolId: updated.id);
+    expect(login.ok, isTrue);
+    expect(logins, [old.origin, updated.origin]);
+    expect(gateway.activeIdentity!.source, updated.origin);
+    final newKey = store.keyOf(gateway.activeIdentity!);
+    expect(newKey, isNot(key));
+    expect(await credentials.read(newKey), isNull);
+    expect(await credentials.read(key), isNotNull);
+    expect((await gateway.readSchedule(scope)).data!.courses, isEmpty);
+    expect(await store.bindingCountForSchool(old.id), 1);
+    expect(await store.bindingCountForSchool(updated.id), 1);
+  });
+
   test('验证码续提交仍使用发起时的学校，上次选择不改正在认证的适配', () async {
     final first = (await schools.addCustom('builtin.kingo', '验证码甲', 'https://captcha-a.example')).entry!.profile;
     final second = (await schools.addCustom('builtin.kingo', '验证码乙', 'https://captcha-b.example')).entry!.profile;

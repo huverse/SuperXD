@@ -42,7 +42,7 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
     builder: (context) => ShortVideoPage(runtime: runtime),
     openService: ShortVideoService.open,
     preload: true,
-    clearedData: '下载记录、解析历史、来源设置与来源同意（再用要重新同意）',
+    clearedData: '下载记录、解析历史与来源设置',
     // [人工决策-2026-10-10 16:22:46] 好友分享的卡片经注册表的 openShared 找工具打开，组合根不再直接认识短视频页；用户选定「走注册表」。
     // 好友分享的作品：带着链接直接开始解析（首次使用来源仍先征得本人同意）。
     openShared: (card) => card is VideoShare ? ShortVideoPage(runtime: runtime, initialInput: card.sourceUrl, autoParse: true) : null,
@@ -63,7 +63,7 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
     icon: CampusIcons.parcel,
     builder: (context) => ExpressPage(runtime: runtime),
     openService: ExpressService.open,
-    clearedData: '拼多多登录会话与来源同意（再用要重新登录并同意）',
+    clearedData: '拼多多登录会话与设置（再用要重新登录）',
     // 取件身份码天天用、要快：长按应用图标或桌面快捷方式直达全屏身份码，返回是快递首页（人工决策见 express_page.dart 的 _openIdentity）。
     shortcuts: [
       ToolboxShortcut(id: ExpressPage.identityShortcut, label: '取件身份码', icon: CampusIcons.qrCode, builder: (context) => ExpressPage(runtime: runtime, openIdentity: true)),
@@ -91,7 +91,7 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
       },
       relay: runtime.relayUrl,
     ),
-    clearedData: '片源规则、片源同意与看过的记录（再用要重新同意）',
+    clearedData: '片源规则与看过的记录',
     // [人工决策-2026-12-23 19:05:06] D1 动漫模式直达由电影院登记，不占用找片与解析的分段。
     shortcuts: [
       ToolboxShortcut(
@@ -167,7 +167,6 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
     id: 'lab',
     name: '实验室',
     icon: CampusIcons.lab,
-    notice: '实验功能仍在打磨中，可能随时调整或下线。',
     children: [
       // 手写文档（Panache，人工决策见 domain/feature_flags.dart 与 toolbox/lab/panache/panache_service.dart；默认开，保留远程收回入口）。
       ToolboxModule(
@@ -176,7 +175,7 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
         icon: CampusIcons.handwriting,
         builder: (context) => PanachePage(runtime: runtime),
         openService: PanacheService.open,
-        clearedData: '自定义服务配置、令牌、草稿、参数预设与授权同意（再用要重新同意）',
+        clearedData: '自定义服务配置、令牌、草稿与参数预设',
         flag: panacheFlag,
       ),
     ],

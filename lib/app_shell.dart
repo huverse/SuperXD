@@ -15,6 +15,7 @@ import 'package:superxd/app_anime_binding.dart';
 import 'package:superxd/app_anime_player.dart';
 import 'package:superxd/app_anime_widgets.dart';
 import 'package:superxd/app_diagnostics.dart';
+import 'package:superxd/app_lifecycle.dart';
 import 'package:superxd/app_services.dart';
 import 'package:superxd/app_session.dart';
 import 'package:superxd/app_shortcuts.dart';
@@ -939,7 +940,7 @@ class _AccountAppState extends State<_AccountApp> {
   void _showDrop(OhosDropPayload payload) {
     if (!mounted) return;
     final legal = widget.services.legal;
-    if (legal?.agreedRevision == null || legal?.seenRevision != legalRevision || _legalOpen || legal?.pending == true) return;
+    if (legal?.agreedRevision == null || _legalOpen) return;
     final context = _router.routerDelegate.navigatorKey.currentContext;
     if (context == null || !context.mounted) return;
     final message = switch (classifyOhosDrop(payload)) {
@@ -995,18 +996,16 @@ class _AccountAppState extends State<_AccountApp> {
     _handlingRequest = true;
     try {
       while (mounted && epoch == _requestEpoch && DateTime.now().millisecondsSinceEpoch < expires &&
-          (_legalOpen || !(widget.splashGone?.value ?? true) || legal?.pending == true || _router.routerDelegate.navigatorKey.currentContext == null ||
+          (_legalOpen || !(widget.splashGone?.value ?? true) || _router.routerDelegate.navigatorKey.currentContext == null ||
               WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed)) {
         await Future<void>.delayed(const Duration(milliseconds: 100));
       }
-      if (!current() || legal?.agreedRevision == null || legal?.seenRevision != legalRevision || _momentOpen || campusOverlayDepth.value > 0) return null;
+      if (!current() || legal?.agreedRevision == null || _momentOpen || campusOverlayDepth.value > 0) return null;
       final context = _router.routerDelegate.navigatorKey.currentContext;
       if (context == null || !context.mounted) return null;
       if (value == 'course') {
-        // [人工决策-2026-12-13 21:00:21] 小艺每次查询均须本人确认，取消、超时和换账号不交付。
+        // [人工决策-2026-12-24 17:20:00] 小艺直查本机下一节课，退到后台、超时或切换账号后不交付。
         if (!widget.session.loggedIn) return null;
-        final ok = await showCampusConfirm(context, title: '允许小艺查询下一节课？', message: '仅本次提供课名、时间和地点。', action: '允许本次');
-        if (!ok || !current()) return null;
         final reply = await nextCourseAnswer(widget.session.gateway, signedIn: widget.session.loggedIn);
         return current() ? reply : null;
       }
@@ -1016,14 +1015,9 @@ class _AccountAppState extends State<_AccountApp> {
           showCampusToast(context, '请先开启私信，再接收卡片');
           return null;
         }
-        var declined = false;
-        final added = await social.receiveSystemCard(value, (name, summary) async {
-          if (!current() || !context.mounted) return false;
-          final ok = await showCampusConfirm(context, title: '接收「$name」的卡片？', message: summary, action: '接收');
-          declined = !ok;
-          return ok && current();
-        });
-        if (!declined && current() && context.mounted) showCampusToast(context, added ? '已收到，请在消息中查看' : '卡片重复或已失效');
+        // [人工决策-2026-12-24 17:20:00] 好友卡片解密验签并核对有效期后直接收进消息，不自动打开或导入。
+        final added = await social.receiveSystemCard(value, (_, _) async => current() && context.mounted);
+        if (current() && context.mounted) showCampusToast(context, added ? '已收到，请在消息中查看' : '卡片重复或已失效');
         return null;
       }
       final local = value.startsWith(nearbyInvitePrefix);
@@ -1039,32 +1033,47 @@ class _AccountAppState extends State<_AccountApp> {
         showCampusToast(context, '好友码已过期');
         return null;
       }
-      final ok = await showCampusConfirm(context, title: local ? '添加面对面好友？' : '添加私信好友？', message: '请核对对方昵称「${code.nickname}」', action: '添加');
-      if (!ok || !current() || !context.mounted) return null;
-      if (code.expiresAt <= (local ? DateTime.now().millisecondsSinceEpoch : social!.serverNow)) return null;
-      if (local) {
-        if (nearby == null) return null;
-        await nearby.open();
-        if (!current() || !context.mounted) return null;
-        if (nearby.status != NearbyStatus.ready) {
-          showCampusToast(context, '请先在面对面页设置昵称');
-          return null;
-        }
-        nearby.acquire();
+      // [人工决策-2026-12-24 17:20:00] 外部好友邀请不弹窗，点提示条的「添加」后才交换身份。
+      Future<void> addFriend() async {
+        if (!current() || !context.mounted || _handlingRequest) return;
+        _handlingRequest = true;
         try {
-          if (nearby.radioState == NearbyRadioState.starting) {
-            await nearby.radio.changes.firstWhere((_) => nearby.radioState != NearbyRadioState.starting).timeout(const Duration(seconds: 15));
+          if (code.expiresAt <= (local ? DateTime.now().millisecondsSinceEpoch : social!.serverNow)) {
+            showCampusToast(context, '好友码已过期');
+            return;
           }
-          if (current()) await nearby.redeem(code);
+          if (local) {
+            if (nearby == null) return;
+            await nearby.open();
+            if (!current() || !context.mounted) return;
+            if (nearby.status != NearbyStatus.ready) {
+              showCampusToast(context, '请先在面对面页设置昵称');
+              return;
+            }
+            nearby.acquire();
+            try {
+              if (nearby.radioState == NearbyRadioState.starting) {
+                await nearby.radio.changes.firstWhere((_) => nearby.radioState != NearbyRadioState.starting).timeout(const Duration(seconds: 15));
+              }
+              if (!current() || code.expiresAt <= DateTime.now().millisecondsSinceEpoch) return;
+              await nearby.redeem(code);
+            } finally {
+              nearby.release();
+            }
+          } else {
+            if (social == null || recipient != social.deviceId || social.status != SocialStatus.ready) return;
+            await social.redeem(code);
+          }
+          if (current() && context.mounted) showCampusToast(context, '已添加好友');
+        } catch (error, stack) {
+          campusLog('[Requests] action=add_friend errorType=${error.runtimeType}\n$stack');
+          if (current() && context.mounted) showCampusToast(context, '添加未完成，请核对好友和有效期');
         } finally {
-          nearby.release();
+          _handlingRequest = false;
         }
-      } else if (recipient == social?.deviceId) {
-        await social!.redeem(code);
-      } else {
-        return null;
       }
-      if (current() && context.mounted) showCampusToast(context, '已添加好友');
+
+      showCampusToast(context, '${local ? "面对面" : "私信"}好友邀请「${code.nickname}」', action: '添加', onAction: () => unawaited(addFriend()));
     } catch (error, stack) {
       campusLog('[Requests] action=receive errorType=${error.runtimeType}\n$stack');
       final context = mounted ? _router.routerDelegate.navigatorKey.currentContext : null;
@@ -1075,7 +1084,7 @@ class _AccountAppState extends State<_AccountApp> {
     return null;
   }
 
-  // 协议与政策的更新提示开着时，更新弹窗先等它关掉再弹，不叠两层。
+  // 应用更新等首次同意完成后再展示。
   bool _legalOpen = false;
   late final StreamSubscription<CampusGlassTier> _glassBroken;
 
@@ -1109,7 +1118,7 @@ class _AccountAppState extends State<_AccountApp> {
   }
 
   // 打扰时机的界面条件（业务条件与人工决策见 application/app_moments.dart）：只在首页（底栏四个根页，未登录时是登录页）且上面没有推入别的页面
-  // （各页都推在根导航器上）、没有弹窗弹层、协议与政策已同意且没有待弹的提示、开屏走完、应用在前台；这些一有变化就重新计时，
+  // （各页都推在根导航器上）、没有弹窗弹层、协议与政策已同意、开屏走完、应用在前台；这些一有变化就重新计时，
   // 停稳 _momentSettle（转场、弹窗收起都走完）再看。
   static const _homes = {'/today', '/service', '/message', '/mine', '/login'};
   static const _momentSettle = Duration(milliseconds: 900);
@@ -1126,7 +1135,7 @@ class _AccountAppState extends State<_AccountApp> {
   bool get _momentIdle {
     final legal = widget.services.legal, lifecycle = WidgetsBinding.instance.lifecycleState;
     return mounted && !_handlingRequest && !_legalOpen && !_momentOpen && campusOverlayDepth.value == 0 && (widget.splashGone?.value ?? true) &&
-        (legal == null || legal.agreedRevision != null && !legal.pending) &&
+        (legal == null || legal.agreedRevision != null) &&
         (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
         _homes.contains(_router.routerDelegate.currentConfiguration.uri.path) && !(_router.routerDelegate.navigatorKey.currentState?.canPop() ?? true);
   }
@@ -1211,14 +1220,16 @@ class _AccountAppState extends State<_AccountApp> {
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  // 协议与政策：没同意过的先征得同意，同意过的有实质变化后提示一次；同更新弹窗挂在根导航器上。
-  // 点「同意」「知道了」才记下，关掉后接着弹被搁下的更新；选了退出应用就什么也不记。
+  // [人工决策-2026-12-24 17:20:00] 首次同意才挂弹窗。兼容外部直接调用 legal.check 留下的更新记录。
   Future<void> _promptLegal() async {
     final legal = widget.services.legal;
     if (legal == null || _legalOpen || !legal.pending || !mounted) return;
+    if (legal.agreedRevision != null) {
+      legal.takePending();
+      await checkLegalNotice(legal);
+      return;
+    }
     _legalOpen = true;
-    ({int revision, bool consent})? pending;
-    var accepted = false;
     try {
       final initialContext = _router.routerDelegate.navigatorKey.currentContext;
       if (initialContext != null && initialContext.mounted) {
@@ -1226,19 +1237,15 @@ class _AccountAppState extends State<_AccountApp> {
       }
       final context = _router.routerDelegate.navigatorKey.currentContext;
       if (context == null || !context.mounted || !mounted) return;
-      pending = legal.takePending();
-      if (pending == null) return;
-      accepted = pending.consent ? await askLegalConsent(context) : await showLegalUpdateNotice(context);
-    } finally {
-      _legalOpen = false;
-    }
-    if (pending.consent && !accepted) return;
-    if (accepted) {
+      final pending = legal.takePending();
+      if (pending == null || !await askLegalConsent(context)) return;
       try {
-        await (pending.consent ? legal.markAgreed(pending.revision) : legal.markSeen(pending.revision));
+        await legal.markAgreed(pending.revision);
       } catch (error, stack) {
         campusLog('[Legal] action=mark errorType=${error.runtimeType}\n$stack');
       }
+    } finally {
+      _legalOpen = false;
     }
     _promptUpdate();
     _onMoment();
@@ -1248,7 +1255,8 @@ class _AccountAppState extends State<_AccountApp> {
   void _promptUpdate() {
     final updates = widget.services.updates;
     final context = _router.routerDelegate.navigatorKey.currentContext;
-    if (updates == null || context == null || !mounted || _legalOpen) return;
+    final legal = widget.services.legal;
+    if (updates == null || context == null || !mounted || _legalOpen || (legal != null && legal.agreedRevision == null)) return;
     if (updates.takePrompt() == null) return;
     unawaited(showAppUpdateDialog(context, updates));
   }

@@ -15,6 +15,7 @@ import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/life_money.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_models.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_service.dart';
@@ -63,7 +64,8 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
   // 充值：点了「充值」才读档位。
   var _rechargeOpen = false;
   List<PangguaiRechargeTier>? _tiers;
-  String? _tierId;
+  PangguaiRechargeTarget? _target;
+  PangguaiRechargeTier? _tier;
   var _recharging = false;
 
   @override
@@ -219,7 +221,7 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
 
   Future<void> _unlock() async {
     final choiceId = _choiceId, areaId = _areaId;
-    if (choiceId == null || areaId == null || _locking || _opening.containsKey(choiceId)) return;
+    if (choiceId == null || areaId == null || _locking || _recharging || _opening.containsKey(choiceId)) return;
     _poll?.cancel();
     setState(() {
       _locking = true;
@@ -280,7 +282,7 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
 
   Future<void> _openRecharge() async {
     final water = _water;
-    if (water == null) return;
+    if (water == null || _rechargeOpen || _locking || _recharging) return;
     setState(() {
       _rechargeOpen = true;
       _tiers = null;
@@ -290,8 +292,9 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
       final tiers = await widget.service.client.rechargeTiers(water);
       if (mounted) {
         setState(() {
+          _target = water.rechargeTarget;
           _tiers = tiers;
-          _tierId = tiers.firstOrNull?.id;
+          _tier = tiers.firstOrNull;
         });
       }
     } on PangguaiException catch (error) {
@@ -312,10 +315,9 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
     }
   }
 
-  // 重新扫一次拿新的会话，核对档位还在，再跳支付宝小程序。
-  Future<void> _recharge() async {
-    final tierId = _tierId;
-    if (tierId == null) return;
+  // 轮询可替换 _water。以用户选档时的商户、区域和账号为准，同一档位编号也可能变价或变更赠额。
+  Future<void> _recharge(PangguaiRechargeTier selected) async {
+    if (!_active || !_rechargeOpen || _locking || _recharging || _tier != selected) return;
     _poll?.cancel();
     setState(() {
       _recharging = true;
@@ -325,10 +327,22 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
       await _refreshing;
       if (!_active) return;
       final water = await widget.service.water(widget.phone, widget.hash);
-      final merchantId = water.merchantId, merchantAreaId = water.merchantAreaId;
+      if (!_active) return;
+      final target = water.rechargeTarget;
       final tiers = await widget.service.client.rechargeTiers(water);
-      if (merchantId == null || merchantAreaId == null || !tiers.any((tier) => tier.id == tierId)) throw const PangguaiException(PangguaiFailure.rejected, '充值档位变了，重新选一个');
-      final uri = pangguaiRechargeUri(session: water.session, merchantId: merchantId, merchantAreaId: merchantAreaId, tierId: tierId, phone: widget.phone);
+      if (!_active) return;
+      if (target == null || target != _target || !tiers.contains(selected)) {
+        setState(() {
+          _applyWater(water);
+          _target = target;
+          _rechargeOpen = target != null;
+          _tiers = tiers;
+          _tier = null;
+          _actionError = target == null || tiers.isEmpty ? '当前水卡暂时不能充值' : '充值信息已变化，请重新选择档位';
+        });
+        return;
+      }
+      final uri = pangguaiRechargeUri(session: water.session, merchantId: target.merchant, merchantAreaId: target.area, tierId: selected.id, phone: widget.phone);
       final opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
       campusLog('[Pangguai] action=recharge_open opened=$opened');
       if (!opened) {
@@ -357,11 +371,11 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
         child: SafeArea(
           bottom: false,
           child: water == null
-              ? (_error == null ? const Center(child: CampusLoading(label: '正在读取饮水机', network: true, remote: '胖乖生活')) : CampusLoadError(message: _error!, onRetry: () => unawaited(_load())))
+              ? (_error == null ? const Center(child: CampusLoading(label: '正在读取饮水机', network: true, remote: '胖乖生活')) : CampusLoadError(message: _error!, onRetry: () => unawaited(LifeHttpBrake.manualRetry(_load))))
               : CustomScrollView(
                   physics: const AlwaysScrollableScrollPhysics(),
                   slivers: [
-                    CampusRefreshControl(onRefresh: _load),
+                    CampusRefreshControl(onRefresh: () => LifeHttpBrake.manualRetry(_load)),
                     SliverPadding(
                       padding: campusScrollPadding(context, const EdgeInsets.all(16)),
                       sliver: SliverList.list(
@@ -371,7 +385,7 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
                             const SizedBox(height: CampusGap.medium),
                             Text(_error!, style: TextStyle(color: CampusPalette.of(context).onSurfaceVariant)),
                             OutlinedButton(
-                              onPressed: _manualRefresh ? null : () => unawaited(_load()),
+                              onPressed: _manualRefresh ? null : () => unawaited(LifeHttpBrake.manualRetry(_load)),
                               child: CampusBusyContent(busy: _manualRefresh, label: '刷新状态', busyLabel: '正在更新', icon: const CampusIcon(CampusIcons.sync)),
                             ),
                           ],
@@ -495,18 +509,18 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
           const SizedBox(height: CampusGap.large),
           FilledButton(
             style: campusProminent,
-            onPressed: water.unusable == null && !short && selectedAvailable && card != null && !_locking && !_recharging ? () => unawaited(_unlock()) : null,
+            onPressed: water.unusable == null && !short && selectedAvailable && card != null && !_locking && !_recharging ? () => unawaited(_actionError != null && !_unsure ? LifeHttpBrake.manualRetry(_unlock) : _unlock()) : null,
             child: CampusBusyContent(busy: _locking, label: '开始取水', busyLabel: '正在锁机', icon: const CampusIcon(CampusIcons.water)),
           ),
           if (error != null) ...[const SizedBox(height: CampusGap.medium), Text(error, style: TextStyle(color: palette.danger))],
           if (_unsure) ...[
             const SizedBox(height: CampusGap.small),
-            Align(child: OutlinedButton.icon(onPressed: () => unawaited(_loadRecords()), icon: const CampusIcon(CampusIcons.orders), label: const Text('看用水记录'))),
+            Align(child: OutlinedButton.icon(onPressed: () => unawaited(LifeHttpBrake.manualRetry(_loadRecords)), icon: const CampusIcon(CampusIcons.orders), label: const Text('看用水记录'))),
           ],
-          if (water.merchantId != null && water.merchantAreaId != null) ...[
+          if (water.rechargeTarget != null) ...[
             const SizedBox(height: CampusGap.small),
             if (!_rechargeOpen)
-              OutlinedButton.icon(onPressed: _locking ? null : () => unawaited(_openRecharge()), icon: const CampusIcon(CampusIcons.wallet), label: const Text('充值'))
+              OutlinedButton.icon(onPressed: _locking ? null : () => unawaited(_actionError == null ? _openRecharge() : LifeHttpBrake.manualRetry(_openRecharge)), icon: const CampusIcon(CampusIcons.wallet), label: const Text('充值'))
             else
               _rechargePanel(context),
           ],
@@ -520,7 +534,7 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
     if (tiers == null) return const CampusLoading(label: '正在读取充值档位', inline: true, network: true, remote: 'apwork');
     final secondary = TextStyle(color: CampusPalette.of(context).onSurfaceVariant);
     if (tiers.isEmpty) return Text('这台饮水机不能在这里充值，请在胖乖生活 App 里充', style: secondary);
-    final tier = tiers.where((each) => each.id == _tierId).firstOrNull;
+    final tier = _tier;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -535,14 +549,22 @@ class _PangguaiWaterPageState extends State<PangguaiWaterPage> with WidgetsBindi
               CampusGlassChip(
                 key: ValueKey(each.id),
                 label: each.gift > 0 ? '¥${lifeYuan(each.amount)} 送 ¥${lifeYuan(each.gift)}' : '¥${lifeYuan(each.amount)}',
-                selected: each.id == _tierId,
-                onSelected: _recharging ? null : (_) => setState(() => _tierId = each.id),
+                selected: each == tier,
+                onSelected: _recharging ? null : (_) {
+                  if (_recharging || _tiers != tiers) return;
+                  setState(() {
+                    _tier = each;
+                    if (tier == null) _actionError = null;
+                  });
+                },
               ),
           ],
         ),
         const SizedBox(height: CampusGap.medium),
         FilledButton(
-          onPressed: tier == null || _recharging ? null : () => unawaited(_recharge()),
+          onPressed: tier == null || _locking || _recharging
+              ? null
+              : () => unawaited(_actionError == null ? _recharge(tier) : LifeHttpBrake.manualRetry(() => _recharge(tier))),
           child: CampusBusyContent(busy: _recharging, label: tier == null ? '去支付宝充值' : '去支付宝充 ¥${lifeYuan(tier.amount)}', busyLabel: '正在打开支付宝', icon: const CampusIcon(CampusIcons.wallet)),
         ),
       ],

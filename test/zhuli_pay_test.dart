@@ -58,6 +58,7 @@ class _FakePay {
   Future<void>? waitGoods;
   Future<void>? waitCheck;
   var offline = false;
+  String? blockOnce;
   var loseCreatedReply = false;
   Map<String, Object?>? orderError;
   Map<String, Object?>? historyOrder;
@@ -81,6 +82,10 @@ class _FakePay {
 
   late final client = MockClient((request) async {
     requests.add(request.url);
+    if (request.url.path == blockOnce) {
+      blockOnce = null;
+      return http.Response('<html>blocked</html>', 429);
+    }
     if (retryRead?.path == request.url.path) await retryRead!.respond();
     final query = request.url.queryParameters;
     Map<String, Object?> ok(Object? data) => {'result': true, 'data': zhuliBase64(data is String ? data : jsonEncode(data))};
@@ -514,6 +519,31 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       });
     }
+
+    testWidgets('充值建单遭限流后只响应手动重试，查单遇限流仍锁定原金额并只查原单', (tester) async {
+      final payer = _FakePayer('9000');
+      final service = await signIn(tester, payer);
+      await openRecharge(tester, service);
+      fake.blockOnce = _createPath;
+      await tester.tap(find.text('用支付宝付 ¥20.00'));
+      await _settle(tester);
+      expect(find.textContaining('HTTP 429'), findsOneWidget);
+      expect(fake.count(_createPath), 1);
+      expect(payer.orders, isEmpty);
+      fake.blockOnce = _checkPath;
+      await tester.tap(find.text('用支付宝付 ¥20.00'));
+      await _waitText(tester, '再查一次');
+      _expectUnknown(tester);
+      expect(service.pendingPayment(_phone, null)?.orderId, 'AL2_9');
+      expect(fake.count(_checkPath), 1);
+      await tester.tap(find.text('再查一次'));
+      await _waitText(tester, '付款成功');
+      expect(fake.count(_checkPath), 2);
+      expect(fake.lastQuery(_checkPath)['out_trade_no'], 'AL2_9');
+      expect(fake.count(_createPath), 2);
+      expect(payer.orders, [_alipay('AL2_9', '20.00')]);
+      await tester.pumpWidget(const SizedBox());
+    });
 
     testWidgets('充值关闭与付款时间冲突或金额不是整分时只查原单，尾零金额到账才解锁', (tester) async {
       final payer = _FakePayer('6001');
@@ -1343,7 +1373,6 @@ void main() {
       addTearDown(fixture.close);
       final payer = _FakePayer('9000');
       final service = await signIn(tester, payer);
-      await tester.runAsync(() => fixture.store.grantConsent(ZhuliService.serviceId, ZhuliService.consentVersion));
       final runtime = ToolboxRuntime.testing(catalog: toolboxCatalog, store: fixture.store, downloads: fixture.manager, services: {ZhuliService.serviceId: service});
       await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: ZhuliPage(runtime: runtime)));
       await _settle(tester);

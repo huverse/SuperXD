@@ -46,22 +46,25 @@ class ChannelPangguaiLocator implements PangguaiLocator {
   Future<PangguaiPosition> current({required bool ask}) async {
     final cachedAt = _cachedAt, cached = _cached;
     if (cached != null && cachedAt != null && DateTime.now().difference(cachedAt) < _fresh) return cached;
-    var status = await Permission.locationWhenInUse.status;
-    if (!status.isGranted && ask) status = await Permission.locationWhenInUse.request();
-    if (!status.isGranted) throw const PangguaiLocationException(PangguaiLocationProblem.denied);
-    if (await Permission.locationWhenInUse.serviceStatus == ServiceStatus.disabled) throw const PangguaiLocationException(PangguaiLocationProblem.disabled);
     final Map<String, Object?>? raw;
-    final watch = Stopwatch()..start();
     try {
+      var status = await Permission.locationWhenInUse.status;
+      if (!status.isGranted && ask) status = await Permission.locationWhenInUse.request();
+      if (!status.isGranted) throw const PangguaiLocationException(PangguaiLocationProblem.denied);
+      if (await Permission.locationWhenInUse.serviceStatus == ServiceStatus.disabled) throw const PangguaiLocationException(PangguaiLocationProblem.disabled);
+      final watch = Stopwatch()..start();
       raw = await _channel.invokeMapMethod<String, Object?>('current', {'timeoutMs': 10000});
       // 下单前要等它：记下这次现取用了多久（11-28 诊断包里看不出定位占了多少）。
       campusLog('[Pangguai] action=locate ms=${watch.elapsedMilliseconds}');
+    } on MissingPluginException catch (error, stack) {
+      campusLog('[Pangguai] action=locate errorType=${error.runtimeType}\n$stack');
+      throw const PangguaiLocationException(PangguaiLocationProblem.unavailable);
     } on PlatformException catch (error, stack) {
       campusLog('[Pangguai] action=locate errorType=${error.code}\n$stack');
       throw PangguaiLocationException(error.code == 'disabled' ? PangguaiLocationProblem.disabled : error.code == 'denied' ? PangguaiLocationProblem.denied : PangguaiLocationProblem.unavailable);
     }
     final latitude = raw?['latitude'], longitude = raw?['longitude'];
-    if (latitude is! double || longitude is! double || latitude.abs() > 90 || longitude.abs() > 180) {
+    if (latitude is! double || longitude is! double || !latitude.isFinite || !longitude.isFinite || latitude.abs() > 90 || longitude.abs() > 180) {
       campusLog('[Pangguai] action=locate errorType=no_fix');
       throw const PangguaiLocationException(PangguaiLocationProblem.unavailable);
     }

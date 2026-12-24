@@ -7,14 +7,12 @@ class ParseSource {
     required this.name,
     required this.host,
     required this.version,
-    required this.consentVersion,
     this.interval = const Duration(seconds: 1),
   });
   final String id;
   final String name;
   final String host;
   final String version;
-  final String consentVersion;
   final Duration interval;
 }
 

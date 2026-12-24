@@ -7,7 +7,8 @@ import 'package:superxd/domain/school_profile.dart';
 
 part 'edu_catalog.dart';
 
-// [人工决策-2026-12-02 22:56:37] 用户确认的插件 SPDX 许可白名单；公开契约 v1。
+// [人工决策-2026-12-24 17:20:00] 教务清单只校验单个 SPDX 标识符格式。
+// 原名单仍由漫画插件的 mangaPluginLicenses 引用。
 const eduPluginLicenses = {
   'GPL-3.0-only',
   'GPL-3.0-or-later',
@@ -308,8 +309,10 @@ class EduPluginManifest {
         !{'auto', 'utf-8', 'gbk'}.contains(map['charset'])) {
       throw const EduPluginInvalid('charset', '只支持 auto、utf-8、gbk');
     }
-    if (!eduPluginLicenses.contains(map['license'])) {
-      throw const EduPluginInvalid('license', '不支持这个 SPDX 许可');
+    final license = map['license'];
+    if (license is! String ||
+        !RegExp(r'^[A-Za-z0-9][A-Za-z0-9.-]*\+?$').hasMatch(license)) {
+      throw const EduPluginInvalid('license', '请填写单个 SPDX 许可标识符');
     }
     _https(map['repository'], 'repository');
     final maintainers = _list(map['maintainers'], 'maintainers', 5, min: 1);

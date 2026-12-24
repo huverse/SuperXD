@@ -15,6 +15,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/life_money.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_client.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_models.dart';
@@ -118,15 +119,15 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
   Future<PangguaiOrder> _readOrder() => widget.service.readOrder(widget.phone, widget.orderId, displayed: _order);
 
   // 普通刷新与付款互斥，防止旧的待付款响应盖过查单结果。自动付款只消费首次打开的意图。
-  Future<void> _load({bool autoPay = false}) async {
-    if (_pay == _Pay.unknown || _pay == _Pay.paying) return _check();
+  Future<void> _load({bool autoPay = false, bool manual = false}) async {
+    if (_pay == _Pay.unknown || _pay == _Pay.paying) return _check(manual: manual);
     if (_loading || _pay != _Pay.idle) return;
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
-      final order = await _readOrder();
+      final order = await (manual ? LifeHttpBrake.manualRetry(_readOrder) : _readOrder());
       if (!mounted) return;
       final previous = _order;
       if (previous != null && _paymentResult(previous) != PangguaiPayment.unknown && _paymentResult(order) == PangguaiPayment.unknown) {
@@ -193,6 +194,7 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
   Future<void> _payNow({PangguaiOrder? fresh}) async {
     if (!mounted || !_canPay || ModalRoute.of(context)?.isCurrent == false) return;
     final order = _order!;
+    final retry = _payError != null;
     setState(() {
       _pay = _Pay.preparing;
       _payError = null;
@@ -200,7 +202,7 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
     });
     final PangguaiOrder latest;
     try {
-      latest = fresh ?? await _readOrder();
+      latest = fresh ?? await (retry ? LifeHttpBrake.manualRetry(_readOrder) : _readOrder());
     } catch (error, stack) {
       campusLog('[Pangguai] action=prepay_order errorType=${error.runtimeType}\n$stack');
       if (mounted) _readFailed(error is PangguaiException ? error.message : '没读到订单，稍后再试');
@@ -252,7 +254,7 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
     _payError = message;
   });
 
-  Future<void> _check() async {
+  Future<void> _check({bool manual = false}) async {
     if (_pay != _Pay.paying && _pay != _Pay.unknown) return;
     final limit = _pay == _Pay.unknown ? 1 : 15;
     setState(() {
@@ -262,7 +264,7 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
     for (var attempt = 1; attempt <= limit; attempt++) {
       final PangguaiOrder order;
       try {
-        order = await _readOrder();
+        order = await (manual && attempt == 1 ? LifeHttpBrake.manualRetry(_readOrder) : _readOrder());
       } catch (error, stack) {
         campusLog('[Pangguai] action=pay_check attempt=$attempt errorType=${error.runtimeType}\n$stack');
         break;
@@ -334,11 +336,11 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
                   ? const Center(child: CampusLoading(label: '取消中', network: true, remote: '胖乖生活'))
                   : _error == null
                   ? const Center(child: CampusLoading(label: '正在读取订单', network: true, remote: '胖乖生活'))
-                  : CampusLoadError(message: _error!, onRetry: () => unawaited(_load())))
+                  : CampusLoadError(message: _error!, onRetry: () => unawaited(_load(manual: true))))
               : CustomScrollView(
                   physics: const AlwaysScrollableScrollPhysics(),
                   slivers: [
-                    CampusRefreshControl(onRefresh: _load),
+                    CampusRefreshControl(onRefresh: () => _load(manual: true)),
                     SliverPadding(
                       padding: campusScrollPadding(context, const EdgeInsets.all(16)),
                       sliver: SliverList.list(children: [
@@ -415,12 +417,12 @@ class _PangguaiOrderPageState extends State<PangguaiOrderPage> with WidgetsBindi
               Text('付款结果还在确认，请勿重复付款', style: TextStyle(color: palette.onSurfaceVariant)),
               const SizedBox(height: CampusGap.medium),
             ],
-            FilledButton.icon(onPressed: () => unawaited(_check()), icon: const CampusIcon(CampusIcons.sync), label: const Text('再查一次')),
+            FilledButton.icon(onPressed: () => unawaited(_check(manual: true)), icon: const CampusIcon(CampusIcons.sync), label: const Text('再查一次')),
           ],
           _Pay.paying => [
             Text('在支付宝里付款，付完回到这里', style: TextStyle(color: palette.onSurfaceVariant)),
             const SizedBox(height: CampusGap.medium),
-            FilledButton.icon(onPressed: () => unawaited(_check()), icon: const CampusIcon(CampusIcons.check), label: const Text('我已付款，查结果')),
+            FilledButton.icon(onPressed: () => unawaited(_check(manual: true)), icon: const CampusIcon(CampusIcons.check), label: const Text('我已付款，查结果')),
           ],
           _Pay.checking => [
             const FilledButton(onPressed: null, child: CampusBusyContent(busy: true, label: '确认中', busyLabel: '确认中', icon: CampusIcon(CampusIcons.check))),
@@ -506,7 +508,7 @@ class _PangguaiOrdersPageState extends State<PangguaiOrdersPage> {
         child: SafeArea(
           bottom: false,
           child: _orders.isEmpty && _error != null
-              ? CampusLoadError(message: _error!, onRetry: () => unawaited(_next()))
+              ? CampusLoadError(message: _error!, onRetry: () => unawaited(LifeHttpBrake.manualRetry(_next)))
               : _orders.isEmpty && _loading
               ? const Center(child: CampusLoading(label: '正在读取订单', network: true, remote: '胖乖生活'))
               : ListView(
@@ -555,7 +557,7 @@ class _PangguaiOrdersPageState extends State<PangguaiOrdersPage> {
                       const SizedBox(height: CampusGap.medium),
                       Center(
                         child: OutlinedButton.icon(
-                          onPressed: _loading ? null : () => unawaited(_next()),
+                          onPressed: _loading ? null : () => unawaited(_error == null ? _next() : LifeHttpBrake.manualRetry(_next)),
                           icon: _loading ? null : const CampusIcon(CampusIcons.expand),
                           label: CampusBusyContent(busy: _loading, label: '加载更多', busyLabel: '读取中'),
                         ),

@@ -20,7 +20,7 @@ class ShortVideoController extends ChangeNotifier {
   ShortVideoStore get store => service.store;
   ParseOutcome? outcome;
   String? error;
-  String? attempting;
+  final attempting = <String>[];
   bool busy = false;
   String selected = ParseCoordinator.automatic;
   Set<String> enabled = {};
@@ -88,7 +88,7 @@ class ShortVideoController extends ChangeNotifier {
     busy = false;
     outcome = null;
     error = null;
-    attempting = null;
+    attempting.clear();
     if (!_disposed) notifyListeners();
   }
 
@@ -106,26 +106,16 @@ class ShortVideoController extends ChangeNotifier {
     final selected = source ?? this.selected;
     try {
       final uri = shortVideoInput(input);
-      final consented = <String>{};
-      for (final provider in coordinator.candidates(selected, enabled)) {
-        if (await service.consents.consent(
-          provider.source.id,
-          provider.source.consentVersion,
-        )) {
-          consented.add(provider.source.id);
-        }
-      }
       if (_disposed || request.isCancelled || request != _request) return;
       final value = await coordinator.parse(
         uri,
         selected: selected,
         enabled: enabled,
-        consented: consented,
         cancellation: request,
         refresh: refresh,
         onAttempt: (id) {
           if (!_disposed && request == _request && !request.isCancelled) {
-            attempting = id;
+            attempting.add(coordinator.providers[id]!.source.name);
             notifyListeners();
           }
         },
@@ -167,7 +157,7 @@ class ShortVideoController extends ChangeNotifier {
     } finally {
       if (!_disposed && request == _request && !request.isCancelled) {
         busy = false;
-        attempting = null;
+        attempting.clear();
         notifyListeners();
       }
     }
@@ -176,7 +166,7 @@ class ShortVideoController extends ChangeNotifier {
   void cancel({bool notify = true}) {
     _request?.cancel();
     busy = false;
-    attempting = null;
+    attempting.clear();
     if (notify && !_disposed) notifyListeners();
   }
 

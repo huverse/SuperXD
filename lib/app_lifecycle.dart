@@ -382,9 +382,19 @@ void watchMoments(AppMoments moments, AppHooks hooks, {DeveloperNotes? notes, Fe
   hooks.onShow('Festivals', () => festivals?.refresh(), service: NetworkService.festival, background: true);
 }
 
-// 协议与政策的同意与更新提示：会话恢复之后再核对（没同意过的先征得同意，同意过的有实质变化时提示一次）。
-// 恢复会换账号代次、下一帧整个账号应用重建，所以先等这一帧过去，不等就弹在要被拆掉的旧应用上、跟着消失。
+// [人工决策-2026-12-24 17:20:00] 只有首次同意需要等会话恢复换代后的新导航器。
+// 已同意的设备直接记录当前修订，保留原始同意版本，不影响开屏、消息和打扰时机。
 Future<void> checkLegalNotice(LegalNoticeMemory legal) async {
+  if (legal.agreedRevision != null) {
+    if (legal.seenRevision != legalRevision) {
+      try {
+        await legal.markSeen(legalRevision);
+      } catch (error, stack) {
+        campusLog('[Legal] action=mark_seen errorType=${error.runtimeType}\n$stack');
+      }
+    }
+    return;
+  }
   await WidgetsBinding.instance.endOfFrame;
   legal.check(legalRevision);
 }

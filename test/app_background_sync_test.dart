@@ -102,7 +102,7 @@ void main() {
       expect(system.cancels, 1);
     });
 
-    test('前台接管后教务先跑，教务失败也能执行设备级任务，仅本机只跑教务', () async {
+    test('前台接管后教务先跑，教务失败或仅本机仍可执行设备级任务', () async {
       final app = await claimAccountStore();
       addTearDown(app.disposeForTest);
       final autoSync = _RecordingAutoSync()..failure = StateError('合成失败');
@@ -114,9 +114,11 @@ void main() {
       app.attach(autoSync);
       expect(await forwardAutoSync(DateTime.now().add(const Duration(seconds: 20))), isTrue);
       expect(runner.runs, 1);
-      app.attach(autoSync, policy: NetworkPreference(memory: FileNetworkModeMemory.memory(mode: NetworkMode.local)));
+      final local = NetworkPreference(memory: FileNetworkModeMemory.memory(mode: NetworkMode.local));
+      addTearDown(local.dispose);
+      app.attach(autoSync, policy: local);
       expect(await forwardAutoSync(DateTime.now().add(const Duration(seconds: 20))), isTrue);
-      expect(runner.runs, 1);
+      expect(runner.runs, 2);
     });
 
     test('教务结束后才执行维护，各自核对策略，前一个消费者失败不阻断后一个', () async {
@@ -152,7 +154,7 @@ void main() {
       addTearDown(local.dispose);
       app.attach(sync, policy: local);
       expect(await run(), isTrue);
-      expect((manga.runs, anime.runs), (1, 2));
+      expect((manga.runs, anime.runs), (2, 3), reason: '仅本机允许漫画与动漫各自执行维护');
     });
   });
 
@@ -610,17 +612,18 @@ void main() {
       expect(client.logins, 0);
     });
 
-    test('预留 3 秒收尾，剩余不足最小执行单元或仅本机时不开漫画库', () async {
+    test('预留 3 秒收尾，预算不足不执行维护，预算足够时仅本机也可执行', () async {
       agree();
-      final runner = _MaintenanceRunner((_, _) async => fail('不能执行'), minimumBudget: const Duration(seconds: 2));
+      final runner = _MaintenanceRunner((_, _) async {}, minimumBudget: const Duration(seconds: 2));
       Future<void> run(int seconds) => headlessAutoSync(
         DateTime.now().add(Duration(seconds: seconds)), support: support, openGateway: open, runners: [runner],
       );
       await run(4);
+      expect(runner.runs, 0);
       expect(logs.any((log) => log.contains('skipped=budget')), isTrue);
       await File(path.join(support.path, 'network_mode.json')).writeAsString('{"mode":"local"}');
       await run(60);
-      expect(runner.runs, 0);
+      expect(runner.runs, 1);
     });
 
     test('100 轮后台、前台索回与停止并发，只交还已关闭资源，旧轮无写入', () async {

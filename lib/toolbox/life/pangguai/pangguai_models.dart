@@ -16,7 +16,7 @@ enum PangguaiFailure {
   invalidResponse,
   // 登录失效（业务码 2）或本机没有这个账号的凭据：胖乖登录要短信验证码，没法在后台重登，请用户重新登录。
   notSignedIn,
-  // 胖乖的防火墙拦了（HTTP 403、405、429）：这段时间里不再发任何请求（见 PangguaiHttp）。
+  // 胖乖的防火墙拦了（HTTP 403、405、429）：暂停自动请求，允许手动重试（见 PangguaiHttp）。
   blocked,
   // 胖乖明确拒绝（验证码不对、设备忙这类），message 是给人看的话。
   rejected,
@@ -481,6 +481,12 @@ class PangguaiWater {
   final String? merchantId;
   final String? merchantAreaId;
 
+  PangguaiRechargeTarget? get rechargeTarget {
+    final merchant = merchantId, area = merchantAreaId;
+    if (merchant == null || merchant.trim().isEmpty || area == null || area.trim().isEmpty || accountId.trim().isEmpty) return null;
+    return (merchant: merchant, area: area, account: accountId);
+  }
+
   String? get unusable => !online ? '水机离线了，请联系商家' : workStatus == 3 ? '水机故障，请联系商家' : null;
 }
 
@@ -545,11 +551,21 @@ List<PangguaiWaterRecord> decodePangguaiWaterRecords(Object? data) => [
 ];
 
 // 水卡充值档位（apwork 的 getLdRechargeGift.json）：充多少、送多少，选档按 id（不按下标）。
+typedef PangguaiRechargeTarget = ({String merchant, String area, String account});
 typedef PangguaiRechargeTier = ({String id, int amount, int gift});
 
-List<PangguaiRechargeTier> decodePangguaiRechargeTiers(Map<String, Object?> json) => [
-  for (final row in pangguaiRows(json['giftAmountList'] ?? const [])) (id: _text(row, 'giftAmountSubId'), amount: _cents(row, 'rechargeAmount'), gift: _cents(row, 'giftAmount', optional: true)),
-];
+List<PangguaiRechargeTier> decodePangguaiRechargeTiers(Map<String, Object?> json) {
+  final ids = <String>{};
+  final tiers = <PangguaiRechargeTier>[];
+  for (final row in pangguaiRows(json['giftAmountList'] ?? const [])) {
+    final id = _text(row, 'giftAmountSubId');
+    if (id.trim().isEmpty || !ids.add(id)) _bad('giftAmountSubId');
+    final amount = _paymentCents(row, 'rechargeAmount');
+    if (amount == 0) _bad('rechargeAmount');
+    tiers.add((id: id, amount: amount, gift: row['giftAmount'] == null ? 0 : _paymentCents(row, 'giftAmount')));
+  }
+  return tiers;
+}
 
 // 水卡充值是跳支付宝小程序（同官方网页）：内层查询串每个值先编码，整串再编码一次；里面有合作方会话，不进日志。
 Uri pangguaiRechargeUri({required String session, required String merchantId, required String merchantAreaId, required String tierId, required String phone}) {

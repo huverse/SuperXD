@@ -29,7 +29,7 @@ void animePlatformTests() {
     }
   });
 
-  test('仅本机保留手动浏览、下载与弹幕，恢复联网后重新允许所有动漫用途', () async {
+  test('仅本机暂停应用账号，仍允许全部动漫联网用途', () async {
     final policy = NetworkPreference(memory: FileNetworkModeMemory.memory());
     addTearDown(policy.dispose);
     const manual = {NetworkService.animeBrowse, NetworkService.animeDownload, NetworkService.animeDanmaku};
@@ -40,8 +40,10 @@ void animePlatformTests() {
       NetworkService.animeTracker, NetworkService.animeWebResolve,
     });
     await policy.setMode(NetworkMode.local);
-    expect(services.where(policy.allows).toSet(), manual);
+    expect(policy.allows(NetworkService.appAccount), isFalse);
+    expect(services.where(policy.allows).toSet(), services);
     await policy.setMode(NetworkMode.online);
+    expect(policy.allows(NetworkService.appAccount), isTrue);
     expect(services.every(policy.allows), isTrue);
   });
 

@@ -10,6 +10,7 @@ import 'package:superxd/application/festivals.dart';
 import 'package:superxd/application/leisure.dart';
 import 'package:superxd/application/network_preference.dart';
 import 'package:superxd/domain/app_account.dart';
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/challenge.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/page/app_account_join_page.dart';
@@ -205,7 +206,7 @@ class _AppAccountPageState extends State<AppAccountPage> {
     return [CampusSurface(padding: EdgeInsets.zero, child: Column(children: rows)), const Padding(padding: EdgeInsets.only(top: 16))];
   }
 
-  // 联网偏好：改为仅本机先确认写明关掉哪些、本机都留着；改回联网不用确认。组标题是读屏的小节标题。
+  // [人工决策-2026-12-24 17:20:00] 两个方向都直接切换，仅本机的范围就地说明，见 localModeDenied。
   List<Widget> _preference(BuildContext context, NetworkPreference network) => [
     CampusSurface(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Semantics(header: true, child: Text('联网偏好', style: Theme.of(context).textTheme.titleLarge)),
@@ -216,20 +217,25 @@ class _AppAccountPageState extends State<AppAccountPage> {
         label: (mode) => mode == NetworkMode.online ? '联网' : '仅本机',
         onSelected: (mode) => unawaited(_switchMode(network, mode)),
       ),
+      if (network.mode == NetworkMode.local) ...[
+        const SizedBox(height: CampusGap.medium),
+        // 长文案：说明仅本机暂停的六项服务，避免误以为第三方工具也已断网。
+        Text('仅暂停应用账号、中转私信、挑战与积分、解锁、节日抽奖和健康回报。教务和第三方工具仍可联网。', style: Theme.of(context).textTheme.bodyMedium),
+      ],
     ])),
     const Padding(padding: EdgeInsets.only(top: 16)),
   ];
 
   Future<void> _switchMode(NetworkPreference network, NetworkMode mode) async {
     if (mode == network.mode) return;
-    if (mode == NetworkMode.local) {
-      // 长文案：切到仅本机要写清哪些服务停下、本机的账号与记录都留着。
-      const message = '应用账号、经服务器的私信、挑战积分与解锁、节日抽奖和健康回报都不再联网；本机的账号与记录都留着，随时可以改回来。';
-      final confirmed = await showCampusConfirm(context, title: '改为仅本机？', message: message, action: '改为仅本机');
-      if (!mounted || !confirmed) return;
+    try {
+      await network.setMode(mode);
+    } catch (error, stack) {
+      campusLog('[NetworkMode] action=save errorType=${error.runtimeType}\n$stack');
+      if (mounted) showCampusToast(context, '联网偏好保存失败，重启后请重新检查');
+      return;
     }
-    await network.setMode(mode);
-    if (mounted) showCampusToast(context, mode == NetworkMode.local ? '已改为仅本机' : '已改为联网');
+    if (mounted && mode == network.mode) showCampusToast(context, mode == NetworkMode.local ? '已改为仅本机' : '已改为联网');
   }
 
   // 仅本机时：登录着的写用户名与暂停，没登录什么也不写。

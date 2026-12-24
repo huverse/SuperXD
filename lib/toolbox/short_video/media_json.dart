@@ -2,7 +2,6 @@ import 'package:superxd/toolbox/short_video/media_resource.dart';
 import 'package:superxd/toolbox/short_video/parse_result.dart';
 import 'package:superxd/toolbox/toolbox_url.dart';
 
-final _streamPath = RegExp(r'\.(m3u8|mpd)$', caseSensitive: false);
 final _lines = RegExp(r'^(\d{3,4})p$', caseSensitive: false);
 final _numericId = RegExp(r'^\d{5,30}$');
 
@@ -19,7 +18,8 @@ num? _positive(Object? value, num max) => value is num && value > 0 && value <= 
 
 // BugPK 新版（api-new.ifphp.com 的 svparse）统一 JSON 格式归一化：
 // 顶层 type/title/desc/author/cover/url/quality/duration/size/width/height 说的是主视频，video_backup 每项带自己的
-// url/quality/size/width/height，另有 images、live_photo（图与视频配对）与 music。媒体地址只认公网 https，流媒体清单不收。
+// url/quality/size/width/height，另有 images、live_photo（图与视频配对）与 music。
+// [人工决策-2026-12-24 17:20:00] 公网 HTTP(S) 媒体和 HLS 视频均可预览；仍不接收 DASH 清单。
 ParseResult normalizeMediaJson(Map<String, dynamic> data, Uri sourceUrl, String providerId) {
   final resources = <MediaResource>[];
   final seen = <String>{};
@@ -32,8 +32,9 @@ ParseResult normalizeMediaJson(Map<String, dynamic> data, Uri sourceUrl, String 
     Map<Object?, Object?> info = const {},
   }) {
     if (raw is! String || raw.trim().isEmpty) return;
-    final uri = toolboxPublicUrl(raw, httpsOnly: true);
-    if (_streamPath.hasMatch(uri.path)) return;
+    final uri = toolboxPublicUrl(raw);
+    final path = uri.path.toLowerCase();
+    if (path.endsWith('.mpd') || (kind != MediaKind.video && path.endsWith('.m3u8'))) return;
     if (seen.add('${kind.name}\u0000$uri')) {
       final seconds = _positive(info['duration'], 86400);
       resources.add(
@@ -129,7 +130,7 @@ ParseResult normalizeMediaJson(Map<String, dynamic> data, Uri sourceUrl, String 
   if (!resources.any((item) => item.kind != MediaKind.audio)) {
     throw const ParseFailure(
       ParseFailureCode.unsupported,
-      '未取得可保存媒体，暂不支持分段或受保护内容',
+      '未取得可预览的图片或视频',
     );
   }
   MediaResource? cover;
@@ -137,7 +138,7 @@ ParseResult normalizeMediaJson(Map<String, dynamic> data, Uri sourceUrl, String 
     cover = MediaResource(
       id: 'cover',
       kind: MediaKind.image,
-      url: toolboxPublicUrl(value, httpsOnly: true),
+      url: toolboxPublicUrl(value),
       label: '封面',
     );
   }

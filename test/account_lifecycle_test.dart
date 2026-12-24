@@ -357,7 +357,7 @@ void main() {
     expect(find.text('新版本 1.0.0-alpha.5'), findsOneWidget);
     await tester.pumpWidget(const SizedBox()); session.dispose();
   });
-  testWidgets('首次启动先征得同意：开着时不弹更新、可点开全文；不同意先二次确认，再看看回到协议，退出应用不记同意；同意后记下并接着弹更新', (tester) async {
+  testWidgets('首次启动先征得同意：开着时不弹更新、可点开全文；不同意直接请求退出且不记同意；同意后记下并接着弹更新', (tester) async {
     var quits = 0;
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
       if (call.method == 'SystemNavigator.pop') quits++;
@@ -390,17 +390,11 @@ void main() {
     expect(backdrops(), 1);
     expect(find.text('用户协议与隐私政策'), findsOneWidget);
     await tester.tap(find.text('不同意')); await tester.pumpAndSettle();
-    expect(find.text('需要你的同意'), findsOneWidget);
-    await tester.tap(find.text('再看看')); await tester.pumpAndSettle();
     expect(find.text('需要你的同意'), findsNothing);
-    expect(find.text('用户协议与隐私政策'), findsOneWidget);
-    await tester.tap(find.text('不同意')); await tester.pumpAndSettle();
-    await tester.tap(find.text('退出应用')); await tester.pumpAndSettle();
     expect(quits, 1);
     expect(legal.agreedRevision, isNull);
     expect(find.text('发现新版本'), findsNothing);
-    // 下次打开再问；同意后两项都记下，接着弹被搁下的更新。
-    legal.check(legalRevision); await tester.pumpAndSettle();
+    // 系统未退出时仍须同意，不能绕开首启弹窗。
     expect(find.text('用户协议与隐私政策'), findsOneWidget);
     var agreed = false;
     unawaited(legal.agreed.then((_) => agreed = true));
@@ -415,17 +409,21 @@ void main() {
     expect(quits, 1);
     await tester.pumpWidget(const SizedBox()); session.dispose();
   });
-  testWidgets('同意过的，协议与政策有实质变化时提示一次，只有「知道了」才记下，不再征得同意', (tester) async {
+  testWidgets('已有同意记录时静默推进修订号，保留原同意版本且不占用弹窗', (tester) async {
     final gateway = _Accounts(); final session = AppSession(gateway); await session.restore();
     final legal = LegalNoticeMemory.memory(agreedRevision: legalRevision - 1, seenRevision: legalRevision - 1);
     await tester.pumpWidget(SuperXdApp(session: session, backgroundPhase: .18, services: AppServices(legal: legal))); await tester.pumpAndSettle();
-    legal.check(legalRevision); await tester.pumpAndSettle();
-    expect(find.text('协议与政策已更新'), findsOneWidget);
-    expect(find.textContaining(legalChanges), findsOneWidget);
+    await checkLegalNotice(legal);
+    await tester.pumpAndSettle();
+    expect(legal.pending, isFalse);
+    expect(find.text('协议与政策已更新'), findsNothing);
     expect(find.text('不同意'), findsNothing);
-    await tester.tap(find.text('知道了')); await tester.pumpAndSettle();
     expect((legal.agreedRevision, legal.seenRevision), (legalRevision - 1, legalRevision));
-    legal.check(legalRevision); await tester.pumpAndSettle();
+    await legal.markSeen(legalRevision - 1);
+    legal.check(legalRevision);
+    expect(legal.pending, isFalse);
+    expect(legal.seenRevision, legalRevision);
+    await tester.pumpAndSettle();
     expect(find.text('协议与政策已更新'), findsNothing);
     await tester.pumpWidget(const SizedBox()); session.dispose();
   });
@@ -491,31 +489,22 @@ void main() {
     expect(accountDetail(null), '');
   });
 
-  testWidgets('登录页同意勾选框读屏读整句、点文字也能勾选；登录后我的页头像卡只写姓名，学号点进账号页才写', (tester) async {
+  testWidgets('登录页只保留「记住账号」勾选框，登录后我的页头像卡只写姓名，学号点进账号页才写', (tester) async {
     final gateway = _Accounts().._active = null;
     final session = AppSession(gateway);
     await session.restore();
     await tester.pumpWidget(SuperXdApp(session: session, backgroundPhase: .18));
     await tester.pumpAndSettle();
-    Checkbox agree() => tester.widget<Checkbox>(find.byKey(const ValueKey('agree-terms')));
-    expect(agree().semanticLabel, '我已阅读并同意用户协议和隐私政策');
-    // 整句只在勾选框上读一次，旁边的文字不再单独朗读。
-    final handle = tester.ensureSemantics();
-    expect(find.bySemanticsLabel('我已阅读并同意'), findsNothing);
-    expect(find.bySemanticsLabel('我已阅读并同意用户协议和隐私政策'), findsOneWidget);
-    handle.dispose();
-    await tester.tap(find.text('我已阅读并同意'));
-    await tester.pump();
-    expect(agree().value, isTrue);
-    await tester.tap(find.text('我已阅读并同意'));
-    await tester.pump();
-    expect(agree().value, isFalse);
-    await tester.tap(find.text('我已阅读并同意'));
+    expect(find.byType(Checkbox), findsOneWidget);
+    expect(tester.widget<Checkbox>(find.byType(Checkbox)).semanticLabel, '记住账号');
+    expect(find.byKey(const ValueKey('agree-terms')), findsNothing);
+    expect(find.text('我已阅读并同意'), findsNothing);
     await tester.enterText(find.byType(TextField).at(0), 'A');
     await tester.enterText(find.byType(TextField).at(1), 'ok');
     await tester.pump();
     await tester.tap(find.text('登录'));
     await tester.pumpAndSettle();
+    expect(gateway.rememberRequests, [false]);
     await tester.tap(find.text('我的').last);
     await tester.pumpAndSettle();
     expect(find.text('用户A'), findsOneWidget);
@@ -527,7 +516,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('登录按钮常亮：没填的项原地写明，没勾同意先提示并给同意行衬色、不发起登录；勾上后键盘「完成」直接登录', (tester) async {
+  testWidgets('登录按钮常亮，没填的项原地写明，填好后键盘「完成」直接登录', (tester) async {
     final gateway = _Accounts().._active = null;
     final session = AppSession(gateway);
     await session.restore();
@@ -545,16 +534,8 @@ void main() {
     await tester.enterText(find.byType(TextField).at(1), 'ok');
     await tester.pump();
     expect(find.text('请输入学号'), findsNothing);
-    await tester.tap(button);
-    await tester.pump();
-    expect(find.text('请先阅读并同意用户协议和隐私政策'), findsOneWidget);
-    BoxDecoration row() => tester.widget<AnimatedContainer>(find.ancestor(of: find.text('我已阅读并同意'), matching: find.byType(AnimatedContainer)).first).decoration! as BoxDecoration;
-    expect(row().color!.a, greaterThan(0));
+    expect(find.text('请输入密码'), findsNothing);
     expect(gateway.activeSession, isNull);
-    await tester.pumpAndSettle(const Duration(seconds: 5));
-    expect(row().color!.a, 0);
-    await tester.tap(find.text('我已阅读并同意'));
-    await tester.pump();
     await tester.showKeyboard(find.byType(TextField).at(1));
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pumpAndSettle();
@@ -588,29 +569,27 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('记住账号必须先同意，取消不勾选；成功后可在我的立即清除，清除后可原地输密码重新开启', (tester) async {
+  testWidgets('记住账号直接切换，登录成功后可在我的立即清除，清除后可原地输密码重新开启', (tester) async {
     final gateway = _Accounts().._active = null;
     final session = AppSession(gateway);
     await session.restore();
     await tester.pumpWidget(SuperXdApp(session: session, backgroundPhase: .18));
     await tester.pumpAndSettle();
+    final toggle = find.byKey(const ValueKey('remember-account'));
+    expect(tester.widget<Checkbox>(toggle).value, isFalse);
     await tester.tap(find.text('记住账号'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('账号鉴权数据加密存储在本地'), findsOneWidget);
-    expect(find.textContaining('HTTP'), findsOneWidget);
-    expect(gateway.rememberRequests, isEmpty);
-    await tester.tap(find.text('取消'));
+    expect(tester.widget<Checkbox>(toggle).value, isTrue);
+    expect(find.text('同意并开启'), findsNothing);
+    await tester.tap(toggle);
     await tester.pumpAndSettle();
-    expect(tester.widget<Checkbox>(find.byKey(const ValueKey('remember-account'))).value, isFalse);
-    await tester.tap(find.text('记住账号'));
+    expect(tester.widget<Checkbox>(toggle).value, isFalse);
+    await tester.tap(toggle);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('同意并开启'));
-    await tester.pumpAndSettle();
-    expect(tester.widget<Checkbox>(find.byKey(const ValueKey('remember-account'))).value, isTrue);
+    expect(tester.widget<Checkbox>(toggle).value, isTrue);
     expect(gateway.rememberRequests, isEmpty);
     await tester.enterText(find.byType(TextField).at(0), 'A');
     await tester.enterText(find.byType(TextField).at(1), 'ok');
-    await tester.tap(find.byKey(const ValueKey('agree-terms')));
     await tester.pump();
     await tester.tap(find.text('登录'));
     await tester.pumpAndSettle();
@@ -774,7 +753,6 @@ void main() {
     expect(find.text('登录并切换'), findsOneWidget);
     await tester.enterText(find.byType(TextField).at(0), 'B');
     await tester.enterText(find.byType(TextField).at(1), 'wrong');
-    await tester.tap(find.byKey(const ValueKey('agree-terms')));
     await tester.pump();
     await tester.tap(find.text('登录并切换'));
     await tester.pumpAndSettle();
@@ -789,7 +767,6 @@ void main() {
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField).at(0), 'B');
     await tester.enterText(find.byType(TextField).at(1), 'ok');
-    await tester.tap(find.byKey(const ValueKey('agree-terms')));
     await tester.pump();
     await tester.tap(find.text('登录并切换'));
     await tester.pumpAndSettle();

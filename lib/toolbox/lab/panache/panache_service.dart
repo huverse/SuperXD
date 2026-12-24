@@ -33,7 +33,6 @@ class PanacheService implements ToolboxService {
        _cacheDirectory = cacheDirectory ?? getTemporaryDirectory;
 
   static const serviceId = 'lab.panache';
-  static const consentVersion = 'panache-1';
 
   final PanacheVault vault;
   final PanacheStore store;
@@ -73,11 +72,17 @@ class PanacheService implements ToolboxService {
 
   Future<PanacheHealth> saveCustomServer(String url, String token, {Future<void>? cancel}) async {
     final cleanToken = token.trim();
-    if (cleanToken.length < 32) {
-      throw const PanacheException(PanacheFailure.invalidParameter, '访问令牌至少需要 32 个字符');
+    // [人工决策-2026-12-24 17:20:00] 自托管令牌只要求非空，连通性验证通过后再保存。
+    if (cleanToken.isEmpty) {
+      throw const PanacheException(PanacheFailure.invalidParameter, '请填写访问令牌');
     }
     final endpoint = PanacheEndpoint(origin: parsePanacheOrigin(url), token: cleanToken, custom: true);
+    var cancelled = false;
+    if (cancel != null) {
+      unawaited(cancel.then<void>((_) => cancelled = true, onError: (Object _) => cancelled = true));
+    }
     final health = await client.health(endpoint, cancel: cancel);
+    if (cancelled) throw const PanacheException(PanacheFailure.cancelled, '已取消验证');
     await vault.save(PanacheCustomConfig(url: endpoint.originHeader, token: cleanToken));
     return health;
   }

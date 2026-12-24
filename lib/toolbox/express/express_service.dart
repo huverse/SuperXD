@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:synchronized/synchronized.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'package:superxd/toolbox/download/channel_file_publisher.dart';
@@ -15,7 +16,7 @@ import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
 
 // 快递（拼多多身份码与快递查询）的服务：只持有登录会话的安全存储与建客户端的工厂，
-// 没有自己的业务库——身份码不落盘，待取件即查即用（安全存储里只另记每件寄到的手机尾号）。框架（ToolboxRuntime）只给目录与公共能力。
+// 没有自己的业务库——身份码不落盘，待取件即查即用。框架（ToolboxRuntime）只给目录与公共能力。
 class ExpressService implements ToolboxService {
   ExpressService({
     required this.vault,
@@ -27,6 +28,11 @@ class ExpressService implements ToolboxService {
     this.verifyPage = _verifyPage,
   }) : clientFactory = clientFactory ?? ((session) => ExpressClient(session: session));
   final ExpressVault vault;
+
+  // 显示偏好可能还在写安全存储。退出、登录失效和清除数据排在写入之后，避免下一账号继承明码。
+  final _visibilityLock = Lock();
+  Future<void> saveShowIdentity(bool show) => _visibilityLock.synchronized(() => vault.saveShowIdentity(show));
+  Future<void> clearSession() => _visibilityLock.synchronized(vault.deleteAll);
 
   // 建客户端的工厂：测试注入走假 HTTP 的客户端。
   final ExpressClient Function(PddSession session) clientFactory;
@@ -46,7 +52,7 @@ class ExpressService implements ToolboxService {
 
   static Widget _verifyPage(Uri page) => ExpressVerifyWebView(page: page);
 
-  // 工具 id：路由、服务与同意记录共用（同意记录里存的就是它，不能改）。
+  // 已发布的工具 id，路由与服务共用。
   static const serviceId = 'express';
 
   static Future<ExpressService> open(ToolboxServiceContext context) async => ExpressService(vault: SecureExpressVault(), antiContent: WebViewAntiContent());
@@ -58,7 +64,7 @@ class ExpressService implements ToolboxService {
   // 拼多多账号本身与其服务器上的数据不动。
   @override
   Future<void> clearData() async {
-    await vault.deleteAll();
+    await clearSession();
     await clearExpressWebCookies();
   }
 }

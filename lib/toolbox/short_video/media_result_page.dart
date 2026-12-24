@@ -121,7 +121,7 @@ class _MediaResultPageState extends State<MediaResultPage> {
   Widget _controls(MediaResource media, String downloadLabel) => ListenableBuilder(
     listenable: _manager,
     builder: (context, _) {
-      final latest = _latestFor(media.id);
+      final latest = media.isHls ? null : _latestFor(media.id);
       final item = latest?.state == ToolboxDownloadState.cancelled
           ? null
           : latest;
@@ -139,7 +139,7 @@ class _MediaResultPageState extends State<MediaResultPage> {
             spacing: 8,
             runSpacing: 4,
             children: [
-              if (item == null || failed)
+              if (!media.isHls && (item == null || failed))
                 FilledButton.icon(
                   onPressed: _enqueuing ? null : () => _download([media]),
                   icon: CampusIcon(
@@ -147,7 +147,7 @@ class _MediaResultPageState extends State<MediaResultPage> {
                   ),
                   label: Text(failed ? '重新下载' : downloadLabel),
                 )
-              else
+              else if (item != null)
                 ...downloadActions(
                   item: item,
                   manager: _manager,
@@ -369,7 +369,7 @@ class _MediaResultPageState extends State<MediaResultPage> {
           icon: const CampusIcon(CampusIcons.back),
         ),
         actions: [
-          // 分享给好友：只发作品原链接与标题作者，好友打开时用自己同意的来源重新解析。
+          // 分享给好友：只发作品原链接与标题作者，好友打开时按自己的解析设置重新解析。
           // 不发媒体直链与封面：直链会过期，封面在对方设备上自动加载会把对方 IP 暴露给第三方图床。
           if (widget.runtime.shareVideo case final share?)
             Padding(

@@ -52,6 +52,19 @@ import 'package:superxd/toolbox/toolbox_models.dart';
 import 'manga_ui_support.dart';
 import 'text_fit_support.dart';
 
+class _ShelfPolicy extends NetworkPreference {
+  _ShelfPolicy() : super(memory: FileNetworkModeMemory.memory());
+  bool _allowAuto = true;
+
+  @override
+  bool allows(NetworkService service) => (_allowAuto || service != NetworkService.mangaAuto) && super.allows(service);
+
+  void revokeAuto() {
+    _allowAuto = false;
+    notifyListeners();
+  }
+}
+
 class _Publisher extends Fake implements ToolboxFilePublisher {}
 
 class _BrowseService extends MangaService {
@@ -2836,8 +2849,8 @@ void main() {
     expect(find.text('更新 2 本，跳过 4 本，失败 1 本'), findsOneWidget);
   });
 
-  testWidgets('书架下拉期间切换仅本机取消远端检查，再次下拉只重扫本地', (tester) async {
-    final network = NetworkPreference(memory: FileNetworkModeMemory.memory());
+  testWidgets('书架下拉切换仅本机仍在检查，撤销漫画自动联网后取消检查并只重扫本地', (tester) async {
+    final network = _ShelfPolicy();
     addTearDown(network.dispose);
     runtime = MangaTestRuntime(runtime.manga, network: network);
     await open(tester);
@@ -2846,6 +2859,9 @@ void main() {
     expect(workspace.checks, 1);
     expect(workspace.updateCancelled, isFalse);
     await network.setMode(NetworkMode.local);
+    await tester.pump();
+    expect(workspace.updateCancelled, isFalse);
+    network.revokeAuto();
     await tester.pumpAndSettle();
     expect(workspace.updateCancelled, isTrue);
     await pullLibrary(tester);

@@ -39,7 +39,7 @@ class ToolboxImageButton extends StatelessWidget {
 }
 
 // 百宝箱里的小网络图（学习通头像、课程封面）：经共用请求内核 CampusHttp 取字节（整次 timeout、响应上限 limit、开发者模式下的请求记录），
-// 逐跳只认公网 https、最多跳 5 次；按显示大小解码：铺满边长 side 个物理像素的方块（cover）时短边不小于 side，原图更小就按原图，不多占内存。
+// 逐跳检查公网地址、最多跳 5 次；按显示大小解码：铺满边长 side 个物理像素的方块（cover）时短边不小于 side，原图更小就按原图，不多占内存。
 // 以前直接用 Image.network：Flutter 自带的 HttpClient 没有超时与上限、不进请求记录，44dp 的头像也按原图解码（性能审查 P1-4、P2-8）。
 // 取失败的从图片缓存里拿掉，下次显示时重新取（同 NetworkImage），不自动重试。
 // [人工决策-2026-11-21 14:04:30] 共用连接与同时取的上限（11-21 Codex 总交接第 7.3 节，用户说按最佳实践做）：原来每张图各建一份 CampusHttp、
@@ -56,6 +56,7 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
     int? targetHeight,
     this.client,
     this.publicOnly = false,
+    this.allowHttp = false,
     this.canRequest,
   }) : assert(side != null || (targetWidth != null && targetHeight != null)),
        targetWidth = targetWidth ?? side ?? 0,
@@ -73,14 +74,17 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
   // 测试注入（每次取图一份、取完关掉）；为空用这个模块共用的那份（transportFor）。
   final http.Client Function()? client;
   final bool publicOnly;
+  // [人工决策-2026-12-24 17:20:00] 按需接收公网 HTTP 图片，含备选与跳转。放宽策略的结果与只用 HTTPS 的缓存隔离。
+  final bool allowHttp;
   // 图片键会进入 Flutter 缓存。回调须避免强持有页面，排队结束和跳转时重查授权。
   final bool Function()? canRequest;
 
   static const timeout = Duration(seconds: 15);
-  static const limit = 2 * 1024 * 1024;
+  // [人工决策-2026-12-24 17:20:00] 扩大单张和共享磁盘上限，仍在超过任一限额时回收到低水位。
+  static const limit = 10 * 1024 * 1024;
   static const concurrency = 6;
-  static const _diskMaxFiles = 240;
-  static const _diskMaxBytes = 24 * 1024 * 1024;
+  static const _diskMaxFiles = 1200;
+  static const _diskMaxBytes = 128 * 1024 * 1024;
   static final _inFlutterTest = Platform.environment.containsKey('FLUTTER_TEST');
   static final _shared = <(String, bool), CampusHttp>{};
   static final _pool = Pool(concurrency);
@@ -155,12 +159,12 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
     return _resolvedCacheRoot = Directory(path.join(temp.path, 'toolbox_images'));
   }
 
-  static Future<File?> _diskSlot(String module, String url) async {
+  Future<File?> _diskSlot() async {
     final root = await _resolveCacheRoot();
     if (root == null) return null;
     final dir = _moduleDirectory(root, module);
     final digest = sha256.convert(utf8.encode(url)).toString().substring(0, 32);
-    return File(path.join(dir.path, '$digest.img'));
+    return File(path.join(dir.path, allowHttp ? 'http-$digest.img' : '$digest.img'));
   }
 
   // 覆写也按新增估算，宁可提前复核。首次写入和每批写入后按磁盘实况校正。
@@ -258,6 +262,7 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
           targetWidth: key.targetWidth,
           targetHeight: key.targetHeight,
           publicOnly: key.publicOnly,
+          allowHttp: key.allowHttp,
           canRequest: key.canRequest,
           client: key.client,
         ), decode, epoch);
@@ -272,14 +277,14 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
   static Future<ui.Codec> _load(ToolboxRemoteImage key, ImageDecoderCallback decode, Object epoch) async {
     final injected = key.client;
     final transport = injected == null
-        ? transportFor(key.module, publicOnly: key.publicOnly)
+        ? transportFor(key.module, publicOnly: key.publicOnly || key.allowHttp)
         : CampusHttp(key.module, client: injected());
     try {
       Uint8List? cachedBytes;
       File? diskFile;
       if (injected == null || (_inFlutterTest && _resolvedCacheRoot != null)) {
         try {
-          diskFile = await _diskSlot(key.module, key.url);
+          diskFile = await key._diskSlot();
           if (diskFile != null && await diskFile.exists()) {
             final cached = await diskFile.readAsBytes();
             if (cached.isNotEmpty) cachedBytes = cached;
@@ -330,14 +335,14 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
 
   static Future<Uint8List> _fetch(CampusHttp client, ToolboxRemoteImage key) async {
     final watch = Stopwatch()..start();
-    var uri = toolboxPublicUrl(key.url, httpsOnly: true);
+    var uri = toolboxPublicUrl(key.url, httpsOnly: !key.allowHttp);
     for (var hop = 0; hop < 5; hop++) {
       key._checkAccess();
       final response = await client.send('GET', uri, timeout: timeout - watch.elapsed, limit: limit, followRedirects: false);
       if (response.isRedirect) {
         final location = response.headers['location'];
         if (location == null) throw const FormatException('缺少图片跳转地址');
-        uri = toolboxPublicUrl(uri.resolve(location).toString(), httpsOnly: true);
+        uri = toolboxPublicUrl(uri.resolve(location).toString(), httpsOnly: !key.allowHttp);
         continue;
       }
       if (response.statusCode != 200) throw FormatException('图片不可用：${response.statusCode}');
@@ -353,12 +358,13 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       other.fallbackUrl == fallbackUrl &&
       other.module == module &&
       other.publicOnly == publicOnly &&
+      other.allowHttp == allowHttp &&
       other.canRequest == canRequest &&
       other.targetWidth == targetWidth &&
       other.targetHeight == targetHeight;
 
   @override
-  int get hashCode => Object.hash(url, fallbackUrl, module, targetWidth, targetHeight, publicOnly, canRequest);
+  int get hashCode => Object.hash(url, fallbackUrl, module, targetWidth, targetHeight, publicOnly, allowHttp, canRequest);
 }
 
 // [人工决策-2026-11-21 14:04:30] 播放优先（11-21 Codex 总交接第 7.5 节，用户说按最佳实践做）：电影院播放页在打开视频、卡住缓冲时 hold，

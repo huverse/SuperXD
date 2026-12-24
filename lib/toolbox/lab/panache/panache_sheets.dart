@@ -49,60 +49,6 @@ Widget _sheetFrame(
   ),
 );
 
-// 首次使用「手写文档」前的单独授权说明：写明内容去向、服务端临时保留时间与本机可清除范围。
-Future<bool> showPanacheConsentSheet(
-  BuildContext context, {
-  required String serverLabel,
-}) async {
-  final agreed = await showCampusSheet<bool>(
-    context: context,
-    builder: (context) => _sheetFrame(
-      context,
-      title: '使用手写文档',
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // 长文案：首次使用外部自建手写服务前的知情同意说明，必须交代数据去向与清理方式。
-          Text(
-            '你输入的正文、导入的文档、纸张照片与自定义字体会发往当前配置的手写服务（$serverLabel）生成手写页。',
-            style: const TextStyle(fontSize: CampusFontSize.body),
-          ),
-          const SizedBox(height: CampusGap.small),
-          // 长文案：说明服务端临时产物保留期限与本机数据清理边界。
-          Text(
-            '服务端仅在渲染与下载期间临时保留结果，30 分钟后自动清理；草稿、预设与自定义令牌只存在本机，随时可在实验室左滑「清除数据」删除并撤回同意。',
-            style: TextStyle(
-              fontSize: CampusFontSize.secondary,
-              color: CampusPalette.of(context).onSurfaceVariant,
-            ),
-          ),
-          const SizedBox(height: CampusGap.large),
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton(
-                  onPressed: () => Navigator.pop(context, false),
-                  child: const Text('取消'),
-                ),
-              ),
-              const SizedBox(width: CampusGap.medium),
-              Expanded(
-                child: FilledButton(
-                  style: campusProminent,
-                  onPressed: () => Navigator.pop(context, true),
-                  child: const Text('同意并继续'),
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    ),
-  );
-  return agreed == true;
-}
-
 // 服务设置弹层：查看当前连接来源，覆盖填写自建 Panache 服务地址与访问令牌，验证可用后落盘至系统安全存储。
 Future<bool> showPanacheServerSheet(
   BuildContext context, {
@@ -129,21 +75,40 @@ class _PanacheServerSheet extends StatefulWidget {
 class _PanacheServerSheetState extends State<_PanacheServerSheet> {
   late final _url = TextEditingController(text: widget.initial?.url ?? '');
   late final _token = TextEditingController(text: widget.initial?.token ?? '');
+  late String? _prefillOrigin = widget.initial?.toEndpoint().originHeader;
   bool _obscure = true;
   bool _busy = false;
   String? _error;
   Completer<void>? _cancel;
 
+  void _cancelValidation() {
+    _cancel?.complete();
+    _cancel = null;
+  }
+
   @override
   void dispose() {
-    _cancel?.complete();
+    _cancelValidation();
     _url.dispose();
     _token.dispose();
     super.dispose();
   }
 
+  // 旧令牌只属于原服务。协议、主机或端口一变就清空预填值，不覆盖用户新输入的令牌。
+  void _checkPrefillOrigin() {
+    if (_prefillOrigin == null) return;
+    try {
+      if (parsePanacheOrigin(_url.text).origin == _prefillOrigin) return;
+    } on PanacheException {
+      // 编辑中暂时不是完整地址，也不能继续带着旧凭据。
+    }
+    _prefillOrigin = null;
+    _token.clear();
+  }
+
   Future<void> _save() async {
     if (_busy) return;
+    _checkPrefillOrigin();
     final cancel = Completer<void>();
     _cancel = cancel;
     setState(() {
@@ -151,13 +116,12 @@ class _PanacheServerSheetState extends State<_PanacheServerSheet> {
       _error = null;
     });
     try {
-      final health = await widget.service.saveCustomServer(_url.text, _token.text, cancel: cancel.future);
-      if (!mounted) return;
-      final suffix = health.version.isEmpty ? '' : '（v${health.version}）';
-      showCampusToast(context, '已连接自定义服务$suffix');
+      await widget.service.saveCustomServer(_url.text, _token.text, cancel: cancel.future);
+      if (!mounted || cancel.isCompleted) return;
+      showCampusToast(context, '已连接自定义服务');
       Navigator.pop(context, true);
     } on PanacheException catch (error) {
-      if (mounted) setState(() => _error = error.message);
+      if (mounted && !cancel.isCompleted) setState(() => _error = error.message);
     } finally {
       if (mounted) setState(() => _busy = false);
       if (identical(_cancel, cancel)) _cancel = null;
@@ -173,7 +137,14 @@ class _PanacheServerSheetState extends State<_PanacheServerSheet> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => PopScope<bool>(
+    onPopInvokedWithResult: (didPop, result) {
+      if (didPop && result != true) _cancelValidation();
+    },
+    child: _buildSettings(context),
+  );
+
+  Widget _buildSettings(BuildContext context) {
     final palette = CampusPalette.of(context);
     final hasCustom = widget.initial != null;
     final statusText = hasCustom
@@ -203,6 +174,7 @@ class _PanacheServerSheetState extends State<_PanacheServerSheet> {
               hintText: 'https://example.com:8443',
             ),
             onChanged: (_) {
+              _checkPrefillOrigin();
               if (_error != null) setState(() => _error = null);
             },
           ),
@@ -211,10 +183,11 @@ class _PanacheServerSheetState extends State<_PanacheServerSheet> {
             controller: _token,
             enabled: !_busy,
             obscureText: _obscure,
+            autocorrect: false,
+            enableSuggestions: false,
             style: const TextStyle(fontSize: CampusFontSize.body),
             decoration: InputDecoration(
               labelText: '访问令牌',
-              hintText: '至少 32 位令牌',
               suffixIcon: IconButton(
                 tooltip: _obscure ? '显示令牌' : '隐藏令牌',
                 onPressed: () => setState(() => _obscure = !_obscure),
@@ -222,6 +195,7 @@ class _PanacheServerSheetState extends State<_PanacheServerSheet> {
               ),
             ),
             onChanged: (_) {
+              _prefillOrigin = null;
               if (_error != null) setState(() => _error = null);
             },
           ),

@@ -240,19 +240,18 @@ void main() {
       expect(parsed, {'temp': null, 'expired': null, 'kept': 'ok'});
     });
 
-    test('短视频自动模式跳过未授权旁路源、不锁死前3个源，且不劈裂Emoji代理对', () async {
+    test('短视频自动模式跳过未启用来源、不锁死前3个源，且不劈裂Emoji代理对', () async {
       final p1 = _StubProvider('p1', supportsUrl: false);
       final p2 = _StubProvider('p2', supportsUrl: false);
       final p3 = _StubProvider('p3', supportsUrl: false);
       final p4 = _StubProvider('p4', supportsUrl: true);
-      final unconsented = _StubProvider('unconsented', supportsUrl: true);
-      final coordinator = ParseCoordinator([unconsented, p1, p2, p3, p4]);
+      final disabled = _StubProvider('disabled', supportsUrl: true);
+      final coordinator = ParseCoordinator([disabled, p1, p2, p3, p4]);
       final url = Uri.parse('https://v.douyin.com/abc/');
       final outcome = await coordinator.parse(
         url,
         selected: ParseCoordinator.automatic,
-        enabled: {'unconsented', 'p1', 'p2', 'p3', 'p4'},
-        consented: {'p1', 'p2', 'p3', 'p4'},
+        enabled: {'p1', 'p2', 'p3', 'p4'},
         cancellation: ToolboxCancellation(),
       );
       expect(outcome.result.providerId, 'p4');
@@ -414,7 +413,6 @@ class _StubProvider implements ParseProvider {
         name: id,
         host: '$id.example.com',
         version: '1',
-        consentVersion: '1',
       );
   @override
   final ParseSource source;

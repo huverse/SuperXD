@@ -18,6 +18,10 @@ abstract interface class ExpressVault {
   Future<Map<String, String>> ownerTails();
   Future<void> saveOwnerTails(Map<String, String> tails);
 
+  // 只存是否直接显示的偏好，退出时随会话清除。身份码本身始终不落盘。
+  Future<bool> showIdentity();
+  Future<void> saveShowIdentity(bool show);
+
   // 清除本工具的全部凭据（退出登录与清除数据时用）。
   Future<void> deleteAll();
 }
@@ -33,6 +37,7 @@ class SecureExpressVault implements ExpressVault {
   static const _sessionKey = 'session';
   static const _stationLinkedKey = 'station_linked';
   static const _ownerTailsKey = 'owner_tails';
+  static const _showIdentityKey = 'show_identity';
 
   // 会话按外部输入读：坏了当没登录（记日志），不让整个工具打不开。
   @override
@@ -74,6 +79,12 @@ class SecureExpressVault implements ExpressVault {
   @override
   Future<void> saveOwnerTails(Map<String, String> tails) => _storage.write(key: _ownerTailsKey, value: jsonEncode(tails));
 
+  @override
+  Future<bool> showIdentity() async => await _storage.read(key: _showIdentityKey) == 'true';
+
+  @override
+  Future<void> saveShowIdentity(bool show) => _storage.write(key: _showIdentityKey, value: '$show');
+
   // 只删 superxd_pdd 命名空间里的项（插件按命名空间隔离），不碰教务凭据、私信身份与学习通。
   @override
   Future<void> deleteAll() => _storage.deleteAll();
@@ -83,6 +94,7 @@ class MemoryExpressVault implements ExpressVault {
   PddSession? _session;
   bool _stationLinked = false;
   Map<String, String> _ownerTails = {};
+  bool _showIdentity = false;
 
   @override
   Future<PddSession?> load() async => _session;
@@ -103,9 +115,16 @@ class MemoryExpressVault implements ExpressVault {
   Future<void> saveOwnerTails(Map<String, String> tails) async => _ownerTails = {...tails};
 
   @override
+  Future<bool> showIdentity() async => _showIdentity;
+
+  @override
+  Future<void> saveShowIdentity(bool show) async => _showIdentity = show;
+
+  @override
   Future<void> deleteAll() async {
     _session = null;
     _stationLinked = false;
     _ownerTails = {};
+    _showIdentity = false;
   }
 }

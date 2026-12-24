@@ -28,8 +28,9 @@ const _code = 'synthetic-auth-code';
 
 class _Policy implements NetworkPolicy {
   NetworkMode mode = NetworkMode.online;
+  NetworkService? denied;
   @override
-  bool allows(NetworkService service) => networkModeAllows(mode, service);
+  bool allows(NetworkService service) => service != denied && networkModeAllows(mode, service);
 }
 
 http.Response _json(Object value) => http.Response.bytes(utf8.encode(jsonEncode(value)), 200);
@@ -372,14 +373,16 @@ void main() {
         expect(requests, isEmpty);
       });
 
-      test('仅本机不自动推送，远端无记录只读，等待手动推送', () async {
+      test('追踪被禁时不自动推送，仅本机仍核对远端，无记录等手动推送', () async {
         await bind(provider);
         await finishChapter();
         requests.clear();
-        policy.mode = NetworkMode.local;
+        policy.denied = NetworkService.mangaTracker;
         await workspace.flushTrackerIntents();
         expect(requests, isEmpty);
-        policy.mode = NetworkMode.online;
+        policy
+          ..denied = null
+          ..mode = NetworkMode.local;
         await workspace.flushTrackerIntents();
         expect(requests.map((r) => r.method), ['GET']);
         expect((await workspace.trackerEntries(mangaId)).single.syncState, MangaTrackerSyncState.failed);

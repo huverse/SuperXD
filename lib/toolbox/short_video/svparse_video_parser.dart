@@ -14,6 +14,7 @@ const svparseKey = String.fromEnvironment('SUPERXD_SVPARSE_KEY');
 // 「BugPK 新版」来源：BugPK 开放平台 api-new.ifphp.com 的短视频解析聚合（svparse，33 个以上平台），回同一种统一 JSON 格式（见 media_json.dart）。
 // [人工决策-2026-10-28 23:14:14] 用户选定接入：密钥构建时注入（安装包里能被拆出来，客户端内置密钥都这样）、作为新来源排在 BugPK 前面
 // （自动解析先试它）、第一次用单独同意（授权版本 svparse-video-1）、隐私政策写明新域名并加修订号。
+// [人工决策-2026-12-24 17:20:00] 无需逐来源授权，自动解析按 parse_coordinator.dart 并发尝试。
 class SvparseVideoParser implements ParseProvider {
   SvparseVideoParser({
     required this.key,
@@ -28,7 +29,6 @@ class SvparseVideoParser implements ParseProvider {
     name: 'BugPK 新版',
     host: 'api-new.ifphp.com',
     version: '1',
-    consentVersion: 'svparse-video-1',
   );
   @override
   bool supports(Uri uri) => const {'http', 'https'}.contains(uri.scheme);
@@ -41,15 +41,18 @@ class SvparseVideoParser implements ParseProvider {
       cancellation,
     );
     // 业务结果看 JSON 里的 code：HTTP 200 不代表解析成功，失败时 data 是空数组。
-    final code = body['code'].toString();
+    // 服务方可能在错误字段回显查询串。只把三位业务码写入日志和界面。
+    final rawCode = body['code'].toString();
+    final code = RegExp(r'^[0-9]{3}$').hasMatch(rawCode) ? rawCode : null;
     if (code == '200' && body['data'] is Map<String, dynamic>) {
       return normalizeMediaJson(body['data'] as Map<String, dynamic>, uri, source.id);
     }
-    campusLog('[Svparse] action=resolve errorType=BusinessCode code=$code');
+    campusLog('[Svparse] action=resolve errorType=BusinessCode code=${code ?? 'unknown'}');
     throw switch (code) {
-      '429' => const ParseFailure(ParseFailureCode.rateLimited, '解析服务限流，请稍后再试', retryAfter: Duration(seconds: 30)),
-      '401' => const ParseFailure(ParseFailureCode.provider, '解析来源暂不可用'),
-      _ => const ParseFailure(ParseFailureCode.provider, '该作品暂时无法解析，请检查链接或稍后重试'),
+      '429' => const ParseFailure(ParseFailureCode.rateLimited, '解析服务限流（429），请稍后再试', retryAfter: Duration(seconds: 30)),
+      '401' => const ParseFailure(ParseFailureCode.provider, '解析服务认证失败（401）'),
+      null => const ParseFailure(ParseFailureCode.provider, '解析服务返回了未知格式'),
+      _ => ParseFailure(ParseFailureCode.provider, '作品解析失败（来源代码 $code），请检查链接或稍后重试'),
     };
   }
 

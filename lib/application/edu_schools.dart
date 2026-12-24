@@ -10,7 +10,7 @@ import 'package:superxd/domain/edu_plugin.dart';
 
 typedef SchoolBindingCount = Future<int> Function(String schoolId);
 
-// [人工决策-2026-12-02 18:29:56] 自填学校仅保存在设备，地址不可修改；有账号使用时不删除。
+// [人工决策-2026-12-02 18:29:56] 自填学校仅保存在设备，有账号使用时不删除。改址见 updateCustomAddress。
 class EduSchools extends ChangeNotifier {
   EduSchools({
     required this.memory,
@@ -175,8 +175,8 @@ class EduSchools extends ChangeNotifier {
     for (final school in builtins) {
       add(school, SchoolSource.builtin);
     }
+    // [人工决策-2026-12-24 17:20:00] 关闭开发者模式仍可选择本机插件提供的学校。
     for (final plugin in plugins?.installed ?? const <InstalledEduPlugin>[]) {
-      if (plugin.unreviewed && !plugins!.enabled) continue;
       for (final school in plugin.package.manifest.schools) {
         add(
           school,
@@ -296,7 +296,12 @@ class EduSchools extends ChangeNotifier {
     );
   }
 
-  SchoolCheckResult check(String adapterId, String name, String address) {
+  SchoolCheckResult check(
+    String adapterId,
+    String name,
+    String address, {
+    String? editingId,
+  }) {
     final checked = checkCustomSchool(
       adapterId,
       name,
@@ -307,6 +312,7 @@ class EduSchools extends ChangeNotifier {
     if (profile != null &&
         [...profiles, ..._state.custom].any(
           (school) =>
+              school.id != editingId &&
               school.adapterId == adapterId &&
               normalizeEduOrigin(school.origin) == profile.origin,
         )) {
@@ -338,6 +344,40 @@ class EduSchools extends ChangeNotifier {
     return SchoolAddResult(entry: byId(profile.id));
   });
 
+  // [人工决策-2026-12-24 17:20:00] 允许在用的自填学校改址。新来源重新登录，
+  // 按规范化地址生成新学校 ID，旧账号库、凭据和绑定均留在旧来源。
+  Future<SchoolAddResult> updateCustomAddress(
+    String id,
+    String address,
+  ) => _lock.synchronized(() async {
+    if (!_loaded) return const SchoolAddResult(error: '学校列表尚未加载');
+    final entry = byId(id);
+    if (entry == null) return const SchoolAddResult(error: '找不到这所学校');
+    if (!entry.isCustom) return const SchoolAddResult(error: '只能修改自己添加的学校');
+    final checked = check(
+      entry.profile.adapterId,
+      entry.profile.name,
+      address,
+      editingId: id,
+    );
+    final profile = checked.normalized;
+    if (profile == null) return SchoolAddResult(errors: checked.errors);
+    if (profile.id == id) return SchoolAddResult(entry: entry);
+    if (!await _save(
+      EduSchoolMemoryState(
+        custom: List.unmodifiable(
+          _state.custom.map((school) => school.id == id ? profile : school),
+        ),
+        lastSelectedSchoolId: _state.lastSelectedSchoolId == id
+            ? profile.id
+            : _state.lastSelectedSchoolId,
+      ),
+    )) {
+      return const SchoolAddResult(error: '学校配置未能保存，请重试');
+    }
+    return SchoolAddResult(entry: byId(profile.id));
+  });
+
   // [人工决策-2026-12-02 21:56:38] P2审查R2：删除与绑定互斥；先删除的登录不落库，先绑定的学校不能删。
   // 组合根给删除和账号激活同一把锁；后台与前台另由HeadlessClaim保证只有一份引擎持有账号库。
   Future<T> withSchoolBinding<T>(
@@ -351,7 +391,7 @@ class EduSchools extends ChangeNotifier {
         current.adapterId != school.adapterId ||
         normalizeEduOrigin(current.origin) !=
             normalizeEduOrigin(school.origin)) {
-      throw const EduAdapterException(EduFailure.unavailable, '这所学校已被删除，请重新选择');
+      throw const EduAdapterException(EduFailure.unavailable, '学校已变更或不可用，请重新选择');
     }
     final distribution = plugins?.distribution;
     if (school.id.startsWith('catalog:') && distribution != null) {

@@ -18,10 +18,10 @@ import 'package:superxd/local/cinema_mode_store.dart';
 final _date = DateTime.utc(2026, 12, 23);
 
 class _Network implements NetworkPolicy {
-  NetworkMode mode = NetworkMode.local;
+  final denied = <NetworkService>{};
 
   @override
-  bool allows(NetworkService service) => networkModeAllows(mode, service);
+  bool allows(NetworkService service) => !denied.contains(service) && networkModeAllows(NetworkMode.local, service);
 }
 
 AnimeWatchProgress _progress(String episode, int seconds, {String subject = 'a', bool completed = false}) =>
@@ -115,15 +115,21 @@ void animeStorageTests() {
           workspace.allowsRequest(service, Uri.parse(url), userInitiated: user);
       for (final service in [NetworkService.animeBrowse, NetworkService.animeDownload, NetworkService.animeDanmaku]) {
         expect(allowed(service), isTrue);
+        expect(allowed(service, user: false), isTrue);
+        network.denied.add(NetworkService.animeAuto);
         expect(allowed(service, user: false), isFalse);
+        expect(allowed(service), isTrue);
+        network.denied.clear();
         expect(allowed(service, url: 'http://example.org/'), isFalse);
         expect(allowed(service, url: 'https://192.168.0.1/'), isFalse);
         expect(allowed(service, url: 'https://[::1]/'), isFalse);
       }
       expect(allowed(NetworkService.cinema), isFalse);
+      network.denied.add(NetworkService.animeTracker);
       expect(allowed(NetworkService.animeTracker), isFalse);
-      network.mode = NetworkMode.online;
+      network.denied.clear();
       expect(allowed(NetworkService.animeTracker), isTrue);
+      expect(allowed(NetworkService.animeWebResolve), isTrue);
       expect(allowed(NetworkService.animeWebResolve, user: false), isFalse);
       expect(allowed(NetworkService.cinema), isFalse);
     });

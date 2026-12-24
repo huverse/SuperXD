@@ -241,7 +241,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('关于页连点版本号 7 次开启开发者模式：第 4 次起提示还差几次，说明会记什么、确认了才开，开了多出开发者选项', (tester) async {
+  testWidgets('关于页连点版本号第 4 次起提示剩余次数，第 7 次直接开启开发者模式并显示开发者选项', (tester) async {
     final developer = DeveloperSettings.memory();
     await pumpAbout(tester, developer);
     expect(find.text('开发者选项'), findsNothing);
@@ -254,24 +254,14 @@ void main() {
     await tester.tap(version);
     await tester.pump();
     expect(find.text('再点 3 次进入开发者模式'), findsOneWidget);
-    for (var tap = 5; tap <= 7; tap++) {
+    for (var tap = 5; tap <= 6; tap++) {
       await tester.tap(version);
       await tester.pump();
     }
-    await tester.pumpAndSettle();
-    expect(find.text('开启开发者模式'), findsOneWidget);
-    expect(find.textContaining('最多 7 天、20MB，不自动上传'), findsOneWidget);
-    await tester.tap(find.text('取消'));
-    await tester.pumpAndSettle();
     expect(developer.enabled, isFalse);
-
-    for (var tap = 1; tap <= 7; tap++) {
-      await tester.tap(version);
-      await tester.pump();
-    }
+    await tester.tap(version);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('开启'));
-    await tester.pumpAndSettle();
+    expect(find.text('开启开发者模式'), findsNothing);
     expect(developer.enabled, isTrue);
     expect(find.text('已开启开发者模式'), findsOneWidget);
     await tester.scrollUntilVisible(find.text('开发者选项'), 100);
@@ -314,6 +304,7 @@ void main() {
     await tester.tap(find.text('开发者模式'));
     await tester.pumpAndSettle();
     expect(find.text('关闭开发者模式'), findsOneWidget);
+    expect(find.text('删除开发者模式日志，错误记录保留'), findsOneWidget);
     await tester.tap(find.text('关闭'));
     await tester.pump();
     await settle(tester, () => find.byType(DeveloperPage).evaluate().isEmpty);

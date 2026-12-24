@@ -94,14 +94,8 @@ android {
     }
 }
 
-// 明文 HTTP 只对教务、中转与本机代理的回环地址放行（安卓网络安全配置，取代清单里全局的 usesCleartextTraffic），其余一律 HTTPS，以后接入的第三方误写成 http 会被系统拦下。
-// 只管安卓原生的网络栈（应用更新的安装包下载、网页视图等）；Dart 的请求不看这份配置。清单引用 @xml/network_security_config，由下面的任务按构建生成。
-// 教务地址同 lib/edu/builtin_schools.dart 的 builtinKingoSchool.origin（test/legal_page_test.dart 核对两边一致）。中转地址来自构建参数 --dart-define=SUPERXD_RELAY
-// （Flutter 经 -Pdart-defines 交给 Gradle，每项是「名=值」的 base64，逗号分隔），是 http 时放行它的主机，是 https 或没给就不放；写坏了构建失败。
-// 另放行回环地址：电影院的本机代理只监听 127.0.0.1（路径带随机口令），系统播放器 ExoPlayer 走安卓原生网络栈、经它取播放清单与密钥
-// （人工决策见 lib/toolbox/cinema/cinema_engine.dart 文件头；mpv 用自己的网络栈，不受这份配置管）。
-val superxdEduHost = "42.247.18.146"
-val superxdLoopbackHost = "127.0.0.1"
+// [人工决策-2026-12-24 17:20:00] 媒体分片与自托管地址在运行时确定，原生网络栈允许 HTTP。
+// 各模块仍按用途校验目标地址，正式包继续限制 SUPERXD_RELAY。
 val superxdRelayHost: String? = run {
     val relay = project.findProperty("dart-defines")?.toString().orEmpty().split(',').filter { it.isNotEmpty() }
         .map { String(Base64.getDecoder().decode(it), Charsets.UTF_8) }
@@ -115,23 +109,17 @@ val superxdRelayHost: String? = run {
 }
 
 abstract class NetworkSecurityConfigTask : DefaultTask() {
-    @get:Input abstract val cleartextHosts: ListProperty<String>
     @get:OutputDirectory abstract val outputDirectory: DirectoryProperty
 
     @TaskAction
     fun write() {
         val file = outputDirectory.get().file("xml/network_security_config.xml").asFile
         file.parentFile.mkdirs()
-        val domains = cleartextHosts.get().joinToString("\n") { "        <domain includeSubdomains=\"false\">$it</domain>" }
         file.writeText(
             """
             |<?xml version="1.0" encoding="utf-8"?>
-            |<!-- 构建时由 android/app/build.gradle.kts 生成：明文 HTTP 只对教务、中转与本机代理的回环地址放行，其余一律 HTTPS。 -->
             |<network-security-config>
-            |    <base-config cleartextTrafficPermitted="false" />
-            |    <domain-config cleartextTrafficPermitted="true">
-            |$domains
-            |    </domain-config>
+            |    <base-config cleartextTrafficPermitted="true" />
             |</network-security-config>
             |""".trimMargin(),
         )
@@ -142,12 +130,10 @@ androidComponents {
     onVariants { variant ->
         if (variant.buildType == "release") {
             check(superxdRelayHost == null || superxdRelayHost in setOf("127.0.0.1", "localhost", "10.0.2.2")) {
-                "Release builds must use HTTPS for SUPERXD_RELAY so public server IPs are never baked into network_security_config.xml"
+                "Release builds must use HTTPS for non-local SUPERXD_RELAY"
             }
         }
-        val task = tasks.register<NetworkSecurityConfigTask>("superxdNetworkSecurityConfig${variant.name.replaceFirstChar { it.uppercase() }}") {
-            cleartextHosts.set(listOfNotNull(superxdEduHost, superxdRelayHost, superxdLoopbackHost).distinct())
-        }
+        val task = tasks.register<NetworkSecurityConfigTask>("superxdNetworkSecurityConfig${variant.name.replaceFirstChar { it.uppercase() }}")
         variant.sources.res?.addGeneratedSourceDirectory(task, NetworkSecurityConfigTask::outputDirectory)
     }
 }

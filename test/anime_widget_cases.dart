@@ -237,12 +237,8 @@ void animeWidgetTests() {
         await tester.see(find.text('合成片名'));
         await tester.tapWhenReady(find.text('搜索'));
         await tester.pumpAndSettle();
-        if (consented) {
-          expect(service.searches, ['合成片名']);
-        } else {
-          expect(find.text('同意并搜索'), findsOneWidget);
-          await tester.tapWhenReady(find.text('取消'));
-        }
+        expect(find.text('同意并搜索'), findsNothing);
+        expect(service.searches, ['合成片名']);
       });
     });
   }

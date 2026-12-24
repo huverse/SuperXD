@@ -1,21 +1,29 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as path;
 import 'package:pretty_qr_code/pretty_qr_code.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:superxd/app_services.dart';
+import 'package:superxd/app_session.dart';
+import 'package:superxd/app_shell.dart';
 import 'package:superxd/domain/campus_gateway.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/local/display_settings.dart';
+import 'package:superxd/local/legal_notice_memory.dart';
 import 'package:superxd/page/conversation_page.dart';
 import 'package:superxd/page/share_card_view.dart';
 import 'package:superxd/page/friend_add_page.dart';
 import 'package:superxd/page/friend_schedule_page.dart';
+import 'package:superxd/page/legal_page.dart';
 import 'package:superxd/page/message_page.dart';
 import 'package:superxd/page/share_target_sheet.dart';
 import 'package:superxd/page/shell_page.dart';
@@ -30,9 +38,11 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_refresh.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/native_glass.dart';
 
 import 'fake_relay.dart';
 import 'fixture_campus_gateway.dart';
+import 'page_fixture_support.dart';
 import 'text_fit_support.dart';
 import 'share_card_test.dart' show sampleSchedule;
 
@@ -368,6 +378,86 @@ void main() {
     expect(relay.mailbox.single.recipient, alice.deviceId);
   });
 
+  testWidgets('鸿蒙系统分享直接准备好友密文，碰一碰不可用时交给系统面板，收件验签去重', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    const share = MethodChannel('superxd/share_kit');
+    const requests = MethodChannel('superxd/ohos_requests');
+    const drops = MethodChannel('superxd/ohos_drop');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    debugCampusOsOverride = CampusOs.ohos;
+    debugCampusOhosOverride = true;
+    messenger.setMockMethodCallHandler(share, (call) async {
+      calls.add(call);
+      return call.method == 'share';
+    });
+    for (final channel in [requests, drops]) {
+      messenger.setMockMethodCallHandler(channel, (_) async => null);
+    }
+    addTearDown(() {
+      debugCampusOsOverride = null;
+      debugCampusOhosOverride = null;
+      for (final channel in [share, requests, drops]) {
+        messenger.setMockMethodCallHandler(channel, null);
+      }
+    });
+    final relay = FakeRelay();
+    final (alice, bob) = (await tester.runAsync(() => friends(relay)))!;
+    await tester.pumpWidget(app(Scaffold(body: Builder(builder: (context) => Center(child: TextButton(onPressed: () => showShareSheet(context, social: bob, card: sampleSchedule()), child: const Text('打开分享')))))));
+    await tester.tap(find.text('打开分享'));
+    await advance(tester, 6);
+    await tester.tap(find.text('小红'));
+    await advance(tester, 2);
+    await tester.tap(find.text('系统分享加密卡片'));
+    await advance(tester, 2);
+    expect(find.text('准备分享'), findsNothing);
+    await advanceUntil(tester, () => calls.any((call) => call.method == 'share'));
+    final text = calls.singleWhere((call) => call.method == 'share').arguments['content'] as String;
+    expect(text, startsWith(SocialService.systemCardPrefix));
+    expect(text, isNot(contains('2026-2027学年第一学期')));
+    expect(calls.singleWhere((call) => call.method == 'setKnockPayload').arguments['content'], text);
+    expect(relay.mailbox, isEmpty);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+    debugCampusOhosOverride = null;
+    final fixtures = pageFixtures();
+    final session = AppSession(FixtureAccounts(FixtureCampusGateway(readText: (name) async => fixtures[name]!), signedIn: true));
+    await session.restore();
+    final legal = LegalNoticeMemory.memory(agreedRevision: legalRevision - 1, seenRevision: legalRevision - 1);
+    await tester.pumpWidget(SuperXdApp(session: session, backgroundPhase: .18, services: AppServices(legal: legal, social: alice)));
+    await tester.pumpAndSettle();
+    expect(alice.unread, 0);
+    for (var i = 0; i < 2; i++) {
+      final call = MethodCall('receive', {'value': text, 'expires': DateTime.now().millisecondsSinceEpoch + 30000});
+      var replied = false;
+      unawaited(messenger.handlePlatformMessage(requests.name, requests.codec.encodeMethodCall(call), (data) {
+        expect(requests.codec.decodeEnvelope(data!), isNull);
+        replied = true;
+      }));
+      await advanceUntil(tester, () => replied);
+      expect(find.textContaining('接收「'), findsNothing);
+      expect(alice.unread, 1);
+    }
+    final messages = (await tester.runAsync(() => alice.conversation(bob.deviceId!)))!;
+    expect(messages.where((message) => message.card is ScheduleShare), hasLength(1));
+    expect(relay.mailbox, isEmpty);
+    final sender = (await tester.runAsync(() => device(relay, '同学甲')))!;
+    final invitation = (await tester.runAsync(sender.createInvite))!;
+    final request = MethodCall('receive', {'value': invitation.encode(), 'expires': DateTime.now().millisecondsSinceEpoch + 30000});
+    await messenger.handlePlatformMessage(requests.name, requests.codec.encodeMethodCall(request), null);
+    await advance(tester, 4);
+    expect(find.text('私信好友邀请「同学甲」'), findsOneWidget);
+    expect(find.text('添加私信好友？'), findsNothing);
+    expect(alice.friends, hasLength(1));
+    await tester.tap(find.text('添加'));
+    await advanceUntil(tester, () => alice.friends.length == 2);
+    expect(alice.friends.any((friend) => friend.deviceId == sender.deviceId), isTrue);
+    await tester.pumpWidget(const SizedBox());
+    session.dispose();
+    legal.dispose();
+  });
+
   testWidgets('分享弹层：未开启私信或没有好友时只提示，不弹列表', (tester) async {
     final relay = FakeRelay();
     final lonely = (await tester.runAsync(() => device(relay, '独行')))!;
@@ -377,7 +467,7 @@ void main() {
     expect(find.textContaining('还没有好友'), findsOneWidget);
   });
 
-  // 11-17 设计审查：私信没就绪时弹确认框，按钮直达能处理的那一页（应用账号页或消息页），不再只写去哪找。
+  // 私信没就绪也留在分享弹层，能去处理时按钮直达应用账号页或消息页。
   testWidgets('分享弹层：没登录应用账号、仅本机、没开启私信、没有好友时给直达按钮；去不了的只提示', (tester) async {
     final relay = FakeRelay();
     final opened = <String>[];
@@ -407,9 +497,10 @@ void main() {
       await tester.tap(find.text(action));
       await advance(tester, 4);
       expect(opened.removeLast(), target, reason: title);
-      // 取消就不去。
+      // 关闭弹层不跳转。
       await open(social);
-      await tester.tap(find.text('取消'));
+      expect(find.text('取消'), findsNothing);
+      await tester.tap(find.byTooltip('关闭'));
       await advance(tester, 4);
       expect(opened, isEmpty, reason: title);
     }
@@ -417,7 +508,8 @@ void main() {
     await open((await tester.runAsync(() => device(relay)))!, guided: false);
     expect(find.text('还没开启私信'), findsOneWidget);
     expect(find.text('去开启'), findsNothing);
-    expect(find.text('知道了'), findsOneWidget);
+    expect(find.text('知道了'), findsNothing);
+    expect(find.byTooltip('关闭'), findsOneWidget);
   });
 
   testWidgets('好友课表：默认共同空闲，按周列出双方都没课的时段', (tester) async {

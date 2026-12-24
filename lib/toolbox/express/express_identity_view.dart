@@ -10,6 +10,7 @@ import 'package:pretty_qr_code/pretty_qr_code.dart';
 import 'package:screen_brightness/screen_brightness.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_motion.dart';
@@ -69,6 +70,20 @@ class _ExpressIdentityViewState extends State<ExpressIdentityView> {
   Timer? _ticker;
   final _plate = GlobalKey();
   _IdentityZoomRoute? _zoom;
+  bool _savingVisibility = false;
+
+  Future<void> _setVisible(bool show) async {
+    if (_savingVisibility) return;
+    setState(() => _savingVisibility = true);
+    try {
+      await widget.controller.setShowIdentity(show);
+    } catch (error, stack) {
+      campusLog('[Express] action=save_show_identity errorType=${error.runtimeType}\n$stack');
+      if (mounted) showCampusToast(context, '身份码显示设置保存失败');
+    } finally {
+      if (mounted) setState(() => _savingVisibility = false);
+    }
+  }
 
   @override
   void initState() {
@@ -166,6 +181,7 @@ class _ExpressIdentityViewState extends State<ExpressIdentityView> {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final code = _result.identificationCode;
+    final show = widget.controller.showIdentity;
     final mobileDesc = _result.mobileInfo?.desc ?? '';
     final textTheme = Theme.of(context).textTheme;
     return Column(
@@ -178,11 +194,9 @@ class _ExpressIdentityViewState extends State<ExpressIdentityView> {
           onSelected: (value) => setState(() => _style = value),
         ),
         const SizedBox(height: 16),
-        // [人工决策-2026-10-26 18:57:10] 身份码默认盖遮罩（用户选定，同微信付款码的数字平时打码）：卡片里只画一块与码牌同大的色调盖板、写「点击展开」，
-        // 码与码值都不在卡片里露出；点一下直接全屏出示（见 _zoomIn），缩回后仍盖着。快捷入口照旧直接全屏（见 express_page.dart 的 _openIdentity）。
-        // 未选「只揭开遮罩、码留在卡片里」「模糊的码」「快捷入口也先盖遮罩」。码牌照原尺寸排在盖板下面但不画，只给全屏的飞出与缩回定位。
-        // [人工决策-2026-10-27 16:11:04] 遮罩改成朦胧的（用户要求「优化为朦胧状态，而非实心态，去掉眼睛图标」，取代上一条的色调实心盖板）：
-        // 码牌照原尺寸画在卡片里但糊到认不出（_maskBlur），上面一层薄雾写「点击展开」，不再有眼睛图标；码值仍不在卡片里，点一下全屏出示与快捷入口照旧。
+        // [人工决策-2026-10-26 18:57:10] 默认遮挡，点一下全屏，码值只在全屏显示。
+        // [人工决策-2026-10-27 16:11:04] 遮罩采用朦胧效果，去掉眼睛图标。
+        // [人工决策-2026-12-24 17:20:00] 可记住直接显示身份码，条码与二维码共用设置，仍可点击放大。
         Center(
           child: LayoutBuilder(builder: (context, constraints) {
             final size = _style == _IdentityStyle.qr ? const Size.square(220) : Size(math.min(260, constraints.maxWidth - 2 * _inlinePadding), 120);
@@ -192,17 +206,17 @@ class _ExpressIdentityViewState extends State<ExpressIdentityView> {
               onTap: _zoomIn,
               excludeSemantics: true,
               child: Stack(children: [
-                // 码牌照原尺寸画、糊到认不出；全屏的飞出与缩回也按它定位。
                 RepaintBoundary(
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(_inlineRadius),
                     child: ImageFiltered(
+                      enabled: !show,
                       imageFilter: ui.ImageFilter.blur(sigmaX: _maskBlur, sigmaY: _maskBlur, tileMode: TileMode.clamp),
                       child: _CodePlate(key: _plate, code: code, style: _style, size: size, padding: _inlinePadding, radius: _inlineRadius),
                     ),
                   ),
                 ),
-                Positioned.fill(child: _IdentityMask(onTap: _zoomIn)),
+                Positioned.fill(child: show ? GestureDetector(behavior: HitTestBehavior.opaque, onTap: _zoomIn) : _IdentityMask(onTap: _zoomIn)),
               ]),
             );
           }),
@@ -226,11 +240,13 @@ class _ExpressIdentityViewState extends State<ExpressIdentityView> {
           },
         ),
         const SizedBox(height: 4),
-        Center(
-          child: Text(
-            '请勿分享身份码',
-            style: textTheme.bodyMedium?.copyWith(color: palette.onSurfaceVariant),
-          ),
+        CampusSwitchTile(
+          contentPadding: EdgeInsets.zero,
+          leading: _savingVisibility ? const CampusLoader(size: 24) : const CampusIcon(CampusIcons.qrCode),
+          title: const Text('直接显示身份码'),
+          subtitle: Text('请勿分享身份码', style: textTheme.bodyMedium?.copyWith(color: palette.onSurfaceVariant)),
+          value: show,
+          onChanged: _setVisible,
         ),
         if (widget.onPin != null) ...[
           const SizedBox(height: 8),

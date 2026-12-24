@@ -7,11 +7,11 @@ import 'package:superxd/toolbox/life/zhuli/zhuli_client.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_models.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_service.dart';
 
-// 开水前的检查结果（资料 4.2 的清单，顺序同原 App）：blocked 不为空不能开；confirm 不为空要用户再点一次（供水时段外、余额低于门槛但允许继续）；
+// 开水前的检查结果（资料 4.2 的清单，顺序同原 App）：blocked 不为空不能开；notice 不为空在按钮上方提示（供水时段外、余额低于门槛但允许继续）；
 // running 是自己在这台设备上正在用水的单（接回去，不再下单）。
 // device 已按学校设定定好默认走哪一路（via）；channels 是能选的几路（两用设备是云端的通道与蓝牙 4，其余只有一路）。
 class ZhuliBathPlan {
-  const ZhuliBathPlan({required this.device, required this.channels, required this.profile, required this.coupons, this.rule, this.blocked, this.confirm, this.running});
+  const ZhuliBathPlan({required this.device, required this.channels, required this.profile, required this.coupons, this.rule, this.blocked, this.notice, this.running});
   final ZhuliDevice device;
   final List<int> channels;
   final ZhuliProfile profile;
@@ -19,7 +19,7 @@ class ZhuliBathPlan {
   final ({int balance, int count}) coupons;
   final ZhuliChargeRule? rule;
   final String? blocked;
-  final String? confirm;
+  final String? notice;
   final ZhuliLastRecord? running;
 }
 
@@ -60,7 +60,7 @@ class ZhuliBath {
     final device = found.using(found.channelWith(config.networkSelection));
     final channels = found.dual && !found.forceBluetooth ? [found.cloudChannel(config.networkSelection), 4] : [device.channel];
     final rule = profile.ruleFor(device);
-    ZhuliBathPlan plan({String? blocked, String? confirm, ZhuliLastRecord? running}) => ZhuliBathPlan(device: device, channels: channels, profile: profile, coupons: coupons, rule: rule, blocked: blocked, confirm: confirm, running: running);
+    ZhuliBathPlan plan({String? blocked, String? notice, ZhuliLastRecord? running}) => ZhuliBathPlan(device: device, channels: channels, profile: profile, coupons: coupons, rule: rule, blocked: blocked, notice: notice, running: running);
     if (last != null && last.running && last.deviceId == device.id) return plan(running: last);
     if (!config.bath) return plan(blocked: '这个学校没开洗浴');
     if (!device.bath) return plan(blocked: '这台不是洗浴设备，暂不支持');
@@ -69,19 +69,17 @@ class ZhuliBath {
     if (!device.idle) return plan(blocked: '设备正在被使用，换一台试试');
     if (rule == null) return plan(blocked: '这台设备没设定计费规则，请联系管理员');
     if (pending > 0) return plan(blocked: '你有 $pending 笔待支付的订单，先在住理生活 App 里付清');
-    if (config.minimumBalance > 0 && profile.balance < config.minimumBalance) {
-      if (!config.continueBelowMinimum) return plan(blocked: '余额不足 ¥${lifeYuan(config.minimumBalance)}，先充值');
-      return plan(confirm: '余额可能不够这次用水，仍要开吗？');
-    }
-    if (!zhuliInSupply(device.supply, _clock())) {
-      if (config.forceSupplyTime) return plan(blocked: '现在不在供水时段');
-      return plan(confirm: '现在不在供水时段，可能没有热水，仍要开吗？');
-    }
-    return plan();
+    // [人工决策-2026-12-24 17:20:00] 非强制的余额与供水提醒改为原地显示，仍逐项检查学校设定的限制。
+    final lowBalance = config.minimumBalance > 0 && profile.balance < config.minimumBalance;
+    if (lowBalance && !config.continueBelowMinimum) return plan(blocked: '余额不足 ¥${lifeYuan(config.minimumBalance)}，先充值');
+    final outsideSupply = !zhuliInSupply(device.supply, _clock());
+    if (outsideSupply && config.forceSupplyTime) return plan(blocked: '现在不在供水时段');
+    final notices = [if (lowBalance) '余额可能不够这次用水', if (outsideSupply) '现在不在供水时段，可能没有热水'];
+    return plan(notice: notices.isEmpty ? null : notices.join('。'));
   });
 
-  // 预先连上蓝牙设备（洗浴页打开时、点关水弹确认时就连，点下去只剩命令帧的来回；11-23 真机开水 5.1 秒里扫描连接发现服务占 2.4 秒）。
-  // 连好的交给 start 或 end；用不上由调用方 disconnect。ask 为假时不弹权限框（页面打开时预先连）。
+  // 预先连上蓝牙设备（洗浴页打开时就连，点下去只剩命令帧的来回；11-23 真机开水 5.1 秒里扫描连接发现服务占 2.4 秒）。
+  // 连好的交给 start；用不上由调用方 disconnect。ask 为假时不弹权限框（页面打开时预先连）。
   Future<ZhuliBleLink> link(ZhuliDevice device, {bool ask = true}) => linkTarget(bleName: device.bleName, bleMac: device.bleMac, ask: ask);
 
   Future<ZhuliBleLink> linkTarget({required String bleName, required String bleMac, bool ask = true}) async {
@@ -121,15 +119,15 @@ class ZhuliBath {
     });
   }
 
-  // 关水，返回结算后的订单（等到 finished，最多约 15 秒；还没结算完返回当时的样子）。warm 是预先连的（见 link）。
-  Future<ZhuliBill> end(ZhuliDevice device, String orderId, {Future<ZhuliBleLink>? warm}) async {
+  // 关水，返回结算后的订单（等到 finished，最多约 15 秒；还没结算完返回当时的样子）。
+  Future<ZhuliBill> end(ZhuliDevice device, String orderId) async {
     campusLog('[Zhuli] action=bath_end channel=${device.channel}');
     if (!device.bluetooth) {
       await _run((session) => _client.endCloud(session, orderId: orderId, deviceId: device.id));
       return _settled(orderId);
     }
     final watch = Stopwatch()..start();
-    await _withLink(device, warm: warm, watch: watch, (link, handshake) async {
+    await _withLink(device, watch: watch, (link, handshake) async {
       // 握手时补传了历史单：在设备上已经关了水的，这一单已结算，不用再写结束帧。查这一单与取结束帧一起发（结束帧只是取来，结算了就不写）。
       final (bill, frame) = await (_run((session) => _client.bill(session, orderId)), _run((session) => _client.bleEndFrame(session, device.id, handshake.isn))).wait;
       if (bill.status == 'finished') return;

@@ -3,8 +3,13 @@ import 'dart:io';
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 
-// anyPort：不限端口（电影院的媒体地址：片源的 CDN 常用非标准端口），本机与内网照样拒绝。
-Uri toolboxPublicUrl(String value, {bool httpsOnly = false, bool anyPort = false}) {
+// [人工决策-2026-12-24 17:20:00] 公网媒体和作品链接允许 HTTP 与非标准端口。
+// 仍拒绝凭据、本机和内网。要求 HTTPS 或标准端口的调用方可单独收紧。
+Uri toolboxPublicUrl(
+  String value, {
+  bool httpsOnly = false,
+  bool anyPort = true,
+}) {
   if (value.length > 8192) throw const ToolboxException('链接过长');
   final uri = Uri.tryParse(value.trim());
   if (uri == null ||
@@ -14,7 +19,7 @@ Uri toolboxPublicUrl(String value, {bool httpsOnly = false, bool anyPort = false
       !(httpsOnly
           ? uri.scheme == 'https'
           : const {'http', 'https'}.contains(uri.scheme)) ||
-      (!anyPort && uri.hasPort && uri.port != (uri.scheme == 'https' ? 443 : 80))) {
+      (uri.hasPort && (!anyPort || !_validPort(uri)))) {
     throw const ToolboxException('请使用公开的网页链接');
   }
   final host = uri.host.toLowerCase().replaceAll(RegExp(r'\.$'), '');
@@ -28,6 +33,16 @@ Uri toolboxPublicUrl(String value, {bool httpsOnly = false, bool anyPort = false
     throw const ToolboxException('不支持本机或内网地址');
   }
   return uri.removeFragment();
+}
+
+bool _validPort(Uri uri) {
+  try {
+    final port = uri.port;
+    return port > 0 && port <= 65535;
+  } on FormatException {
+    // Uri.tryParse 可能把超长数字端口留到读取时才解析。
+    return false;
+  }
 }
 
 Uri shortVideoInput(String value) {

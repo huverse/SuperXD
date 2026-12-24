@@ -13,6 +13,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/life_money.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_client.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_models.dart';
@@ -82,6 +83,7 @@ class _ZhuliCouponsPageState extends State<ZhuliCouponsPage> {
   @override
   Widget build(BuildContext context) {
     final list = _lists[_tab]!;
+    void loadPage() => unawaited(list.error == null ? _load(_tab) : LifeHttpBrake.manualRetry(() => _load(_tab)));
     return Scaffold(
       appBar: AppBar(
         leading: IconButton(tooltip: '返回', onPressed: () => Navigator.pop(context), icon: const CampusIcon(CampusIcons.back)),
@@ -105,7 +107,7 @@ class _ZhuliCouponsPageState extends State<ZhuliCouponsPage> {
               ),
               const SizedBox(height: CampusGap.large),
               if (!list.loaded && list.error != null)
-                CampusLoadError(message: list.error!, onRetry: () => unawaited(_load(_tab)))
+                CampusLoadError(message: list.error!, onRetry: loadPage)
               else if (!list.loaded)
                 const CampusLoading(label: '正在读取优惠券', inline: true, network: true, remote: '住理生活')
               else if (list.items.isEmpty)
@@ -118,7 +120,7 @@ class _ZhuliCouponsPageState extends State<ZhuliCouponsPage> {
                 if (list.items.length < list.total)
                   Center(
                     child: TextButton.icon(
-                      onPressed: list.loading ? null : () => unawaited(_load(_tab)),
+                      onPressed: list.loading ? null : loadPage,
                       icon: list.loading ? null : const CampusIcon(CampusIcons.expand),
                       label: CampusBusyContent(busy: list.loading, label: '加载更多', busyLabel: '读取中'),
                     ),
@@ -228,7 +230,7 @@ class _CouponRecordsSheetState extends State<_CouponRecordsSheet> {
                       child: Center(
                         heightFactor: 1,
                         child: CampusLoadError(message: error is ZhuliException ? error.message : '没读到记录', onRetry: () => setState(() {
-                          _records = _read();
+                          _records = LifeHttpBrake.manualRetry(_read);
                         })),
                       ),
                     );

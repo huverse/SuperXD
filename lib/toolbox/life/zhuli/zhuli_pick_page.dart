@@ -13,6 +13,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/life/life_http_brake.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_bath.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_bath_page.dart';
 import 'package:superxd/toolbox/life/zhuli/zhuli_client.dart';
@@ -92,6 +93,8 @@ class _ZhuliPickPageState extends State<ZhuliPickPage> {
   var _devicePage = 0;
   var _moreDevices = false;
   var _loadingMore = false;
+  // [人工决策-2026-12-24 17:20:00] 同一页读失败再点「加载更多」才算手动重试，下一页首读仍遵守冷却。
+  var _retryMore = false;
 
   List<ZhuliPlace> get _path => widget.path;
 
@@ -156,12 +159,16 @@ class _ZhuliPickPageState extends State<ZhuliPickPage> {
   }
 
   Future<void> _loadMore() async {
+    if (_loadingMore) return;
     setState(() => _loadingMore = true);
     try {
-      await _moreRoomDevices();
+      await (_retryMore ? LifeHttpBrake.manualRetry(_moreRoomDevices) : _moreRoomDevices());
+      _retryMore = false;
     } on ZhuliException catch (error) {
+      _retryMore = true;
       if (mounted) showCampusToast(context, error.message);
     } catch (error, stack) {
+      _retryMore = true;
       campusLog('[Zhuli] action=room_devices errorType=${error.runtimeType}\n$stack');
     } finally {
       if (mounted) setState(() => _loadingMore = false);
@@ -184,7 +191,7 @@ class _ZhuliPickPageState extends State<ZhuliPickPage> {
             if (snapshot.hasError) {
               final error = snapshot.error;
               return CampusLoadError(message: error is ZhuliException ? error.message : '没读到，稍后再试', onRetry: () => setState(() {
-                _items = _read();
+                _items = LifeHttpBrake.manualRetry(_read);
               }));
             }
             final items = snapshot.data!;

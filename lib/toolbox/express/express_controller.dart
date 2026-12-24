@@ -23,6 +23,7 @@ class ExpressController extends ChangeNotifier {
   PddSession? _session;
   StationPackagesResult? _packages;
   IdentityCodeResult? _identityCode;
+  bool _showIdentity = false;
   ExpressAction? _running;
   bool _refreshing = false;
   String? _error;
@@ -38,6 +39,7 @@ class ExpressController extends ChangeNotifier {
   bool get loggedIn => _session != null;
   StationPackagesResult? get packages => _packages;
   IdentityCodeResult? get identityCode => _identityCode;
+  bool get showIdentity => _showIdentity;
   // 最近一次扫到的驿站码：身份码同官方带上它；普通「驿站快递」查询后清空，身份码回到不限站点。
   String get stationCode => _station?.code ?? '';
   // 最近一次查物流的那件（运单号）：查询进行中时它那一行的「物流」按钮原地转圈。
@@ -54,7 +56,12 @@ class ExpressController extends ChangeNotifier {
     final session = await _service.vault.load();
     if (session != null) {
       _bind(session);
-      _owners.addAll(await _service.vault.ownerTails());
+      final (owners, show) = await (_service.vault.ownerTails(), _service.vault.showIdentity().catchError((Object error, StackTrace stack) {
+        campusLog('[Express] action=read_show_identity errorType=${error.runtimeType}\n$stack');
+        return false;
+      })).wait;
+      _owners.addAll(owners);
+      _showIdentity = show;
       // 还没读过昵称与取件号的会话（加这两项之前登录的）补读一次，不挡页面打开。
       if (session.nickname == null) unawaited(_fillAccount(session));
     }
@@ -203,6 +210,15 @@ class ExpressController extends ChangeNotifier {
     _identityCode = await _client!.generateIdentityCode(stationCode: stationCode);
   });
 
+  Future<void> setShowIdentity(bool show) async {
+    final client = _client;
+    if (client == null || show == _showIdentity) return;
+    await _service.saveShowIdentity(show);
+    if (_disposed || !identical(_client, client)) return;
+    _showIdentity = show;
+    notifyListeners();
+  }
+
   // 登录页拿到凭据后先用只读接口确认会话真的能用：明确未登录或正卡在 54001 安全验证页时不关登录页，网络等瞬时错误按人工决策不拦。
   Future<ExpressSessionCheck> verifySession(PddSession session) async {
     final client = _service.clientFactory(session);
@@ -335,7 +351,7 @@ class ExpressController extends ChangeNotifier {
   // 先清内存里的会话再删存储（同 _onFailure）：读昵称与取件号的后台请求据此知道会话没了，见 _fillAccount。
   Future<void> logout() async {
     _reset();
-    await _service.vault.deleteAll();
+    await _service.clearSession();
     notifyListeners();
   }
 
@@ -361,7 +377,7 @@ class ExpressController extends ChangeNotifier {
   Future<void> _onFailure(ExpressFailure failure) async {
     if (failure.isNotLoggedIn) {
       _reset();
-      await _service.vault.deleteAll();
+      await _service.clearSession();
     }
     if (failure.code == ExpressFailureCode.verifyRequired && failure.verifyToken.isNotEmpty) _verifyToken = failure.verifyToken;
     _error = failure.message;
@@ -373,6 +389,7 @@ class ExpressController extends ChangeNotifier {
     _session = null;
     _packages = null;
     _identityCode = null;
+    _showIdentity = false;
     _station = null;
     _owners.clear();
     _verifyToken = null;

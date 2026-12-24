@@ -6,7 +6,6 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'package:superxd/domain/campus_log.dart';
-import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/toolbox/life/life_alipay.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_captcha.dart';
 import 'package:superxd/toolbox/life/pangguai/pangguai_client.dart';
@@ -98,12 +97,8 @@ class PangguaiService implements ToolboxService {
   // 按胖乖服务器时间算的「现在」（UTC，偏差取自最近一条回复）：使用中的倒计时用它。
   DateTime now() => client.now();
 
-  // 子模块 id：路由（/toolbox/life/pangguai）、服务、同意记录与开关共用，发出后不改。
+  // 子模块 id：路由（/toolbox/life/pangguai）、服务与开关共用，发出后不改。
   static const serviceId = 'life.pangguai';
-  // 第一次发验证码前的同意说明的版本，说明有实质变化就加一档。
-  // pangguai-2（11-28）：写明打开设备时先读一次位置、下单时才发给胖乖。
-  // 原生鸿蒙启用易盾时，先明确说明验证会用到的网络与设备信息。
-  static String get consentVersion => campusIsOhos ? 'pangguai-ohos-3' : 'pangguai-2';
 
   static Future<PangguaiService> open(ToolboxServiceContext context) async =>
       PangguaiService(vault: SecurePangguaiVault(), devices: PangguaiDeviceStore.file(File('${context.base.path}/pangguai_devices.json')));
@@ -199,7 +194,7 @@ class PangguaiService implements ToolboxService {
 
   // [人工决策-2026-11-28 21:26:48] 打开设备页就先读一次位置（用户看了诊断包 NNK5V9VD 后选「打开设备页就先读」，没选「选好档位时才读」与「保持下单时才读」）：
   // 点「下单」后最慢的是现取定位（那份包里 1.9 秒，室内可能更久）。只在已经允许过位置时读、不弹授权；读到的照旧在定位端口里留 5 分钟，下单时才发给胖乖。
-  // 隐私政策升修订 17、同意说明加一档，写明打开设备时读一次。
+  // 隐私政策修订 17 起写明打开设备时读一次。
   Future<PangguaiPosition>? _warming;
 
   Future<void> warmLocation() async {
@@ -214,24 +209,29 @@ class PangguaiService implements ToolboxService {
     }
   }
 
-  // 下单：先取一次位置（打开设备页时先读的那一次还没回来就等它，不另起一次；取不到抛 PangguaiLocationException，一个请求都不发；
-  // 可能要等系统授权框，所以不和下面的请求一起发），
+  // [人工决策-2026-12-24 17:20:00] 仅本次扫码进入的设备取不到位置时可留空坐标，由胖乖决定是否受理。
+  // 先取位置（打开设备时的预读还没回来就等它），从门店或最近使用进入仍需定位成功。
   // 再一起重取详情与档位（同一个凭据，不沿用打开页面时取的），都到了再依次试算、下单（同移交包实测成功的顺序：试算在详情与档位之后、下单紧跟试算）；
   // 试算的实付和页面上的价（expected）不一样时不下单、抛 PangguaiPriceChanged；零元的单不在这里下（可能直接启动）。回订单号。
   // quotedItems 是页面按刚才的详情与档位算出的 items（试算过的那份）：试算与重取详情、档位一起发（11-28 夜用户要再快一些，少等一个来回）；
   // 详情回来后按新的算出的 items 和它不一样（档位或时长变了），就按新的再试算一次，下单用的永远是按刚取的详情算的那份。下单请求照旧等这三个都核对过才发。
-  Future<String> place(String phone, {required String goodsId, required String skuId, int? minutes, required int expected, String? quotedItems}) async {
+  Future<String> place(String phone, {required String goodsId, required String skuId, int? minutes, required int expected, String? quotedItems, bool scanned = false}) async {
     final account = _account(phone);
     if (account.devices.containsKey(goodsId)) throw const PangguaiException(PangguaiFailure.unsure, '这台设备已有下单记录，请先看订单');
     final placement = account.devices[goodsId] = PangguaiPlacement();
     var submitted = false;
     try {
-      final position = await _position();
+      final position = await _position(scanned: scanned);
       return await run(phone, (token) async {
         final (:device, :items) = await _prepare(token, goodsId, skuId, minutes, expected, quotedItems);
         if (_payments[phone] != account) throw const PangguaiException(PangguaiFailure.notSignedIn, '请先登录');
         submitted = true;
-        final orderId = await client.create(token, items, (category: device.category, imei: device.imei, latitude: position.latitude.toStringAsFixed(6), longitude: position.longitude.toStringAsFixed(6)));
+        final orderId = await client.create(token, items, (
+          category: device.category,
+          imei: device.imei,
+          latitude: position?.latitude.toStringAsFixed(6) ?? '',
+          longitude: position?.longitude.toStringAsFixed(6) ?? '',
+        ));
         // [人工决策-2026-12-22 21:29:02] 已知订单即使先在列表取消或完成，也不能据迟到的建单回复认领。
         // 保留无号占位，只让用户看订单列表，不能跳去自动付款。
         if (_payments[phone] != account || !account.bindPlacement(goodsId, orderId)) throw _unconfirmed;
@@ -248,16 +248,22 @@ class PangguaiService implements ToolboxService {
     }
   }
 
-  Future<PangguaiPosition> _position() async {
-    PangguaiPosition? warmed;
+  Future<PangguaiPosition?> _position({required bool scanned}) async {
     if (_warming case final warming?) {
       try {
-        warmed = await warming;
-      } on PangguaiLocationException {
-        // 先读的那一次没取到（多半是没给过权限）：下面照常问，这次可以弹授权。
+        return await warming;
+      } on PangguaiLocationException catch (error) {
+        // 扫码后已在等定位，超时或系统未开启时不再等第二次。尚未授权则照常询问。
+        if (scanned && error.problem != PangguaiLocationProblem.denied) return null;
       }
     }
-    return warmed ?? await locator.current(ask: true);
+    try {
+      return await locator.current(ask: true);
+    } on PangguaiLocationException catch (error) {
+      if (!scanned) rethrow;
+      campusLog('[Pangguai] action=order_without_location problem=${error.problem.name}');
+      return null;
+    }
   }
 
   Future<({PangguaiDevice device, String items})> _prepare(String token, String goodsId, String skuId, int? minutes, int expected, String? quotedItems) async {

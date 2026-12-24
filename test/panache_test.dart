@@ -81,25 +81,70 @@ class _FakePublisher implements ToolboxFilePublisher {
 
 void main() {
   group('Panache 地址校验与参数序列化', () {
-    test('parsePanacheOrigin 只认公网 HTTPS 与本机回环，拒绝内网、明文公网、凭据与路径', () {
+    test('parsePanacheOrigin 支持 HTTP(S)、内网与自选端口，拒绝凭据、路径和非法端口', () {
       expect(PanacheService.serviceId, 'lab.panache');
       expect(parsePanacheOrigin('https://203.0.113.10:8443/').toString(), 'https://203.0.113.10:8443');
       expect(parsePanacheOrigin('https://write.example.com').toString(), 'https://write.example.com');
       expect(parsePanacheOrigin('http://127.0.0.1:5006').toString(), 'http://127.0.0.1:5006');
       expect(parsePanacheOrigin('http://localhost:5006').toString(), 'http://localhost:5006');
 
-      for (final bad in [
-        '',
+      for (final address in [
         'http://203.0.113.10:8443',
         'https://192.168.1.10:8443',
-        'https://10.0.0.1:8443',
+        'http://10.0.0.1:8443',
         'https://example.local:8443',
+        'http://panache:5006',
+        'http://[fd00::1]:5006',
+      ]) {
+        expect(parsePanacheOrigin(address).origin, address);
+      }
+
+      for (final bad in [
+        '',
+        'ftp://example.local',
+        'http://example.local:0',
+        'http://example.local:65536',
+        'http://example.local:99999999999999999999999999',
+        'http://example.local#part',
+        'http://host name',
         'https://user:pass@write.example.com',
         'https://write.example.com/subpath',
         'https://write.example.com?a=1',
       ]) {
         expect(() => parsePanacheOrigin(bad), throwsA(isA<PanacheException>()), reason: bad);
       }
+    });
+
+    test('自托管允许短令牌，空白令牌不发请求，拒绝跳转不写入配置', () async {
+      final vault = MemoryPanacheVault();
+      var requests = 0;
+      final client = MockClient((request) async {
+        requests++;
+        expect(request.followRedirects, isFalse);
+        expect(request.headers['Authorization'], 'Bearer x');
+        if (request.url.host == 'redirect.local') {
+          return http.Response('', 302, headers: {'location': 'https://other.example.com/'});
+        }
+        expect(request.headers['Origin'], 'http://[fd00::1]:5006');
+        return _jsonResponse({'rendering_available': true});
+      });
+      final service = PanacheService(vault: vault, store: MemoryPanacheStore(), client: PanacheClient(client: client));
+      addTearDown(service.close);
+      const url = 'http://[fd00::1]:5006';
+      await expectLater(
+        service.saveCustomServer(url, '   '),
+        throwsA(isA<PanacheException>().having((e) => e.failure, 'failure', PanacheFailure.invalidParameter)),
+      );
+      expect(requests, 0);
+      await expectLater(
+        service.saveCustomServer('http://redirect.local', 'x'),
+        throwsA(isA<PanacheException>().having((e) => e.message, 'message', contains('HTTP 302'))),
+      );
+      expect(await vault.load(), isNull);
+      await service.saveCustomServer(url, ' x ');
+      final saved = await vault.load();
+      expect(saved?.url, url);
+      expect(saved?.token, 'x');
     });
 
     test('PanacheSettings.toFormFields 正确映射纸张、墨色、自然度与导出模式', () {
@@ -413,7 +458,7 @@ void main() {
         if (request.url.path == '/api/health') {
           return _jsonResponse({
             'error_code': 'server_error',
-            'message': 'upstream https://203.0.113.10:8443/x failed at 198.51.100.7:5006',
+            'message': 'upstream https://203.0.113.10:8443/x failed at 198.51.100.7:5006 Bearer $_testToken',
           }, 500);
         }
         if (request.url.path == '/api/fonts_info') {
@@ -428,6 +473,8 @@ void main() {
         () => client.health(_testEndpoint),
         throwsA(
           isA<PanacheException>()
+              .having((e) => e.message, 'message', contains('HTTP 500'))
+              .having((e) => e.message, 'message', isNot(contains(_testToken)))
               .having((e) => e.message, 'message', isNot(contains('203.0.113.10')))
               .having((e) => e.message, 'message', isNot(contains('198.51.100.7'))),
         ),
@@ -439,6 +486,21 @@ void main() {
       await expectLater(
         () => client.extractTextFile(_testEndpoint, filename: 'a.docx', bytes: Uint8List(4)),
         throwsA(isA<PanacheException>().having((e) => e.failure, 'failure', PanacheFailure.network)),
+      );
+    });
+
+    test('客户端拒绝非法请求头时不回显令牌', () async {
+      final client = PanacheClient(
+        client: MockClient((request) async => throw FormatException('invalid header: ${request.headers['Authorization']}')),
+      );
+      addTearDown(client.close);
+      await expectLater(
+        client.health(_testEndpoint),
+        throwsA(
+          isA<PanacheException>()
+              .having((e) => e.failure, 'failure', PanacheFailure.invalidParameter)
+              .having((e) => e.toString(), 'message', isNot(contains(_testToken))),
+        ),
       );
     });
 
@@ -551,12 +613,109 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('服务设置'), findsOneWidget);
 
-      await tester.enterText(find.widgetWithText(TextField, '服务地址'), 'https://self.example.com:8443');
-      await tester.enterText(find.widgetWithText(TextField, '访问令牌'), _testToken);
+      await tester.enterText(find.widgetWithText(TextField, '服务地址'), 'http://192.168.1.10:5006');
+      await tester.enterText(find.widgetWithText(TextField, '访问令牌'), 'test');
       await tester.tap(find.text('验证并保存'));
       await _waitUntil(tester, () => find.text('服务设置').evaluate().isEmpty);
 
       expect(find.text('尚未配置手写服务'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    const original = 'https://writer.example.com';
+    for (final other in ['http://writer.example.com', 'https://other.example.com', '$original:8443']) {
+      testWidgets('切换至 $other 清空预填令牌，只有新输入的令牌可发往新服务', (tester) async {
+        final vault = MemoryPanacheVault();
+        await vault.save(const PanacheCustomConfig(url: original, token: _testToken));
+        final requests = <http.Request>[];
+        final mock = MockClient((request) async {
+          requests.add(request);
+          if (request.url.path == '/api/fonts_info') return _jsonResponse([]);
+          return _jsonResponse({'rendering_available': true});
+        });
+        final service = PanacheService(
+          vault: vault,
+          store: MemoryPanacheStore(),
+          client: PanacheClient(client: mock),
+        );
+        addTearDown(service.close);
+        final runtime = ToolboxRuntime.testing(
+          catalog: toolboxCatalog,
+          store: fixture.store,
+          downloads: fixture.manager,
+          services: {PanacheService.serviceId: service},
+        );
+
+        await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: PanachePage(runtime: runtime)));
+        await tester.pumpAndSettle();
+        await tester.tap(find.bySemanticsLabel('服务设置'));
+        final address = find.byWidgetPredicate((w) => w is TextField && w.decoration?.labelText == '服务地址');
+        final token = find.byWidgetPredicate((w) => w is TextField && w.decoration?.labelText == '访问令牌');
+        await _waitUntil(tester, () => token.evaluate().isNotEmpty);
+        await tester.pumpAndSettle();
+        String currentToken() => tester.widget<TextField>(token).controller!.text;
+        expect(currentToken(), _testToken);
+        await tester.enterText(address, 'https://WRITER.example.com:443/');
+        expect(currentToken(), _testToken);
+        await tester.enterText(address, other);
+        expect(currentToken(), isEmpty);
+        await tester.tap(find.text('验证并保存'));
+        await tester.pumpAndSettle();
+        expect(find.text('请填写访问令牌'), findsOneWidget);
+        expect(requests.every((request) => request.url.origin == original), isTrue);
+
+        await tester.enterText(token, 'new');
+        await tester.enterText(address, 'http://writer.local:5006');
+        expect(currentToken(), 'new');
+        await tester.tap(find.text('验证并保存'));
+        await tester.pumpAndSettle();
+        final updated = requests.where((request) => request.url.origin != original);
+        expect(updated, isNotEmpty);
+        expect(updated.every((request) => request.headers['Authorization'] == 'Bearer new'), isTrue);
+        expect((await vault.load())?.token, 'new');
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('验证时关闭服务设置，版本请求迟到也不覆盖原配置', (tester) async {
+      final vault = MemoryPanacheVault();
+      await vault.save(const PanacheCustomConfig(url: 'https://writer.example.com', token: _testToken));
+      final version = Completer<http.Response>();
+      var checkingVersion = false;
+      final mock = MockClient((request) async {
+        if (request.url.path == '/api/fonts_info') return _jsonResponse([]);
+        if (request.url.path == '/api/version') {
+          checkingVersion = true;
+          return version.future;
+        }
+        return _jsonResponse({'rendering_available': true});
+      });
+      final service = PanacheService(
+        vault: vault,
+        store: MemoryPanacheStore(),
+        client: PanacheClient(client: mock),
+      );
+      addTearDown(service.close);
+      final runtime = ToolboxRuntime.testing(
+        catalog: toolboxCatalog,
+        store: fixture.store,
+        downloads: fixture.manager,
+        services: {PanacheService.serviceId: service},
+      );
+
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: PanachePage(runtime: runtime)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsLabel('服务设置'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.widgetWithText(TextField, '访问令牌'), 'new');
+      await tester.tap(find.text('验证并保存'));
+      await _waitUntil(tester, () => checkingVersion);
+      await tester.tap(find.byTooltip('关闭'));
+      version.complete(_jsonResponse({'version': '1.2.3'}));
+      await tester.pumpAndSettle();
+      expect((await vault.load())?.token, _testToken);
+      expect(find.text('已连接自定义服务'), findsNothing);
+      expect(find.text('手写文档'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -597,15 +756,15 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('首次生成先弹同意，取消不发请求；同意后渲染预览、全屏查看、保存 PNG、打开与预设管理', (tester) async {
+    testWidgets('首次生成直接渲染预览、全屏查看、保存 PNG、打开与预设管理', (tester) async {
       tester.view.physicalSize = const Size(1080, 2340);
       tester.view.devicePixelRatio = 2.5;
       addTearDown(tester.view.reset);
 
       final publisher = _FakePublisher();
-      var networkCalls = 0;
+      var submissions = 0;
       final mock = MockClient((request) async {
-        networkCalls++;
+        if (request.method == 'POST') submissions++;
         if (request.url.path == '/api/fonts_info') {
           return _jsonResponse(['霞鹜文楷.ttf', '云烟体.ttf']);
         }
@@ -644,37 +803,19 @@ void main() {
       await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: PanachePage(runtime: runtime)));
       await _waitUntil(tester, () => find.text('正文与公式').evaluate().isNotEmpty);
 
-      // 未同意前不发任何网络请求。
-      expect(networkCalls, 0);
+      // 进入后可预取字体，点击生成前不提交任何文档。
+      expect(submissions, 0);
 
       await tester.enterText(find.byType(TextField).first, '你好，手写文档测试');
       await tester.pump();
       await tester.ensureVisible(find.text('生成预览'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('生成预览'));
-      await _waitUntil(tester, () => find.text('使用手写文档').evaluate().isNotEmpty);
-      await tester.pumpAndSettle();
-
-      // 首次使用弹出授权弹层，点取消不发请求。
-      await tester.tap(find.text('取消'));
-      await tester.pumpAndSettle();
-      expect(networkCalls, 0);
-
-      // 再次点击并同意。
-      await tester.ensureVisible(find.text('生成预览'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('生成预览'));
-      await _waitUntil(tester, () => find.text('同意并继续').evaluate().isNotEmpty);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('同意并继续'));
       await _waitUntil(tester, () => find.text('预览结果').evaluate().isNotEmpty);
       await tester.pumpAndSettle();
 
-      expect(networkCalls, greaterThan(0));
-      final consented = await tester.runAsync(
-        () => fixture.store.consent(PanacheService.serviceId, PanacheService.consentVersion),
-      );
-      expect(consented, isTrue);
+      expect(submissions, 1);
+      expect(find.text('同意并继续'), findsNothing);
 
       // 进入全屏预览再返回。
       await tester.ensureVisible(find.text('放大查看'));
@@ -760,9 +901,6 @@ void main() {
       tester.view.devicePixelRatio = 2.5;
       addTearDown(tester.view.reset);
 
-      await tester.runAsync(
-        () => fixture.store.grantConsent(PanacheService.serviceId, PanacheService.consentVersion),
-      );
       final publisher = _FakePublisher();
       final mock = MockClient((request) async {
         if (request.url.path == '/api/fonts_info') {
