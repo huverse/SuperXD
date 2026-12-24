@@ -146,7 +146,7 @@ class ChaoxingStore {
   // 自己登录的与代签的合计 21 个；写入新账号前由账号闭环检查，不靠读取时截断。
   static const accountLimit = 21;
   static const locationLimit = 50;
-  static const faceImageLimit = 5;
+  static const faceImageLimit = ChaoxingAccount.faceImageLimit;
   static const pinnedCourseLimit = 100;
 
   // 置顶的群：每个账号最多与能列出的群一样多（环信一页 200 个）。
@@ -262,7 +262,7 @@ class ChaoxingStore {
     }
   }
 
-  // 人脸照片只记 objectId（照片本身在学习通的云盘里），每人最多 5 张。
+  // 人脸照片只记 objectId 和使用情况，照片本身在学习通云盘。
   static Future<void> _createFaceTables(Database database) async {
     await database.execute(
       'CREATE TABLE face_images (id INTEGER PRIMARY KEY AUTOINCREMENT, phone_number TEXT NOT NULL, '

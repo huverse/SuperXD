@@ -17,6 +17,26 @@ const chaoxingPasswordMaxLength = 16;
 // 仍用 chaoxing_http 的默认超时。
 const chaoxingAccountTimeout = Duration(seconds: 30);
 
+// [人工决策-2026-12-24 17:20:00] 登录和用户信息失败时显示学习通的 errorMsg，旧接口兼容 msg2。
+// 只接收简短的提示文字，不回显结构、链接或凭据，也不把服务端文案写进日志。
+String? _accountError(Object? value) {
+  if (value is! String) return null;
+  final text = value.trim();
+  if (text.isEmpty || text.length > 160) return null;
+  if (RegExp(r'[<>{}=\x00-\x1f]|://|[\w+/.-]{24,}|(?:cookie|password|token|密码|验证码)\s*[：:]', caseSensitive: false).hasMatch(text)) return null;
+  return text.replaceAllMapped(RegExp(r'1\d{10}'), (match) => chaoxingMaskedPhone(match[0]!));
+}
+
+// HTTP 错误也可能带有可展示的原因，只替换文案，保留原有错误分类与重登边界。
+String? _accountHttpError(String body) {
+  try {
+    final data = jsonDecode(body);
+    return data is Map ? _accountError(data['errorMsg']) : null;
+  } on FormatException {
+    return null;
+  }
+}
+
 // 登录表单固定字段；手机号与密码是 AES 密文，按表单编码提交。
 String chaoxingLoginBody({required String encryptedPhone, required String encryptedPassword}) => chaoxingFormBody({
   'fid': '-1',
@@ -102,11 +122,12 @@ class ChaoxingClient {
       Uri.parse(chaoxingLoginUri),
       chaoxingLoginBody(encryptedPhone: await chaoxingEncrypt(phoneNumber), encryptedPassword: encryptedPassword),
       timeout: chaoxingAccountTimeout,
+      errorMessage: _accountHttpError,
     );
     final result = chaoxingJson(response.body);
     if (result['status'] != true) {
-      final message = chaoxingString(result['msg2']).trim();
-      throw ChaoxingFailure(ChaoxingFailureCode.login, message.isEmpty ? '登录失败，请核对账号密码' : message);
+      final message = _accountError(result['errorMsg']) ?? _accountError(result['msg2']);
+      throw ChaoxingFailure(ChaoxingFailureCode.login, message ?? '登录失败，请核对账号密码', payload: message);
     }
     classIds = null;
     // 登录响应会把 fid 换回主单位；选了别的学校单位时改回所选的，课程列表才对得上。
@@ -126,7 +147,10 @@ class ChaoxingClient {
       await login();
     } on ChaoxingFailure catch (error, stack) {
       if (error.code != ChaoxingFailureCode.login) rethrow;
-      Error.throwWithStackTrace(const ChaoxingFailure(ChaoxingFailureCode.sessionExpired, chaoxingSessionExpiredMessage), stack);
+      Error.throwWithStackTrace(
+        ChaoxingFailure(ChaoxingFailureCode.sessionExpired, error.payload ?? chaoxingSessionExpiredMessage, payload: error.payload),
+        stack,
+      );
     }
   }
 
@@ -134,21 +158,20 @@ class ChaoxingClient {
   Future<ChaoxingAccount> loadAccount() async {
     final data = await chaoxingEncryptedDeviceInfo(device, http.profile.packageName, deviceModel: http.deviceModel);
     final response = data == null
-        ? await http.get(Uri.parse(chaoxingUserInfoUri), timeout: chaoxingAccountTimeout)
-        : await http.postForm(Uri.parse(chaoxingUserInfoUri), chaoxingFormBody({'data': data}), timeout: chaoxingAccountTimeout);
-    final message = chaoxingJson(response.body)['msg'];
-    if (message is! Map) {
-      throw const ChaoxingFailure(ChaoxingFailureCode.sessionExpired, chaoxingSessionExpiredMessage);
-    }
-    final info = message.cast<String, Object?>();
-    final uid = chaoxingInt(info['uid']);
-    if (uid == 0) {
-      throw const ChaoxingFailure(ChaoxingFailureCode.sessionExpired, chaoxingSessionExpiredMessage);
+        ? await http.get(Uri.parse(chaoxingUserInfoUri), timeout: chaoxingAccountTimeout, errorMessage: _accountHttpError)
+        : await http.postForm(Uri.parse(chaoxingUserInfoUri), chaoxingFormBody({'data': data}), timeout: chaoxingAccountTimeout, errorMessage: _accountHttpError);
+    final result = chaoxingJson(response.body);
+    final message = result['msg'];
+    final info = message is Map ? message.cast<String, Object?>() : null;
+    final uid = chaoxingInt(info?['uid']);
+    if (info == null || uid <= 0) {
+      final reason = _accountError(result['errorMsg']) ?? _accountError(info?['errorMsg']);
+      throw ChaoxingFailure(ChaoxingFailureCode.sessionExpired, reason ?? chaoxingSessionExpiredMessage);
     }
     // 外部响应按形状逐层判断（以前直接强转，accountInfo 不是对象时报类型错误，登录只给兜底文案）。
     final accountInfo = info['accountInfo'];
     final imAccount = accountInfo is Map ? accountInfo['imAccount'] : null;
-    final clientId = chaoxingString(info['clientId']);
+    final clientId = info['clientId'];
     final units = chaoxingUnits(info);
     return ChaoxingAccount(
       phoneNumber: phoneNumber,
@@ -160,7 +183,7 @@ class ChaoxingClient {
       schoolName: units.first.name,
       photoUrl: chaoxingString(info['pic']).replaceFirst('http://', 'https://'),
       imPassword: imAccount is Map ? chaoxingString(imAccount['password']) : '',
-      clientId: clientId.isEmpty ? null : clientId,
+      clientId: clientId is String && clientId.trim().isNotEmpty ? clientId.trim() : null,
       units: units,
     );
   }

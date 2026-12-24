@@ -11,7 +11,7 @@ import 'package:superxd/toolbox/chaoxing/chaoxing_models.dart';
 // 先用学习通账号换环信令牌（密码是登录时下发的 DES 密文），再按群拉漫游消息；消息体是 protobuf，只读我们需要的三段。
 const chaoxingImSecretKey = 'SL2(M/eD';
 const chaoxingImTokenUri = 'https://a1-vip6.easemob.com/cx-dev/cxstudy/token';
-const chaoxingImUserAgent = 'Easemob-SDK(Android) 4.9.0.1';
+const chaoxingImUserAgent = 'Easemob-SDK(Android) 4.19.2';
 const chaoxingImGroupLimit = 200;
 
 // 登录响应里的环信密码是 DES/ECB/PKCS5 的十六进制密文。
@@ -106,9 +106,10 @@ Future<ChaoxingImConfig> chaoxingImConfig(ChaoxingClient client) async {
     throw const ChaoxingFailure(ChaoxingFailureCode.unavailable, '这个账号拿不到群聊凭证，请重新登录后再试');
   }
   final password = chaoxingImPassword(account.imPassword);
+  // [人工决策-2026-12-24 17:20:00] 环信换令牌按表单编码，漫游消息仍用 JSON。
   final response = await client.http.postForm(
     Uri.parse(chaoxingImTokenUri),
-    jsonEncode({'grant_type': 'password', 'password': password, 'username': '${account.uid}'}),
+    chaoxingFormBody({'grant_type': 'password', 'password': password, 'username': '${account.uid}'}),
     headers: {'User-Agent': chaoxingImUserAgent},
     timeout: const Duration(seconds: 20),
   );

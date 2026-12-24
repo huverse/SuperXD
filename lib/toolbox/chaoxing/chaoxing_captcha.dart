@@ -126,7 +126,8 @@ Future<ChaoxingCaptchaAnswer> chaoxingCaptchaVerify(
         'type': chaoxingCaptchaType,
         'token': puzzle.token,
         'textClickArr': jsonEncode([
-          {'x': position.round()},
+          // [人工决策-2026-12-24 17:20:00] 最左侧扣除边距后可能为负，提交坐标从零起算。
+          {'x': max(0, position.round())},
         ]),
         'coordinate': '[]',
         'runEnv': '10',

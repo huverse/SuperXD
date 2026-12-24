@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -7,6 +8,7 @@ import 'package:http/http.dart' as http;
 
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/toolbox/chaoxing/chaoxing_device.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_models.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_crypto.dart';
 
@@ -38,19 +40,33 @@ class ChaoxingClientProfile {
     packageName: 'com.chaoxing.mobile.xuezaixidian',
   );
 
+  // [人工决策-2026-12-24 17:20:00] 华理在线沿用账号自己的标识和机型。
+  static const _hualiProduct = '1000199_${chaoxingHualiVersion}_android_phone_${chaoxingHualiVersionCode}_81';
+  static const hualionline = ChaoxingClientProfile(
+    id: 'hualionline',
+    label: '华理在线',
+    userAgent: 'Dalvik/2.1.0 (Linux; U; Android 12; SM-N9006) (device:SM-N9006) '
+        'Language/zh_CN $chaoxingHualiPackage/ChaoXingStudy_$_hualiProduct',
+    packageName: chaoxingHualiPackage,
+  );
+
   String forDevice(String uniqueId, String model) {
     if (uniqueId.isEmpty || model.isEmpty) return userAgent;
     if (id == customId) {
       return userAgent.replaceAll(RegExp(r'\(device:[^)]*\)'), '(device:$model)').replaceAllMapped(
         RegExp(r'(Android [^;)]*;\s*)[^;)]+?(\s+Build/)'), (match) => '${match[1]}$model${match[2]}');
     }
-    final product = id == xuezaixidian.id ? '1000149_6.3.7_android_phone_6005_249' : '3_6.7.5_android_phone_10941_314';
+    final product = switch (id) {
+      'xuezaixidian' => '1000149_6.3.7_android_phone_6005_249',
+      'hualionline' => _hualiProduct,
+      _ => '3_6.7.5_android_phone_10941_314',
+    };
     final core = '(device:$model) Language/zh_CN $packageName/ChaoXingStudy_$product (@Kalimdor)_$uniqueId';
     final signature = chaoxingMd5('(schild:${r'ipL$TkeiEmfy1gTXb2XHrdLN0a@7c^vu'}) $core');
     return 'Dalvik/2.1.0 (Linux; U; Android 12; $model) (schild:$signature) $core';
   }
 
-  static const presets = [chaoxing, xuezaixidian];
+  static const presets = [chaoxing, xuezaixidian, hualionline];
   static const customId = 'custom';
 
   // 自定义 UA 只能是可打印 ASCII（请求头的限制）；包名可空，空时按学习通的包名算。
@@ -78,123 +94,188 @@ class ChaoxingResponse {
   String get body => utf8.decode(bytes, allowMalformed: true);
 }
 
-// chaoxing.com 域下的 Cookie 按登录会话单独维护：登录响应整体覆盖，用户信息响应按名合并，
-// 其他域各存各的。这样切换学校（fid）时只改会话里的 fid，不会串到别的域。
-class ChaoxingCookieJar {
-  ChaoxingCookieJar({Map<String, String>? session}) {
-    if (session != null) _chaoxing.addAll(session);
-  }
-  final _chaoxing = <String, String>{};
-  final _hosts = <String, Map<String, String>>{};
+typedef _StoredCookie = ({String value, DateTime? expires});
+typedef _CookieChange = ({String name, _StoredCookie? cookie, String? domain});
 
-  Map<String, String> get session => Map.unmodifiable(_chaoxing);
+// 兼容原有按名查询的接口，保存时按原顺序逐条处理，避免同名的域和站点 Cookie 互相覆盖。
+class _ParsedCookies extends UnmodifiableMapView<String, String?> {
+  _ParsedCookies(this.changes) : super({for (final change in changes) change.name: change.cookie?.value});
+  final List<_CookieChange> changes;
+}
+
+// [人工决策-2026-12-24 17:20:00] 只有明确发给 chaoxing.com 的域 Cookie 才跨站点共享。
+// passport2 与 sso 的站点会话仅在各自站点生效，签到新线路与原站视为同一站点。
+class ChaoxingCookieJar {
+  ChaoxingCookieJar({Map<String, String>? session, DateTime Function()? now}) : _now = now ?? DateTime.now {
+    if (session != null) restore(session);
+  }
+
+  final DateTime Function() _now;
+  final _chaoxing = <String, _StoredCookie>{};
+  final _hosts = <String, Map<String, _StoredCookie>>{};
+  static const _protectedSessionKeys = {'UID', '_uid', '_d', 'vc3', 'uf', 'fid', 'lv', '_inke'};
+  static final _name = RegExp(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$");
+  static final _invalidValue = RegExp(r'[;\x00-\x1f\x7f]');
+
+  static bool _isChaoxing(String host) => host == 'chaoxing.com' || host.endsWith('.chaoxing.com');
+  static String _host(String host) => host == 'data-xxt.aichaoxing.com' ? 'mobilelearn.chaoxing.com' : host;
+
+  Map<String, String> get session {
+    _purge(_chaoxing, _now());
+    return Map.unmodifiable(_chaoxing.map((key, cookie) => MapEntry(key, cookie.value)));
+  }
+
+  // 安全存储仍用字符串映射。冒号不能出现在 Cookie 名里，单独记录共享范围与绝对过期时间。
+  Map<String, String> get snapshot => {
+    ...session,
+    for (final entry in _chaoxing.entries) ':${entry.key}': entry.value.expires?.toUtc().toIso8601String() ?? '',
+  };
 
   void restore(Map<String, String> session) {
     _hosts.clear();
-    _chaoxing
-      ..clear()
-      ..addAll(session);
+    _chaoxing.clear();
+    final now = _now();
+    // 旧快照没有范围标记，只保留已知身份字段，不能把旧 JSESSIONID 或 route 恢复成域 Cookie。
+    final legacy = !session.keys.any((key) => key.startsWith(':'));
+    for (final entry in session.entries) {
+      final name = entry.key;
+      if (!_name.hasMatch(name) || _invalidValue.hasMatch(entry.value)) continue;
+      final expiry = session[':$name'];
+      if (expiry == null && !(legacy && _protectedSessionKeys.contains(name))) continue;
+      DateTime? expires;
+      if (expiry != null && expiry.isNotEmpty) {
+        expires = DateTime.tryParse(expiry);
+        if (expires == null || !expires.isAfter(now)) continue;
+      }
+      _chaoxing[name] = (value: entry.value, expires: expires);
+      _evictCookies(_chaoxing, protected: _protectedSessionKeys);
+    }
   }
 
-  String? operator [](String name) => _chaoxing[name];
-
-  void set(String name, String value) => _chaoxing[name] = value;
-
-  static const _protectedSessionKeys = {'UID', '_uid', '_d', 'vc3', 'uf', 'fid', 'lv', '_inke'};
-
-  static bool _isChaoxing(String host) => host == 'chaoxing.com' || host.endsWith('.chaoxing.com');
-  static String _host(Uri url) => url.host == 'data-xxt.aichaoxing.com' ? 'mobilelearn.chaoxing.com' : url.host;
-
-  static void _putCookie(Map<String, String> target, String name, String? value) {
-    target.remove(name);
-    if (value != null) target[name] = value;
+  String? operator [](String name) {
+    _purge(_chaoxing, _now());
+    return _chaoxing[name]?.value;
   }
 
-  static void _evictCookies(Map<String, String> target, {Set<String> protected = const {}}) {
+  void set(String name, String value) {
+    _saveDomain(name, (value: value, expires: _chaoxing[name]?.expires));
+  }
+
+  static void _purge(Map<String, _StoredCookie> target, DateTime now) {
+    target.removeWhere((_, cookie) => cookie.expires?.isAfter(now) == false);
+  }
+
+  static void _evictCookies(Map<String, _StoredCookie> target, {Set<String> protected = const {}}) {
     while (target.length > 64) {
       final candidate = target.keys.where((key) => !protected.contains(key)).firstOrNull ?? target.keys.first;
       target.remove(candidate);
     }
   }
 
-  void save(Uri url, Map<String, String?> cookies) {
-    if (cookies.isEmpty) return;
-    final host = _host(url);
-    if (_isChaoxing(host) && url.path == '/fanyalogin') {
-      _chaoxing.clear();
-      for (final entry in cookies.entries) {
-        if (entry.value != null) _chaoxing[entry.key] = entry.value!;
-      }
-      _hosts.removeWhere((host, _) => _isChaoxing(host));
-    } else if (_isChaoxing(host) && url.path == '/apis/login/userLogin4Uname.do') {
-      for (final entry in cookies.entries) {
-        _putCookie(_chaoxing, entry.key, entry.value);
-      }
-    } else {
-      // 每个账号最多保留少量站点和 Cookie，避免外部回复令内存无限增长；淘汰时保护核心登录会话键并按最近更新顺序淘汰。
-      if (_hosts.remove(host) case final existing?) {
-        _hosts[host] = existing;
-      } else if (_hosts.length >= 32) {
-        _hosts.remove(_hosts.keys.first);
-      }
-      final saved = _hosts.putIfAbsent(host, () => {});
-      for (final entry in cookies.entries) {
-        _putCookie(saved, entry.key, entry.value);
-        if (_isChaoxing(host) && entry.value == null && !_protectedSessionKeys.contains(entry.key)) {
-          _chaoxing.remove(entry.key);
-        }
-      }
-      _evictCookies(saved);
+  void _saveDomain(String name, _StoredCookie? cookie) {
+    for (final entry in _hosts.entries) {
+      if (_isChaoxing(entry.key)) entry.value.remove(name);
     }
+    _chaoxing.remove(name);
+    if (cookie != null) _chaoxing[name] = cookie;
     _evictCookies(_chaoxing, protected: _protectedSessionKeys);
   }
 
-  Map<String, String> load(Uri url) {
-    final host = _host(url);
-    return {if (_isChaoxing(host)) ..._chaoxing, ...?_hosts[host]};
+  void save(Uri url, Map<String, String?> cookies) {
+    if (cookies.isEmpty) return;
+    final host = _host(url.host);
+    final login = host == 'passport2.chaoxing.com' && url.path == '/fanyalogin';
+    // 旧调用方直接给登录接口传入已知身份字段。网络响应始终以实际 Domain 为准。
+    final identity = login || (_isChaoxing(host) && url.path == '/apis/login/userLogin4Uname.do');
+    final changes = cookies is _ParsedCookies ? cookies.changes : [
+      for (final entry in cookies.entries)
+        (
+          name: entry.key,
+          cookie: entry.value == null ? null : (value: entry.value!, expires: null),
+          domain: identity && _protectedSessionKeys.contains(entry.key) ? 'chaoxing.com' : null,
+        ),
+    ];
+    if (login) {
+      _chaoxing.clear();
+      _hosts.removeWhere((key, _) => _isChaoxing(key));
+    }
+    for (final change in changes) {
+      final domain = change.domain;
+      if (domain != null && host != domain && !host.endsWith('.$domain')) continue;
+      if (domain == 'chaoxing.com') {
+        _saveDomain(change.name, change.cookie);
+        continue;
+      }
+      final saved = _hosts.remove(host) ?? <String, _StoredCookie>{};
+      saved.remove(change.name);
+      if (change.cookie case final cookie?) saved[change.name] = cookie;
+      if (saved.isNotEmpty) {
+        if (_hosts.length >= 32) _hosts.remove(_hosts.keys.first);
+        _hosts[host] = saved;
+        _evictCookies(saved);
+      }
+    }
   }
 
-  // 解析 Set-Cookie：识别 Max-Age <= 0 或已过期的 Expires 删除语义（值为 null），避免把清除指令存成空串。
+  Map<String, String> load(Uri url) {
+    final host = _host(url.host);
+    final now = _now();
+    _purge(_chaoxing, now);
+    final local = _hosts[host];
+    if (local != null) _purge(local, now);
+    return {
+      if (_isChaoxing(host)) for (final entry in _chaoxing.entries) entry.key: entry.value.value,
+      if (local != null) for (final entry in local.entries) entry.key: entry.value.value,
+    };
+  }
+
   static Map<String, String?> parseSetCookie(List<String> headers, {DateTime? now}) {
     final current = (now ?? DateTime.now()).toUtc();
-    final cookies = <String, String?>{};
+    final changes = <_CookieChange>[];
     for (final header in headers) {
       final segments = header.split(';');
       final pair = segments.first;
       final index = pair.indexOf('=');
       if (index <= 0) continue;
       final name = pair.substring(0, index).trim();
-      if (name.isEmpty) continue;
       final value = pair.substring(index + 1).trim();
-      var deleted = false;
+      if (!_name.hasMatch(name) || _invalidValue.hasMatch(value)) continue;
+      String? domain;
+      int? maxAge;
+      DateTime? expires;
       for (final attr in segments.skip(1)) {
         final eq = attr.indexOf('=');
         if (eq <= 0) continue;
         final key = attr.substring(0, eq).trim().toLowerCase();
         final raw = attr.substring(eq + 1).trim();
-        if (key == 'max-age') {
-          final maxAge = int.tryParse(raw);
-          if (maxAge != null) {
-            deleted = maxAge <= 0;
-            break;
-          }
+        if (key == 'domain') {
+          if (raw.isNotEmpty) domain = _host(raw.toLowerCase().replaceFirst(RegExp(r'^\.'), ''));
+        } else if (key == 'max-age') {
+          maxAge = int.tryParse(raw, radix: 10) ?? maxAge;
         } else if (key == 'expires') {
-          DateTime? expires;
           try {
             expires = HttpDate.parse(raw).toUtc();
           } on Object {
             try {
               expires = Cookie.fromSetCookieValue('k=v; Expires=$raw').expires?.toUtc();
             } on Object {
-              expires = null;
+              // 不合法的 Expires 忽略，不丢弃其余有效属性。
             }
           }
-          if (expires != null && !expires.isAfter(current)) deleted = true;
         }
       }
-      cookies[name] = deleted ? null : value;
+      // Max-Age 优先，读完所有属性后再计算，不能因遇到它而跳过后面的 Domain。
+      if (maxAge != null) {
+        final seconds = maxAge.clamp(0, DateTime.utc(9999, 12, 31, 23, 59, 59).difference(current).inSeconds);
+        expires = current.add(Duration(seconds: seconds));
+      }
+      changes.add((
+        name: name,
+        cookie: expires != null && !expires.isAfter(current) ? null : (value: value, expires: expires),
+        domain: domain,
+      ));
     }
-    return cookies;
+    return _ParsedCookies(changes);
   }
 }
 
@@ -221,7 +302,12 @@ class ChaoxingHttp {
   // 模拟的客户端在设置里可换，换了之后已开着的会话也跟着换。
   ChaoxingClientProfile profile;
 
-  Future<ChaoxingResponse> get(Uri uri, {Duration? timeout, Map<String, String>? headers}) => _send('GET', uri, headers: headers, timeout: timeout);
+  Future<ChaoxingResponse> get(
+    Uri uri, {
+    Duration? timeout,
+    Map<String, String>? headers,
+    String? Function(String)? errorMessage,
+  }) => _send('GET', uri, headers: headers, timeout: timeout, errorMessage: errorMessage);
 
   // payloadLimit 放宽响应上限：人脸照片原图预览这类大文件不受默认 1MB 约束。
   Future<Uint8List> getBytes(Uri uri, {Duration? timeout, int? payloadLimit}) async =>
@@ -234,8 +320,18 @@ class ChaoxingHttp {
     String contentType = 'application/x-www-form-urlencoded; charset=UTF-8',
     Map<String, String>? headers,
     Duration? timeout,
+    String? Function(String)? errorMessage,
     bool forbiddenExpired = false,
-  }) => _send('POST', uri, body: body, contentType: contentType, headers: headers, timeout: timeout, forbiddenExpired: forbiddenExpired);
+  }) => _send(
+    'POST',
+    uri,
+    body: body,
+    contentType: contentType,
+    headers: headers,
+    timeout: timeout,
+    errorMessage: errorMessage,
+    forbiddenExpired: forbiddenExpired,
+  );
 
   Future<ChaoxingResponse> postMultipart(
     Uri uri, {
@@ -261,27 +357,32 @@ class ChaoxingHttp {
     ({Map<String, String> fields, List<http.MultipartFile> files})? multipart,
     Duration? timeout,
     int? payloadLimit,
+    String? Function(String)? errorMessage,
     bool forbiddenExpired = false,
   }) async {
-    final loaded = cookies.load(uri);
     final limit = payloadLimit ?? ChaoxingHttp.payloadLimit;
     try {
-      Future<http.Response> send(Uri destination, Duration remaining, {bool routed = false}) => _http.send(
-        method,
-        destination,
-        timeout: remaining,
-        limit: limit,
-        headers: {
-          if (body != null && contentType != null) 'Content-Type': contentType,
-          'User-Agent': profile.forDevice(uniqueId, deviceModel),
-          if (routed) 'Host': 'mobilelearn.chaoxing.com',
-          'Accept': '*/*',
-          ...?headers,
-          if (loaded.isNotEmpty) 'Cookie': loaded.entries.map((entry) => '${entry.key}=${entry.value}').join('; '),
-        },
-        body: body,
-        multipart: multipart,
-      );
+      Future<http.Response> send(Uri destination, Duration remaining, {bool routed = false}) {
+        // 回退原站时，首发携带的 Cookie 可能已过期或被并发请求更新。
+        final loaded = cookies.load(uri);
+        return _http.send(
+          method,
+          destination,
+          timeout: remaining,
+          limit: limit,
+          headers: {
+            if (body != null && contentType != null) 'Content-Type': contentType,
+            'User-Agent': profile.forDevice(uniqueId, deviceModel),
+            if (routed) 'Host': 'mobilelearn.chaoxing.com',
+            'Accept': '*/*',
+            ...?headers,
+            if (loaded.isNotEmpty) 'Cookie': loaded.entries.map((entry) => '${entry.key}=${entry.value}').join('; '),
+          },
+          body: body,
+          multipart: multipart,
+        );
+      }
+
       // [人工决策-2026-12-01 21:45:28] 同步新线路，保留原 Host/Cookie/Referer；总超时不翻倍。
       // 提交结果未知时绝不重发：只有只读 GET 的网络失败、或明确 404 才回原站一次。
       final budget = timeout ?? this.timeout;
@@ -304,13 +405,14 @@ class ChaoxingHttp {
         response = await send(uri, remaining);
       }
       final received = response!;
-      cookies.save(uri, ChaoxingCookieJar.parseSetCookie(received.headersSplitValues['set-cookie'] ?? const []));
+      cookies.save(uri, ChaoxingCookieJar.parseSetCookie(received.headersSplitValues['set-cookie'] ?? const [], now: cookies._now()));
       if (received.statusCode >= 400) {
         campusLog('[Chaoxing] action=http errorType=status path=${uri.path} status=${received.statusCode}');
         if (forbiddenExpired && received.statusCode == 403) {
           throw const ChaoxingFailure(ChaoxingFailureCode.sessionExpired, chaoxingSessionExpiredMessage);
         }
-        throw ChaoxingFailure(ChaoxingFailureCode.server, '学习通返回错误码 ${received.statusCode}');
+        final message = errorMessage?.call(utf8.decode(received.bodyBytes, allowMalformed: true));
+        throw ChaoxingFailure(ChaoxingFailureCode.server, message ?? '学习通返回错误码 ${received.statusCode}');
       }
       return ChaoxingResponse(received.statusCode, received.bodyBytes);
     } on ChaoxingFailure {

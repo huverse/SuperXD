@@ -15,7 +15,7 @@ import 'package:superxd/toolbox/chaoxing/chaoxing_photo.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_store.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 
-// 人脸照片：照片本身在学习通云盘，本机只记 objectId 与使用情况（每个账号最多 5 张）。
+// 人脸照片：照片本身在学习通云盘，本机只记 objectId 与使用情况，上限见 ChaoxingStore.faceImageLimit。
 // 这里管列表、上传、预览缓存、保存到本机与默认照片重处理；会话由页面控制器注入（clientOf 按账号取、currentClient 取当前账号）。
 class ChaoxingFaceController {
   ChaoxingFaceController({
@@ -102,7 +102,6 @@ class ChaoxingFaceController {
     }
   }
 
-  // 人脸照片：每个账号最多存 5 张（照片在学习通云盘，本机只记 objectId 与使用情况）。
   Future<List<ChaoxingFaceImage>> faceImages(ChaoxingAccountRecord record) => accounts.store.faceImages(record.phoneNumber);
 
   Future<void> removeFaceImage(ChaoxingAccountRecord record, String objectId) async {

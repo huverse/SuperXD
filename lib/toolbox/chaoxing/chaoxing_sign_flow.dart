@@ -53,7 +53,8 @@ class ChaoxingSignContext {
 // （要验证码就弹、二维码过期就换新码、位置出界收紧重试一次）。从页面状态类抽出，页面只管状态与输入；
 // 打开签到页时的检查（check）与提交共用同一段判定。
 class ChaoxingSignFlow {
-  ChaoxingSignFlow(this.context);
+  ChaoxingSignFlow(this.context, {this.decodeClientId = chaoxingDecryptClientId});
+  final ChaoxingClientIdDecoder decodeClientId;
   final ChaoxingSignContext context;
 
   Future<ChaoxingSignResult> sign(
@@ -84,18 +85,25 @@ class ChaoxingSignFlow {
     if (signed.signType == ChaoxingSignType.photo && info.needPhoto && target.photoObjectId == null) {
       final bytes = target.photoBytes;
       if (bytes == null) throw const ChaoxingFailure(ChaoxingFailureCode.invalidInput, chaoxingPhotoRequiredMessage);
-      final photo = await compute(chaoxingStylizePhoto, Uint8List.fromList(bytes));
+      final photo = await compute(chaoxingPrepareSignPhoto, bytes);
       target.photoObjectId = await context.run(client, () => chaoxingUploadPhoto(client, bytes: photo));
     }
     final faceObjectId = chaoxingFaceApplies(signed.signType, info) ? await _faceFor(client, target) : null;
     var qrCode = inputs.qrCode;
     var tightened = initialTightened;
-    String? validate;
     String? enc2;
-    var autoCaptchaTried = false;
     var deviceReset = false;
     var captchaAttempts = 0;
     var faceChecks = 0;
+
+    // 只在服务端要求验证时取题。换码或位置收紧生成了新表单时，仍受整次签到的次数上限约束。
+    Future<String?> captcha() async {
+      if (captchaAttempts >= 3) throw const ChaoxingFailure(ChaoxingFailureCode.captchaRequired, '安全验证未通过，请重新进入签到页');
+      captchaAttempts++;
+      final automatic = captchaAttempts == 1 ? await _autoCaptcha(client, signed) : null;
+      return automatic ?? await solveCaptcha(client, signed);
+    }
+
     while (true) {
       final faceEnc = faceObjectId == null ? null : await _faceEncCounted(client, signed, faceObjectId);
       final submission = ChaoxingSignSubmission(
@@ -108,12 +116,11 @@ class ChaoxingSignFlow {
         faceObjectId: faceObjectId,
         faceEnc: faceEnc?.enc,
         faceCode: faceEnc?.code,
-        captchaValidate: validate,
         enc2: enc2,
         tightenLocation: tightened,
       );
       try {
-        final result = await context.run(client, () => chaoxingSubmit(client, submission));
+        final result = await context.run(client, () => chaoxingSubmit(client, submission, solveCaptcha: captcha));
         if (faceObjectId != null) await context.markFaceImageUsed(client.phoneNumber, faceObjectId, failed: false);
         return result;
       } on ChaoxingFailure catch (failure) {
@@ -121,21 +128,9 @@ class ChaoxingSignFlow {
           case ChaoxingFailureCode.duplicateDevice when !deviceReset:
             deviceReset = true;
             await context.resetDeviceCode(client);
-            validate = null;
             enc2 = null;
             final blocked = await _presignFailure(client, signed);
             if (blocked != null && !force) throw blocked;
-          case ChaoxingFailureCode.captchaRequired when captchaAttempts < 3:
-            captchaAttempts++;
-            // 先自动试一次，没过或认不准才弹手动滑块（人工决策见 chaoxing_captcha.dart）。
-            final automatic = autoCaptchaTried ? null : await _autoCaptcha(client, signed);
-            autoCaptchaTried = true;
-            final answer = automatic ?? await solveCaptcha(client, signed);
-            if (answer == null) {
-              throw const ChaoxingFailure(ChaoxingFailureCode.captchaRequired, '需要完成安全验证才能签到');
-            }
-            validate = answer;
-            enc2 = failure.payload ?? enc2;
           case ChaoxingFailureCode.wrongPosition when !tightened && inputs.location != null:
             tightened = true;
             onTightened?.call();
@@ -180,21 +175,21 @@ class ChaoxingSignFlow {
         client,
         () => chaoxingFaceVerification(
           client,
+          decodeClientId: decodeClientId,
           activeId: activity.activeId,
           objectId: faceObjectId,
           referer: chaoxingPreSignRequestUri(activity: activity, account: client.account!),
         ),
       );
     } catch (failure) {
-      if (failure is! ChaoxingFailure || failure.code != ChaoxingFailureCode.cancelled) {
+      // 缺设备资料时没有发起校验，不消耗这张照片的使用次数。
+      if (failure is! ChaoxingFailure || (failure.code != ChaoxingFailureCode.cancelled && failure.code != ChaoxingFailureCode.faceDeviceInfo)) {
         await context.markFaceImageUsed(client.phoneNumber, faceObjectId, failed: false);
       }
       rethrow;
     }
   }
 
-  // 签到前检查（preSign 与班级检查）：拦下时返回带 predicted 的失败，可签返回 null。
-  // 提交前必查；打开签到页时也先查一次（对齐参考项目，别等提交后才知道已签到或已截止）。
   // 自动过滑块：取题、在本机找缺口（后台 isolate）、提交校验；认不准、没过或出错都返回空，交给手动滑块。
   Future<String?> _autoCaptcha(ChaoxingClient client, ChaoxingActivity activity) async {
     try {
@@ -216,6 +211,7 @@ class ChaoxingSignFlow {
     }
   }
 
+  // 打开签到页和提交时都做签到前检查，拦下时返回带 predicted 的失败。
   Future<ChaoxingFailure?> _presignFailure(ChaoxingClient client, ChaoxingActivity activity) async {
     final presign = await context.run(client, () => chaoxingPreSign(client, activity));
     if (presign == ChaoxingPreSignStatus.alreadySigned) {
@@ -237,6 +233,8 @@ class ChaoxingSignFlow {
     if (chosen != null) return chosen;
     final stored = await context.faceImages(client.phoneNumber);
     if (stored.isEmpty) {
+      // 邀请用户补拍或上传之前，先确认这个账号能发起人脸验证。
+      chaoxingFaceDeviceInfo(client, decodeClientId);
       throw ChaoxingFailure(ChaoxingFailureCode.faceRequired, '${target.record.name} 还没有人脸照片，请先选一张');
     }
     final usable = stored.where((image) => !image.failedBefore).toList();

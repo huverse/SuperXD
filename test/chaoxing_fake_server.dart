@@ -9,6 +9,10 @@ import 'package:image/image.dart' as picture;
 import 'package:superxd/toolbox/chaoxing/chaoxing_crypto.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_device.dart';
 
+// 只替换合成 clientId 的解码，签名组装、请求、响应校验和签到仍走正式实现。
+Map<String, Object?>? decodeSyntheticClientId(String value) =>
+    value == 'synthetic-device' ? {'cid': 'cid-value', 'sc': 'secret-value'} : null;
+
 // 内存版学习通服务：按协议规则校验登录、回课程与活动、按脚本给 preSign 页面与签到结果，
 // 供协议层测试走完整链路（真实接口的验证只在授权账号上做）。
 class FakeChaoxing {
@@ -72,9 +76,6 @@ class FakeChaoxing {
   // 活动列表响应 data 级别的 ext（preSign 回传的是它）。
   Map<String, Object?> listExt = {'a': 1};
 
-  // preSign 之后的 analysis → analysis2。
-  String analysisPage = "var code='+'abc123ef'; ";
-  String? analysis2Code;
   int preSignStatusCode = 200;
   // 接下来这么多次 preSign 回 403（学习通新接口拒了会话），用完恢复正常。
   int forbiddenPreSigns = 0;
@@ -93,6 +94,7 @@ class FakeChaoxing {
   Map<String, String>? signQuery;
   final signQueries = <Map<String, String>>[];
   String? preSignBody;
+  String? signOrigin;
 
   List<Map<String, Object?>> courses = [];
   // 按班级号查班级名（gas/clazz），没登记的班查出来是空。
@@ -195,7 +197,7 @@ class FakeChaoxing {
         200,
         headers: {
           'content-type': 'application/json; charset=utf-8',
-          'set-cookie': '_uid=$uid; Path=/, fid=$fid; Path=/',
+          'set-cookie': '_uid=$uid; Domain=.chaoxing.com; Path=/, fid=$fid; Domain=.chaoxing.com; Path=/',
         },
       );
     }
@@ -231,7 +233,7 @@ class FakeChaoxing {
         'channelList': [for (final course in courses) {'cataName': '课程', ...course}],
       });
     }
-    if (request.url.host == 'mobilewx.chaoxing.com') return _text('<input id="signCode" value="159">');
+    if (request.url.host == 'mobilewx.chaoxing.com') return _text('<input id="signCode" type="hidden" value="159">');
     if (request.url.host == 'kb.chaoxing.com') {
       return _json({'data': lessons});
     }
@@ -256,7 +258,7 @@ class FakeChaoxing {
           return _json({'data': {'oldObjectId': profileFaceObjectId}});
         case '/pptSign/check-face-result':
           faceQuery = request.url.queryParameters;
-          return _json({'enc': faceEnc, 'code': 'FACE-CODE'});
+          return _json({'status': 1, 'enc': faceEnc, 'code': 'FACE-CODE'});
         case '/sign/preStuSign':
         case '/newsign/preSign':
           preSignBody = request.body;
@@ -266,13 +268,9 @@ class FakeChaoxing {
           }
           if (preSignStatusCode != 200) return http.Response('', preSignStatusCode);
           return _text(preSignHtml);
-        case '/pptSign/analysis':
-          return _text(analysisPage);
-        case '/pptSign/analysis2':
-          analysis2Code = request.url.queryParameters['code'];
-          return _text('');
         case '/sign/stuSignajax':
         case '/pptSign/stuSignajax':
+          signOrigin = request.headers['Origin'];
           signQuery = request.method == 'POST' ? Uri.splitQueryString(request.body) : request.url.queryParameters;
           signQueries.add(Map.of(signQuery!));
           return _text(signResponses.isEmpty ? signResponse : signResponses.removeAt(0), type: 'text/plain');
@@ -283,8 +281,8 @@ class FakeChaoxing {
     if (request.url.host == 'a1-vip6.easemob.com' || request.url.host == 'a1-vip6.easecdn.com') {
       if (path.endsWith('/token')) {
         imTokenBody = request.body;
-        final fields = jsonDecode(request.body) as Map;
-        if (fields['grant_type'] != 'password' || '${fields['username']}'.isEmpty) {
+        final fields = request.bodyFields;
+        if (fields['grant_type'] != 'password' || (fields['username'] ?? '').isEmpty) {
           return _json({'error': 'invalid_grant'});
         }
         return _json({

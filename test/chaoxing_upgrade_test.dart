@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:image/image.dart' as picture;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_accounts.dart';
@@ -13,7 +14,9 @@ import 'package:superxd/toolbox/chaoxing/chaoxing_device.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_face.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_http.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_im.dart';
+import 'package:superxd/toolbox/chaoxing/chaoxing_location.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_models.dart';
+import 'package:superxd/toolbox/chaoxing/chaoxing_photo.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_qrcode.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_sign_flow.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_signer.dart';
@@ -85,8 +88,15 @@ void main() {
     final client = await _client(fake);
     addTearDown(client.close);
     final activity = _activity.change(signType: ChaoxingSignType.qrCode);
-    final referer = chaoxingPreSignRequestUri(activity: activity, account: client.account!);
-    final face = await chaoxingFaceVerification(client, activeId: 501, objectId: 'face-test', referer: referer);
+    fake.clientId = 'synthetic-device';
+    client.account = await client.loadAccount();
+    final face = await chaoxingFaceVerification(
+      client,
+      activeId: 501,
+      objectId: 'face-test',
+      referer: chaoxingPreSignRequestUri(activity: activity, account: client.account!),
+      decodeClientId: decodeSyntheticClientId,
+    );
     expect(face.enc, 'FACE-ENC');
     expect(face.code, 'FACE-CODE');
     fake.signResponses.addAll(['faceFail_2', 'success']);
@@ -102,6 +112,38 @@ void main() {
     await expectLater(chaoxingSubmit(client, ChaoxingSignSubmission(activity: activity, enc: 'qr-test', faceObjectId: 'face-test')),
         throwsA(isA<ChaoxingFailure>().having((f) => f.code, 'code', ChaoxingFailureCode.faceRequired)));
     expect(fake.signQueries.length, 2);
+  });
+
+  test('验证码重发时使用最新 Cookie 和正文长度，已有 validate 被拒绝时不再调解题', () async {
+    final fake = await FakeChaoxing.create();
+    final session = await _client(fake);
+    addTearDown(session.close);
+    final requests = <http.Request>[];
+    final client = ChaoxingClient(
+      phoneNumber: session.phoneNumber,
+      encryptedPassword: '',
+      deviceCode: session.deviceCode,
+      account: session.account,
+      http: ChaoxingHttp(client: MockClient((request) async {
+        requests.add(request);
+        if (requests.length == 1) return http.Response('validate', 200, headers: {'set-cookie': 'ticket=second; Path=/'});
+        return http.Response(requests.length == 2 ? 'success' : 'validate_again', 200);
+      })),
+    );
+    addTearDown(client.close);
+    client.http.cookies.save(Uri.parse(chaoxingSignUri), {'ticket': 'first'});
+    await chaoxingSubmit(client, const ChaoxingSignSubmission(activity: _activity, signCode: '1234'), solveCaptcha: () async => 'proof +');
+    expect(requests.first.headers['cookie'], 'ticket=first');
+    expect(requests.last.headers['cookie'], 'ticket=second');
+    expect(requests.last.body, '${requests.first.body}&validate=proof+%2B');
+    expect(requests.last.contentLength, requests.last.bodyBytes.length);
+    expect(requests.last.headers['content-length'], isNot('${requests.first.contentLength}'));
+    await expectLater(
+      chaoxingSubmit(client, const ChaoxingSignSubmission(activity: _activity, signCode: '1234', captchaValidate: 'old'),
+          solveCaptcha: () async => fail('重复请求验证码')),
+      throwsA(isA<ChaoxingFailure>().having((error) => error.code, 'code', ChaoxingFailureCode.captchaRequired)),
+    );
+    expect(requests, hasLength(3));
   });
 
   test('静态码与字段乱序可解析，静态码不做过期轮询', () async {
@@ -161,6 +203,7 @@ void main() {
       directory = await Directory.systemTemp.createTemp('chaoxing-upgrade-');
       store = await ChaoxingStore.open('${directory.path}/accounts.db');
       fake = await FakeChaoxing.create();
+      fake.clientId = 'synthetic-device';
       controller = ChaoxingController(accounts: ChaoxingAccounts(store: store, vault: MemoryChaoxingVault(),
         device: FakeChaoxingDevice(oaidValue: 'synthetic-device-oaid'), transport: (cookies) => ChaoxingHttp(client: fake.client(), cookies: cookies)));
       await controller.signIn('13800138000', 'myPassword123');
@@ -170,6 +213,80 @@ void main() {
 
     Future<void> sign() async => controller.signTarget(controller.signTargets().first, _activity,
       info: const ChaoxingActiveInfo(), inputs: const ChaoxingSignInputs(signCode: '1234'), solveCaptcha: (_, _) async => null, force: true);
+
+    test('普通拍照签到的实际上传保留整幅画面，验证码续提不再上传', () async {
+      final photo = picture.encodePng(picture.Image(width: 64, height: 48));
+      final target = controller.signTargets().first..photoBytes = photo;
+      fake.signResponses.addAll(['validate', 'success']);
+      await controller.signTarget(
+        target,
+        _activity.change(signType: ChaoxingSignType.photo),
+        force: true,
+        info: const ChaoxingActiveInfo(needPhoto: true),
+        inputs: const ChaoxingSignInputs(),
+        solveCaptcha: (_, _) async => 'proof',
+      );
+      expect(fake.uploadBody, contains(String.fromCharCodes(chaoxingPrepareSignPhoto(photo))));
+      expect(fake.calls.where((call) => call.endsWith('/upload')), hasLength(1));
+      expect(fake.calls.where((call) => call.endsWith('/check-face-result')), isEmpty);
+      expect(fake.signQueries.last, {...fake.signQueries.first, 'validate': 'proof'});
+    });
+
+    test('人脸校验续传和验证码分开，验证码续提只换 validate，不重取人脸或位置', () async {
+      final target = controller.signTargets().first..faceObjectId = 'face-test';
+      await store.putFaceImage(target.phoneNumber, target.faceObjectId!);
+      var captchas = 0;
+      final flow = ChaoxingSignFlow(controller.signFlow.context, decodeClientId: decodeSyntheticClientId);
+      fake.signResponses.addAll(['checkFace_enc-next', 'faceFail_2', 'validate_ignore', 'success']);
+      await flow.sign(
+        target,
+        _activity.change(signType: ChaoxingSignType.location),
+        force: true,
+        info: const ChaoxingActiveInfo(needFace: true),
+        inputs: const ChaoxingSignInputs(location: ChaoxingLocation(latitude: 36.6, longitude: 117, address: '教学楼')),
+        solveCaptcha: (_, _) async {
+          captchas++;
+          return 'answer &+=';
+        },
+      );
+      expect(fake.calls.where((c) => c.endsWith('/check-face-result')), hasLength(2));
+      expect(captchas, 1);
+      expect(fake.signQueries, hasLength(4));
+      final rejected = fake.signQueries[2];
+      expect(rejected, containsPair('faceEnc', fake.faceEnc));
+      expect(rejected, containsPair('faceCode', 'FACE-CODE'));
+      expect(rejected, containsPair('faceFailConfirmed', '1'));
+      expect(rejected, containsPair('enc2', 'enc-next'));
+      expect(fake.signQueries.last, {...rejected, 'validate': 'answer &+='});
+      final face = (await store.faceImages(target.phoneNumber)).single;
+      expect(face.failedBefore, isFalse);
+      expect(face.useCount, 1);
+    });
+
+    test('已有 validate 仍被要求验证就结束，不重复调用滑块或人脸校验', () async {
+      final target = controller.signTargets().first..faceObjectId = 'face-test';
+      var captchas = 0;
+      final flow = ChaoxingSignFlow(controller.signFlow.context, decodeClientId: decodeSyntheticClientId);
+      fake.signResponses.addAll(['validate', 'validate_next', 'success']);
+      await expectLater(
+        flow.sign(
+          target,
+          _activity.change(signType: ChaoxingSignType.location),
+          force: true,
+          info: const ChaoxingActiveInfo(needFace: true),
+          inputs: const ChaoxingSignInputs(location: ChaoxingLocation(latitude: 36.6, longitude: 117, address: '教学楼')),
+          solveCaptcha: (_, _) async {
+            captchas++;
+            return 'answer';
+          },
+        ),
+        throwsA(isA<ChaoxingFailure>().having((error) => error.code, 'code', ChaoxingFailureCode.captchaRequired)),
+      );
+      expect(fake.calls.where((c) => c.endsWith('/check-face-result')), hasLength(1));
+      expect(captchas, 1);
+      expect(fake.signQueries, hasLength(2));
+      expect(fake.signQueries.last, {...fake.signQueries.first, 'validate': 'answer'});
+    });
 
     test('拒绝后换码一次、持久保存，重登与重新开会话仍用它', () async {
       final original = (await store.accounts()).single;

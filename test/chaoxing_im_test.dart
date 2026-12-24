@@ -98,6 +98,8 @@ void main() {
 
   test('群聊链路：换令牌、列群、拉漫游取签到', () async {
     final fake = await FakeChaoxing.create();
+    // 合成密码「im +&=%码」的 DES 密文，覆盖空格、表单分隔符与 UTF-8。
+    fake.imPasswordHex = '09b3426d304471baf317b2110775e9a1';
     fake.imGroups.addAll([
       {'id': 'g1', 'name': '高等数学群'},
       {'id': 'g2', 'name': '大学英语群'},
@@ -115,9 +117,8 @@ void main() {
     final config = await chaoxingImConfig(client);
     expect(config.token, 'im-token');
     expect(config.username, 'cx_777');
-    // 学习通下发的密文要被解成明文密码再发给环信。
-    expect(fake.imTokenBody, contains('"password":"im-password-1"'));
-    expect(fake.imTokenBody, contains('"username":"777"'));
+    expect(fake.lastUserAgent, 'Easemob-SDK(Android) 4.19.2');
+    expect(fake.imTokenBody, 'grant_type=password&password=im+%2B%26%3D%25%E7%A0%81&username=777');
 
     final groups = await chaoxingImGroups(client, config);
     expect(groups.map((group) => group.name), ['高等数学群', '大学英语群']);

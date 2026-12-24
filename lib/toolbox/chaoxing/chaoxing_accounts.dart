@@ -188,6 +188,8 @@ class ChaoxingAccounts {
         // [人工决策-2026-10-15 19:18:47] 登录失效记进本机库（同参考项目 isObsoleteSession），切换账号、账号管理与签到对象里一直标着，
         // 点一下就能重新登录修复；以前只在这一次签到的那一行里提示，关掉弹层就看不到了。重登成功或修复后清掉。
         await store.setSessionExpired(client.phoneNumber, expired: true);
+        // [人工决策-2026-12-24 17:20:00] 重登返回具体拒绝原因时优先展示，没有原因才保留原请求的提示。
+        if (reLoginFailure.payload != null) rethrow;
         Error.throwWithStackTrace(error, stack);
       }
       return await action();
@@ -201,7 +203,7 @@ class ChaoxingAccounts {
     try {
       await client.reLogin();
       // 与 refreshAccount 同理：重登途中账号被删了就不写回会话。
-      if (await record(client.phoneNumber) != null) await vault.writeCookies(client.phoneNumber, client.http.cookies.session);
+      if (await record(client.phoneNumber) != null) await vault.writeCookies(client.phoneNumber, client.http.cookies.snapshot);
       await store.setSessionExpired(client.phoneNumber, expired: false);
     } finally {
       // 拿掉的就是这一次重登自己，调用方都在等它。
@@ -218,10 +220,11 @@ class ChaoxingAccounts {
     // 刷新期间账号可能已被删除：先确认记录还在再写会话，不能把已删账号的 cookie 写回安全存储。
     if (existing == null) return;
     _keepUnit(client, existing);
-    await vault.writeCookies(client.phoneNumber, client.http.cookies.session);
+    await vault.writeCookies(client.phoneNumber, client.http.cookies.snapshot);
     final account = client.account!;
+    // 已成功刷新但没有下发 clientId 时，重开账号也不能恢复旧的设备信息。
     await store.updateAccountDetails(
-      existing.change(fid: account.fid, schoolName: account.schoolName, clientId: account.clientId ?? existing.clientId, units: account.units),
+      existing.change(fid: account.fid, schoolName: account.schoolName, clientId: account.clientId ?? '', units: account.units),
     );
   });
 
@@ -256,7 +259,7 @@ class ChaoxingAccounts {
     }
     client.account = account.change(fid: unit.fid, schoolName: unit.name);
     client.applyUnit(unit.fid);
-    await vault.writeCookies(client.phoneNumber, client.http.cookies.session);
+    await vault.writeCookies(client.phoneNumber, client.http.cookies.snapshot);
     final existing = await record(client.phoneNumber);
     if (existing != null) await store.updateAccountDetails(existing.change(fid: unit.fid, schoolName: unit.name));
   }
@@ -279,9 +282,11 @@ class ChaoxingAccounts {
     try {
       await client.login();
       client.account = (await client.loadAccount()).change(deviceCode: client.deviceCode);
-    } on ChaoxingFailure catch (error) {
+    } on ChaoxingFailure catch (error, stack) {
       client.close();
-      throw ChaoxingFailure(error.code == ChaoxingFailureCode.login ? ChaoxingFailureCode.login : error.code, '这个账号登不上去，请让对方重新生成代签码');
+      if (error.code != ChaoxingFailureCode.login && error.code != ChaoxingFailureCode.sessionExpired) rethrow;
+      final detail = error.message.replaceFirst(RegExp(r'[。！？]+$'), '');
+      Error.throwWithStackTrace(ChaoxingFailure(error.code, '$detail。请让对方重新生成代签码'), stack);
     }
     _keepUnit(client, existing);
     await _persist(
@@ -342,7 +347,7 @@ class ChaoxingAccounts {
   }) async {
     final account = client.account!;
     await vault.writePassword(client.phoneNumber, client.encryptedPassword);
-    await vault.writeCookies(client.phoneNumber, client.http.cookies.session);
+    await vault.writeCookies(client.phoneNumber, client.http.cookies.snapshot);
     await store.putAccount(
       ChaoxingAccountRecord(
         phoneNumber: client.phoneNumber,
