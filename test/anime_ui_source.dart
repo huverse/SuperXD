@@ -5,6 +5,9 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/anime_kazumi_rule.dart' as rule;
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/theme/campus_empty.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
@@ -364,6 +367,29 @@ void sourceTests() {
     expect(find.text('合成正片'), findsOneWidget);
   });
 
+  testWidgets('常规番源卡在名称下方显示状态，测速与改词共用一行', (tester) async {
+    final scene = _Scene(tester);
+    await scene.open(width: 392);
+    Finder card(String id) => find.descendant(of: find.byKey(ValueKey(id)), matching: find.byType(CampusCardRow));
+    final name = find.text('源乙');
+    final state = find.descendant(of: card('beta'), matching: find.text('可用'));
+    expect(tester.getSize(card('alpha')).height, inInclusiveRange(72, 76));
+    expect(tester.getTopLeft(state).dy, greaterThanOrEqualTo(tester.getBottomLeft(name).dy));
+    for (final tooltip in ['为源乙测速', '为源乙改词重搜']) {
+      expect(tester.getCenter(find.byTooltip(tooltip)).dy, tester.getCenter(card('beta')).dy);
+    }
+    expect(find.byType(CampusGlassCircleButton), findsNWidgets(2));
+    await scene.tap(state);
+    await scene.tap(find.text('合成正片'));
+    expect(scene.workspace.chapters.single.$1, 'beta');
+    for (final tooltip in ['返回匹配', '关闭选源']) {
+      expect(
+        find.ancestor(of: find.byTooltip(tooltip), matching: find.byType(CampusGlassCircleButton)),
+        findsOneWidget,
+      );
+    }
+  });
+
   testWidgets('置顶优先，最近常用的成功番源只加推荐标记', (tester) async {
     final scene = _Scene(tester);
     scene.workspace.sources[1] = const AnimeExtensionItem(id: 'beta', name: '源乙', enabled: true, pinned: true);
@@ -393,6 +419,8 @@ void sourceTests() {
     expect(find.text('超时'), findsOneWidget);
     expect(find.text('需验证'), findsOneWidget);
     expect(find.text('所有番源都没有搜到'), findsOneWidget);
+    expect(find.descendant(of: find.byType(CampusActivityEmpty), matching: find.text('换个名字搜')), findsOneWidget);
+    scene.checkLayout();
     await scene.tap(find.text('重试'));
     expect(scene.workspace.searches.last.$2, ['alpha']);
     expect(find.text('可用'), findsOneWidget);
@@ -602,6 +630,21 @@ void sourceTests() {
     await scene.tap(find.text('联网搜源'));
     expect(scene.workspace.searches, hasLength(1));
     expect(find.text('可用'), findsNWidgets(2));
+  });
+
+  testWidgets('窄屏大字且无离线成品时空态保留联网搜源', (tester) async {
+    final scene = _Scene(tester);
+    scene.workspace.autoBrowseAllowed = false;
+    await scene.open(width: 320, scale: 1.5);
+    final empty = tester.widget<CampusActivityEmpty>(find.byType(CampusActivityEmpty));
+    expect(empty.title, '动漫浏览未联网');
+    expect(empty.subtitle, '还没有下载这部番');
+    expect(scene.workspace.searches, isEmpty);
+    scene.checkLayout();
+    await scene.tap(find.text('联网搜源'));
+    expect(scene.workspace.searches, hasLength(1));
+    expect(find.byType(CampusActivityEmpty), findsNothing);
+    scene.checkLayout();
   });
 
   testWidgets('恢复的片源检索别名仅交给对应来源，搜索全部也保持隔离', (tester) async {

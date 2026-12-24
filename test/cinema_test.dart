@@ -22,9 +22,14 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/pass.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_module_bar.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_collection.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_season_picker.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/cinema_catalog.dart';
 import 'package:superxd/toolbox/cinema/cinema_detail_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
@@ -53,6 +58,7 @@ import 'package:superxd/toolbox/toolbox_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
+import 'anime_ui_support.dart';
 import 'text_fit_support.dart';
 import 'toolbox_test_support.dart';
 
@@ -1685,6 +1691,54 @@ void main() {
 
   // 人工决策见 cinema_page.dart 的 _onQuery 与 _historySlivers、cinema_episodes.dart、cinema_detail_page.dart 的 _onScroll（11-20 只留找片后的界面优化）。
   group('页面', () {
+    testWidgets('普通影院与动漫模式共用胶囊尺寸和菜单边距', (tester) async {
+      final runtime = _RetryCinemaRuntime();
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(392, 800);
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: CinemaPage(runtime: runtime, onSwitchToAnime: () {}, onClearData: () async {}),
+      ));
+      runtime.attempts.single.completeError(const CinemaRuleException('离线'));
+      await tester.pumpAndSettle();
+      Rect glass(String tooltip) =>
+          tester.getRect(find.descendant(of: find.byTooltip(tooltip), matching: find.byType(CampusGlassButtonSurface)));
+      final title = glass('切换模式');
+      final menu = glass('普通模式管理');
+      expect(title.left, 56);
+      expect(title.height, 44);
+      expect(menu.size, const Size.square(44));
+      expect(menu.center.dy, title.center.dy);
+      expect(tester.getTopRight(find.byType(CinemaPage)).dx - menu.right, 14);
+      final label = find.descendant(of: find.byType(CinemaModeTitle), matching: find.byType(RichText)).first;
+      expect(tester.widget<RichText>(label).text.style!.fontSize, 18);
+      final service = AnimeService(workspace: FakeAnimeWorkspace());
+      addTearDown(service.dispose);
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          appBar: CampusModuleBar(
+            title: const AnimeSectionTitle(host: null),
+            actions: [
+              AnimeSeasonButton(service: service, current: (year: 2026, quarter: 1), selected: null, onSelected: (_) {}),
+              CampusMenuButton(label: '动漫操作', onOpen: (_) {}),
+            ],
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(glass('切换模式'), title);
+      expect(glass('动漫操作'), menu);
+      final season = glass('选择季度');
+      expect(season.height, 44);
+      expect(tester.getSize(find.byTooltip('选择季度')).height, 48);
+      await tester.tapAt(season.bottomCenter + const Offset(0, 1));
+      await tester.pumpAndSettle();
+      expect(find.text('选择年份…'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     testWidgets('首页准备失败后重试立即收起错误和重试按钮', (tester) async {
       final runtime = _RetryCinemaRuntime();
       await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: CinemaPage(runtime: runtime)));

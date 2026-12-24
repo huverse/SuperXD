@@ -9,6 +9,7 @@ import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
+import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_collection.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
@@ -19,6 +20,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_history_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_sheet.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 import 'package:superxd/toolbox/toolbox_image.dart';
 
@@ -33,6 +35,11 @@ final _subject = AnimeSubject(
   totalEpisodes: 56,
   updatedAt: _now,
 );
+
+class _EmptyTracker extends FakeAnimeWorkspace implements AnimeTrackingPort {
+  @override
+  Future<AnimeTrackingAccount?> trackingAccount() async => null;
+}
 
 class _CollectionWorkspace extends FakeAnimeWorkspace
     implements AnimeUndoPort, AnimeDownloadsPort, AnimeOfflineIndexPort, AnimeExtensionsPort {
@@ -226,6 +233,11 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
   await tester.pumpAndSettle();
 }
 
+Future<void> _chooseLayout(WidgetTester tester, String name) async {
+  await _tap(tester, find.byTooltip('追番布局'));
+  await _tap(tester, find.text(name));
+}
+
 Finder get _tabs => find.byType(CampusTabs<AnimeFollowStatus?>);
 Finder _tab(String label) => find.descendant(of: _tabs, matching: find.text(label));
 
@@ -274,16 +286,16 @@ void collectionTests() {
     expect(size.height, closeTo(size.width * 1.5, .01));
     expect(find.text('8.5'), findsOneWidget);
     _checkLayout(tester);
-    await _tap(tester, find.byTooltip('切换到列表'));
+    await _chooseLayout(tester, '列表');
     expect(service.settings.followLayout, AnimeFollowLayout.list);
     expect(tester.getSize(find.byType(AnimeCollectionCover)), const Size(56, 84));
     expect(findDotted('8.5 分 · 共 56 集 · 我评 9 分'), findsOneWidget);
     _checkLayout(tester);
-    await _tap(tester, find.byTooltip('切换到纯封面'));
+    await _chooseLayout(tester, '纯封面');
     expect(service.settings.followLayout, AnimeFollowLayout.cover);
     expect(find.byType(AnimePosterImage), findsOneWidget);
     expect(find.text(_subject.title), findsNothing);
-    await _tap(tester, find.byTooltip('切换到网格'));
+    await _chooseLayout(tester, '网格');
     expect(service.settings.followLayout, AnimeFollowLayout.grid);
     expect(find.text(_subject.title), findsOneWidget);
   });
@@ -304,16 +316,14 @@ void collectionTests() {
     await tester.pumpAndSettle();
     final shelf = service.followShelf(null);
     expect(shelf.hasMore, isTrue);
-    await _tap(tester, find.byTooltip('切换到列表'));
+    await _chooseLayout(tester, '列表');
     final title = find.text('合成剧目 18');
     final list = find.byWidgetPredicate((widget) => widget is Scrollable && widget.axisDirection == AxisDirection.down);
     await tester.scrollUntilVisible(title, 350, scrollable: list);
     await tester.pumpAndSettle();
     final top = tester.getTopLeft(list).dy;
     expect(tester.getTopLeft(title).dy, closeTo(top, 1));
-    await tester.longPress(find.byTooltip('切换到纯封面'));
-    await tester.pumpAndSettle();
-    await _tap(tester, find.text('网格'));
+    await _chooseLayout(tester, '网格');
     final card = find.widgetWithText(ToolboxImageButton, '合成剧目 18');
     expect(card.hitTestable(), findsOneWidget);
     expect(tester.getTopLeft(card).dy, closeTo(top, 1));
@@ -342,20 +352,18 @@ void collectionTests() {
     expect(await service.load(), isTrue);
     expect(service.history.any((row) => row.subjectId == _subject.subjectId), isFalse);
     await tester.pumpAndSettle();
-    await _tap(tester, find.byTooltip('切换到列表'));
+    await _chooseLayout(tester, '列表');
     await _tap(tester, find.byTooltip('播放'));
     expect(launches.single.subject.subjectId, _subject.subjectId);
     expect(launches.single.progress?.episodeId, 'e1');
     expect(launches.single.resumeMs, 300000);
   }, episodes: 1);
 
-  _collectionCase('长按追番布局可直达纯封面，继续观看使用本机进度', (tester, service, launches, _) async {
-    await tester.longPress(find.byTooltip('切换到列表'));
-    await tester.pumpAndSettle();
-    await _tap(tester, find.text('纯封面'));
+  _collectionCase('点按追番布局可直达纯封面，继续观看使用本机进度', (tester, service, launches, _) async {
+    await _chooseLayout(tester, '纯封面');
     expect(service.settings.followLayout, AnimeFollowLayout.cover);
-    await _tap(tester, find.byTooltip('切换到网格'));
-    await _tap(tester, find.byTooltip('切换到列表'));
+    await _chooseLayout(tester, '网格');
+    await _chooseLayout(tester, '列表');
     expect(findDotted('在看 · 看到第 1 集', containing: true), findsOneWidget);
     await _tap(tester, find.byTooltip('继续观看'));
     expect(launches.single.episodeId, 'e1');
@@ -394,6 +402,7 @@ void collectionTests() {
     await tester.pump(const Duration(milliseconds: 1));
     await tester.pumpAndSettle();
     expect(find.byType(CampusActivityEmpty), findsOneWidget);
+    expect(find.text('去番剧库搜索'), findsOneWidget);
     await tester.enterText(find.byType(TextField), '抛弃');
     await tester.pump(const Duration(milliseconds: 250));
     await tester.pumpAndSettle();
@@ -405,9 +414,17 @@ void collectionTests() {
   }, allStates: true);
 
   _collectionCase('追番长按锁住翻页，批量移除先确认并保留观看记录', (tester, service, _, _) async {
-    await tester.longPress(find.byType(ToolboxImageButton));
+    final poster = find.byType(ToolboxImageButton);
+    final top = tester.getTopLeft(poster).dy;
+    await tester.longPress(poster);
     await tester.pumpAndSettle();
     expect(find.text('已选 1 部'), findsOneWidget);
+    expect(tester.getTopLeft(poster).dy, top);
+    expect(_tabs, findsOneWidget);
+    expect(_tab('在看').hitTestable(), findsNothing);
+    expect(find.byTooltip('追番布局'), findsOneWidget);
+    final layout = find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '追番布局');
+    expect(tester.widget<IconButton>(layout).onPressed, isNull);
     final batch = tester.widget<CampusBatchBar>(find.byType(CampusBatchBar));
     expect(batch.actions.map((item) => item.label), ['状态', '分组', '分享', '移除']);
     final page = tester.widget<PageView>(find.byType(PageView)).controller!;
@@ -423,9 +440,28 @@ void collectionTests() {
     expect(await service.workspace.listHistory(), hasLength(2));
     expect(find.byType(CampusBatchBar), findsNothing);
     expect(find.byType(CampusIllustratedEmpty), findsOneWidget);
-    expect(find.byType(CampusActionCard), findsOneWidget);
+    expect(find.byType(CampusActionCard), findsNothing);
+    expect(tester.widget<CampusIllustratedEmpty>(find.byType(CampusIllustratedEmpty)).action, isNull);
+    expect(find.text('同步 Bangumi'), findsNothing);
+    expect(find.text('手动添加'), findsNothing);
     _checkLayout(tester);
   }, episodes: 2);
+
+  testWidgets('已接追踪端口的追番空态只保留同步小按钮', (tester) async {
+    final service = AnimeService(workspace: _EmptyTracker());
+    try {
+      expect(await service.load(), isTrue);
+      await animePump(tester, AnimeFollowView(service: service));
+      expect(tester.widget<CampusIllustratedEmpty>(find.byType(CampusIllustratedEmpty)).action, isA<TextButton>());
+      expect(find.text('去发现新番'), findsNothing);
+      expect(find.text('手动添加'), findsNothing);
+      await _tap(tester, find.text('同步 Bangumi'));
+      expect(find.text('动漫同步'), findsOneWidget);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await service.close();
+    }
+  });
 
   _collectionCase('从选择多部进入分组，新建并改名、删除后番剧与评分仍在', (tester, service, _, _) async {
     await _tap(tester, find.byTooltip('更多操作'));
@@ -518,6 +554,38 @@ void collectionTests() {
     await tester.pumpAndSettle();
     expect(find.byType(CampusSwipeAction), findsNWidgets(2));
   }, history: true);
+
+  _collectionCase('历史多选保留并锁定分段，退出后仍停在原页', (tester, _, _, _) async {
+    await _tap(tester, find.text('在线'));
+    final row = find.byType(CampusSwipeAction);
+    final top = tester.getTopLeft(row).dy;
+    await tester.longPress(row);
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 集'), findsOneWidget);
+    expect(tester.getTopLeft(row).dy, top);
+    final segment = tester.widget<CampusSegmented<AnimeHistoryScope>>(find.byType(CampusSegmented<AnimeHistoryScope>));
+    expect(segment.selected, AnimeHistoryScope.online);
+    expect(segment.onSelected, isNull);
+    await _tap(tester, find.byTooltip('关闭'));
+    expect(tester.getTopLeft(row).dy, top);
+    await _tap(tester, find.text('离线'));
+    expect(find.text('已下载'), findsOneWidget);
+  }, history: true);
+
+  _collectionCase('历史范围为空仍可切换，只有开启仅看已下载才显示关闭按钮', (tester, service, _, _) async {
+    await _tap(tester, find.text('离线'));
+    expect(find.text('没有离线观看记录'), findsOneWidget);
+    expect(tester.widget<CampusActivityEmpty>(find.byType(CampusActivityEmpty)).action, isNull);
+    await _tap(tester, find.text('在线'));
+    service.setOnlyDownloaded(true);
+    await tester.pumpAndSettle();
+    expect(find.text('没有在线观看记录'), findsOneWidget);
+    await _tap(tester, find.text('关闭仅看已下载'));
+    expect(service.onlyDownloaded, isFalse);
+    expect(find.byType(CampusSwipeAction), findsOneWidget);
+    final segment = tester.widget<CampusSegmented<AnimeHistoryScope>>(find.byType(CampusSegmented<AnimeHistoryScope>));
+    expect(segment.selected, AnimeHistoryScope.online);
+  }, history: true, episodes: 1);
 
   _collectionCase('历史按校园日分组，已看完不画进度，点击封面只进入详情', (tester, service, launches, _) async {
     expect(find.byType(PageView), findsNothing);
@@ -663,6 +731,7 @@ void collectionTests() {
     expect(await service.setIncognito(true), isTrue);
     await tester.pumpAndSettle();
     expect(find.byType(AnimeIncognitoBar), findsOneWidget);
+    expect(tester.widget<CampusModuleBar>(find.byType(CampusModuleBar)).incognito, isTrue);
     expect(find.byType(CampusSwipeAction), findsNWidgets(2));
   }, history: true);
 
@@ -750,6 +819,8 @@ void collectionTests() {
       expect(await service.workspace.listHistory(), isEmpty);
       expect(service.history, isEmpty);
       expect(find.byType(CampusIllustratedEmpty), findsOneWidget);
+      expect(find.byType(CampusSegmented<AnimeHistoryScope>), findsNothing);
+      expect(find.byTooltip('选择'), findsNothing);
       expect(find.text('撤销'), findsNothing);
     }, history: true);
   }

@@ -522,19 +522,12 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> implements AnimeS
 
   Widget _emptyDay(int day) {
     final filtered = (_week![day]?.isNotEmpty ?? false) && _options.filters.isNotEmpty;
-    final today = _today.weekday;
     return CampusActivityEmpty(
       icon: filtered ? CampusIcons.filter : CampusIcons.video,
       title: filtered ? '没有符合条件的番' : '这天没有放送',
       action: filtered
           ? TextButton.icon(onPressed: _clear, icon: const CampusIcon(CampusIcons.close), label: const Text('清除筛选'))
-          : day == today
-          ? null
-          : TextButton.icon(
-              onPressed: () => _select(today),
-              icon: const CampusIcon(CampusIcons.undo),
-              label: const Text('回到今天'),
-            ),
+          : null,
     );
   }
 }

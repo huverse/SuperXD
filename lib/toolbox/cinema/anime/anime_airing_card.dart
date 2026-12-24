@@ -57,7 +57,6 @@ class AnimeAiringCard extends StatelessWidget {
     final rated = subject.ratingScore.isFinite && subject.ratingScore > 0;
     return CampusSurface(
       padding: const EdgeInsets.all(CampusGap.medium),
-      radius: CampusGap.medium,
       onTap: () => AnimeRoutes.detail(context, service, subject),
       child: Row(
         children: [

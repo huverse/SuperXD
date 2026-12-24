@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_controls.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
@@ -14,6 +15,7 @@ class _ControlEngine extends Fake implements CinemaEngine {
   final playing = StreamController<bool>.broadcast(sync: true);
   final seeks = <Duration>[];
   final rates = <double>[];
+  final savedRates = <double>[];
   final volumes = <double>[];
   final actions = <String>[];
   var fit = CinemaFit.automatic;
@@ -66,6 +68,7 @@ Future<_ControlEngine> _mount(
   String? error,
   bool drawer = false,
   bool accessible = false,
+  bool disableAnimations = false,
   bool busy = false,
   bool opening = false,
   bool Function()? canSeek,
@@ -83,8 +86,12 @@ Future<_ControlEngine> _mount(
     MaterialApp(
       theme: campusTheme(),
       builder: (context, child) => MediaQuery(
-        data: MediaQuery.of(context)
-            .copyWith(textScaler: TextScaler.linear(textScale), accessibleNavigation: accessible, padding: padding),
+        data: MediaQuery.of(context).copyWith(
+          textScaler: TextScaler.linear(textScale),
+          accessibleNavigation: accessible,
+          disableAnimations: disableAnimations,
+          padding: padding,
+        ),
         child: child!,
       ),
       home: Scaffold(
@@ -110,7 +117,11 @@ Future<_ControlEngine> _mount(
             error: error,
             fit: engine.fit,
             onFit: (fit) => engine.fit = fit,
-            onRate: engine.rates.add,
+            onRate: (rate) {
+              engine.rates.add(rate);
+              engine.savedRates.add(rate);
+            },
+            onTemporaryRate: engine.rates.add,
             onSeek: engine.seeks.add,
             onPlayPause: () => action('切换播放'),
             onBack: () => action('返回'),
@@ -166,6 +177,8 @@ void registerControlsTests() {
       expect(find.textContaining('+09:00'), findsNothing);
       expect(engine.seeks, isEmpty);
       await tester.pump(cinemaControlsHide);
+      expect(find.byTooltip('暂停').hitTestable(), findsNothing);
+      await tester.pump(const Duration(milliseconds: 200));
       expect(find.byTooltip('暂停'), findsNothing);
     });
 
@@ -233,21 +246,47 @@ void registerControlsTests() {
       await finger.up();
       await tester.pump();
       expect(engine.rates, [cinemaLongPressSpeed, 1.25]);
+      expect(engine.savedRates, isEmpty);
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('播放时控件自动收起，点画面唤回后可打开弹幕面板', (tester) async {
+    testWidgets('上下栏和锁键用 200ms 同步淡入淡出，收起即交还画面手势', (tester) async {
       final engine = await _mount(tester, playing: true);
       final button = find.byTooltip('弹幕').hitTestable();
+      const half = Duration(milliseconds: 100);
+      void expectHalfOpacity() {
+        for (final tip in ['返回', '锁定', '弹幕']) {
+          final opacity = find.ancestor(of: find.byTooltip(tip), matching: find.byType(Opacity));
+          expect(tester.widget<Opacity>(opacity.first).opacity, closeTo(.5, .01), reason: tip);
+        }
+      }
+
       expect(button, findsOneWidget);
       await tester.pump(cinemaControlsHide);
-      await tester.pumpAndSettle();
       expect(button, findsNothing);
+      await tester.pump(half);
+      expectHalfOpacity();
+      await tester.pump(half);
+      expect(find.byType(Slider, skipOffstage: false), findsNothing);
       await tester.tapAt(point);
       await tester.pump(const Duration(milliseconds: 350));
-      await tester.pumpAndSettle();
+      await tester.pump(half);
+      expectHalfOpacity();
+      await tester.pump(half);
       await tester.tap(button);
       expect(engine.actions, ['弹幕']);
+    });
+
+    testWidgets('系统减少动画时控件直接收起，唤回后保留顶栏状态', (tester) async {
+      await _mount(tester, playing: true, disableAnimations: true);
+      final back = find.byTooltip('返回');
+      final original = tester.element(back);
+      await tester.pump(cinemaControlsHide);
+      expect(back, findsNothing);
+      expect(find.byType(Slider, skipOffstage: false), findsNothing);
+      await tester.tapAt(point);
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(tester.element(back.hitTestable()), same(original));
     });
 
     testWidgets('右侧向上滑动调高音量，限制在内核音量范围', (tester) async {
@@ -296,6 +335,7 @@ void registerControlsTests() {
 
       await choose('倍速', cinemaSpeedLabel(1.5));
       expect(engine.rates, [1.5]);
+      expect(engine.savedRates, [1.5]);
       await choose('画面比例', CinemaFit.crop.label);
       expect(engine.fit, CinemaFit.crop);
     });
@@ -345,6 +385,12 @@ void registerControlsTests() {
       expect(find.textContaining('%'), findsNothing);
       expect(find.text('15 分钟'), findsOneWidget);
       expect(find.textContaining(RegExp(r'^\d{2}:\d{2}$')), findsWidgets);
+      Widget glyph(String tip) => tester
+          .widget<IconButton>(find.byWidgetPredicate((widget) => widget is IconButton && widget.tooltip == tip))
+          .icon;
+      expect(glyph('弹幕'), isA<CustomPaint>());
+      expect((glyph('评论') as CampusIcon).icon, CampusIcons.messagesSelected);
+      expect((glyph('字幕') as CampusIcon).icon, CampusIcons.captions);
       const tips = ['选集', '换源', '评论', '弹幕', '字幕', '一起看', '片头片尾', '播放设置', '下一集'];
       for (final tip in tips) {
         await tester.tap(find.byTooltip(tip).hitTestable());

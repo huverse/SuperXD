@@ -64,6 +64,8 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView>
   late final _layoutFade = AnimationController(
     vsync: this,
     value: 1,
+    // 等待本机写入时仍保留旧海报，避免存储繁忙时整栏空白。
+    lowerBound: .6,
     duration: const Duration(milliseconds: 120),
     reverseDuration: const Duration(milliseconds: 80),
   );
@@ -72,6 +74,7 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView>
   final _scroll = {for (final feed in _Feed.values) feed: ScrollController()};
   _Feed _selected = _Feed.trending;
   int? _animatingTo;
+  bool _savingDensity = false;
 
   @override
   void dispose() {
@@ -109,16 +112,12 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView>
   }
 
   Future<void> _density(BuildContext anchor) async {
-    final density = await showCampusMenu(
-      anchor,
-      selected: widget.service.discoverDensity,
-      items: const [
-        CampusMenuItem(value: AnimePosterDensity.grid, label: '标准', icon: CampusIcons.gridView),
-        CampusMenuItem(value: AnimePosterDensity.comfortable, label: '宽松', icon: CampusIcons.images),
-        CampusMenuItem(value: AnimePosterDensity.cover, label: '紧凑', icon: CampusIcons.coverView),
-      ],
-    );
-    if (!mounted || density == null || density == widget.service.discoverDensity || _layoutFade.isAnimating) return;
+    final service = widget.service;
+    final generation = service.dataGeneration;
+    final density = await showCampusMenu(anchor, selected: service.discoverDensity, items: kAnimeDensityItems);
+    if (!mounted || service != widget.service || density == null || density == service.discoverDensity) return;
+    if (generation != service.dataGeneration || _savingDensity || _layoutFade.isAnimating) return;
+    setState(() => _savingDensity = true);
     final animate = CampusMotion.allowed(context);
     if (animate) {
       try {
@@ -128,25 +127,38 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView>
       }
     }
     if (!mounted) return;
+    if (service != widget.service || generation != service.dataGeneration) {
+      setState(() => _savingDensity = false);
+      _layoutFade.value = 1;
+      return;
+    }
     final feed = _selected;
     final controller = _scroll[feed]!;
     final sliver = _grids[feed]!.currentContext?.findRenderObject();
+    double? target;
     if (sliver is RenderSliver && sliver.geometry != null && sliver.constraints.scrollOffset > 0) {
       // 两种密度的行高与列数都可能不同。按同一网格委托换算首个可见条目的新位置。
       final bounds = sliver.constraints;
-      final old = widget.service.discoverDensity.gridDelegate(context, bounds.crossAxisExtent);
+      final old = service.discoverDensity.gridDelegate(context, bounds.crossAxisExtent);
       final next = density.gridDelegate(context, bounds.crossAxisExtent);
       final row = (bounds.scrollOffset / (old.mainAxisExtent! + old.mainAxisSpacing)).floor();
       final targetRow = row * old.crossAxisCount ~/ next.crossAxisCount;
-      final target = bounds.precedingScrollExtent + targetRow * (next.mainAxisExtent! + next.mainAxisSpacing);
+      target = bounds.precedingScrollExtent + targetRow * (next.mainAxisExtent! + next.mainAxisSpacing);
+    }
+    final saved = await service.setDiscoverDensity(density);
+    if (!mounted) return;
+    setState(() => _savingDensity = false);
+    if (animate) _layoutFade.forward();
+    if (service != widget.service || generation != service.dataGeneration) return;
+    if (!saved) {
+      showCampusToast(context, '保存海报版式失败');
+    } else if (target case final offset?) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && feed == _selected && controller.hasClients) {
-          controller.jumpTo(target.clamp(0.0, controller.position.maxScrollExtent));
+          controller.jumpTo(offset.clamp(0.0, controller.position.maxScrollExtent));
         }
       });
     }
-    widget.service.setDiscoverDensity(density);
-    if (animate) _layoutFade.forward();
   }
 
   @override
@@ -170,7 +182,8 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView>
                 label: '海报版式',
                 size: 44,
                 icon: const CampusIcon(CampusIcons.gridView),
-                onPressed: () => _density(anchor),
+                busy: _savingDensity,
+                onPressed: _savingDensity ? null : () => _density(anchor),
               ),
             ),
         ],
@@ -269,6 +282,7 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
   Completer<void>? _pending;
   Object? _error;
   bool _retryRefresh = false;
+  bool _preview = false;
 
   @override
   bool get wantKeepAlive => true;
@@ -289,6 +303,8 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
   void _syncAccess() {
     final allowed = _browse?.autoBrowseAllowed == true;
     if (!widget.active || !allowed) _cancel();
+    // 激活后沿用已经露出的占位，直到首批数据或错误返回。
+    if (!widget.active && allowed && _loadedAt == null) _preview = true;
     if (widget.active && allowed && _loadedAt == null && _pending == null && _error == null) {
       unawaited(_fetch(userInitiated: false));
     }
@@ -377,6 +393,7 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
         if (!append) {
           _ids.clear();
           _items.clear();
+          _preview = false;
           _loadedAt = DateTime.now().toUtc();
           _source = page.source;
           _queryDate = date;
@@ -397,6 +414,7 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
       campusLog('[Anime] action=discover feed=${widget.feed.name} errorType=${error.runtimeType}\n$stack');
       setState(() {
         _pending = null;
+        _preview = false;
         _error = error;
         _retryRefresh = refresh;
       });
@@ -528,7 +546,7 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
       title: _tag == null ? '暂无推荐' : '没有「$_tag」相关的番',
       action: _tag == null
           ? null
-          : FilledButton.icon(
+          : TextButton.icon(
               onPressed: () => _choose(null),
               icon: const CampusIcon(CampusIcons.gridView),
               label: const Text('看全部'),
@@ -554,7 +572,7 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
     final resume = widget.feed == _Feed.trending && service.continueWatching.isNotEmpty;
     final stale = _items.isNotEmpty && _error != null && _retryRefresh;
     final empty = _items.isEmpty && _pending == null && _next == null;
-    final loading = _pending != null && _loadedAt == null;
+    final loading = _browse?.autoBrowseAllowed == true && _loadedAt == null && _error == null;
     return CampusScrollFade(
       bottom: MediaQuery.paddingOf(context).bottom,
       child: CustomScrollView(
@@ -592,9 +610,11 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
               final visible = (bounds.remainingPaintExtent / rowHeight).ceil();
               return SliverToBoxAdapter(
                 child: AnimeSkeleton.posters(
+                  label: '正在加载${widget.feed.label}',
                   density: density,
                   count: (visible + 1) * grid.crossAxisCount,
                   loading: loading,
+                  preview: _preview,
                 ),
               );
             },
@@ -612,7 +632,7 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
                 onOpen: (subject) => AnimeRoutes.detail(context, service, subject),
               ),
             )
-          else if (empty && (_loadedAt != null || _error != null || _browse?.autoBrowseAllowed != true))
+          else if (empty && !loading)
             SliverPadding(
               padding: campusScrollPadding(context, EdgeInsets.zero),
               sliver: SliverFillRemaining(hasScrollBody: false, child: _empty()),

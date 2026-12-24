@@ -334,7 +334,7 @@ class _AnimeMoreViewState extends State<AnimeMoreView> implements AnimeSectionHa
                 _metrics(),
                 const SizedBox(height: CampusGap.medium),
                 _switches(context),
-                const CampusSectionHeader(title: '内容'),
+                const SizedBox(height: CampusGap.medium),
                 CampusSettingGroup(
                   rows: [
                     _row(
@@ -353,7 +353,7 @@ class _AnimeMoreViewState extends State<AnimeMoreView> implements AnimeSectionHa
                     ),
                   ],
                 ),
-                const CampusSectionHeader(title: '同步'),
+                const SizedBox(height: CampusGap.medium),
                 CampusSettingGroup(
                   rows: [
                     _row(
@@ -372,7 +372,7 @@ class _AnimeMoreViewState extends State<AnimeMoreView> implements AnimeSectionHa
                     ),
                   ],
                 ),
-                const CampusSectionHeader(title: '其他'),
+                const SizedBox(height: CampusGap.medium),
                 CampusSettingGroup(
                   rows: [
                     _row('存储与缓存', CampusIcons.folder, _storage, () => AnimeRoutes.storage(context, service)),

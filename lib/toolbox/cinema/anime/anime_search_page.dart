@@ -278,15 +278,7 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
   }
 
   Future<void> _chooseDensity(BuildContext anchor) async {
-    final next = await showCampusMenu<AnimePosterDensity>(
-      anchor,
-      selected: _density,
-      items: const [
-        CampusMenuItem(value: AnimePosterDensity.grid, label: '标准', icon: CampusIcons.gridView),
-        CampusMenuItem(value: AnimePosterDensity.comfortable, label: '宽松', icon: CampusIcons.coverView),
-        CampusMenuItem(value: AnimePosterDensity.cover, label: '紧凑', icon: CampusIcons.nonogram),
-      ],
-    );
+    final next = await showCampusMenu(anchor, selected: _density, items: kAnimeDensityItems);
     if (!mounted || next == null || next == _density) return;
     if (_scroll.hasClients) {
       final width = _scroll.position.context.storageContext.size!.width;
@@ -505,26 +497,15 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
     );
   }
 
-  Widget _localNotice() => Container(
-    color: CampusPalette.of(context).attention.withValues(alpha: .08),
-    padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.tight),
-    child: Row(
-      spacing: CampusGap.small,
-      children: [
-        Expanded(
-          child: BalancedText(
-            _service.settings.incognito ? '仅搜索本机追番' : '仅搜索本机追番和历史',
-            style: Theme.of(context).textTheme.bodyMedium,
-          ),
-        ),
-        if (_browse != null && _query != null)
-          TextButton.icon(
+  Widget _localNotice() => AnimeNoticeBar(
+    message: _service.settings.incognito ? '仅搜索本机追番' : '仅搜索本机追番和历史',
+    action: _browse != null && _query != null
+        ? TextButton.icon(
             onPressed: () => _submit(_query!, local: false),
             icon: const CampusIcon(CampusIcons.web, size: 18),
             label: const Text('联网搜索'),
-          ),
-      ],
-    ),
+          )
+        : null,
   );
 
   Widget _filterStrip(List<_Filter> filters) {
@@ -619,13 +600,13 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
         alignment: WrapAlignment.center,
         children: [
           if (_browse != null)
-            FilledButton.icon(
+            TextButton.icon(
               onPressed: _filters,
               icon: const CampusIcon(CampusIcons.filter),
               label: const Text('按条件查找'),
             ),
           if (!_local)
-            FilledButton.icon(
+            TextButton.icon(
               onPressed: () => _submit(_query!, local: true),
               icon: const CampusIcon(CampusIcons.history),
               label: const Text('搜本机记录'),
@@ -665,6 +646,7 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
                 builder: (context, box) {
                   final grid = _density.gridDelegate(context, box.maxWidth);
                   return AnimeSkeleton.posters(
+                    label: '正在加载搜索结果',
                     density: _density,
                     count: grid.crossAxisCount * (1 + (box.maxHeight / grid.mainAxisExtent!).ceil()),
                     loading: _loading && !_appending,

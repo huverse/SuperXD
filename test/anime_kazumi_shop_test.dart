@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/domain/anime_kazumi_rule.dart';
 import 'package:superxd/gateway/anime/anime_kazumi_catalog.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_kazumi_shop.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
@@ -114,6 +115,11 @@ void main() {
     expect(workspace.installed['first']?.rule?.version, '1.0');
     expect(find.text('已安装 1'), findsOneWidget);
     expect(find.text('安装'), findsNothing);
+    await tap(tester, find.text('可更新 0'));
+    expect(find.text('没有匹配的规则'), findsOneWidget);
+    await tap(tester, find.text('清除筛选'));
+    expect(find.text('SECOND'), findsOneWidget);
+    expect(workspace.requests, ['']);
   });
 
   testWidgets('点分版本按数值逐段比较，全部更新分批执行并隔离单条失败', (tester) async {
@@ -174,11 +180,28 @@ void main() {
     expect(workspace.batches, isEmpty);
   });
 
-  testWidgets('窄屏与大字号下长规则名及作者能换行', (tester) async {
-    workspace.offers.add(_offer('合成规则' * 8, '1.0', author: '合成作者' * 8));
+  testWidgets('规则共用一张按需构建的分组卡，短标题与安装按钮同行', (tester) async {
+    workspace.offers.addAll(List.generate(100, (i) => _offer('规则${i.toString().padLeft(2, '0')}', '1.0')));
+    await open(tester, width: 411, scale: 1);
+    final group = find.ancestor(of: find.text('规则00'), matching: find.byType(CampusSettingGroup));
+    expect(group, findsOneWidget);
+    expect(find.descendant(of: group, matching: find.text('规则01')), findsOneWidget);
+    expect(find.descendant(of: group, matching: find.byType(Divider)), findsWidgets);
+    expect(find.text('规则99'), findsNothing);
+    final firstRow = find.byKey(const ValueKey('规则00'));
+    final button = find.descendant(of: firstRow, matching: find.text('安装'));
+    expect(tester.getCenter(firstRow).dy, closeTo(tester.getCenter(button).dy, 1));
+  });
+
+  testWidgets('窄屏与大字号下长规则名及作者能换行，安装按钮不挤占标题', (tester) async {
+    final name = '合成规则' * 8;
+    workspace.offers.add(_offer(name, '1.0', author: '合成作者' * 8));
     await open(tester, width: 320, scale: 2);
     await tester.scrollUntilVisible(find.text('安装'), 160, scrollable: find.byType(Scrollable).first, maxScrolls: 40);
     await tester.pumpAndSettle();
+    final title = find.text(name);
+    expect(tester.getSize(title).width, greaterThan(200));
+    expect(tester.getBottomRight(title).dy, lessThan(tester.getTopLeft(find.text('安装')).dy));
     expect(tester.takeException(), isNull);
   });
 }

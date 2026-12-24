@@ -11,30 +11,71 @@ import 'package:superxd/theme/dot_separated_text.dart';
 
 /// 设置项的留白和点击反馈铺到分组卡边缘。
 class CampusSettingGroup extends StatelessWidget {
-  const CampusSettingGroup({super.key, required this.rows});
+  const CampusSettingGroup({super.key, required this.rows}) : _itemCount = 0, _itemBuilder = null, dividerIndent = null;
+
+  /// 长列表按需构建，仍共用整组的卡片底色、圆角和行距。
+  const CampusSettingGroup.sliver({
+    super.key,
+    required this._itemCount,
+    required IndexedWidgetBuilder this._itemBuilder,
+    this.dividerIndent,
+  }) : rows = const [];
 
   final List<Widget> rows;
+  final int _itemCount;
+  final IndexedWidgetBuilder? _itemBuilder;
+  final double? dividerIndent;
 
   @override
   Widget build(BuildContext context) {
     final divider = CampusPalette.of(context).outlineSubtle;
+    Widget separator(Widget row) => Divider(
+      height: 1,
+      indent:
+          dividerIndent ??
+          (row is CampusSettingRow && row.icon == null
+              ? CampusGap.large
+              : CampusGap.large + _iconSize + CampusGap.medium),
+      color: divider,
+    );
+    // 放在卡片内部，覆盖贴边分组的通用行距，不影响分组外的开关与列表。
+    Widget themed(Widget child) => ListTileTheme.merge(
+      contentPadding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+      horizontalTitleGap: CampusGap.medium,
+      minTileHeight: 60,
+      minVerticalPadding: CampusGap.small,
+      child: child,
+    );
+    final builder = _itemBuilder;
+    if (builder != null) {
+      return CampusSliverCard(
+        sliver: themed(
+          SliverList.builder(
+            itemCount: _itemCount,
+            itemBuilder: (context, index) {
+              final row = builder(context, index);
+              return CampusCardRow(
+                first: index == 0,
+                last: index == _itemCount - 1,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [if (index > 0) separator(row), row],
+                ),
+              );
+            },
+          ),
+        ),
+      );
+    }
     return CampusSurface(
       padding: EdgeInsets.zero,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (final (index, row) in rows.indexed) ...[
-            if (index > 0)
-              Divider(
-                height: 1,
-                indent: row is CampusSettingRow && row.icon == null
-                    ? CampusGap.large
-                    : CampusGap.large + _iconSize + CampusGap.medium,
-                color: divider,
-              ),
-            row,
+      child: themed(
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (final (index, row) in rows.indexed) ...[if (index > 0) separator(row), row],
           ],
-        ],
+        ),
       ),
     );
   }
@@ -50,6 +91,7 @@ class CampusSettingRow extends StatelessWidget {
     this.subtitle,
     this.status,
     this.statusWarning = false,
+    this.destructive = false,
     this.unavailable,
     this.busy = false,
     this.trailing,
@@ -61,6 +103,7 @@ class CampusSettingRow extends StatelessWidget {
   final String? subtitle;
   final String? status;
   final bool statusWarning;
+  final bool destructive;
   final String? unavailable;
   final bool busy;
   final Widget? trailing;
@@ -72,7 +115,12 @@ class CampusSettingRow extends StatelessWidget {
     final disabled = busy || unavailable != null;
     final detail = unavailable ?? subtitle;
     final text = Theme.of(context).textTheme;
-    final titleStyle = unavailable == null ? text.bodyLarge : text.bodyLarge?.copyWith(color: palette.onSurfaceVariant);
+    final tint = unavailable != null
+        ? palette.onSurfaceVariant
+        : destructive
+        ? palette.danger
+        : null;
+    final titleStyle = tint == null ? text.bodyLarge : text.bodyLarge?.copyWith(color: tint);
     final secondary = text.bodyMedium?.copyWith(color: palette.onSurfaceVariant);
     final statusStyle = secondary?.copyWith(
       color: statusWarning ? palette.attentionText : palette.onSurfaceVariant,
@@ -126,15 +174,11 @@ class CampusSettingRow extends StatelessWidget {
           child: Row(
             children: [
               if (icon != null) ...[
-                CampusIcon(
-                  icon!,
-                  size: _iconSize,
-                  color: unavailable == null ? palette.primary : palette.onSurfaceVariant,
-                ),
+                CampusIcon(icon!, size: _iconSize, color: tint ?? palette.primary),
                 const SizedBox(width: CampusGap.medium),
               ],
               Expanded(child: content()),
-              if (busy || trailing != null || (!disabled && onTap != null)) ...[
+              if (busy || trailing != null || (!disabled && !destructive && onTap != null)) ...[
                 const SizedBox(width: CampusGap.tight),
                 if (busy)
                   const CampusProgressRing(size: 20, child: SizedBox.shrink())

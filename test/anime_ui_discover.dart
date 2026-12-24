@@ -42,6 +42,7 @@ class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
   bool discoverCancelled = false;
   bool recent = false;
   bool searchFail = false;
+  bool failSave = false;
   bool completed = false;
   final pending = Completer<AnimeSubjectsPage>();
   final requests = <(String?, int, bool)>[];
@@ -55,6 +56,12 @@ class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
     _flower.subjectId: AnimeFollowStatus.watching,
   };
   AnimePlayLaunchRequest? launch;
+
+  @override
+  Future<void> saveSettings(AnimeSettings settings) async {
+    if (failSave) throw StateError('保存失败');
+    await super.saveSettings(settings);
+  }
 
   @override
   Future<List<AnimeSearchHistoryItem>> listSearchHistory() async => const [];
@@ -121,6 +128,7 @@ class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
       unawaited(cancel?.then<void>((_) => discoverCancelled = true));
       return pending.future;
     }
+    if (tag == '校园') return const AnimeSubjectsPage(items: [], hasMore: false, nextOffset: 0);
     if (tag == '奇幻' && offset == 0) {
       return AnimeSubjectsPage(
         items: [_entry(5, '奇幻 番剧'), for (var i = 1; i < 39; i++) _entry(20 + i, '长列表第$i部')],
@@ -257,6 +265,53 @@ void main() {
         expect(cover.aspectRatio, closeTo(2 / 3, 0.001));
         expect(scanTexts(tester).where((issue) => issue.kind.contains('clip')), isEmpty);
       }
+    });
+  });
+
+  testWidgets('392dp 翻页中途相邻筛选条各自裁剪，未访问栏有骨架且不发请求', (tester) async {
+    await _withBrowse(tester, width: 392, scale: 1, (workspace, service) async {
+      final pages = find.byType(PageView);
+      final controller = tester.widget<PageView>(pages).controller!;
+      final drag = await tester.startGesture(tester.getCenter(pages));
+      await drag.moveBy(const Offset(-28, 0));
+      await tester.pump();
+      await drag.moveBy(Offset(controller.offset - 190, 0));
+      await tester.pump();
+      // 快速滑切经过的时间可能短于通用骨架的 150ms 延迟。
+      expect(find.byType(CampusSkeletonBox), findsWidgets);
+      await tester.pump(const Duration(milliseconds: 160));
+      expect(controller.page, closeTo(.485, .01));
+      expect(workspace.searches, isEmpty);
+      expect(find.byType(CampusSkeletonBox), findsWidgets);
+      expect(find.bySemanticsLabel('正在加载本季新番'), findsOneWidget);
+      final strips = find.byType(AnimeEdgeStrip);
+      expect(strips, findsNWidgets(2));
+      final left = tester.getRect(strips.first);
+      final right = tester.getRect(strips.last);
+      expect(left.right, closeTo(right.left, .01));
+      expect(left.width, 392);
+      for (final strip in [strips.first, strips.last]) {
+        final clip = find.descendant(of: strip, matching: find.byType(ClipRect)).first;
+        expect(tester.getRect(clip), tester.getRect(strip));
+        expect(tester.widget<ClipRect>(clip).clipBehavior, Clip.hardEdge);
+        final list = find.descendant(of: strip, matching: find.byType(ListView));
+        expect(tester.widget<ListView>(list).clipBehavior, Clip.none);
+      }
+      await drag.moveBy(const Offset(-96, 0));
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(workspace.searches, hasLength(1));
+      expect(find.text('当季番剧'), findsOneWidget);
+    });
+  });
+
+  testWidgets('推荐无匹配标签时用小按钮恢复全部', (tester) async {
+    await _withBrowse(tester, (workspace, service) async {
+      await _tap(tester, find.text('校园'));
+      final empty = tester.widget<CampusActivityEmpty>(find.byType(CampusActivityEmpty));
+      expect(empty.action, isA<TextButton>());
+      await _tap(tester, find.text('看全部'));
+      expect(find.text('星轨'), findsOneWidget);
     });
   });
 
@@ -526,6 +581,21 @@ void main() {
       expect(find.byType(AnimeStaleBar), findsNothing);
       expect(find.text('更新推荐'), findsOneWidget);
       expect(find.text('星轨'), findsNothing);
+    });
+  });
+
+  testWidgets('推荐密度保存失败不改版式或滚动位置', (tester) async {
+    await _withBrowse(tester, (workspace, service) async {
+      await _tap(tester, find.text('奇幻'));
+      final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+      scroll.jumpTo(700);
+      await tester.pumpAndSettle();
+      workspace.failSave = true;
+      await _tap(tester, find.byTooltip('海报版式'));
+      await _tap(tester, find.text('宽松'));
+      expect(find.text('保存海报版式失败'), findsOneWidget);
+      expect(scroll.offset, closeTo(700, .01));
+      expect(service.discoverDensity, AnimePosterDensity.grid);
     });
   });
 

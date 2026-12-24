@@ -105,6 +105,7 @@ Future<void> openAnimePlayer(
     workspace: workspace,
     service: service,
     displayOrientation: displayOrientation,
+    initialEngine: animePlaybackEngine(workspace.currentSettings.readDefault(AnimeDefault.playbackEngine)),
     createEngine:
         createEngine ??
         (kind) => campusIsOhos

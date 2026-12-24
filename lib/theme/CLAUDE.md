@@ -13,9 +13,9 @@
   - campusFieldGap 随浮标字号留空，campusSystemOverlay 保持系统栏透明。CampusScrollBehavior 弹性回弹、不拉伸玻璃，iOS 拖动收键盘。按压整块变暗不用水波。CampusBackground 仅作兼容。
   - campus_icons.dart 映射 Lucide。反选用 invertSelection，与 replaceSchedule 共用替换图标及系统符号。CampusIcon 负责静态图标和 iOS 返回尖角，CampusMorphIcon 仅切换时挂形变。启动用 configureCampusIcons 与 precacheCampusMorphIcons。CampusMenuGlyph 自绘两长一短的侧栏图标。
 - 模块共用组件：
-  - campus_module_bar.dart 的 CampusModuleBar 处理返回、多选关闭和无痕提示。CampusModeTitle 按余宽切短名，CampusBarSearch 复用页面持有的控制器与焦点，筛选留给页面。
+  - campus_module_bar.dart 的 CampusModuleBar 处理返回、多选关闭和无痕图标，操作触区与视觉尺寸见类内决策。CampusModeTitle 按两种模式较长名称量宽，余宽不足切短名。CampusBarSearch 复用页面持有的控制器与焦点。
   - campus_tabs.dart 的 CampusTabs 按选中字重量宽，放不下时横滚并居中。PageController 驱动下划线，减少动画时只跟随选中项。
-  - campus_setting_row.dart 的 CampusSettingRow 与 CampusSettingGroup 提供设置行和分组卡。长状态折到下方，忙碌和不可用时禁用操作。
+  - campus_setting_row.dart 的 CampusSettingGroup 统一组内列表与开关留白，长列表用 sliver 按需建行。CampusSettingRow 长状态折到下方，忙碌和不可用时禁用操作，破坏操作省略导航箭头。
   - campus_metrics.dart 的 CampusMetrics 按最宽指标整组改排。嵌入已有卡片用 content，读屏可提供完整值。
   - campus_empty.dart 的 CampusActivityEmpty、CampusIllustratedEmpty 和 CampusActionCard 提供图标空态、扇形插画和行动卡。书架单独复用插画。
   - campus_section_header.dart 的 CampusSectionHeader 提供分区标题、数量与行尾操作，漫画日期头复用默认样式。
@@ -110,7 +110,7 @@
 
 # 测试
 
-- campus_module_kit_test.dart 覆盖共享组件排版、原地搜索、分栏跟手、左滑和读屏、骨架时序、减少动画、菜单符号及奖牌文字对比度。
+- campus_module_kit_test.dart 覆盖顶栏视觉尺寸与触区、分组对齐与按需构建、原地搜索、分栏跟手、左滑和读屏、骨架时序、减少动画、菜单符号及奖牌文字对比度。
 - app_pr7_polish_test.dart 检查原地回读、菜单锚点、刷新互斥、原生符号与搜索框空态高度和清空触区。
 - navigation_drag_test.dart 覆盖底栏拖动、跨栏图文复用、光随指动、弹性回位、栏目数变化与同一面板内的操作条切换。campus_glass_test.dart 检查悬浮栏双影、各配色对比度及自绘头图切换渐隐时保留滚动位置。
 - campus_smart_reach_test.dart：握姿订阅、动画、嵌套分享、动态启用与页面载荷和临时文件生命周期。

@@ -18,7 +18,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_collection.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
-import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart' show AnimeWidth;
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart' show AnimeWidth, CampusActivityEmpty;
 import 'package:superxd/toolbox/toolbox_image.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 
@@ -298,7 +298,9 @@ class AnimeRelatedSliver extends StatelessWidget {
             ),
           ],
         if (!series.truncated && series.books.isEmpty && sequence.isEmpty && series.moviesOva.isEmpty && others.isEmpty)
-          const SliverToBoxAdapter(child: Center(child: Text('暂无关联作品'))),
+          const SliverToBoxAdapter(
+            child: CampusActivityEmpty(title: '暂无关联作品', icon: CampusIcons.library),
+          ),
       ],
     );
   }

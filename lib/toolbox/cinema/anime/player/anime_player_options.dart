@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'package:superxd/domain/anime_models.dart' show AnimeDefault;
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_field_table.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
@@ -168,6 +169,8 @@ class AnimePlayerOptionsPanel extends StatefulWidget {
     this.mirrored,
     this.onMirror,
     this.gestures,
+    this.onGestures,
+    this.onSuperResolution,
     this.rotationLocked = true,
     this.onRotationLock,
     this.showTitle = false,
@@ -179,7 +182,9 @@ class AnimePlayerOptionsPanel extends StatefulWidget {
 
   final CinemaEngine player;
   final bool showTitle, sleepAtEnd, rotationLocked;
-  final ValueNotifier<AnimePlayerGestures>? gestures;
+  final ValueListenable<AnimePlayerGestures>? gestures;
+  final Future<void> Function(AnimePlayerGestures)? onGestures;
+  final Future<void> Function(bool)? onSuperResolution;
   final Future<void> Function(bool)? onRotationLock;
   final int? sourceNumber;
   final AnimePlayerRequest? Function()? lastRequest;
@@ -203,7 +208,22 @@ class AnimePlayerOptionsPanel extends StatefulWidget {
   State<AnimePlayerOptionsPanel> createState() => _OptionsState();
 }
 
-enum _Action { preset, audio, video, capture, save, external, copy, autoNext, filterAds, rate, rotation }
+enum _Action {
+  preset,
+  audio,
+  video,
+  capture,
+  save,
+  external,
+  copy,
+  autoNext,
+  filterAds,
+  rate,
+  rotation,
+  holdSpeed,
+  doubleTap,
+  volumeOnLeft,
+}
 
 class _OptionsState extends State<AnimePlayerOptionsPanel> {
   CinemaEngine get _player => widget.player;
@@ -312,7 +332,7 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
   // mpv 可能在命令成功后才报告编译错误。已接入状态时以播放页回退后的档位为准。
   Widget _shaderSection(AnimeShaderPreset active) => _section('Anime4K', [
     for (final preset in AnimeShaderPreset.values)
-      _button(preset.label, CampusIcons.parse, () => _changePreset(preset), selected: active == preset),
+      _button(preset.label, () => _changePreset(preset), selected: active == preset),
   ], action: _Action.preset);
 
   void _selectTrack(_Action kind, String? id) {
@@ -373,11 +393,15 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
     }
   }
 
-  Widget _button(String label, IconData icon, VoidCallback? tap, {bool selected = false, bool loading = false}) =>
+  Widget _button(String label, VoidCallback? tap, {IconData? icon, bool selected = false, bool loading = false}) =>
       CampusGlassChip(
         label: label,
         selected: selected,
-        leading: loading ? const CampusLoader(size: 18) : CampusIcon(icon, size: 18),
+        leading: loading
+            ? const CampusLoader(size: 18)
+            : icon == null
+            ? null
+            : CampusIcon(icon, size: 18),
         onSelected: _busy == null && tap != null
             ? (select) {
                 if (select && _busy == null && ModalRoute.isCurrentOf(context) == true) tap();
@@ -405,26 +429,18 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
   Widget _trackSection(_Action kind) {
     final video = kind == _Action.video;
     final tracks = _tracks[kind];
-    final icon = video ? CampusIcons.video : CampusIcons.audio;
     return _section(video ? '清晰度' : '音轨', [
       if (!_tracks.containsKey(kind))
         const CampusLoader(size: 24)
       else if (tracks == null)
-        _button('重新读取', CampusIcons.sync, () => _run(kind, () => _read(kind)))
+        _button('重新读取', () => _run(kind, () => _read(kind)), icon: CampusIcons.sync)
       else if (tracks.isEmpty)
         Text(video ? '自动' : '默认')
       else ...[
-        if (video)
-          _button(
-            '自动',
-            CampusIcons.sync,
-            () => _selectTrack(kind, null),
-            selected: !tracks.any((track) => track.selected),
-          ),
+        if (video) _button('自动', () => _selectTrack(kind, null), selected: !tracks.any((track) => track.selected)),
         for (final track in tracks)
           _button(
             track.label.characters.take(64).toString(),
-            icon,
             () => _selectTrack(kind, track.id),
             selected: track.selected,
           ),
@@ -443,14 +459,14 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
       CampusFieldTable(rows: diagnostics._rows),
       _button(
         '复制诊断',
-        CampusIcons.copy,
         () => _run(_Action.copy, () async {
           await Clipboard.setData(ClipboardData(text: diagnostics.text));
           if (mounted) showCampusToast(context, '已复制诊断');
         }),
+        icon: CampusIcons.copy,
         loading: _busy == _Action.copy,
       ),
-      if (widget.onReload case final reload?) _button('重新载入', CampusIcons.sync, reload),
+      if (widget.onReload case final reload?) _button('重新载入', reload, icon: CampusIcons.sync),
     ]);
   }
 
@@ -459,11 +475,11 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
     final timed = remaining != null && remaining > Duration.zero;
     final active = timed || widget.sleepAtEnd;
     return _section(timed ? '定时关闭（剩余 ${formatCinemaDuration(remaining)}）' : '定时关闭', [
-      _button(active ? '取消定时' : '关', CampusIcons.close, () => widget.onSleep(null), selected: !active),
-      for (final minutes in [15, 30, 60])
-        _button('$minutes 分钟', CampusIcons.timer, () => widget.onSleep(Duration(minutes: minutes))),
-      if (widget.onSleepAtEnd case final end?) _button('播完本集', CampusIcons.stop, end, selected: widget.sleepAtEnd),
-      _button('自定义分钟', CampusIcons.edit, _customSleep),
+      _button(active ? '取消定时' : '关', () => widget.onSleep(null), icon: CampusIcons.close, selected: !active),
+      for (final minutes in [15, 30, 60]) _button('$minutes 分钟', () => widget.onSleep(Duration(minutes: minutes))),
+      if (widget.onSleepAtEnd case final end?)
+        _button('播完本集', end, icon: CampusIcons.stop, selected: widget.sleepAtEnd),
+      _button('自定义分钟', _customSleep, icon: CampusIcons.edit),
     ]);
   }
 
@@ -478,30 +494,42 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
         },
       );
 
-  Widget _gestureOptions(ValueNotifier<AnimePlayerGestures> settings) => ValueListenableBuilder(
+  Widget _gestureOptions(ValueListenable<AnimePlayerGestures> settings) => ValueListenableBuilder(
     valueListenable: settings,
     builder: (context, value, _) => Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _section('长按倍速', [
-          for (final speed in const [0.0, 1.5, 2.0, 3.0])
-            _button(speed == 0 ? '关' : cinemaSpeedLabel(speed), CampusIcons.speed, () {
-              settings.value = (
+          for (final speed in AnimeDefault.holdSpeeds)
+            _button(speed == 0 ? '关' : cinemaSpeedLabel(speed), () {
+              _changeGestures(_Action.holdSpeed, (
                 volumeOnLeft: value.volumeOnLeft,
                 doubleTapPlayback: value.doubleTapPlayback,
                 holdSpeed: speed,
-              );
+              ));
             }, selected: speed == value.holdSpeed),
-        ]),
+        ], action: _Action.holdSpeed),
         _switch('双击播放或暂停', CampusIcons.resume, value.doubleTapPlayback, (enabled) {
-          settings.value = (volumeOnLeft: value.volumeOnLeft, doubleTapPlayback: enabled, holdSpeed: value.holdSpeed);
-        }),
+          _changeGestures(_Action.doubleTap, (
+            volumeOnLeft: value.volumeOnLeft,
+            doubleTapPlayback: enabled,
+            holdSpeed: value.holdSpeed,
+          ));
+        }, busy: _busy == _Action.doubleTap),
         _switch('左侧音量，右侧亮度', CampusIcons.volume, value.volumeOnLeft, (left) {
-          settings.value = (volumeOnLeft: left, doubleTapPlayback: value.doubleTapPlayback, holdSpeed: value.holdSpeed);
-        }),
+          _changeGestures(_Action.volumeOnLeft, (
+            volumeOnLeft: left,
+            doubleTapPlayback: value.doubleTapPlayback,
+            holdSpeed: value.holdSpeed,
+          ));
+        }, busy: _busy == _Action.volumeOnLeft),
       ],
     ),
   );
+
+  void _changeGestures(_Action action, AnimePlayerGestures gestures) {
+    unawaited(_run(action, () => widget.onGestures!(gestures)));
+  }
 
   Widget _options() {
     final capabilities = _player.capabilities;
@@ -513,8 +541,8 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
           _section('设备', [
             _button(
               '投屏 / 外播',
-              CampusIcons.swapDevice,
               () => _run(_Action.external, cast),
+              icon: CampusIcons.swapDevice,
               loading: _busy == _Action.external,
             ),
           ]),
@@ -527,8 +555,10 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
                     for (final enabled in [true, false])
                       _button(
                         enabled ? '开启' : '关闭',
-                        CampusIcons.parse,
-                        () => _run(_Action.preset, () => engine.setSuperResolution(enabled)),
+                        () => _run(
+                          _Action.preset,
+                          () => (widget.onSuperResolution ?? engine.setSuperResolution)(enabled),
+                        ),
                         selected: state.enabled == enabled,
                       ),
                   ], action: _Action.preset),
@@ -536,11 +566,11 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
         if (cinemaSupportsMpv) ...[
           _section('播放内核', [
             for (final kind in cinemaAvailableEngines)
-              _button(kind.label, CampusIcons.cinema, () => widget.onEngine(kind), selected: kind == _player.kind),
+              _button(kind.label, () => widget.onEngine(kind), selected: kind == _player.kind),
           ]),
           if (_player.kind != CinemaEngineKind.mpv)
             _section('Anime4K', [
-              _button('切至 mpv 启用超分', CampusIcons.parse, () => widget.onEngine(CinemaEngineKind.mpv)),
+              _button('切至 mpv 启用超分', () => widget.onEngine(CinemaEngineKind.mpv), icon: CampusIcons.parse),
             ])
           else if (capabilities.shaders)
             if (widget.activePreset case final active?)
@@ -556,7 +586,6 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
             for (final rate in cinemaSpeeds)
               _button(
                 cinemaSpeedLabel(rate),
-                CampusIcons.speed,
                 () => _run(_Action.rate, () => setRate(rate)),
                 selected: rate == _player.state.rate,
               ),
@@ -582,14 +611,14 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
           }, busy: _busy == _Action.filterAds),
         if (widget.onOpEd != null || widget.onSyncplay != null)
           _section('播放', [
-            if (widget.onOpEd case final edit?) _button('片头片尾', CampusIcons.skipIntro, edit),
-            if (widget.onSyncplay case final room?) _button('一起看', CampusIcons.switchAccount, room),
+            if (widget.onOpEd case final edit?) _button('片头片尾', edit, icon: CampusIcons.skipIntro),
+            if (widget.onSyncplay case final room?) _button('一起看', room, icon: CampusIcons.switchAccount),
           ]),
         if (widget.sleepUntil == null) _timer() else ListenableBuilder(listenable: _ticks, builder: (_, _) => _timer()),
         if (widget.onFit case final setFit? when _fit != null)
           _section('画面比例', [
             for (final fit in CinemaFit.values)
-              _button(fit.label, CampusIcons.aspectRatio, () {
+              _button(fit.label, () {
                 setFit(fit);
                 setState(() => _fit = fit);
               }, selected: _fit == fit),
@@ -613,18 +642,18 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
               runSpacing: CampusGap.tight,
               children: [
                 if (capabilities.capture)
-                  _button('截图', CampusIcons.camera, _capture, loading: _busy == _Action.capture),
+                  _button('截图', _capture, icon: CampusIcons.camera, loading: _busy == _Action.capture),
                 if (widget.onExternal case final open?)
                   _button(
                     '外部播放',
-                    CampusIcons.open,
                     () => _run(_Action.external, open),
+                    icon: CampusIcons.open,
                     loading: _busy == _Action.external,
                   ),
               ],
             ),
           ),
-        if (widget.gestures case final gestures?) _gestureOptions(gestures),
+        if (widget.gestures case final gestures? when widget.onGestures != null) _gestureOptions(gestures),
         ListenableBuilder(listenable: _ticks, builder: (_, _) => _details()),
       ],
     );
@@ -644,12 +673,12 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
         spacing: CampusGap.small,
         runSpacing: CampusGap.tight,
         children: [
-          _button('返回设置', CampusIcons.back, () => setState(_clearPreview)),
+          _button('返回设置', () => setState(_clearPreview), icon: CampusIcons.back),
           if (widget.savePng != null)
             _button(
               _saved ? '已保存' : '保存截图',
-              CampusIcons.download,
               _saved ? null : _save,
+              icon: CampusIcons.download,
               selected: _saved,
               loading: _busy == _Action.save,
             ),

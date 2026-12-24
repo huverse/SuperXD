@@ -9,6 +9,7 @@ import 'package:superxd/theme/animated_branches.dart';
 import 'package:superxd/theme/campus_batch_bar.dart';
 import 'package:superxd/theme/campus_empty.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_metrics.dart';
 import 'package:superxd/theme/campus_module_bar.dart';
@@ -21,6 +22,7 @@ import 'package:superxd/theme/campus_section_header.dart';
 import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/theme/campus_skeleton.dart';
 import 'package:superxd/theme/campus_swipe_action.dart';
+import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_symbols.dart';
 import 'package:superxd/theme/campus_tabs.dart';
 import 'package:superxd/theme/campus_theme.dart';
@@ -213,6 +215,118 @@ void main() {
     ]);
     expect(icons.map(campusSymbol), everyElement(isA<String>().having((value) => value.isNotEmpty, '非空', isTrue)));
     expect(campusSymbol(CampusIcons.gridView), campusSymbol(CampusIcons.services));
+  });
+
+  testWidgets('模块顶栏圆钮和胶囊保留 48 触区，玻璃直径 44，间距 8，边距 14', (tester) async {
+    _screen(tester, 392);
+    var taps = 0;
+    await tester.pumpWidget(
+      _app(
+        Scaffold(
+          appBar: CampusModuleBar(
+            title: const CampusModeTitle(label: '动漫模式', compactLabel: '动漫', onTap: _noop),
+            incognito: true,
+            actions: [_action('搜索', CampusIcons.search), _action('菜单', CampusIcons.manage, () => taps++)],
+          ),
+        ),
+      ),
+    );
+    Rect glass(Finder finder) =>
+        tester.getRect(find.descendant(of: finder, matching: find.byType(CampusGlassButtonSurface)));
+    final search = glass(find.byTooltip('搜索'));
+    final menu = glass(find.byTooltip('菜单'));
+    expect(glass(find.byType(CampusModeTitle)).height, 44);
+    expect(search.size, const Size.square(44));
+    expect(menu.size, const Size.square(44));
+    expect(menu.left - search.right, 8);
+    expect(392 - menu.right, 14);
+    expect(tester.getSize(find.byIcon(CampusIcons.search)), const Size.square(20));
+    expect(tester.getSize(find.byIcon(CampusIcons.hatGlasses)), const Size.square(18));
+    expect(tester.getSize(find.byTooltip('菜单')), const Size.square(48));
+    await tester.tapAt(menu.centerRight + const Offset(1, 0));
+    expect(taps, 1, reason: '圆钮视觉右缘以外的 2dp 仍在触区内');
+    await tester.pumpWidget(
+      _app(
+        const Scaffold(
+          body: Center(
+            child: CampusGlassCircleButton(label: '回顶', icon: CampusIcon(CampusIcons.arrowUp), onPressed: _noop),
+          ),
+        ),
+      ),
+    );
+    expect(glass(find.byTooltip('回顶')).size, const Size.square(52));
+    expect(tester.getSize(find.byIcon(CampusIcons.arrowUp)), const Size.square(24));
+  });
+
+  testWidgets('设置组开关与设置行共用 52 文字起点、16 尾距和 60 最小行高', (tester) async {
+    _screen(tester, 392);
+    for (final scale in [1.0, 1.5]) {
+      await tester.pumpWidget(
+        _app(
+          Scaffold(
+            body: CampusSettingGroup(
+              rows: [
+                CampusSwitchTile(
+                  leading: const CampusIcon(CampusIcons.resume),
+                  title: const Text('自动连播'),
+                  value: true,
+                  onChanged: (_) {},
+                ),
+                const CampusSettingRow(
+                  icon: CampusIcons.filter,
+                  title: '画面比例',
+                  subtitle: '默认画面',
+                  status: '标准',
+                  trailing: CampusIcon(CampusIcons.expand, size: 20),
+                ),
+              ],
+            ),
+          ),
+          scale: scale,
+        ),
+      );
+      expect(tester.getTopLeft(find.text('自动连播')).dx, 52);
+      expect(tester.getTopLeft(find.text('画面比例')).dx, 52);
+      expect(tester.getTopRight(find.byType(Switch)).dx, 392 - 16);
+      expect(tester.getTopRight(find.byIcon(CampusIcons.expand)).dx, 392 - 16);
+      expect(tester.getSize(find.byType(CampusSwitchTile)).height, greaterThanOrEqualTo(60));
+      expect(tester.getCenter(find.text('标准')).dy, tester.getCenter(find.byIcon(CampusIcons.expand)).dy);
+    }
+  });
+
+  testWidgets('长设置组只构建可见区域与缓存行，破坏操作不带导航箭头', (tester) async {
+    _screen(tester, 392, 480);
+    var built = 0;
+    await tester.pumpWidget(
+      _app(
+        Scaffold(
+          body: CustomScrollView(
+            slivers: [
+              CampusSettingGroup.sliver(
+                itemCount: 500,
+                itemBuilder: (context, index) {
+                  built++;
+                  return CampusSettingRow(
+                    title: '移除第 $index 项',
+                    icon: CampusIcons.delete,
+                    destructive: true,
+                    onTap: _noop,
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    expect(built, lessThan(30));
+    expect(find.byType(CampusSliverCard), findsOneWidget);
+    expect(find.byIcon(CampusIcons.next), findsNothing);
+    expect(tester.widget<Divider>(find.byType(Divider).first).indent, 52);
+    final first = find.text('移除第 0 项');
+    final danger = CampusPalette.of(tester.element(first)).danger;
+    expect(tester.widget<Text>(first).style!.color, danger);
+    expect(tester.widget<Icon>(find.byIcon(CampusIcons.delete).first).color, danger);
   });
 
   testWidgets('九类组件在不同宽度、字号、深浅色、高对比度和减少动画下完整排版', (tester) async {

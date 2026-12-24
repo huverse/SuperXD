@@ -10,7 +10,9 @@ import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_controls.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_page.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_shader_assets.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
+import 'package:superxd/toolbox/cinema/cinema_player_controls.dart' show CinemaFit;
 
 void main() => registerFlowTests();
 
@@ -125,7 +127,7 @@ class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine {
   final seeks = <Duration>[];
   final shaders = <List<String>>[];
   int toggles = 0;
-  Completer<void>? waitForToggle, waitForSeek;
+  Completer<void>? waitForToggle, waitForSeek, waitForRate;
 
   @override
   CinemaEngineState get state => CinemaEngineState(
@@ -188,7 +190,10 @@ class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine {
   }
 
   @override
-  Future<void> setRate(double rate) async => _rate = rate;
+  Future<void> setRate(double rate) async {
+    if (waitForRate case final wait?) await wait.future;
+    _rate = rate;
+  }
   @override
   Future<void> setVolume(double volume) async => _volume = volume;
   @override
@@ -323,6 +328,7 @@ class FlowFixture {
           displayOrientation: _display,
           createEngine: createEngine,
           setAwake: setAwake,
+          shaders: AnimeShaderAssets(load: (preset) async => preset.files),
           onCompleted: (record) async => synced.add(record),
         ),
       ),
@@ -839,6 +845,78 @@ void registerFlowTests() {
       await flow.close(tester);
     });
 
+    testWidgets('按默认内核与档位加载，手选画面和倍速在重新进入时生效', (tester) async {
+      final flow = FlowFixture();
+      flow.workspace.settings = flow.workspace.settings
+          .withDefault(AnimeDefault.playbackEngine, CinemaEngineKind.mpv.index)
+          .withDefault(AnimeDefault.videoFit, CinemaFit.ratio16x9.index)
+          .withDefault(AnimeDefault.shaderPreset, AnimeShaderPreset.sharpen.index);
+      AnimePlayerControls controls() => tester.widget<AnimePlayerControls>(find.byType(AnimePlayerControls));
+      await flow.mount(tester);
+      expect(flow.engine.kind, CinemaEngineKind.mpv);
+      expect(controls().fit, CinemaFit.ratio16x9);
+      expect(flow.engine.shaders.single, AnimeShaderPreset.sharpen.files);
+      await _tap(tester, '播放设置');
+      await tester.pumpAndSettle();
+      for (final label in ['质量', '1.25×', '裁切填充']) {
+        final chip = find.widgetWithText(CampusGlassChip, label);
+        expect(tester.widget<CampusGlassChip>(chip).leading, isNull);
+        await tester.ensureVisible(chip);
+        await tester.pumpAndSettle();
+        await tester.tap(chip);
+        await tester.pumpAndSettle();
+      }
+      expect(flow.engine.shaders.last, AnimeShaderPreset.quality.files);
+      expect(flow.engine.state.rate, 1.25);
+      expect(controls().fit, CinemaFit.crop);
+      await flow.close(tester);
+      await flow.mount(tester);
+      expect(flow.engine.shaders.single, AnimeShaderPreset.quality.files);
+      expect(flow.engine.state.rate, 1.25);
+      expect(controls().fit, CinemaFit.crop);
+      await flow.close(tester);
+    });
+
+    testWidgets('手动倍速回执与换集重叠，成功后仍保存并用于下一集', (tester) async {
+      final flow = FlowFixture();
+      await flow.mount(tester);
+      final wait = flow.engine.waitForRate = Completer<void>();
+      final controls = tester.widget<AnimePlayerControls>(find.byType(AnimePlayerControls));
+      controls.onRate(1.5);
+      await tester.pump();
+      controls.onNext!();
+      await tester.pump();
+      expect(flow.workspace.settings.readDefault(AnimeDefault.playbackSpeed), 1);
+      wait.complete();
+      await tester.pumpAndSettle();
+      expect(flow.resolved, ['a/ep1', 'a/ep2']);
+      expect(flow.engine.state.rate, 1.5);
+      expect(flow.workspace.settings.readDefault(AnimeDefault.playbackSpeed), 1.5);
+      await flow.close(tester);
+    });
+
+    testWidgets('切换内核首帧失败保留原偏好，系统内核不应用 Anime4K', (tester) async {
+      final flow = FlowFixture();
+      flow.workspace.settings = flow.workspace.settings
+          .withDefault(AnimeDefault.playbackEngine, CinemaEngineKind.system.index)
+          .withDefault(AnimeDefault.shaderPreset, AnimeShaderPreset.quality.index);
+      await flow.mount(tester);
+      expect(flow.engine.kind, CinemaEngineKind.system);
+      expect(flow.engine.shaders, isEmpty);
+      flow.waitForFrame = true;
+      await _tap(tester, '播放设置');
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(CampusGlassChip, 'mpv'));
+      await tester.pump();
+      expect(flow.engine.kind, CinemaEngineKind.mpv);
+      flow.engine.fail();
+      await tester.pumpAndSettle();
+      expect(flow.workspace.settings.readDefault(AnimeDefault.playbackEngine), CinemaEngineKind.system.index);
+      expect(flow.workspace.settings.readDefault(AnimeDefault.shaderPreset), AnimeShaderPreset.quality.index);
+      expect(flow.engines.first.disposed, isFalse);
+      await flow.close(tester);
+    });
+
     testWidgets('换播放内核复用原租约，不重复解析视频，保留进度和倍速', (tester) async {
       final flow = FlowFixture();
       await flow.mount(tester);
@@ -857,6 +935,8 @@ void registerFlowTests() {
       expect(flow.released, isEmpty);
       expect(old.disposed, isTrue);
       expect(flow.engine.kind, next);
+      expect(flow.workspace.settings.readDefault(AnimeDefault.playbackEngine), next.index);
+      expect(flow.workspace.settings.readDefault(AnimeDefault.playbackSpeed), 1);
       expect(flow.confirmed, ['a']);
       expect(flow.engine.state.rate, 1.5);
       expect(flow.engine.start, position);
@@ -1049,6 +1129,7 @@ void registerFlowTests() {
         await tester.tap(target);
         await tester.pumpAndSettle();
       }
+
       await choose(find.text('锁定全屏方向'));
       expect(display.requests.last, (DisplayOrientationRequest.free, DisplayUiChrome.immersiveSticky));
       expect(display.leases.map((item) => item.releases), [1, 0]);
@@ -1065,6 +1146,7 @@ void registerFlowTests() {
       final finger = await tester.startGesture(point);
       await tester.pump(const Duration(milliseconds: 600));
       expect(engine.state.rate, 3);
+      expect(flow.workspace.settings.readDefault(AnimeDefault.playbackSpeed), 1);
       await finger.up();
       await tester.pump();
       expect(engine.state.rate, 1);
@@ -1074,6 +1156,11 @@ void registerFlowTests() {
       expect(flow.engines.single, same(engine));
       await flow.close(tester);
       expect(display.leases.map((item) => item.releases), [1, 1, 1]);
+      await flow.mount(tester);
+      final restored = tester.widget<AnimePlayerControls>(find.byType(AnimePlayerControls));
+      expect(restored.gestures, controls.gestures);
+      expect(flow.engine.state.rate, 1);
+      await flow.close(tester);
     });
 
     testWidgets('横屏租约由全屏持有，退出全屏或销毁各只释放一次', (tester) async {

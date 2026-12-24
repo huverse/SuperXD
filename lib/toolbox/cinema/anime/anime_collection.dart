@@ -28,50 +28,12 @@ final animeFollowIcons = Map<AnimeFollowStatus, IconData>.unmodifiable({
     status: status.icon,
 });
 
-/// CinemaModeTitle 内部已经扣除了箭头、间隔和按钮内边距，按实际剩余宽度选标题。
 class AnimeSectionTitle extends StatelessWidget {
   const AnimeSectionTitle({super.key, required this.host});
   final AnimeSectionHost? host;
 
   @override
-  Widget build(BuildContext context) => MediaQuery.withClampedTextScaling(
-    maxScaleFactor: 1.3,
-    child: LayoutBuilder(
-      builder: (context, bounds) {
-        final theme = Theme.of(context);
-        final style = theme.textTheme.titleLarge!;
-        // 320dp 下追番的三个圆钮和无痕点同时出现，先把空隙让给两字短标题。
-        const arrowAndGap = 18 + CampusGap.small;
-        final spare = bounds.maxWidth - arrowAndGap - campusTextWidth(context, '动漫', style: style).ceil();
-        final inset = (spare / 2).clamp(CampusGap.tight, CampusGap.medium);
-        return TextButtonTheme(
-          data: TextButtonThemeData(
-            style: (theme.textButtonTheme.style ?? const ButtonStyle()).copyWith(
-              minimumSize: const WidgetStatePropertyAll(Size(48, 44)),
-              padding: WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: inset)),
-              tapTargetSize: MaterialTapTargetSize.padded,
-            ),
-          ),
-          child: CinemaModeTitle(
-            mode: CinemaMode.anime,
-            onSwitch: host?.switchToNormal,
-            child: LayoutBuilder(
-              builder: (context, box) {
-                bool fits(String title, TextStyle font) =>
-                    campusTextWidth(context, title, style: font).ceil() <= box.maxWidth;
-                return Text(
-                  fits('动漫模式', style) ? '动漫模式' : '动漫',
-                  style: fits('动漫', style) ? style : theme.textTheme.titleMedium,
-                  maxLines: 1,
-                  semanticsLabel: '动漫模式，切换',
-                );
-              },
-            ),
-          ),
-        );
-      },
-    ),
-  );
+  Widget build(BuildContext context) => CinemaModeTitle(mode: CinemaMode.anime, onSwitch: host?.switchToNormal);
 }
 
 void animeScrollToTop(ScrollController controller) {

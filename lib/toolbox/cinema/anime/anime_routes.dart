@@ -58,6 +58,11 @@ abstract final class AnimeRoutes {
   static Future<bool> editFollow(BuildContext context, AnimeService service, AnimeSubject subject) =>
       showAnimeFollowSheet(context, service, subject);
 
+  // 旧版 picture 入口仍可直达播放设置，目录和搜索只登记合并后的分区。
+  static final settingsSections = List<AnimeSettingsSection>.unmodifiable(
+    AnimeSettingsSection.values.where((section) => section != AnimeSettingsSection.picture),
+  );
+
   static Future<void> settings(BuildContext context, AnimeService service, {AnimeSettingsSection? section}) =>
       _push(context, service, AnimeSettingsPage(service: service, initialSection: section));
 

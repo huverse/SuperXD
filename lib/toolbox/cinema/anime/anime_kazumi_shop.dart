@@ -10,10 +10,13 @@ import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
@@ -344,40 +347,77 @@ class _AnimeKazumiShopState extends State<AnimeKazumiShop> {
     ];
     final incompatible = _incompatible.contains(offer.name);
     final installed = done || local != null && !update;
-    return CampusSettingGroup(
+    final subtitle = details.join(' · ');
+    if (installed || incompatible) {
+      return CampusSettingRow(
+        key: ValueKey(offer.name),
+        title: offer.name,
+        subtitle: subtitle,
+        status: incompatible ? '需要升级应用' : (local?.enabled == false ? '已停用' : '已安装'),
+      );
+    }
+    final text = Theme.of(context).textTheme;
+    // 按按钮和文字的实际宽度改排，窄屏时把安装钮移到说明下方。
+    return Padding(
       key: ValueKey(offer.name),
-      rows: [
-        CampusSettingRow(
-          title: offer.name,
-          subtitle: details.join(' · '),
-          status: incompatible
-              ? '需要升级应用'
-              : installed
-              ? (local?.enabled == false ? '已停用' : '已安装')
-              : null,
-          trailing: installed || incompatible
-              ? null
-              : FilledButton.tonalIcon(
-                  onPressed: pending && _total == 1
-                      ? _stop
-                      : _busy
-                      ? null
-                      : () => _install([offer]),
-                  icon: pending ? const CampusLoader(size: 18) : const CampusIcon(CampusIcons.download),
-                  label: Text(
-                    pending
-                        ? _total == 1
-                              ? '停止'
-                              : '更新中'
-                        : failed
-                        ? '重试'
-                        : update
-                        ? '更新'
-                        : '安装',
-                  ),
-                ),
-        ),
-      ],
+      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+      child: OverflowBar(
+        alignment: MainAxisAlignment.spaceBetween,
+        spacing: CampusGap.small,
+        overflowAlignment: OverflowBarAlignment.start,
+        overflowSpacing: CampusGap.tight,
+        children: [
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: CampusGap.hairline,
+            children: [
+              BalancedText(offer.name, style: text.bodyLarge),
+              DotSeparatedText(
+                subtitle,
+                style: text.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant),
+              ),
+            ],
+          ),
+          FilledButton.tonalIcon(
+            onPressed: pending && _total == 1
+                ? _stop
+                : _busy
+                ? null
+                : () => _install([offer]),
+            icon: pending ? const CampusLoader(size: 18) : const CampusIcon(CampusIcons.download),
+            label: Text(
+              pending
+                  ? _total == 1
+                        ? '停止'
+                        : '更新中'
+                  : failed
+                  ? '重试'
+                  : update
+                  ? '更新'
+                  : '安装',
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _empty() {
+    if (_busy) return const Center(child: CampusLoader());
+    if (_loadError case final message?) return CampusLoadError(message: message, onRetry: _load);
+    if (_offers.isEmpty) return const CampusActivityEmpty(icon: CampusIcons.search, title: '仓库暂无规则');
+    return CampusActivityEmpty(
+      icon: CampusIcons.search,
+      title: '没有匹配的规则',
+      action: TextButton.icon(
+        onPressed: () {
+          setState(() => _filter = _Filter.all);
+          _search.clear();
+        },
+        icon: const CampusIcon(CampusIcons.restore),
+        label: const Text('清除筛选'),
+      ),
     );
   }
 
@@ -392,18 +432,27 @@ class _AnimeKazumiShopState extends State<AnimeKazumiShop> {
               (query.isEmpty || item.name.toLowerCase().contains(query) || item.author.toLowerCase().contains(query)),
         )
         .toList();
-    return ListView.separated(
+    return CustomScrollView(
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
-      itemCount: visible.isEmpty ? 2 : visible.length + 1,
-      separatorBuilder: (_, _) => const SizedBox(height: CampusGap.medium),
-      itemBuilder: (_, index) {
-        if (index == 0) return _header(updates);
-        if (visible.isNotEmpty) return _row(visible[index - 1]);
-        if (_busy) return const Center(child: CampusLoader());
-        if (_loadError case final message?) return CampusLoadError(message: message, onRetry: _load);
-        return CampusActivityEmpty(icon: CampusIcons.search, title: _offers.isEmpty ? '仓库暂无规则' : '没有匹配的规则');
-      },
+      slivers: [
+        SliverPadding(
+          padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
+          sliver: SliverMainAxisGroup(
+            slivers: [
+              SliverToBoxAdapter(child: _header(updates)),
+              const SliverToBoxAdapter(child: SizedBox(height: CampusGap.medium)),
+              if (visible.isEmpty)
+                SliverToBoxAdapter(child: _empty())
+              else
+                CampusSettingGroup.sliver(
+                  itemCount: visible.length,
+                  dividerIndent: CampusGap.large,
+                  itemBuilder: (_, index) => _row(visible[index]),
+                ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 

@@ -12,6 +12,7 @@ import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
+import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_downloads_page.dart';
@@ -271,6 +272,7 @@ class _Management extends FakeAnimeWorkspace
   bool resetting = false;
   int staleReads = 0;
   int bytes = 5 << 30;
+  bool queueUnavailable = false;
 
   @override
   Future<List<AnimeSearchHistoryItem>> listSearchHistory() async => const [];
@@ -322,7 +324,9 @@ class _Management extends FakeAnimeWorkspace
   }
 
   @override
-  Future<void> downloadsReady({bool retry = false}) async {}
+  Future<void> downloadsReady({bool retry = false}) async {
+    if (queueUnavailable && !retry) throw StateError('离线目录不可读');
+  }
 
   @override
   Stream<void> get downloadChanges => changes.stream;
@@ -369,9 +373,13 @@ class _StorageService extends AnimeService {
   _StorageService(_Management workspace) : super(workspace: workspace);
 
   int covers = 6 << 20;
+  bool coversUnavailable = false;
 
   @override
-  Future<int> coverCacheBytes() async => covers;
+  Future<int> coverCacheBytes() async {
+    if (coversUnavailable) throw StateError('封面目录不可读');
+    return covers;
+  }
 
   @override
   Future<bool> clearCoverCache() async {
@@ -436,12 +444,17 @@ void _managementTests() {
     try {
       await animePump(tester, AnimeStoragePage(service: service), width: 320);
       expect(find.text('5 GB / 8 GB'), findsOneWidget);
+      expect(find.text('5 GB'), findsOneWidget);
       expect(find.text('6 MB'), findsOneWidget);
+      final row = find.ancestor(of: find.text('图片缓存'), matching: find.byType(CampusSettingRow));
+      final clear = find.byTooltip('清理图片缓存');
+      expect(tester.getRect(row).right - tester.getRect(clear).right, 16);
       expect(local.scans, 0);
       local.bytes = 8 << 30;
       local.changes.add(null);
       await tester.pumpAndSettle();
       expect(find.text('调整上限'), findsOneWidget);
+      expect(find.text('8 GB'), findsOneWidget);
       await _tap(tester, '检查离线文件');
       expect(local.scans, 1);
       expect(find.textContaining('可回收 10 MB'), findsOneWidget);
@@ -450,13 +463,35 @@ void _managementTests() {
       await _tap(tester, '清理');
       expect(local.removed, 1);
       expect(find.text('0 B'), findsOneWidget);
-      await tester.tap(find.byTooltip('清理图片缓存'));
-      await tester.pumpAndSettle();
+      await _tap(tester, '图片缓存');
+      expect(find.text('清理图片缓存？'), findsOneWidget);
+      expect(service.covers, 6 << 20);
       await _tap(tester, '清理');
       expect(service.covers, 0);
       expect(local.cleared, 0);
       await tester.pumpWidget(const SizedBox.shrink());
       expect(local.changes.hasListener, isFalse);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await service.close();
+    }
+  });
+
+  testWidgets('存储页显示读取失败，点击各行独立重新统计', (tester) async {
+    final local = _Management()..queueUnavailable = true;
+    final service = _StorageService(local)..coversUnavailable = true;
+    try {
+      await animePump(tester, AnimeStoragePage(service: service), width: 320);
+      expect(find.text('读不到离线目录'), findsOneWidget);
+      expect(find.text('统计失败'), findsOneWidget);
+      expect(find.text('重试'), findsNothing);
+      await _tap(tester, '离线视频');
+      expect(find.text('5 GB'), findsOneWidget);
+      expect(find.text('统计失败'), findsOneWidget);
+      service.coversUnavailable = false;
+      await _tap(tester, '图片缓存');
+      expect(find.text('6 MB'), findsOneWidget);
+      expect(find.text('清理图片缓存？'), findsNothing);
     } finally {
       await tester.pumpWidget(const SizedBox.shrink());
       await service.close();

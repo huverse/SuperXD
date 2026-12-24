@@ -72,7 +72,7 @@ class AnimeDetailPage extends StatefulWidget {
   State<AnimeDetailPage> createState() => _AnimeDetailPageState();
 }
 
-enum _Action { copy, original, aliases, browser, cache, refresh, share }
+enum _Action { copy, original, aliases, browser, cache, refresh }
 
 class _AnimeDetailPageState extends State<AnimeDetailPage> {
   final _scroll = ScrollController();
@@ -197,7 +197,6 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
           const CampusMenuItem(value: _Action.cache, label: '缓存番剧', icon: CampusIcons.download),
         if (_port?.browseAllowed == true && !_loading)
           const CampusMenuItem(value: _Action.refresh, label: '刷新资料', icon: CampusIcons.sync),
-        const CampusMenuItem(value: _Action.share, label: '分享', icon: CampusIcons.share),
       ],
     );
     if (!mounted || selected == null) return;
@@ -220,8 +219,6 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
         await showAnimeCacheSheet(context, service: _service, subject: subject);
       case _Action.refresh:
         await _refresh();
-      case _Action.share:
-        await _share();
     }
   }
 
@@ -238,7 +235,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
       if (subject.metaTags.isNotEmpty) ('分类', subject.metaTags.join(' · ')),
     ];
     final empty = summary.isEmpty && tags.isEmpty && rows.isEmpty && subject.votesCount.isEmpty;
-    if (empty && _loading) return AnimeSkeleton.rows(count: 3);
+    if (empty && _loading) return AnimeSkeleton.rows(count: 3, label: '正在加载番剧概览');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: CampusGap.medium,
@@ -296,7 +293,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
               ],
             ),
           ),
-        if (empty && !_failed) const Center(child: Text('暂无番剧资料')),
+        if (empty && !_failed) const CampusActivityEmpty(title: '暂无番剧资料', icon: CampusIcons.cinema),
       ],
     );
   }

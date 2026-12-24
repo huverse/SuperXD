@@ -638,6 +638,7 @@ void searchTests() {
     await _search(tester, '旧');
     await tester.pump(const Duration(milliseconds: 160));
     expect(find.byType(CampusSkeletonBox), findsWidgets);
+    expect(find.bySemanticsLabel('正在加载搜索结果'), findsOneWidget);
     await _search(tester, '新');
     expect(workspace.slowCancelled, isTrue);
     workspace.slow.complete(AnimeSubjectsPage(items: [_subject(99)], nextOffset: 1, hasMore: false));

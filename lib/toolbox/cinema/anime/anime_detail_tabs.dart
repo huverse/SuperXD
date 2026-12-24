@@ -74,14 +74,32 @@ class _AnimeDetailTabsState extends State<AnimeDetailTabs> {
       });
       widget.onPageChanged(index);
     },
-    itemBuilder: (context, index) => _visited.contains(index)
-        ? _DetailPane(
-            key: ValueKey((widget.subject.subjectId, index)),
-            tabs: widget,
-            tab: AnimeDetailTab.values[index],
-            active: index == _active,
-          )
-        : const SizedBox.shrink(),
+    itemBuilder: (context, index) => ClipRect(
+      key: ValueKey((widget.subject.subjectId, index)),
+      child: _visited.contains(index)
+          ? _DetailPane(tabs: widget, tab: AnimeDetailTab.values[index], active: index == _active)
+          : _preview(context),
+    ),
+  );
+
+  // 翻页经过的时间可能短于加载骨架的延迟，直接画静态占位，不接入当前页的滚动控制器。
+  Widget _preview(BuildContext context) => AnimeContent(
+    width: AnimeWidth.list,
+    child: CustomScrollView(
+      primary: false,
+      physics: const NeverScrollableScrollPhysics(),
+      slivers: [
+        SliverOverlapInjector(handle: NestedScrollView.sliverOverlapAbsorberHandleFor(context)),
+        SliverPadding(
+          padding: const EdgeInsets.all(CampusGap.large),
+          sliver: SliverList.separated(
+            itemCount: 6,
+            itemBuilder: (_, _) => const CampusSkeletonBox(height: 72),
+            separatorBuilder: (_, _) => const SizedBox(height: CampusGap.medium),
+          ),
+        ),
+      ],
+    ),
   );
 }
 
@@ -97,7 +115,7 @@ class _InactivePaneController extends ScrollController {
 }
 
 class _DetailPane extends StatefulWidget {
-  const _DetailPane({super.key, required this.tabs, required this.tab, required this.active});
+  const _DetailPane({required this.tabs, required this.tab, required this.active});
 
   final bool active;
 
@@ -176,7 +194,7 @@ class _DetailPaneState extends State<_DetailPane> with AutomaticKeepAliveClientM
   }
 
   Widget _characters(AnimeDetailPort port) {
-    if (_cast.isEmpty) return _message('暂无角色资料');
+    if (_cast.isEmpty) return _message('暂无角色资料', CampusIcons.account);
     final text = Theme.of(context).textTheme;
     final meta = text.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant);
     return SliverLayoutBuilder(
@@ -235,7 +253,7 @@ class _DetailPaneState extends State<_DetailPane> with AutomaticKeepAliveClientM
   }
 
   Widget _people() {
-    if (_staff.isEmpty) return _message('暂无制作人员');
+    if (_staff.isEmpty) return _message('暂无制作人员', CampusIcons.switchAccount);
     final text = Theme.of(context).textTheme;
     return SliverMainAxisGroup(
       slivers: [
@@ -288,12 +306,12 @@ class _DetailPaneState extends State<_DetailPane> with AutomaticKeepAliveClientM
     if (tabs.subject.bangumiId == null) return _message('本机番剧暂无 Bangumi 资料');
     final port = tabs.port;
     if (port == null) return _message('当前工作区暂时无法读取资料');
-    if (!port.browseAllowed) return _message('联网设置已关闭动漫浏览');
+    if (!port.browseAllowed) return _message('联网设置已关闭动漫浏览', CampusIcons.cloudOff);
     if (widget.tab == AnimeDetailTab.episodes) {
       return AnimeDetailEpisodes(service: tabs.service, subject: tabs.subject, port: port);
     }
     if (widget.tab == AnimeDetailTab.reviews) {
-      if (_comments.isEmpty && !_more) return _message('暂无吐槽');
+      if (_comments.isEmpty && !_more) return _message('暂无吐槽', CampusIcons.messages);
       return SliverMainAxisGroup(
         slivers: [
           SliverList.separated(
@@ -352,7 +370,9 @@ class _DetailPaneState extends State<_DetailPane> with AutomaticKeepAliveClientM
   }
 }
 
-Widget _message(String label) => SliverToBoxAdapter(child: Center(child: Text(label)));
+Widget _message(String label, [IconData icon = CampusIcons.info]) => SliverToBoxAdapter(
+  child: CampusActivityEmpty(title: label, icon: icon),
+);
 
 Widget _footer(String section, bool loading, bool failed, VoidCallback load) => SliverToBoxAdapter(
   child: Padding(
@@ -388,8 +408,10 @@ class AnimePlayerCommentsPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final id = episode.bangumiEpisodeId;
     final port = service?.ports.detail;
-    if (id == null || id <= 0 || port == null) return const Center(child: Text('这一集没有对应的讨论'));
-    if (!port.browseAllowed) return const Center(child: Text('联网设置已关闭动漫浏览'));
+    if (id == null || id <= 0 || port == null) {
+      return const CampusActivityEmpty(title: '这一集没有对应的讨论', icon: CampusIcons.messages);
+    }
+    if (!port.browseAllowed) return const CampusActivityEmpty(title: '联网设置已关闭动漫浏览', icon: CampusIcons.cloudOff);
     return AnimePosterScope(
       detail: port,
       child: _EpisodeComments(
@@ -943,7 +965,7 @@ class _AnimeDetailEpisodesState extends State<AnimeDetailEpisodes> {
 
   @override
   Widget build(BuildContext context) {
-    if (_episodes.isEmpty && !_more) return _message('暂无分集');
+    if (_episodes.isEmpty && !_more) return _message('暂无分集', CampusIcons.episodes);
     final groups = <String, List<AnimeEpisode>>{};
     for (final row in _episodes) {
       (groups[_group(row.kind)] ??= []).add(row);
