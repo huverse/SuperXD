@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -13,6 +14,7 @@ import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
+import 'package:superxd/local/anime_offline_store.dart';
 import 'package:superxd/local/anime_sync_vault.dart';
 import 'package:superxd/local/anime_tracker_vault.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_downloads_port.dart';
@@ -130,6 +132,7 @@ void registerAnimeAppPortsTests() {
     late AnimeGatewayWorkspace workspace;
     late AnimeUiPorts ports;
     final requests = <http.Request>[];
+    http.Response? Function(http.Request)? customResponse;
     final denied = throwsA(isA<AnimeGatewayException>().having((e) => e.code, '联网门禁', AnimeGatewayError.denied));
 
     setUpAll(() {
@@ -150,7 +153,7 @@ void registerAnimeAppPortsTests() {
         syncKeyVault: keys,
         createClient: () => MockClient((request) async {
           requests.add(request);
-          return animeAppResponse(request);
+          return customResponse?.call(request) ?? animeAppResponse(request);
         }),
       );
       addTearDown(workspace.close);
@@ -159,6 +162,7 @@ void registerAnimeAppPortsTests() {
 
     setUp(() async {
       requests.clear();
+      customResponse = null;
       root = await Directory.systemTemp.createTemp('anime-app-ports-');
       addTearDown(() => root.delete(recursive: true));
       network = _Policy();
@@ -231,6 +235,7 @@ void registerAnimeAppPortsTests() {
       await open();
       expect(ports.defaults!.currentDefault(AnimeDefault.playbackSpeed), 1.5);
       final local = ports.downloads!;
+      await local.downloadsReady();
       final recovered = local.downloadTasks.single;
       expect(recovered.taskKey, task.taskKey);
       expect(recovered.subject.displayTitle, show.displayTitle);
@@ -240,6 +245,74 @@ void registerAnimeAppPortsTests() {
       expect(local.downloadTasks, isEmpty);
       expect(await File(path).exists(), isFalse);
       expect(requests, isEmpty);
+    });
+
+    test('重开后点全部继续才按来源和条目摘要合并搜源，恢复原分集，缺少摘要或改版须手选', () async {
+      customResponse = (request) => switch (request.url.path) {
+        '/show/42' => _reply('<section><a href="/one.mp4">第1集</a><a href="/two.mp4">第2集</a></section>'),
+        '/one.mp4' || '/two.mp4' => http.Response.bytes(ascii.encode(_video), 200),
+        _ => null,
+      };
+      final show = (await ports.browse!.discover()).items.single;
+      final source = await installAnimeAppSource(ports);
+      final hit = await ports.sources!.searchSources(show.displayTitle, [source]).single;
+      final ref = hit.value!.items.single.sourceRef;
+      final digest = 'sha256:${sha256.convert(utf8.encode(ref))}';
+      final cancel = Completer<void>();
+      addTearDown(cancel.complete);
+      final road = (await ports.sources!.sourceChapters(source, ref, cancel: cancel.future)).roads.single;
+      await workspace.upsertSubject(show);
+      await workspace.saveSourceBinding(AnimeSourceBinding(
+        subjectId: show.subjectId, sourceId: source, sourceSubjectId: digest, updatedAt: show.updatedAt, searchAlias: '合成别名',
+      ));
+      await ports.downloads!.downloadsReady();
+      Future<AnimeOfflineId> stage(int index, String? version) async {
+        final request = AnimePlayLaunchRequest(
+          subject: show, sourceId: source, sourceRef: ref, road: road, episodeIndex: index,
+        );
+        await workspace.upsertEpisode(request.episode);
+        final id = AnimeOfflineId(
+          subjectId: show.subjectId,
+          episodeId: request.episodeId,
+          sourceId: source,
+          roadKey: request.roadKey,
+          sourceDigest: version,
+        );
+        await workspace.offlineStore.stage(id);
+        return id;
+      }
+
+      final first = await stage(0, digest);
+      final second = await stage(1, digest);
+      final legacy = await stage(0, null);
+      final stale = await stage(1, 'sha256:${'a' * 64}');
+      await workspace.close();
+      requests.clear();
+      await open();
+      final downloads = ports.downloads!;
+      await downloads.downloadsReady();
+      expect(downloads.downloadTasks, hasLength(4));
+      expect(downloads.downloadTasks.every((task) => task.needsSource), isTrue);
+      await downloads.resumeAll(cancel: Future.value());
+      expect(requests, isEmpty);
+      network.denied.add(NetworkService.animeDownload);
+      await downloads.resumeAll();
+      expect(requests, isEmpty);
+      network.denied.clear();
+      await downloads.resumeAll(cancel: cancel.future);
+      await workspace.downloads.waitIdle().timeout(const Duration(seconds: 5));
+      final states = {for (final task in downloads.downloadTasks) task.taskKey: task.state};
+      expect(states[first.taskKey], AnimeDownloadState.completed);
+      expect(states[second.taskKey], AnimeDownloadState.completed);
+      expect(states[legacy.taskKey], AnimeDownloadState.paused);
+      expect(states[stale.taskKey], AnimeDownloadState.paused);
+      expect(requests.map((r) => r.url.path), unorderedEquals(['/search', '/search', '/show/42', '/one.mp4', '/two.mp4']));
+      expect(requests.where((r) => r.url.queryParameters['q'] == '合成别名'), hasLength(1));
+      requests.clear();
+      expect(await downloads.recoverDownload(legacy.taskKey, cancel: cancel.future), isFalse);
+      expect(requests, isEmpty);
+      expect(await downloads.recoverDownload(stale.taskKey, cancel: cancel.future), isFalse);
+      expect(requests.map((r) => r.url.path), ['/search']);
     });
 
     test('手动同步按选择拉取和推送，WebDAV 恢复码与追踪授权互不覆盖', () async {
@@ -261,7 +334,7 @@ void registerAnimeAppPortsTests() {
       expect(profile.keyFingerprint, isNotEmpty);
       expect(profile.username, 'backup');
 
-      final pull = await tracking.previewTracking(AnimeTrackingStrategy.remoteFirst);
+      final pull = await tracking.previewTracking(AnimeTrackingStrategy.remoteFirst, layer: AnimeCollectionLayer.all);
       expect(pull.changes.single.direction, AnimeTrackingDirection.pull);
       final done = <int>[];
       await pull.apply({42}, done.add, () => false);

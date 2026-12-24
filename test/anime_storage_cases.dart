@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -127,6 +128,70 @@ void animeStorageTests() {
       expect(allowed(NetworkService.cinema), isFalse);
     });
 
+    // 重建旧表以便在 SQLite 3.28 上同样能执行，避免依赖新版删列语法。
+    Future<void> oldSchema(Database db, int version) async {
+      if (version == 1) {
+        await db.execute('DROP TABLE anime_sync_state');
+        await db.execute('DROP TABLE anime_sync_pending');
+      }
+      await db.execute('DROP TABLE anime_sync_tombstone');
+      await db.execute('DROP TABLE anime_episode');
+      await db.execute('''CREATE TABLE anime_episode (
+        subject_id TEXT NOT NULL, episode_id TEXT NOT NULL, season_id TEXT NOT NULL, sort_order INTEGER NOT NULL,
+        data TEXT NOT NULL, PRIMARY KEY(subject_id, episode_id))''');
+      await db.execute('DROP TABLE anime_follow');
+      await db.execute('''CREATE TABLE anime_follow (
+        subject_id TEXT PRIMARY KEY NOT NULL, status TEXT NOT NULL, updated_at INTEGER NOT NULL,
+        search TEXT NOT NULL, data TEXT NOT NULL)''');
+      await db.execute('ALTER TABLE anime_progress RENAME TO fixture_progress');
+      await db.execute('''CREATE TABLE anime_progress (
+        subject_id TEXT NOT NULL, episode_id TEXT NOT NULL, updated_at INTEGER NOT NULL,
+        completed INTEGER NOT NULL, search TEXT NOT NULL, data TEXT NOT NULL,
+        PRIMARY KEY(subject_id, episode_id))''');
+      await db.execute('''INSERT INTO anime_progress
+        SELECT subject_id, episode_id, updated_at, completed, search, data FROM fixture_progress''');
+      await db.execute('DROP TABLE fixture_progress');
+      await db.setVersion(version);
+    }
+
+    test('第二版升级跨批次补齐分组与真实播放时间，排除仅远端已看', () async {
+      final db = AnimeDatabase(dbPath);
+      await File(dbPath).parent.create(recursive: true);
+      await db.open();
+      addTearDown(db.close);
+      await oldSchema(db.raw, 2);
+      await db.raw.rawInsert('INSERT INTO anime_episode VALUES(?, ?, ?, ?, ?)', [
+        'bgm:257', 'ep:main:1', 's2', 1, jsonEncode({'bangumiEpisodeId': 990}),
+      ]);
+      final batch = db.raw.batch();
+      for (var i = 1; i <= 257; i++) {
+        final item = AnimeFollowRecord(
+          subjectId: 'bgm:$i', status: AnimeFollowStatus.watching, updatedAt: _date, customGroup: '组$i',
+        );
+        batch.rawInsert('INSERT INTO anime_follow VALUES(?, ?, ?, ?, ?)', [
+          item.subjectId, item.status.name, _date.microsecondsSinceEpoch, '', jsonEncode(item.toJson()),
+        ]);
+        final remote = i == 256;
+        final watch = _progress('ep$i', remote ? 0 : i, completed: remote, subject: item.subjectId);
+        final legacy = watch.toJson()..remove('lastPlayedAt');
+        batch.rawInsert('INSERT INTO anime_progress VALUES(?, ?, ?, ?, ?, ?)', [
+          item.subjectId, watch.episodeId, watch.updatedAt.microsecondsSinceEpoch, remote ? 1 : 0, '', jsonEncode(legacy),
+        ]);
+      }
+      await batch.commit(noResult: true);
+      await db.close();
+      await db.open();
+      expect(await db.raw.getVersion(), 3);
+      expect((await db.raw.query('anime_episode')).single['bangumi_episode_id'], 990);
+      final check = await db.raw.rawQuery('''SELECT custom_group, last_played_at, next_episode_id, playback_completed
+        FROM anime_progress JOIN anime_follow USING(subject_id)
+        WHERE subject_id IN ('bgm:256','bgm:257') ORDER BY subject_id''');
+      expect(check.first, {'custom_group': '组256', 'last_played_at': null, 'next_episode_id': null, 'playback_completed': 1});
+      expect(check.last['custom_group'], '组257');
+      expect(check.last['last_played_at'], _date.add(const Duration(seconds: 257)).microsecondsSinceEpoch);
+      expect(await db.raw.query('anime_sync_tombstone'), isEmpty);
+    });
+
     test('首版动漫库迁移保留历史、设备偏好并补齐同步基线', () async {
       final old = await open();
       await old.saveProgress(_progress('ep1', 11));
@@ -134,9 +199,7 @@ void animeStorageTests() {
       await old.close();
       final db = await databaseFactory.openDatabase(dbPath);
       try {
-        await db.execute('DROP TABLE anime_sync_state');
-        await db.execute('DROP TABLE anime_sync_pending');
-        await db.setVersion(1);
+        await oldSchema(db, 1);
       } finally {
         await db.close();
       }
@@ -189,13 +252,13 @@ void animeStorageTests() {
       final db = AnimeDatabase(dbPath);
       await db.open();
       try {
-        expect(await db.raw.getVersion(), 2);
+        expect(await db.raw.getVersion(), 3);
         final tables = await db.raw.rawQuery("SELECT name FROM sqlite_master WHERE type='table'");
         expect(tables.map((row) => row['name']), containsAll([
           'anime_subject', 'anime_season', 'anime_episode', 'anime_follow',
           'anime_progress', 'anime_segment', 'anime_source_binding', 'anime_route_stat',
           'anime_danmaku_map', 'anime_shield_rule', 'anime_search_history',
-          'anime_plugin_repo', 'anime_rule', 'anime_setting', 'anime_sync_state', 'anime_sync_pending',
+          'anime_plugin_repo', 'anime_rule', 'anime_setting', 'anime_sync_state', 'anime_sync_pending', 'anime_sync_tombstone',
         ]));
         await db.raw.execute('''CREATE TRIGGER fail_follow BEFORE INSERT ON anime_follow
             BEGIN SELECT RAISE(ABORT, 'fixture'); END''');
@@ -214,6 +277,37 @@ void animeStorageTests() {
       );
       expect(await workspace.loadSubject('a'), isNull);
       expect(await workspace.listFollows(), isEmpty);
+    });
+
+    test('跨批量查询追番状态，全部与五态计数独立于分页，时间表包含全部在看', () async {
+      final workspace = await openAnimeGatewayWorkspace(root, network: _Network());
+      addTearDown(workspace.close);
+      expect(await workspace.loadFollowStatuses({}), isEmpty);
+      expect((await workspace.countFollowsByStatus()).values, everyElement(0));
+      final statuses = AnimeFollowStatus.values.where((status) => status != AnimeFollowStatus.none);
+      final expected = <String, AnimeFollowStatus>{};
+      for (var i = 0; i < 134; i++) {
+        final id = 'bgm:${i + 1}';
+        final status = i < 5 ? statuses.elementAt(i) : AnimeFollowStatus.watching;
+        expected[id] = status;
+        await workspace.saveFollow(AnimeFollowRecord(
+          subjectId: id,
+          subject: AnimeSubject(subjectId: id, title: '合成样本 $i', updatedAt: _date),
+          status: status,
+          updatedAt: _date,
+        ));
+      }
+      final ids = {for (var i = 0; i < 1100; i++) 'bgm:$i'};
+      expect(await workspace.loadFollowStatuses(ids), expected);
+      expect(await workspace.countFollowsByStatus(), {
+        null: expected.length,
+        for (final status in statuses) status: status == AnimeFollowStatus.watching ? 130 : 1,
+      });
+      final watching = await workspace.listWatchingForTimeline();
+      expect(watching, hasLength(130));
+      final ordered = expected.keys.where((id) => expected[id] == AnimeFollowStatus.watching).toList()..sort();
+      expect(watching.map((row) => row.subjectId), ordered);
+      expect(watching.last.subject?.displayTitle, isNotEmpty);
     });
 
     test('五态追番筛选与多字段分词先于分页，四种排序平局稳定', () async {
@@ -342,6 +436,104 @@ void animeStorageTests() {
       for (final id in ids) {
         expect(await workspace.loadSubject(id), isNotNull, reason: id);
       }
+    });
+
+    test('拉取远端已看期间播放推进，迟到提交拒绝覆盖本机进度', () async {
+      final workspace = await open();
+      final first = _progress('ep:main:1', 10);
+      final second = _progress('ep:main:1', 20);
+      await workspace.saveProgress(first);
+      await workspace.saveProgress(second);
+      final synced = _date.add(const Duration(minutes: 1));
+      await expectLater(workspace.saveProgress(AnimeWatchProgress(
+        subjectId: first.subjectId, episodeId: first.episodeId, completed: true,
+        lastPlayedAt: first.lastPlayedAt, syncedAt: synced, updatedAt: synced,
+        positionMs: first.positionMs, playbackCompleted: false,
+      )), throwsStateError);
+      final fresh = await workspace.loadProgress(first.subjectId, first.episodeId);
+      expect((fresh?.positionMs, fresh?.lastPlayedAt), (second.positionMs, second.lastPlayedAt));
+      await workspace.saveProgress(AnimeWatchProgress(
+        subjectId: second.subjectId, episodeId: second.episodeId, completed: true,
+        lastPlayedAt: second.lastPlayedAt, syncedAt: synced, updatedAt: synced,
+        positionMs: second.positionMs, playbackCompleted: false,
+      ));
+      final item = (await workspace.listContinueWatching(1)).single;
+      expect((item.completed, item.playbackCompleted, item.positionMs), (true, false, second.positionMs));
+    });
+
+    test('真实播放和远端标记独立排序，快照往返不把已看变成刚刚播放', () async {
+      final workspace = await open();
+      final synced = _date.add(const Duration(days: 2));
+      await workspace.saveProgress(_progress('ep:main:2', 20, subject: 'bgm:12'));
+      for (final id in ['bgm:10', 'bgm:11']) {
+        await workspace.saveProgress(AnimeWatchProgress(
+          subjectId: id,
+          episodeId: 'ep:main:1',
+          completed: true,
+          positionMs: id == 'bgm:10' ? 700 : 0,
+          durationMs: 900,
+          lastPlayedAt: id == 'bgm:10' ? _date : null,
+          syncedAt: synced,
+          updatedAt: synced,
+        ));
+      }
+      Future<void> verify() async {
+        final history = await workspace.listHistory();
+        expect(history.map((row) => row.subjectId), ['bgm:12', 'bgm:10']);
+        expect(history.last.lastPlayedAt, _date);
+        expect(history.last.syncedAt, synced);
+        expect((await workspace.listContinueWatching(10)).single.subjectId, 'bgm:12');
+        final remote = await workspace.loadProgress('bgm:11', 'ep:main:1');
+        expect(remote?.completed, isTrue);
+        expect(remote?.lastPlayedAt, isNull);
+        expect(remote?.syncedAt, synced);
+        expect((await workspace.stats()).watchedEpisodes, 2);
+      }
+
+      await verify();
+      final state = await workspace.readSyncState();
+      final copy = AnimeSyncSnapshot.fromJson(jsonDecode(jsonEncode(state.snapshot)) as Map<String, Object?>);
+      await workspace.commitSyncState(state, copy, null);
+      await verify();
+    });
+
+    test('续播逐番查询，长篇不挤掉未完播，待看下一集沿用原季、线路和摘要', () async {
+      final workspace = await open();
+      await workspace.saveProgress(_progress('ep:main:1', 1, subject: 'bgm:15'));
+      for (var i = 2; i <= 55; i++) {
+        await workspace.saveProgress(_progress('ep:main:$i', i, subject: 'bgm:16'));
+      }
+      await workspace.saveProgress(_progress('ep:main:1', 99, completed: true, subject: 'bgm:17'));
+      const next = AnimeEpisode(
+        subjectId: 'bgm:18', seasonId: 's2', episodeId: 'ep:main:2', episodeNumber: 2, titleCn: '下一集',
+      );
+      final digest = 'sha256:${'a' * 64}';
+      await workspace.saveProgress(AnimeWatchProgress(
+        subjectId: next.subjectId,
+        episodeId: 'ep:main:1',
+        seasonId: next.seasonId,
+        completed: true,
+        sourceId: 'sample',
+        sourceDigest: digest,
+        roadKey: 'main',
+        updatedAt: _date.add(const Duration(hours: 1)),
+        nextEpisode: next,
+      ));
+      final rows = await workspace.listContinueWatching(10);
+      expect(rows.map((p) => p.subjectId), ['bgm:18', 'bgm:16', 'bgm:15']);
+      expect(rows[1].episodeId, 'ep:main:55');
+      final first = rows.first;
+      expect((first.episodeId, first.episodeTitle, first.seasonId), ('ep:main:2', '下一集', 's2'));
+      expect((first.sourceId, first.roadKey, first.sourceDigest), ('sample', 'main', digest));
+      expect((first.positionMs, first.completed), (0, false));
+      expect(await workspace.loadProgress(next.subjectId, next.episodeId), isNull);
+      expect((await workspace.listContinueWatching(1)).single.episodeId, next.episodeId);
+      await workspace.saveProgress(AnimeWatchProgress(
+        subjectId: next.subjectId, episodeId: next.episodeId, completed: true, syncedAt: _date, updatedAt: _date,
+      ));
+      expect((await workspace.listContinueWatching(10)).map((p) => p.subjectId), ['bgm:16', 'bgm:15']);
+      expect(await workspace.listContinueWatching(0), isEmpty);
+      await expectLater(workspace.listContinueWatching(-1), throwsRangeError);
     });
 
     test('保存进度只更新目标一行，迟到的旧进度不回退，单删按番与集区分', () async {

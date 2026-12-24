@@ -27,8 +27,9 @@ const _tags = [
 ];
 
 class AnimeDiscoverView extends StatefulWidget {
-  const AnimeDiscoverView({super.key, required this.service, required this.onShowWatching});
+  const AnimeDiscoverView({super.key, required this.service, required this.onShowWatching, this.active = true});
 
+  final bool active;
   final AnimeService service;
   final VoidCallback onShowWatching;
 
@@ -43,9 +44,12 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
   bool _ranked = false;
   List<AnimeSubject> _items = const [];
   int? _next;
-  int _ticket = 0;
-  bool _loading = false;
-  bool _failed = false;
+  AnimeCatalogSource? _source;
+  Completer<void>? _pending;
+  bool get _loading => _pending != null;
+  bool _automatic = false;
+  String? _error;
+  bool get _failed => _error != null;
   bool _retryRefresh = false;
   bool _loaded = false;
   int? _manualFrom;
@@ -53,21 +57,56 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
   @override
   void initState() {
     super.initState();
-    if (_browse?.autoBrowseAllowed == true) unawaited(_fetch(manual: false));
+    _syncAccess();
+  }
+
+  @override
+  void didUpdateWidget(AnimeDiscoverView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncAccess();
+  }
+
+  void _syncAccess() {
+    final allowed = _browse?.autoBrowseAllowed == true;
+    if (!widget.active || !allowed && _automatic) _cancel();
+    if (widget.active && allowed && !_loaded && !_loading && !_failed) {
+      unawaited(_fetch(manual: false));
+    }
+  }
+
+  void _cancel() {
+    _pending?.complete();
+    _pending = null;
+  }
+
+  @override
+  void dispose() {
+    _cancel();
+    super.dispose();
   }
 
   Future<void> _fetch({bool append = false, bool refresh = false, bool manual = true}) async {
     final browse = _browse;
-    if (browse == null || (append && (_loading || _next == null))) return;
-    final ticket = ++_ticket;
+    if (!widget.active || browse == null || (append && (_loading || _next == null))) return;
+    _cancel();
+    final pending = Completer<void>();
     final offset = append ? _next! : 0;
     setState(() {
-      _loading = true;
-      _failed = false;
+      _automatic = !manual;
+      _pending = pending;
+      _error = null;
     });
     try {
-      final page = await browse.discover(tag: _tag, offset: offset, refresh: refresh, ranked: _ranked);
-      if (!mounted || ticket != _ticket) return;
+      final page = await browse.discover(
+        tag: _tag,
+        offset: offset,
+        refresh: refresh,
+        ranked: _ranked,
+        source: append ? _source : null,
+        userInitiated: manual,
+        cancel: pending.future,
+      );
+      if (!mounted || pending.isCompleted) return;
       // 一页可能被完整滤除；仍须按上游原始偏移提供下一页。
       final seen = <String>{};
       setState(() {
@@ -78,15 +117,20 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
             if (seen.add(subject.subjectId)) subject,
         ];
         _next = page.hasMore && page.nextOffset > offset ? page.nextOffset : null;
-        _loading = false;
+        _source = page.source;
+        _pending = null;
         _loaded = true;
       });
     } catch (error, stack) {
-      if (!mounted || ticket != _ticket) return;
+      if (!mounted || pending.isCompleted) return;
+      if (!manual && !browse.autoBrowseAllowed) {
+        setState(() => _pending = null);
+        return;
+      }
       campusLog('[Anime] action=discover errorType=${error.runtimeType}\n$stack');
       setState(() {
-        _loading = false;
-        _failed = true;
+        _pending = null;
+        _error = error is AnimeCatalogFailure ? error.message : '未能读取推荐';
         _retryRefresh = refresh;
       });
       if (refresh && _items.isNotEmpty && TickerMode.valuesOf(context).enabled) {
@@ -104,6 +148,7 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
     }
     _tag = tag;
     _items = const [];
+    _source = null;
     _next = null;
     _loaded = false;
     unawaited(_fetch());
@@ -229,12 +274,17 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
       return const Center(child: CampusProgressRing(size: 36, child: CampusIcon(CampusIcons.compass)));
     }
     if (_failed || _next != null || !_loaded && _browse != null) {
-      return Center(
-        child: OutlinedButton.icon(
-          onPressed: () => _failed && _retryRefresh ? _fetch(refresh: true) : _fetch(append: _next != null),
-          icon: CampusIcon(_failed ? CampusIcons.sync : CampusIcons.expand),
-          label: Text(_failed ? '重试' : _next != null ? '加载更多' : '加载热门新番'),
-        ),
+      return Column(
+        spacing: CampusGap.small,
+        children: [
+          if (_error case final message?) Text(message, textAlign: TextAlign.center)
+          else if (!_loaded && _browse?.autoBrowseAllowed == false) const Text('仅本机模式，请手动加载'),
+          OutlinedButton.icon(
+            onPressed: () => _failed && _retryRefresh ? _fetch(refresh: true) : _fetch(append: _next != null),
+            icon: CampusIcon(_failed ? CampusIcons.sync : CampusIcons.expand),
+            label: Text(_failed ? '重试' : _next != null ? '加载更多' : '加载热门新番'),
+          ),
+        ],
       );
     }
     if (items.isNotEmpty) return const SizedBox.shrink();
@@ -249,6 +299,13 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
     final showCovers = _browse?.autoBrowseAllowed == true;
     final local = _browse == null;
     final subjects = local ? _local(recent) : _items;
+    final title = switch (_source) {
+      _ when local => '本机番剧',
+      _ when _ranked => '排行榜',
+      AnimeCatalogSource.api when _tag == null => '近期热门 · Bangumi 热度搜索',
+      AnimeCatalogSource.mirror => '热门新番 · 目录镜像',
+      _ => '热门新番',
+    };
     return CampusScrollFade(
       bottom: MediaQuery.paddingOf(context).bottom,
       child: CustomScrollView(
@@ -280,7 +337,11 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView> {
                   ),
                   const SizedBox(height: CampusGap.medium),
                 ],
-                _heading(local ? '本机番剧' : _ranked ? '排行榜' : '热门新番', _ranked ? CampusIcons.trophy : CampusIcons.compass, watching: watching && recent.isEmpty),
+                _heading(
+                  title,
+                  _ranked ? CampusIcons.trophy : CampusIcons.compass,
+                  watching: watching && recent.isEmpty,
+                ),
                 _filters(),
                 const SizedBox(height: CampusGap.medium),
               ],
@@ -331,24 +392,24 @@ class _ResumePosterState extends State<_ResumePoster> {
   Widget build(BuildContext context) {
     final record = widget.progress;
     final title = record.subject?.displayTitle ?? record.subjectId;
-    // 同步来的已看分集可能没有播放时间。沿用历史页的完播标记，点击从头重播。
-    final progress = record.completed
+    // 已看分集可能没有总时长。沿用历史页的完播标记，点击从头重播。
+    final progress = record.playbackCompleted
         ? 1.0
         : record.durationMs > 0
         ? (record.positionMs / record.durationMs).clamp(0.0, 1.0)
         : 0.0;
-    final play = record.completed ? CampusIcons.restore : CampusIcons.resume;
+    final play = record.playbackCompleted ? CampusIcons.restore : CampusIcons.resume;
     final number = record.episodeNumber.toString().replaceFirst(RegExp(r'\.0$'), '');
     final episode = record.episodeTitle.isNotEmpty
         ? record.episodeTitle
         : record.episodeNumber > 0
         ? '第 $number 集'
-        : record.completed ? '已看完' : '继续播放';
+        : record.playbackCompleted ? '已看完' : '继续播放';
     final style = Theme.of(context).textTheme.bodyMedium;
     final palette = CampusPalette.of(context);
     const width = 108.0;
     return Semantics(
-      label: record.completed
+      label: record.playbackCompleted
           ? '重新播放，$title，$episode'
           : '继续观看，$title，$episode，已看 ${(progress * 100).round()}%',
       button: true,
@@ -369,7 +430,7 @@ class _ResumePosterState extends State<_ResumePoster> {
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      AnimePosterImage(url: widget.showCovers ? record.subject?.coverUrl ?? '' : ''),
+                      AnimePosterImage.cover(widget.showCovers ? record.subject : null),
                       PositionedDirectional(
                         bottom: CampusGap.medium,
                         end: CampusGap.small,

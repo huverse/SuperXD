@@ -49,13 +49,14 @@ class _Workspace extends FakeAnimeWorkspace {
   ];
 }
 
-Future<_Workspace> _open(WidgetTester tester, {bool followed = true, bool failLoad = false}) async {
+Future<_Workspace> _open(WidgetTester tester, {bool followed = true, bool failLoad = false, int score = 0}) async {
   final workspace = _Workspace()..failLoad = failLoad;
   if (followed) {
     workspace.record = AnimeFollowRecord(
       subjectId: _subject.subjectId,
       status: AnimeFollowStatus.watching,
       subject: _subject,
+      score: score,
       customGroup: '本季',
       updatedAt: _subject.updatedAt,
     );
@@ -145,6 +146,36 @@ void detailFollowTests() {
     await _tap(tester, find.text('保存'));
     expect(workspace.record?.score, 0);
     expect(workspace.record?.tags, record.tags);
+  });
+
+  testWidgets('旧评分越界需重新选择，不静默改成未评分', (tester) async {
+    final workspace = await _open(tester, score: 11);
+    await _tap(tester, find.text('我的评价 11 分'));
+    await _tap(tester, find.text('保存'));
+    expect(workspace.writes, 0);
+    expect(find.text('保存'), findsOneWidget);
+    await _tap(tester, find.byType(CampusMenuField<int>));
+    await _tap(tester, find.text('7 分'));
+    await _tap(tester, find.text('保存'));
+    expect(workspace.record?.score, 7);
+  });
+
+  testWidgets('输入链接或媒体名时保留编辑框，不写入无法备份的评价', (tester) async {
+    final workspace = await _open(tester);
+    await _tap(tester, find.text('我的评价'));
+    final tags = find.byType(TextFormField).last;
+    final comment = find.byType(TextFormField).first;
+    await tester.enterText(comment, 'https://example.test');
+    await tester.enterText(tags, '合成.mp4');
+    await _tap(tester, find.text('保存'));
+    expect(workspace.writes, 0);
+    expect(find.textContaining('请移除'), findsNWidgets(2));
+    await tester.enterText(comment, '合成短评');
+    await tester.enterText(tags, '日常');
+    await _tap(tester, find.text('保存'));
+    expect(workspace.writes, 1);
+    expect(workspace.record?.comment, '合成短评');
+    expect(workspace.record?.tags, ['日常']);
   });
 
   testWidgets('吐槽 380 字及标签 10 项边界，拦截超限标签后可修改保存', (tester) async {

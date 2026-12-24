@@ -87,6 +87,8 @@ class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine {
   final buffering = StreamController<bool>.broadcast();
   final completed = StreamController<bool>.broadcast();
   final _errors = StreamController<String>.broadcast();
+  final _widths = StreamController<int?>.broadcast();
+  final _heights = StreamController<int?>.broadcast();
 
   @override
   late final stream = CinemaEngineStreams(
@@ -96,8 +98,8 @@ class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine {
     buffering: buffering.stream,
     completed: completed.stream,
     error: _errors.stream,
-    width: const Stream.empty(),
-    height: const Stream.empty(),
+    width: _widths.stream,
+    height: _heights.stream,
   );
 
   @override
@@ -109,6 +111,7 @@ class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine {
   Duration start = Duration.zero, _position = Duration.zero;
   double _rate = 1, _volume = 100;
   bool disposed = false, playlist = false, _active = false;
+  int? width = 1920, height = 1080;
   final seeks = <Duration>[];
   final shaders = <List<String>>[];
   int toggles = 0;
@@ -121,8 +124,8 @@ class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine {
     playing: _active,
     rate: _rate,
     volume: _volume,
-    width: 1920,
-    height: 1080,
+    width: width,
+    height: height,
   );
   @override
   Future<void> open(String uri, Map<String, String> headers, {Duration start = Duration.zero, bool playlist = false}) async {
@@ -145,6 +148,9 @@ class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine {
     _position = position;
     _positions.add(position);
   }
+
+  void reportWidth(int value) => _widths.add(width = value);
+  void reportHeight(int value) => _heights.add(height = value);
 
   void correctDuration(Duration next) {
     duration = next;
@@ -183,7 +189,7 @@ class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine {
   Future<void> dispose() async {
     disposed = true;
     seekable.dispose();
-    for (final event in [_positions, _durations, _playing, buffering, completed, _errors]) {
+    for (final event in [_positions, _durations, _playing, buffering, completed, _errors, _widths, _heights]) {
       await event.close();
     }
   }
@@ -217,6 +223,9 @@ class FlowFixture {
   final resolved = <String>[];
   final released = <String>[];
   final cancelled = <String>[];
+  final confirmed = <String>[];
+  final playback = <(String, bool)>[];
+  bool waitForFrame = false;
   Duration otherDuration = const Duration(minutes: 24);
   Completer<void>? waitForSource;
   bool reject = false;
@@ -232,6 +241,8 @@ class FlowFixture {
     episodes: id == 'a' ? [flowEpisode, _second] : [_second, flowEpisode],
     health: AnimePlayerHealth.ok,
     rttMs: id == 'a' ? 300 : 60,
+    onFirstFrame: () async => confirmed.add(id),
+    onPlayback: (success, _) => playback.add((id, success)),
     resolve: (episode, cancel) async {
       final key = '$id/${episode.episodeId}';
       resolved.add(key);
@@ -260,6 +271,7 @@ class FlowFixture {
   FlowEngine createEngine(CinemaEngineKind kind) {
     final next = FlowEngine(kind);
     if (engines.isNotEmpty) next.duration = otherDuration;
+    if (waitForFrame) next.width = next.height = null;
     engines.add(next);
     return next;
   }
@@ -312,6 +324,136 @@ Future<void> _choose(WidgetTester tester, String name) async {
 void registerFlowTests() {
   group('动漫播放页联动', () {
     const position = Duration(milliseconds: 71123);
+
+    Future<void> pendingSwitch(WidgetTester tester, FlowFixture flow, {bool paused = false}) async {
+      await flow.mount(tester);
+      flow.waitForFrame = true;
+      flow.engine.move(position);
+      await tester.pump();
+      if (paused) await _tap(tester, '暂停');
+      await _tap(tester, '换源');
+      await tester.pumpAndSettle();
+      final label = find.text('乙源');
+      await tester.ensureVisible(label);
+      await tester.tap(label);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(flow.engine.start, position);
+      flow.engine.correctDuration(const Duration(minutes: 25));
+      await tester.pump();
+      expect(flow.engines.first.disposed, isFalse);
+      expect(flow.released, isEmpty);
+      expect(flow.confirmed, ['a']);
+    }
+
+    testWidgets('切源取得片长和起点后首帧失败，旧租约和绑定保留，恢复播放', (tester) async {
+      final flow = FlowFixture();
+      await pendingSwitch(tester, flow);
+      flow.engine.fail();
+      await tester.pumpAndSettle();
+      expect(flow.confirmed, ['a']);
+      expect(flow.playback, [('a', true), ('b', false)]);
+      expect(flow.released, ['b/ep1']);
+      expect(flow.engines.first.state.playing, isTrue);
+      expect(flow.engines.first.state.position, position);
+      await flow.close(tester);
+    });
+
+    testWidgets('首次播放只有片长未出画，超时后释放租约且不记住失败来源', (tester) async {
+      final flow = FlowFixture()..waitForFrame = true;
+      await flow.mount(tester);
+      expect(flow.confirmed, isEmpty);
+      expect(flow.released, isEmpty);
+      await tester.pump(const Duration(seconds: 46));
+      await tester.pumpAndSettle();
+      expect(flow.engine.disposed, isTrue);
+      expect(flow.released, ['a/ep1']);
+      expect(flow.confirmed, isEmpty);
+      expect(flow.playback, [('a', false)]);
+      expect(flow.workspace.history, isEmpty);
+      expect(flow.awake.last, isFalse);
+      await flow.close(tester);
+    });
+
+    testWidgets('切源只回报部分尺寸后退出，取消候选和原线路，不写入新绑定', (tester) async {
+      final flow = FlowFixture();
+      await pendingSwitch(tester, flow);
+      flow.engine.reportHeight(720);
+      await tester.pump();
+      await flow.close(tester);
+      expect(flow.confirmed, ['a']);
+      expect(flow.playback, [('a', true)]);
+      expect(flow.released, unorderedEquals(['a/ep1', 'b/ep1']));
+      expect(flow.engines.every((engine) => engine.disposed), isTrue);
+    });
+
+    testWidgets('暂停切源不凭时钟交接，真实宽高到齐后才提交绑定', (tester) async {
+      final flow = FlowFixture();
+      await pendingSwitch(tester, flow, paused: true);
+      final candidate = flow.engine;
+      expect(candidate.state.playing, isFalse);
+      candidate.move(position + const Duration(seconds: 1));
+      candidate.reportWidth(1280);
+      await tester.pump();
+      expect(flow.confirmed, ['a']);
+      expect(flow.released, isEmpty);
+      candidate.reportHeight(720);
+      await tester.pumpAndSettle();
+      expect(flow.confirmed, ['a', 'b']);
+      expect(flow.released, ['a/ep1']);
+      expect(candidate.state.playing, isFalse);
+      expect(flow.playback, [('a', true), ('b', true)]);
+      await flow.close(tester);
+    });
+
+    testWidgets('无尺寸的播放候选只在时钟越过起点后交接，重复位置不重复上报', (tester) async {
+      final flow = FlowFixture();
+      await pendingSwitch(tester, flow);
+      flow.engine.move(position + const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      flow.engine.move(position + const Duration(seconds: 2));
+      await tester.pump();
+      expect(flow.confirmed, ['a', 'b']);
+      expect(flow.released, ['a/ep1']);
+      expect(flow.playback, [('a', true), ('b', true)]);
+      await flow.close(tester);
+    });
+
+    testWidgets('混合线路逐集连播，下一集需网页解析时只允许手选', (tester) async {
+      final flow = FlowFixture();
+      final automatic = <String>[];
+      const third = AnimeEpisode(subjectId: 'series', seasonId: 'season', episodeId: 'ep3', episodeNumber: 3);
+      final source = AnimePlayerSource(
+        sourceId: 'a',
+        name: '甲源',
+        roadName: '混合线路',
+        roadKey: 'road-a',
+        episodes: const [flowEpisode, _second, third],
+        canAutoPlay: (episode) => episode != third,
+        resolveAuto: (episode, cancel) {
+          automatic.add(episode.episodeId);
+          return flow.args().current!.resolve(episode, cancel);
+        },
+        resolve: flow.args().current!.resolve,
+      );
+      await flow.mount(
+        tester,
+        args: AnimePlayerArgs.online(subject: flowSubject, episode: flowEpisode, current: source, sources: [source]),
+      );
+      flow.engine.completed.add(true);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 8));
+      await tester.pumpAndSettle();
+      expect(flow.resolved, ['a/ep1', 'a/ep2']);
+      flow.engine.completed.add(true);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 10));
+      expect(flow.resolved, ['a/ep1', 'a/ep2']);
+      await _tap(tester, '下一集');
+      expect(flow.resolved, ['a/ep1', 'a/ep2', 'a/ep3']);
+      expect(automatic, ['ep2']);
+      await flow.close(tester);
+    });
 
     testWidgets('默认倍速用于首次播放，编辑弹幕时暂停并在关闭后恢复', (tester) async {
       final flow = FlowFixture();
@@ -482,6 +624,8 @@ void registerFlowTests() {
       await flow.close(tester);
       expect(flow.workspace.history, isEmpty);
       expect(flow.workspace.routeStats, isEmpty);
+      expect(flow.confirmed, isEmpty);
+      expect(flow.playback, isEmpty);
     });
 
     testWidgets('跨规则换源先存旧进度，按身份找集并保留毫秒，实测片长变化提醒', (tester) async {
@@ -533,10 +677,38 @@ void registerFlowTests() {
       expect(flow.released, isEmpty);
       expect(old.disposed, isTrue);
       expect(flow.engine.kind, next);
+      expect(flow.confirmed, ['a']);
       expect(flow.engine.state.rate, 1.5);
       expect(flow.engine.start, position);
       await flow.close(tester);
       expect(flow.released, ['a/ep1']);
+    });
+
+    testWidgets('旧季同号集的进度不用于当前分集续播', (tester) async {
+      final flow = FlowFixture();
+      flow.workspace.saved = AnimeWatchProgress(
+        subjectId: flowSubject.subjectId,
+        episodeId: flowEpisode.episodeId,
+        seasonId: 'other',
+        positionMs: position.inMilliseconds,
+        updatedAt: DateTime.utc(2026),
+      );
+      await flow.mount(tester);
+      expect(flow.engine.start, Duration.zero);
+      await flow.close(tester);
+    });
+
+    testWidgets('正片完播记录原线路下一集，续播不需要猜测分集编号', (tester) async {
+      final flow = FlowFixture();
+      await flow.mount(tester);
+      flow.engine.move(flow.engine.duration);
+      await tester.pump();
+      await flow.close(tester);
+      final progress = flow.workspace.history.last;
+      expect(progress.completed, isTrue);
+      expect(progress.seasonId, flowEpisode.seasonId);
+      expect(progress.nextEpisode?.episodeId, 'ep2');
+      expect(progress.lastPlayedAt, progress.updatedAt);
     });
 
     testWidgets('竖屏选集保存前一集，下一集单独查进度', (tester) async {
@@ -617,6 +789,7 @@ void registerFlowTests() {
     testWidgets('新内核打开后未取得片长和进度就报错，原线路继续播放', (tester) async {
       final flow = FlowFixture()..otherDuration = Duration.zero;
       await flow.mount(tester);
+      flow.waitForFrame = true;
       final old = flow.engine;
       old.move(position);
       await tester.pump();

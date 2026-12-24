@@ -11,7 +11,7 @@ import 'package:superxd/theme/dot_separated_text.dart';
 
 // 私信里的分享卡片：标题行（图标 + 类型）、内容摘要、一个操作按钮。新增卡片类型在这里加一个分支。
 class ShareCardView extends StatelessWidget {
-  const ShareCardView({super.key, required this.card, required this.outgoing, this.onOpenSchedule, this.onImportSchedule, this.onOpenVideo, this.onOpenMangaList, this.onOpenAnimeList});
+  const ShareCardView({super.key, required this.card, required this.outgoing, this.onOpenSchedule, this.onImportSchedule, this.onOpenVideo, this.onOpenMangaList, this.onOpenAnimeList, this.onOpenAnimeInvite});
   final ShareCard card;
   final bool outgoing;
   final VoidCallback? onOpenSchedule;
@@ -20,6 +20,7 @@ class ShareCardView extends StatelessWidget {
   final VoidCallback? onOpenVideo;
   final VoidCallback? onOpenMangaList;
   final VoidCallback? onOpenAnimeList;
+  final VoidCallback? onOpenAnimeInvite;
 
   Future<void> _copyRoom(BuildContext context, AnimeSyncPlayShare invite) async {
     try {
@@ -102,6 +103,7 @@ class ShareCardView extends StatelessWidget {
           Text(invite.episodeLabel, style: secondary),
           Text('房间 ${invite.room}', style: secondary),
           Text('${invite.host}:${invite.port}', style: secondary),
+          if (onOpenAnimeInvite != null) action(CampusIcons.open, '打开邀请', onOpenAnimeInvite),
           action(CampusIcons.copy, '复制房间信息', () => _copyRoom(context, invite)),
         ],
       ),

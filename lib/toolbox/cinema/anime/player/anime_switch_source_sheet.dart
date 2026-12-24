@@ -13,6 +13,7 @@ import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
 import 'package:superxd/toolbox/cinema/cinema_models.dart';
 
@@ -29,12 +30,13 @@ extension on AnimePlayerSource {
     AnimePlayerHealth.rateLimited => '限流',
     AnimePlayerHealth.timeout => '超时',
     AnimePlayerHealth.unavailable => '不可用',
+    AnimePlayerHealth.restricted => '未获授权',
     null => null,
   };
 }
 
 // 用户明确要换源时才在备选线路中择优。优先工作区的实测健康和综合评分，
-// 同分用 RTT、首帧拆分，仍相同时保持传入顺序。首帧耗时不充当 RTT。
+// 同分用 RTT、首帧拆分，仍相同时用路由器的排序。首帧耗时不充当 RTT。
 AnimePlayerSource? _bestAlternative(Iterable<AnimePlayerSource> sources, _Stats stats) {
   AnimePlayerSource? best;
   for (final source in sources) {
@@ -60,7 +62,8 @@ bool _better(AnimePlayerSource a, AnimePlayerSource b, _Stats stats) {
   final rate = successRate(left).compareTo(successRate(right));
   if (rate != 0) return rate > 0;
   final first = left?.firstFrameMs ?? 0, second = right?.firstFrameMs ?? 0;
-  return first > 0 && (second <= 0 || first < second);
+  if (first != second) return first > 0 && (second <= 0 || first < second);
+  return a.rank != null && b.rank != null && a.rank! < b.rank!;
 }
 
 Future<({AnimePlayerSource source, bool automatic})?> showAnimeSwitchSourceSheet(
@@ -69,7 +72,7 @@ Future<({AnimePlayerSource source, bool automatic})?> showAnimeSwitchSourceSheet
   required AnimePlayerSource current,
   required String episodeId,
   required AnimeWorkspacePort workspace,
-  Stream<List<AnimePlayerSource>> Function()? loadSources,
+  Stream<AnimePlayerSourceBatch> Function()? loadSources,
 }) => showCampusSheet<_Choice>(
   context: context,
   builder: (_) => _SwitchSheet(
@@ -94,20 +97,20 @@ class _SwitchSheet extends StatefulWidget {
   final AnimeEpisode? episode;
   final List<AnimePlayerSource> sources;
   final AnimeWorkspacePort workspace;
-  final Stream<List<AnimePlayerSource>> Function()? loadSources;
+  final Stream<AnimePlayerSourceBatch> Function()? loadSources;
 
   @override
   State<_SwitchSheet> createState() => _SwitchSheetState();
 }
 
 class _SwitchSheetState extends State<_SwitchSheet> with WidgetsBindingObserver {
-  final _options = <AnimePlayerSource>[];
+  final _rows = <({AnimePlayerSource? source, String name, String reason})>[];
   final _routes = <_Route>{};
   final _differences = <_Route, Duration>{};
   final _stats = <_Route, AnimeRouteStat>{};
   final _seenIds = <String>{};
   int _reading = 0;
-  StreamSubscription<List<AnimePlayerSource>>? _search;
+  StreamSubscription<AnimePlayerSourceBatch>? _search;
   String? _message;
 
   @override
@@ -121,7 +124,13 @@ class _SwitchSheetState extends State<_SwitchSheet> with WidgetsBindingObserver 
     }
     try {
       _search = load().listen(
-        (batch) => setState(() => _append(batch)),
+        (batch) => setState(() {
+          _append(batch.sources);
+          if (!_seenIds.contains(batch.hit.sourceId)) {
+            final reason = batch.hit.status == AnimeSourceStatus.ok ? '没有本集' : batch.hit.label;
+            _rows.add((source: null, name: batch.name, reason: reason));
+          }
+        }),
         onError: (Object error, StackTrace stack) => setState(() => _failed(error, stack)),
         onDone: () => setState(() => _search = null),
       );
@@ -179,7 +188,7 @@ class _SwitchSheetState extends State<_SwitchSheet> with WidgetsBindingObserver 
         if (difference != null) _differences[source.route] = difference;
       }
       _routes.add(source.route);
-      _options.add(source);
+      _rows.add((source: source, name: source.name, reason: ''));
       if (_seenIds.add(source.sourceId)) unawaited(_readStats(source.sourceId));
     }
   }
@@ -205,7 +214,8 @@ class _SwitchSheetState extends State<_SwitchSheet> with WidgetsBindingObserver 
   }
 
   Widget _header() {
-    final best = _search == null && _reading == 0 ? _bestAlternative(_options.skip(1), _stats) : null;
+    final alternatives = _rows.skip(1).map((row) => row.source).nonNulls;
+    final best = _search == null && _reading == 0 ? _bestAlternative(alternatives, _stats) : null;
     return Wrap(
       spacing: CampusGap.medium,
       runSpacing: CampusGap.tight,
@@ -219,8 +229,8 @@ class _SwitchSheetState extends State<_SwitchSheet> with WidgetsBindingObserver 
             label: const Text('停止查找'),
             onPressed: _cancelSearch,
           )
-        else if (_options.length == 1)
-          Text(_message ?? '没有其他线路提供本集')
+        else if (_routes.length == 1)
+          Text(_message ?? (_rows.length == 1 ? '没有其他线路提供本集' : '暂无可切换的片源'))
         else if (_reading > 0)
           const CampusLoading(label: '读取线路记录', inline: true)
         else
@@ -242,10 +252,12 @@ class _SwitchSheetState extends State<_SwitchSheet> with WidgetsBindingObserver 
       child: ListView.builder(
         shrinkWrap: true,
         padding: const EdgeInsets.fromLTRB(CampusGap.medium, 0, CampusGap.medium, CampusGap.medium),
-        itemCount: _options.length + 1,
+        itemCount: _rows.length + 1,
         itemBuilder: (context, index) {
           if (index == 0) return _header();
-          final source = _options[index - 1];
+          final row = _rows[index - 1];
+          final source = row.source;
+          if (source == null) return ListTile(title: Text(row.name), subtitle: Text(row.reason));
           return _SourceRow(
             source: source,
             stat: _stats[source.route],

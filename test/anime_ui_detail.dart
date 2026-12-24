@@ -43,6 +43,7 @@ AnimeSubject _title(int id) => AnimeSubject(
 
 class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBrowsePort {
   final commentRequests = <int>[];
+  final discussions = <int>[];
   final episodeRequests = <int>[];
   @override
   bool browseAllowed = true;
@@ -59,9 +60,17 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
   Future<void> saveFollow(AnimeFollowRecord next) => save.future;
 
   @override
-  Future<AnimeSubjectsPage> discover({String? tag, int offset = 0, bool refresh = false, bool ranked = false}) async {
+  Future<AnimeSubjectsPage> discover({
+    String? tag,
+    int offset = 0,
+    bool refresh = false,
+    bool ranked = false,
+    bool userInitiated = true,
+    AnimeCatalogSource? source,
+    Future<void>? cancel,
+  }) async {
     literalTag = tag;
-    return (items: <AnimeSubject>[], hasMore: false, nextOffset: 0);
+    return AnimeSubjectsPage(items: <AnimeSubject>[], hasMore: false, nextOffset: 0);
   }
 
   @override
@@ -78,11 +87,22 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
         AnimeEpisode(
           subjectId: 'bgm:$subjectId', seasonId: 's1', episodeId: 'bgmep:$offset',
           episodeNumber: offset + 1.0, titleCn: '合成分集 $offset',
+          bangumiEpisodeId: 100 + offset,
+          commentCount: 6,
+          summary: '合成简介 $offset',
+          duration: '00:24:00',
         ),
       ],
       hasMore: offset == 0,
       nextOffset: offset + 3,
     );
+  }
+
+  @override
+  Future<List<AnimeDetailComment>> fetchEpisodeComments(int episodeId) async {
+    discussions.add(episodeId);
+    if (failComments) throw StateError('模拟失败');
+    return [AnimeDetailComment(content: '本集讨论 $episodeId')];
   }
 
   @override
@@ -120,19 +140,27 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
   Future<List<AnimePerson>> fetchSubjectStaff(int subjectId) async => staff;
 
   @override
-  Future<AnimeSeries> fetchRelationGraph(int subjectId) async => graph ?? (
+  Future<AnimeSeries> fetchRelationGraph(int subjectId, {AnimeSubject? root}) async => graph ?? AnimeSeries(
     watchOrder: [for (var i = 1; i <= 3; i++) _title(i)],
+    prequels: [_title(1)],
+    sequels: [_title(3)],
+    successors: const {1: {2}, 2: {3}},
     books: const [
-      (title: '合成漫画', kind: AnimeBookKind.manga, image: '', relation: '原作'),
-      (title: '合成轻小说', kind: AnimeBookKind.novel, image: '', relation: '原作'),
+      (bangumiId: 55, title: '合成漫画', kind: AnimeBookKind.manga, image: '', relation: '原作'),
+      (bangumiId: 56, title: '合成轻小说', kind: AnimeBookKind.novel, image: '', relation: '原作'),
     ],
     truncated: false,
   );
 
   @override
-  Future<AnimeSubjectsPage> searchSubjects(String query, {int offset = 0}) async {
+  Future<AnimeSubjectsPage> searchSubjects(
+    String query, {
+    int offset = 0,
+    AnimeBangumiSearchQuery? structured,
+    Future<void>? cancel,
+  }) async {
     search = query;
-    return (items: [_title(4)], hasMore: false, nextOffset: 1);
+    return AnimeSubjectsPage(items: [_title(4)], hasMore: false, nextOffset: 1);
   }
 
   @override
@@ -140,6 +168,37 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
 
   @override
   Future<List<AnimeSearchHistoryItem>> listSearchHistory() async => [];
+}
+
+class _RestoredWorkspace extends _Workspace {
+  var item = AnimeSubject(subjectId: 'bgm:2', bangumiId: 2, title: 'bgm:2', updatedAt: DateTime.utc(2026));
+
+  @override
+  Future<AnimeSubjectHydration> hydrateMissingSubjects({
+    String after = '',
+    int limit = 24,
+    Future<void>? cancel,
+  }) async {
+    item = _title(2);
+    await cancel;
+    throw const AnimeCatalogFailure(AnimeGatewayError.cancelled);
+  }
+
+  @override
+  Future<AnimeSubject> fetchSubjectDetail(int subjectId, {bool refresh = false}) async =>
+      item = await super.fetchSubjectDetail(subjectId, refresh: refresh);
+
+  @override
+  Future<List<AnimeFollowRecord>> listFollows([AnimeFollowQuery query = const AnimeFollowQuery()]) async => [
+    AnimeFollowRecord(
+      subjectId: item.subjectId, subject: item, status: AnimeFollowStatus.watching, updatedAt: item.updatedAt,
+    ),
+  ];
+
+  @override
+  Future<List<AnimeWatchProgress>> listHistory({String keyword = '', int offset = 0, int limit = 50}) async => [
+    AnimeWatchProgress(subjectId: item.subjectId, subject: item, episodeId: 'ep:1', updatedAt: item.updatedAt),
+  ];
 }
 
 Future<_Workspace> _pump(WidgetTester tester) async {
@@ -175,6 +234,80 @@ void main() => detailTests();
 
 void detailTests() {
   detailFollowTests();
+
+  test('第二批取消时保留取消分类并刷新第一批已写入的占位资料', () async {
+    final workspace = _RestoredWorkspace();
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.close);
+    expect(await service.load(), isTrue);
+    final cancel = Completer<void>();
+    final pending = service.hydrateMissingSubjects(cancel: cancel.future);
+    expect(service.follows.single.subject!.displayTitle, 'bgm:2');
+    cancel.complete();
+    await expectLater(
+      pending,
+      throwsA(isA<AnimeCatalogFailure>().having((e) => e.code, 'code', AnimeGatewayError.cancelled)),
+    );
+    expect(service.follows.single.subject!.displayTitle, _title(2).displayTitle);
+    expect(service.recentHistory.single.subject!.displayTitle, _title(2).displayTitle);
+  });
+
+  testWidgets('详情补齐换机占位后追番、在看、历史和续播缓存同步刷新', (tester) async {
+    final workspace = _RestoredWorkspace();
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.dispose);
+    expect(await service.load(), isTrue);
+    expect(service.follows.single.subject!.displayTitle, 'bgm:2');
+    final revision = service.followRevision;
+    await animePump(tester, AnimeDetailPage(service: service, subject: workspace.item));
+    expect(service.followRevision, greaterThan(revision));
+    for (final item in [
+      service.follows.single.subject,
+      service.watching.single.subject,
+      service.history.single.subject,
+      service.recentHistory.single.subject,
+    ]) {
+      expect(item!.displayTitle, _title(2).displayTitle);
+    }
+  });
+
+  testWidgets('分集评论按真实编号点开才请求，失败后单独重试', (tester) async {
+    final workspace = await _pump(tester);
+    final errors = _captureErrors();
+    await _tap(tester, '分集');
+    expect(workspace.discussions, isEmpty);
+    expect(find.text('合成简介 0'), findsOneWidget);
+    expect(find.text('00:24:00'), findsOneWidget);
+    workspace.failComments = true;
+    await _tap(tester, '6 条评论');
+    expect(find.text('评论加载失败'), findsOneWidget);
+    expect(errors.single, contains('action=episode_comments errorType=StateError'));
+    workspace.failComments = false;
+    await _tap(tester, '重试');
+    expect(find.text('本集讨论 100'), findsOneWidget);
+    expect(workspace.discussions, [100, 100]);
+    expect(workspace.commentRequests, isEmpty);
+    expect(workspace.episodeRequests, [0]);
+    _layout(tester);
+  });
+
+  testWidgets('平行分支位于观看顺序之后也不标续集，番外单独分组', (tester) async {
+    final workspace = await _pump(tester);
+    workspace.graph = AnimeSeries(
+      watchOrder: [_title(1), _title(2), _title(3)],
+      prequels: [_title(1)],
+      sideStories: [_title(4)],
+      successors: const {1: {2, 3}},
+      books: const [],
+      truncated: false,
+    );
+    await _tap(tester, '关联');
+    expect(find.text('前传'), findsOneWidget);
+    expect(find.text('续集'), findsNothing);
+    expect(find.text('番外'), findsOneWidget);
+    await _tap(tester, '番外');
+    expect(workspace.subjects, [2, 4]);
+  });
 
   testWidgets('详情分集按需请求，按原始响应偏移翻页，撤回浏览授权后不再读取', (tester) async {
     final workspace = await _pump(tester);
@@ -379,12 +512,15 @@ void detailTests() {
       ];
       final graph = await client.fetchRelationGraph(2);
       expect(graph.watchOrder, [4, 1, 2, 3]);
-      workspace.graph = (
+      workspace.graph = AnimeSeries(
         watchOrder: graph.watchOrder.map(_title).toList(),
+        prequels: graph.prequels.map((e) => _title(e.id)).toList(),
+        sequels: graph.sequels.map((e) => _title(e.id)).toList(),
+        successors: graph.successors,
         truncated: graph.truncated,
         books: [
           for (final book in graph.relatedBooks)
-            (title: book.title, image: book.image, relation: book.relation, kind: AnimeBookKind.unknown),
+            (bangumiId: book.id, title: book.title, image: book.image, relation: book.relation, kind: AnimeBookKind.unknown),
         ],
       );
     });

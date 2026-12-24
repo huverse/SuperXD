@@ -11,6 +11,7 @@
 - share_card.dart 的公开番单和一起看邀请按 maxItems、maxBytes 限制，拒绝凭据和私有链接。番名复用 AnimeSyncLocalFollow.isPortableTitle。anime_workspace_port.dart 的 AnimeWatchListPort 只接受已验证番单，见 anime_share_card_test.dart。
 - anime_plugin_models.dart 的 parseAnimeAddRepoLink 与 parseAnimeBangumiCallback 校验模块、地址、指纹和授权参数。漫画链接由 mangaRepoLinkFromPluginCenter 复用既有通路。
 - anime_catalog.dart 定义公共目录主机策略、结构化检索、错误分类和日历来源与完整性。镜像仅随本机 AnimeSettings 保存。
+- anime_models.dart 的 AnimeWatchProgress 分开记录播放和同步时间。分集类型保持旧预告键，来源版本只存摘要。
 - anime_models.dart 定义影院启动模式、番季集身份、追番状态与 Bangumi 编号、进度和剪辑校准。AnimeSettings 管设备偏好与离线配额，AnimeDefault 限制播放、弹幕和下载选项的类型与范围。
 - anime_plugin_models.dart 区分规则格式与安装信任来源，保存授权范围与仓库公钥。解析请求与候选播放地址只在内存传递。
 - anime_workspace_port.dart 定义设备级 AnimeWorkspacePort。工厂返回扩展了嗅探与弹幕的 AnimeGatewayPort。CinemaModePrefStore 独立于两种影院的数据库。
@@ -20,6 +21,7 @@
 - anime_media_resolve.dart 定义隔离观察端口、授权主机与候选媒体校验。改 animeMediaObserverScript 须同步三端模板摘要，见 lib/device/CLAUDE.md。
 - anime_danmaku_models.dart 管弹幕解析、合并、屏蔽预编译和弹弹play 签名。anime_subtitle_parser.dart 按字节与条数限制 SRT、WebVTT、ASS 和 SSA 字幕。
 - anime_sync_models.dart 的 AnimeSyncSnapshot 按 _rowLimit 限制总记录数，分区合并进度、收藏和偏好等数据。规则仅恢复成待确认条目，凭据和执行权限不入快照。
+- AnimeSyncTombstone 限制单删标记总数，另保留清空历史水位。AnimeCollectionLayer 区分收藏状态与评价，时间相同时删除优先。
 - anime_sync_models.dart 的 AnimeOAuthAttempt 只撤销本次系统授权。AnimeSyncTitleException 通过本机编号片段定位旧番名，不回显原文。
 - manga_models.dart 区分内部漫画源身份与 MihonSourceId，跨脚本与平台传十进制字符串。页引用、只读租约与阅读锚点均按原始页序定位。
 - manga_challenge.dart 定义手动验证请求和隔离窗口端口。扩展交互标记限定单次重跑、同一图源、同一版本与操作。图源异常和聚合搜索失败可携带请求。

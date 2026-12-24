@@ -19,9 +19,12 @@ final class AnimePlayLaunchRequest {
     this.offlinePath,
     this.offlineEpisode,
     this.progress,
+    this.knownEpisodes,
+    String? seasonId,
     String? episodeId,
     String? roadKey,
-  }) : _episodeId = episodeId ?? progress?.episodeId,
+  }) : seasonId = offlineEpisode?.seasonId ?? seasonId ?? progress?.seasonId,
+       _episodeId = episodeId ?? progress?.episodeId,
        roadKey = roadKey ?? progress?.roadKey ?? 'road:$roadIndex',
        assert(road != null || progress != null || episodeId != null || offlineEpisode != null),
        assert(offlineEpisode == null || offlineEpisode.subjectId == subject.subjectId),
@@ -36,9 +39,11 @@ final class AnimePlayLaunchRequest {
   final String? offlinePath;
   final AnimeEpisode? offlineEpisode;
   final AnimeWatchProgress? progress;
+  final Map<String, AnimeEpisode>? knownEpisodes;
+  final String? seasonId;
   final String? _episodeId;
 
-  int get resumeMs => progress?.completed == true ? 0 : progress?.positionMs ?? 0;
+  int get resumeMs => progress?.playbackCompleted == true ? 0 : progress?.positionMs ?? 0;
   String get episodeId => episode.episodeId;
   late final AnimeEpisode episode = offlineEpisode ?? _episode();
 
@@ -46,13 +51,13 @@ final class AnimePlayLaunchRequest {
     final entries = road?.episodes;
     final item = entries?[episodeIndex];
     final kind = switch (item?.kind) {
-      null => AnimeEpisodeKind.values.where((value) => _episodeId?.startsWith('ep:${value.name}:') == true)
+      null => AnimeEpisodeKind.values.where((value) => _episodeId?.startsWith('ep:${value.storageName}:') == true)
           .firstOrNull ?? AnimeEpisodeKind.main,
       rule.AnimeEpisodeKind.regular => AnimeEpisodeKind.main,
       rule.AnimeEpisodeKind.special => AnimeEpisodeKind.sp,
       rule.AnimeEpisodeKind.ova => AnimeEpisodeKind.ova,
       rule.AnimeEpisodeKind.movie => AnimeEpisodeKind.movie,
-      rule.AnimeEpisodeKind.trailer => AnimeEpisodeKind.preview,
+      rule.AnimeEpisodeKind.trailer => AnimeEpisodeKind.pv,
       rule.AnimeEpisodeKind.unknown => AnimeEpisodeKind.other,
     };
     final number = item?.number ?? progress?.episodeNumber ?? (episodeIndex + 1).toDouble();
@@ -63,12 +68,14 @@ final class AnimePlayLaunchRequest {
             (_repeats[road!] ??= _duplicates(entries!)).contains((item.kind, item.number!)));
     final id = _episodeId ?? (ambiguous
         ? 'src:${sha256.convert(utf8.encode(jsonEncode([
-            sourceId, roadKey, kind.name, item.number, episodeIndex, item.name,
+            sourceId, roadKey, kind.storageName, item.number, episodeIndex, item.name,
           ]))).toString().substring(0, 48)}'
-        : 'ep:${kind.name}:$label');
+        : 'ep:${kind.storageName}:$label');
+    final known = knownEpisodes?[id];
+    if (known != null && known.episodeId == id && known.subjectId == subject.subjectId) return known;
     return AnimeEpisode(
       subjectId: subject.subjectId,
-      seasonId: 's1',
+      seasonId: seasonId ?? AnimeSeason.legacyId,
       episodeId: id,
       episodeNumber: number,
       kind: kind,

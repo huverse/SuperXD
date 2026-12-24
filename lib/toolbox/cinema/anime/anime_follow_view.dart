@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -25,7 +26,7 @@ class AnimeFollowView extends StatelessWidget {
   final AnimeService service;
   final FocusNode? searchFocusNode;
 
-  Future<void> _add(BuildContext context) async {
+  Future<void> _editName(BuildContext context, [AnimeFollowRecord? existing]) async {
     if (service.busy) return;
     FocusScope.of(context).unfocus();
     final field = GlobalKey<FormFieldState<String>>();
@@ -38,21 +39,29 @@ class AnimeFollowView extends StatelessWidget {
         }
 
         return CampusGlassDialog(
-          title: const Text('手动添加追番'),
+          title: Text(existing == null ? '手动添加追番' : '修改番名'),
           scrollable: true,
           content: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: campusFieldGap(dialog),
             children: [
-              const Text('仅保存在本机，默认加入在看'),
-              TextFormField(
-                key: field,
-                autofocus: true,
-                maxLength: 120,
-                decoration: const InputDecoration(labelText: '番剧名称'),
-                textInputAction: TextInputAction.done,
-                onFieldSubmitted: (_) => submit(),
-                validator: (input) => (input?.trim() ?? '').isEmpty ? '请输入番剧名称' : null,
+              if (existing == null) const Text('默认加入在看，主动备份或同步时会包含番名'),
+              Padding(
+                padding: EdgeInsets.only(top: campusFieldGap(dialog)),
+                child: TextFormField(
+                  key: field,
+                  initialValue: existing == null ? null : _title(existing),
+                  autofocus: true,
+                  maxLength: existing == null ? 120 : 256,
+                  decoration: const InputDecoration(labelText: '番剧名称', errorMaxLines: 3),
+                  textInputAction: TextInputAction.done,
+                  onFieldSubmitted: (_) => submit(),
+                  validator: (input) {
+                    final title = input?.trim() ?? '';
+                    if (title.isEmpty) return '请输入番剧名称';
+                    if (title.runes.length > 256) return '番名最多 256 字';
+                    return AnimeSyncLocalFollow.isPortableTitle(title) ? null : '请移除链接、路径、媒体文件名或敏感信息';
+                  },
+                ),
               ),
             ],
           ),
@@ -64,8 +73,8 @@ class AnimeFollowView extends StatelessWidget {
             ),
             FilledButton.icon(
               onPressed: submit,
-              icon: const CampusIcon(CampusIcons.add),
-              label: const Text('添加'),
+              icon: CampusIcon(existing == null ? CampusIcons.add : CampusIcons.check),
+              label: Text(existing == null ? '添加' : '保存'),
             ),
           ],
         );
@@ -74,10 +83,13 @@ class AnimeFollowView extends StatelessWidget {
     if (name == null || !context.mounted || service.busy) return;
     final ok = await showCampusWaiting(
       context,
-      label: '添加追番',
-      operation: () => service.addLocalFollow(name),
+      label: existing == null ? '添加追番' : '修改番名',
+      operation: () => existing == null ? service.addLocalFollow(name) : service.renameLocalFollow(existing.subjectId, name),
     );
-    if (context.mounted) showCampusToast(context, ok ? '已加入在看' : '添加可能未完成，请核对追番列表');
+    if (context.mounted) {
+      final done = existing == null ? '已加入在看' : '已修改番名';
+      showCampusToast(context, ok ? done : '保存可能未完成，请核对追番列表');
+    }
   }
 
   Future<void> _sort(BuildContext anchor) async {
@@ -96,12 +108,14 @@ class AnimeFollowView extends StatelessWidget {
   }
 
   Future<void> _manage(BuildContext page, BuildContext anchor, AnimeFollowRecord record) async {
-    final next = await showCampusMenu(
+    final next = await showCampusMenu<Object>(
       anchor,
       selected: record.status,
       items: [
         for (final entry in animeFollowIcons.entries)
           CampusMenuItem(value: entry.key, label: entry.key.label, icon: entry.value),
+        if (record.subjectId.startsWith('local:'))
+          const CampusMenuItem(value: 'rename', label: '修改番名', icon: CampusIcons.edit),
         const CampusMenuItem(
           value: AnimeFollowStatus.none,
           label: '取消追番',
@@ -111,11 +125,13 @@ class AnimeFollowView extends StatelessWidget {
       ],
     );
     if (next == null || next == record.status || !page.mounted || !anchor.mounted) return;
+    if (next == 'rename') return _editName(page, record);
+    if (next is! AnimeFollowStatus) return;
     if (next == AnimeFollowStatus.none) {
       final confirmed = await showCampusConfirm(
         page,
         title: '取消追番？',
-        message: '将从追番中移除「${_title(record)}」，保留观看历史。',
+        message: '「${_title(record)}」的个人评价和标签也会移除，保留观看历史。',
         action: '删除',
         destructive: true,
       );
@@ -169,7 +185,12 @@ class AnimeFollowView extends StatelessWidget {
         onPressed: service.busy ? null : () => _manage(context, anchor, record),
       ),
     );
-    final mark = CampusIcon(animeFollowIcons[record.status] ?? CampusIcons.bookmark, color: palette.onSurfaceVariant, size: 16);
+    final mark = AnimeSyncLocalFollow.canExport(record)
+        ? CampusIcon(animeFollowIcons[record.status] ?? CampusIcons.bookmark, color: palette.onSurfaceVariant, size: 16)
+        : Tooltip(
+            message: '待修复，备份会跳过此条追番。请修改番名或评价。',
+            child: CampusIcon(CampusIcons.shieldAlert, color: palette.attentionText, size: 16),
+          );
     return Builder(
       key: ValueKey(record.subjectId),
       builder: (anchor) => CampusSurface(
@@ -284,7 +305,7 @@ class AnimeFollowView extends StatelessWidget {
           IconButton.filledTonal(
             tooltip: '添加追番',
             icon: const CampusIcon(CampusIcons.add),
-            onPressed: service.busy ? null : () => _add(context),
+            onPressed: service.busy ? null : () => _editName(context),
           ),
         ],
       ),

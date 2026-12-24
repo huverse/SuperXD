@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -41,13 +42,21 @@ class _AnimeImageSearchPageState extends State<AnimeImageSearchPage> {
   final _url = TextEditingController();
   final _feedback = GlobalKey();
   _Input? _pending;
+  Completer<void>? _cancel;
   String? _error;
   List<AnimeImageMatch>? _matches;
 
   @override
   void dispose() {
+    _abort();
     _url.dispose();
     super.dispose();
+  }
+
+  void _abort() {
+    _cancel?.complete();
+    _cancel = null;
+    _pending = null;
   }
 
   Future<Uint8List?> _pick() async {
@@ -74,7 +83,9 @@ class _AnimeImageSearchPageState extends State<AnimeImageSearchPage> {
       showCampusToast(context, '当前工作区未接入以图搜番');
       return;
     }
+    final cancel = Completer<void>();
     setState(() {
+      _cancel = cancel;
       _pending = input;
       _error = null;
     });
@@ -82,15 +93,15 @@ class _AnimeImageSearchPageState extends State<AnimeImageSearchPage> {
       final List<AnimeImageMatch> matches;
       if (input == _Input.gallery) {
         final bytes = await _pick();
-        if (bytes == null || !mounted || ModalRoute.of(context)?.isCurrent != true) return;
-        matches = await port.searchByImageBytes(bytes);
+        if (bytes == null || cancel.isCompleted || !mounted || ModalRoute.of(context)?.isCurrent != true) return;
+        matches = await port.searchByImageBytes(bytes, cancel: cancel.future);
       } else {
         final url = _url.text.trim();
         if (url.contains(RegExp(r'[\s\\#]'))) throw const FormatException();
         toolboxPublicUrl(url, httpsOnly: true, anyPort: true);
-        matches = await port.searchByImageUrl(url);
+        matches = await port.searchByImageUrl(url, cancel: cancel.future);
       }
-      if (!mounted) return;
+      if (cancel.isCompleted || !mounted) return;
       // 同分沿用来源顺序，避免重排相邻时间点。
       final ordered = matches.indexed.toList()..sort((a, b) {
         final order = b.$2.similarity.compareTo(a.$2.similarity);
@@ -98,15 +109,19 @@ class _AnimeImageSearchPageState extends State<AnimeImageSearchPage> {
       });
       _matches = [for (final entry in ordered) entry.$2];
     } on FormatException {
+      if (cancel.isCompleted) return;
       _error = input == _Input.gallery ? '请选择不超过 25 MiB 的有效图片' : '请输入公网 HTTPS 图片链接';
     } on ToolboxException {
+      if (cancel.isCompleted) return;
       _error = '请输入公网 HTTPS 图片链接';
     } catch (error, stack) {
+      if (cancel.isCompleted) return;
       campusLog('[AnimeImage] action=${input.name} errorType=${error.runtimeType}\n$stack');
       _error = '识别失败，请检查图片或稍后重试';
     } finally {
-      if (mounted) {
+      if (mounted && !cancel.isCompleted) {
         setState(() {
+          _cancel = null;
           _pending = null;
           if (_error != null) _matches = null;
         });
@@ -127,7 +142,9 @@ class _AnimeImageSearchPageState extends State<AnimeImageSearchPage> {
   }
 
   void _open(String title) {
-    final search = AnimeSearchPage(service: widget.service, initialQuery: title, onOpen: widget.onOpen);
+    final search = AnimeSearchPage(
+      service: widget.service, initialQuery: title, literalTitle: true, onOpen: widget.onOpen,
+    );
     widget.service.pushPage(context, CampusPageRoute<void>(builder: (_) => search));
   }
 
@@ -190,6 +207,12 @@ class _AnimeImageSearchPageState extends State<AnimeImageSearchPage> {
             children: [
               CampusPasteButton(enabled: _pending == null, onPasted: (value) => _url.text = value.trim()),
               _action(_Input.url),
+              if (_pending != null)
+                TextButton.icon(
+                  icon: const CampusIcon(CampusIcons.stop),
+                  label: const Text('取消识别'),
+                  onPressed: () => setState(_abort),
+                ),
             ],
           ),
           if (_error case final error?) ...[
@@ -241,9 +264,15 @@ class _AnimeImageSearchPageState extends State<AnimeImageSearchPage> {
   );
 
   @override
-  Widget build(BuildContext context) => AnimePosterScope(
-    detail: widget.service.ports.detail,
-    child: Builder(builder: _content),
+  Widget build(BuildContext context) => PopScope<void>(
+    onPopInvokedWithResult: (popped, _) {
+      // 退出动画开始即撤回授权，不能等到页面销毁才阻止上传。
+      if (popped) _abort();
+    },
+    child: AnimePosterScope(
+      detail: widget.service.ports.detail,
+      child: Builder(builder: _content),
+    ),
   );
 
   Widget _content(BuildContext context) {

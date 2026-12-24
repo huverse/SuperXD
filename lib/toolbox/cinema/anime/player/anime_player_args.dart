@@ -15,13 +15,27 @@ import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/ohos_selector_copy.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
 
-typedef AnimeDanDanSearch = Future<List<({String title, String episode, int id})>> Function(String keyword);
+typedef AnimeDanDanChoice = ({String title, int id});
+typedef AnimeDanDanShow = ({String title, String description, Future<List<AnimeDanDanChoice>> Function() episodes});
+typedef AnimeDanDanSearch = Future<List<AnimeDanDanShow>> Function(String keyword);
+typedef AnimeDanDanMatch = Future<int?> Function(AnimeEpisode episode, bool Function() allowed);
 typedef AnimePlayerResolve = Future<AnimePlayerMedia> Function(AnimeEpisode episode, Future<void> cancel);
+
+/// 自动联网受限时跳过并返回空值，手动操作失败向调用方报告。
+typedef AnimePlayerSidecar = Future<Uint8List?> Function(Future<void> cancel, {required bool automatic});
 
 /// 在线只接收受控媒体网关的回环租约。取消解析和归还已交付的租约分开处理。
 final class AnimePlayerMedia {
-  AnimePlayerMedia({required this.url, required this._release, this.playlist = false, this.canCast = true}) {
+  AnimePlayerMedia({
+    required this.url,
+    required this._release,
+    this.playlist = false,
+    this.canCast = true,
+    this.readSubtitle,
+    this.readDanmaku,
+  }) {
     if (url.scheme != 'http' || url.host != '127.0.0.1' || !url.hasPort || url.port <= 0 || url.userInfo.isNotEmpty) {
       throw const FormatException('未授权的播放地址');
     }
@@ -29,6 +43,8 @@ final class AnimePlayerMedia {
 
   final Uri url;
   final bool playlist, canCast;
+  // 附属文件跟随本集租约。界面只拿按需读取的能力，不接触扩展地址或请求头。
+  final AnimePlayerSidecar? readSubtitle, readDanmaku;
   final Future<void> Function() _release;
   Future<void>? _closing;
   Future<void> release() => _closing ??= Future.sync(_release);
@@ -45,7 +61,14 @@ typedef AnimePlayerRegister<T> = Future<T> Function(
 /// 组合根传入工作区 media.registerHls、registerStream 与租约的取址、归还方法。
 /// T 只在接线处具体化，页面不持有网关实例、上游请求头或 WebView 会话。
 final class AnimePlayerGateway<T> {
-  AnimePlayerGateway({required this.registerHls, required this.registerStream, required this.url, required this.release});
+  AnimePlayerGateway({
+    required this.registerHls,
+    required this.registerStream,
+    required this.url,
+    required this.release,
+    this.subtitle,
+    this.danmaku,
+  });
 
   final AnimePlayerRegister<T> registerStream;
   final Future<T> Function(
@@ -59,6 +82,7 @@ final class AnimePlayerGateway<T> {
   registerHls;
   final Uri Function(T) url;
   final Future<void> Function(T) release;
+  final AnimePlayerSidecar? Function(T)? subtitle, danmaku;
   int _generation = 0;
 
   AnimePlayerResolve direct(AnimeMediaCandidate Function(AnimeEpisode) candidate, Set<String> allowedHosts) {
@@ -123,7 +147,13 @@ final class AnimePlayerGateway<T> {
           )
         : registerStream(candidate.url, allowedHosts: hosts, generation: generation, headers: headers, cancel: cancel));
     try {
-      return AnimePlayerMedia(url: url(lease), playlist: hls, release: () => release(lease));
+      return AnimePlayerMedia(
+        url: url(lease),
+        playlist: hls,
+        readSubtitle: subtitle?.call(lease),
+        readDanmaku: danmaku?.call(lease),
+        release: () => release(lease),
+      );
     } catch (_) {
       await release(lease);
       rethrow;
@@ -135,7 +165,10 @@ final class AnimePlayerGateway<T> {
 String animePlayerCutKey(String sourceId, String roadKey, Duration duration) =>
     'cut:${sha256.convert(utf8.encode(jsonEncode([sourceId, roadKey, duration.inMilliseconds])))}';
 
-enum AnimePlayerHealth { ok, needVerify, rateLimited, timeout, unavailable }
+typedef AnimePlayerHealth = AnimeRouteHealth;
+
+/// 每个来源交付一批，未取到线路时也保留本次查询的结果和冷却时间。
+typedef AnimePlayerSourceBatch = ({String name, AnimeSourceHit hit, List<AnimePlayerSource> sources});
 
 /// 每条线路独立解析。episodes 采用番剧库的统一分集 ID，源内编号留在 resolve 闭包。
 final class AnimePlayerSource {
@@ -146,23 +179,39 @@ final class AnimePlayerSource {
     required this.roadName,
     required this.episodes,
     required this.resolve,
+    this.sourceDigest,
     this.ruleName = '',
     this.rttMs,
     this.health,
     this.score,
+    this.rank,
     this.cutKey,
     this.canAutoNext = false,
+    this.canAutoPlay,
+    this.resolveAuto,
+    this.onFirstFrame,
+    this.onPlayback,
   });
 
   final String sourceId, name, roadKey, roadName, ruleName;
+  final String? sourceDigest;
   final List<AnimeEpisode> episodes;
   final AnimePlayerResolve resolve;
   final int? rttMs;
   final AnimePlayerHealth? health;
   final double? score;
+  final int? rank;
   final String? cutKey;
-  // 只有不需要观察窗口且获准自动取流的直连线路才可连续播放。
+  // 整条离线线路可统一允许。混合线路逐集核对，不自动打开观察窗口。
   final bool canAutoNext;
+  final bool Function(AnimeEpisode)? canAutoPlay;
+  // 自动续集的在线租约要在每次取流时另外核对自动联网权限。
+  final AnimePlayerResolve? resolveAuto;
+  bool canAutoPlayEpisode(AnimeEpisode episode) => canAutoPlay?.call(episode) ?? canAutoNext;
+
+  // 取到回环地址不代表成功。交接成功才确认所选条目，失败的候选只上报测速结果。
+  final Future<void> Function()? onFirstFrame;
+  final void Function(bool success, int elapsedMs)? onPlayback;
 }
 
 final class AnimePlayerDownload {
@@ -171,15 +220,57 @@ final class AnimePlayerDownload {
     required this.path,
     required this.sourceId,
     required this.roadKey,
+    this.sourceDigest,
     this.isCurrent,
+    this.verify,
     this.danmakuPath,
     this.subtitlePath,
     this.cutKey,
   });
   final String taskKey, path, sourceId, roadKey;
+  final String? sourceDigest;
   // 同键重下仍会使用原路径，校验的是进入播放页时的成品代次。
   final bool Function()? isCurrent;
+  // 整季清单只作预检，实际选中这一集时才读完视频核对摘要。
+  final Future<void> Function()? verify;
   final String? danmakuPath, subtitlePath, cutKey;
+
+  /// 仅识别队列成品中约定的相对文件名。预检目录交给播放器前仍须 verify。
+  static Future<AnimePlayerDownload> locate({
+    required Directory directory,
+    required String taskKey,
+    required String sourceId,
+    required String roadKey,
+    String? sourceDigest,
+    bool Function()? isCurrent,
+    Future<void> Function()? verify,
+    String? cutKey,
+  }) async {
+    Future<String?> find(List<String> names) async {
+      for (final name in names) {
+        final path = p.join(directory.path, name);
+        if (await FileSystemEntity.type(path, followLinks: false) == FileSystemEntityType.file) {
+          return path;
+        }
+      }
+      return null;
+    }
+
+    final path = await find(['video.mp4', 'playlist.m3u8']);
+    if (path == null) throw const FormatException('离线视频缺失');
+    return AnimePlayerDownload(
+      taskKey: taskKey,
+      sourceId: sourceId,
+      roadKey: roadKey,
+      sourceDigest: sourceDigest,
+      path: path,
+      isCurrent: isCurrent,
+      verify: verify,
+      cutKey: cutKey,
+      danmakuPath: await find(['danmaku.json']),
+      subtitlePath: await find(['subtitle.srt', 'subtitle.vtt', 'subtitle.ass']),
+    );
+  }
 }
 
 final class AnimePlayerArgs {
@@ -191,6 +282,7 @@ final class AnimePlayerArgs {
     this.start,
   }) : sources = List.unmodifiable(sources),
        current = current,
+       _downloads = const {},
        offline = null {
     if (!sources.contains(current) ||
         subject.subjectId != episode.subjectId ||
@@ -200,13 +292,79 @@ final class AnimePlayerArgs {
     }
   }
 
-  AnimePlayerArgs.offline({required this.subject, required this.episode, required AnimePlayerDownload download, this.start})
-    : offline = download,
-      current = null,
-      sources = const [] {
-    if (episode.subjectId != subject.subjectId || !p.isAbsolute(download.path) || download.taskKey.isEmpty) {
-      throw ArgumentError('离线任务无效');
+  factory AnimePlayerArgs.offline({
+    required AnimeSubject subject,
+    required AnimeEpisode episode,
+    required AnimePlayerDownload download,
+    Map<AnimeEpisode, AnimePlayerDownload> otherDownloads = const {},
+    Duration? start,
+  }) {
+    final files = <(String, String), AnimePlayerDownload>{};
+    final episodes = <AnimeEpisode>[];
+    for (final entry in {episode: download, ...otherDownloads}.entries) {
+      final item = entry.key, file = entry.value;
+      if (item.subjectId != subject.subjectId ||
+          !p.isAbsolute(file.path) ||
+          file.taskKey.isEmpty ||
+          files.containsKey((item.seasonId, item.episodeId)) ||
+          item == episode && file != download) {
+        throw ArgumentError('离线任务无效');
+      }
+      episodes.add(item);
+      files[(item.seasonId, item.episodeId)] = file;
     }
+    episodes.sort((left, right) {
+      final season = left.seasonId.compareTo(right.seasonId);
+      if (season != 0) return season;
+      final kind = left.kind.index.compareTo(right.kind.index);
+      if (kind != 0) return kind;
+      final number = left.episodeNumber.compareTo(right.episodeNumber);
+      if (number != 0) return number;
+      final order = left.sortOrder.compareTo(right.sortOrder);
+      return order != 0 ? order : left.episodeId.compareTo(right.episodeId);
+    });
+    final source = AnimePlayerSource(
+      sourceId: download.sourceId,
+      sourceDigest: download.sourceDigest,
+      roadKey: download.roadKey,
+      name: '离线播放',
+      roadName: '',
+      episodes: List.unmodifiable(episodes),
+      canAutoNext: true,
+      canAutoPlay: (next) {
+        final file = files[(next.seasonId, next.episodeId)];
+        return next.subjectId == subject.subjectId && file != null && file.isCurrent?.call() != false;
+      },
+      resolve: (_, _) => throw StateError('离线任务不能在线解析'),
+    );
+    return AnimePlayerArgs._offline(subject, episode, download, source, files, start);
+  }
+
+  AnimePlayerArgs._offline(
+    this.subject,
+    this.episode,
+    this.offline,
+    AnimePlayerSource source,
+    this._downloads,
+    this.start,
+  ) : current = source,
+      sources = List.unmodifiable([source]);
+
+  final Map<(String, String), AnimePlayerDownload> _downloads;
+
+  AnimePlayerDownload? downloadFor(AnimeEpisode item) {
+    if (offline == null) return null;
+    if (item.subjectId != subject.subjectId) throw ArgumentError('离线番剧不符');
+    return _downloads[(item.seasonId, item.episodeId)] ?? (throw ArgumentError('离线分集不存在'));
+  }
+
+  bool canAutoContinue(AnimeEpisode from, AnimeEpisode next) {
+    if (offline == null) return true;
+    final a = downloadFor(from)!, b = downloadFor(next)!;
+    return from.seasonId == next.seasonId &&
+        from.kind == next.kind &&
+        a.sourceId == b.sourceId &&
+        a.sourceDigest == b.sourceDigest;
   }
 
   final AnimeSubject subject;
@@ -225,35 +383,25 @@ final class AnimePlayerArgs {
     required AnimeEpisode episode,
     required String sourceId,
     required String roadKey,
+    String? sourceDigest,
     bool Function()? isCurrent,
+    Future<void> Function()? verify,
     String? cutKey,
     Duration? start,
   }) async {
-    Future<String?> find(List<String> names) async {
-      for (final name in names) {
-        final path = p.join(directory.path, name);
-        if (await FileSystemEntity.type(path, followLinks: false) == FileSystemEntityType.file) {
-          return path;
-        }
-      }
-      return null;
-    }
-
-    final path = await find(['video.mp4', 'playlist.m3u8']);
-    if (path == null) throw const FormatException('离线视频缺失');
     return AnimePlayerArgs.offline(
       subject: subject,
       episode: episode,
       start: start,
-      download: AnimePlayerDownload(
+      download: await AnimePlayerDownload.locate(
+        directory: directory,
         taskKey: taskKey,
         sourceId: sourceId,
         roadKey: roadKey,
-        path: path,
+        sourceDigest: sourceDigest,
         isCurrent: isCurrent,
+        verify: verify,
         cutKey: cutKey,
-        danmakuPath: await find(['danmaku.json']),
-        subtitlePath: await find(['subtitle.srt', 'subtitle.vtt', 'subtitle.ass']),
       ),
     );
   }

@@ -9,10 +9,15 @@
 - anime_workspace.dart 的在看分页随追番写入、导入、恢复或清空失效。番单导入在事务内去重并校验实际保留的无编号番名，见 anime_webdav_binding_test.dart。
 - anime_maintenance_store.dart 在锁内准备临时文件并确认投递状态，明确未发送时保留原水位和检查时间，见 anime_maintenance_test.dart。
 - anime_offline_store.dart 在读锁内捕获成品代次，删除、重发和清空前先撤销租约并等传输结束。导出锁定分集至原生回执，见 anime_export_test.dart。
+- anime_tombstones.dart 在删除事务内记录追番、分集或清空历史时间，按 AnimeSyncTombstone.limit 保留最近单删，不保存原文。见 anime_tombstones_local_test.dart。
+- anime_database.dart 升级分批回填自定义分组、分集编号与实际播放时间。anime_workspace.dart 负责追番状态批查、分组与批量修改、在看时间表和续播，见 anime_storage_cases.dart、anime_follow_groups_test.dart。
+- anime_episode_bangumi 用条目和真实分集编号定位季。无明确映射沿用 AnimeSeason.legacyId，跨季冲突见 anime_season_identity_test.dart。
+- 片源检索别名仅存本机。旧离线任务保留原键，明确认领才按摘要迁移，见 anime_download_identity_test.dart。
 - anime_database.dart 管独立的 toolbox/anime/anime.db。鸿蒙物理库在 RDB 同名子目录，跳过日志与同步策略设置。索引按追番分组、最近使用和季集顺序排列。
 - anime_workspace.dart 的 openAnimeWorkspace 接受应用支持目录，同一设备各入口共享连接与清理锁。按番、季、集、剪辑、源与线路保留各自最新记录，清除时回收全部动漫数据，iOS 保留带备份排除标记的空目录。
 - 离线任务恢复时 loadDownloadMetadata 只按队列中的番与集分批查元数据，同一番剧只读一份简介。
 - anime_sync_store.dart 按行游标分批建快照。commitSyncState 在同一事务核对本机版本、恢复数据并替换 anime_sync_state 的唯一基线。
+- anime_sync_store.dart 保留不适合跨设备传输的旧追番，导出和恢复预览报告跳过数量。快照同步关联分集、播放时间和删除标记。
 - anime_sync_pending 按类型和编号保留待确认规则及屏蔽词删除标记。导入上限见 AnimeSyncSnapshot，本机删除标记不含原词，保留上限见 deleteShieldRule。
 - 进度按番与集原位更新，追番和历史在分页前检索排序。搜索词保留最近 searchHistoryLimit 条，无痕时不写搜索与观看历史。见 anime_foundation_test.dart。
 - 取消追番、单删或清空历史时，同事务回收本次失去最后一个关联的手填番剧。仍有追番、进度、季集、校准、源绑定或弹幕映射的保留。

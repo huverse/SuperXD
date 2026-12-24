@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'package:superxd/domain/anime_sync_models.dart' show AnimeSyncChanges;
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
@@ -134,6 +135,9 @@ String _conflictReason(AnimeWebDavReason reason) => switch (reason) {
   AnimeWebDavReason.preconditionFailed => '远端版本已变化，请重新核对。',
 };
 
+String _changes(String side, AnimeSyncChanges counts) =>
+    '$side新增 ${counts.added}，更新 ${counts.updated}，移除 ${counts.deleted}，恢复 ${counts.resurrected}';
+
 Future<AnimeWebDavChoice?> resolveAnimeWebDavConflict(BuildContext context, AnimeWebDavConflict conflict) async {
   final choice = await showCampusDialog<AnimeWebDavChoice>(
     context: context,
@@ -146,13 +150,24 @@ Future<AnimeWebDavChoice?> resolveAnimeWebDavConflict(BuildContext context, Anim
         spacing: CampusGap.small,
         children: [
           BalancedText(_conflictReason(conflict.reason)),
+          if (conflict.skippedFollows > 0) BalancedText('本机有 ${conflict.skippedFollows} 条追番待修复，将跳过。'),
+          if (conflict.mergeBlocked && !conflict.canDownload)
+            const BalancedText('分集关联与本机冲突，无法合并或恢复。'),
           if (conflict.canDownload) ...[
-            const BalancedText('合并会按记录保留较新的值，并更新两端。'),
-            FilledButton.icon(
-              icon: const CampusIcon(CampusIcons.sync),
-              label: const Text('合并两端'),
-              onPressed: () => Navigator.pop(dialog, AnimeWebDavChoice.merge),
-            ),
+            if (conflict.mergeBlocked)
+              const BalancedText('分集关联冲突或记录过多，无法合并。')
+            else ...[
+              const BalancedText('合并保留较新的修改或删除，同一时刻以删除为准。'),
+              if (conflict.preview case final preview?) ...[
+                BalancedText(_changes('本机', preview.local)),
+                BalancedText(_changes('远端', preview.remote)),
+              ],
+              FilledButton.icon(
+                icon: const CampusIcon(CampusIcons.sync),
+                label: const Text('合并两端'),
+                onPressed: () => Navigator.pop(dialog, AnimeWebDavChoice.merge),
+              ),
+            ],
             OutlinedButton.icon(
               icon: const CampusIcon(CampusIcons.download),
               label: const Text('使用远端'),

@@ -77,6 +77,8 @@ final class AnimeSyncplayRoom {
   final Future<void> Function({
     required int positionMs,
     required bool paused,
+    required double rate,
+    required bool buffering,
     required bool doSeek,
     required bool fromRemote,
   })
@@ -103,6 +105,7 @@ class AnimeSyncplayController extends ChangeNotifier {
     required this.seek,
     required this.setPlaying,
     required this.setRate,
+    this.buffering,
   });
 
   final AnimeSyncplayOpen? open;
@@ -112,6 +115,7 @@ class AnimeSyncplayController extends ChangeNotifier {
   final Future<void> Function(Duration) seek;
   final Future<void> Function(bool) setPlaying;
   final Future<void> Function(double) setRate;
+  final bool Function()? buffering;
   AnimeSyncplayRoom? _room;
   Uri? _endpoint;
   AnimeRoomIdentity? _announced;
@@ -135,10 +139,13 @@ class AnimeSyncplayController extends ChangeNotifier {
   final _messages = <AnimeRoomChat>[];
   bool get connected => _phase == _Phase.connected;
   String? get warning => _warning;
+  bool get _ready => connected && !_switching && _readyVersion == _mediaVersion && _announced == _identity;
 
   void suspend() {
+    final freeze = _ready;
     _switching = true;
     _interrupt();
+    if (freeze) unawaited(_publish(fromRemote: true));
   }
 
   Future<void> resume(AnimeEpisode next) async {
@@ -189,9 +196,9 @@ class AnimeSyncplayController extends ChangeNotifier {
     }
   }
 
-  Future<void> show(BuildContext context) => showCampusSheet<void>(
+  Future<void> show(BuildContext context, {AnimeSyncPlayShare? invitation}) => showCampusSheet<void>(
     context: context,
-    builder: (_) => CampusSheetPanel(child: _RoomSheet(this)),
+    builder: (_) => CampusSheetPanel(child: _RoomSheet(this, invitation)),
   );
 
   Future<void> join({required String address, required String username, required String room, String? password}) async {
@@ -291,7 +298,7 @@ class AnimeSyncplayController extends ChangeNotifier {
         unawaited(_restoreRate());
         _warning = '剧集或剪辑不同，已忽略对方的播放操作';
       case AnimeRoomSignal.playback:
-        if (!connected || _switching || _readyVersion != _mediaVersion || _announced != _identity) return;
+        if (!_ready) return;
         if (event.identity != _identity) {
           _event(const AnimeRoomEvent(AnimeRoomSignal.mismatch));
           return;
@@ -309,13 +316,19 @@ class AnimeSyncplayController extends ChangeNotifier {
   double? _userRate, _roomRate;
   final _rates = AnimeSyncLock();
 
+  Future<bool> _clearAdjustment() async {
+    final rate = _userRate;
+    final restore = rate != null && rate != _roomRate && state().rate == _roomRate;
+    if (restore) await setRate(rate);
+    _userRate = _roomRate = null;
+    return restore;
+  }
+
   // 离开跟播时撤掉临时纠偏，含断线时仍在写入内核的那次。用户手动改过倍速则保留。
   Future<void> _restoreRate() => _rates.synchronized(() async {
     if (_disposed || _switching || _userRate == null) return;
     try {
-      final rate = _userRate!, adjusted = _roomRate;
-      if (rate != adjusted && state().rate == adjusted) await setRate(rate);
-      _userRate = _roomRate = null;
+      if (await _clearAdjustment() && _ready) await _publish(fromRemote: true);
     } catch (error, stack) {
       _log('restore_rate', error, stack);
     }
@@ -337,11 +350,16 @@ class AnimeSyncplayController extends ChangeNotifier {
         if (!current()) break;
         await _rates.synchronized(() async {
           if (!current()) return;
+          // 无偏差、暂停或跳转时撤销临时纠偏，保留用户选择的基础倍速。
+          if (event.speed == 1) {
+            await _clearAdjustment();
+            return;
+          }
           final rate = state().rate;
           if (rate == event.speed) return;
           if (rate != _roomRate) _userRate = rate;
-          _roomRate = event.speed;
           await setRate(event.speed);
+          _roomRate = state().rate;
         });
         if (!current()) break;
         if (_warning != null) {
@@ -362,9 +380,21 @@ class AnimeSyncplayController extends ChangeNotifier {
     }
   }
 
-  Future<void> updatePlayback({bool doSeek = false}) async {
-    if (!connected || _following || _switching || _readyVersion != _mediaVersion || _announced != _identity) return;
+  Future<void> updatePlayback({bool doSeek = false, bool rateChanged = false}) async {
+    if (rateChanged) {
+      _userRate = _roomRate = null;
+      _pending = null;
+      _playbackVersion++;
+    }
+    if (!_ready || _following && !rateChanged) return;
     await _publish(doSeek: doSeek, fromRemote: false);
+  }
+
+  bool _buffering = false;
+  void syncBuffering() {
+    if (_ready && !_following && _buffering != (buffering?.call() ?? false)) {
+      unawaited(_publish(fromRemote: true));
+    }
   }
 
   Future<void> _publish({required bool fromRemote, bool doSeek = false}) async {
@@ -373,9 +403,12 @@ class AnimeSyncplayController extends ChangeNotifier {
     final version = _playbackVersion, publication = ++_publication;
     try {
       final now = state();
+      _buffering = _switching || (buffering?.call() ?? false);
       await client.updatePlayback(
         positionMs: now.position.inMilliseconds.clamp(0, now.duration.inMilliseconds),
         paused: !now.playing,
+        rate: now.rate,
+        buffering: _buffering,
         doSeek: doSeek,
         fromRemote: fromRemote,
       );
@@ -449,8 +482,9 @@ class AnimeSyncplayController extends ChangeNotifier {
 }
 
 class _RoomSheet extends StatefulWidget {
-  const _RoomSheet(this.controller);
+  const _RoomSheet(this.controller, this.invitation);
   final AnimeSyncplayController controller;
+  final AnimeSyncPlayShare? invitation;
 
   @override
   State<_RoomSheet> createState() => _RoomSheetState();
@@ -458,6 +492,7 @@ class _RoomSheet extends StatefulWidget {
 
 class _RoomSheetState extends State<_RoomSheet> {
   AnimeSyncplayController get room => widget.controller;
+  late final AnimeRoomIdentity _initialIdentity;
   final _address = TextEditingController();
   final _nickname = TextEditingController();
   final _password = TextEditingController();
@@ -470,6 +505,11 @@ class _RoomSheetState extends State<_RoomSheet> {
   @override
   void initState() {
     super.initState();
+    if (widget.invitation case final card?) {
+      _initialIdentity = room._identity;
+      _address.text = card.endpoint.toString();
+      _name.text = card.room;
+    }
     // 客户端只提供 RTT 的即时读数，面板可见时按心跳频率刷新。
     _poll = Timer.periodic(const Duration(seconds: 2), (_) {
       final value = room._room?.rttMs()?.round();
@@ -487,11 +527,35 @@ class _RoomSheetState extends State<_RoomSheet> {
   }
 
   Future<void> _join({required bool create}) async {
+    if (widget.invitation case final card?) {
+      if (create || room._switching || card.episodeId != _initialIdentity.episodeId || room._identity != _initialIdentity) {
+        showCampusToast(context, '当前剧集已变化，请重新打开邀请');
+        return;
+      }
+      if (_nickname.text.trim().isEmpty) {
+        showCampusToast(context, '请填写昵称');
+        return;
+      }
+      final version = room._mediaVersion;
+      final confirmed = await showCampusConfirm(
+        context,
+        title: '确认加入房间「${card.room}」？',
+        message: '${room.title} · ${card.episodeLabel}\n'
+            '${_initialIdentity.subjectId} · ${_initialIdentity.episodeId}\n'
+            '${card.endpoint}\n仅在信任此服务器时继续。',
+        action: '确认加入',
+      );
+      if (!mounted || !confirmed || room._disposed) return;
+      if (room._switching || room._mediaVersion != version || room._identity != _initialIdentity) {
+        showCampusToast(context, '当前剧集已变化，请重新打开邀请');
+        return;
+      }
+    }
     if (create) _name.text = 'SXD-${const Uuid().v4()}';
     final joining = room.join(
-      address: _address.text,
+      address: widget.invitation?.endpoint.toString() ?? _address.text,
       username: _nickname.text,
-      room: _name.text,
+      room: widget.invitation?.room ?? _name.text,
       password: _password.text,
     );
     _password.clear();
@@ -556,6 +620,7 @@ class _RoomSheetState extends State<_RoomSheet> {
         padding: EdgeInsets.only(top: campusFieldGap(context)),
         child: TextField(
           controller: controller,
+          readOnly: widget.invitation != null && (controller == _address || controller == _name),
           obscureText: secret,
           autocorrect: false,
           enableSuggestions: false,
@@ -567,7 +632,7 @@ class _RoomSheetState extends State<_RoomSheet> {
     _field(_address, 'TLS 服务器', CampusIcons.web, hint: 'syncplay://服务器:端口'),
     _field(_nickname, '昵称', CampusIcons.account),
     _field(_password, '服务器密码（可选）', CampusIcons.lock, secret: true),
-    _field(_name, '房间名（建房时自动生成）', CampusIcons.switchAccount),
+    _field(_name, widget.invitation == null ? '房间名（建房时自动生成）' : '房间名', CampusIcons.switchAccount),
     const SizedBox(height: CampusGap.medium),
     const Text('服务器会收到昵称、剧集编号、片长、播放进度和房间聊天。'),
     const SizedBox(height: CampusGap.medium),
@@ -580,11 +645,12 @@ class _RoomSheetState extends State<_RoomSheet> {
           icon: const CampusIcon(CampusIcons.login),
           label: const Text('加入房间'),
         ),
-        FilledButton.tonalIcon(
-          onPressed: () => _join(create: true),
-          icon: const CampusIcon(CampusIcons.add),
-          label: const Text('创建房间'),
-        ),
+        if (widget.invitation == null)
+          FilledButton.tonalIcon(
+            onPressed: () => _join(create: true),
+            icon: const CampusIcon(CampusIcons.add),
+            label: const Text('创建房间'),
+          ),
       ],
     ),
   ];

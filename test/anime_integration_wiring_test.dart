@@ -143,6 +143,92 @@ void main() {
     return workspace;
   }
 
+  // 只拦一次对下载目录的本机查询，让首屏与写入测试不依赖机器快慢。
+  Future<void> duringReconcile(Future<void> Function(AnimeGatewayWorkspace, Completer<void>) run) {
+    final outer = Zone.current;
+    final entered = Completer<void>(), resume = Completer<void>();
+    final downloads = path.join(root.path, 'toolbox', 'anime', 'downloads');
+    return IOOverrides.runZoned(() async {
+      try {
+        final opening = open();
+        await entered.future.timeout(_deadline);
+        final workspace = await opening.timeout(_deadline);
+        await run(workspace, resume);
+      } finally {
+        if (!resume.isCompleted) resume.complete();
+      }
+    }, fseGetType: (file, follow) async {
+      if (file == downloads && !entered.isCompleted) {
+        entered.complete();
+        await resume.future;
+      }
+      return outer.run(() => FileSystemEntity.type(file, followLinks: follow));
+    });
+  }
+
+  test('离线对账不阻塞开库或首屏，队列和配额核算等待同一轮扫描', () async {
+    final entry = Directory(path.join(root.path, 'toolbox', 'anime', 'downloads', 'a' * 64));
+    await entry.create(recursive: true);
+    await File(path.join(entry.path, 'seg_1.ts')).writeAsBytes(Uint8List(4096));
+    await duringReconcile((workspace, resume) async {
+      expect((await workspace.stats().timeout(_deadline)).followCount, 0);
+      final other = await open().timeout(_deadline);
+      final queue = workspace.downloads;
+      expect(queue, same(other.downloads));
+      expect(queue.start(), same(other.downloads.start()));
+      other.offlineStore.quotaBytes = 4096;
+      var enqueued = false, idle = false;
+      final pending = queue.enqueue(AnimeDownloadRequest(
+        id: _episode, kind: AnimeDownloadKind.mp4, url: Uri.parse('https://anime.example.org/demo.mp4'),
+      )).then((_) => enqueued = true);
+      final waiting = queue.waitIdle().then((_) => idle = true);
+      await pumpEventQueue();
+      expect((enqueued, idle), (false, false));
+      resume.complete();
+      await Future.wait([pending, waiting]).timeout(_deadline);
+      expect(queue.tasks.single.error, AnimeDownloadError.quota);
+      expect(other.offlineStore.usedBytes, 4096);
+      expect(policy.checks, isEmpty);
+    });
+  });
+
+  for (final clear in [true, false]) {
+    test('${clear ? '清除' : '最后一个句柄关闭'}等待目录对账收尾，旧队列不能再写', () async {
+      await duringReconcile((workspace, resume) async {
+        final queue = workspace.downloads;
+        var closed = false;
+        final pending = (clear ? workspace.clearAll() : workspace.close()).then((_) => closed = true);
+        await pumpEventQueue();
+        expect(closed, isFalse);
+        resume.complete();
+        await pending.timeout(_deadline);
+        await expectLater(queue.start(), throwsStateError);
+        if (clear) {
+          expect(await workspace.offlineStore.root.exists(), isFalse);
+          await workspace.downloads.start();
+          expect(workspace.downloads.tasks, isEmpty);
+        }
+      });
+    });
+  }
+
+  test('离线目录损坏时保留本机浏览，写入前必须显式重试对账', () async {
+    final invalid = File(path.join(root.path, 'toolbox', 'anime', 'downloads'));
+    await invalid.create(recursive: true);
+    final workspace = await open();
+    final queue = workspace.downloads;
+    await expectLater(queue.start(), throwsFormatException);
+    expect((await workspace.stats()).followCount, 0);
+    await invalid.delete();
+    await expectLater(queue.enqueue(AnimeDownloadRequest(
+      id: _episode, kind: AnimeDownloadKind.mp4, url: Uri.parse('https://anime.example.org/demo.mp4'),
+    )), throwsFormatException);
+    expect(policy.checks, isEmpty);
+    await queue.start(retry: true);
+    expect(queue.tasks, isEmpty);
+    expect(await workspace.offlineStore.root.exists(), isTrue);
+  });
+
   test('未配置弹弹play 时不联网，浏览、图搜和下载分别检查当前用途', () async {
     final workspace = await open();
     expect(workspace.danDanConfigured, isFalse);

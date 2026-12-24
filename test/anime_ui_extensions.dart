@@ -72,6 +72,9 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeExtensionsPort {
   final fetched = <(String, String?)>[];
   final updated = <(String, String)>[];
   final toggled = <(List<String>, bool)>[];
+  final pinned = <(String, bool)>[];
+  final ordered = <List<String>>[];
+  int refreshed = 0;
   String? approved, rolledBack;
   bool reject = false;
   VoidCallback? atWrite;
@@ -82,6 +85,29 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeExtensionsPort {
 
   @override
   Future<List<AnimeExtensionItem>> installedSources() async => items.values.toList();
+
+  @override
+  Future<void> pinSource(String id, [bool pinned = true]) async => this.pinned.add((id, pinned));
+
+  @override
+  Future<void> setSourceOrder(List<String> ids) async => ordered.add(ids);
+
+  @override
+  Future<void> removePluginRepo(String repoId, {AnimePluginRepo? expected}) async {
+    expect(expected?.repoId, repoId);
+    repos.remove(expected);
+  }
+
+  @override
+  Future<Map<String, AnimeRepoRefreshStatus>> refreshAllRepos({
+    bool Function()? isCurrent,
+    Iterable<AnimePluginRepo>? expected,
+  }) async {
+    expect(isCurrent?.call(), isTrue);
+    expect(expected, repos);
+    refreshed++;
+    return {for (final repo in repos) repo.repoId: AnimeRepoRefreshStatus.refreshed};
+  }
 
   @override
   Future<void> setEnabledAll(Iterable<String> ids, bool enabled, {required AnimeSourceExpectation expected}) async {
@@ -254,6 +280,40 @@ class _Scene {
 void main() => extensionsTests();
 
 void extensionsTests() {
+  testWidgets('来源菜单可置顶和调整顺序，刷新与移除仓库均先确认', (tester) async {
+    final scene = _Scene(tester);
+    scene.workspace.repos.add(AnimePluginRepo(
+      repoId: 'sample',
+      name: '示例仓库',
+      url: Uri.https('catalog.example.test', '/anime.json'),
+      trust: AnimeExtensionTrust.officialSigned,
+      updatedAt: DateTime.utc(2026),
+      enabled: true,
+    ));
+    await scene.open();
+    await scene.tap('管理合成星轨', tooltip: true);
+    await scene.tap('置顶来源');
+    expect(scene.workspace.pinned, [('alpha', true)]);
+    await scene.tap('管理合成星轨', tooltip: true);
+    await scene.tap('下移来源');
+    expect(scene.workspace.ordered.single, ['beta', 'alpha', 'disabled']);
+    await scene.tap('签名仓库');
+    await scene.tap('仓库管理', tooltip: true);
+    await scene.tap('刷新全部仓库');
+    expect(scene.workspace.refreshed, 0);
+    await scene.tap('刷新');
+    expect(scene.workspace.refreshed, 1);
+    await scene.tap('仓库管理', tooltip: true);
+    await scene.tap('移除示例仓库');
+    await scene.tap('取消');
+    expect(scene.workspace.repos, hasLength(1));
+    await scene.tap('仓库管理', tooltip: true);
+    await scene.tap('移除示例仓库');
+    await scene.tap('移除');
+    expect(scene.workspace.repos, isEmpty);
+    expect(find.text('暂无签名仓库'), findsOneWidget);
+  });
+
   testWidgets('同名规则替换后，旧授权不可启用或删除新内容', (tester) async {
     final scene = _Scene(tester);
     await scene.open();

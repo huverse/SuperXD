@@ -16,8 +16,14 @@ import 'package:superxd/toolbox/cinema/anime/anime_settings_shield.dart';
 import 'anime_ui_settings_shield.dart' show shieldTests;
 import 'text_fit_support.dart';
 
-class _Store extends Fake implements AnimeWorkspacePort, CinemaModePrefStore, AnimeDefaultsPort {
+class _Store extends Fake implements AnimeGatewayPort, CinemaModePrefStore, AnimeDefaultsPort {
+  @override
+  bool danDanConfigured = false;
+
   final defaults = <AnimeDefault<Object>, Object>{};
+
+  @override
+  String? normalizeBangumiMirror(String raw) => raw.isEmpty || raw == 'https://catalog.example.org' ? raw : null;
 
   @override
   T currentDefault<T extends Object>(AnimeDefault<T> key) => (defaults[key] as T?) ?? key.initial;
@@ -67,6 +73,20 @@ class _Store extends Fake implements AnimeWorkspacePort, CinemaModePrefStore, An
 
   @override
   Future<void> close() async {}
+}
+
+class _CoverService extends AnimeService {
+  _CoverService({required super.workspace});
+  int clears = 0;
+
+  @override
+  Future<int> coverCacheBytes() async => 1536 << 10;
+
+  @override
+  Future<bool> clearCoverCache() async {
+    clears++;
+    return true;
+  }
 }
 
 Future<_Store> _open(WidgetTester tester, {bool dark = false}) async {
@@ -121,6 +141,21 @@ void main() => settingsTests();
 void settingsTests() {
   shieldTests();
 
+  _settingsTest('公共目录按设备选择访问方式，无效镜像不写入', (tester, store) async {
+    await _select(tester, '访问方式', 'API 优先');
+    expect(store.saved.bangumiHostMode, AnimeBangumiHostMode.apiFirst);
+    await _select(tester, '公共目录镜像');
+    await tester.enterText(find.byType(TextFormField), 'http://example.org');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(find.text('仅填写公网 HTTPS 域名及可选端口'), findsOneWidget);
+    expect(store.saved.bangumiMirror, isEmpty);
+    await tester.enterText(find.byType(TextFormField), 'https://catalog.example.org');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(store.saved.bangumiMirror, 'https://catalog.example.org');
+  });
+
   _settingsTest('动漫设置在 360dp 大字号下同步启动偏好及三个跳过策略', (tester, store) async {
     await _select(tester, '记住上次');
     expect((store.saved.startupMode, store.startup, store.last),
@@ -145,17 +180,28 @@ void settingsTests() {
 
   _settingsTest('弹幕高级设置覆盖位置、避让、播放与密度、分来源过滤', (tester, store) async {
     await _select(tester, '弹幕高级设置');
+    expect(store.service.danDanConfigured, isFalse);
     await _select(tester, '底部弹幕');
     await _select(tester, '底部避让', '20%');
     await _select(tester, '合并重复弹幕');
     await _select(tester, '同屏上限', '75 条');
     await _select(tester, '本地导入');
+    expect(find.text('弹弹play 未配置'), findsOneWidget);
+    expect(find.text('弹弹play'), findsNothing);
     expect(store.currentDefault(AnimeDefault.bottom), isTrue);
     expect(store.currentDefault(AnimeDefault.avoidBottomFraction), .2);
     expect(store.currentDefault(AnimeDefault.deduplication), isTrue);
     expect(store.currentDefault(AnimeDefault.maxOnScreen), 75);
     expect(store.currentDefault(AnimeDefault.local), isFalse);
   }, dark: true);
+
+  _settingsTest('已配置的构建可在高级设置开关弹弹play', (tester, store) async {
+    store.danDanConfigured = true;
+    await _select(tester, '弹幕高级设置');
+    expect(store.service.danDanConfigured, isTrue);
+    await _select(tester, '弹弹play');
+    expect(store.currentDefault(AnimeDefault.danDan), isFalse);
+  });
 
   _settingsTest('默认弹幕、透明度、速度、字号和区域逐项保存，屏蔽词入口可达', (tester, store) async {
     await _select(tester, '默认开启弹幕');
@@ -203,6 +249,42 @@ void settingsTests() {
     await _select(tester, '自动');
     expect(store.saved.skipMode, AnimeSkipMode.automatic);
     expect(store.writes, 2);
+  });
+
+  _settingsTest('动漫封面按需单独统计，空缓存不触发全库清理', (tester, store) async {
+    await tester.tap(find.byTooltip('数据管理'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('清除封面缓存'));
+    await tester.pumpAndSettle();
+    expect(find.text('暂无封面缓存'), findsOneWidget);
+    expect(store.clears, 0);
+  });
+
+  testWidgets('清除封面提示实际容量，取消保留，确认只清缓存', (tester) async {
+    final store = _Store();
+    final service = _CoverService(workspace: store);
+    try {
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(palette: CampusPalette.values.first),
+        home: Scaffold(body: Center(child: AnimeDataMenu(service: service))),
+      ));
+      for (final label in ['取消', '清除']) {
+        await tester.tap(find.byTooltip('数据管理'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('清除封面缓存'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('1.5 MiB'), findsOneWidget);
+        expect(service.clears, 0);
+        await tester.tap(find.text(label));
+        await tester.pumpAndSettle();
+      }
+      expect(find.text('已清除封面缓存'), findsOneWidget);
+      expect(service.clears, 1);
+      expect(store.clears, 0);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await service.close();
+    }
   });
 
   _settingsTest('动漫设置清除数据须二次确认，取消后保留原设置', (tester, store) async {

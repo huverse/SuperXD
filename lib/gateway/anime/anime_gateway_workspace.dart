@@ -117,16 +117,28 @@ final class _DeviceWorkspace {
   int syncGeneration = 0;
 
   Future<void> start() async {
-    engines = _Engines(this, await local.loadSettings());
+    engines = _Engines(this, await readSettings());
     try {
-      // 只对账私有文件，恢复为暂停状态，不恢复上轮的网络地址和授权。
-      await engines.downloads.start();
+      // 分片核算只阻塞下载操作。队列保留原始结果供调用者等待，清除或关闭也须等同一次对账收尾。
+      unawaited(engines.downloads.start().catchError((Object error, StackTrace stack) {
+        campusLog('[AnimeDownload] action=reconcile errorType=${error.runtimeType}\n$stack');
+      }));
       if (network case final Listenable changes) changes.addListener(_networkChanged);
       credentials.addListener(_invalidateSync);
       keys.addListener(_invalidateSync);
     } catch (_) {
       await engines.close();
       rethrow;
+    }
+  }
+
+  Future<AnimeSettings> readSettings() async {
+    final settings = await local.loadSettings();
+    try {
+      return settings.copyWith(bangumiMirror: AnimeBangumiClient.validateMirror(settings.bangumiMirror));
+    } on AnimeGatewayException catch (error, stack) {
+      campusLog('[Anime] action=restore_mirror errorType=${error.runtimeType}\n$stack');
+      return settings.copyWith(bangumiMirror: '');
     }
   }
 
@@ -147,6 +159,14 @@ final class _DeviceWorkspace {
 
   void _networkChanged() {
     if (clearing) return;
+    if (!network.allows(NetworkService.animeBrowse)) {
+      engines.bangumi.cancelPending();
+      engines.traceMoe.cancelPending();
+    } else if (!network.allows(NetworkService.animeAuto)) {
+      engines.bangumi.cancelAutomatic();
+    }
+    engines.media.cancelDeniedSidecars();
+    if (!network.allows(NetworkService.animeDanmaku)) engines.downloads.cancelDanmaku();
     if (!network.allows(NetworkService.animeDownload)) _track(engines.downloads.pauseAll());
     if (!network.allows(NetworkService.animeTracker)) {
       engines.resetTracker();
@@ -211,7 +231,12 @@ final class _Engines {
   _Engines(this.device, this.settings) {
     final createClient = device.createClient;
     bool browse() => allows(NetworkService.animeBrowse);
-    bangumi = AnimeBangumiClient(client: createClient?.call(), onBeforeRequest: browse);
+    bangumi = AnimeBangumiClient(
+      client: createClient?.call(),
+      onBeforeRequest: browse,
+      hostMode: settings.bangumiHostMode,
+      mirror: settings.bangumiMirror,
+    );
     traceMoe = AnimeTraceMoeClient(client: createClient?.call(), onBeforeRequest: browse);
     const appId = String.fromEnvironment('SUPERXD_DANDAN_APPID');
     const secret = String.fromEnvironment('SUPERXD_DANDAN_SECRET');
@@ -235,6 +260,10 @@ final class _Engines {
     );
     final window = AnimeRequestWindow();
     router = AnimeSourceRouter(client: createClient?.call(), onBeforeRequest: browse, window: window);
+    _extensionChanges = extensions.changes.listen((id) {
+      router.cancelSource(id);
+      media.cancelDeniedSidecars();
+    });
     search = AnimeExtensionSearch(
       createClient: createClient,
       service: extensions,
@@ -263,6 +292,7 @@ final class _Engines {
   late final AnimeTraceMoeClient traceMoe;
   late final AnimeDanDanClient? danDan;
   late final AnimeMediaGateway media;
+  late final StreamSubscription<String> _extensionChanges;
   late final AnimePluginStore plugins;
   late final AnimeExtensionService extensions;
   late final AnimeSourceRouter router;
@@ -327,6 +357,7 @@ final class _Engines {
     closeWebDav();
     extensions.close();
     await Future.wait([
+      _extensionChanges.cancel(),
       leases,
       downloads.close().whenComplete(offline.close),
       leaveRoom(),
@@ -424,6 +455,9 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
     return _local.readSyncState(installed: rules);
   }
 
+  Future<void> validateSyncSnapshot(AnimeSyncState previous, AnimeSyncSnapshot snapshot) =>
+      _local.validateSyncSnapshot(previous, snapshot);
+
   // 恢复与本机偏好的读改写共用一把锁。新偏好生效后才允许下一次局部更新。
   Future<void> commitSyncState(
     AnimeSyncState previous,
@@ -437,7 +471,7 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
     }
     await _local.commitSyncState(previous, snapshot, checkpoint?.toJson());
     if (!identical(snapshot, previous.snapshot)) {
-      final settings = await _local.loadSettings();
+      final settings = await _active.readSettings();
       if (!engines._closed) _applySettings(engines, settings);
     }
   });
@@ -555,7 +589,9 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
       _device.clearing || _closing != null ? const AnimeSettings() : _device.engines.settings;
 
   void _applySettings(_Engines engines, AnimeSettings settings) {
+    engines.bangumi.configure(hostMode: settings.bangumiHostMode, mirror: settings.bangumiMirror);
     engines.settings = settings;
+    if (!settings.danmakuEnabled) engines.downloads.cancelDanmaku();
     engines.offline.quotaBytes = settings.offlineQuotaBytes > 0
         ? settings.offlineQuotaBytes
         : AnimeSettings.defaultOfflineQuotaBytes;
@@ -568,7 +604,7 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
   @override
   Future<AnimeSettings> loadSettings() => _active.settingLock.synchronized(() async {
     final engines = _engines;
-    final settings = await _local.loadSettings();
+    final settings = await _active.readSettings();
     if (!engines._closed) _applySettings(engines, settings);
     return settings;
   });
@@ -579,19 +615,28 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
   @override
   Future<void> updateSettings(AnimeSettings Function(AnimeSettings) change) => _active.settingLock.synchronized(() async {
     final engines = _engines;
-    final settings = change(engines.settings);
+    final next = change(engines.settings);
+    final settings = next.copyWith(bangumiMirror: AnimeBangumiClient.validateMirror(next.bangumiMirror));
     await _local.saveSettings(settings);
     if (!engines._closed) _applySettings(engines, settings);
   });
 
   @override
   Future<void> upsertSubject(AnimeSubject subject) => _local.upsertSubject(subject);
+
+  Future<List<String>> missingSubjectIds(String after, int limit) => _local.missingSubjectIds(after, limit);
+
+  Future<int> hydrateSubjects(List<AnimeSubject> items) => _local.hydrateSubjects(items);
   @override
   Future<AnimeSubject?> loadSubject(String subjectId) => _local.loadSubject(subjectId);
   @override
   Future<void> upsertSeason(AnimeSeason season) => _local.upsertSeason(season);
   @override
   Future<List<AnimeSeason>> listSeasons(String subjectId) => _local.listSeasons(subjectId);
+  Future<Map<int, String>> episodeSeasons(String subjectId, Map<int, String> localKeys) =>
+      _local.episodeSeasons(subjectId, localKeys);
+  Future<void> hydrateEpisodeSeasons(String subjectId, List<AnimeSeason> seasons, List<AnimeEpisode> episodes) =>
+      _local.hydrateEpisodeSeasons(subjectId, seasons, episodes);
   @override
   Future<void> upsertEpisode(AnimeEpisode episode) => _local.upsertEpisode(episode);
   @override
@@ -603,9 +648,40 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
   @override
   Future<void> saveFollow(AnimeFollowRecord record) => _local.saveFollow(record);
   @override
+  Future<void> commitTrackingFollow(
+    AnimeFollowRecord record, {
+    required AnimeFollowRecord? expected,
+    required DateTime previewedAt,
+    required bool Function() sessionCurrent,
+  }) => _local.commitTrackingFollow(
+    record, expected: expected, previewedAt: previewedAt, sessionCurrent: sessionCurrent,
+  );
+  @override
   Future<AnimeFollowRecord?> loadFollow(String subjectId) => _local.loadFollow(subjectId);
   @override
+  Future<Map<String, AnimeFollowStatus>> loadFollowStatuses(Set<String> subjectIds) =>
+      _local.loadFollowStatuses(subjectIds);
+  @override
+  Future<Map<AnimeFollowStatus?, int>> countFollowsByStatus() => _local.countFollowsByStatus();
+  @override
+  Future<List<AnimeFollowRecord>> listWatchingForTimeline() => _local.listWatchingForTimeline();
+  @override
   Future<void> deleteFollow(String subjectId) => _local.deleteFollow(subjectId);
+  @override
+  Future<void> renameLocalFollow(String subjectId, String title) => _local.renameLocalFollow(subjectId, title);
+  @override
+  Future<List<String>> listCustomGroups() => _local.listCustomGroups();
+  @override
+  Future<void> setFollowCustomGroup(String subjectId, String? group) => _local.setFollowCustomGroup(subjectId, group);
+  @override
+  Future<void> batchUpdateFollows(Iterable<String> subjectIds, {AnimeFollowStatus? status, String? customGroup}) =>
+      _local.batchUpdateFollows(subjectIds, status: status, customGroup: customGroup);
+  @override
+  Future<void> batchDeleteFollows(Iterable<String> subjectIds) => _local.batchDeleteFollows(subjectIds);
+  @override
+  Future<void> renameCustomGroup(String group, String newGroup) => _local.renameCustomGroup(group, newGroup);
+  @override
+  Future<void> deleteCustomGroup(String group) => _local.deleteCustomGroup(group);
   @override
   Future<List<AnimeFollowRecord>> listFollows([AnimeFollowQuery query = const AnimeFollowQuery()]) =>
       _local.listFollows(query);
@@ -619,8 +695,13 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
   Future<AnimeWatchProgress?> loadProgress(String subjectId, String episodeId) =>
       _local.loadProgress(subjectId, episodeId);
   @override
+  Future<Map<String, AnimeWatchProgress?>> loadTrackingProgress(String subjectId, Set<String> episodeIds) =>
+      _local.loadTrackingProgress(subjectId, episodeIds);
+  @override
   Future<List<AnimeWatchProgress>> listHistory({String keyword = '', int offset = 0, int limit = 50}) =>
       _local.listHistory(keyword: keyword, offset: offset, limit: limit);
+  @override
+  Future<List<AnimeWatchProgress>> listContinueWatching(int limit) => _local.listContinueWatching(limit);
   @override
   Future<void> deleteHistory(String subjectId, String episodeId) => _local.deleteHistory(subjectId, episodeId);
   @override
@@ -635,6 +716,8 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
   Future<void> saveSourceBinding(AnimeSourceBinding binding) => _local.saveSourceBinding(binding);
   @override
   Future<List<AnimeSourceBinding>> listSourceBindings(String subjectId) => _local.listSourceBindings(subjectId);
+  Future<Map<(String, String), AnimeSourceBinding>> loadDownloadBindings(Set<(String, String)> targets) =>
+      _local.loadDownloadBindings(targets);
   @override
   Future<void> saveRouteStat(AnimeRouteStat stat) => _local.saveRouteStat(stat);
   @override
@@ -665,13 +748,20 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
   @override
   Future<List<AnimePluginRepo>> listPluginRepos() => extensions.listRepositories();
   @override
-  Future<void> deletePluginRepo(String repoId) => _local.deletePluginRepo(repoId);
+  Future<void> deletePluginRepo(String repoId) => extensions.removePluginRepo(repoId);
   @override
   Future<void> saveInstalledRule(AnimeInstalledRule rule) => _local.saveInstalledRule(rule);
   @override
   Future<List<AnimeInstalledRule>> listInstalledRules() => _local.listInstalledRules();
   @override
   Future<void> deleteInstalledRule(String ruleId) => _local.deleteInstalledRule(ruleId);
+
+  @override
+  Future<List<AnimePendingRule>> listPendingRestoredRules({int offset = 0, int limit = 100}) =>
+      _local.listPendingRestoredRules(offset: offset, limit: limit);
+
+  @override
+  Future<void> dismissPendingRestoredRule(AnimePendingRule rule) => _local.dismissPendingRestoredRule(rule);
 
   @override
   Future<AnimeWorkspaceStats> stats() => _local.stats();

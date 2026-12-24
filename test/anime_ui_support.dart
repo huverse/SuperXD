@@ -22,6 +22,21 @@ class FakeAnimeWorkspace extends Fake implements AnimeWorkspacePort {
   Future<AnimeFollowRecord?> loadFollow(String subjectId) async => null;
 
   @override
+  Future<Map<String, AnimeFollowStatus>> loadFollowStatuses(Set<String> subjectIds) async => {
+    for (final id in subjectIds) if (await loadFollow(id) case final record?) id: record.status,
+  };
+
+  @override
+  Future<List<AnimeFollowRecord>> listWatchingForTimeline() =>
+      listFollows(const AnimeFollowQuery(status: AnimeFollowStatus.watching));
+
+  @override
+  Future<List<AnimeWatchProgress>> listContinueWatching(int limit) async {
+    final seen = <String>{};
+    return (await listHistory()).where((row) => row.lastPlayedAt != null && seen.add(row.subjectId)).take(limit).toList();
+  }
+
+  @override
   Future<List<AnimeWatchProgress>> listHistory({String keyword = '', int offset = 0, int limit = 50}) async => [];
 
   @override

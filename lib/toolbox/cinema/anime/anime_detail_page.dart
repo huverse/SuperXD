@@ -99,12 +99,17 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
       _detailFailed = false;
     });
     try {
+      final service = _service;
+      final generation = service.dataGeneration;
       final data = await port.fetchSubjectDetail(_subject.bangumiId!, refresh: refresh);
-      if (!mounted) return;
       if (data.subjectId != _subject.subjectId || data.bangumiId != _subject.bangumiId) {
         throw const FormatException('番剧编号不一致');
       }
-      setState(() => _subject = data);
+      if (mounted) setState(() => _subject = data);
+      // 路由刚退回也要让追番和历史从库中取得已补齐的标题与封面。
+      if (!await service.refreshHydratedSubjects(generation, subjectId: data.subjectId) && mounted) {
+        showCampusToast(context, '资料已读取，请刷新本机列表');
+      }
     } catch (error, stack) {
       campusLog('[Anime] action=subject_detail errorType=${error.runtimeType}\n$stack');
       if (mounted) setState(() => _detailFailed = true);
@@ -204,7 +209,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           spacing: CampusGap.large,
           children: [
-            AnimeCollectionCover(subject: subject, width: width, allowImages: _allowImages),
+            AnimeCollectionCover(subject: subject, width: width, allowImages: _allowImages, large: true),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -340,7 +345,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
   Widget _content(BuildContext context) {
     final top = MediaQuery.paddingOf(context).top + kToolbarHeight;
     final width = math.min(150.0, MediaQuery.sizeOf(context).width * .31);
-    final cover = _allowImages ? _subject.coverUrl : '';
+    final cover = AnimePosterImage.cover(_allowImages ? _subject : null, large: true);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final header = _heading.currentContext?.findRenderObject() as RenderBox?;
@@ -391,7 +396,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
                 valueListenable: _heroExtent,
                 builder: (_, extent, child) => SizedBox(height: extent, child: child),
                 child: CampusHeroBackdrop(
-                  image: cover.isEmpty ? null : animePosterProvider(context, url: cover, width: width, height: width * 1.5),
+                  image: cover.url.isEmpty ? null : cover.provider(context, width, width * 1.5),
                 ),
               ),
             ),

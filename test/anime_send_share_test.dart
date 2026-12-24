@@ -113,7 +113,14 @@ void main() {
             close: () async {},
             sendChat: (_) async {},
             setIdentity: (_) async {},
-            updatePlayback: ({required positionMs, required paused, required doSeek, required fromRemote}) async {},
+            updatePlayback: ({
+              required positionMs,
+              required paused,
+              required rate,
+              required buffering,
+              required doSeek,
+              required fromRemote,
+            }) async {},
             takeInvitation: (title, episode) => SyncPlayInvitation(room: room, title: title, episode: episode).take(),
           ),
     );

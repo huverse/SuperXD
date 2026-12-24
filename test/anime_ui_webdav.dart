@@ -12,6 +12,7 @@ import 'package:superxd/gateway/anime/anime_webdav_sync.dart' as engine;
 import 'package:superxd/local/anime_sync_vault.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav_port.dart';
@@ -40,6 +41,8 @@ class _Dav extends FakeAnimeWorkspace implements AnimeWebDavPort {
   final resolved = <AnimeWebDavChoice>[];
   final imported = <(String, String)>[];
   AnimeWebDavConflict? changed;
+  AnimeSyncMergePreview? preview;
+  int skippedFollows = 0;
 
   @override
   Future<AnimeWebDavProfile> readWebDavProfile() async => AnimeWebDavProfile(
@@ -81,6 +84,8 @@ class _Dav extends FakeAnimeWorkspace implements AnimeWebDavPort {
     if (status case final value?) return AnimeWebDavReport(value);
     return AnimeWebDavConflict(
       canDownload: canDownload,
+      preview: preview,
+      skippedFollows: skippedFollows,
       reason: canDownload ? AnimeWebDavReason.diverged : AnimeWebDavReason.remoteDeleted,
       resolve: (choice) async {
         resolved.add(choice);
@@ -102,6 +107,31 @@ class _Dav extends FakeAnimeWorkspace implements AnimeWebDavPort {
     imported.add((code, expectedFingerprint));
     fingerprint = 'fedcba9876543210';
   }
+}
+
+class _RestoredDav extends _Dav implements AnimeDetailPort {
+  final cursors = <String>[];
+  final pending = [AnimePendingRule(ruleId: 'demo', kind: 'sxdAnime', name: '合成规则', updatedAt: DateTime.utc(2026))];
+  int reads = 0;
+
+  @override
+  Future<AnimeSubjectHydration> hydrateMissingSubjects({
+    String after = '',
+    int limit = 24,
+    Future<void>? cancel,
+  }) async {
+    cursors.add(after);
+    return (updated: 1, failed: <String>[], failure: null, nextCursor: after.isEmpty ? 'bgm:42' : null);
+  }
+
+  @override
+  Future<List<AnimePendingRule>> listPendingRestoredRules({int offset = 0, int limit = 100}) async {
+    reads++;
+    return pending;
+  }
+
+  @override
+  Future<void> dismissPendingRestoredRule(AnimePendingRule rule) async => pending.remove(rule);
 }
 
 /// 同一会话原样交回引擎冲突，内存快照和检查点代替设备存储。
@@ -194,6 +224,24 @@ void _checkLayout(WidgetTester tester) {
 void main() => webdavTests();
 
 void webdavTests() {
+  testWidgets('恢复后补齐资料仅手动发起，待审摘要可核对后忽略', (tester) async {
+    final dav = _RestoredDav();
+    await _open(tester, dav);
+    expect(dav.cursors, isEmpty);
+    expect(dav.reads, 0);
+    await _tap(tester, '补齐番剧资料');
+    await _tap(tester, '继续补齐');
+    expect(dav.cursors, ['', 'bgm:42']);
+    await _tap(tester, '待审规则');
+    expect(find.text('合成规则'), findsOneWidget);
+    await tester.tap(find.byTooltip('忽略规则'));
+    await tester.pumpAndSettle();
+    expect(dav.pending, hasLength(1));
+    await _tap(tester, '确认忽略');
+    expect(dav.pending, isEmpty);
+    expect(dav.requests, 0);
+    _checkLayout(tester);
+  });
   testWidgets('WebDAV 同步遇旧番单坏标题时提示追番检索词', (tester) async {
     final dav = _Dav()..titleError = AnimeSyncTitleException('local:shared:1a2b3c4d${'e' * 40}');
     await _open(tester, dav);
@@ -323,6 +371,23 @@ void webdavTests() {
       expect(dav.busy, [true, false]);
     });
   }
+
+  testWidgets('WebDAV 提示两端合并影响和本机待修复数，取消时不交付覆盖许可', (tester) async {
+    final dav = _Dav()
+      ..preview = (
+        local: (added: 1, updated: 2, deleted: 3, resurrected: 4),
+        remote: (added: 5, updated: 6, deleted: 7, resurrected: 8),
+      )
+      ..skippedFollows = 2;
+    await _open(tester, dav);
+    await _tap(tester, '立即同步');
+    expect(find.textContaining('本机新增 1，更新 2，移除 3，恢复 4'), findsOneWidget);
+    expect(find.textContaining('远端新增 5，更新 6，移除 7，恢复 8'), findsOneWidget);
+    expect(find.textContaining('2 条追番待修复'), findsOneWidget);
+    _checkLayout(tester);
+    await _tap(tester, '取消');
+    expect(dav.resolved, isEmpty);
+  });
 
   testWidgets('WebDAV 确认后又分叉，重新征询并只将新选择交给新冲突', (tester) async {
     final chosenAgain = <AnimeWebDavChoice>[];

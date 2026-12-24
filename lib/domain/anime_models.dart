@@ -5,7 +5,14 @@ export 'package:superxd/domain/anime_catalog.dart' show AnimeBangumiHostMode;
 enum CinemaMode { normal, anime }
 enum CinemaStartupMode { normal, anime, rememberLast }
 
-enum AnimeEpisodeKind { main, sp, ova, movie, recap, preview, other }
+enum AnimeEpisodeKind {
+  main, sp, ova, op, ed, pv, mad, movie, recap, other;
+
+  // 预告的历史、下载、房间与同步键沿用旧版 preview，不能随展示类型改名。
+  String get storageName => this == pv ? 'preview' : name;
+
+  static AnimeEpisodeKind fromName(String name) => name == 'preview' ? pv : values.byName(name);
+}
 enum AnimeFollowSort { recent, title, rating, airDate }
 enum AnimeFollowLayout { grid, list }
 enum AnimeSkipMode { off, ask, automatic }
@@ -46,14 +53,19 @@ final class AnimeSubject {
     this.bangumiId,
     this.titleCn = '',
     this.coverUrl = '',
+    this.coverMediumUrl = '',
+    this.coverLargeUrl = '',
     this.summary = '',
     this.airDate,
+    this.airTime,
     this.airWeekday = 0,
     this.rank = 0,
     this.ratingScore = 0,
     this.votes = 0,
     this.votesCount = const {},
     this.tags = const [],
+    this.tagCounts = const {},
+    this.metaTags = const [],
     this.aliases = const [],
     this.totalEpisodes = 0,
   });
@@ -63,8 +75,11 @@ final class AnimeSubject {
   final String title;
   final String titleCn;
   final String coverUrl;
+  final String coverMediumUrl;
+  final String coverLargeUrl;
   final String summary;
   final DateTime? airDate;
+  final String? airTime;
 
   /// 周一至周日为 1 至 7，0 代表未知。
   final int airWeekday;
@@ -75,6 +90,8 @@ final class AnimeSubject {
   /// 评分档位（1 至 10）对应的票数。
   final Map<String, int> votesCount;
   final List<String> tags;
+  final Map<String, int> tagCounts;
+  final List<String> metaTags;
   final List<String> aliases;
   final int totalEpisodes;
   final DateTime updatedAt;
@@ -87,14 +104,19 @@ final class AnimeSubject {
     'title': title,
     'titleCn': titleCn,
     'coverUrl': coverUrl,
+    'coverMediumUrl': coverMediumUrl,
+    'coverLargeUrl': coverLargeUrl,
     'summary': summary,
     'airDate': ?airDate?.toUtc().toIso8601String(),
+    'airTime': ?airTime,
     'airWeekday': airWeekday,
     'rank': rank,
     'ratingScore': ratingScore,
     'votes': votes,
     'votesCount': votesCount,
     'tags': tags,
+    'tagCounts': tagCounts,
+    'metaTags': metaTags,
     'aliases': aliases,
     'totalEpisodes': totalEpisodes,
     'updatedAt': updatedAt.toUtc().toIso8601String(),
@@ -106,14 +128,19 @@ final class AnimeSubject {
     title: json['title'] as String,
     titleCn: json['titleCn'] as String,
     coverUrl: json['coverUrl'] as String,
+    coverMediumUrl: json['coverMediumUrl'] as String? ?? '',
+    coverLargeUrl: json['coverLargeUrl'] as String? ?? '',
     summary: json['summary'] as String,
     airDate: json['airDate'] == null ? null : json.instant('airDate'),
+    airTime: json['airTime'] as String?,
     airWeekday: json['airWeekday'] as int,
     rank: json['rank'] as int,
     ratingScore: (json['ratingScore'] as num).toDouble(),
     votes: json['votes'] as int,
     votesCount: Map<String, int>.unmodifiable(json['votesCount'] as Map<String, Object?>),
     tags: json.strings('tags'),
+    tagCounts: Map<String, int>.unmodifiable(json['tagCounts'] as Map<String, Object?>? ?? const {}),
+    metaTags: json['metaTags'] == null ? const [] : json.strings('metaTags'),
     aliases: json.strings('aliases'),
     totalEpisodes: json['totalEpisodes'] as int,
     updatedAt: json.instant('updatedAt'),
@@ -121,6 +148,9 @@ final class AnimeSubject {
 }
 
 final class AnimeSeason {
+  // 未标季的旧目录与剪辑校准使用此键。不能从标题或放送季度推断作品季号。
+  static const legacyId = 's1';
+
   const AnimeSeason({
     required this.seasonId,
     required this.subjectId,
@@ -168,6 +198,10 @@ final class AnimeEpisode {
     this.titleCn = '',
     this.bangumiEpisodeId,
     this.durationMs = 0,
+    this.airDate,
+    this.duration = '',
+    this.summary = '',
+    this.commentCount = 0,
   });
 
   final String episodeId;
@@ -180,37 +214,51 @@ final class AnimeEpisode {
   final String titleCn;
   final int? bangumiEpisodeId;
   final int durationMs;
+  final DateTime? airDate;
+  // 目录时长可能是文字或未定，原样保留，不替代播放器测得的 durationMs。
+  final String duration;
+  final String summary;
+  final int commentCount;
 
   Map<String, Object?> toJson() => {
     'episodeId': episodeId,
     'subjectId': subjectId,
     'seasonId': seasonId,
-    'kind': kind.name,
+    'kind': kind.storageName,
     'episodeNumber': episodeNumber,
     'sortOrder': sortOrder,
     'title': title,
     'titleCn': titleCn,
     'bangumiEpisodeId': ?bangumiEpisodeId,
     'durationMs': durationMs,
+    'airDate': ?airDate?.toUtc().toIso8601String(),
+    'duration': duration,
+    'summary': summary,
+    'commentCount': commentCount,
   };
 
   factory AnimeEpisode.fromJson(Map<String, Object?> json) => AnimeEpisode(
     episodeId: json.key('episodeId'),
     subjectId: json.key('subjectId'),
     seasonId: json.key('seasonId'),
-    kind: AnimeEpisodeKind.values.byName(json['kind'] as String),
+    kind: AnimeEpisodeKind.fromName(json['kind'] as String),
     episodeNumber: (json['episodeNumber'] as num).toDouble(),
     sortOrder: json['sortOrder'] as int,
     title: json['title'] as String,
     titleCn: json['titleCn'] as String,
     bangumiEpisodeId: json['bangumiEpisodeId'] as int?,
     durationMs: json['durationMs'] as int,
+    airDate: json['airDate'] == null ? null : json.instant('airDate'),
+    duration: json['duration'] as String? ?? '',
+    summary: json['summary'] as String? ?? '',
+    commentCount: json['commentCount'] as int? ?? 0,
   );
 }
 
 final class AnimeFollowQuery {
   const AnimeFollowQuery({
     this.status,
+    this.customGroup,
     this.keyword = '',
     this.sort = AnimeFollowSort.recent,
     this.offset = 0,
@@ -219,6 +267,8 @@ final class AnimeFollowQuery {
 
   /// null 查询全部已追番剧。
   final AnimeFollowStatus? status;
+  /// null 不按自定义分组筛选，空串仅查未分组。
+  final String? customGroup;
   final String keyword;
   final AnimeFollowSort sort;
   final int offset;
@@ -247,6 +297,19 @@ final class AnimeFollowRecord {
 
   /// 列表联查的元数据，不在每条追番记录内重复存储。
   final AnimeSubject? subject;
+
+  /// 分层同步可能保留未选字段的更新时间，提交前还要核对本次预览的业务值。
+  bool sameRevision(AnimeFollowRecord? other) =>
+      other != null &&
+      subjectId == other.subjectId &&
+      subject?.bangumiId == other.subject?.bangumiId &&
+      updatedAt == other.updatedAt &&
+      status == other.status &&
+      score == other.score &&
+      comment == other.comment &&
+      customGroup == other.customGroup &&
+      tags.length == other.tags.length &&
+      tags.indexed.every((pair) => other.tags[pair.$1] == pair.$2);
 
   AnimeFollowRecord copyWith({
     AnimeFollowStatus? status,
@@ -302,29 +365,46 @@ final class AnimeWatchProgress {
   const AnimeWatchProgress({
     required this.subjectId,
     required this.episodeId,
+    this.seasonId,
     required this.updatedAt,
+    DateTime? lastPlayedAt,
+    this.syncedAt,
+    this.nextEpisode,
     this.sourceId = '',
     this.roadKey = '',
+    this.sourceDigest,
     this.episodeNumber = 0,
     this.episodeTitle = '',
     this.positionMs = 0,
     this.durationMs = 0,
     this.completed = false,
+    bool? playbackCompleted,
     this.cutDurationMs = 0,
     this.subject,
-  });
+  }) : lastPlayedAt = lastPlayedAt ?? (syncedAt == null ? updatedAt : null),
+       playbackCompleted = playbackCompleted ?? completed;
 
   final String subjectId;
   final String episodeId;
+  final String? seasonId;
   final String sourceId;
   final String roadKey;
+  final String? sourceDigest;
   final double episodeNumber;
   final String episodeTitle;
   final int positionMs;
   final int durationMs;
+  /// 收藏服务的已看状态也计入统计，但不能把本机尚未看完的播放轴清零。
   final bool completed;
+  final bool playbackCompleted;
   final int cutDurationMs;
+  /// 本行最后变更时间，供同步冲突仲裁。仅拉取已看状态时不推进播放时间。
   final DateTime updatedAt;
+  final DateTime? lastPlayedAt;
+  final DateTime? syncedAt;
+
+  /// 在这条线路确认过的下一集，仅用于本机续播，不进入跨设备快照。
+  final AnimeEpisode? nextEpisode;
   final AnimeSubject? subject;
 
   /// 与普通影院一致，剩余时长同时不超过片长 5% 和三分钟才算看完。
@@ -336,29 +416,49 @@ final class AnimeWatchProgress {
   Map<String, Object?> toJson() => {
     'subjectId': subjectId,
     'episodeId': episodeId,
+    'seasonId': ?seasonId,
     'sourceId': sourceId,
     'roadKey': roadKey,
+    'sourceDigest': ?animeSourceDigest(sourceDigest),
     'episodeNumber': episodeNumber,
     'episodeTitle': episodeTitle,
     'positionMs': positionMs,
     'durationMs': durationMs,
     'completed': completed,
+    if (playbackCompleted != completed) 'playbackCompleted': playbackCompleted,
     'cutDurationMs': cutDurationMs,
     'updatedAt': updatedAt.toUtc().toIso8601String(),
+    'lastPlayedAt': lastPlayedAt?.toUtc().toIso8601String(),
+    'syncedAt': ?syncedAt?.toUtc().toIso8601String(),
+    'nextEpisode': ?nextEpisode?.toJson(),
   };
 
   factory AnimeWatchProgress.fromJson(Map<String, Object?> json, {AnimeSubject? subject}) => AnimeWatchProgress(
     subjectId: json.key('subjectId'),
     episodeId: json.key('episodeId'),
+    seasonId: json['seasonId'] == null ? null : json.key('seasonId'),
     sourceId: json['sourceId'] as String,
     roadKey: json['roadKey'] as String,
+    sourceDigest: animeSourceDigest(json['sourceDigest']),
     episodeNumber: (json['episodeNumber'] as num).toDouble(),
     episodeTitle: json['episodeTitle'] as String,
     positionMs: json['positionMs'] as int,
     durationMs: json['durationMs'] as int,
     completed: json['completed'] as bool,
+    playbackCompleted: json['playbackCompleted'] as bool?,
     cutDurationMs: json['cutDurationMs'] as int,
     updatedAt: json.instant('updatedAt'),
+    lastPlayedAt: json['lastPlayedAt'] == null ? null : json.instant('lastPlayedAt'),
+    syncedAt: json['syncedAt'] != null
+        ? json.instant('syncedAt')
+        // 旧库没有独立时间。首次从 Bangumi 拉回的已看记录无来源且从未推进播放轴。
+        : !json.containsKey('lastPlayedAt') && json['completed'] == true &&
+              json['sourceId'] == '' && json['positionMs'] == 0
+        ? json.instant('updatedAt')
+        : null,
+    nextEpisode: json['nextEpisode'] == null
+        ? null
+        : AnimeEpisode.fromJson(json['nextEpisode'] as Map<String, Object?>),
     subject: subject,
   );
 }
@@ -418,12 +518,15 @@ final class AnimeSourceBinding {
     required this.sourceId,
     required this.sourceSubjectId,
     required this.updatedAt,
+    this.searchAlias = '',
     this.roadKey = '',
   });
 
   final String subjectId;
   final String sourceId;
   final String sourceSubjectId;
+  // 仅保存该番在这个来源上确认过的检索词，不随追番备份同步。
+  final String searchAlias;
   final String roadKey;
   final DateTime updatedAt;
 
@@ -431,6 +534,7 @@ final class AnimeSourceBinding {
     'subjectId': subjectId,
     'sourceId': sourceId,
     'sourceSubjectId': sourceSubjectId,
+    if (searchAlias.isNotEmpty) 'searchAlias': searchAlias,
     'roadKey': roadKey,
     'updatedAt': updatedAt.toUtc().toIso8601String(),
   };
@@ -439,6 +543,7 @@ final class AnimeSourceBinding {
     subjectId: json.key('subjectId'),
     sourceId: json.key('sourceId'),
     sourceSubjectId: json.key('sourceSubjectId'),
+    searchAlias: json['searchAlias'] as String? ?? '',
     roadKey: json['roadKey'] as String,
     updatedAt: json.instant('updatedAt'),
   );

@@ -1,11 +1,14 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/app_anime_binding.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
 import 'package:superxd/local/anime_sync_vault.dart';
 import 'package:superxd/local/anime_tracker_vault.dart';
@@ -44,6 +47,47 @@ void main() {
     addTearDown(workspace.close);
     return workspace;
   }
+
+  test('公共目录镜像按设备保存，切模式失效旧缓存，官方路径不受镜像影响', () async {
+    final hosts = <String>[];
+    http.Client client() => MockClient((request) async {
+      hosts.add(request.url.host);
+      expect(request.headers.containsKey('Authorization'), isFalse);
+      return http.Response(request.url.path == '/calendar' ? '[]' : '{"1":[]}', 200);
+    });
+    Future<AnimeGatewayWorkspace> connect() => openAnimeGatewayWorkspace(
+      root, network: const OnlineNetworkPolicy(), createClient: client,
+      trackerVault: tracker, syncCredentialVault: credentials, syncKeyVault: keys,
+    );
+    final workspace = await connect();
+    addTearDown(workspace.close);
+    final ui = bindAnimeGatewayUi(workspace);
+    final normalize = ui.defaults!.normalizeBangumiMirror;
+    expect(normalize('https://catalog.example.org/'), 'https://catalog.example.org');
+    expect(normalize('https://catalog.example.org/?token=sample'), isNull);
+    expect(normalize('https://127.0.0.1'), isNull);
+    expect(normalize(''), '');
+    await ui.browse!.calendar();
+    await expectLater(
+      workspace.updateSettings((s) => s.copyWith(bangumiMirror: 'http://catalog.example.org')),
+      throwsA(isA<AnimeGatewayException>()),
+    );
+    expect((await workspace.loadSettings()).bangumiMirror, isEmpty);
+    await workspace.updateSettings((s) => s.copyWith(
+      bangumiHostMode: AnimeBangumiHostMode.apiFirst, bangumiMirror: 'https://catalog.example.org/',
+    ));
+    await ui.browse!.calendar();
+    expect((await workspace.readSyncState()).snapshot.toJson().toString(), isNot(contains('catalog.example.org')));
+    await workspace.close();
+    final next = await connect();
+    addTearDown(next.close);
+    expect(next.currentSettings.bangumiHostMode, AnimeBangumiHostMode.apiFirst);
+    expect(next.currentSettings.bangumiMirror, 'https://catalog.example.org');
+    await next.bangumi.fetchCurrentCalendar();
+    await next.updateSettings((s) => s.copyWith(bangumiHostMode: AnimeBangumiHostMode.official));
+    await next.bangumi.fetchCurrentCalendar();
+    expect(hosts, ['next.bgm.tv', 'catalog.example.org', 'catalog.example.org', 'next.bgm.tv']);
+  });
 
   test('播放器、弹幕与下载偏好逐项持久化，关库重开后新队列沿用并发设置', () async {
     final workspace = await open();

@@ -11,6 +11,7 @@ import 'package:superxd/gateway/anime/anime_bangumi_client.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_search_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
@@ -32,7 +33,7 @@ Future<AnimeSubjectsPage> searchBangumiPage(
   int offset,
 ) async {
   final page = await gateway.searchSubjects(parsed, offset: offset);
-  return (
+  return AnimeSubjectsPage(
     items: [
       for (final hit in page)
         AnimeSubject(
@@ -64,8 +65,10 @@ class _SearchWorkspace extends FakeAnimeWorkspace implements AnimeBrowsePort {
   final AnimeBangumiClient? client;
   final history = <String>[];
   final queries = <(String, int)>[];
+  final filters = <AnimeBangumiSearchQuery>[];
   final tags = <(String?, int)>[];
   final slow = Completer<AnimeSubjectsPage>();
+  bool slowCancelled = false;
   int writes = 0;
   int reads = 0;
   String? opened;
@@ -88,24 +91,44 @@ class _SearchWorkspace extends FakeAnimeWorkspace implements AnimeBrowsePort {
   Future<void> clearSearchHistory() async => history.clear();
 
   @override
-  Future<AnimeSubjectsPage> discover({String? tag, int offset = 0, bool refresh = false, bool ranked = false}) async {
+  Future<void> deleteSearchHistory(String keyword) async => history.remove(keyword);
+
+  @override
+  Future<AnimeSubjectsPage> discover({
+    String? tag,
+    int offset = 0,
+    bool refresh = false,
+    bool ranked = false,
+    bool userInitiated = true,
+    AnimeCatalogSource? source,
+    Future<void>? cancel,
+  }) async {
     tags.add((tag, offset));
-    return (items: [_subject(offset + 1)], nextOffset: offset + 1, hasMore: offset == 0);
+    return AnimeSubjectsPage(items: [_subject(offset + 1)], nextOffset: offset + 1, hasMore: offset == 0);
   }
 
   @override
-  Future<AnimeSubjectsPage> searchSubjects(String query, {int offset = 0}) async {
+  Future<AnimeSubjectsPage> searchSubjects(
+    String query, {
+    int offset = 0,
+    AnimeBangumiSearchQuery? structured,
+    Future<void>? cancel,
+  }) async {
     queries.add((query, offset));
-    final parsed = AnimeBangumiSearchQuery.parse(query);
+    final parsed = structured ?? AnimeBangumiSearchQuery.parse(query);
+    filters.add(parsed);
     if (client case final gateway?) {
       return searchBangumiPage(gateway, parsed, offset);
     }
     if (fail) throw StateError('合成故障');
-    if (query == '旧') return slow.future;
-    if (query == '分页' && offset == 0) {
-      return (items: [_subject(1)], nextOffset: 7, hasMore: true);
+    if (query == '旧') {
+      unawaited(cancel?.then<void>((_) => slowCancelled = true));
+      return slow.future;
     }
-    return (items: [_subject(1), _subject(2)], nextOffset: offset + 2, hasMore: false);
+    if (query == '分页' && offset == 0) {
+      return AnimeSubjectsPage(items: [_subject(1)], nextOffset: 7, hasMore: true);
+    }
+    return AnimeSubjectsPage(items: [_subject(1), _subject(2)], nextOffset: offset + 2, hasMore: false);
   }
 }
 
@@ -114,6 +137,7 @@ Future<_SearchWorkspace> _open(
   AnimeBangumiClient? client,
   String initial = '',
   String? literalTag,
+  bool literalTitle = false,
   bool incognito = false,
   bool history = false,
 }) async {
@@ -126,6 +150,7 @@ Future<_SearchWorkspace> _open(
     service: service,
     initialQuery: initial,
     literalTag: literalTag,
+    literalTitle: literalTitle,
     onOpen: (context, item) => workspace.opened = item.subjectId,
   ));
   return workspace;
@@ -218,6 +243,60 @@ void searchTests() {
     expect(workspace.history, ['id:100']);
   });
 
+  testWidgets('详情的字面标签经过筛选往返及翻页仍是同一标签', (tester) async {
+    const label = '校园,治愈 id:1';
+    final requests = <http.Request>[];
+    final client = AnimeBangumiClient(client: MockClient((request) async {
+      requests.add(request);
+      return http.Response.bytes(utf8.encode(jsonEncode({
+        'total': 2,
+        'data': [{'id': requests.length, 'name': '合成晨星${requests.length}'}],
+      })), 200);
+    }));
+    addTearDown(client.close);
+    final workspace = await _open(tester, client: client, initial: 'tag:$label', literalTag: label);
+    await tester.tap(_action('筛选条件'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('评分'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('应用筛选'));
+    await awaitAnimeSearchResult(tester, '合成晨星1');
+    await tester.tap(find.text('加载更多'));
+    await awaitAnimeSearchResult(tester, '合成晨星2');
+    await tester.tap(_action('筛选条件'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('热度'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('应用筛选'));
+    await awaitAnimeSearchResult(tester, '合成晨星3');
+    expect(requests.map((r) => r.url.queryParameters['offset']), ['0', '1', '0']);
+    for (final request in requests) {
+      expect(request.method, 'POST');
+      final body = jsonDecode(request.body);
+      expect(body['filter']['tag'], [label]);
+      expect(body['keyword'], isEmpty);
+    }
+    expect(workspace.history, isEmpty);
+  });
+
+  testWidgets('邀请片名中的检索指令按字面保留，应用筛选不把片名写入表达式历史', (tester) async {
+    const title = '星海 id:1 tag:校园';
+    final workspace = await _open(tester, initial: title, literalTitle: true);
+    await tester.tap(_action('筛选条件'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('评分'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('应用筛选'));
+    await tester.pumpAndSettle();
+    expect(workspace.filters.map((query) => query.sort), ['heat', 'score']);
+    for (final query in workspace.filters) {
+      expect(query.id, isNull);
+      expect(query.tags, isEmpty);
+      expect(query.keyword, title);
+    }
+    expect(workspace.history, isEmpty);
+  });
+
   testWidgets('搜索表达式原样提交、打开结果并保存历史', (tester) async {
     const all = '合成 tag:日常 sort:heat season:2024Q1 date:2024-01-01..2024-02-29 rank:..100 score:8.. weekday:2,4';
     final workspace = await _open(tester);
@@ -288,6 +367,24 @@ void searchTests() {
     expect(workspace.history.first, '记录2');
   });
 
+  testWidgets('单删搜索记录经确认，保留其他记录并补入下一条', (tester) async {
+    final workspace = await _open(tester, history: true);
+    for (final action in ['取消', '删除']) {
+      await tester.tap(_action('管理搜索历史'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除单条记录'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('删除这条搜索记录').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(action));
+      await tester.pumpAndSettle();
+      expect(workspace.history.contains('记录1'), action == '取消');
+    }
+    expect(find.text('记录11'), findsOneWidget);
+    expect(find.text('记录1'), findsNothing);
+    expect(workspace.history, [for (var i = 2; i <= 12; i++) '记录$i']);
+  });
+
   testWidgets('清空搜索必须确认，取消保留原搜索词', (tester) async {
     final workspace = await _open(tester, history: true);
     for (final action in ['取消', '清空']) {
@@ -327,11 +424,35 @@ void searchTests() {
     await _search(tester, '旧');
     expect(find.byType(CampusProgressRing), findsOneWidget);
     await _search(tester, '新');
-    workspace.slow.complete((items: [_subject(99)], nextOffset: 1, hasMore: false));
+    expect(workspace.slowCancelled, isTrue);
+    workspace.slow.complete(AnimeSubjectsPage(items: [_subject(99)], nextOffset: 1, hasMore: false));
     await tester.pumpAndSettle();
     expect(find.text('合成番剧99'), findsNothing);
     expect(find.text('合成番剧2'), findsOneWidget);
     expect(workspace.history, ['新']);
+  });
+
+  testWidgets('退出动画开始即取消搜索，迟到结果不写入历史', (tester) async {
+    final workspace = _SearchWorkspace(null);
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.dispose);
+    await animePump(tester, const Scaffold());
+    final route = CampusPageRoute<void>(
+      name: 'AnimeSearchPage',
+      builder: (_) => AnimeSearchPage(service: service, onOpen: (_, _) {}),
+    );
+    unawaited(service.pushPage(tester.element(find.byType(Scaffold)), route));
+    await tester.pumpAndSettle();
+    await _search(tester, '旧');
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    expect(find.byType(AnimeSearchPage, skipOffstage: false), findsOneWidget);
+    workspace.slow.complete(AnimeSubjectsPage(items: [_subject(99)], nextOffset: 1, hasMore: false));
+    await tester.pump();
+    expect(workspace.history, isEmpty);
+    expect(workspace.slowCancelled, isTrue);
+    await tester.pumpAndSettle();
+    expect(workspace.writes, 0);
   });
 
   testWidgets('检索条件无效和网络失败分开提示，手动重试可恢复', (tester) async {

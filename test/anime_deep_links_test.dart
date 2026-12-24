@@ -45,7 +45,7 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeGatewayPort, AnimeEx
   @override
   Future<AnimeTrackingAccount?> trackingAccount() async {
     reads++;
-    return (nickname: '合成账号', username: 'sample', pkce: true, needsReauth: false, pending: null);
+    return (nickname: '合成账号', username: 'sample', pkce: true, linkedFromShared: false, needsReauth: false, pending: null);
   }
   @override
   Future<void> disconnectTracker() async => disconnects++;

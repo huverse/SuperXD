@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/anime_kazumi_rule.dart';
-import 'package:superxd/domain/anime_models.dart' show AnimeSubject;
+import 'package:superxd/domain/anime_models.dart' show AnimeEpisode, AnimeSubject;
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -55,17 +55,7 @@ class _SourceRow {
       ? hit!.value!.items
       : const [];
 
-  String get status => switch (hit?.status) {
-    null => '搜索中',
-    AnimeSourceStatus.ok when hit?.value?.captchaDetected == true => '需要验证',
-    AnimeSourceStatus.ok => matches.isEmpty ? '没有匹配' : '${matches.length} 项匹配',
-    AnimeSourceStatus.failed => '搜索失败',
-    AnimeSourceStatus.timeout => '超时',
-    AnimeSourceStatus.cancelled => '已停止',
-    AnimeSourceStatus.coolingDown => '冷却中',
-    AnimeSourceStatus.denied => '未获授权',
-    AnimeSourceStatus.rateLimited => '请求受限',
-  };
+  String get status => hit?.label ?? '搜索中';
 }
 
 void _log(String action, Object error, StackTrace stack) =>
@@ -80,7 +70,8 @@ class _SourceSheetState extends State<_SourceSheet> with WidgetsBindingObserver 
   AnimeRuleSearchItem? _match;
   Completer<void>? _fetching;
   List<AnimeRuleRoad>? _roads;
-  Set<String>? _savedEpisodes;
+  String? _seasonId;
+  Map<String, AnimeEpisode>? _savedEpisodes;
   bool _closed = false;
   int _generation = 0;
 
@@ -137,12 +128,20 @@ class _SourceSheetState extends State<_SourceSheet> with WidgetsBindingObserver 
     try {
       final installed = await ports.extensions!.installedSources();
       if (_closed) return;
+      final bindings = await widget.service.workspace.listSourceBindings(widget.subject.subjectId);
+      if (_closed) return;
+      final aliases = {
+        for (final binding in bindings)
+          if (binding.searchAlias.isNotEmpty) binding.sourceId: binding.searchAlias,
+      };
       _sources
         ..clear()
-        ..addAll(installed.where((item) => item.enabled && item.canEnable).map(_SourceRow.new))
-        ..sort((a, b) => a.id.compareTo(b.id));
+        ..addAll([
+          for (final item in installed)
+            if (item.enabled && item.canEnable) _SourceRow(item)..query = aliases[item.id] ?? widget.subject.displayTitle,
+        ]);
       if (_foreground && ticket == _generation) {
-        _search(_sources, widget.subject.displayTitle);
+        _searchAll();
       } else {
         _stopSearch();
       }
@@ -151,6 +150,16 @@ class _SourceSheetState extends State<_SourceSheet> with WidgetsBindingObserver 
       _error = '读取片源失败';
     } finally {
       if (!_closed) setState(() => _loading = false);
+    }
+  }
+
+  void _searchAll() {
+    final groups = <String, List<_SourceRow>>{};
+    for (final row in _sources) {
+      (groups[row.query] ??= []).add(row);
+    }
+    for (final entry in groups.entries) {
+      _search(entry.value, entry.key);
     }
   }
 
@@ -169,7 +178,7 @@ class _SourceSheetState extends State<_SourceSheet> with WidgetsBindingObserver 
       if (_closed) return;
       setState(() {
         for (final row in pending.values) {
-          row.hit = (sourceId: row.id, status: AnimeSourceStatus.failed, value: null);
+          row.hit = AnimeSourceHit(sourceId: row.id, status: AnimeSourceStatus.failed);
         }
       });
     }
@@ -200,7 +209,7 @@ class _SourceSheetState extends State<_SourceSheet> with WidgetsBindingObserver 
     }
     _subscriptions.clear();
     for (final row in _sources) {
-      row.hit ??= (sourceId: row.id, status: AnimeSourceStatus.cancelled, value: null);
+      row.hit ??= AnimeSourceHit(sourceId: row.id, status: AnimeSourceStatus.cancelled);
     }
   }
 
@@ -252,12 +261,15 @@ class _SourceSheetState extends State<_SourceSheet> with WidgetsBindingObserver 
       _fetching = pending;
     });
     try {
-      final result = await _port.sourceChapters(source.id, match.sourceRef, cancel: pending.future);
+      final result = await _port.sourceChapters(source.id, match.sourceRef, cancel: pending.future, hit: source.hit);
       if (pending.isCompleted || !mounted) return;
       if (result.roads.every((road) => road.episodes.isEmpty)) {
         showCampusToast(context, '没有可选分集，请尝试其他结果');
         return;
       }
+      final seasons = await widget.service.workspace.listSeasons(widget.subject.subjectId);
+      if (pending.isCompleted || !mounted) return;
+      _seasonId = seasons.singleOrNull?.seasonId;
       _roads = result.roads;
     } catch (error, stack) {
       if (pending.isCompleted) return;
@@ -275,6 +287,8 @@ class _SourceSheetState extends State<_SourceSheet> with WidgetsBindingObserver 
 
   AnimePlayLaunchRequest _request(int roadIndex, int episodeIndex) => AnimePlayLaunchRequest(
     subject: widget.subject,
+    seasonId: _seasonId,
+    knownEpisodes: _savedEpisodes,
     sourceId: _selected!.id,
     sourceRef: _match!.sourceRef,
     roadIndex: roadIndex,
@@ -289,8 +303,7 @@ class _SourceSheetState extends State<_SourceSheet> with WidgetsBindingObserver 
     final ticket = _generation;
     bool active() => _foreground && ticket == _generation && identical(_roads, roads);
     if (roads == null || !active() || downloads == null) return false;
-    final request = _request(roadIndex, episodeIndex);
-    final subject = request.subject;
+    final subject = widget.subject;
     // 只补离线列表所需的元数据，不用源给出的集名覆盖已有的 Bangumi 分集编号。
     if (_savedEpisodes == null) {
       final saved = await workspace.loadSubject(subject.subjectId);
@@ -299,14 +312,46 @@ class _SourceSheetState extends State<_SourceSheet> with WidgetsBindingObserver 
       if (!active()) return false;
       final episodes = await workspace.listEpisodes(subject.subjectId);
       if (!active()) return false;
-      _savedEpisodes = {for (final episode in episodes) episode.episodeId};
+      _savedEpisodes = {for (final episode in episodes) episode.episodeId: episode};
     }
-    if (!_savedEpisodes!.contains(request.episodeId)) {
+    final request = _request(roadIndex, episodeIndex);
+    if (!_savedEpisodes!.containsKey(request.episodeId)) {
       await workspace.upsertEpisode(request.episode);
-      _savedEpisodes!.add(request.episodeId);
+      _savedEpisodes![request.episodeId] = request.episode;
     }
     if (!active()) return false;
-    return downloads.enqueueEpisode(request);
+    return downloads.enqueueEpisode(
+      request,
+      confirmLegacy: () async {
+        if (!mounted || !active()) return null;
+        final choice = await showCampusDialog<bool>(
+          context: context,
+          builder: (dialog) => CampusGlassDialog(
+            title: const Text('发现旧版下载'),
+            scrollable: true,
+            content: Text('「${request.episode.title}」已有同线路下载。仅在确认版本一致时认领。'),
+            actions: [
+              FilledButton.icon(
+                onPressed: () => Navigator.pop(dialog, false),
+                icon: const CampusIcon(CampusIcons.download),
+                label: const Text('另下此版本'),
+              ),
+              TextButton.icon(
+                onPressed: () => Navigator.pop(dialog, true),
+                icon: const CampusIcon(CampusIcons.check),
+                label: const Text('认领旧下载'),
+              ),
+              TextButton.icon(
+                onPressed: () => Navigator.pop(dialog),
+                icon: const CampusIcon(CampusIcons.close),
+                label: const Text('取消'),
+              ),
+            ],
+          ),
+        );
+        return active() ? choice : null;
+      },
+    );
   }
 
   void _back() {
@@ -341,7 +386,7 @@ class _SourceSheetState extends State<_SourceSheet> with WidgetsBindingObserver 
               FilledButton.icon(
                 onPressed: searching
                     ? () => setState(_stopSearch)
-                    : () => _search(_sources, widget.subject.displayTitle),
+                    : _searchAll,
                 icon: searching
                     ? CampusProgressRing(
                         size: 25,

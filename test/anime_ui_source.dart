@@ -35,7 +35,7 @@ rule.AnimeRuleRoad _road(String name, int count) => rule.AnimeRuleRoad(
   }),
 );
 
-AnimeSourceHit _hit(String sourceId, {bool captcha = false}) => (
+AnimeSourceHit _hit(String sourceId, {bool captcha = false}) => AnimeSourceHit(
   sourceId: sourceId,
   status: AnimeSourceStatus.ok,
   value: rule.AnimeRuleSearchResult(
@@ -57,11 +57,18 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeSourcePort, AnimeExt
     const AnimeExtensionItem(id: 'disabled', name: '已禁用', enabled: false),
   ];
   final searches = <(String, List<String>)>[];
+  final bindings = <AnimeSourceBinding>[];
+
+  @override
+  Future<List<AnimeSourceBinding>> listSourceBindings(String subjectId) async => bindings;
   final probes = <String>[];
   final chapters = <(String, String)>[];
   final persistedEpisodes = <AnimeEpisode>[];
   final downloads = <int>[];
+  final downloadSeasons = <String>[];
   final downloadRoads = <String>[];
+  final legacyChoices = <bool?>[];
+  bool hasLegacy = false;
   int? rejectIndex;
   Completer<void>? pendingList;
   Completer<void>? pendingSubject;
@@ -102,7 +109,13 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeSourcePort, AnimeExt
   }
 
   @override
-  Future<rule.AnimeRuleChaptersResult> sourceChapters(String id, String sourceRef, {required Future<void> cancel}) async {
+  Future<rule.AnimeRuleChaptersResult> sourceChapters(
+    String id,
+    String sourceRef, {
+    required Future<void> cancel,
+    AnimeSourceHit? hit,
+  }) async {
+    expect(hit?.sourceId, id);
     chapters.add((id, sourceRef));
     if (holdChapters) {
       await cancel;
@@ -112,8 +125,14 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeSourcePort, AnimeExt
   }
 
   @override
-  Future<bool> enqueueEpisode(AnimePlayLaunchRequest request) async {
+  Future<bool> enqueueEpisode(AnimePlayLaunchRequest request, {Future<bool?> Function()? confirmLegacy}) async {
+    if (hasLegacy) {
+      final choice = await confirmLegacy!();
+      legacyChoices.add(choice);
+      if (choice == null) return false;
+    }
     downloads.add(request.episodeIndex);
+    downloadSeasons.add(request.episode.seasonId);
     downloadRoads.add(request.road!.name);
     await pendingDownload?.future;
     return request.episodeIndex != rejectIndex;
@@ -132,6 +151,11 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeSourcePort, AnimeExt
     await pendingSubject?.future;
     return _subject;
   }
+
+  @override
+  Future<List<AnimeSeason>> listSeasons(String subjectId) async => [
+    AnimeSeason(subjectId: subjectId, seasonId: 's2', seasonNumber: 2),
+  ];
 
   @override
   Future<List<AnimeEpisode>> listEpisodes(String subjectId, {String? seasonId}) async => [
@@ -210,6 +234,30 @@ class _Scene {
 void main() => sourceTests();
 
 void sourceTests() {
+  testWidgets('恢复的片源检索别名仅交给对应来源，搜索全部也保持隔离', (tester) async {
+    final scene = _Scene(tester);
+    scene.workspace.bindings.add(AnimeSourceBinding(
+      subjectId: _subject.subjectId,
+      sourceId: 'beta',
+      sourceSubjectId: 'sample',
+      searchAlias: '合成专名',
+      updatedAt: DateTime.utc(2026),
+    ));
+    await scene.open();
+    await scene.tap(find.text('搜索全部'));
+    expect(scene.workspace.searches.map((r) => r.$1), [_subject.displayTitle, '合成专名', _subject.displayTitle, '合成专名']);
+    expect(scene.workspace.searches.map((r) => r.$2.single), ['alpha', 'beta', 'alpha', 'beta']);
+  });
+
+  testWidgets('搜源按工作区置顶和手动顺序展示并排队，不按 ID 重排', (tester) async {
+    final scene = _Scene(tester);
+    final items = scene.workspace.sources;
+    items.insert(0, items.removeAt(1));
+    await scene.open();
+    expect(scene.workspace.searches.single.$2, ['beta', 'alpha']);
+    expect(tester.getTopLeft(find.text('源乙')).dy, lessThan(tester.getTopLeft(find.text('源甲')).dy));
+  });
+
   testWidgets('无已启用片源时给出空态，未发起搜索', (tester) async {
     final scene = _Scene(tester);
     scene.workspace.sources.clear();
@@ -392,6 +440,7 @@ void sourceTests() {
     expect(scene.played.single.sourceRef, 'ref-alpha');
     expect(scene.played.single.episodeIndex, 113);
     expect(scene.played.single.episode.episodeNumber, 114);
+    expect(scene.played.single.episode.seasonId, 's2');
     expect(scene.played.single.road!.episodes[113].name, '第114集');
   });
 
@@ -418,9 +467,29 @@ void sourceTests() {
     await scene.tap(find.text('加入下载（2）'));
     expect(scene.played, isEmpty);
     expect(scene.workspace.downloads, [1, 52]);
+    expect(scene.workspace.downloadSeasons, ['s1', 's2']);
     // 第 2 集已有真实 Bangumi 编号，不能被片源提供的临时元数据覆盖。
     expect(scene.workspace.persistedEpisodes.single.episodeNumber, 53);
+    expect(scene.workspace.persistedEpisodes.single.seasonId, 's2');
     expect(find.text('已加入 2 集'), findsOneWidget);
+  });
+
+  testWidgets('旧版下载先选认领或另下，取消不提交该集', (tester) async {
+    final scene = _Scene(tester);
+    scene.workspace.hasLegacy = true;
+    await scene.open(width: 360, scale: 1.3);
+    await scene.episodes();
+    await scene.tap(find.text('批量下载'));
+    await scene.tap(find.text('第1集'));
+    await scene.tap(find.text('加入下载（1）'));
+    expect(find.text('发现旧版下载'), findsOneWidget);
+    expect(find.text('另下此版本'), findsOneWidget);
+    await scene.tap(find.text('取消'));
+    expect(scene.workspace.downloads, isEmpty);
+    await scene.tap(find.text('加入下载（1）'));
+    await scene.tap(find.text('认领旧下载'));
+    expect(scene.workspace.legacyChoices, [null, true]);
+    expect(scene.workspace.downloads, [0]);
   });
 
   testWidgets('等待离线元数据时返回匹配，不再写入或排队原分集', (tester) async {

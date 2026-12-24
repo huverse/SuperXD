@@ -45,17 +45,19 @@ class _Transport implements NetworkPolicy {
     '/item': utf8.encode('<section><a href="/play">第2集</a></section>'),
   };
   Future<void> Function()? onDownload;
+  Future<void> Function()? onCatalog;
 
   @override
   bool allows(NetworkService service) => !denied.contains(service);
 
   http.Client createClient() => MockClient((request) async {
     requests.add(request.url);
+    if (request.url.path == '/catalog') await onCatalog?.call();
     if (request.url.path == '/sample.sxdanime') await onDownload?.call();
     return http.Response.bytes(files[request.url.path]!, 200);
   });
 
-  Future<AnimePluginRepo> publish(TestSigning signing, int version) async {
+  Future<AnimePluginRepo> publish(TestSigning signing, int version, {String id = 'demo', String path = '/catalog'}) async {
     final manifest = animeManifest(mode: 'declarative', version: version);
     if (version == 1) {
       manifest['capabilities'] = ['search'];
@@ -69,7 +71,7 @@ class _Transport implements NetworkPolicy {
     final envelope = await signing.seal(
       {
         'format': 1,
-        'repoId': 'demo',
+        'repoId': id,
         'version': version,
         'publishedAt': '2025-01-01T00:00:00Z',
         'plugins': [
@@ -85,11 +87,11 @@ class _Transport implements NetworkPolicy {
       SignedContent.animePlugin,
       [signing.offline],
     );
-    files['/catalog'] = utf8.encode(jsonEncode(envelope));
+    files[path] = utf8.encode(jsonEncode(envelope));
     return AnimePluginRepo(
-      repoId: 'demo',
+      repoId: id,
       name: '合成目录',
-      url: Uri.parse('$_origin/catalog'),
+      url: Uri.parse('$_origin$path'),
       updatedAt: DateTime.now().toUtc(),
       trust: AnimeExtensionTrust.thirdPartyPinned,
       pinnedPublicKey: signing.keys.singleWhere((key) => key.keyId == 'offline-test').publicKey,
@@ -132,6 +134,132 @@ void main() {
   });
 
   Future<AnimeExtensionItem> installed() async => (await binding.installedSources()).single;
+
+  Future<void> addRepo(AnimePluginRepo repo) =>
+      binding.fetchRepository(repo, keyId: 'offline-test', adding: true, isCurrent: () => true);
+
+  test('移除仓库撤销已装来源和待审包，保留当前版与防回退水位，重新添加需再次授权', () async {
+    final signing = await TestSigning.create();
+    final repo = await transport.publish(signing, 1);
+    await addRepo(repo);
+    final first = (await binding.catalog('demo')).single;
+    await binding.install('demo', first, expected: AnimeSourceExpectation.install(first.id, null));
+    await binding.setEnabledAll([first.id], true, expected: AnimeSourceExpectation.items([await installed()]));
+    final original = List<int>.of(transport.files['/catalog']!);
+    await transport.publish(signing, 2);
+    expect(await binding.refreshAllRepos(), {'demo': AnimeRepoRefreshStatus.refreshed});
+    final second = (await binding.catalog('demo')).single;
+    await binding.install('demo', second, expected: AnimeSourceExpectation.install(second.id, await installed()));
+    expect((await installed()).pending?.version, 2);
+    await workspace.extensions.requireEnabled(first.id);
+    final grant = workspace.extensions.validWhileUnchanged(first.id);
+    expect(grant(), isTrue);
+    await binding.removePluginRepo('demo', expected: repo);
+    expect(grant(), isFalse);
+    expect(await workspace.listPluginRepos(), isEmpty);
+    await expectLater(binding.catalog('demo'), throwsFormatException);
+    final store = AnimePluginStore(root);
+    expect((await store.readRegistry())['repos'], isEmpty);
+    final retained = (await store.read(first.id))!;
+    expect(retained.current.sha256, first.sha256);
+    expect(retained.pending, isNull);
+    expect(retained.enabled, isFalse);
+    await expectLater(workspace.extensions.setEnabled(first.id, true), throwsStateError);
+
+    await workspace.close();
+    await open();
+    expect((await installed()).revoked, isTrue);
+    final latest = transport.files['/catalog']!;
+    transport.files['/catalog'] = original;
+    await expectLater(addRepo(repo), throwsStateError);
+    final other = AnimePluginRepo.fromJson({...repo.toJson(), 'pinnedPublicKey': signing.keys.first.publicKey});
+    transport.files['/catalog'] = latest;
+    await expectLater(addRepo(other), throwsStateError);
+    await addRepo(repo);
+    expect((await installed()).enabled, isFalse);
+    await workspace.extensions.setEnabled(first.id, true);
+    expect((await installed()).enabled, isTrue);
+    await workspace.deletePluginRepo(repo.repoId);
+    await workspace.extensions.uninstall(first.id);
+    expect(await store.readRegistry(), isNot(contains('detached')));
+  });
+
+  test('移仓索引写入中断后离线重放，旧请求和重复移除都不能恢复原目录', () async {
+    final repo = await transport.publish(await TestSigning.create(), 1);
+    await addRepo(repo);
+    final db = await databaseFactory.openDatabase(
+      '${root.path}/toolbox/anime/anime.db',
+      options: OpenDatabaseOptions(singleInstance: false),
+    );
+    addTearDown(db.close);
+    await db.execute('''CREATE TRIGGER interrupt_removal BEFORE DELETE ON anime_plugin_repo
+        BEGIN SELECT RAISE(ABORT, 'interrupted'); END''');
+    await expectLater(binding.removePluginRepo('demo'), throwsA(isA<DatabaseException>()));
+    final store = AnimePluginStore(root);
+    expect(await store.readRegistry(), contains('removal'));
+    await workspace.close();
+    await db.execute('DROP TRIGGER interrupt_removal');
+    await open();
+    expect(await workspace.listPluginRepos(), isEmpty);
+    expect(await store.readRegistry(), isNot(contains('removal')));
+    expect(transport.requests, [repo.url]);
+    await addRepo(repo);
+    transport.onCatalog = () => binding.removePluginRepo('demo');
+    await expectLater(binding.fetchRepository(repo, isCurrent: () => true), throwsA(isA<AnimeGatewayException>()));
+    await binding.removePluginRepo('demo');
+    expect(await workspace.listPluginRepos(), isEmpty);
+    await expectLater(binding.catalog('demo'), throwsFormatException);
+  });
+
+  test('全部刷新跳过未启用仓库，首仓验签失败不影响后仓，拒绝联网时不发请求', () async {
+    final signing = await TestSigning.create();
+    final first = await transport.publish(signing, 1);
+    final second = await transport.publish(signing, 1, id: 'next', path: '/next');
+    await addRepo(first);
+    await addRepo(second);
+    await workspace.savePluginRepo(AnimePluginRepo.fromJson({...first.toJson(), 'repoId': 'skip', 'enabled': false}));
+    transport.files['/catalog'] = [1];
+    await transport.publish(signing, 2, id: 'next', path: '/next');
+    transport.requests.clear();
+    expect(await binding.refreshAllRepos(), {
+      'demo': AnimeRepoRefreshStatus.invalid,
+      'next': AnimeRepoRefreshStatus.refreshed,
+      'skip': AnimeRepoRefreshStatus.skipped,
+    });
+    expect(transport.requests, [first.url, second.url]);
+    expect((await binding.catalog('demo')).single.version, 1);
+    expect((await binding.catalog('next')).single.version, 2);
+    final changed = AnimePluginRepo.fromJson({...first.toJson(), 'url': '$_origin/elsewhere'});
+    await expectLater(binding.removePluginRepo('demo', expected: changed), throwsStateError);
+    final skipped = await binding.refreshAllRepos(expected: [changed]);
+    expect(skipped.values, everyElement(AnimeRepoRefreshStatus.skipped));
+    expect(transport.requests, hasLength(2));
+    transport.denied.add(NetworkService.animeExtensions);
+    expect((await binding.refreshAllRepos())['demo'], AnimeRepoRefreshStatus.denied);
+    expect(transport.requests, hasLength(2));
+  });
+
+  test('手动顺序和置顶跨重开保留，删除清理偏好且不改变启用授权', () async {
+    final ids = await workspace.extensions.importKazumi('[{"name":"甲"},{"name":"乙"},{"name":"丙"}]');
+    Future<List<String>> order() async => (await binding.installedSources()).map((item) => item.id).toList();
+    await binding.setSourceOrder(ids);
+    expect(await order(), ids);
+    await binding.pinSource(ids.last);
+    expect(await order(), [ids.last, ids.first, ids[1]]);
+    expect((await binding.installedSources()).first.pinned, isTrue);
+    await workspace.close();
+    await open();
+    expect(await order(), [ids.last, ids.first, ids[1]]);
+    await binding.pinSource(ids.last, false);
+    expect(await order(), ids);
+    await expectLater(binding.setSourceOrder([ids.first, ids.first]), throwsArgumentError);
+    await expectLater(binding.pinSource('missing'), throwsStateError);
+    await binding.pinSource(ids.last);
+    await workspace.extensions.uninstall(ids.last);
+    expect(await order(), ids.take(2));
+    expect((await binding.installedSources()).any((item) => item.enabled), isFalse);
+    expect(jsonEncode(await AnimePluginStore(root).readRegistry()), isNot(contains(ids.last)));
+  });
 
   test('Kazumi 分享导入与同名覆盖复核授权，覆盖后必须重新启用', () async {
     final initial = AnimeSourceExpectation.rules([_rule.name], []);

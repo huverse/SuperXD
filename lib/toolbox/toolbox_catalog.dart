@@ -7,6 +7,7 @@ import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_shared_list_page.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_shell_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_shell.dart';
 import 'package:superxd/toolbox/cinema/cinema_parse_section.dart';
 import 'package:superxd/toolbox/cinema/cinema_search_section.dart';
@@ -74,9 +75,14 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
     name: '电影院',
     icon: CampusIcons.cinema,
     builder: (context) => CinemaShell(runtime: runtime),
-    openShared: (card) => card is AnimeWatchListShare && (runtime.features?.isOn(animeFlag) ?? animeFlag.fallback)
-        ? AnimeSharedListPage(runtime: runtime, card: card)
-        : null,
+    openShared: (card) {
+      if (!(runtime.features?.isOn(animeFlag) ?? animeFlag.fallback)) return null;
+      return switch (card) {
+        AnimeWatchListShare() => AnimeSharedListPage(runtime: runtime, card: card),
+        AnimeSyncPlayShare() => AnimeShellPage(runtime: runtime, invitation: card),
+        _ => null,
+      };
+    },
     openService: (context) => CinemaService.open(
       context,
       feed: switch (runtime.cinemaRules) {

@@ -40,6 +40,7 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
 
   AnimeTrackingAccount? _account;
   AnimeTrackingStrategy _strategy = AnimeTrackingStrategy.newestFirst;
+  AnimeCollectionLayer _layer = AnimeCollectionLayer.status;
   AnimeTrackingPreview? _plan;
   AnimeTrackingEpisodes? _episodes;
   int? _episodeSubject;
@@ -86,6 +87,7 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
       if (mounted && revision == _accountRevision) {
         setState(() {
           _account = account;
+          _layer = AnimeCollectionLayer.status;
           _loading = _failed = false;
           _reset();
         });
@@ -165,7 +167,7 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
     final confirmed = await showCampusConfirm(
       context,
       title: '解除 Bangumi 绑定？',
-      message: '移除本机的动漫追踪授权和待核对写入，两端收藏与历史保留。',
+      message: '移除本机动漫授权和待核对写入。保留收藏、历史与漫画授权。',
       action: '解除绑定',
       destructive: true,
     );
@@ -179,7 +181,18 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
       if (mounted) showCampusToast(context, '无痕模式下暂停分集同步');
       return;
     }
-    await pending.retry();
+    if (!mounted) return;
+    if (pending.overwritesReview) {
+      final confirmed = await showCampusConfirm(
+        context,
+        title: '重试并覆盖远端评价？',
+        message: '核对后如需重试，原有评分、吐槽或标签可能被改写或清空。',
+        action: '确认覆盖',
+        destructive: true,
+      );
+      if (!confirmed || !mounted) return;
+    }
+    await pending.retry(confirmReviewOverwrite: pending.overwritesReview);
     if (mounted) showCampusToast(context, '待办已核对');
   });
 
@@ -196,8 +209,9 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
 
   Future<void> _preview() => _run(_Task.preview, () async {
     setState(_reset);
-    final plan = await _tracker!.previewTracking(_strategy);
-    if (!mounted) return;
+    final revision = _accountRevision;
+    final plan = await _tracker!.previewTracking(_strategy, layer: _layer);
+    if (!mounted || revision != _accountRevision) return;
     setState(() {
       _plan = plan;
       for (final row in plan.changes) {
@@ -231,20 +245,36 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
       (row) => selected.contains(row.merged.subjectId) && row.direction == AnimeTrackingDirection.push,
     ).length;
     final download = selected.length - upload;
+    final overwrites = preview.reviewOverwrites.intersection(selected);
+    final scope = switch (_layer) {
+      AnimeCollectionLayer.status => '只同步追番状态，保留两端评价。',
+      AnimeCollectionLayer.review => '只同步评分、吐槽和标签，公开收藏可能被他人看到。',
+      AnimeCollectionLayer.all => '同步状态及评价，公开收藏可能被他人看到。',
+    };
     final confirmed = await showCampusConfirm(
       context,
       title: '合并 ${selected.length} 部收藏？',
-      // 长文案：执行前披露上传与覆盖范围。
-      message: '推送 $upload 部，拉取 $download 部。将覆盖对应的追番状态、评分、吐槽和标签，公开收藏的内容可能被他人看到。',
+      message: '推送 $upload 部，拉取 $download 部。$scope',
       action: '确认合并',
     );
-    if (!confirmed || !mounted) return;
+    if (!confirmed || !mounted || _plan != preview) return;
+    if (overwrites.isNotEmpty) {
+      final accepted = await showCampusConfirm(
+        context,
+        title: '覆盖远端已有评价？',
+        message: '${overwrites.length} 部收藏的评分、吐槽或标签会被改写或清空。',
+        action: '确认覆盖',
+        destructive: true,
+      );
+      if (!accepted || !mounted || _plan != preview) return;
+    }
     await _run(_Task.apply, () => preview.apply(
       selected,
       (done) {
         if (mounted) setState(() => _done = done);
       },
       () => _stop || !mounted,
+      confirmedReviewOverwrites: overwrites,
     ), success: '收藏已合并');
   }
 
@@ -284,6 +314,7 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
             children: [
               Text(account.nickname, style: Theme.of(context).textTheme.titleMedium, maxLines: 2, overflow: TextOverflow.ellipsis),
               DotSeparatedText('@${account.username} · ${account.pkce ? "PKCE" : "PAT"}'),
+              if (account.linkedFromShared) const Text('漫画同账号联合追踪'),
               if (account.needsReauth) const Text('授权已失效，请重新绑定'),
             ],
           ),
@@ -336,6 +367,33 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
       spacing: CampusGap.medium,
       children: [
         Text('收藏与分集', style: Theme.of(context).textTheme.titleMedium),
+        CampusGlassScope(
+          mode: CampusGlassMode.off,
+          capped: false,
+          child: Wrap(
+            spacing: CampusGap.small,
+            runSpacing: CampusGap.small,
+            children: [
+              for (final (layer, icon, label) in const [
+                (AnimeCollectionLayer.status, CampusIcons.bookmark, '仅状态'),
+                (AnimeCollectionLayer.review, CampusIcons.favorite, '仅评价'),
+                (AnimeCollectionLayer.all, CampusIcons.sync, '状态和评价'),
+              ])
+                CampusGlassChip(
+                  selected: _layer == layer,
+                  leading: CampusIcon(icon, size: 18),
+                  label: label,
+                  onSelected: _task != null ? null : (selected) {
+                    if (!selected) return;
+                    setState(() {
+                      _layer = layer;
+                      _reset();
+                    });
+                  },
+                ),
+            ],
+          ),
+        ),
         if (_tracker case final AnimeAutoTrackingPort tracker)
           CampusGlassScope(
             mode: CampusGlassMode.off,
@@ -496,6 +554,7 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
           if (changed) ...[
             if (item.local case final value?) _review('本机', value),
             if (item.remote case final value?) _review('远端', value),
+            if (_plan!.reviewOverwrites.contains(id)) const Text('会覆盖远端已有评价'),
             OutlinedButton.icon(
               key: ValueKey('tracker-select-$id'),
               icon: CampusIcon(_selected.contains(id) ? CampusIcons.check : CampusIcons.add),
@@ -532,6 +591,9 @@ class _AnimeBangumiPanelState extends State<AnimeBangumiPanel> {
         AnimeBangumiAuth(
           enabled: _task == null,
           onConnect: (token) => _authorize(() => tracker.connectPat(token)),
+          onConnectShared: (token, username) => _authorize(
+            () => tracker.connectPat(token, linkedFromShared: true, expectedUsername: username),
+          ),
           onBegin: (id) async {
             if (_task != null) throw StateError('正在更新授权');
             return tracker.beginOAuth(id);

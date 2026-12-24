@@ -14,12 +14,15 @@ import 'package:superxd/app_anime_player.dart';
 import 'package:superxd/app_services.dart';
 import 'package:superxd/app_session.dart';
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
 import 'package:superxd/gateway/anime/anime_syncplay_client.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
+import 'package:superxd/local/anime_offline_store.dart';
 import 'package:superxd/local/anime_sync_vault.dart';
 import 'package:superxd/local/anime_tracker_vault.dart';
+import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/playground/playground_store.dart';
 import 'package:superxd/router.dart';
@@ -33,6 +36,8 @@ import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_port.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_service.dart';
 import 'package:superxd/toolbox/cinema/cinema_shell.dart';
+import 'package:superxd/toolbox/manga/manga_detail_page.dart';
+import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
@@ -284,6 +289,9 @@ void main() {
       expect(progress.episodeId, 'ep:main:1');
       expect(progress.positionMs, position.inMilliseconds);
       expect(progress.completed, isFalse);
+      expect(app.handles.single.router.playbackScore(progress.sourceId), isPositive);
+      final selected = await tester.resolve(app.handles.single.listSourceBindings(progress.subjectId));
+      expect(selected.single.sourceSubjectId, progress.sourceDigest);
       final resumed = await app.play(find.byKey(const ValueKey('bgm:42')).first);
       expect(resumed.start, position);
       await app.leavePlayer(resumed);
@@ -378,7 +386,7 @@ void main() {
   });
 
   for (final direct in [false, true]) {
-    testWidgets('原作漫画通过正式路由打开，关闭动漫时保留漫画，返回不残留已关闭的详情（直达 $direct）', (tester) async {
+    testWidgets('原作漫画通过正式路由直达追踪或预填搜源，关闭动漫后仍可返回普通影院（直达 $direct）', (tester) async {
       await _withApp(tester, (app) async {
         const paths = MethodChannel('plugins.flutter.io/path_provider');
         final messenger = tester.binding.defaultBinaryMessenger;
@@ -402,6 +410,21 @@ void main() {
           playground: playground,
         );
         addTearDown(router.dispose);
+        if (direct) {
+          await tester.resolve(() async {
+            final base = await Directory('${app.tools.directory.path}/toolbox/manga').create(recursive: true);
+            final db = MangaDatabase('${base.path}/manga.db');
+            await db.open();
+            try {
+              final id = await db.raw.insert('manga', {'source_id': '0', 'remote_url': 'local', 'title': '书架译名'});
+              await db.upsertTrackerEntry(MangaTrackerEntryView(
+                mangaId: id, provider: MangaTrackerProvider.bangumi, mediaId: 19, title: '原作甲',
+              ));
+            } finally {
+              await db.close();
+            }
+          }());
+        }
         router.go(direct ? '/toolbox/cinema/anime' : '/toolbox/cinema');
         await tester.pumpWidget(MaterialApp.router(theme: campusTheme(), routerConfig: router));
         if (!direct) {
@@ -413,7 +436,14 @@ void main() {
         await tester.tapWhenReady(find.text('关联'));
         await tester.see(find.text('原作漫画'));
         await tester.tapWhenReady(find.text('前往漫画'));
-        await tester.see(find.text('书架还是空的'));
+        if (direct) {
+          await tester.see(find.byType(MangaDetailPage));
+          await tester.see(find.text('书架译名'));
+        } else {
+          await tester.see(find.byType(MangaGlobalSearchPage));
+          await tester.see(find.text('原作甲'));
+        }
+        expect(find.text('书架还是空的'), findsNothing);
         expect(find.byType(MangaPage), findsOneWidget);
         app.gate.enable(false);
         await tester.pumpAndSettle();
@@ -554,17 +584,40 @@ void main() {
       final player = tester.widget<AnimePlayerPage>(find.byType(AnimePlayerPage));
       expect(player.loadSources, isNull);
       expect(player.searchDanDan, isNull);
+      expect(player.autoNextAllowed!(), isTrue);
       expect(engine.localPath, endsWith('video.mp4'));
       expect(Uri.parse(engine.currentUri!).scheme, 'file');
       const position = Duration(seconds: 75);
       engine.move(position);
       await tester.pump();
       await app.leavePlayer(engine);
+      // 另一个入口完成同版第二集，即便清掉队列显示记录，历史续播也应在本机连播。
+      final workspace = app.handles.single;
+      final first = workspace.downloads.tasks.single.id;
+      final next = AnimeOfflineId(
+        subjectId: first.subjectId,
+        episodeId: 'ep:main:2',
+        sourceId: first.sourceId,
+        sourceDigest: first.sourceDigest,
+        roadKey: first.roadKey,
+      );
+      final store = workspace.offlineStore;
+      await tester.resolve(store.stage(next));
+      await tester.resolve(store.write(next.taskKey, 'video.mp4', [1, 2, 3]));
+      await tester.resolve(store.commit(next.taskKey));
+      await tester.resolve(workspace.downloads.clearCompleted());
+      expect(workspace.downloads.tasks, isEmpty);
       await tester.tapWhenReady(find.byTooltip('返回'));
       await app.tab('历史');
       final resumed = await app.play(find.byTooltip('继续播放'));
       expect(resumed.localPath, engine.localPath);
       expect(resumed.start, position);
+      resumed.completed.add(true);
+      await tester.pump();
+      expect(find.text('8 秒后播放下一集'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 8));
+      await tester.until(() => resumed.disposed && app.engines.last.localPath != null, '等待离线切集');
+      expect(app.engines.last.localPath, endsWith('/${next.taskKey}/video.mp4'));
       expect(app.paths, hasLength(requests));
     });
   });

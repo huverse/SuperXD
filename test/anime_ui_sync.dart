@@ -22,6 +22,8 @@ class _Tracker extends FakeAnimeWorkspace implements AnimeTrackingPort {
   bool patFailed = false;
   bool episodeTimeout = false;
   bool pkce = false;
+  bool shared = false;
+  String? expectedUser;
   bool pending = false;
   bool needsReauth = false;
   int disconnects = 0;
@@ -35,6 +37,7 @@ class _Tracker extends FakeAnimeWorkspace implements AnimeTrackingPort {
   final tokens = <String>[];
   final callbacks = <Uri>[];
   final plans = <AnimeTrackingStrategy>[];
+  final layers = <AnimeCollectionLayer>[];
   final writes = <Set<int>>[];
   final requests = <int>[];
 
@@ -52,7 +55,9 @@ class _Tracker extends FakeAnimeWorkspace implements AnimeTrackingPort {
   }
 
   @override
-  Future<void> connectPat(String token) async {
+  Future<void> connectPat(String token, {bool linkedFromShared = false, String? expectedUsername}) async {
+    shared = linkedFromShared;
+    expectedUser = expectedUsername;
     tokens.add(token);
     await gate?.future;
     if (patFailed) throw StateError(token);
@@ -73,13 +78,15 @@ class _Tracker extends FakeAnimeWorkspace implements AnimeTrackingPort {
       nickname: '合成账号甲',
       username: 'demo',
       pkce: pkce,
+      linkedFromShared: shared,
       needsReauth: needsReauth,
       pending: pending
           ? (
               subjectId: 42,
               collection: null,
+              overwritesReview: false,
               episodeIds: [15342, 15433],
-              retry: () async {
+              retry: ({bool confirmReviewOverwrite = false}) async {
                 retries++;
                 pending = false;
               },
@@ -93,8 +100,12 @@ class _Tracker extends FakeAnimeWorkspace implements AnimeTrackingPort {
   }
 
   @override
-  Future<AnimeTrackingPreview> previewTracking(AnimeTrackingStrategy strategy) async {
+  Future<AnimeTrackingPreview> previewTracking(
+    AnimeTrackingStrategy strategy, {
+    AnimeCollectionLayer layer = AnimeCollectionLayer.status,
+  }) async {
     plans.add(strategy);
+    layers.add(layer);
     final local = AnimeSyncCollection(
       subjectId: 42,
       status: AnimeSyncStatus.watching,
@@ -106,6 +117,7 @@ class _Tracker extends FakeAnimeWorkspace implements AnimeTrackingPort {
     final remote = AnimeSyncCollection(
       subjectId: 42,
       status: AnimeSyncStatus.wish,
+      rate: 9,
       updatedAt: DateTime.utc(2026, 12),
     );
     final additional = AnimeSyncCollection(
@@ -114,7 +126,9 @@ class _Tracker extends FakeAnimeWorkspace implements AnimeTrackingPort {
       updatedAt: DateTime.utc(2026),
     );
     final pull = strategy == AnimeTrackingStrategy.remoteFirst;
+    final overwrites = !pull && layer != AnimeCollectionLayer.status;
     return (
+      reviewOverwrites: overwrites ? {42} : <int>{},
       changes: [
         (
           title: '合成星轨',
@@ -131,7 +145,13 @@ class _Tracker extends FakeAnimeWorkspace implements AnimeTrackingPort {
           direction: AnimeTrackingDirection.pull,
         ),
       ],
-      apply: (Set<int> selected, void Function(int) progress, bool Function() stopped) async {
+      apply: (
+        Set<int> selected,
+        void Function(int) progress,
+        bool Function() stopped, {
+        Set<int> confirmedReviewOverwrites = const {},
+      }) async {
+        if (overwrites && selected.contains(42)) expect(confirmedReviewOverwrites, {42});
         final written = <int>{};
         writes.add(written);
         for (final id in selected) {
@@ -260,6 +280,44 @@ void syncTests() {
     expect(scene.tracker.tokens, ['synthetic-token']);
     expect(find.text('预览合并'), findsOneWidget);
     expect(find.byType(TextField), findsNothing);
+  });
+
+  _syncTest('联合追踪需另填同账号用户名，授权后展示联合标志', (tester, scene) async {
+    await scene.open(connected: false);
+    await scene.tap('与漫画同账号联合追踪');
+    final fields = find.byType(TextField);
+    expect(fields, findsNWidgets(2));
+    await tester.enterText(fields.last, 'synthetic-shared');
+    await scene.tap('验证并绑定');
+    expect(scene.tracker.tokens, isEmpty);
+    await tester.enterText(fields.first, 'demo');
+    await scene.tap('验证并绑定');
+    expect(scene.tracker.tokens, ['synthetic-shared']);
+    expect(scene.tracker.expectedUser, 'demo');
+    expect(scene.tracker.shared, isTrue);
+    expect(find.text('漫画同账号联合追踪'), findsOneWidget);
+  });
+
+  _syncTest('更换收藏层级撤回原预览，覆盖已有远端评价须单独确认', (tester, scene) async {
+    await scene.open();
+    await scene.tap('预览合并');
+    expect(scene.tracker.layers, [AnimeCollectionLayer.status]);
+    await scene.tap('仅评价');
+    expect(find.text('合并收藏'), findsNothing);
+    await scene.tap('预览合并');
+    expect(scene.tracker.layers.last, AnimeCollectionLayer.review);
+    await scene.tap('状态和评价');
+    await scene.tap('预览合并');
+    expect(scene.tracker.layers.last, AnimeCollectionLayer.all);
+    await scene.tap('合并收藏');
+    await scene.tap('确认合并');
+    expect(scene.tracker.writes, isEmpty);
+    await scene.tap('取消');
+    expect(scene.tracker.writes, isEmpty);
+    await scene.tap('合并收藏');
+    await scene.tap('确认合并');
+    await scene.tap('确认覆盖');
+    expect(scene.tracker.writes, [{42, 91}]);
   });
 
   _syncTest('PAT 验证中显示原地进度并禁用授权切换', (tester, scene) async {

@@ -34,7 +34,10 @@ class _DownloadEngine extends FakeAnimeWorkspace implements AnimeDownloadsPort {
   late AnimePlayLaunchRequest _request;
 
   @override
-  Future<bool> enqueueEpisode(AnimePlayLaunchRequest request) async {
+  Future<void> downloadsReady({bool retry = false}) => queue.start(retry: retry);
+
+  @override
+  Future<bool> enqueueEpisode(AnimePlayLaunchRequest request, {Future<bool?> Function()? confirmLegacy}) async {
     _request = request;
     await queue.enqueue(AnimeDownloadRequest(
       id: AnimeOfflineId(
@@ -61,6 +64,9 @@ class _DownloadEngine extends FakeAnimeWorkspace implements AnimeDownloadsPort {
         sourceId: task.id.sourceId,
         roadKey: task.id.roadKey,
         receivedBytes: task.receivedBytes,
+        totalBytes: task.totalBytes,
+        totalSegments: task.totalSegments,
+        completedSegments: task.completedSegments,
         state: AnimeDownloadState.values.byName(task.status.name),
         failure: task.error == null ? null : AnimeDownloadFailure.values.byName(task.error!.name),
       ),
@@ -93,7 +99,11 @@ AnimeDownloadItem _task(
   AnimeSubject? subject,
   int received = 1,
   int? total = 4 << 20,
+  int? segments,
+  int completed = 0,
   bool needsSource = false,
+  String? sourceDigest,
+  Map<AnimeSidecarKind, AnimeSidecarStatus> sidecarStatus = const {},
 }) => AnimeDownloadItem(
   taskKey: 'task$n',
   subject: subject ?? _sky,
@@ -114,11 +124,15 @@ AnimeDownloadItem _task(
   failure: state == AnimeDownloadState.failed ? AnimeDownloadFailure.network : null,
   receivedBytes: (state == AnimeDownloadState.completed ? 4 : received) << 20,
   totalBytes: total,
+  completedSegments: completed,
+  totalSegments: segments,
   needsSource: needsSource,
+  sourceDigest: sourceDigest,
+  sidecarStatus: sidecarStatus,
 );
 
 class _Queue extends Fake implements AnimeWorkspacePort, AnimeDownloadsPort, AnimeExportPort {
-  _Queue(this.downloadTasks);
+  _Queue(this._downloadTasks);
   final _events = StreamController<void>.broadcast();
   final actions = <String>[];
   final launched = <AnimePlayLaunchRequest>[];
@@ -127,6 +141,13 @@ class _Queue extends Fake implements AnimeWorkspacePort, AnimeDownloadsPort, Ani
   Completer<String?>? verification;
   Completer<void>? pausing;
   final choices = Completer<List<AnimeExportKind>>();
+  Completer<void>? reconcile;
+
+  @override
+  Future<void> downloadsReady({bool retry = false}) async {
+    if (retry) reconcile = null;
+    await reconcile?.future;
+  }
 
   @override
   Future<List<AnimeExportKind>> exportChoices(String taskKey) => choices.future;
@@ -138,15 +159,38 @@ class _Queue extends Fake implements AnimeWorkspacePort, AnimeDownloadsPort, Ani
     return true;
   }
 
+  List<AnimeDownloadItem> _downloadTasks;
+  int reads = 0;
   @override
-  List<AnimeDownloadItem> downloadTasks;
+  List<AnimeDownloadItem> get downloadTasks {
+    reads++;
+    return _downloadTasks;
+  }
   @override
   Stream<void> get downloadChanges => _events.stream;
   @override
   int get downloadUsedBytes => 1 << 30;
 
+  @override
+  Future<void> pauseAll() async => actions.add('pause');
+  @override
+  Future<void> resumeAll({Future<void>? cancel}) async => actions.add('resume');
+  @override
+  Future<void> clearCompleted() async => actions.add('clear-completed');
+  @override
+  Future<void> clearFailed() async => actions.add('clear-failed');
+  @override
+  Future<void> restoreCompleted() async => actions.add('restore');
+  @override
+  Future<List<AnimeCorruptArtifact>> listCorruptArtifacts() async => [(taskKey: 'bad', bytes: 2048)];
+  @override
+  Future<int> cleanCorruptArtifacts({Set<String>? taskKeys}) async {
+    actions.add('clean/${taskKeys!.single}');
+    return 1;
+  }
+
   void replace(List<AnimeDownloadItem> tasks) {
-    downloadTasks = tasks;
+    _downloadTasks = tasks;
     _events.add(null);
   }
 
@@ -159,7 +203,15 @@ class _Queue extends Fake implements AnimeWorkspacePort, AnimeDownloadsPort, Ani
   @override
   Future<void> resumeDownload(String taskKey) async => actions.add('resume/$taskKey');
   @override
+  Future<bool> recoverDownload(String taskKey, {required Future<void> cancel, AnimeSidecarKind? sidecar}) async {
+    actions.add('recover/$taskKey');
+    return true;
+  }
+  @override
   Future<void> retryDownload(String taskKey) async => actions.add('retry/$taskKey');
+  @override
+  Future<void> retrySidecars(String taskKey, {AnimeSidecarKind? kind}) async =>
+      actions.add('retry/$taskKey/${kind?.name}');
   @override
   Future<void> prioritizeDownload(String taskKey) async => actions.add('first/$taskKey');
 
@@ -199,6 +251,8 @@ class _Queue extends Fake implements AnimeWorkspacePort, AnimeDownloadsPort, Ani
 
   @override
   Future<List<AnimeWatchProgress>> listHistory({String keyword = '', int offset = 0, int limit = 50}) async => [];
+  @override
+  Future<List<AnimeWatchProgress>> listContinueWatching(int limit) async => [];
   @override
   Future<AnimeWorkspaceStats> stats() async => const AnimeWorkspaceStats();
   @override
@@ -258,6 +312,82 @@ void _downloadTest(
 void main() => downloadsTests();
 
 void downloadsTests() {
+  _downloadTest('满队列批量变更只在下一帧读取一次最新快照', [_task(1, AnimeDownloadState.queued)], (tester, queue) async {
+    final before = queue.reads;
+    for (var i = 1; i <= AnimeDownloadQueue.maxTasks; i++) {
+      queue.replace([_task(i, AnimeDownloadState.paused)]);
+    }
+    await tester.pumpAndSettle();
+    expect(queue.reads - before, 1);
+    expect(find.text('合成第${AnimeDownloadQueue.maxTasks}集'), findsOneWidget);
+  });
+
+  _downloadTest('HLS 按分片显示进度，不能按已收字节推测总量', [
+    _task(1, AnimeDownloadState.running, total: null, segments: 8, completed: 3),
+  ], (tester, queue) async {
+    expect(_bars(tester, '本集下载进度').single, 3 / 8);
+    expect(findDotted('3/8 片', containing: true), findsOneWidget);
+  });
+
+  _downloadTest('队列菜单透传批量操作，清除失败和完成记录均先确认', [
+    _task(1, AnimeDownloadState.queued),
+    _task(2, AnimeDownloadState.paused),
+    _task(3, AnimeDownloadState.failed),
+    _task(4, AnimeDownloadState.completed),
+  ], (tester, queue) async {
+    for (final label in ['全部暂停', '全部继续', '恢复离线记录', '清除失败任务', '清除已完成记录']) {
+      await _press(tester, find.byTooltip('队列操作'));
+      await _press(tester, find.text(label));
+      if (label.startsWith('清除')) await _press(tester, find.text('清除'));
+    }
+    expect(queue.actions, ['pause', 'resume', 'restore', 'clear-failed', 'clear-completed']);
+  });
+
+  _downloadTest('无队列记录时仍可检查无法解析身份的损坏目录，取消不清理', [], (tester, queue) async {
+    for (final option in ['取消', '清理']) {
+      await _press(tester, find.byTooltip('队列操作'));
+      await _press(tester, find.text('检查损坏文件'));
+      expect(find.textContaining('2 KiB'), findsOneWidget);
+      expect(queue.actions, isEmpty);
+      await _press(tester, find.text(option));
+    }
+    expect(queue.actions, ['clean/bad']);
+  });
+
+  testWidgets('离线对账期间不误报空队列，失败后重试才展示任务和真实用量', (tester) async {
+    final queue = _Queue([_task(1, AnimeDownloadState.paused)])..reconcile = Completer<void>();
+    try {
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: AnimeDownloadsPage(service: queue.service)));
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('还没有离线任务'), findsNothing);
+      expect(find.text('合成第1集'), findsNothing);
+      expect(_bars(tester, '离线空间用量'), isEmpty);
+      queue.reconcile!.completeError(StateError('模拟对账失败'));
+      await tester.pumpAndSettle();
+      expect(find.text('读取下载任务失败'), findsOneWidget);
+      await _press(tester, find.text('重试'));
+      expect(find.text('合成第1集'), findsOneWidget);
+      expect(_bars(tester, '离线空间用量'), isNotEmpty);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await queue.service.close();
+    }
+  });
+
+  _downloadTest('弹幕失败时保留播放和单独重试入口，不重复请求成功的字幕', [
+    _task(1, AnimeDownloadState.completed, sidecarStatus: const {
+      AnimeSidecarKind.danmaku: AnimeSidecarStatus.failed,
+      AnimeSidecarKind.subtitle: AnimeSidecarStatus.completed,
+    }),
+  ], (tester, queue) async {
+    expect(find.byTooltip('离线播放'), findsOneWidget);
+    expect(findDotted('弹幕失败', containing: true), findsOneWidget);
+    await _press(tester, find.byTooltip('分集操作'));
+    expect(find.text('重试字幕'), findsNothing);
+    await _press(tester, find.text('重试弹幕'));
+    expect(queue.actions, ['retry/task1/danmaku']);
+  });
+
   _downloadTest('导出选项跨帧返回时保留分集菜单锚点，选择后只导出指定文件', [
     _task(1, AnimeDownloadState.completed),
   ], (tester, queue) async {
@@ -433,6 +563,14 @@ void downloadsTests() {
     expect(queue.actions, isEmpty);
     expect(find.text('已优先下载本集'), findsNothing);
     expect(findDotted('下载中', containing: true), findsOneWidget);
+  });
+
+  _downloadTest('保留条目摘要的任务由用户点继续后定位原版本，不先弹出选源', [
+    _task(1, AnimeDownloadState.paused, needsSource: true, sourceDigest: 'sha256:${'a' * 64}'),
+  ], (tester, queue) async {
+    await _press(tester, find.byTooltip('继续下载'));
+    expect(queue.actions, ['recover/task1']);
+    expect(find.byTooltip('关闭选源'), findsNothing);
   });
 
   _downloadTest('恢复后缺少直链的任务打开选源弹层，取消时不直接续传', [

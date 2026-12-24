@@ -11,6 +11,13 @@ class _Workspace extends Fake implements AnimeWorkspacePort {
   final started = Completer<void>();
   final queries = <AnimeFollowQuery>[];
   final saved = <AnimeFollowRecord>[];
+  final badgeRequests = <Set<String>>[];
+
+  @override
+  Future<Map<String, AnimeFollowStatus>> loadFollowStatuses(Set<String> subjectIds) async {
+    badgeRequests.add(subjectIds);
+    return {'12': AnimeFollowStatus.watched};
+  }
   var settings = const AnimeSettings();
   var failCredentialClear = false;
   int closeCalls = 0;
@@ -80,6 +87,16 @@ class _ModeStore extends Fake implements CinemaModePrefStore {
 }
 
 void animeServiceTests() {
+  test('追番角标按去重后的可见编号一次查询，不走单条读取', () async {
+    final workspace = _Workspace();
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.close);
+    expect(await service.followStatuses([]), isEmpty);
+    final ids = List.generate(24, (i) => '$i');
+    expect(await service.followStatuses([...ids, '12']), {'12': AnimeFollowStatus.watched});
+    expect(workspace.badgeRequests.single, ids.toSet());
+  });
+
   test('晚回的搜索不闪回旧结果，排队时已失效的搜索不查库', () async {
     final workspace = _Workspace();
     final service = AnimeService(workspace: workspace);
@@ -166,6 +183,10 @@ void animeServiceTests() {
     await service.sortFollows(AnimeFollowSort.title);
     await service.filterFollows(AnimeFollowStatus.onHold);
     expect(await service.addLocalFollow('  '), isFalse);
+    for (final title in ['合成番.mp4', 'https://example.test', 'C:/作品', '新' * 257]) {
+      expect(await service.addLocalFollow(title), isFalse);
+    }
+    expect(workspace.saved, isEmpty);
     expect(await service.addLocalFollow('  合成星图  '), isTrue);
     final added = workspace.saved.single;
     expect(added.subjectId, startsWith('local:'));

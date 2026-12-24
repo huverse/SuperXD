@@ -256,6 +256,110 @@ void main() {
     expect((await port.syncWebDav() as AnimeWebDavReport).status, AnimeWebDavStatus.upToDate);
   });
 
+  test('追番和单集在一端删除，另一端新加追番，预览后合并与重开均不复活', () async {
+    await configure();
+    final key = await keys.generate();
+    await seed();
+    final base = (await workspace.readSyncState()).snapshot;
+    await port.syncWebDav();
+    await workspace.deleteFollow('bgm:42');
+    await workspace.deleteHistory('bgm:42', 'ep:main:1');
+    final remote = base.merge(AnimeSyncSnapshot(
+      localFollows: [
+        AnimeSyncLocalFollow(subjectId: 'local:peer', title: '合成新作', status: AnimeSyncStatus.wish, updatedAt: _date),
+      ],
+    ));
+    server.change(await dav.AnimeWebDavCodec.encode(remote, key: key, remotePath: _remotePath));
+    final conflict = await port.syncWebDav() as AnimeWebDavConflict;
+    expect(conflict.reason, AnimeWebDavReason.diverged);
+    expect(conflict.preview!.local, (added: 1, updated: 0, deleted: 0, resurrected: 0));
+    expect(conflict.preview!.remote, (added: 0, updated: 0, deleted: 2, resurrected: 0));
+    expect(server.version, 2);
+    final merged = await conflict.resolve(AnimeWebDavChoice.merge) as AnimeWebDavReport;
+    expect(merged.status, AnimeWebDavStatus.merged);
+    final saved = await dav.AnimeWebDavCodec.decode(server.bytes!, key: key, remotePath: _remotePath);
+    expect(saved.tombstones.map((item) => item.kind), ['follow', 'history']);
+    expect(saved.merge(base).toJson(), saved.toJson());
+    await workspace.close();
+    await open();
+    expect((await workspace.readSyncState()).snapshot.toJson(), saved.toJson());
+    expect((await workspace.listFollows()).single.subjectId, 'local:peer');
+    expect(await workspace.listHistory(), isEmpty);
+    expect((await port.syncWebDav() as AnimeWebDavReport).status, AnimeWebDavStatus.upToDate);
+    expect(server.version, 3);
+  });
+
+  test('本机清空历史水位跨加密备份恢复，后续合并旧快照不会带回旧历史', () async {
+    final key = await keys.generate();
+    await seed();
+    final old = (await workspace.readSyncState()).snapshot;
+    await workspace.clearHistory();
+    final cleared = (await workspace.readSyncState()).snapshot;
+    expect(cleared.historyClearedAt, isNotNull);
+    final bytes = await port.exportBackup(key.fingerprint);
+    await workspace.commitSyncState(await workspace.readSyncState(), old);
+    expect(await workspace.listHistory(), hasLength(1));
+    final restore = await port.previewBackup(bytes, key.fingerprint);
+    await restore();
+    final recovered = (await workspace.readSyncState()).snapshot;
+    expect(recovered.historyClearedAt, cleared.historyClearedAt);
+    expect(recovered.merge(old).progress, isEmpty);
+  });
+
+  test('本机只有分集缓存，远端季号冲突时不能先写远端再让本机恢复失败', () async {
+    await configure();
+    final key = await keys.generate();
+    await seed();
+    await workspace.upsertEpisode(const AnimeEpisode(
+      episodeId: 'ep:main:2', subjectId: 'bgm:42', seasonId: 's2', bangumiEpisodeId: 202,
+    ));
+    final remote = AnimeSyncSnapshot(progress: [
+      AnimeSyncProgress(
+        subjectId: 'bgm:42', episodeId: 'ep:main:2', seasonId: 's3', bangumiEpisodeId: 203,
+        updatedAt: _date, positionMs: 90, durationMs: 100,
+      ),
+    ]);
+    server.change(await dav.AnimeWebDavCodec.encode(remote, key: key, remotePath: _remotePath));
+    final conflict = await port.syncWebDav() as AnimeWebDavConflict;
+    expect(conflict.mergeBlocked, isTrue);
+    expect(conflict.canDownload, isFalse);
+    final blocked = await conflict.resolve(AnimeWebDavChoice.merge) as AnimeWebDavConflict;
+    expect(blocked.mergeBlocked, isTrue);
+    expect(server.requests.any((request) => request.method == 'PUT'), isFalse);
+    expect((await workspace.listHistory()).single.episodeId, 'ep:main:1');
+    final keep = await blocked.resolve(AnimeWebDavChoice.useLocal) as AnimeWebDavReport;
+    expect(keep.status, AnimeWebDavStatus.uploaded);
+    expect(server.version, 2);
+  });
+
+  test('旧追番缺 Bangumi 编号，合并后只回填编号，重开继续同步不回退到手填分区', () async {
+    await configure();
+    final key = await keys.generate();
+    final show = AnimeSubject(
+      subjectId: 'bgm:42', title: '旧有标题', titleCn: '合成译名', updatedAt: _date,
+      aliases: const ['合成别名'], coverUrl: 'https://cover.example.test/42.jpg',
+    );
+    await workspace.saveFollow(AnimeFollowRecord(
+      subjectId: show.subjectId, subject: show, status: AnimeFollowStatus.watching, updatedAt: _date,
+    ));
+    expect((await workspace.readSyncState()).snapshot.localFollows.single.subjectId, show.subjectId);
+    final remote = AnimeSyncSnapshot(collections: [
+      AnimeSyncCollection(
+        subjectId: 42, status: AnimeSyncStatus.watched, updatedAt: _date.add(const Duration(days: 1)),
+      ),
+    ]);
+    server.change(await dav.AnimeWebDavCodec.encode(remote, key: key, remotePath: _remotePath));
+    final conflict = await port.syncWebDav() as AnimeWebDavConflict;
+    expect(conflict.preview!.local.updated, 1);
+    await conflict.resolve(AnimeWebDavChoice.merge);
+    await workspace.close();
+    await open();
+    expect((await workspace.loadSubject(show.subjectId))!.toJson(), {...show.toJson(), 'bangumiId': 42});
+    expect((await workspace.readSyncState()).snapshot.toJson(), remote.toJson());
+    expect((await port.syncWebDav() as AnimeWebDavReport).status, AnimeWebDavStatus.upToDate);
+    expect(server.version, 1);
+  });
+
   test('无编号番单导入前核对同键旧番名，失败时整单不写入', () async {
     const item = AnimeWatchListItem(title: '合成星河');
     final list = AnimeWatchListShare(items: const [item]);
@@ -272,33 +376,114 @@ void main() {
     expect((await workspace.readSyncState()).snapshot.localFollows, isEmpty);
   });
 
-  test('旧番单坏标题在备份、恢复与同步时可定位，移除后恢复正常', () async {
+  test('旧番名与不安全评价逐条隔离，仍能备份、预览、恢复和同步，原位修复后重新纳入', () async {
     await configure();
     final key = await keys.generate();
     final list = AnimeWatchListShare(items: const [AnimeWatchListItem(title: '合成星河')]);
     expect(await workspace.importWatchList(list), 1);
-    final backup = await port.exportBackup(key.fingerprint);
     final follow = (await workspace.listFollows()).single;
     final id = follow.subjectId;
+    await seed();
+    final backup = await port.exportBackup(key.fingerprint);
     await workspace.upsertSubject(
       AnimeSubject(subjectId: id, title: 'C:/作品', updatedAt: follow.updatedAt.add(const Duration(seconds: 1))),
     );
     final searchKey = id.split(':').last.substring(0, 8);
-    final blocked = throwsA(
-      isA<AnimeSyncTitleException>()
-          .having((e) => e.searchKey, '追番检索词', searchKey)
-          .having((e) => e.toString(), '不回显原文', isNot(contains('C:/作品'))),
-    );
-    await expectLater(port.exportBackup(key.fingerprint), blocked);
-    await expectLater(port.previewBackup(backup, key.fingerprint), blocked);
-    await expectLater(port.syncWebDav(), blocked);
+    for (final n in [43, 44]) {
+      await workspace.saveFollow(AnimeFollowRecord(
+        subjectId: 'bgm:$n',
+        subject: AnimeSubject(subjectId: 'bgm:$n', title: '合成$n', bangumiId: n, updatedAt: _date),
+        status: AnimeFollowStatus.wish,
+        comment: n == 43 ? 'https://example.test' : '',
+        tags: n == 44 ? ['合成.mp4'] : [],
+        updatedAt: _date,
+      ));
+    }
+    final skipped = {id, 'bgm:43', 'bgm:44'};
+    final warnings = <Set<String>>[];
+    final bytes = await port.exportBackup(key.fingerprint, onSkipped: warnings.add);
+    expect(warnings.single, skipped);
+    final snapshot = await dav.AnimeLocalBackup.decode(bytes, key);
+    expect(snapshot.collections.single.subjectId, 42);
+    expect(snapshot.localFollows, isEmpty);
+    expect(jsonEncode(snapshot), isNot(contains('C:/作品')));
+    expect(jsonEncode(snapshot), isNot(contains('example.test')));
+    expect(jsonEncode(snapshot), isNot(contains('合成.mp4')));
+    final restore = await port.previewBackup(backup, key.fingerprint, onSkipped: warnings.add);
+    expect(warnings, [skipped, skipped]);
     expect(server.requests, isEmpty);
-    expect((await workspace.listFollows(AnimeFollowQuery(keyword: searchKey))).single.subjectId, id);
-    await workspace.deleteFollow(id);
-    final restore = await port.previewBackup(backup, key.fingerprint);
     await restore();
-    expect((await workspace.readSyncState()).snapshot.localFollows.single.title, '合成星河');
+    expect((await workspace.loadSubject(id))!.title, 'C:/作品');
+    expect((await workspace.loadFollow('bgm:43'))!.comment, 'https://example.test');
+    expect((await workspace.loadFollow('bgm:44'))!.tags, ['合成.mp4']);
+    expect((await workspace.readSyncState()).skippedFollows, skipped);
+    expect((await workspace.listFollows(AnimeFollowQuery(keyword: searchKey))).single.subjectId, id);
+    final uploaded = await port.syncWebDav() as AnimeWebDavReport;
+    expect(uploaded.status, AnimeWebDavStatus.uploaded);
+    expect(uploaded.skippedFollows, 3);
+    final sent = await dav.AnimeWebDavCodec.decode(server.bytes!, key: key, remotePath: _remotePath);
+    expect(sent.collections.single.subjectId, 42);
+    expect(sent.localFollows, isEmpty);
+    await expectLater(
+      workspace.renameLocalFollow(id, 'C:/作品'),
+      throwsA(
+        isA<AnimeSyncTitleException>()
+            .having((e) => e.searchKey, '追番检索词', searchKey)
+            .having((e) => e.toString(), '不回显原文', isNot(contains('C:/作品'))),
+      ),
+    );
+    await workspace.renameLocalFollow(id, '合成星海');
+    for (final n in [43, 44]) {
+      final old = await workspace.loadFollow('bgm:$n');
+      await workspace.saveFollow(old!.copyWith(comment: '', tags: const []));
+    }
+    final fixed = await workspace.readSyncState();
+    expect(fixed.skippedFollows, isEmpty);
+    expect(fixed.snapshot.localFollows.single.title, '合成星海');
+    expect(fixed.snapshot.collections, hasLength(3));
     expect((await port.syncWebDav() as AnimeWebDavReport).status, AnimeWebDavStatus.uploaded);
+  });
+
+  test('同编号本机评价待修复时，不能静默覆盖已同步的远端记录', () async {
+    await configure();
+    final key = await keys.generate();
+    await seed();
+    expect((await port.syncWebDav() as AnimeWebDavReport).status, AnimeWebDavStatus.uploaded);
+    final before = server.version;
+    final old = (await workspace.loadFollow('bgm:42'))!;
+    await workspace.saveFollow(old.copyWith(comment: '合成.mp4', updatedAt: _date.add(const Duration(days: 1))));
+    final conflict = await port.syncWebDav() as AnimeWebDavConflict;
+    expect(conflict.skippedFollows, 1);
+    expect(conflict.preview?.local.added, 0);
+    expect(server.version, before);
+    final merged = await conflict.resolve(AnimeWebDavChoice.merge) as AnimeWebDavReport;
+    expect(merged.status, AnimeWebDavStatus.merged);
+    expect(merged.skippedFollows, 1);
+    expect((await workspace.loadFollow('bgm:42'))?.comment, '合成.mp4');
+    final remote = await dav.AnimeWebDavCodec.decode(server.bytes!, key: key, remotePath: _remotePath);
+    expect(remote.collections.single.subjectId, 42);
+    expect(remote.collections.single.comment, isEmpty);
+    expect((await port.syncWebDav() as AnimeWebDavReport).status, AnimeWebDavStatus.upToDate);
+    expect(server.version, before);
+
+    // 远端仅重签，选择本机无须写回，但仍要保存新基线。
+    server.change(await dav.AnimeWebDavCodec.encode(remote, key: key, remotePath: _remotePath));
+    final signedAgain = await port.syncWebDav() as AnimeWebDavConflict;
+    final kept = await signedAgain.resolve(AnimeWebDavChoice.useLocal) as AnimeWebDavReport;
+    expect(kept.status, AnimeWebDavStatus.upToDate);
+    expect((await port.syncWebDav() as AnimeWebDavReport).status, AnimeWebDavStatus.upToDate);
+    expect(server.version, before + 1);
+
+    // 显式选择本机也只能覆盖实际参与同步的条目。
+    await workspace.deleteHistory('bgm:42', 'ep:main:1');
+    final next = await port.syncWebDav() as AnimeWebDavConflict;
+    final upload = await next.resolve(AnimeWebDavChoice.useLocal) as AnimeWebDavReport;
+    expect(upload.status, AnimeWebDavStatus.uploaded);
+    final written = await dav.AnimeWebDavCodec.decode(server.bytes!, key: key, remotePath: _remotePath);
+    expect(written.collections.single.toJson(), remote.collections.single.toJson());
+    expect(written.progress, isEmpty);
+    expect((await workspace.loadFollow('bgm:42'))?.comment, '合成.mp4');
+    expect((await port.syncWebDav() as AnimeWebDavReport).status, AnimeWebDavStatus.upToDate);
   });
 
   test('无网盘配置时本地加密备份可往返，损坏与过期覆盖确认均拒绝写入', () async {

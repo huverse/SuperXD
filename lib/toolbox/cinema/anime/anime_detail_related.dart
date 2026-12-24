@@ -13,6 +13,7 @@ import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_collection.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
+import 'package:superxd/toolbox/toolbox_models.dart';
 
 class AnimeRelatedSliver extends StatelessWidget {
   const AnimeRelatedSliver({
@@ -28,9 +29,13 @@ class AnimeRelatedSliver extends StatelessWidget {
   final bool Function() canOpenManga;
   final ValueChanged<AnimeSubject> onOpen;
 
-  Widget _sequence(BuildContext context) {
-    final order = series.watchOrder;
-    final current = order.indexWhere((e) => e.subjectId == subject.subjectId);
+  Widget _sequence(BuildContext context, List<AnimeSubject> order, {String? group}) {
+    final labels = {
+      if (group == null) ...{
+        for (final item in series.prequels) item.subjectId: '前传',
+        for (final item in series.sequels) item.subjectId: '续集',
+      },
+    };
     final palette = CampusPalette.of(context);
     final titleStyle = Theme.of(context).textTheme.titleMedium!;
     final labelStyle = Theme.of(context).textTheme.bodyMedium!.copyWith(color: palette.onSurfaceVariant);
@@ -42,11 +47,16 @@ class AnimeRelatedSliver extends StatelessWidget {
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
         itemCount: order.length,
-        separatorBuilder: (_, _) => CampusIcon(CampusIcons.next, color: palette.onSurfaceVariant, size: 18),
+        separatorBuilder: (_, index) {
+          final next = series.successors[order[index].bangumiId]?.contains(order[index + 1].bangumiId);
+          return group == null && next == true
+              ? CampusIcon(CampusIcons.next, color: palette.onSurfaceVariant, size: 18)
+              : const SizedBox(width: CampusGap.medium);
+        },
         itemBuilder: (context, index) {
-          final here = index == current;
+          final here = order[index].subjectId == subject.subjectId;
           final item = here ? subject : order[index];
-          final description = here ? '本篇' : index < current ? '前传' : '续集';
+          final description = here ? '本篇' : group ?? labels[item.subjectId] ?? '关联作品';
           return CampusSurface(
             key: ValueKey(item.subjectId),
             selected: here,
@@ -86,13 +96,18 @@ class AnimeRelatedSliver extends StatelessWidget {
     }
   }
 
-  Future<void> _openManga(BuildContext context, GoRouter router) async {
+  Future<void> _openManga(BuildContext context, GoRouter router, AnimeRelatedBook book) async {
     try {
       if (!canOpenManga()) {
         showCampusToast(context, '漫画入口暂不可用，请复制书名搜索');
         return;
       }
-      await router.push<void>('/toolbox/manga');
+      final target = MangaBookTarget(initialQuery: book.title, bangumiBookId: book.bangumiId);
+      if (!target.valid) {
+        showCampusToast(context, '关联书目信息无效，请复制书名搜索');
+        return;
+      }
+      await router.push<void>('/toolbox/manga', extra: target.toJson());
     } catch (error, stack) {
       campusLog('[Anime] action=manga_link errorType=${error.runtimeType}\n$stack');
       if (context.mounted) showCampusToast(context, '无法打开漫画，请复制书名搜索');
@@ -139,7 +154,7 @@ class AnimeRelatedSliver extends StatelessWidget {
                   children: [
                     if (router != null)
                       FilledButton.icon(
-                        onPressed: () => _openManga(context, router),
+                        onPressed: () => _openManga(context, router, item),
                         icon: const CampusIcon(CampusIcons.manga),
                         label: const Text('前往漫画'),
                       ),
@@ -167,8 +182,11 @@ class AnimeRelatedSliver extends StatelessWidget {
           spacing: CampusGap.medium,
           children: [
             Text('系列观看顺序', style: Theme.of(context).textTheme.titleMedium),
-            if (series.watchOrder.length > 1) _sequence(context) else const Text('暂无其他系列作品'),
-            if (series.truncated) const Text('系列较长，仅展示已取得的关联'),
+            if (series.watchOrder.length > 1) _sequence(context, series.watchOrder) else const Text('暂无观看顺序'),
+            if (series.moviesOva.isNotEmpty) _sequence(context, series.moviesOva, group: '电影与 OVA'),
+            if (series.sideStories.isNotEmpty) _sequence(context, series.sideStories, group: '番外'),
+            if (series.otherAnime.isNotEmpty) _sequence(context, series.otherAnime, group: '其他关联'),
+            if (series.truncated) const Text('仅展示已取得的关联'),
             if (series.books.isNotEmpty)
               Text('漫画与轻小说', style: Theme.of(context).textTheme.titleMedium),
           ],

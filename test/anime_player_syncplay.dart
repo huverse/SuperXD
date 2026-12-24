@@ -49,6 +49,8 @@ class _PlayingRoom {
   Duration position = Duration.zero;
   bool playing = false, closed = false;
   double rate = 1;
+  double? appliedRate;
+  final clocks = <double>[];
   Completer<void>? openWait;
   Completer<void>? seekWait;
   Completer<void>? rateWait;
@@ -72,7 +74,7 @@ class _PlayingRoom {
     },
     setRate: (value) async {
       await rateWait?.future;
-      rate = value;
+      rate = appliedRate ?? value;
     },
   );
 
@@ -100,7 +102,15 @@ class _PlayingRoom {
         await identityWait?.future;
       },
       sendChat: (text) async => sent.add(text),
-      updatePlayback: ({required positionMs, required paused, required doSeek, required fromRemote}) async {
+      updatePlayback: ({
+        required positionMs,
+        required paused,
+        required rate,
+        required buffering,
+        required doSeek,
+        required fromRemote,
+      }) async {
+        clocks.add(rate);
         updates.add((ms: positionMs, paused: paused, seek: doSeek, remote: fromRemote));
         await updateWait?.future;
       },
@@ -311,6 +321,22 @@ void registerSyncplayTests() {
       fixture.rateWait!.complete();
       await Future<void>.delayed(Duration.zero);
       expect(fixture.rate, 1);
+    });
+
+    test('离散倍速按内核回读校时，临时纠偏结束恢复原速并静默回填', () async {
+      fixture.rate = 2;
+      await fixture.join();
+      expect(fixture.clocks, [2]);
+      fixture.appliedRate = 1;
+      fixture.correctRate();
+      await Future<void>.delayed(Duration.zero);
+      expect(fixture.clocks.last, 1);
+      fixture.appliedRate = null;
+      fixture.remote();
+      await Future<void>.delayed(Duration.zero);
+      expect(fixture.rate, 2);
+      expect(fixture.clocks.last, 2);
+      expect(fixture.updates.every((value) => value.remote), isTrue);
     });
 
     test('断线前用户手动切到其他倍速，保留选择', () async {

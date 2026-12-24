@@ -3,6 +3,8 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'package:superxd/domain/anime_plugin_models.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
@@ -17,6 +19,7 @@ class AnimeBangumiAuth extends StatefulWidget {
   const AnimeBangumiAuth({
     super.key,
     required this.onConnect,
+    this.onConnectShared,
     required this.onBegin,
     required this.onComplete,
     required this.onBusy,
@@ -25,6 +28,7 @@ class AnimeBangumiAuth extends StatefulWidget {
   });
 
   final Future<void> Function(String token) onConnect;
+  final Future<void> Function(String token, String username)? onConnectShared;
   final Future<Uri> Function(String clientId) onBegin;
   final Future<void> Function(Uri callback) onComplete;
   final ValueChanged<bool> onBusy;
@@ -41,15 +45,18 @@ enum _Action { connect, begin, complete }
 
 class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
   final _token = TextEditingController();
+  final _username = TextEditingController();
   final _clientId = TextEditingController();
   final _callback = TextEditingController();
   _Method _method = _Method.pat;
   _Action? _busy;
   bool _started = false;
+  bool _linked = false;
 
   @override
   void dispose() {
     _token.dispose();
+    _username.dispose();
     _clientId.dispose();
     _callback.dispose();
     super.dispose();
@@ -59,6 +66,8 @@ class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
     if (!widget.enabled || _busy != null || next == _method) return;
     FocusScope.of(context).unfocus();
     _token.clear();
+    _username.clear();
+    _linked = false;
     _callback.clear();
     setState(() => _method = next);
   }
@@ -67,11 +76,16 @@ class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
     if (!widget.enabled || _busy != null) return;
     FocusScope.of(context).unfocus();
     final token = _token.text.trim();
+    final username = _username.text.trim();
     final id = _clientId.text.trim();
     final raw = _callback.text.trim();
     final callback = parseAnimeBangumiCallback(raw);
     if (action == _Action.connect && token.isEmpty) {
       showCampusToast(context, '请填写个人访问令牌');
+      return;
+    }
+    if (_linked && !RegExp(r'^[a-zA-Z0-9_-]{1,128}$').hasMatch(username)) {
+      showCampusToast(context, '请填写漫画追踪使用的 Bangumi 用户名');
       return;
     }
     if (action == _Action.begin && id.isEmpty) {
@@ -86,11 +100,16 @@ class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
     setState(() => _busy = action);
     widget.onBusy(true);
     _token.clear();
+    _username.clear();
     _callback.clear();
     try {
       switch (action) {
         case _Action.connect:
-          await widget.onConnect(token);
+          if (_linked) {
+            await widget.onConnectShared!(token, username);
+          } else {
+            await widget.onConnect(token);
+          }
         case _Action.begin:
           _started = false;
           final uri = await widget.onBegin(id);
@@ -109,7 +128,7 @@ class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
       campusLog('[Anime] action=bangumi_${action.name} errorType=${error.runtimeType}\n$stack');
       if (!mounted) return;
       showCampusToast(context, switch (action) {
-        _Action.connect => '绑定失败，请检查令牌和网络',
+        _Action.connect => _linked ? '绑定失败，请核对账号、令牌和网络' : '绑定失败，请检查令牌和网络',
         _Action.begin => '请检查客户端 ID、网络和浏览器',
         _Action.complete => '未完成绑定，请重新发起授权',
       });
@@ -124,13 +143,13 @@ class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
   Widget _field(String label, TextEditingController controller, _Action action) => Padding(
     padding: EdgeInsets.only(top: campusFieldGap(context), bottom: CampusGap.medium),
     child: TextField(
-      key: ValueKey(action),
+      key: ValueKey(controller),
       controller: controller,
       enabled: widget.enabled && _busy == null,
       enableSuggestions: false,
       enableIMEPersonalizedLearning: false,
       autocorrect: false,
-      obscureText: action != _Action.begin,
+      obscureText: action != _Action.begin && controller != _username,
       decoration: InputDecoration(labelText: label),
       onSubmitted: (_) => _submit(action),
     ),
@@ -164,6 +183,28 @@ class _AnimeBangumiAuthState extends State<AnimeBangumiAuth> {
             onSelected: widget.enabled && _busy == null ? _switch : null,
           ),
           if (_method == _Method.pat) ...[
+            if (widget.onConnectShared != null)
+              CampusGlassScope(
+                mode: CampusGlassMode.off,
+                capped: false,
+                child: IgnorePointer(
+                  ignoring: !widget.enabled || _busy != null,
+                  child: CampusSwitchTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const CampusIcon(CampusIcons.sync),
+                    title: const Text('与漫画同账号联合追踪'),
+                    value: _linked,
+                    onChanged: (linked) => setState(() {
+                      _username.clear();
+                      _linked = linked;
+                    }),
+                  ),
+                ),
+              ),
+            if (_linked) ...[
+              Text('用漫画的 Bangumi 账号单独授权，凭据和同步范围各自独立。', style: secondary),
+              _field('Bangumi 用户名', _username, _Action.connect),
+            ],
             _field('个人访问令牌', _token, _Action.connect),
             _button(_Action.connect, CampusIcons.key, '验证并绑定'),
           ] else ...[

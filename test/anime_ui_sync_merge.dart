@@ -87,6 +87,18 @@ class _Merge extends FakeAnimeWorkspace with AnimeTrackingMerge {
   }
 
   @override
+  Future<void> commitTrackingFollow(
+    AnimeFollowRecord record, {
+    required AnimeFollowRecord? expected,
+    required DateTime previewedAt,
+    required bool Function() sessionCurrent,
+  }) async {
+    final current = await loadFollow(record.subjectId);
+    if (!sessionCurrent() || expected?.sameRevision(current) != true) throw StateError('本机追番已变化');
+    await saveFollow(record);
+  }
+
+  @override
   Future<List<AnimeEpisode>> listEpisodes(String subjectId, {String? seasonId}) async => episodes;
 
   @override
@@ -99,10 +111,18 @@ class _Merge extends FakeAnimeWorkspace with AnimeTrackingMerge {
   Future<AnimeWatchProgress?> loadProgress(String subjectId, String episodeId) async => progress[episodeId];
 
   @override
+  Future<Map<String, AnimeWatchProgress?>> loadTrackingProgress(String subjectId, Set<String> episodeIds) async =>
+      {for (final id in episodeIds) if (progress.containsKey(id)) id: progress[id]};
+
+  @override
   Future<void> saveProgress(AnimeWatchProgress value) async => progress[value.episodeId] = value;
 
   @override
-  Future<AnimeTrackingPlan> planTracking(List<AnimeSyncCollection> local, AnimeTrackingStrategy strategy) async {
+  Future<AnimeTrackingPlan> planTracking(
+    List<AnimeSyncCollection> local,
+    AnimeTrackingStrategy strategy, {
+    required AnimeCollectionLayer layer,
+  }) async {
     final changes = <AnimeTrackingChange>[];
     final session = generation;
     for (final item in local) {
@@ -132,14 +152,15 @@ class _Merge extends FakeAnimeWorkspace with AnimeTrackingMerge {
         final row = changes.singleWhere((row) => row.merged.subjectId == id).remote!;
         return AnimeSyncCollection.fromJson({...row.toJson(), 'updatedAt': remoteVersion.toIso8601String()});
       },
-      pushPlanned: (int id) async => push.add(id),
+      pushPlanned: (int id, AnimeSyncCollection? confirmedReview) async => push.add(id),
       subject: (int id) async => _subject(id),
       pullEpisodes: (int id) async => remote,
       pushEpisodes: (int id, List<int> ids) async => batch.add(ids),
     );
   }
 
-  Future<AnimeTrackingPreview> plan() => previewTracking(AnimeTrackingStrategy.newestFirst);
+  Future<AnimeTrackingPreview> plan() =>
+      previewTracking(AnimeTrackingStrategy.newestFirst, layer: AnimeCollectionLayer.all);
 
   Future<AnimeTrackingEpisodes> diff() async => (await plan()).episodes(42);
 }
@@ -151,9 +172,15 @@ class _TrackerEngine extends _Merge {
   final AnimeBangumiSync engine;
 
   @override
-  Future<AnimeTrackingPlan> planTracking(List<AnimeSyncCollection> local, AnimeTrackingStrategy strategy) async {
+  Future<AnimeTrackingPlan> planTracking(
+    List<AnimeSyncCollection> local,
+    AnimeTrackingStrategy strategy, {
+    required AnimeCollectionLayer layer,
+  }) async {
     final session = generation;
-    final report = await engine.planCollections(local, strategy: AnimeCollectionStrategy.values.byName(strategy.name));
+    final report = await engine.planCollections(
+      local, strategy: AnimeCollectionStrategy.values.byName(strategy.name), layer: layer,
+    );
     final changes = <AnimeTrackingChange>[
       for (final row in report.changes)
         (
@@ -172,8 +199,8 @@ class _TrackerEngine extends _Merge {
       changes: changes,
       sessionCurrent: () => generation == session,
       currentCollection: (int id) async => (await engine.pullCollections()).where((row) => row.subjectId == id).firstOrNull,
-      pushPlanned: (int id) async {
-        await engine.pushPlanned(report, id);
+      pushPlanned: (int id, AnimeSyncCollection? confirmedReview) async {
+        await engine.pushPlanned(report, id, confirmedReview: confirmedReview);
       },
       subject: (int id) async => _subject(id),
       pullEpisodes: (int id) async => [
@@ -298,7 +325,7 @@ void syncMergeTests() {
     final tracker = _Merge();
     final preview = await tracker.plan();
     final done = <int>[];
-    await preview.apply({42, 52}, done.add, () => false);
+    await preview.apply({42, 52}, done.add, () => false, confirmedReviewOverwrites: {52});
     expect(done, [1, 2]);
     expect(tracker.push, [52]);
     final local = await tracker.loadFollow('bgm:42');
@@ -315,7 +342,7 @@ void syncMergeTests() {
     final tracker = _Merge();
     final preview = await tracker.plan();
     tracker.follows[1] = _follow(52).copyWith(updatedAt: _date.add(const Duration(days: 2)));
-    await expectLater(preview.apply({52}, (_) {}, () => false), throwsStateError);
+    await expectLater(preview.apply({52}, (_) {}, () => false, confirmedReviewOverwrites: {52}), throwsStateError);
     expect(tracker.push, isEmpty);
   });
 
@@ -351,6 +378,15 @@ void syncMergeTests() {
     expect(preview.changes.last.merged.subjectId, 1202);
   });
 
+  test('拉回此前从未播放的分集只记同步时间，不伪造观看时间', () async {
+    final tracker = _Merge()..progress.remove('ep:main:2');
+    await (await tracker.diff()).apply();
+    final saved = tracker.progress['ep:main:2']!;
+    expect(saved.completed, isTrue);
+    expect(saved.lastPlayedAt, isNull);
+    expect(saved.syncedAt, saved.updatedAt);
+  });
+
   test('同步真实分集编号，保留本机播放轴并跳过抛弃', () async {
     final tracker = _Merge();
     final diff = await tracker.diff();
@@ -364,6 +400,9 @@ void syncMergeTests() {
     expect(saved.positionMs, 12345);
     expect(saved.cutDurationMs, 89999);
     expect(saved.sourceId, 'example');
+    expect(saved.syncedAt, saved.updatedAt);
+    expect(saved.lastPlayedAt, _date);
+    expect(saved.playbackCompleted, isFalse);
     await expectLater(diff.apply(), throwsStateError);
   });
 

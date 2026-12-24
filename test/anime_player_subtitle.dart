@@ -1,11 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/danmaku/anime_danmaku_engine.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_subtitle_sheet.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 
@@ -39,14 +42,19 @@ class _SubtitleEngine extends Fake implements CinemaEngine, CinemaEngineExtras {
 }
 
 Future<(_SubtitleEngine, AnimeMediaClock, AnimeSubtitleController)> _mount(
-  WidgetTester tester,
-) async {
+  WidgetTester tester, {
+  AnimePlayerSidecar? sidecar,
+}) async {
   final origin = tester.binding.clock.now();
   final clock = AnimeMediaClock(
     now: () => tester.binding.clock.now().difference(origin),
   );
   final engine = _SubtitleEngine();
-  final subtitles = AnimeSubtitleController(clock: clock, engine: engine);
+  final subtitles = AnimeSubtitleController(
+    clock: clock,
+    engine: engine,
+    sidecar: () => sidecar,
+  );
   addTearDown(() async {
     subtitles.dispose();
     clock.dispose();
@@ -65,6 +73,55 @@ Future<(_SubtitleEngine, AnimeMediaClock, AnimeSubtitleController)> _mount(
 
 void registerSubtitleTests() {
   group('动漫播放器字幕', () {
+    testWidgets('自动请求被拒时可以手动取片源字幕，换源时不继承旧租约字幕', (tester) async {
+      final requests = <bool>[];
+      final (_, clock, subtitles) = await _mount(
+        tester,
+        sidecar: (stop, {required automatic}) async {
+          requests.add(automatic);
+          return automatic ? null : utf8.encode(_srt);
+        },
+      );
+      await subtitles.loadSidecar(automatic: true);
+      expect(subtitles.hasExternalTrack, isFalse);
+      final closed = subtitles.show(tester.element(find.byType(Scaffold)));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('片源字幕'));
+      await tester.tap(find.text('片源字幕'));
+      await tester.pumpAndSettle();
+      expect(requests, [true, false]);
+      expect(subtitles.hasExternalTrack, isTrue);
+      expect(find.text('片源字幕'), findsNothing);
+      await tester.tap(find.byTooltip('关闭面板'));
+      await tester.pumpAndSettle();
+      await closed;
+      clock.update(position: const Duration(seconds: 1));
+      await tester.pump();
+      expect(find.text('合成字幕'), findsWidgets);
+      final (_, _, next) = await _mount(tester);
+      await next.restoreFrom(subtitles);
+      expect(next.hasExternalTrack, isFalse);
+    });
+
+    testWidgets('切回内嵌轨会取消在途片源字幕，迟到的内容不覆盖用户选择', (tester) async {
+      final response = Completer<Uint8List>();
+      var cancelled = false;
+      final (engine, _, subtitles) = await _mount(
+        tester,
+        sidecar: (stop, {required automatic}) async {
+          unawaited(stop.then((_) => cancelled = true));
+          return response.future;
+        },
+      );
+      final pending = subtitles.loadSidecar(automatic: true);
+      await subtitles.selectEmbedded('1');
+      expect(cancelled, isTrue);
+      response.complete(utf8.encode(_srt));
+      await pending;
+      expect(subtitles.hasExternalTrack, isFalse);
+      expect(engine.selections, ['1']);
+    });
+
     testWidgets('暂停前后拖动按左闭右开显示 SRT，空档释放弹幕底部', (tester) async {
       final (_, clock, subtitles) = await _mount(tester);
       await subtitles.loadText(_srt);

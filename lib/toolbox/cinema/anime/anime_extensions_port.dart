@@ -31,6 +31,7 @@ class AnimeExtensionItem {
     required this.id,
     required this.name,
     required this.enabled,
+    this.pinned = false,
     this.revoked = false,
     this.compatible = true,
     this.canProbe = false,
@@ -44,7 +45,7 @@ class AnimeExtensionItem {
 
   final String id, name;
   final String? repoId;
-  final bool enabled, revoked, compatible, canProbe, canRollback;
+  final bool enabled, revoked, compatible, canProbe, canRollback, pinned;
   final AnimeKazumiRule? rule;
   final AnimeExtensionVersion? current, pending;
   final Uint8List? icon;
@@ -103,7 +104,15 @@ final class AnimeSourceChanged implements Exception {
 /// 写入端必须在仓库互斥区内用 expected.verify 重查，再变更全部目标。目录下载后
 /// 还要重查工作区代次和 offer，拒绝清除前或已经换版的旧请求。
 abstract interface class AnimeExtensionsPort {
+  /// 按置顶、用户指定顺序与稳定来源 ID 排序。
   Future<List<AnimeExtensionItem>> installedSources();
+  Future<void> setSourceOrder(List<String> ids);
+  Future<void> pinSource(String id, [bool pinned = true]);
+  Future<void> removePluginRepo(String repoId, {AnimePluginRepo? expected});
+  Future<Map<String, AnimeRepoRefreshStatus>> refreshAllRepos({
+    bool Function()? isCurrent,
+    Iterable<AnimePluginRepo>? expected,
+  });
   Future<void> setEnabledAll(Iterable<String> ids, bool enabled, {required AnimeSourceExpectation expected});
   Future<void> uninstall(String id, {required AnimeSourceExpectation expected});
   Future<void> rollback(String id, {required AnimeSourceExpectation expected});

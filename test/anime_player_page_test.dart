@@ -266,6 +266,7 @@ void _handoverTests() {
     await tester.pump();
     expect(second.currentUri, endsWith('b/ep1'));
     expect(first.disposed, isFalse);
+    expect(flow.confirmed, ['a']);
     second.fail();
     await tester.pumpAndSettle();
     expect(second.disposed, isTrue);
@@ -273,6 +274,8 @@ void _handoverTests() {
     expect(flow.released, ['b/ep1']);
     second.restore.complete();
     await tester.pump();
+    expect(flow.confirmed, ['a']);
+    expect(flow.playback, [('a', true), ('b', false)]);
     await flow.close(tester);
   });
 
