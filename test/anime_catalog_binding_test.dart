@@ -8,11 +8,16 @@ import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/app_anime_binding.dart';
+import 'package:superxd/app_background_sync.dart' show HeadlessClaim;
+import 'package:superxd/domain/anime_maintenance_models.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/course_occurrence.dart';
 import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/gateway/anime/anime_background_runner.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
+import 'package:superxd/local/anime_maintenance_store.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 import 'package:superxd/toolbox/toolbox_image.dart';
@@ -38,6 +43,7 @@ const _subject = {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late AnimeCatalogBinding catalog;
+  late Directory support;
   late _Policy policy;
   late List<http.Request> requests;
   late Object Function(Uri uri) reply;
@@ -48,12 +54,12 @@ void main() {
   });
 
   setUp(() async {
-    final root = await Directory.systemTemp.createTemp('anime-catalog-');
-    addTearDown(() => root.delete(recursive: true));
+    support = await Directory.systemTemp.createTemp('anime-catalog-');
+    addTearDown(() => support.delete(recursive: true));
     requests = [];
     policy = _Policy();
     final workspace = await openAnimeGatewayWorkspace(
-      root,
+      support,
       network: policy,
       createClient: () => MockClient((request) async {
         requests.add(request);
@@ -62,6 +68,30 @@ void main() {
     );
     addTearDown(workspace.close);
     catalog = AnimeCatalogBinding(workspace);
+  });
+
+  test('前缀镜像由工作区规范化，自动分集对齐撤权后不再切换地址', () async {
+    final workspace = catalog.workspace;
+    const base = 'https://proxy.example/bgm';
+    expect(AnimeDefaultsBinding(workspace).normalizeBangumiMirror('$base/'), base);
+    await workspace.updateSettings((s) => s.copyWith(
+      bangumiHostMode: AnimeBangumiHostMode.apiFirst,
+      bangumiMirror: '$base/',
+    ));
+    expect(workspace.currentSettings.bangumiMirror, base);
+    reply = (uri) {
+      policy.denied.add(NetworkService.animeAuto);
+      throw http.ClientException('断开', uri);
+    };
+    await expectLater(
+      catalog.catalogEpisodes(42, userInitiated: false),
+      throwsA(isA<AnimeGatewayException>().having((e) => e.code, '联网', AnimeGatewayError.denied)),
+    );
+    expect(requests.single.url.path, '/bgm/v0/episodes');
+    reply = (_) => [_subject];
+    final page = await catalog.searchSubjects('星');
+    expect(page.items.single.subjectId, 'bgm:42');
+    expect(requests.last.url.path, '/bgm/v0/search/subjects');
   });
 
   test('推荐榜单由上游按排名分页，标签仍按字面值发送', () async {
@@ -378,4 +408,54 @@ void main() {
       throwsA(isA<AnimeGatewayException>().having((e) => e.code, '响应', AnimeGatewayError.invalidResponse)),
     );
   });
+
+  for (final mode in AnimeBangumiHostMode.values) {
+    test('后台追番遵循 ${mode.name} 和镜像前缀，切回仅官方后停止回退', () async {
+      final now = DateTime.utc(2026, 12, 24, 4);
+      final workspace = catalog.workspace;
+      await workspace.updateSettings((s) => s.copyWith(
+        bangumiHostMode: mode, bangumiMirror: 'https://proxy.example/bgm/',
+      ));
+      await workspace.saveFollow(AnimeFollowRecord(
+        subjectId: 'bgm:42', updatedAt: now, status: AnimeFollowStatus.watching,
+      ));
+      final store = AnimeMaintenanceStore(support);
+      await store.save(const AnimeMaintenancePreferences(enabled: true));
+      final claim = HeadlessClaim();
+      addTearDown(claim.close);
+      addTearDown(claim.release);
+      final runner = AnimeBackgroundRunner(
+        support: support,
+        network: policy,
+        now: () => now,
+        enabled: () => true,
+        timetable: () async => const CampusTimetable([]),
+        onWifi: () async => true,
+        notify: (_, {keepGoing}) async => fail('首轮只记录已播水位'),
+        client: MockClient((request) async {
+          requests.add(request);
+          if (mode == AnimeBangumiHostMode.auto && requests.length == 1) {
+            await workspace.updateSettings((s) => s.copyWith(bangumiHostMode: AnimeBangumiHostMode.official));
+          }
+          return switch (request.url.path) {
+            '/bgm/v0/episodes' => http.Response('{"data":[{"id":1,"type":0,"airdate":"2026-12-24"}]}', 200),
+            '/bgm/calendar' => http.Response('[{"weekday":{"id":4},"items":[{"id":42,"air_time":"01:00"}]}]', 200),
+            _ => http.Response('', 503),
+          };
+        }),
+      );
+      await runner.runIfDue(
+        deadline: now.add(const Duration(seconds: 30)), keepGoing: () => true, ownership: claim,
+      );
+      final endpoints = requests.map((r) => '${r.url.origin}${r.url.path}');
+      if (mode == AnimeBangumiHostMode.apiFirst) {
+        expect(endpoints, ['https://proxy.example/bgm/v0/episodes', 'https://proxy.example/bgm/calendar']);
+        expect((await store.snapshot()).aired['bgm:42'], greaterThan(0));
+      } else {
+        expect(endpoints, ['https://api.bgm.tv/v0/episodes']);
+      }
+      expect(requests.first.url.queryParameters['subject_id'], '42');
+      expect(requests.every((r) => !r.headers.containsKey('authorization')), isTrue);
+    });
+  }
 }

@@ -480,6 +480,79 @@ void _ruleTests() {
       );
     });
 
+    test('XPath 验证回退逐个检查图片、输入框与按钮，指定表达式优先', () {
+      AnimeRuleSearchResult detect(String body, {String value = ''}) =>
+          parseSearchResponse(
+            _rule({
+              'antiCrawlerConfig': {
+                'enabled': true,
+                'captchaImage': '//img[@id="code"]',
+                'captchaInput': '//input[@name="code"]',
+                'captchaButton': '//button[@id="submit"]',
+                'captchaDetectValue': value,
+              },
+            }),
+            body,
+            Uri.parse(_base),
+          );
+      expect(detect('<img id="code">').captchaDetected, isTrue);
+      expect(detect('<input name="code">').captchaDetected, isTrue);
+      expect(detect('<button id="submit"></button>').captchaDetected, isTrue);
+      expect(
+        detect('<input name="code">', value: '//main').captchaDetected,
+        isFalse,
+      );
+    });
+
+    test('XPath 与 API 搜索都按大小写无关的文本识别自定义验证页', () {
+      for (final api in [false, true]) {
+        final rule = _rule({
+          if (api) ..._apiSearch,
+          'antiCrawlerConfig': {
+            'enabled': true,
+            'captchaDetectType': 2,
+            'captchaDetectValue': 'Check_PATH',
+          },
+        });
+        final result = parseSearchResponse(
+          rule,
+          '<div id="CHECK_path">校验</div>',
+          Uri.parse(_base),
+        );
+        expect(result.captchaDetected, isTrue);
+        expect(result.items, isEmpty);
+        expect(result.trace.last.step, 'captcha');
+      }
+    });
+
+    test('API 收到 HTML 验证页交给手动验证，普通响应照常解析或报格式错误', () {
+      final rule = _rule(_apiSearch);
+      AnimeRuleSearchResult parse(String body) =>
+          parseSearchResponse(rule, body, Uri.parse(_base));
+      for (final page in [
+        '  <title>搜索验证 - 合成站</title>',
+        '<form>搜索验证</form>',
+        '<input placeholder="请输入验证码">',
+        '<p>输入验证码</p>',
+        '<TITLE>Just a moment...</TITLE>',
+      ]) {
+        expect(parse(page).captchaDetected, isTrue, reason: page);
+      }
+      expect(
+        parse('{"data":[{"name":"搜索验证","url":"/detail"}]}').items.single.name,
+        '搜索验证',
+      );
+      expect(() => parse('<div>系统维护</div>'), throwsFormatException);
+      expect(
+        parseSearchResponse(
+          _rule(),
+          '<article><a href="/detail">验证码的秘密</a></article>',
+          Uri.parse(_base),
+        ).items.single.name,
+        '验证码的秘密',
+      );
+    });
+
     test('验证码检测支持常用分组和量词，错误和超长表达式仅告警', () {
       AnimeRuleSearchResult detect(String expression) => parseSearchResponse(
         _rule({
@@ -494,11 +567,48 @@ void _ruleTests() {
       );
       expect(detect(r'(captcha|verify)_\d{4}').captchaDetected, isTrue);
       expect(detect(r'请\s*(?:手动)?验证').captchaDetected, isTrue);
+      expect(detect(r'(?:verify_)+(\d){4}').captchaDetected, isTrue);
+      expect(detect(r'(captcha|verify)+_\d+').captchaDetected, isTrue);
+      expect(detect(r'(verify|valid)+_2026').captchaDetected, isTrue);
+      expect(detect(r'(手动){1,3}验证').captchaDetected, isTrue);
+      expect(detect(r'id\s*=\s*"verify_').captchaDetected, isTrue);
       expect(detect(r'code\d+').captchaDetected, isFalse);
-      for (final pattern in ['(', 'x' * 513, r'(a+)+$']) {
+      for (final pattern in [
+        '(',
+        'x' * 513,
+        r'(a+)+$',
+        r'(?:(?:a*)b){2,}',
+        r'(a|aa)+$',
+        r'(a)\1',
+        r'(a?){100000}',
+        r'a+a+b',
+        r'a*a*b',
+        r'a*[a]*b',
+        r'(a|ab)*',
+        r'a*(a*)b',
+        r'a*?a*b',
+        r'a*aa*b',
+      ]) {
         final result = detect(pattern);
-        expect(result.captchaDetected, isFalse);
-        expect(result.trace.any((trace) => trace.step == 'warning'), isTrue);
+        expect(result.captchaDetected, isFalse, reason: pattern);
+        expect(
+          result.trace.any((trace) => trace.step == 'warning'),
+          isTrue,
+          reason: pattern,
+        );
+      }
+    });
+
+    test('验证页检测仍受 HTML 大小上限约束', () {
+      for (final api in [false, true]) {
+        expect(
+          () => parseSearchResponse(
+            _rule({if (api) ..._apiSearch}),
+            "  <p>搜索验证</p>${'a' * AnimeXPath.maxHtmlBytes}",
+            Uri.parse(_base),
+          ),
+          throwsA(isA<AnimeXPathBudgetException>()),
+        );
       }
     });
 
@@ -683,6 +793,44 @@ void _ruleTests() {
   });
 
   group('结果规范化和结构化提示', () {
+    test('HTML 优先保留站点线路名和标题，未命名时按实际序号补名', () {
+      final result = parseChaptersResponse(
+        _rule(),
+        '<section data-name="  高清 线路  "><a href="/a">第 1 集</a></section>'
+        '<section title="备用"><a href="/b">第 1 集</a></section>'
+        '<section><h3>双语</h3><a href="/c">第 1 集</a></section>'
+        '<section aria-label="  "><a href="/d">第 1 集</a></section>'
+        '<section><span class="title">双声道</span><a href="/e">1</a></section>'
+        '<section data-road="线路六"><a href="/f">1</a></section>',
+        Uri.parse(_base),
+      );
+      expect(result.roads.map((road) => road.name), [
+        '高清 线路',
+        '备用',
+        '双语',
+        '播放线路 4',
+        '双声道',
+        '线路六',
+      ]);
+    });
+
+    test('HTML 与 API 分集标题只压缩空白，编号和类型照常识别', () {
+      for (final api in [false, true]) {
+        const title = '   EP\n  01\t Special  ';
+        final result = parseChaptersResponse(
+          _rule({if (api) ..._apiChapter}),
+          api
+              ? '{"data":{"roads":[{"episodes":[{"name":${jsonEncode(title)},"url":"/p"}]}]}}'
+              : '<section><a href="/p">$title</a></section>',
+          Uri.parse(_base),
+        );
+        final episode = result.roads.single.episodes.single;
+        expect(episode.name, 'EP 01 Special');
+        expect(episode.number, 1);
+        expect(episode.kind, AnimeEpisodeKind.regular);
+      }
+    });
+
     test('模板确实使用原始入口时，缺失字段不得生成伪播放页', () {
       final rule = _rule({
         'chapterMode': 'api',

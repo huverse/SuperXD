@@ -1,10 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/gateway/anime/anime_bangumi_client.dart'
+    show AnimeBangumiClient;
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 
 import 'anime_gateway_bangumi.dart' show registerBangumiTests;
@@ -15,8 +19,34 @@ import 'anime_gateway_trace.dart' show registerTraceTests;
 Matcher _error(AnimeGatewayError code) =>
     isA<AnimeGatewayException>().having((e) => e.code, 'code', code);
 
+// 单站协议样本按请求顺序回放。其他站点模拟断网，不能消费原站下一轮的响应。
+// 多站成功、全部断网、备用站坏 JSON 与错番由 anime_catalog_gateway_test.dart 独立回放。
+final class _SingleOriginReplay extends http.BaseClient {
+  _SingleOriginReplay(this.originClient);
+  final http.Client originClient;
+  String? _origin;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    _origin ??= request.url.origin;
+    if (request.url.origin != _origin) {
+      throw http.ClientException('备用站断开', request.url);
+    }
+    return originClient.send(request);
+  }
+
+  @override
+  void close() => originClient.close();
+}
+
 void main() {
-  registerBangumiTests();
+  group('Bangumi 单站协议回放', () {
+    setUp(() {
+      AnimeBangumiClient.wrapReplayClient = _SingleOriginReplay.new;
+      addTearDown(() => AnimeBangumiClient.wrapReplayClient = null);
+    });
+    registerBangumiTests();
+  });
   registerTraceTests();
   registerDanDanTests();
   registerMediaTests();
@@ -61,6 +91,50 @@ void main() {
         animePublicHttps(Uri.parse('https://[2606:4700:4700::1111]')),
         isTrue,
       );
+    });
+
+    test('连接对端不是公网属于网络故障，不能误报用户关闭动漫联网', () async {
+      final gateway = AnimeGatewayHttp(
+        'Test',
+        client: MockClient((request) async {
+          throw CampusHttpPrivateAddress(request.url.host);
+        }),
+      );
+      addTearDown(gateway.close);
+      await expectLater(
+        gateway.send('GET', url, action: 'detail'),
+        throwsA(_error(AnimeGatewayError.network)),
+      );
+    });
+
+    test('429 搜索验证同时保留验证标记和等待时间，普通限流不触发验证', () async {
+      var challenge = true;
+      final gateway = AnimeGatewayHttp(
+        'Test',
+        client: MockClient(
+          (_) async => http.Response.bytes(
+            utf8.encode(challenge ? '<title>搜索验证</title>' : '请求过多'),
+            429,
+            headers: {'Retry-After': '17'},
+          ),
+        ),
+      );
+      addTearDown(gateway.close);
+      for (challenge in [true, false]) {
+        await expectLater(
+          gateway.send('GET', url, action: 'search'),
+          throwsA(
+            isA<AnimeGatewayException>()
+                .having((e) => e.code, '分类', AnimeGatewayError.rateLimited)
+                .having((e) => e.requiresVerification, '验证页', challenge)
+                .having(
+                  (e) => e.retryAfter,
+                  '等待时间',
+                  const Duration(seconds: 17),
+                ),
+          ),
+        );
+      }
     });
 
     test('策略拒绝不建请求，异常不会把调用方错误文本带出', () async {

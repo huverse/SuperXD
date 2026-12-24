@@ -341,6 +341,9 @@ class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
     _card('取流设置', CampusIcons.route, [
       KeyedSubtree(key: _webFlag, child: _flag('useWebview', '网页解析', CampusIcons.web)),
       if (_draft.value('useWebview') == true) _flag('useLegacyParser', '旧版解析', CampusIcons.restore),
+      _flag('useNativePlayer', '使用原生播放器', CampusIcons.video),
+      _flag('muliSources', '多线路', CampusIcons.episodes),
+      _flag('adBlocker', '广告拦截', CampusIcons.filter),
       _field('userAgent', 'User-Agent'),
       _field('referer', 'Referer'),
     ]),
@@ -356,7 +359,7 @@ class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
         _field('antiCrawlerConfig.captchaDetectValue', '检测内容'),
         const SizedBox(height: CampusGap.large),
         const Text('验证码类型'),
-        _options('antiCrawlerConfig.captchaType', const {1: '1', 2: '2', 3: '3'}),
+        _options('antiCrawlerConfig.captchaType', const {1: '图形验证码', 2: '点击验证', 3: '交互验证'}),
         _field('antiCrawlerConfig.captchaImage', '验证码图片'),
         _field('antiCrawlerConfig.captchaInput', '输入框'),
         _field('antiCrawlerConfig.captchaButton', '确认按钮'),

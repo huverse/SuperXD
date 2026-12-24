@@ -247,6 +247,38 @@ void editorTests() {
     }
   }
 
+  for (final option in ['广告拦截', '使用原生播放器', '多线路']) {
+    testWidgets('播放栏可独立修改「$option」，切栏后保存', (tester) async {
+      final page = _Editor(tester);
+      await page.open(width: 320, scale: 2);
+      await page.tap('播放');
+      await page.tap(option);
+      await page.tap('选集');
+      await page.save();
+      final saved = page.saves.single;
+      expect(saved.adBlocker, option == '广告拦截');
+      expect(saved.useNativePlayer, option != '使用原生播放器');
+      expect(saved.muliSources, option != '多线路');
+      expect(saved.useWebview, _rule.useWebview);
+    });
+  }
+
+  for (final (index, label) in ['图形验证码', '点击验证', '交互验证'].indexed) {
+    testWidgets('窄屏大字号用中文选择「$label」，保存仍用规则编号', (tester) async {
+      final page = _Editor(tester);
+      await page.open(width: 320, scale: 2);
+      await page.tap('高级');
+      await page.tap('检测验证码');
+      if (index == 0) await page.tap('交互验证');
+      await page.tap(label);
+      await page.save();
+      final config = page.saves.single.antiCrawlerConfig;
+      expect(config.enabled, isTrue);
+      expect(config.captchaType, index + 1);
+      expect(config.captchaDetectType, 1);
+    });
+  }
+
   testWidgets('分隔格式修改三种分隔符，切回嵌套再切换时保留草稿', (tester) async {
     final page = _Editor(tester);
     await page.open();

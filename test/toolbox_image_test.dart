@@ -2,12 +2,13 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/painting.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:image/image.dart' as img;
 
+import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 import 'package:superxd/toolbox/toolbox_image.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 
@@ -32,6 +33,171 @@ void main() {
   }
 
   setUp(() => PaintingBinding.instance.imageCache.clear());
+
+  testWidgets('海报、头图和角色图只给 Bangumi 公网图片附加图床，且不转发原查询串', (tester) async {
+    late BuildContext context;
+    await tester.pumpWidget(MediaQuery(
+      data: const MediaQueryData(devicePixelRatio: 2),
+      child: Builder(builder: (value) {
+        context = value;
+        return const SizedBox();
+      }),
+    ));
+    const origin = 'https://lain.bgm.tv';
+    const cover = AnimePosterImage(url: '$origin/pic/m/1.jpg?tag=x#y', fallbackUrl: '$origin/pic/l/1.jpg');
+    final poster = cover.provider(context, 32, 48);
+    expect(poster.fallbackUrls, [
+      'https://wsrv.nl/?url=lain.bgm.tv/pic/m/1.jpg',
+      'https://images.weserv.nl/?url=lain.bgm.tv/pic/m/1.jpg',
+      'https://wsrv.nl/?url=lain.bgm.tv/pic/l/1.jpg',
+      'https://images.weserv.nl/?url=lain.bgm.tv/pic/l/1.jpg',
+    ]);
+    expect((poster.publicOnly, poster.allowHttp, poster.canRequest!()), (true, false, false));
+    expect((poster.targetWidth, poster.targetHeight), (64, 96));
+    expect(poster.routes, isNotNull);
+    ToolboxRemoteImage image(String url) => animePosterProvider(context, url: url, width: 40, height: 60);
+    final character = image('$origin/pic/crt/a.jpg');
+    expect(character.fallbackUrls, hasLength(2));
+    expect(character.routes, same(poster.routes));
+    for (final other in [
+      'http://lain.bgm.tv/pic/x', 'https://cdn.example.test/pic/x', '$origin.example.test/pic/x',
+      '$origin:9443/pic/x', 'https://user@lain.bgm.tv/pic/x',
+    ]) {
+      expect(image(other).fallbackUrls, isEmpty);
+      expect(image(other).routes, isNull);
+    }
+  });
+
+  test('多备选沿用单备选、去重、逐跳检查与解码，内存缓存按候选内容及顺序隔离', () async {
+    const base = 'https://poster.example.test';
+    final paths = <String>[];
+    ToolboxRemoteImage image(List<String> candidates) => ToolboxRemoteImage(
+      '$base/primary', module: 'Anime', side: 44, publicOnly: true,
+      fallbackUrl: '$base/secondary', fallbackUrls: candidates,
+      client: () => MockClient((request) async {
+        paths.add(request.url.path);
+        return switch (request.url.path) {
+          '/primary' => http.Response('', 404),
+          '/secondary' => http.Response('not an image', 200),
+          '/redirect' => http.Response('', 302, headers: {'location': 'https://127.0.0.1/bad'}, isRedirect: true),
+          _ => http.Response.bytes(wide, 200),
+        };
+      }),
+    );
+    const candidates = ['', '$base/primary', '$base/secondary', '$base/redirect', '$base/ok', '$base/extra'];
+    final provider = image(candidates);
+    expect(provider, image([...candidates]));
+    expect(provider.hashCode, image([...candidates]).hashCode);
+    expect(provider, isNot(image(candidates.reversed.toList())));
+    (await load(provider) as ImageInfo).dispose();
+    (await load(image([...candidates])) as ImageInfo).dispose();
+    expect(paths, ['/primary', '/secondary', '/redirect', '/ok']);
+  });
+
+  test('24 张图片排队时共享最近的图床，连续传输失败才切换，另一个会话从头探测', () async {
+    const hosts = ['lain.bgm.tv', 'wsrv.nl', 'images.weserv.nl'];
+    final routes = ToolboxImageRoutes(hosts);
+    final full = Completer<void>();
+    final release = Completer<void>();
+    final calls = <String>[];
+    var failPrimary = false, failSecond = false;
+    Future<void> poster(int id, ToolboxImageRoutes session) async {
+      final result = await load(ToolboxRemoteImage(
+        'https://${hosts.first}/$id', module: 'Anime', side: 44, publicOnly: true, routes: session,
+        fallbackUrls: [for (final host in hosts.skip(1)) 'https://$host/$id'],
+        client: () => MockClient((request) async {
+          final host = request.url.host;
+          calls.add(host);
+          if (host == hosts[0]) {
+            if (!failPrimary) return http.Response('', 404);
+            if (calls.length == ToolboxRemoteImage.concurrency) full.complete();
+            await release.future;
+            throw const SocketException('unreachable');
+          }
+          if (host == hosts[1] && failSecond) throw TimeoutException('timeout');
+          return http.Response.bytes(wide, 200);
+        }),
+      ));
+      (result as ImageInfo).dispose();
+    }
+    for (var i = 0; i < 3; i++) {
+      await poster(i, routes);
+      expect(calls, hosts.take(2));
+      calls.clear();
+    }
+    failPrimary = true;
+    final wall = Future.wait([for (var i = 0; i < 24; i++) poster(i + 10, routes)]);
+    await full.future.timeout(const Duration(seconds: 3));
+    release.complete();
+    await wall;
+    expect(calls.where((host) => host == hosts.first).length, lessThanOrEqualTo(ToolboxRemoteImage.concurrency + 1));
+    expect(calls.where((host) => host == hosts[1]), hasLength(24));
+    calls.clear();
+    await poster(100, routes);
+    expect(calls, [hosts[1]]);
+    failSecond = true;
+    for (var i = 0; i < 2; i++) {
+      calls.clear();
+      await poster(101 + i, routes);
+      expect(calls, hosts.skip(1));
+    }
+    calls.clear();
+    await poster(103, routes);
+    expect(calls, [hosts[2]]);
+    calls.clear();
+    await poster(104, ToolboxImageRoutes(hosts));
+    expect(calls, hosts);
+  });
+
+  test('多备选第一张失败后撤权不再取图，图床交付前撤权也丢弃结果', () async {
+    for (final revokeAt in [1, 2]) {
+      var requests = 0;
+      final result = await load(ToolboxRemoteImage(
+        'https://poster.example.test/primary', module: 'Anime', side: 44, publicOnly: true,
+        fallbackUrls: const ['https://one.example.test/a', 'https://two.example.test/b'],
+        canRequest: () => requests < revokeAt,
+        client: () => MockClient((request) async {
+          if (++requests == 1) return http.Response('', 404);
+          return http.Response.bytes(wide, 200);
+        }),
+      ));
+      expect(result, isA<FormatException>());
+      expect(requests, revokeAt);
+    }
+  });
+
+  testWidgets('连续两次原站和第一图床无响应，后续图片直接请求第二图床', (tester) async {
+    const hosts = ['lain.bgm.tv', 'wsrv.nl', 'images.weserv.nl'];
+    final routes = ToolboxImageRoutes(hosts);
+    final calls = <String>[];
+    Future<Object> poster(int id) => load(ToolboxRemoteImage(
+      'https://${hosts.first}/$id', module: 'Anime', side: 44, publicOnly: true, routes: routes,
+      fallbackUrl: 'https://${hosts.first}/large/$id',
+      fallbackUrls: [for (final host in hosts.skip(1)) 'https://$host/$id'],
+      client: () => MockClient((request) async {
+        calls.add(request.url.host);
+        if (request.url.host != hosts.last) return Completer<http.Response>().future;
+        return http.Response('', 404);
+      }),
+    ));
+    for (var i = 0; i < 2; i++) {
+      final result = poster(i);
+      await tester.pump();
+      expect(calls, hosts.take(1));
+      await tester.pump(const Duration(seconds: 3));
+      expect(calls, hosts.take(2));
+      await tester.pump(const Duration(seconds: 3));
+      expect(calls, hosts);
+      expect(await result, isA<FormatException>());
+      calls.clear();
+    }
+    final result = poster(2);
+    await tester.pump();
+    final first = calls.first;
+    await tester.pump(const Duration(seconds: 30));
+    await result;
+    expect(first, hosts.last);
+  });
 
   test('动漫封面同尺寸失败后换备选，命中后复用，撤权后不再补发', () async {
     for (final revoke in [false, true]) {
@@ -90,6 +256,28 @@ void main() {
       ));
       (image as ImageInfo).dispose();
     }
+
+    test('跨会话按实际成功的备选地址读盘，撤权后不能交付', () async {
+      var allowed = true, calls = 0;
+      ToolboxRemoteImage poster() => ToolboxRemoteImage(
+        'https://poster.example.test/broken', module: 'Anime', side: 44, publicOnly: true,
+        fallbackUrls: const ['https://cdn.example.test/cover'],
+        canRequest: () => allowed,
+        client: () => MockClient((request) async {
+          calls++;
+          if (request.url.path == '/broken') return http.Response('', 404);
+          return http.Response.bytes(wide, 200);
+        }),
+      );
+      (await load(poster()) as ImageInfo).dispose();
+      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), wide.length);
+      PaintingBinding.instance.imageCache.clear();
+      (await load(poster()) as ImageInfo).dispose();
+      PaintingBinding.instance.imageCache.clear();
+      allowed = false;
+      expect(await load(poster()), isA<FormatException>());
+      expect(calls, 2);
+    });
 
     test('首次检查未超量，后续写入超过 128 MiB 仍回收到低水位', () async {
       final dir = await Directory('${root.path}/Anime').create();
