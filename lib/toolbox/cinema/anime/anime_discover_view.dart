@@ -71,6 +71,7 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView>
   final _pages = PageController();
   final _scroll = {for (final feed in _Feed.values) feed: ScrollController()};
   _Feed _selected = _Feed.trending;
+  int? _animatingTo;
 
   @override
   void dispose() {
@@ -90,12 +91,19 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView>
 
   void _select(_Feed feed) {
     if (feed == _selected) return;
-    // 跨分栏直达，避免触发途经分栏的请求。
-    if (!CampusMotion.allowed(context) || (feed.index - _selected.index).abs() > 1) {
+    if (!CampusMotion.allowed(context)) {
+      _animatingTo = null;
       _pages.jumpToPage(feed.index);
     } else {
+      final delta = feed.index - _selected.index;
+      _animatingTo = feed.index;
+      if (delta.abs() > 2) _pages.jumpToPage(feed.index - delta.sign);
       unawaited(
-        _pages.animateToPage(feed.index, duration: const Duration(milliseconds: 320), curve: campusSpringCurve),
+        _pages
+            .animateToPage(feed.index, duration: const Duration(milliseconds: 300), curve: campusSpringCurve)
+            .whenComplete(() {
+              if (mounted && _animatingTo == feed.index) _animatingTo = null;
+            }),
       );
     }
   }
@@ -187,7 +195,10 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView>
                   child: PageView.builder(
                     controller: _pages,
                     itemCount: browse == null ? 1 : _Feed.values.length,
-                    onPageChanged: (index) => setState(() => _selected = _Feed.values[index]),
+                    onPageChanged: (index) {
+                      if (_animatingTo != null && index != _animatingTo) return;
+                      setState(() => _selected = _Feed.values[index]);
+                    },
                     itemBuilder: (_, index) {
                       final feed = _Feed.values[index];
                       final active = widget.active && _selected == feed;

@@ -35,6 +35,8 @@ abstract final class AnimeWidth {
 }
 
 /// 内容列只负责限宽。横向留白由各自的 sliver 或横滚条提供。
+/// 使用顶部居中且 heightFactor: 1，在松高度弹层（如 CampusSheetPanel）中紧贴顶部不产生大段留白，
+/// 在紧高度容器（Scaffold/Expanded）中照常铺满可用高度。
 class AnimeContent extends StatelessWidget {
   const AnimeContent({super.key, required this.width, required this.child});
 
@@ -42,7 +44,9 @@ class AnimeContent extends StatelessWidget {
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => Center(
+  Widget build(BuildContext context) => Align(
+    alignment: Alignment.topCenter,
+    heightFactor: 1,
     child: ConstrainedBox(
       constraints: BoxConstraints(maxWidth: width),
       child: child,

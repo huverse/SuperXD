@@ -61,6 +61,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   );
   AnimeService get service => widget.service;
   late int _index = _states.indexOf(widget.target?.value);
+  int? _animatingTo;
   late final _pages = PageController(initialPage: _index);
   final _scrolls = List.generate(_states.length, (_) => ScrollController());
   final _searchScroll = ScrollController();
@@ -189,10 +190,20 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
     if (_selecting || !_pages.hasClients) return;
     final next = _states.indexOf(value);
     if (next == _index) return;
-    if (!CampusMotion.allowed(context) || (next - _index).abs() > 1) {
+    if (!CampusMotion.allowed(context)) {
+      _animatingTo = null;
       _pages.jumpToPage(next);
     } else {
-      unawaited(_pages.animateToPage(next, duration: const Duration(milliseconds: 320), curve: Curves.easeOutCubic));
+      final delta = next - _index;
+      _animatingTo = next;
+      if (delta.abs() > 2) _pages.jumpToPage(next - delta.sign);
+      unawaited(
+        _pages
+            .animateToPage(next, duration: const Duration(milliseconds: 280), curve: Curves.easeOutCubic)
+            .whenComplete(() {
+              if (mounted && _animatingTo == next) _animatingTo = null;
+            }),
+      );
     }
   }
 
@@ -972,6 +983,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
                       itemCount: _states.length,
                       physics: _selecting ? const NeverScrollableScrollPhysics() : null,
                       onPageChanged: (index) {
+                        if (_animatingTo != null && index != _animatingTo) return;
                         setState(() => _index = index);
                         _readPage(index);
                       },

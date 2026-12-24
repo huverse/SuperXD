@@ -1124,8 +1124,15 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     } else if (_pages.hasClients) {
       final index = _tabs.indexOf(tab);
       if (index < 0) return;
-      if (CampusMotion.allowed(context) && (index - _tab.index).abs() == 1) {
-        unawaited(_pages.animateToPage(index, duration: const Duration(milliseconds: 200), curve: Curves.easeOut));
+      if (CampusMotion.allowed(context)) {
+        final delta = (index - _tab.index).abs();
+        unawaited(
+          _pages.animateToPage(
+            index,
+            duration: Duration(milliseconds: delta > 1 ? 260 : 200),
+            curve: Curves.easeOutCubic,
+          ),
+        );
       } else {
         _pages.jumpToPage(index);
       }

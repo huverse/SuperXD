@@ -58,6 +58,7 @@ typedef _Update = ({String repoId, AnimeExtensionOffer offer});
 
 class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
   late AnimeExtensionsTab _tab = widget.initialTab;
+  int? _animatingTo;
   AnimeKazumiRule? _incomingRule;
   late final PageController _pages;
   final _search = TextEditingController();
@@ -155,14 +156,28 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
 
   void _goTo(AnimeExtensionsTab tab) {
     if (_busy || tab == _tab || _sorting || _selecting) return;
-    if (MediaQuery.disableAnimationsOf(context) || (tab.index - _tab.index).abs() > 1) {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _animatingTo = null;
       _pages.jumpToPage(tab.index);
     } else {
-      _pages.animateToPage(tab.index, duration: const Duration(milliseconds: 200), curve: Curves.easeOutCubic);
+      final delta = (tab.index - _tab.index).abs();
+      _animatingTo = tab.index;
+      unawaited(
+        _pages
+            .animateToPage(
+              tab.index,
+              duration: Duration(milliseconds: delta > 1 ? 260 : 200),
+              curve: Curves.easeOutCubic,
+            )
+            .whenComplete(() {
+              if (mounted && _animatingTo == tab.index) _animatingTo = null;
+            }),
+      );
     }
   }
 
   void _selectTab(AnimeExtensionsTab tab) {
+    if (_animatingTo != null && tab.index != _animatingTo) return;
     if (tab == _tab) return;
     FocusScope.of(context).unfocus();
     _search.clear();

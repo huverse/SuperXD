@@ -87,9 +87,14 @@ class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
 
   void _select(_Section next) {
     if (_section == next) return;
-    if (CampusMotion.allowed(context) && (next.index - _section.index).abs() == 1) {
+    if (CampusMotion.allowed(context)) {
+      final delta = (next.index - _section.index).abs();
       unawaited(
-        _pages.animateToPage(next.index, duration: const Duration(milliseconds: 200), curve: Curves.easeOutCubic),
+        _pages.animateToPage(
+          next.index,
+          duration: Duration(milliseconds: delta > 1 ? 260 : 200),
+          curve: Curves.easeOutCubic,
+        ),
       );
     } else {
       _pages.jumpToPage(next.index);

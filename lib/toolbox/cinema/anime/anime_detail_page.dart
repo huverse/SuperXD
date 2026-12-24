@@ -83,6 +83,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
   final _heroExtent = ValueNotifier<double>(0);
   late final _pages = PageController(initialPage: widget.initialTab.index);
   late AnimeDetailTab _tab = widget.initialTab;
+  int? _animatingTo;
   double _titleBottom = double.infinity;
   late AnimeSubject _subject = widget.subject;
   bool _loading = false, _failed = false, _expanded = false, _sharing = false;
@@ -302,11 +303,23 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
 
   void _select(AnimeDetailTab tab) {
     if (tab == _tab || !_pages.hasClients) return;
-    if (MediaQuery.disableAnimationsOf(context) || (tab.index - _tab.index).abs() > 1) {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _animatingTo = null;
       _pages.jumpToPage(tab.index);
     } else {
+      final delta = tab.index - _tab.index;
+      _animatingTo = tab.index;
+      if (delta.abs() > 2) _pages.jumpToPage(tab.index - delta.sign);
       unawaited(
-        _pages.animateToPage(tab.index, duration: const Duration(milliseconds: 200), curve: Curves.easeOutCubic),
+        _pages
+            .animateToPage(
+              tab.index,
+              duration: Duration(milliseconds: delta.abs() > 1 ? 260 : 200),
+              curve: Curves.easeOutCubic,
+            )
+            .whenComplete(() {
+              if (mounted && _animatingTo == tab.index) _animatingTo = null;
+            }),
       );
     }
   }
@@ -474,6 +487,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
                           onOpen: (subject) => openCollectionSubject(context, _service, subject),
                           controller: _pages,
                           initialTab: widget.initialTab,
+                          animatingTo: () => _animatingTo,
                           onPageChanged: (index) => setState(() => _tab = AnimeDetailTab.values[index]),
                         ),
                       ),

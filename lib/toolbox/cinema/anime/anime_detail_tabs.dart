@@ -39,6 +39,7 @@ class AnimeDetailTabs extends StatefulWidget {
     required this.controller,
     required this.initialTab,
     required this.onPageChanged,
+    this.animatingTo,
   });
 
   final AnimeService service;
@@ -49,6 +50,7 @@ class AnimeDetailTabs extends StatefulWidget {
   final PageController controller;
   final AnimeDetailTab initialTab;
   final ValueChanged<int> onPageChanged;
+  final int? Function()? animatingTo;
 
   @override
   State<AnimeDetailTabs> createState() => _AnimeDetailTabsState();
@@ -64,6 +66,8 @@ class _AnimeDetailTabsState extends State<AnimeDetailTabs> {
     controller: widget.controller,
     itemCount: AnimeDetailTab.values.length,
     onPageChanged: (index) {
+      final target = widget.animatingTo?.call();
+      if (target != null && index != target) return;
       setState(() {
         _visited.add(index);
         _active = index;
