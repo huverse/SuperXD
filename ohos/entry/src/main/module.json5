@@ -78,6 +78,19 @@
           },
           {
             "actions": [
+              "ohos.want.action.viewData"
+            ],
+            "entities": [
+              "entity.system.browsable"
+            ],
+            "uris": [
+              {
+                "scheme": "kazumi"
+              }
+            ]
+          },
+          {
+            "actions": [
               "ohos.want.action.sendData"
             ],
             "uris": [

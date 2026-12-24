@@ -15,6 +15,10 @@ final _hash = '0123456789abcdef' * 4;
 AnimeCastMedia _media({
   String? url,
   String? mediaUri,
+  Uri? remoteUrl,
+  AnimeExternalPlayer player = AnimeExternalPlayer.system,
+  Map<String, String> headers = const {},
+  bool Function()? isCurrent,
   String? id,
   String title = '合成番剧',
   String subtitle = '第 3 集',
@@ -25,6 +29,10 @@ AnimeCastMedia _media({
   subtitle: subtitle,
   url: url ?? _lease,
   mediaUri: mediaUri,
+  remoteUrl: remoteUrl,
+  headers: headers,
+  player: player,
+  isCurrent: isCurrent,
   position: const Duration(seconds: 2),
   duration: const Duration(minutes: 25),
   playing: true,
@@ -54,7 +62,14 @@ void main() {
     debugCampusOsOverride = CampusOs.ohos;
     temp = await Directory.systemTemp.createTemp('anime-cast-');
     offlineRoot = Directory(p.join(temp.path, 'toolbox', 'anime', 'downloads'));
-    cast = DeviceAnimeCast(offlineRoot: offlineRoot);
+    cast = DeviceAnimeCast(
+      offlineRoot: offlineRoot,
+      lookup: (host) async => [
+        InternetAddress('8.8.8.8'),
+        if (host == 'mixed.example.org') InternetAddress.loopbackIPv4,
+        if (host == 'proxy.example.org') InternetAddress('198.18.0.1'),
+      ],
+    );
     calls.clear();
     result = 'ok';
     messenger.setMockMethodCallHandler(_channel, (call) async {
@@ -71,7 +86,7 @@ void main() {
     await temp.delete(recursive: true);
   });
 
-  test('安卓只把回环租约或无凭据的公开地址交给选择器，其他平台不误调', () async {
+  test('安卓用回环租约或公开直链外播，iOS AirPlay 仍只切换系统输出', () async {
     debugCampusOsOverride = CampusOs.android;
     expect(cast.syncPlayback, isFalse);
     await cast.updatePlayback(_media());
@@ -90,6 +105,66 @@ void main() {
     debugCampusOsOverride = CampusOs.other;
     expect(await cast.open(_media()), AnimeCastResult.unsupported);
     expect(calls, hasLength(3));
+  });
+
+  test('外播保留带签名的公网 URL 与播放头，不向外部应用交出 Cookie 或新增请求头', () async {
+    final url = Uri.parse('http://cdn.example.org:8080/live/a%20b.m3u8?token=demo&sig=a+b%26c');
+    const headers = {
+      'ReFeReR': 'https://player.example.org:8443/video?ep=2#local',
+      'user-agent': 'Test Browser/3',
+      'Cookie': 'private=demo',
+      'Origin': 'https://player.example.org',
+      'Authorization': 'sample',
+    };
+    for (final player in AnimeExternalPlayer.values) {
+      final android = player == AnimeExternalPlayer.system;
+      debugCampusOsOverride = android ? CampusOs.android : CampusOs.ios;
+      expect(await cast.open(_media(remoteUrl: url, headers: headers, player: player)), AnimeCastResult.external);
+      expect(calls.last.method, 'openExternalPlayer');
+      expect(calls.last.arguments, {
+        if (!android) 'player': player.name,
+        'url': url.toString(),
+        'referer': 'https://player.example.org:8443/video',
+        'userAgent': 'Test Browser/3',
+      });
+    }
+    debugCampusOsOverride = CampusOs.android;
+    expect(
+      await cast.open(
+        _media(
+          remoteUrl: url,
+          headers: const {'Referer': 'http://127.0.0.1/internal', 'User-Agent': 'Agent\r\nCookie: sample'},
+        ),
+      ),
+      AnimeCastResult.external,
+    );
+    expect(calls.last.arguments, {'url': url.toString()});
+    expect(logs, isEmpty);
+  });
+
+  test('外播独立检查公网上游和 DNS，解析后会话失效不再打开应用', () async {
+    debugCampusOsOverride = CampusOs.android;
+    for (final remote in [
+      'http://127.0.0.1:8800/private',
+      'http://10.11.12.13/media',
+      'http://198.18.0.1/media',
+      'http://[::1]/private',
+      'https://mixed.example.org/a.mp4',
+      'file:///private/video.mp4',
+      'https://a@cdn.example.org/video',
+      'https://cdn.example.org/a.mp4#fragment',
+      'https://cdn.example.org:65536/a.mp4',
+      'https://cdn.example.org/a%0D%0Ainjection',
+      _lease,
+    ]) {
+      expect(await cast.open(_media(remoteUrl: Uri.parse(remote))), AnimeCastResult.failed);
+    }
+    final valid = Uri.parse('https://cdn.example.org/a.mp4?sig=x');
+    expect(await cast.open(_media(remoteUrl: valid, isCurrent: () => false)), AnimeCastResult.failed);
+    expect(calls, isEmpty);
+    expect(logs, isEmpty);
+    final proxy = Uri.parse('https://proxy.example.org/a.mp4');
+    expect(await cast.open(_media(remoteUrl: proxy)), AnimeCastResult.external);
   });
 
   test('非法协议、私有地址、越权分片和混淆端口不会下发', () async {
@@ -154,7 +229,7 @@ void main() {
     expect(calls, hasLength(1));
   });
 
-  test('仅鸿蒙离线 MP4 投屏可使用额外回环租约，状态同步和其他平台不下发', () async {
+  test('鸿蒙投屏和 iOS 外播可使用离线 MP4 租约，状态同步和 AirPlay 不下发', () async {
     final folder = await Directory(p.join(offlineRoot.path, _hash)).create(recursive: true);
     final file = await File(p.join(folder.path, 'video.mp4')).writeAsString('data');
     final lease = _lease.replaceFirst('0.m3u8', '0.mp4');
@@ -186,6 +261,12 @@ void main() {
     debugCampusOsOverride = CampusOs.ios;
     expect(await cast.open(media), AnimeCastResult.opened);
     expect(calls.last.arguments, isNull);
+    expect(
+      await cast.open(_media(url: file.path, mediaUri: lease, player: AnimeExternalPlayer.vlc)),
+      AnimeCastResult.external,
+    );
+    expect(calls.last.arguments, {'url': lease, 'player': 'vlc'});
+    expect(await cast.open(_media(url: file.path, player: AnimeExternalPlayer.vlc)), AnimeCastResult.failed);
   });
 
   test('鸿蒙同步播放器状态并脱敏，切页后不接收旧会话事件', () async {

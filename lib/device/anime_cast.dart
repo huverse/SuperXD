@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'package:superxd/domain/anime_cast_port.dart';
 import 'package:superxd/domain/anime_media_resolve.dart';
 import 'package:superxd/domain/anime_sync_models.dart';
+import 'package:superxd/domain/campus_http.dart' show campusPublicPeer;
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/share_card.dart';
@@ -16,9 +17,6 @@ final _lease = RegExp(
   caseSensitive: false,
 );
 final _digest = RegExp(r'^[a-f0-9]{64}$');
-final _publicPath = RegExp(r'^/[A-Za-z0-9_./~-]+$');
-final _suffix = RegExp(r'\.[a-z]{2,63}$');
-final _dotSegment = RegExp(r'/\.{1,2}(?:/|$)');
 final _private = RegExp(
   r'cookie|token|authorization|bearer|password|secret|sessionid|(?:api|access)[_-]?key',
   caseSensitive: false,
@@ -32,16 +30,9 @@ bool _validLease(String url) {
 
 /// 回环只接受 AnimeMediaGateway 生成的根资源，分片和密钥不能独立交给播放器。
 /// 离线文件只接受应用私有下载目录下已发布的正片，不解析 file URI。
-Future<bool> isAnimePlaybackSource(String url, Directory offlineRoot, {bool allowHttps = false}) async {
+Future<bool> isAnimePlaybackSource(String url, Directory offlineRoot) async {
   if (url.isEmpty || url.length > 4096 || _invalid.hasMatch(url)) return false;
   if (url.startsWith('http://')) return _validLease(url);
-  if (allowHttps && url.startsWith('https://')) {
-    if (_dotSegment.hasMatch(url) || url.contains('%') || _private.hasMatch(url)) return false;
-    final host = Uri.tryParse(url)?.host;
-    if (host == null || !_suffix.hasMatch(host)) return false;
-    final uri = campusPublicUrl(url, allowedHosts: {host});
-    return uri != null && !uri.hasQuery && !uri.hasFragment && _publicPath.hasMatch(uri.path);
-  }
   if (!p.isAbsolute(url) ||
       p.normalize(url) != url ||
       offlineRoot.path != p.join(offlineRoot.parent.parent.parent.path, 'toolbox', 'anime', 'downloads') ||
@@ -67,9 +58,11 @@ Future<bool> isAnimePlaybackSource(String url, Directory offlineRoot, {bool allo
 }
 
 final class DeviceAnimeCast implements AnimeCastPort {
-  DeviceAnimeCast({required this.offlineRoot});
+  DeviceAnimeCast({required this.offlineRoot, Future<List<InternetAddress>> Function(String)? lookup})
+    : _lookup = lookup ?? InternetAddress.lookup;
 
   final Directory offlineRoot;
+  final Future<List<InternetAddress>> Function(String) _lookup;
   static const _channel = MethodChannel('superxd/anime_cast');
   static int _serial = 0, _newest = 0;
   static DeviceAnimeCast? _active;
@@ -125,18 +118,59 @@ final class DeviceAnimeCast implements AnimeCastPort {
     };
   }
 
+  // [人工决策-2026-12-24 17:20:00] 直链保留签名查询参数。仅对外播开放，鸿蒙状态与 AirPlay 不携带上游请求。
+  Future<String?> _external(AnimeCastMedia media) async {
+    final local = media.url.startsWith('/');
+    final lease = _validLease(media.url);
+    final args = <String, Object>{if (campusIsIos) 'player': media.player.name};
+    if (local) {
+      if (media.remoteUrl != null || !await isAnimePlaybackSource(media.url, offlineRoot)) return 'failed';
+      if (!media.url.endsWith('/video.mp4')) return 'unsupported';
+      if (campusIsAndroid) {
+        args['url'] = media.url;
+      } else {
+        final uri = media.mediaUri;
+        if (uri == null || !_validLease(uri) || !uri.endsWith('/0.mp4')) return 'failed';
+        args['url'] = uri;
+      }
+    } else if (lease && media.remoteUrl == null) {
+      args['url'] = media.url;
+    } else {
+      if (!lease && media.remoteUrl != null) return 'failed';
+      final raw = media.remoteUrl?.toString() ?? media.url;
+      final uri = campusPublicUrl(raw);
+      if (uri == null || uri.hasFragment) return 'failed';
+      final addresses = await _lookup(uri.host).timeout(const Duration(seconds: 5));
+      if (addresses.isEmpty || !addresses.every(campusPublicPeer)) return 'failed';
+      args['url'] = raw;
+      // 只传公开请求头。Cookie、授权和插件自定义字段始终留在本机。
+      for (final entry in media.headers.entries) {
+        final value = entry.value;
+        switch (entry.key.toLowerCase()) {
+          case 'referer':
+            final referer = campusPublicUrl(value);
+            if (referer != null) args['referer'] = '${referer.origin}${referer.path}';
+          case 'user-agent':
+            if (value.length <= 512 && value.trim().isNotEmpty && !RegExp(r'[^\x20-\x7e]').hasMatch(value)) {
+              args['userAgent'] = value;
+            }
+        }
+      }
+    }
+    if (_disposed || media.isCurrent?.call() == false) return 'failed';
+    return _channel.invokeMethod<String>('openExternalPlayer', args).timeout(const Duration(seconds: 5));
+  }
+
   Future<String?> _send(String method, AnimeCastMedia media) async {
     if (_disposed || campusOs == CampusOs.other) return 'unsupported';
-    if (!await isAnimePlaybackSource(media.url, offlineRoot, allowHttps: true)) return 'failed';
-    if (_disposed) return 'failed';
+    if (method == 'openExternalPlayer') return _external(media);
+    if (!await isAnimePlaybackSource(media.url, offlineRoot)) return 'failed';
+    if (_disposed || media.isCurrent?.call() == false) return 'failed';
     if (campusIsIos) {
       // AirPlay 只切换系统输出，不把地址和元数据交给选择器。
       return _channel.invokeMethod<String>(method).timeout(const Duration(seconds: 5));
     }
     if (media.url.startsWith('/') && media.url.endsWith('/playlist.m3u8')) return 'unsupported';
-    if (campusIsAndroid) {
-      return _channel.invokeMethod<String>(method, {'url': media.url}).timeout(const Duration(seconds: 5));
-    }
     if (_id < _newest) return 'unsupported';
     final data = _metadata(media);
     final mediaUri = media.mediaUri;
@@ -163,7 +197,7 @@ final class DeviceAnimeCast implements AnimeCastPort {
 
   @override
   Future<AnimeCastResult> open(AnimeCastMedia media) => _commands.synchronized(() async {
-    final external = campusIsAndroid;
+    final external = campusIsAndroid || campusIsIos && media.player != AnimeExternalPlayer.system;
     try {
       final result = await _send(external ? 'openExternalPlayer' : 'openCastPicker', media);
       if (_disposed) return AnimeCastResult.failed;
