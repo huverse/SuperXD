@@ -30,6 +30,7 @@ import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_discover_view.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_history_row.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_shell_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_port.dart';
@@ -179,15 +180,14 @@ class _App {
     await tester.tapWhenReady(find.byKey(const ValueKey('bgm:42')));
     await tester.see(find.byType(AnimeDetailPage));
     await tester.see(find.text('合成简介'));
-    await tester.tapWhenReady(find.text('搜源选集'));
+    await tester.tapWhenReady(find.text('搜源观看'));
     await selectSource();
     expect(paths, containsAllInOrder(['/p1/trending/subjects', '/p1/subjects/42', '/search', '/show/42']));
   }
 
   Future<void> selectSource() async {
     await tester.see(find.textContaining('1 项匹配'));
-    await tester.tapWhenReady(find.text('合成片源'));
-    await tester.tapWhenReady(find.text('合成新番').hitTestable());
+    await tester.tapWhenReady(find.text('合成新番').hitTestable().last);
     await tester.see(find.text('第1集'));
   }
 
@@ -292,16 +292,16 @@ void main() {
       expect(app.handles.single.router.playbackScore(progress.sourceId), isPositive);
       final selected = await tester.resolve(app.handles.single.listSourceBindings(progress.subjectId));
       expect(selected.single.sourceSubjectId, progress.sourceDigest);
-      final resumed = await app.play(find.byKey(const ValueKey('bgm:42')).first);
+      final resumed = await app.play(find.byKey(const ValueKey(('continue', 'bgm:42'))));
       expect(resumed.start, position);
       await app.leavePlayer(resumed);
       await app.tab('历史');
-      final fromHistory = await app.play(find.byTooltip('继续播放'));
+      final fromHistory = await app.play(find.byType(AnimeHistoryRow));
       expect(fromHistory.start, position);
       fromHistory.move(fromHistory.duration);
       await tester.pump();
       await app.leavePlayer(fromHistory);
-      await tester.see(find.byTooltip('重新播放'));
+      await tester.see(find.text('看完'));
       final saved = await tester.resolve(app.handles.single.listHistory());
       expect(saved.single.completed, isTrue);
       expect(app.bindings, 1);
@@ -323,7 +323,7 @@ void main() {
       await app.backToDiscover();
       await tester.until(() => app.paths.contains('/v0/users/-/collections/-/episodes/4217'), '等待真实分集编号回写');
       await app.tab('历史');
-      await tester.see(find.byTooltip('重新播放'));
+      await tester.see(find.text('看完'));
       expect(app.write.isCompleted, isFalse);
       app.write.complete(http.Response('', 204));
       await tester.pump();
@@ -354,7 +354,7 @@ void main() {
       expect(service.history.single.sourceId, isEmpty);
       expect(service.history.single.roadKey, isEmpty);
       await app.tab('历史');
-      await tester.tapWhenReady(find.byTooltip('重新播放'));
+      await tester.tapWhenReady(find.byType(AnimeHistoryRow));
       await app.selectSource();
       final engine = await app.play(find.text('第1集'));
       expect(engine.start, Duration.zero);
@@ -376,7 +376,8 @@ void main() {
         await tester.tapWhenReady(find.byTooltip('切换模式'));
         await tester.tapWhenReady(find.text('动漫模式（番剧追更与弹幕）'));
         await tester.see(find.text('合成新番'));
-        await tester.tapWhenReady(find.byTooltip('切回普通模式'));
+        await tester.tapWhenReady(find.byTooltip('切换模式'));
+        await tester.tapWhenReady(find.text('普通模式（影视找片与解析）'));
         await tester.see(find.text('合成电影'));
       }
       expect(app.bindings, 1);
@@ -435,7 +436,7 @@ void main() {
         await tester.see(find.text('合成简介'));
         await tester.tapWhenReady(find.text('关联'));
         await tester.see(find.text('原作漫画'));
-        await tester.tapWhenReady(find.text('前往漫画'));
+        await tester.tapWhenReady(find.text('打开漫画'));
         if (direct) {
           await tester.see(find.byType(MangaDetailPage));
           await tester.see(find.text('书架译名'));
@@ -461,8 +462,8 @@ void main() {
     await _withApp(tester, (app) async {
       app.policy.block(NetworkService.animeBrowse);
       await app.show();
-      await tester.tapWhenReady(find.text('加载热门新番'));
-      await tester.see(find.text('重试'));
+      await tester.tapWhenReady(find.text('加载'));
+      await tester.see(find.text('仅本机模式未联网'));
       expect(app.paths, isEmpty);
       expect(app.engines, isEmpty);
     });
@@ -515,7 +516,7 @@ void main() {
       expect(denied.statusCode, 404);
       expect(app.paths, hasLength(requests));
       engine.fail();
-      await tester.see(find.text('播放失败，请重试或换源'));
+      await tester.see(find.text('这条线路打不开'));
       app.gate.enable(false);
       await tester.see(find.text('片名'));
       expect(find.byType(AnimePlayerPage, skipOffstage: false), findsNothing);
@@ -554,9 +555,9 @@ void main() {
       await app.show();
       await tester.see(find.text('合成新番'));
       await app.tab('更多');
-      await tester.tapWhenReady(find.text('动漫设置'));
-      await tester.tapWhenReady(find.byTooltip('数据管理'));
-      await tester.tapWhenReady(find.text('清除动漫数据'));
+      await tester.tapWhenReady(find.byTooltip('设置'));
+      await tester.tapWhenReady(find.text('隐私与高级'));
+      await tester.tapWhenReady(find.text('清除全部动漫数据'));
       await tester.tapWhenReady(find.text('继续'));
       await tester.tapWhenReady(find.text('确认清除'));
       await tester.see(find.text('已清除动漫数据'));
@@ -609,7 +610,7 @@ void main() {
       expect(workspace.downloads.tasks, isEmpty);
       await tester.tapWhenReady(find.byTooltip('返回'));
       await app.tab('历史');
-      final resumed = await app.play(find.byTooltip('继续播放'));
+      final resumed = await app.play(find.byType(AnimeHistoryRow));
       expect(resumed.localPath, engine.localPath);
       expect(resumed.start, position);
       resumed.completed.add(true);

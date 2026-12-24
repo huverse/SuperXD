@@ -14,8 +14,11 @@ ROOT = Path(__file__).resolve().parents[2]
 # 2,550,752 B uncompressed in HAP -> measured 81,325,015 B / 77.56 MiB);
 # +2.67 MB cumulative Dart AOT across manga M1-M7-2 (PR #470 M7-1: 83.8 MB -> PR #471 M7-2: 84.0 MB, zero new deps/assets);
 # +4.77 MB cumulative Dart AOT + 790 KiB MIT Anime4K GLSL assets across anime A0-A7 (PR #507/#509/#510, zero new deps;
-# CI Release HAP measured 88,768,211 B / 84.66 MiB): raise ratchet to 86 MiB (90,177,536 B).
-RELEASE_LIMIT = 86 * 1024 * 1024
+# CI Release HAP measured 88,768,211 B / 84.66 MiB): raise ratchet to 86 MiB (90,177,536 B);
+# +1.55 MiB cumulative across brand icons (PR #521), Roman Christmas splash (191 KiB WebP + GLSL, PR #522),
+# 9 shared lib/theme/ module components (PR #523), Wave 1 Core reliability/28 ports (PR #524) & Wave 2 full UI rebuild
+# (zero new deps; CI Pack C Release HAP measured 90,403,936 B / 86.22 MiB): raise ratchet to 89 MiB (93,323,264 B).
+RELEASE_LIMIT = 89 * 1024 * 1024
 HTTP_LITERAL = re.compile(rb'http://(?:[^\s/@?#"\x00]{1,256}@)?(\[[0-9a-f:.]+\]|(?:[0-9]{1,3}\.){3}[0-9]{1,3})(?![0-9.])', re.I)
 
 

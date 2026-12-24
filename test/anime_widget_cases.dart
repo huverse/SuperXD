@@ -404,6 +404,7 @@ void animeWidgetTests() {
       final service = tester.widget<AnimeMoreView>(find.byType(AnimeMoreView)).service;
       expect(cinema.requests, 0);
       await tester.tapWhenReady(find.byTooltip('设置'));
+      await tester.tapWhenReady(find.text('浏览与追番'));
       await tester.tapWhenReady(find.text('记住上次'));
       await tester.until(() => !service.busy && service.settings.startupMode == CinemaStartupMode.rememberLast, '保存启动模式');
       await cinema.unmount();
@@ -636,11 +637,13 @@ void animeWidgetTests() {
       expect(find.textContaining('无痕中'), findsOneWidget);
       await cinema.tab('更多', 4);
       await tester.tapWhenReady(find.byTooltip('设置'));
+      await tester.tapWhenReady(find.text('浏览与追番'));
       await tester.tapWhenReady(find.text('动漫'));
       await tester.until(() => !service.busy && service.settings.startupMode == CinemaStartupMode.anime, '保存默认动漫模式');
       expect(await tester.resolve(cinema.prefs.loadStartupMode()), CinemaStartupMode.anime);
-      await tester.tapWhenReady(find.byTooltip('数据管理'));
-      await tester.tapWhenReady(find.text('清除动漫数据'));
+      await tester.tapWhenReady(find.byTooltip('返回'));
+      await tester.tapWhenReady(find.text('隐私与高级'));
+      await tester.tapWhenReady(find.text('清除全部动漫数据'));
       await tester.tapWhenReady(find.text('继续'));
       await tester.see(find.text('确认清除动漫数据？'));
       expect(await tester.resolve(workspace.listHistory()), hasLength(2));
@@ -652,6 +655,7 @@ void animeWidgetTests() {
       expect(await tester.resolve(cinema.prefs.loadStartupMode()), CinemaStartupMode.normal);
       expect(await tester.resolve(ordinary.store.preference('engine')), 'mpv');
       expect(await tester.resolve(ordinary.store.package()), isNotNull);
+      await tester.tapWhenReady(find.byTooltip('返回'));
       await tester.tapWhenReady(find.byTooltip('返回'));
       await tester.pump(const Duration(milliseconds: 300));
       await cinema.selectMode(CinemaMode.normal);
