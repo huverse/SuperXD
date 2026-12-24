@@ -26,25 +26,37 @@ import 'package:superxd/toolbox/cinema/anime/anime_detail_rating.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_tabs.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_search_page.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_sheet.dart';
 
-Future<void> openCollectionSubject(BuildContext context, AnimeService service, AnimeSubject? subject) async {
+Future<void> openCollectionSubject(
+  BuildContext context,
+  AnimeService service,
+  AnimeSubject? subject, {
+  AnimeDetailTab tab = AnimeDetailTab.overview,
+}) async {
   if (subject == null) {
     showCampusToast(context, '暂无番剧资料');
     return;
   }
   await service.pushPage<void>(
     context,
-    CampusPageRoute(builder: (_) => AnimeDetailPage(service: service, subject: subject)),
+    CampusPageRoute(builder: (_) => AnimeDetailPage(service: service, subject: subject, initialTab: tab)),
   );
 }
 
 class AnimeDetailPage extends StatefulWidget {
-  const AnimeDetailPage({super.key, required this.service, required this.subject});
+  const AnimeDetailPage({
+    super.key,
+    required this.service,
+    required this.subject,
+    this.initialTab = AnimeDetailTab.overview,
+  });
 
   final AnimeService service;
   final AnimeSubject subject;
+  final AnimeDetailTab initialTab;
 
   @override
   State<AnimeDetailPage> createState() => _AnimeDetailPageState();

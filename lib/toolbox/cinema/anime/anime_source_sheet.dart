@@ -24,22 +24,21 @@ Future<void> showAnimeSourceSheet(
   BuildContext context, {
   required AnimeService service,
   required AnimeSubject subject,
-}) => showCampusSheet<void>(
-  context: context,
-  builder: (context) {
-    service.trackRoute(ModalRoute.of(context)!);
-    return _SourceSheet(service: service, subject: subject);
-  },
+  AnimeEpisode? target,
+}) => service.pushSheet<void>(
+  context,
+  (_) => AnimeSourceSheet(service: service, subject: subject, target: target),
 );
 
-class _SourceSheet extends StatefulWidget {
-  const _SourceSheet({required this.service, required this.subject});
+class AnimeSourceSheet extends StatefulWidget {
+  const AnimeSourceSheet({super.key, required this.service, required this.subject, this.target});
 
   final AnimeService service;
   final AnimeSubject subject;
+  final AnimeEpisode? target;
 
   @override
-  State<_SourceSheet> createState() => _SourceSheetState();
+  State<AnimeSourceSheet> createState() => _SourceSheetState();
 }
 
 class _SourceRow {
@@ -61,7 +60,7 @@ class _SourceRow {
 void _log(String action, Object error, StackTrace stack) =>
     campusLog('[Anime] action=$action errorType=${error.runtimeType}\n$stack');
 
-class _SourceSheetState extends State<_SourceSheet> with WidgetsBindingObserver {
+class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObserver {
   final _subscriptions = <StreamSubscription<AnimeSourceHit>>{};
   final _sources = <_SourceRow>[];
   bool _loading = true;

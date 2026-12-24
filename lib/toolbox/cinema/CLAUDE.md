@@ -6,6 +6,11 @@
 
 - cinema_shell.dart 读独立模式偏好，按需挂载并保留两种模式。animeFlag 关闭直接展示 cinema_page.dart，普通影院准备规则与动漫开库互不等待。
 - anime_shell_page.dart 用 CampusNavigationBar 和 AnimatedBranches 管五栏与搜索。anime_service.dart 按工作区绑定 anime_ui_ports.dart，管理追番、分页、播放返回刷新、清除后重绑和退出收尾。
+- anime_section_host.dart 定义五栏、返回与底栏替换协议。anime_routes.dart 导出跨页入口参数，页面和弹层都经 AnimeService 登记撤回。
+- anime_ui_kit.dart 导出主题模块组件，统一内容宽度、骨架、错误与状态反馈。anime_poster_card.dart 共用海报与骨架的密度断点，管理奖牌、多选和读屏。
+- anime_shelf.dart 定义筛选、分页与批量结果。anime_service.dart 按状态和历史范围缓存货架，推荐密度、仅看已下载和隐藏续播只保留在会话内。
+- anime_restore_guide.dart 和 anime_storage_page.dart 预留恢复向导与存储页，anime_follow_sheet.dart 预留追番编辑弹层。插件中心地址由 anime_ui_ports.dart 可选注入。
+- anime_ui_kit_test.dart 守护海报与骨架、目录错误、路由撤回、追番与历史货架，以及纯封面布局写出 SXDW1 时兼容旧端。
 - 切换模式或栏目会取消续播准备。关闭开关时按工作区撤回动漫路由，保留覆盖其上的漫画页面。见 anime_app_integration_test.dart。
 - anime_follow_view.dart 管手动添加、追番分组、排序、布局与状态。anime_history_view.dart 按校园日分组，单删或清空要确认。共用搜索和分页见 anime_collection.dart。
 - 切换时 cinema_search_section.dart 撤回待确认的搜索与续播，cinema_parse_section.dart 撤下鸿蒙粘贴控件。动漫分支动画收尾后释放交互标记，隐藏面板暂停动画。

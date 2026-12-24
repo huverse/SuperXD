@@ -4,34 +4,40 @@ import 'package:superxd/theme/animated_branches.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav.dart';
 
 class AnimeSyncPage extends StatefulWidget {
-  const AnimeSyncPage({super.key, required this.service});
+  const AnimeSyncPage({super.key, required this.service, this.initialTab = AnimeSyncTab.bangumi});
 
   final AnimeService service;
+  final AnimeSyncTab initialTab;
 
   @override
   State<AnimeSyncPage> createState() => _AnimeSyncPageState();
 }
 
-enum _Tab { tracker, webDav }
-
 class _AnimeSyncPageState extends State<AnimeSyncPage> {
-  _Tab _tab = _Tab.tracker;
+  late AnimeSyncTab _tab = widget.initialTab;
   bool _busy = false;
   bool _reading = false;
-  bool _visitedDav = false;
+  late bool _visitedDav = widget.initialTab == AnimeSyncTab.webDav;
   int _trackerGeneration = 0;
-  int _beforeDav = 0;
+  late int _beforeDav;
 
-  void _select(_Tab tab) {
+  @override
+  void initState() {
+    super.initState();
+    _beforeDav = widget.service.followRevision;
+  }
+
+  void _select(AnimeSyncTab tab) {
     if (_busy || _reading || tab == _tab) return;
     FocusScope.of(context).unfocus();
     setState(() {
-      if (tab == _Tab.webDav) {
+      if (tab == AnimeSyncTab.webDav) {
         _beforeDav = widget.service.followRevision;
       } else if (_beforeDav != widget.service.followRevision) {
         // WebDAV 可能改变本机追番、无痕和历史，不能保留另一份已经过期的预览。
@@ -67,9 +73,9 @@ class _AnimeSyncPageState extends State<AnimeSyncPage> {
             children: [
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
-                child: CampusSegmented<_Tab>(
-                  values: _Tab.values,
-                  label: (tab) => tab == _Tab.tracker ? 'Bangumi' : 'WebDAV',
+                child: CampusSegmented<AnimeSyncTab>(
+                  values: AnimeSyncTab.values,
+                  label: (tab) => tab == AnimeSyncTab.bangumi ? 'Bangumi' : 'WebDAV',
                   selected: _tab,
                   onSelected: _busy || _reading ? null : _select,
                 ),
@@ -79,7 +85,7 @@ class _AnimeSyncPageState extends State<AnimeSyncPage> {
                   index: _tab.index,
                   children: [
                     ExcludeFocus(
-                      excluding: _tab != _Tab.tracker,
+                      excluding: _tab != AnimeSyncTab.bangumi,
                       child: AnimeBangumiPanel(
                         key: ValueKey(_trackerGeneration),
                         service: widget.service,
@@ -89,7 +95,7 @@ class _AnimeSyncPageState extends State<AnimeSyncPage> {
                     ),
                     if (_visitedDav)
                       ExcludeFocus(
-                        excluding: _tab != _Tab.webDav,
+                        excluding: _tab != AnimeSyncTab.webDav,
                         child: AnimeWebDavPanel(service: widget.service, onBusy: _setBusy),
                       )
                     else

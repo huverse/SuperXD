@@ -115,6 +115,41 @@ Future<bool> _allowAfterDeletion(
   return true;
 }
 
+/// 仅撤销单条删除留下的墓碑；若之后发生过全清历史则拒绝恢复旧记录。
+Future<void> _revokeSingleDeletion(
+  Transaction tx, {
+  required String subjectId,
+  required DateTime editedAt,
+  String? episodeId,
+}) async {
+  final kind = episodeId == null ? AnimeSyncTombstone.follow : AnimeSyncTombstone.history;
+  const exact = 'kind=? AND subject_id=? AND episode_id=?';
+  final args = [kind, subjectId, episodeId ?? ''];
+  final rows = await tx.query(
+    _deletions,
+    columns: ['kind', 'updated_at'],
+    where: episodeId == null ? exact : "($exact) OR (kind=? AND subject_id='' AND episode_id='')",
+    whereArgs: [...args, if (episodeId != null) AnimeSyncTombstone.clearHistory],
+  );
+  int? singleAt;
+  int? clearAt;
+  for (final row in rows) {
+    final ts = row['updated_at'] as int;
+    if (row['kind'] == kind) {
+      singleAt = ts;
+    } else if (row['kind'] == AnimeSyncTombstone.clearHistory) {
+      clearAt = ts;
+    }
+  }
+  if (clearAt != null) {
+    final pivot = singleAt ?? editedAt.microsecondsSinceEpoch;
+    if (clearAt >= pivot) throw StateError('历史已清空，无法撤销');
+  }
+  if (singleAt != null) {
+    await tx.delete(_deletions, where: exact, whereArgs: args);
+  }
+}
+
 // 番单由用户确认重新导入，按本次操作更新。整张卡片不超过 AnimeWatchListShare.maxItems。
 Future<Map<String, DateTime>> _reimportFollows(Transaction tx, List<String> ids) async {
   final where = "kind=? AND episode_id='' AND subject_id IN (${List.filled(ids.length, '?').join(',')})";

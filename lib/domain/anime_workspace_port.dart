@@ -33,6 +33,12 @@ abstract interface class AnimeWatchListPort {
   Future<int> importWatchList(AnimeWatchListShare card);
 }
 
+/// 仅用于撤销刚刚执行的单条删除，在事务内移除对应墓碑并按原时刻恢复，不放宽外部写入保护。
+abstract interface class AnimeUndoPort {
+  Future<void> restoreDeletedFollow(AnimeFollowRecord record);
+  Future<void> restoreDeletedHistory(AnimeWatchProgress progress);
+}
+
 /// 页面只接收经过工作区授权的能力，不直接持有原生窗口、凭据或传输客户端。
 abstract interface class AnimeGatewayPort implements AnimeWorkspacePort {
   AnimeMediaResolvePort get mediaResolver;

@@ -24,11 +24,19 @@ import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_repo.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_review.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_rule_editor_page.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 
 class AnimeExtensionsPage extends StatefulWidget {
-  const AnimeExtensionsPage({super.key, required this.service, this.initialLink, this.canContinue});
+  const AnimeExtensionsPage({
+    super.key,
+    required this.service,
+    this.initialLink,
+    this.canContinue,
+    this.initialTab = AnimeExtensionsTab.installed,
+  });
   final AnimeService service;
+  final AnimeExtensionsTab initialTab;
   final AnimeAddRepoLink? initialLink;
   final bool Function()? canContinue;
 
@@ -36,13 +44,12 @@ class AnimeExtensionsPage extends StatefulWidget {
   State<AnimeExtensionsPage> createState() => _AnimeExtensionsPageState();
 }
 
-enum _Tab { installed, repositories, kazumi }
 enum _Action { permissions, edit, copy, rollback, uninstall, pin, moveUp, moveDown }
 enum _Batch { select, all, enable, disable, done }
 typedef _Update = ({String repoId, AnimeExtensionOffer offer});
 
 class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
-  _Tab _tab = _Tab.installed;
+  late AnimeExtensionsTab _tab = widget.initialTab;
   final _search = TextEditingController();
   final _selection = <String>{};
   final _expanded = <String>{};
@@ -70,10 +77,10 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
     _search.addListener(_filter);
     if (_available) {
       final link = widget.initialLink;
-      if (link != null) _tab = _Tab.repositories;
+      if (link != null) _tab = AnimeExtensionsTab.repositories;
       unawaited(_initialize(link));
-    } else {
-      _tab = _Tab.kazumi;
+    } else if (_tab == AnimeExtensionsTab.installed) {
+      _tab = AnimeExtensionsTab.rules;
     }
   }
 
@@ -81,7 +88,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
     await _reload();
     if (link == null || !mounted || _failed) return;
     await waitForCampusRouteSettle(context);
-    if (!mounted || _busy || _tab != _Tab.repositories ||
+    if (!mounted || _busy || _tab != AnimeExtensionsTab.repositories ||
         ModalRoute.isCurrentOf(context) != true || !_canAdd()) {
       return;
     }
@@ -108,7 +115,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
     _selecting = false;
   }
 
-  void _selectTab(_Tab tab) {
+  void _selectTab(AnimeExtensionsTab tab) {
     if (_busy || tab == _tab) return;
     FocusScope.of(context).unfocus();
     _search.clear();
@@ -116,7 +123,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
       _finishSelection();
       _tab = tab;
     });
-    if (_available && tab == _Tab.repositories && !_loaded) unawaited(_reload());
+    if (_available && tab == AnimeExtensionsTab.repositories && !_loaded) unawaited(_reload());
   }
 
   void _log(String action, Object error, StackTrace stack) =>
@@ -141,7 +148,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
     try {
       final sources = await _port.installedSources();
       if (!_isCurrent()) return;
-      if (_tab == _Tab.repositories && (!_loaded || refreshCatalogs)) {
+      if (_tab == AnimeExtensionsTab.repositories && (!_loaded || refreshCatalogs)) {
         _repos = (await widget.service.workspace.listPluginRepos()).toList()
           ..sort((a, b) => a.repoId.compareTo(b.repoId));
         _catalogs.clear();
@@ -203,7 +210,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
 
   List<AnimeExtensionItem> get _matching => [
     for (final item in _installed.values)
-      if ((_tab != _Tab.kazumi || item.isKazumi) &&
+      if ((_tab != AnimeExtensionsTab.rules || item.isKazumi) &&
           [item.id, item.name, ?item.repoId].any((text) => text.toLowerCase().contains(_query)))
         item,
   ];
@@ -285,7 +292,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
   Future<void> _actions(BuildContext anchor, AnimeExtensionItem item) async {
     final ids = _installed.keys.toList();
     final index = ids.indexOf(item.id);
-    bool canMove(int to) => _tab == _Tab.installed && _query.isEmpty &&
+    bool canMove(int to) => _tab == AnimeExtensionsTab.installed && _query.isEmpty &&
         to >= 0 && to < ids.length && _installed[ids[to]]!.pinned == item.pinned;
     final action = await showCampusMenu<_Action>(
       anchor,
@@ -654,7 +661,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
   List<WidgetBuilder> _sourceRows() {
     final matching = _matching;
     return [
-      if (_tab == _Tab.kazumi)
+      if (_tab == AnimeExtensionsTab.rules)
         (_) => Wrap(
           spacing: CampusGap.small,
           runSpacing: CampusGap.small,
@@ -677,7 +684,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
       if (!_available)
         (_) => _empty('可编辑、测试和复制草稿。当前工作区不支持安装。')
       else if (matching.isEmpty)
-        (_) => _empty(_query.isNotEmpty ? '没有匹配的来源' : _tab == _Tab.kazumi ? '暂无 Kazumi 规则' : '尚未安装来源')
+        (_) => _empty(_query.isNotEmpty ? '没有匹配的来源' : _tab == AnimeExtensionsTab.rules ? '暂无 Kazumi 规则' : '尚未安装来源')
       else
         for (final item in matching) (_) => _item(item),
     ];
@@ -797,10 +804,10 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
 
   Widget _body() {
     if (!_isCurrent()) return _empty('动漫工作区已变更，请重新进入');
-    if (!_available && _tab != _Tab.kazumi) return _empty('当前工作区未接入扩展管理');
+    if (!_available && _tab != AnimeExtensionsTab.rules) return _empty('当前工作区未接入扩展管理');
     if (_operation == 'read' && _installed.isEmpty && _repos.isEmpty) return const CampusLoading(label: '正在读取来源');
     if (_failed) return CampusLoadError(message: '读取扩展失败', onRetry: () => _reload(refreshCatalogs: true));
-    final rows = _tab == _Tab.repositories ? _repoRows() : _sourceRows();
+    final rows = _tab == AnimeExtensionsTab.repositories ? _repoRows() : _sourceRows();
     return ListView.separated(
       key: PageStorageKey(_tab),
       padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
@@ -817,9 +824,9 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
       appBar: AppBar(
         title: Text(_selecting ? '已选 ${_selection.length} 项' : '动漫扩展'),
         actions: [
-          if (_tab == _Tab.repositories && _repos.isNotEmpty)
+          if (_tab == AnimeExtensionsTab.repositories && _repos.isNotEmpty)
             CampusMenuButton(label: '仓库管理', onOpen: _busy ? null : _repoActions, busy: _operation == 'repos'),
-          if (_selecting || _tab != _Tab.repositories && _matching.any((item) => item.enabled || item.canEnable))
+          if (_selecting || _tab != AnimeExtensionsTab.repositories && _matching.any((item) => item.enabled || item.canEnable))
             CampusMenuButton(label: '来源管理', onOpen: _busy ? null : _batch, busy: _operation == 'batch'),
           if (_available)
             CampusRefreshButton(
@@ -838,12 +845,12 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
               children: [
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium),
-                  child: CampusSegmented<_Tab>(
-                    values: _Tab.values,
+                  child: CampusSegmented<AnimeExtensionsTab>(
+                    values: AnimeExtensionsTab.values,
                     label: (tab) => switch (tab) {
-                      _Tab.installed => '已安装',
-                      _Tab.repositories => '签名仓库',
-                      _Tab.kazumi => 'Kazumi 规则',
+                      AnimeExtensionsTab.installed => '已安装',
+                      AnimeExtensionsTab.repositories => '签名仓库',
+                      AnimeExtensionsTab.rules => 'Kazumi 规则',
                     },
                     selected: _tab,
                     onSelected: _busy ? null : _selectTab,

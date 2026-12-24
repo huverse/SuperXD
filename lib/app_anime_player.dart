@@ -105,6 +105,7 @@ Future<void> openAnimePlayer(
   await AnimePlayerPage(
     args: args,
     workspace: workspace,
+    service: service,
     displayOrientation: displayOrientation,
     createEngine: createEngine ?? (kind) => campusIsOhos
         ? AnimeOhosMediaEngine(DeviceAnimeOhosMedia(offlineRoot: root))
@@ -883,7 +884,7 @@ AnimeMediaFormat? _mediaFormat(String address) {
   return null;
 }
 
-final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort {
+final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort, AnimeOfflineIndexPort {
   AnimeDownloadBinding(this.workspace, this.sources);
 
   final AnimeGatewayWorkspace workspace;
@@ -905,6 +906,25 @@ final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort 
   int get downloadUsedBytes => workspace.offlineStore.usedBytes;
   @override
   List<AnimeDownloadItem> get downloadTasks => [for (final task in workspace.downloads.tasks) _item(task)];
+
+  @override
+  AnimeOfflineIndex get offlineIndex {
+    final store = workspace.offlineStore;
+    return (
+      hasSubject: (id) => store.publishedFor(id).isNotEmpty,
+      hasEpisode: (row) {
+        if (row.sourceId.isEmpty || row.roadKey.isEmpty) return false;
+        final id = AnimeOfflineId(
+          subjectId: row.subjectId,
+          episodeId: row.episodeId,
+          sourceId: row.sourceId,
+          roadKey: row.roadKey,
+          sourceDigest: row.sourceDigest,
+        );
+        return store.hasPublished((id.sourceDigest == null ? store.resumeLegacy(id) : id).taskKey);
+      },
+    );
+  }
 
   AnimeDownloadItem _item(AnimeDownloadTask task) {
     final id = task.id;

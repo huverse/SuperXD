@@ -20,14 +20,16 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_settings_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_settings_shield.dart';
 
 class AnimeSettingsPage extends StatelessWidget {
-  const AnimeSettingsPage({super.key, required this.service});
+  const AnimeSettingsPage({super.key, required this.service, this.initialSection});
 
   final AnimeService service;
+  final AnimeSettingsSection? initialSection;
 
   static Widget _group(BuildContext context, String title, List<Widget> rows) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -217,8 +219,12 @@ class AnimeSettingsPage extends StatelessWidget {
       label: '追番布局',
       icon: CampusIcons.services,
       read: (s) => s.followLayout,
-      options: const {AnimeFollowLayout.grid: '网格', AnimeFollowLayout.list: '列表'},
-      save: (value) => service.updateSettings((s) => s.copyWith(followLayout: value)),
+      options: {
+        AnimeFollowLayout.grid: '网格',
+        AnimeFollowLayout.list: '列表',
+        if (service.settings.followLayout == AnimeFollowLayout.cover) AnimeFollowLayout.cover: '纯封面',
+      },
+      save: service.setFollowLayout,
     ),
     _Choice(
       service: service,

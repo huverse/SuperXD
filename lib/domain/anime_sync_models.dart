@@ -584,7 +584,7 @@ final class AnimeSyncPreference extends _Entry {
     final v = value;
     if (v is! String && v is! num) throw _invalid;
     final valid = switch (name) {
-      'followLayout' => v == 'grid' || v == 'list',
+      'followLayout' => v == 'grid' || v == 'list' || v == 'cover',
       'followSort' => const {'recent', 'title', 'rating', 'airDate'}.contains(v),
       'skipMode' => const {'off', 'ask', 'automatic'}.contains(v),
       'danmakuArea' || 'danmakuOpacity' => v is num && v > 0 && v <= 1,
@@ -602,10 +602,17 @@ final class AnimeSyncPreference extends _Entry {
   String get _id => name;
 
   @override
-  Map<String, Object?> toJson() => {'name': name, 'value': value, 'updatedAt': updatedAt.toIso8601String()};
+  Map<String, Object?> toJson() => {
+    'name': name,
+    // SXDW1 旧端只认 grid 和 list。本机合并、回写仍使用原布局。
+    'value': name == 'followLayout' && value == 'cover' ? 'grid' : value,
+    'updatedAt': updatedAt.toIso8601String(),
+  };
 
-  factory AnimeSyncPreference._parse(_Json row) =>
-      AnimeSyncPreference(name: row['name'] as String, value: row['value']!, updatedAt: _time(row));
+  factory AnimeSyncPreference._parse(_Json row) {
+    if (row['name'] == 'followLayout' && row['value'] == 'cover') throw _invalid;
+    return AnimeSyncPreference(name: row['name'] as String, value: row['value']!, updatedAt: _time(row));
+  }
 }
 
 List<T> _ordered<T extends _Entry>(List<T> entries) {

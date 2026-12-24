@@ -14,7 +14,7 @@ enum AnimeEpisodeKind {
   static AnimeEpisodeKind fromName(String name) => name == 'preview' ? pv : values.byName(name);
 }
 enum AnimeFollowSort { recent, title, rating, airDate }
-enum AnimeFollowLayout { grid, list }
+enum AnimeFollowLayout { grid, list, cover }
 enum AnimeSkipMode { off, ask, automatic }
 
 /// 不存在于状态表的附属资源未请求。已完成的主视频不受附属资源状态影响。
