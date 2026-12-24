@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleListener, AppLifecycleState, WidgetsBinding;
 
 import 'package:superxd/domain/anime_media_resolve.dart';
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 
 final class DeviceAnimeMediaResolver implements AnimeSourceVerificationPort {
@@ -17,6 +18,22 @@ final class DeviceAnimeMediaResolver implements AnimeSourceVerificationPort {
   // 同一引擎只有一个原生通道。换页重建适配器时也须交接前一个窗口。
   static _Session? _active;
   static Future<void>? _closing;
+  static bool _nativeHandlerAttached = false;
+
+  static void _ensureNativeHandler() {
+    if (_nativeHandlerAttached) return;
+    _nativeHandlerAttached = true;
+    _channel.setMethodCallHandler((call) async {
+      if (call.method != 'verifyBackgrounded') return null;
+      final args = call.arguments;
+      final id = args is Map<Object?, Object?> ? args['sessionId'] : null;
+      final session = _active;
+      if (session != null && session.interactive && id is String && id == session.id) {
+        session.onBackground?.call();
+      }
+      return null;
+    });
+  }
 
   @override
   bool get isSupported => campusIsAndroid || campusIsIos || campusIsOhos;
@@ -29,15 +46,16 @@ final class DeviceAnimeMediaResolver implements AnimeSourceVerificationPort {
   }
 
   @override
-  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId}) async {
+  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId, void Function()? onBackground}) async {
     final request = AnimeMediaResolveRequest(sessionId: sessionId, episodePageUrl: url, allowedHosts: {url.host});
-    final session = _Session(this, request, interactive: true);
+    final session = _Session(this, request, interactive: true, onBackground: onBackground);
     _open(session);
     await session.outcome.future;
     return session.verification;
   }
 
   void _open(_Session session) {
+    _ensureNativeHandler();
     final previous = _active;
     if (previous != null) _abort(previous, AnimeMediaResolveStatus.cancelled);
     _active = session;
@@ -52,18 +70,46 @@ final class DeviceAnimeMediaResolver implements AnimeSourceVerificationPort {
     }
   }
 
+  static int _lifecycleRank(AppLifecycleState? state) => switch (state) {
+    AppLifecycleState.paused => 0,
+    AppLifecycleState.hidden => 1,
+    AppLifecycleState.inactive => 2,
+    AppLifecycleState.resumed => 3,
+    _ => -1,
+  };
+
   // [人工决策-2026-12-24 17:20:00] 系统弹窗切焦点会先回送验证结果，稍后才通知 resumed。
   // 交接仍计入当前会话预算。若实际进入后台、撤权或取消，不再交付候选与凭据。
-  Future<void> _waitForFocus(_Session session) async {
+  Future<void> _waitForFocus(_Session session, {bool androidActivityReturn = false}) async {
     final changed = Completer<void>();
+    var highest = _lifecycleRank(WidgetsBinding.instance.lifecycleState);
     final listener = AppLifecycleListener(
       onStateChange: (state) {
-        if (state != AppLifecycleState.inactive && !changed.isCompleted) changed.complete();
+        if (changed.isCompleted) return;
+        if (androidActivityReturn) {
+          // Android 独立验证 Activity 关闭后宿主按 paused -> hidden -> inactive -> resumed 单调回升；
+          // 若回程中发生退回后台（阶次回退或 detached），立即结束等待并由 canResolve 拒绝交付。
+          final rank = _lifecycleRank(state);
+          if (state == AppLifecycleState.resumed || state == AppLifecycleState.detached || rank < highest) {
+            changed.complete();
+          } else {
+            highest = rank;
+          }
+        } else if (state != AppLifecycleState.inactive) {
+          changed.complete();
+        }
       },
     );
+    Timer? handoff;
+    if (androidActivityReturn) {
+      handoff = Timer(const Duration(seconds: 3), () {
+        if (!changed.isCompleted) changed.complete();
+      });
+    }
     try {
       await Future.any([changed.future, session.outcome.future.then((_) {})]);
     } finally {
+      handoff?.cancel();
       listener.dispose();
     }
   }
@@ -104,8 +150,12 @@ final class DeviceAnimeMediaResolver implements AnimeSourceVerificationPort {
         return _abort(session, AnimeMediaResolveStatus.error);
       }
       if (reply['sessionId'] != session.id) return;
-      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.inactive) {
-        await _waitForFocus(session);
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      final androidReturn = session.interactive && campusIsAndroid;
+      if (androidReturn
+          ? lifecycle != null && lifecycle != AppLifecycleState.resumed && lifecycle != AppLifecycleState.detached
+          : lifecycle == AppLifecycleState.inactive) {
+        await _waitForFocus(session, androidActivityReturn: androidReturn);
         if (_active != session) return;
       }
       if (!canResolve()) return session.finish(AnimeMediaResolveStatus.blocked);
@@ -113,7 +163,12 @@ final class DeviceAnimeMediaResolver implements AnimeSourceVerificationPort {
         (item) => item.name == reply['status'],
         orElse: () => AnimeMediaResolveStatus.error,
       );
-      if (status != AnimeMediaResolveStatus.found) return session.finish(status);
+      if (status != AnimeMediaResolveStatus.found) {
+        if (session.interactive && status != AnimeMediaResolveStatus.cancelled) {
+          campusLog('[AnimeResolve] action=verify_source errorType=${status.name}');
+        }
+        return session.finish(status);
+      }
       if (session.interactive) {
         if (session.watch.elapsed >= session.timeout) return session.finish(AnimeMediaResolveStatus.timedOut);
         session.verification = AnimeSourceVerification.fromReply(reply);
@@ -165,9 +220,10 @@ final class DeviceAnimeMediaResolver implements AnimeSourceVerificationPort {
 }
 
 final class _Session {
-  _Session(this.owner, this.request, {this.interactive = false});
+  _Session(this.owner, this.request, {this.interactive = false, this.onBackground});
 
   final bool interactive;
+  final void Function()? onBackground;
   AnimeSourceVerification? verification;
   Duration get timeout => interactive ? const Duration(minutes: 5) : request.timeout;
 

@@ -60,9 +60,9 @@ class MainActivity : FlutterActivity() {
         mangaChallenge = MangaChallengeBridge(this)
         MethodChannel(messenger, "superxd/manga_challenge")
             .setMethodCallHandler(mangaChallenge)
-        animeResolve = AnimeMediaResolveBridge(this)
-        MethodChannel(messenger, "superxd/anime_resolve")
-            .setMethodCallHandler(animeResolve)
+        val animeResolveChannel = MethodChannel(messenger, "superxd/anime_resolve")
+        animeResolve = AnimeMediaResolveBridge(this, animeResolveChannel)
+        animeResolveChannel.setMethodCallHandler(animeResolve)
         MethodChannel(messenger, "superxd/anime_cast")
             .setMethodCallHandler(animeCast)
         mangaFiles = MangaFilePicker(this)
@@ -173,6 +173,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (mangaChallenge?.onResult(requestCode, resultCode, data) == true) return
+        if (animeResolve?.onActivityResult(requestCode, resultCode, data) == true) return
         if (mangaFiles?.onResult(requestCode, resultCode, data) == true) return
         if (mangaStorage?.onResult(requestCode, resultCode, data) == true) return
         super.onActivityResult(requestCode, resultCode, data)
@@ -188,7 +189,7 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         mangaOAuth.close()
         mangaChallenge?.close()
-        animeResolve?.onPause()
+        animeResolve?.close()
         animeCast.onPause()
         mangaFiles?.close()
         mangaStorage?.close()

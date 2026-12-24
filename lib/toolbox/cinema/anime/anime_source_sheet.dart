@@ -6,6 +6,7 @@ import 'package:superxd/domain/anime_kazumi_rule.dart';
 import 'package:superxd/domain/anime_models.dart' show AnimeEpisode, AnimeSubject;
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -213,6 +214,7 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
   Completer<void>? _fetching;
   Completer<void>? _verification;
   _SourceRow? _verified;
+  int _verifiedHandoffRank = -1;
   _Selection? _selection;
   Future<void>? _preparation;
   Map<String, AnimeEpisode>? _savedEpisodes;
@@ -243,15 +245,41 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
     super.dispose();
   }
 
+  static int _lifecycleRank(AppLifecycleState? state) => switch (state) {
+    AppLifecycleState.paused => 0,
+    AppLifecycleState.hidden => 1,
+    AppLifecycleState.inactive => 2,
+    AppLifecycleState.resumed => 3,
+    _ => -1,
+  };
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (_closed) return;
     if (state == AppLifecycleState.resumed) {
+      _verifiedHandoffRank = -1;
       setState(_scheduleUnlock);
       if (_verified case final row?) _retryVerified(row);
-    } else if (state != AppLifecycleState.inactive || !_verificationOverlay) {
-      setState(_cancelAll);
+      return;
     }
+    // 短暂失焦（三端验证窗）保留同时搜索的其他番源与验证会话；
+    // Android 独立验证 Activity 覆盖宿主期间进入 hidden/paused 同样保留在途验证与并行搜索；
+    // 验证完成后交接回程只允许单调回到 resumed，回退到后台立即撤销。
+    if (state == AppLifecycleState.inactive && _verificationOverlay) {
+      if (_verified != null) _verifiedHandoffRank = _lifecycleRank(state);
+      return;
+    }
+    if (campusIsAndroid && state != AppLifecycleState.detached) {
+      if (_verification != null) return;
+      if (_verified != null) {
+        final rank = _lifecycleRank(state);
+        if (rank >= _verifiedHandoffRank) {
+          _verifiedHandoffRank = rank;
+          return;
+        }
+      }
+    }
+    setState(_cancelAll);
   }
 
   void _cancelPreparation() {
@@ -267,18 +295,25 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
     _cancelAll();
   }
 
-  void _cancelAll() {
-    _generation++;
-    _verified = null;
-    _verification?.complete();
-    _verification = null;
+  void _stopBackgroundWork() {
     _stopSearch();
     for (final source in _sources) {
       source.probe?.complete();
       source.probe = null;
-      source.verifying = false;
     }
     _cancelChapters();
+  }
+
+  void _cancelAll() {
+    _generation++;
+    _verified = null;
+    _verifiedHandoffRank = -1;
+    _verification?.complete();
+    _verification = null;
+    _stopBackgroundWork();
+    for (final source in _sources) {
+      source.verifying = false;
+    }
   }
 
   Future<void> _load({bool explicit = false}) async {
@@ -400,7 +435,7 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       job = stream.listen(
         (hit) {
           final row = pending.remove(hit.sourceId);
-          // 用户验证期间，保留同时搜索的其他番源回执；真正退入后台会撤销订阅。
+          // 用户验证页可见期间保留同时搜索的其他番源回执；验证页退后台或主页面退后台会立即撤销订阅。
           if (row == null || !_foreground && !_verificationOverlay) return;
           setState(() {
             row.hit = hit;
@@ -490,10 +525,20 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
     final pending = _verification = Completer<void>();
     setState(() => row.verifying = true);
     try {
-      final done = await port.verifySource(row.id, cancel: pending.future);
+      final done = await port.verifySource(
+        row.id,
+        cancel: pending.future,
+        onBackground: () {
+          // Android 独立验证页自身退入后台（如按 Home）时立即停止其他番源并行搜索与测速，不取消当前验证。
+          if (!_closed && mounted && _verification == pending && !_foreground) {
+            setState(_stopBackgroundWork);
+          }
+        },
+      );
       if (pending.isCompleted || !mounted || !done) return;
-      // 原生对话框关闭时可能先送达结果，稍后才恢复 Flutter 窗口焦点。
+      // 原生对话框或独立验证页关闭时可能先送达结果，稍后才恢复 Flutter 窗口焦点。
       _verified = row;
+      _verifiedHandoffRank = _lifecycleRank(WidgetsBinding.instance.lifecycleState);
       if (_foreground) _retryVerified(row);
     } catch (error, stack) {
       if (pending.isCompleted) return;
@@ -503,6 +548,8 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       if (mounted && _verification == pending) {
         _verification = null;
         setState(() => row.verifying = false);
+        // 若验证结束时宿主仍未在前台且没有待重试项（例如真正退后台后超时/取消），及时停掉并发搜索避免行内永久转圈。
+        if (!_foreground && _verified == null) setState(_cancelAll);
       }
     }
   }

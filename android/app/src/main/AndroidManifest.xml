@@ -193,6 +193,14 @@
             android:process=":manga_challenge"
             android:excludeFromRecents="true"
             android:theme="@android:style/Theme.Material.Light.NoActionBar"/>
+        <activity
+            android:name=".AnimeVerifyActivity"
+            android:exported="false"
+            android:process=":anime_resolve"
+            android:excludeFromRecents="true"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/AnimeVerifyTheme"/>
         <service
             android:name=".AnimeMediaResolveService"
             android:exported="false"

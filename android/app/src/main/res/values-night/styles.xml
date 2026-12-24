@@ -17,4 +17,10 @@
         <!-- 同 values/styles.xml：窗口默认关掉导航栏的系统遮罩。 -->
         <item name="android:enforceNavigationBarContrast">false</item>
     </style>
+    <!-- 动漫番源手动验证页深色主题（同 values/styles.xml）。 -->
+    <style name="AnimeVerifyTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+    </style>
 </resources>

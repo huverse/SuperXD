@@ -306,8 +306,8 @@ final class AnimeSourcesBinding implements AnimeSourcePort, AnimeSourceChallenge
   final AnimeGatewayWorkspace workspace;
 
   @override
-  Future<bool> verifySource(String id, {required Future<void> cancel}) =>
-      workspace.extensionSearch.verifySource(id, workspace.mediaResolver, cancel: cancel);
+  Future<bool> verifySource(String id, {required Future<void> cancel, void Function()? onBackground}) =>
+      workspace.extensionSearch.verifySource(id, workspace.mediaResolver, cancel: cancel, onBackground: onBackground);
 
   final _selections = Expando<_AnimeSelection>();
   // 选源面板按结果对象绑定检索词和授权，多个番并发搜同一来源也不会串词。

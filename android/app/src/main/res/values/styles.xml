@@ -19,4 +19,10 @@
         <!-- 透明导航栏默认会垫一层系统半透明遮罩（三键导航，厂商系统手势导航也有，浅色是白条）；主题的系统栏样式会关掉它（人工决策见 lib/theme/campus_theme.dart），但盖在应用上的开屏画作等浮层不写这一项，窗口默认就关掉。 -->
         <item name="android:enforceNavigationBarContrast">false</item>
     </style>
+    <!-- 动漫番源手动验证页（独立进程 :anime_resolve）：无系统标题栏、跟随系统浅深色，不启用防截屏。 -->
+    <style name="AnimeVerifyTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+    </style>
 </resources>
