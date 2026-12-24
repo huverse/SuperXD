@@ -101,6 +101,21 @@ class _SyncSocket {
       });
 }
 
+class _PlaybackClock extends Fake implements Stopwatch {
+  @override
+  int elapsedMicroseconds = 0;
+  bool running = false;
+  @override
+  void start() => running = true;
+  @override
+  void stop() => running = false;
+  @override
+  void reset() => elapsedMicroseconds = 0;
+  void advance(Duration elapsed) {
+    if (running) elapsedMicroseconds += elapsed.inMicroseconds;
+  }
+}
+
 class _SyncServer {
   _SyncServer(this._server) : _connections = StreamIterator(_server);
 
@@ -129,6 +144,7 @@ class _SyncServer {
     String scheme = 'tcp',
     bool reconnect = false,
     DateTime Function()? now,
+    Stopwatch? playbackClock,
     FutureOr<bool> Function()? beforeConnect,
     SecurityContext? context,
     Duration heartbeat = const Duration(seconds: 20),
@@ -148,6 +164,7 @@ class _SyncServer {
       timeout: timeout,
       retryBase: retry,
       now: now,
+      playbackClock: playbackClock,
     );
     addTearDown(client.close);
     return client;
@@ -756,6 +773,38 @@ void animeSyncplayTests() {
       expect(state['playstate'], containsPair('position', 5.432));
       expect(state['playstate'], containsPair('doSeek', true));
       expect(state['playstate'], containsPair('paused', true));
+    });
+
+    test('两倍速外推十秒、半速重新锚定，暂停和缓冲冻结且不超过片长', () async {
+      final server = await _SyncServer.bind();
+      final clock = _PlaybackClock();
+      final client = server.client(playbackClock: clock);
+      final peer = await _syncLogin(server, client);
+      Future<num> position() async {
+        clock.advance(const Duration(seconds: 10));
+        await peer.send({'State': <String, Object?>{}});
+        final state = await peer.receive('State') as Map<String, dynamic>;
+        return state['playstate']['position'] as num;
+      }
+
+      await client.updatePlayback(positionMs: 1500, paused: false, rate: 2);
+      await peer.receive('State');
+      expect(await position(), 21.5);
+      await client.updatePlayback(positionMs: 21500, paused: false, rate: .5);
+      await peer.receive('State');
+      expect(await position(), 26.5);
+      await client.updatePlayback(positionMs: 26500, paused: false, rate: .5, buffering: true, fromRemote: true);
+      expect(await position(), 26.5);
+      await client.updatePlayback(positionMs: 28000, paused: true, rate: 2, fromRemote: true);
+      expect(await position(), 28);
+      await client.updatePlayback(positionMs: 28000, paused: false, fromRemote: true);
+      expect(await position(), 48);
+      await client.updatePlayback(positionMs: 899500, paused: false, rate: 2, fromRemote: true);
+      expect(await position(), 900);
+      for (final invalid in [0.0, -1.0, double.nan, double.infinity]) {
+        await expectLater(client.updatePlayback(positionMs: 0, paused: false, rate: invalid), throwsArgumentError);
+      }
+      expect(await position(), 900);
     });
 
     test('RTT 先首样本再 0.85 平滑，播放补半程，暂停不追赶', () async {

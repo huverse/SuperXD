@@ -16,7 +16,7 @@
 - anime_sync_pending 按类型和编号保留待确认规则及屏蔽词删除标记。导入上限见 AnimeSyncSnapshot，本机删除标记不含原词，保留上限见 deleteShieldRule。
 - 进度按番与集原位更新，追番和历史在分页前检索排序。搜索词保留最近 searchHistoryLimit 条，无痕时不写搜索与观看历史。见 anime_foundation_test.dart。
 - 取消追番、单删或清空历史时，同事务回收本次失去最后一个关联的手填番剧。仍有追番、进度、季集、校准、源绑定或弹幕映射的保留。
-- 动漫缓存只统计 cache 目录且不跟随符号链接。anime_offline_store.dart 按剧集、来源与线路管理 downloads。重启只读成品标签并核算占用，播放前由 readable 校验文件摘要。成品、暂存和在途预扣共用 quotaBytes，按集或整番清除。
+- 动漫缓存只统计 cache 目录且不跟随符号链接。anime_offline_store.dart 按剧集、来源、条目摘要与线路管理 downloads。附属文件单独验收和补齐。重启只读成品标签并核算占用，播放前由 readable 校验文件摘要。成品、暂存和在途预扣共用 quotaBytes，按集或整番清除。
 - anime_plugin_package.dart 预检扩展归档、清单、静态图标与网络权限，声明式规则和脚本互斥。anime_public_suffixes.dart 提供离线公共后缀表，来源与许可见文件头。
 - anime_plugin_store.dart 保留一份仓库索引和最多 animePluginInstallLimit 个扩展。每个扩展只留当前、上版和待确认包，回滚保留已核对的最高版本。
 - anime_tracker_vault.dart 在 superxd_anime_tracker 管 Bangumi 授权、换票待办和待核对写入。锁内匹配并消费系统回调，凭据提交前复核授权。自动回写绑定本次授权，换票保留，重新登录或换号默认关闭。

@@ -7,6 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:superxd/domain/anime_danmaku_models.dart';
+import 'package:superxd/domain/anime_export.dart';
+import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/gateway/anime/anime_dandan_client.dart';
 import 'package:superxd/gateway/anime/anime_download_queue.dart';
 import 'package:superxd/gateway/anime/anime_syncplay_client.dart';

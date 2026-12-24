@@ -10,6 +10,13 @@ enum AnimeFollowSort { recent, title, rating, airDate }
 enum AnimeFollowLayout { grid, list }
 enum AnimeSkipMode { off, ask, automatic }
 
+/// 不存在于状态表的附属资源未请求。已完成的主视频不受附属资源状态影响。
+enum AnimeSidecarKind { danmaku, subtitle }
+enum AnimeSidecarStatus { pending, completed, failed }
+
+/// 损坏成品可能已无法读取身份，仅返回目录摘要和实际占用的配额。
+typedef AnimeCorruptArtifact = ({String taskKey, int bytes});
+
 /// 0 是本机「未追番」，不作为收藏类型发给 Bangumi。
 enum AnimeFollowStatus {
   none(0, '未追番'),
@@ -281,6 +288,15 @@ final class AnimeFollowRecord {
     subject: subject,
   );
 }
+
+final _animeSourceDigest = RegExp(r'^sha256:[0-9a-f]{64}$');
+
+/// 条目引用可能是带临时参数的地址，进度与离线清单只接受不可逆摘要。
+String? animeSourceDigest(Object? value) => switch (value) {
+  null => null,
+  String text when _animeSourceDigest.hasMatch(text) => text,
+  _ => throw const FormatException('动漫条目摘要无效'),
+};
 
 final class AnimeWatchProgress {
   const AnimeWatchProgress({

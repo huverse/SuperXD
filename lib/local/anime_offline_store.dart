@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:superxd/domain/anime_export.dart';
+import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_log.dart';
 
 const _invalid = FormatException('动漫离线文件不完整或已损坏');
@@ -13,6 +14,11 @@ const _playlist = 'playlist.m3u8';
 const _meta = 'meta.json';
 const _fileLimit = 16388;
 const _metaLimit = 2 << 20;
+const _previewMediaBytes = 64 << 10;
+const _subtitleNames = ['subtitle.srt', 'subtitle.vtt', 'subtitle.ass'];
+const _sidecarNames = ['danmaku.json', ..._subtitleNames];
+AnimeSidecarKind _sidecarKind(String name) =>
+    name == 'danmaku.json' ? AnimeSidecarKind.danmaku : AnimeSidecarKind.subtitle;
 final _hash = RegExp(r'^[0-9a-f]{64}$');
 final _paused = RegExp(r'^video\.mp4\.(\d{1,16})\.([0-9a-f]{64})\.part$');
 final _assetName = RegExp(
@@ -27,11 +33,23 @@ final class AnimeOfflineId {
     required this.episodeId,
     required this.sourceId,
     required this.roadKey,
+    this.sourceDigest,
   });
 
   final String subjectId, episodeId, sourceId, roadKey;
+  final String? sourceDigest;
 
-  List<String> get _fields => [subjectId, episodeId, sourceId, roadKey];
+  // 旧任务没有保存来源条目，保留原目录和原键，不能按片名猜测所属版本。
+  AnimeOfflineId get legacy => AnimeOfflineId(
+    subjectId: subjectId,
+    episodeId: episodeId,
+    sourceId: sourceId,
+    roadKey: roadKey,
+  );
+
+  List<String> get _fields => [
+    subjectId, episodeId, sourceId, roadKey, ?animeSourceDigest(sourceDigest),
+  ];
 
   String get taskKey {
     final fields = _fields;
@@ -58,8 +76,9 @@ final class _Asset {
 }
 
 final class _Task {
-  _Task(this.id);
-  final AnimeOfflineId id;
+  _Task(this.id, {this.claimed = false});
+  AnimeOfflineId id;
+  bool claimed;
   String? plan, etag, targetHash;
   int? total;
   int metaBytes = 0, partialBytes = 0;
@@ -67,6 +86,15 @@ final class _Task {
   String get partialName => '${paused?.staged(_video) ?? _video}.part';
   _ContentDigest? resumeDigest;
   final files = <String, _Asset>{};
+  final requested = <AnimeSidecarKind>{};
+  bool missingSidecar = false;
+  Map<AnimeSidecarKind, AnimeSidecarStatus> get sidecarStatus => {
+    for (final kind in requested) kind: AnimeSidecarStatus.failed,
+    if (files.containsKey('danmaku.json'))
+      AnimeSidecarKind.danmaku: AnimeSidecarStatus.completed,
+    if (_subtitleNames.any(files.containsKey))
+      AnimeSidecarKind.subtitle: AnimeSidecarStatus.completed,
+  };
   final writing = <String>{};
   bool publishing = false;
 
@@ -76,12 +104,15 @@ final class _Task {
 
   Map<String, Object?> metadata(bool publish) => {
     'id': id._fields,
+    if (claimed) 'claim': true,
     'plan': ?plan,
     if (!publish) ...{
       'etag': ?etag,
       'targetHash': ?targetHash,
       'total': ?total,
     },
+    if (publish && requested.isNotEmpty)
+      'sidecars': [for (final kind in requested) kind.name],
     if (publish)
       'files': {
         for (final e in files.entries) e.key: [e.value.length, e.value.digest],
@@ -90,16 +121,25 @@ final class _Task {
 
   static _Task decode(Object? data, String key) {
     if (data case {
-      'id': [String subject, String episode, String source, String road],
+      'id': [String subject, String episode, String source, String road, ...final tail],
     }) {
-      final id = AnimeOfflineId(
+      var id = AnimeOfflineId(
         subjectId: subject,
         episodeId: episode,
         sourceId: source,
         roadKey: road,
+        sourceDigest: switch (tail) {
+          [] => null,
+          [String digest] => digest,
+          _ => throw _invalid,
+        },
       );
-      if (id.taskKey != key) throw _invalid;
-      final task = _Task(id);
+      // 换键时先写双身份清单，目录原子更名是提交点。此前中断仍按旧任务读取。
+      if (id.taskKey != key) {
+        if (data['claim'] != true || id.sourceDigest == null || id.legacy.taskKey != key) throw _invalid;
+        id = id.legacy;
+      }
+      final task = _Task(id, claimed: id.sourceDigest != null && data['claim'] == true);
       final json = data as Map<String, Object?>;
       String? field(String name, RegExp pattern) => switch (json[name]) {
         null => null,
@@ -109,6 +149,11 @@ final class _Task {
       task.plan = field('plan', _hash);
       task.targetHash = field('targetHash', _hash);
       task.etag = field('etag', AnimeOfflineStore.strongTag);
+      if (json['sidecars'] case final List<Object?> names) {
+        for (final kind in AnimeSidecarKind.values) {
+          if (names.take(AnimeSidecarKind.values.length).contains(kind.name)) task.requested.add(kind);
+        }
+      }
       task.total = switch (json['total']) {
         null => null,
         int n when n > 0 => n,
@@ -120,9 +165,13 @@ final class _Task {
         }
         for (final entry in files.entries) {
           if (!_assetName.hasMatch(entry.key)) throw _invalid;
+          final sidecar = _sidecarNames.contains(entry.key);
           if (entry.value case [int length, String digest]
-              when length > 0 && _hash.hasMatch(digest)) {
+              when length > 0 && _hash.hasMatch(digest) && (!sidecar || length <= 8 << 20)) {
             task.files[entry.key] = _Asset(length, digest);
+          } else if (sidecar) {
+            task.requested.add(_sidecarKind(entry.key));
+            task.missingSidecar = true;
           } else {
             throw _invalid;
           }
@@ -172,10 +221,23 @@ File _file(Directory dir, String name) => File(p.join(dir.path, name));
 
 Future<_Task> _load(Directory dir) async {
   await _directory(dir);
-  return _Task.decode(
+  final task = _Task.decode(
     jsonDecode(await _text(_file(dir, _meta), _metaLimit)),
     p.basename(dir.path),
   );
+  // 附件先登记摘要再原子移入文件。两步之间进程退出时，仅把缺失附件恢复为待重试。
+  if (p.basename(dir.parent.path) != '.staging') {
+    for (final name in _sidecarNames) {
+      if (!task.files.containsKey(name)) continue;
+      // 旧成品没有单列附件声明，仍可由原清单中的文件名识别附件。
+      task.requested.add(_sidecarKind(name));
+      if (await _type(_file(dir, name)) == FileSystemEntityType.notFound) {
+        task.missingSidecar = true;
+        task.files.remove(name);
+      }
+    }
+  }
+  return task;
 }
 
 Future<bool> _matches(File file, _Asset asset) async {
@@ -229,8 +291,26 @@ final class AnimeOfflineStore {
   late final _staging = Directory(p.join(_root.path, '.staging'));
   final _tasks = <String, _Task>{};
   final _charges = <String, int>{};
+  // 与计费目录同生共灭。清除队列显示记录不应导致历史续播转向网络。
+  final _published = <String, AnimeOfflineId>{};
+
+  // 旧进度无摘要，只能使用用户认领的确切版本。删除成品时一并释放别名。
+  final _claims = <String, AnimeOfflineId>{};
+  AnimeOfflineId resumeLegacy(AnimeOfflineId id) {
+    final key = id.taskKey;
+    return _published[key] ?? _claims[key] ?? id;
+  }
+
+  void _rememberPublished(String key, _Task task) {
+    _published[key] = task.id;
+    if (task.claimed) _claims[task.id.legacy.taskKey] = task.id;
+  }
+
+  bool hasPublished(String key) => _published.containsKey(key);
+  Iterable<AnimeOfflineId> publishedFor(String subjectId) => _published.values.where((id) => id.subjectId == subjectId);
   int _quota;
   int _used = 0;
+  bool _quotaReady = false;
   int get usedBytes => _used;
   int get quotaBytes => _quota;
   set quotaBytes(int value) {
@@ -241,6 +321,7 @@ final class AnimeOfflineStore {
   Future<void> _tail = Future.value();
   Future<void>? _closing;
   final _publications = <String, AnimeOfflinePublication>{};
+  void Function(String key, AnimeSidecarKind kind)? onInvalidSidecar;
 
   /// 下载队列已停止后撤销旧存储的文件访问权，避免旧页面操作新一代的同名目录。
   Future<void> close() => _closing ??= _close();
@@ -268,6 +349,7 @@ final class AnimeOfflineStore {
   }
 
   void _charge(String key, int delta, {bool existing = false}) {
+    if (!existing && !_quotaReady) throw StateError('离线配额尚未核算');
     if (!existing && delta > 0 && delta > _quota - _used) {
       throw const AnimeOfflineQuotaExceeded();
     }
@@ -279,6 +361,11 @@ final class AnimeOfflineStore {
 
   void _forget(String key) {
     _used -= _charges.remove(key) ?? 0;
+    final id = _published.remove(key);
+    if (_claims.isNotEmpty && id != null) {
+      final legacy = id.legacy.taskKey;
+      if (identical(_claims[legacy], id)) _claims.remove(legacy);
+    }
     _tasks.remove(key);
   }
 
@@ -306,9 +393,12 @@ final class AnimeOfflineStore {
     for (final task in _tasks.values) {
       task.ensureIdle();
     }
+    _quotaReady = false;
     await _checkRoot(create: true);
     _tasks.clear();
     _charges.clear();
+    _published.clear();
+    _claims.clear();
     _used = 0;
     await for (final entry in _root.list(followLinks: false)) {
       final key = p.basename(entry.path);
@@ -337,6 +427,7 @@ final class AnimeOfflineStore {
         _forget(key);
       }
     }
+    _quotaReady = true;
     return [for (final task in _tasks.values) task.id];
   });
 
@@ -344,11 +435,12 @@ final class AnimeOfflineStore {
   Future<List<AnimeOfflineId>> publishedIds({
     required int limit,
     required Set<String> exclude,
+    void Function(String, Map<AnimeSidecarKind, AnimeSidecarStatus>)? onSidecars,
   }) => _serial(() async {
     await _checkRoot();
     final result = <AnimeOfflineId>[];
     for (final key in _charges.keys) {
-      if (result.length >= limit) break;
+      if (result.length >= limit && _published.containsKey(key)) continue;
       if (_tasks.containsKey(key) || exclude.contains(key)) continue;
       try {
         final task = await _load(_path(key, published: true));
@@ -356,7 +448,10 @@ final class AnimeOfflineStore {
             task.files.containsKey(_playlist)) {
           throw _invalid;
         }
+        _rememberPublished(key, task);
+        if (result.length >= limit) continue;
         result.add(task.id);
+        onSidecars?.call(key, task.sidecarStatus);
       } on FormatException catch (error, stack) {
         // 无法核实身份的成品仍计入配额，交由显式清理回收。
         campusLog(
@@ -441,6 +536,55 @@ final class AnimeOfflineStore {
     task.metaBytes = bytes.length;
   }
 
+  /// 只在用户认领后换键。新旧元数据共存期间仍受配额约束，文件和分片不复制。
+  Future<void> claimLegacy(AnimeOfflineId id, {required bool published}) => _serial(() async {
+    await _checkRoot();
+    final key = id.taskKey;
+    final oldKey = id.legacy.taskKey;
+    if (key == oldKey || _readers.containsKey(oldKey) || _charges.containsKey(key) ||
+        await _type(_path(key, published: true)) != FileSystemEntityType.notFound ||
+        await _type(_path(key)) != FileSystemEntityType.notFound) {
+      throw StateError('离线任务正在使用或已有此版本');
+    }
+    final dir = _path(oldKey, published: published);
+    final task = published ? await _load(dir) : await _task(oldKey);
+    task.ensureIdle();
+    final meta = _file(dir, _meta);
+    final previous = await _length(meta);
+    if (task.id.sourceDigest != null || previous == 0 || !published && previous != task.metaBytes) throw _invalid;
+    final bytes = utf8.encode(jsonEncode({
+      ...task.metadata(published),
+      'id': id._fields,
+      'claim': true,
+    }));
+    if (bytes.length > _metaLimit) throw _invalid;
+    final temp = _file(_staging, '.claim-$key');
+    _charge(oldKey, bytes.length);
+    var saved = false;
+    try {
+      await temp.create(exclusive: true);
+      await temp.writeAsBytes(bytes, flush: true);
+      await temp.rename(meta.path);
+      saved = true;
+      task.metaBytes = bytes.length;
+      await _publications.remove(oldKey)?._revoke();
+      await dir.rename(_path(key, published: published).path);
+    } finally {
+      _charge(oldKey, saved ? -previous : -bytes.length);
+      if (!saved && await _type(temp) == FileSystemEntityType.file) await temp.delete();
+    }
+    _charges[key] = _charges.remove(oldKey)!;
+    task.id = id;
+    task.claimed = true;
+    if (published) {
+      _published.remove(oldKey);
+      _rememberPublished(key, task);
+    } else {
+      _tasks.remove(oldKey);
+      _tasks[key] = task;
+    }
+  });
+
   Future<void> stage(AnimeOfflineId id) => _serial(() async {
     final key = id.taskKey;
     await _checkRoot();
@@ -485,7 +629,7 @@ final class AnimeOfflineStore {
       task.partialBytes = 0;
       task.paused = null;
     }
-    final replacement = _Task(task.id)..plan = fingerprint;
+    final replacement = _Task(task.id, claimed: task.claimed)..plan = fingerprint;
     await _save(key, replacement);
     _tasks[key] = replacement;
   });
@@ -501,7 +645,11 @@ final class AnimeOfflineStore {
     _charge(key, -charge);
   }
 
-  Future<bool> hasFile(String key, String name) async {
+  Future<bool> hasFile(String key, String name) async =>
+      await verifiedLength(key, name) != null;
+
+  /// 复用暂存前校验摘要，将实际长度交给下载进度，避免再次读取文件。
+  Future<int?> verifiedLength(String key, String name) async {
     final task = await _serial(() async {
       final task = await _task(key);
       if (!task.writing.add(name)) throw StateError('文件正在使用');
@@ -509,12 +657,12 @@ final class AnimeOfflineStore {
     });
     try {
       final asset = task.files[name];
-      if (asset == null) return false;
+      if (asset == null) return null;
       final file = _file(_path(key), asset.staged(name));
-      if (await _matches(file, asset)) return true;
+      if (await _matches(file, asset)) return asset.length;
       await _removeFile(key, file, asset.length);
       task.files.remove(name);
-      return false;
+      return null;
     } finally {
       task.writing.remove(name);
     }
@@ -632,7 +780,7 @@ final class AnimeOfflineStore {
               task.targetHash != targetHash ||
               task.total != total)) {
         // 丢弃旧正文后才登记新校验器，任一步中断都不会把旧字节认作新版。
-        final updated = _Task(task.id)
+        final updated = _Task(task.id, claimed: task.claimed)
           ..plan = task.plan
           ..etag = etag
           ..targetHash = targetHash
@@ -691,7 +839,10 @@ final class AnimeOfflineStore {
   }
 
   /// 整集逐片核验和改名仅锁本任务。只有最后一次目录改名会改变离线可见性。
-  Future<void> commit(String key, {void Function()? beforePublish}) async {
+  Future<void> commit(String key, {
+    void Function()? beforePublish,
+    Set<AnimeSidecarKind> sidecars = const {},
+  }) async {
     final dir = _path(key);
     final target = _path(key, published: true);
     final task = await _serial(() async {
@@ -704,6 +855,9 @@ final class AnimeOfflineStore {
     });
     try {
       await _validate(dir, task, staged: true);
+      task.requested
+        ..clear()
+        ..addAll(sidecars);
       await _save(key, task, publish: true);
       final renamed = <MapEntry<String, _Asset>>[];
       try {
@@ -723,6 +877,7 @@ final class AnimeOfflineStore {
           beforePublish?.call();
           await dir.rename(target.path);
           _tasks.remove(key);
+          _rememberPublished(key, task);
         });
       } catch (_) {
         // 维持同一会话可重试。如果设备中途退出，initialize 也能靠成品清单恢复。
@@ -739,10 +894,108 @@ final class AnimeOfflineStore {
     }
   }
 
+  /// 只给已发布的同一集补齐声明过的附件。正文、清单都先在暂存区写完，
+  /// 失败或取消时不移动主视频，也不撤销已有播放租约。
+  Future<void> addSidecar(
+    String key,
+    String name,
+    List<int> data, {
+    required Future<void> Function() authorize,
+    required void Function() beforePublish,
+    required Future<void> cancel,
+  }) async {
+    while (true) {
+      // 网络授权回调可能等待系统状态，不能占用其它剧集的元数据锁。
+      await authorize();
+      Future<void>? wait;
+      await _serial(() async {
+        if (_readers.containsKey(key)) {
+          wait = (_readersDone[key] ??= Completer<void>()).future;
+          return;
+        }
+        await _writeSidecar(key, name, data, beforePublish);
+      });
+      if (wait == null) return;
+      // 当前集导出、校验期间不持有全局锁。取消时可立即释放队列并发槽。
+      if (!await Future.any([wait!.then((_) => true), cancel.then((_) => false)])) {
+        throw StateError('附件下载已取消');
+      }
+    }
+  }
+
+  Future<void> _writeSidecar(
+    String key, String name, List<int> data, void Function() beforePublish,
+  ) async {
+    final kind = switch (name) {
+      'danmaku.json' => AnimeSidecarKind.danmaku,
+      'subtitle.srt' || 'subtitle.vtt' || 'subtitle.ass' => AnimeSidecarKind.subtitle,
+      _ => throw _invalid,
+    };
+    if (data.isEmpty || data.length > (kind == AnimeSidecarKind.danmaku ? 8 << 20 : 2 << 20)) throw _invalid;
+    await _checkRoot();
+    final dir = _path(key, published: true);
+    final task = await _load(dir);
+    final staged = _path(key);
+    final target = _file(dir, name);
+    if (task.sidecarStatus[kind] != AnimeSidecarStatus.failed ||
+        task.files.length >= _fileLimit ||
+        await _type(target) != FileSystemEntityType.notFound ||
+        await _type(staged) != FileSystemEntityType.notFound) {
+      throw _invalid;
+    }
+    final oldMeta = _file(dir, _meta);
+    final previous = await _length(oldMeta);
+    final file = _file(staged, name);
+    var saved = false, published = false;
+    beforePublish();
+    _charge(key, data.length);
+    try {
+      await staged.create();
+      await file.create(exclusive: true);
+      await file.writeAsBytes(data, flush: true);
+      final digest = (await sha256.bind(file.openRead()).first).toString();
+      task.files[name] = _Asset(data.length, digest);
+      await _save(key, task, publish: true);
+      beforePublish();
+      await _file(staged, _meta).rename(oldMeta.path);
+      saved = true;
+      beforePublish();
+      await file.rename(target.path);
+      published = true;
+    } finally {
+      _charge(key, saved ? -previous : -task.metaBytes);
+      if (!published) _charge(key, -data.length);
+      if (await _type(staged) == FileSystemEntityType.directory) {
+        await staged.delete(recursive: true);
+      }
+    }
+  }
+
+  /// 已登记的附件损坏只移除这一份缓存，不能让损坏清理误删正常主片。
+  /// 清单保留附件声明，重启后仍能确认哪些附件需要补齐。
+  Future<void> _checkSidecar(FileSystemEntity file, String name, _Task task) async {
+    final entry = task.files[name];
+    if (entry != null && file is File && await _matches(file, entry)) return;
+    await _serial(() async {
+      final current = await _type(file);
+      if (current == FileSystemEntityType.link) {
+        await Link(file.path).delete();
+      } else if (current == FileSystemEntityType.file) {
+        await File(file.path).delete();
+      } else if (current != FileSystemEntityType.notFound) {
+        // 非普通附件不跟随、不递归清除。避免把异常目录归为损坏的主视频。
+        throw StateError('离线附件路径无效');
+      }
+    });
+    task.files.remove(name);
+    task.missingSidecar = true;
+  }
+
   Future<void> _validate(
     Directory dir,
     _Task task, {
     bool staged = false,
+    bool preview = false,
   }) async {
     final files = task.files;
     final hls = files.containsKey(_playlist);
@@ -754,12 +1007,38 @@ final class AnimeOfflineStore {
       for (final e in files.entries) staged ? e.value.staged(e.key) : e.key,
     };
     await for (final file in dir.list(followLinks: false)) {
-      if (file is! File || !expected.remove(p.basename(file.path))) {
+      final name = p.basename(file.path);
+      if (!staged && _sidecarNames.contains(name)) {
+        expected.remove(name);
+        await _checkSidecar(file, name, task);
+      } else if (file is! File || !expected.remove(name)) {
         throw _invalid;
       }
     }
+    if (!staged && expected.isNotEmpty) {
+      // 并发校验可能已清掉损坏附件。复核剩余清单时只允许缺少附件。
+      for (final name in _sidecarNames) {
+        if (expected.remove(name)) {
+          files.remove(name);
+          task.missingSidecar = true;
+        }
+      }
+    }
     if (expected.isNotEmpty) throw _invalid;
+    // 每集只预读有界的短媒体。目录成品先写媒体、最后写清单，清单之后改动的媒体须提前复验。
+    final publishedAt = preview ? await _file(dir, _meta).lastModified() : null;
+    var previewBudget = _previewMediaBytes;
     for (final entry in files.entries) {
+      if (!staged && _sidecarNames.contains(entry.key)) continue;
+      if (publishedAt != null && (entry.key == _video || entry.key.startsWith('seg_'))) {
+        if (entry.value.length > previewBudget) {
+          final stat = await asset(entry.key).stat();
+          if (stat.type != FileSystemEntityType.file || stat.size != entry.value.length) throw _invalid;
+          if (!stat.modified.isAfter(publishedAt)) continue;
+        } else {
+          previewBudget -= entry.value.length;
+        }
+      }
       if (!await _matches(asset(entry.key), entry.value)) throw _invalid;
     }
     if (hls) {
@@ -805,13 +1084,27 @@ final class AnimeOfflineStore {
       }
       if (!text.startsWith('#EXTM3U') || !media || !ended) throw _invalid;
     }
+    if (!staged && task.missingSidecar) {
+      final key = p.basename(dir.path);
+      final length = files.values.fold<int>(await _length(_file(dir, _meta)), (sum, file) => sum + file.length);
+      _charge(key, length - (_charges[key] ?? 0), existing: true);
+      for (final entry in task.sidecarStatus.entries) {
+        if (entry.value == AnimeSidecarStatus.failed) onInvalidSidecar?.call(key, entry.key);
+      }
+    }
   }
 
-  Future<Directory?> _readable(String key) async {
+  Future<Directory?> _readable(
+    String key, {
+    required bool preview,
+    void Function(Map<AnimeSidecarKind, AnimeSidecarStatus>)? onSidecars,
+  }) async {
     final dir = _path(key, published: true);
     if (await _type(dir) == FileSystemEntityType.notFound) return null;
     try {
-      await _validate(dir, await _load(dir));
+      final task = await _load(dir);
+      await _validate(dir, task, preview: preview);
+      onSidecars?.call(task.sidecarStatus);
       return dir;
     } on FormatException catch (error, stack) {
       campusLog(
@@ -822,13 +1115,33 @@ final class AnimeOfflineStore {
   }
 
   final _readers = <String, int>{};
+  final _readersDone = <String, Completer<void>>{};
 
-  Future<Directory?> readable(String key) => _verify(key, (dir) => dir);
+  Future<Directory?> readable(
+    String key, {
+    void Function(Map<AnimeSidecarKind, AnimeSidecarStatus>)? onSidecars,
+  }) => _verify(key, (dir) => dir, onSidecars: onSidecars);
 
   Future<AnimeOfflinePublication?> publication(String key) => _verify(
     key,
     (dir) => _publications[key] ??= AnimeOfflinePublication._(dir),
   );
+
+  /// 选集仅取得成品代次，切集时复验该代次的完整摘要后才交付播放与投屏权限。
+  Future<({Directory directory, bool Function() isCurrent, Future<AnimeOfflinePublication> Function() verify})?>
+  previewEpisode(String key) => _verify(key, (dir) {
+    final original = _publications[key] ??= AnimeOfflinePublication._(dir);
+    return (
+      directory: dir,
+      isCurrent: original.isCurrent,
+      verify: () async {
+        if (!original.isCurrent() || !identical(await publication(key), original) || !original.isCurrent()) {
+          throw _invalid;
+        }
+        return original;
+      },
+    );
+  }, preview: true);
 
   final _exports = <Future<void>>{};
 
@@ -887,6 +1200,9 @@ final class AnimeOfflineStore {
     String key,
     T Function(Directory dir) verified, {
     bool clean = false,
+    bool preview = false,
+    void Function(AnimeCorruptArtifact)? onCorrupt,
+    void Function(Map<AnimeSidecarKind, AnimeSidecarStatus>)? onSidecars,
   }) async {
     final available = await _serial(() async {
       // 清空工作区后尚无队列任务，首次只读查询不用重建下载目录。
@@ -904,16 +1220,20 @@ final class AnimeOfflineStore {
     });
     if (!available) return null;
     try {
-      final result = await _readable(key);
-      if (clean && result == null) {
+      final result = await _readable(key, preview: preview, onSidecars: onSidecars);
+      if (result == null && onCorrupt != null) {
         await _serial(() async {
-          if (_readers[key] != 1 || _tasks.containsKey(key)) return;
+          if (_tasks.containsKey(key)) return;
           final dir = _path(key, published: true);
-          await _publications.remove(key)?._revoke();
-          if (await _type(dir) != FileSystemEntityType.notFound) {
+          if (await _type(dir) != FileSystemEntityType.directory) return;
+          final artifact = (taskKey: key, bytes: _charges[key] ?? 0);
+          if (clean) {
+            if (_readers[key] != 1) return;
+            await _publications.remove(key)?._revoke();
             await dir.delete(recursive: true);
+            _forget(key);
           }
-          _forget(key);
+          onCorrupt(artifact);
         });
       }
       if (result == null || _closing != null) return null;
@@ -927,6 +1247,7 @@ final class AnimeOfflineStore {
   void _releaseReader(String key) {
     if (_readers[key] == 1) {
       _readers.remove(key);
+      _readersDone.remove(key)?.complete();
     } else {
       _readers[key] = _readers[key]! - 1;
     }
@@ -982,12 +1303,31 @@ final class AnimeOfflineStore {
     }
   });
 
-  Future<void> cleanCorrupt() async {
+  /// 仅由用户主动触发整库校验。跳过仍在补写附件的队列项与暂存区。
+  Future<List<AnimeCorruptArtifact>> listCorruptArtifacts({
+    bool Function(String key)? skip,
+  }) async {
     if (_closing != null) throw StateError('动漫离线存储已关闭');
     await _checkRoot();
+    final result = <AnimeCorruptArtifact>[];
     await for (final dir in _root.list(followLinks: false)) {
       final key = p.basename(dir.path);
-      if (_hash.hasMatch(key)) await _verify(key, (dir) => dir, clean: true);
+      if (dir is! Directory || !_hash.hasMatch(key) || skip?.call(key) == true) continue;
+      await _verify(key, (dir) => dir, onCorrupt: result.add);
+    }
+    return result;
+  }
+
+  /// 预览后内容可能已修复。清理时在同一份读锁下再校验，成功才释放配额。
+  Future<bool> cleanCorruptArtifact(String key) async {
+    var removed = false;
+    await _verify(key, (dir) => dir, clean: true, onCorrupt: (_) => removed = true);
+    return removed;
+  }
+
+  Future<void> cleanCorrupt() async {
+    for (final item in await listCorruptArtifacts()) {
+      await cleanCorruptArtifact(item.taskKey);
     }
   }
 }
