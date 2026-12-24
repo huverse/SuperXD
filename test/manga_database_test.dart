@@ -96,6 +96,41 @@ void main() {
     addTearDown(() => root.delete(recursive: true));
   });
 
+  test('v11 书库升级后按追踪服务与新旧媒体编号通过索引反查收藏', () async {
+    final db = MangaDatabase(path.join(root.path, 'v11.db'));
+    await db.open();
+    addTearDown(db.close);
+    await db.raw.execute('DROP INDEX IF EXISTS manga_track_media');
+    final onShelf = await _seed(db, '旧档案');
+    final otherTracker = await _seed(db, '其他追踪源');
+    final offShelf = await _seed(db, '已移出', favorite: false);
+    final byTitle = await _seed(db, '合成漫画 A');
+    final bangumi = MangaTrackerProvider.bangumi;
+    await db.raw.insert('manga_track', {
+      'manga_id': onShelf, 'tracker_id': bangumi.syncId, 'library_id': '0', 'media_id_int': 19, 'media_id': '21',
+    });
+    for (final (mangaId, provider) in [(otherTracker, MangaTrackerProvider.aniList), (offShelf, bangumi)]) {
+      await db.upsertTrackerEntry(MangaTrackerEntryView(mangaId: mangaId, provider: provider, mediaId: 21, title: '样本'));
+    }
+    await db.raw.setVersion(11);
+    await db.close();
+    await db.open(mustExist: true);
+    final plan = await db.raw.rawQuery('''
+      EXPLAIN QUERY PLAN SELECT manga_id FROM manga_track
+      WHERE tracker_id=? AND COALESCE(NULLIF(CAST(media_id_int AS TEXT),'0'),media_id)=?
+      ORDER BY manga_id LIMIT 1''', [bangumi.syncId, '19']);
+    expect(plan.map((row) => row['detail']).join(), contains('manga_track_media'));
+    expect(await db.findLibraryManga('合成漫画 A', bangumiBookId: 19), onShelf);
+    expect(await db.findLibraryManga('旧档案', bangumiBookId: 21), isNull);
+    expect(await db.findLibraryManga(' 合成漫画 a ', bangumiBookId: 21), byTitle);
+    expect(await db.findLibraryManga('已移出'), isNull);
+    expect(await db.findLibraryManga('合成漫画'), isNull);
+    expect(await db.findLibraryManga('旧档案'), onShelf);
+    await db.upsertTrackerEntry(MangaTrackerEntryView(mangaId: onShelf, provider: bangumi, mediaId: 21, title: '样本'));
+    expect(await db.findLibraryManga('合成漫画 A', bangumiBookId: 21), onShelf);
+    expect(await db.findLibraryManga('合成漫画 A', bangumiBookId: 19), byTitle);
+  });
+
   test('书架与本地源按可见章名、章号和本地原文件名搜索，分页前匹配', () async {
     final db = MangaDatabase(path.join(root.path, 'chapter-search.db'));
     await db.open();
@@ -159,7 +194,7 @@ void main() {
       await db.raw.setVersion(9);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 11);
+      expect(await db.raw.getVersion(), MangaDatabase.schemaVersion);
       final repos = await db.pluginRepos();
       final old = repos.first;
       expect((old.id, old.url, old.version, old.expiresAt), ('official', official, 6, expiry));
@@ -228,7 +263,7 @@ void main() {
       await db.raw.setVersion(7);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 11);
+      expect(await db.raw.getVersion(), MangaDatabase.schemaVersion);
       final prefs = await db.preferences();
       expect(prefs.downloadedOnly, !first);
       expect(prefs.downloaded, first ? MangaFilter.any : MangaFilter.exclude);
@@ -267,7 +302,7 @@ void main() {
       await db.raw.setVersion(6);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 11);
+      expect(await db.raw.getVersion(), MangaDatabase.schemaVersion);
       final state = await db.syncState(config);
       expect(state.summary.allowWeakEtagCompat, isFalse);
       expect(state.summary.remote!.kind, MangaRemoteValidatorKind.strongEtag);
@@ -287,7 +322,7 @@ void main() {
       await db.raw.setVersion(5);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 11);
+      expect(await db.raw.getVersion(), MangaDatabase.schemaVersion);
       expect((await db.library()).single.title, '原书');
       if (attempt == 0) {
         await db.raw.insert('manga_sync_state', {
@@ -359,7 +394,7 @@ void main() {
     await db.raw.setVersion(3);
     await db.close();
     await db.open(mustExist: true);
-    expect(await db.raw.getVersion(), 11);
+    expect(await db.raw.getVersion(), MangaDatabase.schemaVersion);
     final books = await db.library();
     expect(books, hasLength(18));
     for (final query in [

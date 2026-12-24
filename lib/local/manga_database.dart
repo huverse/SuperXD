@@ -39,6 +39,10 @@ const _defaultCategoryName = '默认';
 const _localSourceName = '本地';
 const mangaLocalPreviewLimit = 10;
 
+// 与 BackupTracking.effectiveMediaId 一致，旧记录的非零整数编号优先于新字段。
+const _mediaIdSql = "COALESCE(NULLIF(CAST(media_id_int AS TEXT),'0'),media_id)";
+const _mediaIndex = 'CREATE INDEX IF NOT EXISTS manga_track_media ON manga_track(tracker_id,$_mediaIdSql,manga_id)';
+
 typedef MangaReaderLocation = ({
   int chapterId,
   bool downloadedOnly,
@@ -133,6 +137,7 @@ final _schema = [
     private INTEGER NOT NULL DEFAULT 0, media_id TEXT,
     PRIMARY KEY(manga_id,tracker_id)
   )''',
+  _mediaIndex,
   '''CREATE TABLE manga_library_summary (
     manga_id INTEGER PRIMARY KEY,
     total_count INTEGER NOT NULL, read_count INTEGER NOT NULL, unread_count INTEGER NOT NULL,
@@ -232,6 +237,7 @@ final class MangaDatabase {
   MangaDatabase(this.dbPath, {String? baseDirectory})
     : baseDirectory = baseDirectory ?? p.dirname(dbPath);
 
+  static const schemaVersion = 12;
   final String dbPath;
   final String baseDirectory;
   Database? _database;
@@ -251,7 +257,7 @@ final class MangaDatabase {
     _database ??= await databaseFactory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
-        version: 11,
+        version: schemaVersion,
         rollbackActiveTransactionOnOpen: true,
         onConfigure: (database) async {
           await database.execute('PRAGMA foreign_keys = ON');
@@ -292,6 +298,7 @@ final class MangaDatabase {
           }
           if (from < 10) await _addColumns(database, 'manga_plugin_repo', _repoColumns);
           if (from < 11) await _addColumns(database, 'offline_chapter', const [_externalPathColumn]);
+          if (from < 12) await database.execute(_mediaIndex);
         },
       ),
     );
@@ -475,6 +482,23 @@ final class MangaDatabase {
       'auto_scroll_seconds': settings.autoScrollSeconds,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   });
+
+  // 同名但追踪编号冲突的作品不可代替原作。两条查找路径分别用追踪和书架索引。
+  Future<int?> findLibraryManga(String title, {int? bangumiBookId}) async {
+    final provider = MangaTrackerProvider.bangumi.syncId;
+    final id = bangumiBookId != null && bangumiBookId > 0 ? bangumiBookId.toString() : null;
+    final rows = await raw.rawQuery('''
+      SELECT COALESCE(
+        (SELECT t.manga_id FROM manga_track t CROSS JOIN manga m ON m.id=t.manga_id
+          WHERE t.tracker_id=? AND $_mediaIdSql=? AND m.favorite=1
+          ORDER BY t.manga_id LIMIT 1),
+        (SELECT m.id FROM manga m LEFT JOIN manga_track t ON t.manga_id=m.id AND t.tracker_id=?
+          WHERE m.favorite=1 AND m.title=? COLLATE NOCASE AND m.title<>''
+            AND (? IS NULL OR COALESCE($_mediaIdSql,'0')='0')
+          ORDER BY m.id LIMIT 1)
+      ) AS id''', [provider, id, provider, title.trim(), id]);
+    return rows.single['id'] as int?;
+  }
 
   Future<List<MangaLibraryEntry>> library({
     MangaLibraryPreferences preferences = const MangaLibraryPreferences(),

@@ -50,7 +50,7 @@ void main() {
     ),
   );
 
-  test('v10 升级为 v11 并重复迁移，保留私有章和新发布的外部章', () async {
+  test('v10 升级并重复迁移，保留私有章和新发布的外部章', () async {
     // 还原旧表结构，不依赖新版 SQLite 的删列语法。
     await db.raw.execute('DROP TABLE offline_chapter');
     await db.raw.execute('''CREATE TABLE offline_chapter(
@@ -73,7 +73,7 @@ void main() {
       await db.raw.setVersion(10);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 11);
+      expect(await db.raw.getVersion(), MangaDatabase.schemaVersion);
       final columns = await db.raw.rawQuery('PRAGMA table_info(offline_chapter)');
       final column = columns.singleWhere((row) => row['name'] == 'external_path');
       expect((column['type'], column['notnull']), ('TEXT', 0));

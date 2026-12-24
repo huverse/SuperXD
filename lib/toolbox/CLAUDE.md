@@ -5,6 +5,7 @@
 # 文件职责
 
 - toolbox_catalog.dart 经影院的共享入口打开公开番单。channel_file_publisher.dart 复用文件通道进行系统文本分享，鸿蒙碰一碰只在分享预览内生效。
+- toolbox_models.dart 的 MangaBookTarget 从路由接收原作书名和 Bangumi 编号，解锁后再定位。
 - toolbox_runtime.dart 分别接收影院模式偏好、动漫工作区工厂、界面绑定和播放入口。动漫走独立队列，见 cinema/CLAUDE.md。
 - toolbox_module.dart 的 ToolboxShortcut.flag 由路由、侧栏与桌面入口共同核对，关闭后回到所属工具。电影院保留原有两个分段。
 

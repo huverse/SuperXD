@@ -16,6 +16,7 @@
 - manga_pin_lock.dart 管数字密码输入与验证。manga_page.dart 首次解锁后才加载书架或桌面续读，切后台遮盖子路由，回前台复核锁定时限。模块、密码页和阅读器分别持有防截屏请求。
 - manga_service.dart 的 MangaOAuthInbox 限时暂存最多 16 条去重的追踪回调与仓库链接，协议同意、漫画放行、开屏结束且应用在前台时消费。锁定或无法核对时不发全局授权提示，manga_trackers_page.dart 仍接收授权结果并保留手动输入。
 - manga_page.dart 的 openMangaAddRepoLink 经 MangaAccessGuard 解锁后才检查仓库。手动添加与链接共用 manga_extensions_page.dart 的 promptAddMangaExtensionRepo，验签并展示公钥指纹，用户确认后才保存仓库并固定第三方公钥。
+- manga_page.dart 经 MangaAccessGuard 解锁后处理 MangaBookTarget。优先查 Bangumi 书籍编号，再查无编号冲突的同名收藏。未命中时由 manga_global_search_page.dart 预填书名，用户点击搜索才向图源提交。
 - manga_trackers_page.dart 管追踪授权、逐书绑定、拉取、编辑推送及本机解绑。授权页入场前关闭恢复快照，退场后解除。支持范围见 manga_tracker_models.dart。
 - manga_brand_icons.dart 按追踪服务与自托管类型展示 Mihon 原图，OPDS 用通用书本。矢量按需无损解压，来源见 assets/third_party_notices.txt。
 - manga_plugin_icon.dart 用 MangaCover 显示本机图标，目录行离屏取消，旧包回退拼图。浏览、搜源和迁移复用图源标识。深浅色与取消测试见 manga_plugin_icon_test.dart。
@@ -87,6 +88,7 @@
 # 测试
 
 - app_pr7_polish_test.dart、manga_m4_ui_test.dart 守护打开漫画、密码锁、工具页、设置、分类、备份、更新范围、图源和扩展的重试状态，以及返回设置时的滚动位置。
+- anime_app_integration_test.dart 和 manga_mihon_parity_ui_test.dart 覆盖关联漫画路由、追踪匹配、同名收藏、密码锁和手动搜源。
 - manga_route_sheet_test.dart 核对换线保留目录并禁用旧操作，远端目录本页排序、筛选和重置保留入架标记与本机封面。
 - manga_ui_test.dart 覆盖门禁、五栏入口矩阵、单分类零占位、书架、详情、历史、分类、归档与目录导入、单页系统分享、临时副本回收、备份与清除数据。manga_navigation_test.dart 守护五栏滚动、拖动与读屏、浏览子栏切换与回顶、头图对比度。
 - manga_ui_support.dart 提供漫画测试运行环境，协调本机文件操作和组件时钟。

@@ -66,6 +66,7 @@
 - openChapter 仅排队查询位置与建立会话。每次开章重新枚举，重扫、恢复或关库会取消枚举。最近三章以弱引用复用会话页清单，最后一个阅读租约释放后才能清理章节。
 - 单页导出按探测格式暂存 JPEG、PNG 或 WebP。iOS 保存 WebP 要转 JPEG，巨图在暂存前拒绝。
 - 工作区启动与关闭时收回导入暂存及专属缓存。开库时 SQLite 报损坏则读写报错，仍允许用户在百宝箱确认清除。远端队列对账失败保留本地书架和清除能力，见 manga_database_test.dart 与 manga_download_queue_test.dart。
+- manga_database.dart 的 findLibraryManga 以 Bangumi 追踪编号优先，再匹配无冲突的同名书架条目。manga_track_media 兼容新旧远端编号。
 - manga_database.dart 管 manga.db。source 存图源，manga 按源与地址识别，chapter 按书与地址识别。category 的默认分类由触发器保护，manga_category 保存用户分类。指定分类和入架在同一事务完成。setChapters 分片提交已读和书签，每批只重算受影响的书。
 - manga_app_pref.settings 用 JSON 保存一份设备级漫画设置，含默认关闭的自动切线，旧记录缺读图上限时用默认档。升级按列补齐 manga_update_pref 的 skip_unstarted 和 refresh_metadata。删除分类同步清理入架、更新和自动下载规则中的引用。
 - manga_database.dart 分批重建检索字段与书架摘要。unreadDownloads 按选书顺序与队列容量取可下载的未读章。manga_workspace.dart 统计目录占用和清理孤立封面时不跟随符号链接，读图缓存清理交给 manga_offline_store.dart 跳过在读租约。

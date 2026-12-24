@@ -2,6 +2,27 @@ import 'dart:async';
 
 import 'package:image_picker/image_picker.dart' show ImageSource;
 
+/// /toolbox/manga 的可选寻书参数。只通过路由 extra 传递，书名不写入路径。
+final class MangaBookTarget {
+  const MangaBookTarget({required this.initialQuery, this.bangumiBookId});
+
+  final String initialQuery;
+  final int? bangumiBookId;
+
+  bool get valid => initialQuery.trim().isNotEmpty && initialQuery.length <= 512 &&
+      !initialQuery.contains('\u0000') && (bangumiBookId == null || bangumiBookId! > 0);
+
+  Map<String, Object?> toJson() => {'initialQuery': initialQuery, 'bangumiBookId': bangumiBookId};
+
+  static MangaBookTarget? fromExtra(Object? extra) {
+    if (extra is! Map<String, Object?>) return null;
+    final title = extra['initialQuery'], id = extra['bangumiBookId'];
+    if (title is! String || id is! int?) return null;
+    final target = MangaBookTarget(initialQuery: title.trim(), bangumiBookId: id);
+    return target.valid ? target : null;
+  }
+}
+
 // 取一张图（相册或相机）：取图与缓存副本清理在 page 层，百宝箱不依赖它，由组合根注入。
 // 返回压缩后的副本路径与 discard（删掉这次取图留在缓存里的副本），用完必须调用 discard；取消返回空。
 typedef ToolboxImagePick = Future<({String path, Future<void> Function() discard})?> Function({

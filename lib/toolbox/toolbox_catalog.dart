@@ -25,6 +25,7 @@ import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_shared_list_page.dart';
 import 'package:superxd/toolbox/short_video/short_video_page.dart';
 import 'package:superxd/toolbox/short_video/short_video_service.dart';
+import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
@@ -108,10 +109,10 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
     flag: mangaFlag,
     // 进入页面后再读自身路由。pageBuilder 的 context 仍属于上一级。
     builder: (_) => Builder(
-      builder: (context) => MangaPage(
-        runtime: runtime,
-        resumeReading: GoRouter.maybeOf(context) != null && GoRouterState.of(context).extra == 'nav.manga',
-      ),
+      builder: (context) {
+        final extra = GoRouter.maybeOf(context) == null ? null : GoRouterState.of(context).extra;
+        return MangaPage(runtime: runtime, resumeReading: extra == 'nav.manga', target: MangaBookTarget.fromExtra(extra));
+      },
     ),
     openShared: (card) => card is MangaReadingListShare ? MangaSharedListPage(runtime: runtime, card: card) : null,
     openService: (context) => MangaService.open(

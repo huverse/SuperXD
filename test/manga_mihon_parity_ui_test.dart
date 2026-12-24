@@ -17,6 +17,7 @@ import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_library_view.dart';
 import 'package:superxd/toolbox/manga/manga_maintenance_page.dart';
@@ -28,6 +29,7 @@ import 'package:superxd/toolbox/manga/manga_sync_page.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_settings_sheet.dart';
+import 'package:superxd/toolbox/toolbox_models.dart';
 
 import 'manga_mihon_library_checks.dart';
 import 'manga_mihon_reader_checks.dart';
@@ -55,6 +57,21 @@ void main() {
   registerMihonLibraryChecks();
   registerMihonReaderChecks();
   group('漫画设置与密码锁', _settings);
+
+  test('寻书参数兼容仅有标题的入口，拒绝无效编号和超出搜源限制的书名', () {
+    expect(MangaBookTarget.fromExtra({'initialQuery': ' 合成漫画 '})?.initialQuery, '合成漫画');
+    expect(MangaBookTarget.fromExtra({'initialQuery': '合成漫画', 'bangumiBookId': 19})?.bangumiBookId, 19);
+    for (final extra in <Object>[
+      'nav.manga',
+      {'initialQuery': ' '},
+      {'initialQuery': '甲' * 513},
+      {'initialQuery': '甲\u0000乙'},
+      {'initialQuery': '甲', 'bangumiBookId': '19'},
+      {'initialQuery': '甲', 'bangumiBookId': 0},
+    ]) {
+      expect(MangaBookTarget.fromExtra(extra), isNull);
+    }
+  });
 
   test('旧版方向位只在菜单合并，保留跟随默认、自由旋转与反向竖屏', () {
     for (final (bits, expected) in const [
@@ -513,6 +530,42 @@ void _settings() {
     await tester.see(find.text('漫画已锁定'));
     expect(find.text(title).hitTestable(), findsNothing);
     expect(find.text('已在书架').hitTestable(), findsNothing);
+  });
+
+  check('原作寻书必须先解锁，同名收藏直达详情，切后台继续受密码保护', (tester) async {
+    const target = MangaBookTarget(initialQuery: '合成星图', bangumiBookId: 19);
+    final workspace = runtime.manga.workspace;
+    await tester.resolve(workspace.importImages(
+      [File('test/fixtures/manga_native/page.png')], title: target.initialQuery, chapterName: '第一话',
+    ));
+    await tester.resolve(workspace.setMangaPin('57182'));
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaPage(runtime: runtime, target: target)));
+    await tester.see(find.text('漫画已锁定'));
+    expect(find.byType(MangaDetailPage, skipOffstage: false), findsNothing);
+    expect(find.byType(MangaGlobalSearchPage, skipOffstage: false), findsNothing);
+    await pin(tester, '57182');
+    await tester.see(find.byType(MangaDetailPage));
+    await tester.see(find.text('第一话'));
+    expect(find.byType(MangaGlobalSearchPage), findsNothing);
+    await background(tester);
+    await tester.see(find.text('漫画已锁定'));
+    expect(find.text('第一话').hitTestable(), findsNothing);
+  });
+
+  check('关联书名未命中时只预填全局搜源，手动搜索后才出现结果', (tester) async {
+    const target = MangaBookTarget(initialQuery: '合成星图', bangumiBookId: 19);
+    const sequel = '合成星图续篇';
+    await tester.resolve(runtime.manga.workspace.importImages(
+      [File('test/fixtures/manga_native/page.png')], title: sequel, chapterName: '第一话',
+    ));
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaPage(runtime: runtime, target: target)));
+    await tester.see(find.byType(MangaGlobalSearchPage));
+    await tester.see(find.text(target.initialQuery));
+    await tester.pumpAndSettle();
+    expect(find.text(sequel), findsNothing);
+    await tester.tapWhenReady(find.byTooltip('搜索'));
+    await tester.see(find.text(sequel));
+    expect(find.text('已在书架'), findsOneWidget);
   });
 
   check('二次确认设置四位 PIN，短暂切后台保留页面，达到一分钟后须再次解锁', (tester) async {
