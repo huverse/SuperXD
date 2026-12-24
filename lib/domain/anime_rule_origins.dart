@@ -1,6 +1,5 @@
 import 'package:superxd/domain/anime_kazumi_rule.dart';
-import 'package:superxd/domain/manga_remote_models.dart'
-    show MangaRemoteException, mangaHttpsOrigin, validMangaHttpAuthority;
+import 'package:superxd/domain/anime_media_resolve.dart' show campusPublicUrl;
 
 final _invalidTemplate = RegExp(r'[\x00-\x20\x7f\\#]|%(?![a-fA-F0-9]{2})');
 final _placeholder = RegExp(r'@([a-zA-Z_][a-zA-Z0-9_]*)');
@@ -12,15 +11,9 @@ String? _origin(String raw, {Set<String> variables = const {}, String? relativeT
   final uri = Uri.tryParse(raw);
   if (uri == null) return null;
   if (!uri.hasScheme && !uri.hasAuthority) return relativeTo;
-  if (!validMangaHttpAuthority(raw) || !uri.isScheme('https')) return null;
-  try {
-    if (const {'', 'home', 'arpa', 'localdomain'}.contains(uri.host.split('.').last)) return null;
-    return mangaHttpsOrigin(uri.origin).origin;
-  } on MangaRemoteException {
-    return null;
-  } on FormatException {
-    return null;
-  }
+  // [人工决策-2026-12-24 17:20:00] 部分 Kazumi 站点声明 HTTP，保留实际协议和端口。
+  // 与观察桥复用公网校验，连接时仍须经 CampusHttp.publicOnly。
+  return campusPublicUrl(raw)?.origin;
 }
 
 String? animeRuleSearchOrigin(AnimeKazumiRule rule) {
@@ -35,7 +28,7 @@ String? animeRuleSearchOrigin(AnimeKazumiRule rule) {
 String? animeRuleChapterApiOrigin(AnimeKazumiRule rule) =>
     rule.chapterMode == 'api' ? _origin(rule.chapterApiConfig.request.url, variables: const {'source'}) : null;
 
-/// 启用确认、选集和播放共用这份清单。远端返回的链接和非活动模式的配置均不能扩权。
+/// 选集和播放共用这份清单。远端返回的链接和非活动模式的配置均不能扩权。
 Set<String> animeRuleOrigins(AnimeKazumiRule rule) {
   final search = animeRuleSearchOrigin(rule);
   final chapter = animeRuleChapterApiOrigin(rule);

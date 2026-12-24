@@ -63,13 +63,14 @@ class AnimePlayerPage extends StatefulWidget {
     required this.workspace,
     this.service,
     this.displayOrientation,
-    this.createEngine = createCinemaEngine,
+    this.createEngine = createAnimeCinemaEngine,
     this.initialEngine,
     this.setAwake,
     this.now,
     this.searchDanDan,
     this.matchDanDan,
     this.loadSources,
+    this.retrySource,
     this.autoNextAllowed,
     this.danmakuAutoAllowed,
     this.openSyncplay,
@@ -95,6 +96,7 @@ class AnimePlayerPage extends StatefulWidget {
   final AnimeDanDanSearch? searchDanDan;
   final AnimeDanDanMatch? matchDanDan;
   final Stream<AnimePlayerSourceBatch> Function()? loadSources;
+  final Stream<AnimePlayerSourceBatch> Function(String id)? retrySource;
   final bool Function()? autoNextAllowed, danmakuAutoAllowed;
   final AnimeSyncplayOpen? openSyncplay;
   final AnimeSyncPlayShare? invitation;
@@ -102,7 +104,7 @@ class AnimePlayerPage extends StatefulWidget {
   final bool Function()? canSave;
   final Future<void> Function()? publishAnimeWidget;
   final Future<bool> Function(Uint8List)? savePng;
-  // 本地文件由宿主按平台授予只读权限，在线只传本机回环租约。
+  // 本地文件由宿主按平台授予只读权限，在线媒体仅在用户选择外播时附带上游地址。
   final AnimeCastPort? cast;
   final Future<AnimePlayerMedia> Function(String path)? offlineHls, castMp4;
   final AnimeShaderAssets shaders;
@@ -156,6 +158,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   late final _room = AnimeSyncplayController(
     open: widget.openSyncplay,
     title: _title,
+    aliases: [args.subject.title, ...args.subject.aliases],
     episode: _episode,
     state: () => _current?.engine.state ?? const CinemaEngineState(),
     seek: _seek,
@@ -183,6 +186,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   bool _expanded = false, _mirrored = false;
   bool _savingDefault = false;
   bool? _autoNextOverride;
+  bool? _filterHlsAdsOverride;
   bool get _autoNext => _autoNextOverride ?? _current?.settings.readDefault(AnimeDefault.autoNext) ?? false;
   AnimePlayerSource? _switching;
   bool _cancelled = false;
@@ -213,6 +217,10 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     final index = _index;
     return index >= 0 && index + 1 < _episodes.length ? _episodes[index + 1] : null;
   }
+
+  // [人工决策-2026-12-24 17:20:00] 不区分脚本、网页和直链，倒数和实际连播都复核来源与离线成品。
+  bool _canContinue(AnimePlayerSource? source, AnimeEpisode episode) =>
+      source?.canAutoPlayEpisode(episode) == true && args.canAutoContinue(_episode, episode);
 
   @override
   void initState() {
@@ -390,6 +398,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       sourceId: input.sourceId,
       roadKey: input.roadKey,
       sourceDigest: input.source?.sourceDigest ?? input.download?.sourceDigest,
+      sourceRef: input.source?.sourceRef,
       episodeNumber: episode.episodeNumber,
       episodeTitle: _label(episode),
       positionMs: position,
@@ -438,7 +447,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     _wasPlaying = session.playing;
     if (_opening) return;
     if (session.failed) {
-      _error = '这条线路打不开';
+      _error = AnimePlayerDiagnostics.failure(session.input.lastRequest);
       session.recordRoute(false);
       _room.suspend();
     } else {
@@ -578,70 +587,85 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
           (!_canResume(generation) ||
               !settings.readDefault(AnimeDefault.autoNext) ||
               widget.autoNextAllowed?.call() == false ||
-              !args.canAutoContinue(_episode, episode) ||
-              source?.canAutoPlayEpisode(episode) != true)) {
+              !_canContinue(source, episode))) {
         throw StateError('连播已取消');
       }
       final selected = kind ?? _kind;
-      late final AnimePlaybackSession next;
-      next = AnimePlaybackSession(
-        input: input,
-        engine: widget.createEngine(selected),
-        settings: settings,
-        workspace: widget.workspace,
-        now: widget.now,
-        onState: () => _changed(next),
-        onEnded: () {
-          if (!_alive || _current != next) return;
-          _sleep.episodeEnded();
-          unawaited(_saves.now());
-        },
-        onFailure: () => _changed(next),
-        onSeek: (target) async {
-          if (!_room.canSeek || !_available || _current != next) throw StateError('当前不能自主跳转');
-          try {
-            await _seek(target);
-          } catch (_) {
-            if (mounted) showCampusToast(context, '跳转失败');
-            rethrow;
-          }
-        },
-        onShaderError: () => _shaderFailure(next),
-        searchDanDan: widget.searchDanDan,
-        matchDanDan: widget.matchDanDan,
-        danmakuAutoAllowed: () => _alive && _foreground && (widget.danmakuAutoAllowed?.call() ?? true),
-        sendChat: widget.openSyncplay == null ? null : _room.sendChat,
-      );
-      _candidate = pending = next;
-      // 换源准备中的候选内核也会在播放前静音，旧投屏断开时再按新状态恢复。
-      if ((_casting || switching) && next.engine is AnimeOhosMediaEngine) {
-        await (next.engine as AnimeOhosMediaEngine).muteForCast(true);
-        if (!_alive) return;
+      AnimePlaybackSession makeCandidate() {
+        late final AnimePlaybackSession next;
+        next = AnimePlaybackSession(
+          input: input,
+          engine: widget.createEngine(selected),
+          settings: settings,
+          workspace: widget.workspace,
+          now: widget.now,
+          onState: () => _changed(next),
+          onEnded: () {
+            if (!_alive || _current != next) return;
+            _sleep.episodeEnded();
+            unawaited(_saves.now());
+          },
+          onFailure: () => _changed(next),
+          onSeek: (target) async {
+            if (!_room.canSeek || !_available || _current != next) throw StateError('当前不能自主跳转');
+            try {
+              await _seek(target);
+            } catch (_) {
+              if (mounted) showCampusToast(context, '跳转失败');
+              rethrow;
+            }
+          },
+          onShaderError: () => _shaderFailure(next),
+          searchDanDan: widget.searchDanDan,
+          matchDanDan: widget.matchDanDan,
+          danmakuAutoAllowed: () => _alive && _foreground && (widget.danmakuAutoAllowed?.call() ?? true),
+          sendChat: widget.openSyncplay == null ? null : _room.sendChat,
+        );
+        return next;
       }
-      checkSwitch();
-      // mpv 的 VideoController 在下一帧后初始化，旧画面静止时也要调度这一帧。
-      setState(() {});
-      if (!_foreground && source != null && !changeEngine) throw StateError('已退到后台');
-      await next.prepare(input.resolve(widget.offlineHls), const Duration(seconds: 65));
-      if (!_alive) return;
-      checkSwitch();
-      // 系统内核会在 open 中开始播放，先将候选静音。鸿蒙在 create 前由 muteForCast 记住静音请求。
-      if (switching && next.engine is! AnimeOhosMediaEngine) {
-        await next.prepare(next.engine.setVolume(0), const Duration(seconds: 5));
+
+      late AnimePlaybackSession next;
+      while (true) {
+        next = makeCandidate();
+        _candidate = pending = next;
+        // 换源准备中的候选内核也会在播放前静音，旧投屏断开时再按新状态恢复。
+        if ((_casting || switching) && next.engine is AnimeOhosMediaEngine) {
+          await (next.engine as AnimeOhosMediaEngine).muteForCast(true);
+          if (!_alive) return;
+        }
+        checkSwitch();
+        // mpv 的 VideoController 在下一帧后初始化，旧画面静止时也要调度这一帧。
+        setState(() {});
+        if (!_foreground && source != null && !changeEngine) throw StateError('已退到后台');
+        await next.prepare(input.resolve(widget.offlineHls), const Duration(seconds: 65));
         if (!_alive) return;
         checkSwitch();
+        // 系统内核会在 open 中开始播放，先将候选静音。鸿蒙在 create 前由 muteForCast 记住静音请求。
+        if (switching && next.engine is! AnimeOhosMediaEngine) {
+          await next.prepare(next.engine.setVolume(0), const Duration(seconds: 5));
+          if (!_alive) return;
+          checkSwitch();
+        }
+        final start = switching ? old.position : target;
+        _comparePosition = start;
+        try {
+          await next.prepare(
+            next.open(
+              start.isNegative ? Duration.zero : start,
+              play: () => resume && _canResume(generation),
+              rate: old?.engine.state.rate ?? settings.readDefault(AnimeDefault.playbackSpeed),
+              volume: switching ? 0 : old?.engine.state.volume ?? 100,
+            ),
+            const Duration(seconds: 45),
+          );
+          break;
+        } catch (_) {
+          // [人工决策-2026-12-24 17:20:00] 系统内核不能靠无后缀路径推断 HLS，按实际响应重建同种内核。
+          if (!_alive || _cancelled || !_canResume(generation) || !input.useDetectedPlaylist()) rethrow;
+          _candidate = pending = null;
+          unawaited(next.close(release: false));
+        }
       }
-      final start = switching ? old.position : target;
-      _comparePosition = start;
-      await next.prepare(
-        next.open(
-          start.isNegative ? Duration.zero : start,
-          play: () => resume && _canResume(generation),
-          rate: old?.engine.state.rate ?? settings.readDefault(AnimeDefault.playbackSpeed),
-          volume: switching ? 0 : old?.engine.state.volume ?? 100,
-        ),
-        const Duration(seconds: 45),
-      );
       if (!_alive) return;
       checkSwitch();
       if (same) {
@@ -684,6 +708,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       _switching = null;
       if (!same && _sleep.atEnd) _sleep.cancel();
       _autoNextOverride = null;
+      _filterHlsAdsOverride = null;
       _opening = false;
       _error = null;
       _announced = null;
@@ -730,7 +755,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
         _error = _cancelled && old == null
             ? '已停止打开'
             : _online
-            ? '这条线路打不开'
+            ? AnimePlayerDiagnostics.failure(input.lastRequest)
             : '离线文件不完整';
       }
       _syncAwake();
@@ -827,6 +852,18 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     unawaited(_open(source, episode));
   }
 
+  Future<bool> _setFilterHlsAds(bool value) async {
+    if (!_alive || _opening) return false;
+    AnimeSettings change(AnimeSettings settings) => settings.copyWith(filterHlsAds: value);
+    if (widget.service case final service?) {
+      if (!await service.updateSettings(change)) return false;
+    } else {
+      await updateAnimePlayerSettings(widget.workspace, change);
+    }
+    if (_alive) setState(() => _filterHlsAdsOverride = value);
+    return true;
+  }
+
   Future<bool> _setAutoNext(bool value) async {
     if (_savingDefault || _opening || !_alive) return false;
     _savingDefault = true;
@@ -909,8 +946,9 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     }
   }
 
-  AnimeCastMedia _castMedia(AnimePlaybackSession session, {bool picker = false}) {
+  AnimeCastMedia _castMedia(AnimePlaybackSession session, {AnimeExternalPlayer? target}) {
     final input = session.input;
+    final picker = target != null;
     if (!input.canCast) throw StateError('该媒体仅可在本机播放');
     final title = session.settings.incognito ? '动漫' : _title;
     final episode = input.episode;
@@ -920,6 +958,10 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       title: title,
       subtitle: session.settings.incognito ? '' : _label(episode),
       url: input.url?.toString() ?? input.download!.path,
+      player: target ?? AnimeExternalPlayer.system,
+      isCurrent: picker ? () => _available && _foreground && session == _current && input.canCast : null,
+      remoteUrl: picker ? input.remoteUrl : null,
+      headers: picker ? input.externalHeaders : const {},
       mediaUri: picker ? input.castUri?.toString() : null,
       duration: session.duration,
       position: session.position,
@@ -955,23 +997,42 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
 
   Future<void> _external(AnimePlaybackSession session) async {
     final input = session.input;
-    if (!input.canCast) return;
-    if (!await showCampusConfirm(
-      context,
-      title: '投屏 / 外播',
-      action: '打开',
-      message: input.download != null ? '允许所选设备或应用打开这集离线视频。' : '允许所选设备或应用播放本集，离开播放页后地址失效。',
-    )) {
-      return;
+    // [人工决策-2026-12-24 17:20:00] 点外播直接打开系统选择器，保留会话和撤权检查。
+    if (!input.canCast || !_foreground || !_available || session != _current) return;
+    var target = AnimeExternalPlayer.system;
+    if (campusIsIos) {
+      final selected = await showCampusSheet<AnimeExternalPlayer>(
+        context: context,
+        builder: (context) => CampusSheetPanel(
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              for (final (player, label) in const [
+                (AnimeExternalPlayer.system, 'AirPlay'),
+                (AnimeExternalPlayer.vlc, 'VLC'),
+                (AnimeExternalPlayer.infuse, 'Infuse'),
+                (AnimeExternalPlayer.senPlayer, 'SenPlayer'),
+                (AnimeExternalPlayer.nPlayer, 'nPlayer'),
+              ])
+                ListTile(
+                  leading: CampusIcon(player == AnimeExternalPlayer.system ? CampusIcons.video : CampusIcons.open),
+                  title: Text(label),
+                  onTap: () => Navigator.pop(context, player),
+                ),
+            ],
+          ),
+        ),
+      );
+      if (selected == null || !input.canCast || !_foreground || !_available || session != _current) return;
+      target = selected;
     }
-    if (!_foreground || !_available || session != _current) return;
-    await input.prepareCast(widget.castMp4);
-    if (!_foreground || !_available || session != _current) {
+    if (!campusIsIos || target != AnimeExternalPlayer.system) await input.prepareCast(widget.castMp4);
+    if (!input.canCast || !_foreground || !_available || session != _current) {
       await input.releaseCast();
       return;
     }
-    final result = await widget.cast!.open(_castMedia(session, picker: true));
-    if (result != AnimeCastResult.opened) await input.releaseCast();
+    final result = await widget.cast!.open(_castMedia(session, target: target));
+    if (result != AnimeCastResult.opened && result != AnimeCastResult.external) await input.releaseCast();
     if (!mounted || _leaving || session != _current) return;
     switch (result) {
       case AnimeCastResult.opened:
@@ -1013,6 +1074,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       key: ObjectKey(session.engine),
       showTitle: sheet != null,
       player: session.engine,
+      lastRequest: () => session.input.lastRequest,
       sourceNumber: _online ? ids.indexOf(session.input.sourceId) + 1 : null,
       preset: _preset,
       activePreset: _activePreset,
@@ -1024,6 +1086,8 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       sleepAtEnd: _sleep.atEnd,
       autoNext: _autoNext,
       onAutoNext: _setAutoNext,
+      filterHlsAds: _filterHlsAdsOverride ?? session.settings.filterHlsAds,
+      onFilterHlsAds: session.input.onlineHls ? _setFilterHlsAds : null,
       fit: _fit,
       onFit: (fit) => setState(() => _fit = fit),
       gestures: _gestures,
@@ -1261,13 +1325,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
                 onComments: () => _select(AnimePlayerTab.comments, fill),
                 onSettings: () => _select(AnimePlayerTab.settings, fill),
                 onEpisodes: () => _select(AnimePlayerTab.episodes, fill),
-                autoNext:
-                    _canPlay &&
-                    next != null &&
-                    _source?.canAutoPlayEpisode(next) == true &&
-                    args.canAutoContinue(_episode, next) &&
-                    _autoNext &&
-                    !_sleep.atEnd,
+                autoNext: _canPlay && next != null && _canContinue(_source, next) && _autoNext && !_sleep.atEnd,
                 autoNextAllowed: widget.autoNextAllowed,
                 onAutoNext: next == null
                     ? null
@@ -1388,6 +1446,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
           sources: _sources,
           workspace: widget.workspace,
           loadSources: widget.loadSources,
+          retrySource: widget.retrySource,
           port: service?.ports.sources,
           extensions: service?.ports.extensions,
           onInvalidate: _invalidateSource,

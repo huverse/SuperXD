@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:superxd/domain/anime_export.dart';
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_sync_models.dart' show AnimeSyncLocalFollow;
 import 'package:superxd/domain/campus_log.dart';
 
 const _invalid = FormatException('动漫离线文件不完整或已损坏');
@@ -34,10 +35,23 @@ final class AnimeOfflineId {
     required this.sourceId,
     required this.roadKey,
     this.sourceDigest,
+    this._sourceRef,
+    this._searchAlias = '',
   });
 
   final String subjectId, episodeId, sourceId, roadKey;
   final String? sourceDigest;
+  final String? _sourceRef;
+  final String _searchAlias;
+
+  // [人工决策-2026-12-24 17:20:00] 暂存记录携带公开条目与别名供恢复使用，不参与任务键。
+  String? get sourceRef => animeResumableSourceRef(_sourceRef, sourceDigest);
+  String get searchAlias => sourceDigest != null && AnimeSyncLocalFollow.isPortableTitle(_searchAlias) ? _searchAlias : '';
+
+  Map<String, Object?> get _recovery => {
+    'sourceRef': ?sourceRef,
+    if (searchAlias.isNotEmpty) 'searchAlias': searchAlias,
+  };
 
   // 旧任务没有保存来源条目，保留原目录和原键，不能按片名猜测所属版本。
   AnimeOfflineId get legacy => AnimeOfflineId(
@@ -104,6 +118,7 @@ final class _Task {
 
   Map<String, Object?> metadata(bool publish) => {
     'id': id._fields,
+    if (!publish || requested.isNotEmpty) ...id._recovery,
     if (claimed) 'claim': true,
     'plan': ?plan,
     if (!publish) ...{
@@ -128,6 +143,8 @@ final class _Task {
         episodeId: episode,
         sourceId: source,
         roadKey: road,
+        sourceRef: data['sourceRef'] is String ? data['sourceRef'] as String : null,
+        searchAlias: data['searchAlias'] is String ? data['searchAlias'] as String : '',
         sourceDigest: switch (tail) {
           [] => null,
           [String digest] => digest,
@@ -555,6 +572,7 @@ final class AnimeOfflineStore {
     final bytes = utf8.encode(jsonEncode({
       ...task.metadata(published),
       'id': id._fields,
+      if (!published || task.requested.isNotEmpty) ...id._recovery,
       'claim': true,
     }));
     if (bytes.length > _metaLimit) throw _invalid;
@@ -606,6 +624,9 @@ final class AnimeOfflineStore {
       rethrow;
     }
   });
+
+  // 只用于判断是否尝试复用断点，实际写入仍经 prepare 和 open 复核。
+  bool matchesPlan(String key, String fingerprint) => _tasks[key]?.plan == fingerprint;
 
   Future<void> prepare(String key, String fingerprint) => _serial(() async {
     if (!_hash.hasMatch(fingerprint)) throw _invalid;

@@ -32,6 +32,73 @@ Matcher _error(AnimeGatewayError code) =>
     throwsA(isA<AnimeCatalogFailure>().having((e) => e.code, '分类', code));
 
 void main() {
+  test('本机分级同时控制检索请求、热门和放送表，切换时刷新缓存且保留普通条目', () async {
+    final seen = <Object?>[];
+    const rows = [
+      {'id': 1, 'type': 2, 'nsfw': false},
+      {'id': 2, 'type': 2, 'nsfw': true},
+      {'id': 3, 'type': 1, 'nsfw': true},
+    ];
+    final client = _client((request) {
+      if (request.method == 'POST') {
+        seen.add(jsonDecode(request.body)['filter']['nsfw']);
+      }
+      if (request.url.path == '/p1/calendar') return _reply({'1': rows});
+      return _reply({'data': rows});
+    });
+    final query = AnimeBangumiSearchQuery.parse('nsfw:true');
+    for (final show in [false, true, false]) {
+      client.configure(
+        hostMode: AnimeBangumiHostMode.auto,
+        mirror: '',
+        showNsfw: show,
+      );
+      final expected = [1, if (show) 2];
+      final search = await client.searchSubjects(query);
+      expect(search.map((item) => item.id), expected);
+      expect(search.nextOffset, 3);
+      expect((await client.fetchTrending()).map((item) => item.id), expected);
+      final days = await client.fetchCurrentCalendar();
+      expect(days[1]!.map((item) => item.id), expected);
+    }
+    expect(seen, [false, true, false]);
+  });
+
+  test('关闭分级展示时撤回旧请求，晚到的响应不进入新目录缓存', () async {
+    final sent = Completer<void>();
+    final pending = Completer<http.Response>();
+    var calls = 0;
+    final client = _client((request) {
+      if (++calls == 1) {
+        sent.complete();
+        return pending.future;
+      }
+      return _reply([
+        {'id': 1},
+      ]);
+    });
+    client.configure(
+      hostMode: AnimeBangumiHostMode.auto,
+      mirror: '',
+      showNsfw: true,
+    );
+    final stale = client.fetchTrending();
+    await sent.future;
+    client.configure(
+      hostMode: AnimeBangumiHostMode.auto,
+      mirror: '',
+      showNsfw: false,
+    );
+    pending.complete(
+      _reply([
+        {'id': 2, 'nsfw': true},
+      ]),
+    );
+    await expectLater(stale, _error(AnimeGatewayError.cancelled));
+    expect((await client.fetchTrending()).single.id, 1);
+    expect(calls, 2);
+  });
+
   test('本周日历在 HTTP 失败后切换协议，保留一至七日、旧放送资料与新旧字段', () async {
     final calls = <String>[];
     var guards = 0;

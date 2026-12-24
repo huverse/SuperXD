@@ -61,6 +61,7 @@ final class AnimeTraceMoeClient {
         'anilistInfo': '2',
         if (url != null) 'url': url.toString(),
       }),
+      followRedirects: false,
       action: 'search',
       headers: {
         if (_apiKey.isNotEmpty) 'x-trace-key': _apiKey,

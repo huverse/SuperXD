@@ -545,6 +545,7 @@ Future<void> _restoreProgress(
         sourceId: prior?.sourceId ?? '',
         roadKey: prior?.roadKey ?? '',
         sourceDigest: prior?.sourceDigest,
+        sourceRef: prior?.sourceRef,
         nextEpisode: p.playbackCompleted ? prior?.nextEpisode : null,
         episodeNumber: prior?.episodeNumber ?? episode.episodeNumber,
         episodeTitle: prior?.episodeTitle ?? (episode.titleCn.isNotEmpty ? episode.titleCn : episode.title),

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/domain/anime_cast_port.dart';
 import 'package:superxd/domain/anime_ohos_media_port.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_playback_session.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_page.dart';
@@ -87,12 +88,14 @@ class _Cast implements AnimeCastPort {
       throw StateError('投屏状态同步失败');
     }
   }
+
   @override
   Future<AnimeCastResult> open(AnimeCastMedia media) async {
     opened = media;
     if (pending case final waiting?) return waiting.future;
     return AnimeCastResult.opened;
   }
+
   @override
   Future<void> dispose() async {
     closed = true;
@@ -128,9 +131,8 @@ void main() {
     await tester.tap(find.byTooltip('播放设置'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('投屏 / 外播'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('打开'));
     await tester.pump();
+    expect(find.text('打开'), findsNothing);
     expect(cast.opened?.subtitle, '第一集');
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
@@ -229,18 +231,17 @@ void main() {
     expect(cast.published.last.mediaUri, isNull);
     await tester.tap(find.byTooltip('播放设置'));
     await tester.pumpAndSettle();
+    expect(flow.resolved, isEmpty);
     await tester.tap(find.text('投屏 / 外播'));
     await tester.pumpAndSettle();
-    expect(flow.resolved, isEmpty);
-    await tester.tap(find.text('打开'));
-    await tester.pumpAndSettle();
+    expect(find.text('打开'), findsNothing);
     expect(cast.opened?.url, path);
     expect(cast.opened?.mediaUri, _url);
     expect(flow.resolved, [path]);
     return (cast, flow);
   }
 
-  testWidgets('离线 MP4 本机直读，确认投屏后才签回环租约，取消时收回', (tester) async {
+  testWidgets('离线 MP4 本机直读，点投屏时才签回环租约，取消时收回', (tester) async {
     final (cast, flow) = await openOfflineCast(tester);
     cast.castEvents.add(false);
     await tester.pump();
@@ -262,7 +263,43 @@ void main() {
     expect(flow.released, [path]);
   });
 
-  testWidgets('离线密钥租约只交给应用内核，不展示外播且不发送系统元数据', (tester) async {
+  testWidgets('iOS 在投屏和外播应用中直接选择，取消后不外发', (tester) async {
+    debugCampusOsOverride = CampusOs.ios;
+    addTearDown(() => debugCampusOsOverride = null);
+    final flow = FlowFixture();
+    final cast = _Cast();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: AnimePlayerPage(
+          args: flow.args(),
+          workspace: flow.workspace,
+          createEngine: flow.createEngine,
+          setAwake: flow.setAwake,
+          cast: cast,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('播放设置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('投屏 / 外播'));
+    await tester.pumpAndSettle();
+    for (final name in ['AirPlay', 'VLC', 'Infuse', 'SenPlayer', 'nPlayer']) {
+      expect(find.text(name), findsOneWidget);
+    }
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(cast.opened, isNull);
+    await tester.tap(find.text('投屏 / 外播'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('VLC'));
+    await tester.pumpAndSettle();
+    expect(cast.opened?.player, AnimeExternalPlayer.vlc);
+    await flow.close(tester);
+  });
+
+  testWidgets('撤销授权的离线租约不展示外播且不发送系统元数据', (tester) async {
     final cast = _Cast();
     final flow = FlowFixture();
     await tester.pumpWidget(

@@ -126,7 +126,7 @@ final class AnimeBangumiSearchQuery {
         case 'score':
           scores.addAll(_numericRange(value, _score));
         case 'nsfw':
-          // 兼容旧检索串，分级固定为 false。
+          // 兼容旧检索串，内容分级仅由本机设置决定。
           continue;
         default:
           keywords.add(token);
@@ -228,12 +228,12 @@ final class AnimeBangumiSearchQuery {
   }
 
   /// 按 id 查详情。兼容 air_weekday 扩展，不识别此字段的服务端另在本机筛选。
-  Map<String, Object> toBody() => {
+  Map<String, Object> toBody({bool showNsfw = false}) => {
     'keyword': keyword,
     'sort': sort,
     'filter': <String, Object>{
       'type': const [2],
-      'nsfw': false,
+      'nsfw': showNsfw,
       if (tags.isNotEmpty) 'tag': tags,
       if (weekdays.isNotEmpty) 'air_weekday': weekdays,
       if (airDate.isNotEmpty) 'air_date': airDate,

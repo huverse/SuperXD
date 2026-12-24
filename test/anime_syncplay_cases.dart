@@ -157,7 +157,7 @@ class _SyncServer {
       room: _roomName,
       identity: _syncFilm,
       onBeforeConnect: beforeConnect,
-      allowInsecureLan: scheme == 'tcp',
+      allowInsecureLan: true,
       securityContext: context,
       autoReconnect: reconnect,
       heartbeat: heartbeat,
@@ -325,7 +325,7 @@ void animeSyncplayTests() {
       expect(client.connected, isFalse);
     });
 
-    test('裸 TCP 必须显式授权且只接受局域网 IP', () {
+    test('公网明文需显式开启，局域网测试开关不能开启公网明文', () {
       for (final (authority, optIn) in [
         ('127.0.0.1', false),
         ('room.example', true),
@@ -341,6 +341,46 @@ void animeSyncplayTests() {
           ),
           throwsArgumentError,
         );
+      }
+    });
+
+    test('显式开启明文后可选公网 IP 或域名，拒绝密码摘要、回环与内网', () async {
+      AnimeSyncPlayClient create(String host, {String? password}) =>
+          AnimeSyncPlayClient(
+            endpoint: Uri.parse('tcp://$host:8999'),
+            username: _localName,
+            room: _roomName,
+            identity: _syncFilm,
+            allowPlainTcp: true,
+            password: password,
+            onBeforeConnect: () => false,
+          );
+      for (final host in ['sync.example.org', '8.8.8.8']) {
+        final client = create(host);
+        await expectLater(
+          client.connect(),
+          throwsA(
+            isA<SyncPlayException>().having(
+              (e) => e.failure,
+              'failure',
+              SyncPlayFailure.rejected,
+            ),
+          ),
+        );
+        await client.close();
+        expect(
+          () => create(host, password: 'fixture-only'),
+          throwsArgumentError,
+        );
+      }
+      for (final host in [
+        'localhost',
+        '127.0.0.1',
+        '[::1]',
+        '10.1.2.3',
+        '192.168.2.4',
+      ]) {
+        expect(() => create(host), throwsArgumentError);
       }
     });
 
@@ -474,6 +514,160 @@ void animeSyncplayTests() {
       final playback = _syncEvent(client, SyncPlayEventType.playback);
       await peer.play(10);
       expect((await playback).positionMs, 10000);
+    });
+
+    test('标准文件名兼容正片、别名与季集编号，错集、错季、错剪辑和路径不跟播', () async {
+      final (client, peer) = await _syncJoin();
+      final episode = SyncPlayIdentity(
+        subjectId: 'bgm:321',
+        episodeId: 'ep:main:1',
+        cutDurationMs: 900000,
+      );
+      client.configureFile(
+        ['合成番剧', 'Sample Show'],
+        const AnimeEpisode(
+          subjectId: 'bgm:321',
+          seasonId: 's1',
+          episodeId: 'ep:main:1',
+          episodeNumber: 1,
+        ),
+      );
+      await client.setIdentity(episode);
+      final announcement = await peer.receive('Set') as Map<String, dynamic>;
+      expect(announcement['file'], containsPair('name', '合成番剧 - EP01'));
+
+      Future<void> announce(String name, num duration) async {
+        await peer.send({
+          'Set': {
+            'user': {
+              _peerName: {
+                'file': {'name': name, 'duration': duration},
+                'room': {'name': _roomName},
+              },
+            },
+          },
+        });
+        await peer.play(17);
+      }
+
+      for (final (name, duration) in [
+        ('合成番剧 - 第 ０１ 话.mp4', 900),
+        ('[Group] Sample.Show.S01E01.1080p.mkv', 899.5),
+        ('SAMPLE_SHOW [01][1080p][HEVC].mp4', 0),
+        ('Sample Show [EP01][x264].mkv', 900),
+        ('321[1]', 10800),
+        (episode.file['name']! as String, 900),
+      ]) {
+        final accepted = _syncEvent(client, SyncPlayEventType.playback);
+        await announce(name, duration);
+        expect(
+          (await peer.receive('State'))['playstate']['position'],
+          17,
+          reason: name,
+        );
+        expect((await accepted).identity, episode);
+      }
+      for (final (name, duration) in [
+        ('合成番剧 - SP01.mp4', 900),
+        ('合成番剧 - 第 10 话.mp4', 900),
+        ('合成番剧 - 第 1 话.mp4', 100),
+        ('[Group] Sample.Show.S02E01.1080p.mkv', 900),
+        ('321[2]', 10800),
+        ('323[1]', 10800),
+        ('../合成番剧 - 第1集.mp4', 900),
+        ('合成番剧 EP1.mkv?token=fixture', 900),
+        ('其他番剧 EP1.mkv', 900),
+      ]) {
+        final rejected = _syncEvent(client, SyncPlayEventType.mismatch);
+        await announce(name, duration);
+        expect(
+          await peer.receive('State'),
+          isNot(contains('playstate')),
+          reason: name,
+        );
+        expect((await rejected).username, _peerName);
+      }
+    });
+
+    test('普通房间尾段沿用片长容差，进度与回执不超过本机片尾', () async {
+      final (client, peer) = await _syncJoin();
+      client.configureFile(
+        ['合成番剧'],
+        const AnimeEpisode(
+          subjectId: 'anime-1',
+          seasonId: 's1',
+          episodeId: 'ep-1',
+          episodeNumber: 1,
+        ),
+      );
+      await peer.send({
+        'List': {
+          _roomName: {
+            _peerName: {
+              'file': {'name': '合成番剧 EP01.mkv', 'duration': 902},
+            },
+          },
+        },
+      });
+      for (final seconds in [900.5, 902]) {
+        final playback = _syncEvent(client, SyncPlayEventType.playback);
+        await peer.play(seconds, seek: true);
+        expect((await playback).positionMs, 900000);
+        expect((await peer.receive('State'))['playstate']['position'], 900);
+        expect(client.connected, isTrue);
+      }
+      final denied = _syncEvent(client, SyncPlayEventType.disconnected);
+      await peer.play(902.01);
+      expect((await denied).failure, SyncPlayFailure.protocol);
+    });
+
+    test('SuperXD 身份的片尾继续严格校验', () async {
+      final (client, peer) = await _syncJoin();
+      await peer.announce(_syncFilm);
+      final denied = _syncEvent(client, SyncPlayEventType.disconnected);
+      await peer.play(900.5);
+      expect((await denied).failure, SyncPlayFailure.protocol);
+    });
+
+    test('切集后复核房间文件，不把小数或范围合并成集号，旧进度不再生效', () async {
+      final (client, peer) = await _syncJoin();
+      Future<void> change(int number) async {
+        final episode = AnimeEpisode(
+          subjectId: 'sample',
+          seasonId: 's2',
+          episodeId: 'ep:main:$number',
+          episodeNumber: number.toDouble(),
+        );
+        client.configureFile(['合成番剧'], episode);
+        await client.setIdentity(SyncPlayIdentity(
+          subjectId: episode.subjectId,
+          episodeId: episode.episodeId,
+          cutDurationMs: 900000,
+        ));
+        final announcement = await peer.receive('Set');
+        expect(announcement['file']['name'], '合成番剧 - S02EP$number');
+      }
+
+      await change(15);
+      for (final label in ['EP1.5', '1-5', 'S02EP15']) {
+        await peer.send({
+          'List': {
+            _roomName: {
+              _peerName: {'file': {'name': '合成番剧 - $label.mkv'}},
+            },
+          },
+        });
+        await peer.play(17);
+        final state = await peer.receive('State');
+        expect(
+          state,
+          label == 'S02EP15' ? contains('playstate') : isNot(contains('playstate')),
+          reason: label,
+        );
+      }
+      await change(16);
+      await peer.play(17);
+      expect(await peer.receive('State'), isNot(contains('playstate')));
     });
 
     test('未登记身份的状态不可直接调整本地进度', () async {
@@ -912,7 +1106,7 @@ void animeSyncplayTests() {
   });
 
   group('一起看邀请', () {
-    test('载荷仅带房号、标题和集号，不能重复领取', () {
+    test('房间邀请可重复分享，载荷仅带房号、标题和集号', () {
       final invite = SyncPlayInvitation(
         room: _roomName,
         title: '测试片',
@@ -923,7 +1117,7 @@ void animeSyncplayTests() {
         'title': '测试片',
         'episode': 'SP1',
       });
-      expect(invite.take, throwsStateError);
+      expect(invite.take(), invite.take());
     });
 
     test('拒绝通过标题夹带播放直链', () {

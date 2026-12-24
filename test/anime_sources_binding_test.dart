@@ -44,8 +44,16 @@ final class _Policy implements NetworkPolicy {
   bool allows(NetworkService service) => !denied.contains(service);
 }
 
-final class _Resolver implements AnimeMediaResolvePort {
+final class _Resolver implements AnimeSourceVerificationPort {
   final requests = <AnimeMediaResolveRequest>[];
+  final verified = <Uri>[];
+  AnimeMediaCandidate? candidate;
+
+  @override
+  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId}) async {
+    verified.add(url);
+    return const AnimeSourceVerification(cookie: 'demo=verified', userAgent: 'browser/1');
+  }
 
   @override
   bool get isSupported => true;
@@ -57,12 +65,13 @@ final class _Resolver implements AnimeMediaResolvePort {
       status: AnimeMediaResolveStatus.found,
       elapsedMs: 1,
       candidates: [
-        AnimeMediaCandidate(
-          url: Uri.parse('$_origin/play/resolved.mp4'),
-          format: AnimeMediaFormat.mp4,
-          httpMethod: 'GET',
-          discoveredBy: 'dom',
-        ),
+        candidate ??
+            AnimeMediaCandidate(
+              url: Uri.parse('$_origin/play/resolved.mp4'),
+              format: AnimeMediaFormat.mp4,
+              httpMethod: 'GET',
+              discoveredBy: 'dom',
+            ),
       ],
     );
   }
@@ -91,6 +100,7 @@ Future<http.Response> _read(Uri uri) async {
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
   late AnimeGatewayWorkspace workspace;
+  late Directory root;
   late AnimeSourcesBinding sources;
   late _Policy policy;
   late _Resolver resolver;
@@ -101,6 +111,7 @@ void main() {
   final queries = <String>[];
   var unavailableSubtitle = false;
   final sent = <String>[];
+  final sentHeaders = <Map<String, String>>[];
   final denied = throwsA(isA<AnimeGatewayException>().having((error) => error.code, 'code', AnimeGatewayError.denied));
 
   setUpAll(() async {
@@ -109,17 +120,7 @@ void main() {
     signer = await cryptography.Ed25519().newKeyPair();
   });
 
-  setUp(() async {
-    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-    final root = await Directory.systemTemp.createTemp('anime-sources-');
-    addTearDown(() => root.delete(recursive: true));
-    policy = _Policy();
-    resolver = _Resolver();
-    duplicatedTitle = false;
-    replacedTitle = false;
-    queries.clear();
-    unavailableSubtitle = false;
-    sent.clear();
+  Future<void> open() async {
     workspace = await openAnimeGatewayWorkspace(
       root,
       network: policy,
@@ -130,6 +131,11 @@ void main() {
       createClient: () => MockClient((request) async {
         final path = request.url.path;
         sent.add(path);
+        sentHeaders.add(request.headers);
+        if (path == '/main/show' && replacedTitle) return http.Response('', 404);
+        if (path == '/waf/search' && request.headers['cookie'] != 'demo=verified') {
+          return http.Response('<html><title>Just a moment</title></html>', 403);
+        }
         if (request.url.queryParameters['q'] case final query?) queries.add(query);
         if (path == '/limited/search') return http.Response('', 429, headers: {'retry-after': '36'});
         if (path == '/failed/search') return http.Response('', 503);
@@ -154,10 +160,12 @@ void main() {
           '/main/show' => '<section><a href="/play/main.mp4">第1集</a></section>',
           '/hls/show' => '<section><a href="/play/index.m3u8">第1集</a></section>',
           '/play/index.m3u8' => '#EXTM3U\n#EXTINF:5,\nfirst.ts\n#EXT-X-ENDLIST\n',
+          '/play/without-extension' => '#EXTM3U\n#EXTINF:5,\nfirst.ts\n#EXT-X-ENDLIST\n',
           '/play/show-1.mp4' => _video,
           '/play/comments.json' => '[{"timeSec":1.2,"text":"离线弹幕"}]',
           '/play/subtitle.srt' => '1\n00:00:01,000 --> 00:00:03,000\n离线字幕\n',
           '/web/show' => '<section><a href="/play/page">第1集</a></section>',
+          '/waf/show' => '<section><a href="/play/page">第1集</a></section>',
           '/play/search' => '<a href="/play/show">合成动画</a>',
           '/play/show' => '<section><a href="/play/page">第1集</a></section>',
           '/backup/show' => '<section><a href="/play/sp.mp4">SP1</a><a href="/play/backup.mp4">第1集</a></section>',
@@ -169,6 +177,21 @@ void main() {
     );
     addTearDown(workspace.close);
     sources = AnimeSourcesBinding(workspace);
+  }
+
+  setUp(() async {
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    root = await Directory.systemTemp.createTemp('anime-sources-');
+    addTearDown(() => root.delete(recursive: true));
+    policy = _Policy();
+    resolver = _Resolver();
+    duplicatedTitle = false;
+    replacedTitle = false;
+    queries.clear();
+    unavailableSubtitle = false;
+    sent.clear();
+    sentHeaders.clear();
+    await open();
     stop = Completer<void>();
     addTearDown(stop.complete);
   });
@@ -184,12 +207,12 @@ void main() {
         'searchList': '//a',
         'chapterRoads': '//section',
         'chapterResult': './/a',
-        'useWebview': name == 'web' || name == 'mix',
+        'useWebview': name == 'web' || name == 'mix' || name == 'waf',
         if (name == 'verify')
           'antiCrawlerConfig': {'enabled': true, 'captchaType': 3, 'captchaDetectType': 2, 'captchaDetectValue': '请验证'},
       }),
     )).single;
-    await workspace.extensions.setEnabled(id, true);
+    expect((await workspace.extensions.requireEnabled(id)).id, id);
     return id;
   }
 
@@ -219,7 +242,7 @@ void main() {
     updatedAt: DateTime.now().toUtc(),
   );
 
-  test('续播从本机摘要找回原条目，重搜时同名结果换序仍按原集与进度恢复', () async {
+  test('续播直接恢复公开条目，旧版仅有摘要时按原词重搜，同名换序不串条目', () async {
     final id = await enable('main');
     final args = await sources.playerArgs(await select(id));
     await (await play(args)).release();
@@ -229,6 +252,7 @@ void main() {
     final saved = (await workspace.listHistory()).single;
     final record = (await workspace.listSourceBindings(_subject.subjectId)).single;
     expect(record.sourceSubjectId, matches(RegExp(r'^sha256:[a-f0-9]{64}$')));
+    expect(record.sourceRef, '$_origin/main/show');
     duplicatedTitle = true;
     sent.clear();
     final resume = await AnimeSourcesBinding(workspace)
@@ -236,7 +260,15 @@ void main() {
     expect(resume.episode.episodeId, args.episode.episodeId);
     expect(resume.start, const Duration(seconds: 17));
     expect((await _read((await play(resume)).url)).body, 'video');
-    expect(sent, ['/main/search', '/main/show', '/play/main.mp4']);
+    expect(sent, ['/main/show', '/play/main.mp4']);
+    await workspace.saveSourceBinding(AnimeSourceBinding.fromJson(record.toJson()..remove('sourceRef')));
+    sent.clear();
+    final legacy = await sources.playerArgs(
+      AnimePlayLaunchRequest(subject: saved.subject!, sourceId: saved.sourceId, progress: saved),
+    );
+    expect(legacy.episode.episodeId, args.episode.episodeId);
+    expect(legacy.start, const Duration(seconds: 17));
+    expect(sent, ['/main/search', '/main/show']);
   });
 
   test('只在首帧确认后保存该番该源的改词，续看命中原摘要，原条目消失须重选', () async {
@@ -254,14 +286,14 @@ void main() {
     expect(AnimeSourceBinding.fromJson(legacy).searchAlias, isEmpty);
     final reopened = AnimeSourcesBinding(workspace);
     expect((await reopened.playerArgs(request)).episode.episodeId, args.episode.episodeId);
-    expect(queries.last, '合成别名');
+    expect(queries, ['合成别名', _subject.title]);
     replacedTitle = true;
     sent.clear();
     await expectLater(reopened.playerArgs(request), throwsStateError);
     final alternative = await reopened.alternatives(other).single;
     expect(alternative.hit.status, AnimeSourceStatus.reselect);
     expect(alternative.sources, isEmpty);
-    expect(sent, ['/main/search', '/main/search']);
+    expect(sent, ['/main/show', '/main/search', '/main/search']);
     expect(queries.last, '合成别名');
     await (await sources.playerArgs(await select(id))).current!.onFirstFrame!();
     sent.clear();
@@ -275,8 +307,35 @@ void main() {
     await args.current!.onFirstFrame!();
     final record = (await workspace.listSourceBindings(_subject.subjectId)).single;
     expect(record.searchAlias, isEmpty);
-    expect(jsonEncode(record), isNot(contains('https')));
+    expect(record.sourceRef, '$_origin/main/show');
+    expect(jsonEncode(record), isNot(contains('/play/main.mp4')));
     expect(jsonEncode(record), isNot(contains('token')));
+  });
+
+  test('同源换版本后，历史仍按分集保留的公开引用恢复原条目', () async {
+    final id = await enable('versions');
+    final results = await sources.searchSources(_subject.title, [id]).single;
+    Future<AnimePlayerArgs> choose(String ref) async {
+      final chapters = await sources.sourceChapters(id, ref, cancel: stop.future, hit: results);
+      final args = await sources.playerArgs(
+        AnimePlayLaunchRequest(subject: _subject, sourceId: id, sourceRef: ref, road: chapters.roads.single),
+      );
+      await args.current!.onFirstFrame!();
+      return args;
+    }
+
+    final first = await choose(results.value!.items.first.sourceRef);
+    await workspace.saveProgress(
+      AnimeWatchProgress.fromJson({...progress(first).toJson(), 'sourceRef': first.current!.sourceRef}),
+    );
+    await choose(results.value!.items.last.sourceRef);
+    final saved = (await workspace.listHistory()).single;
+    expect(saved.sourceRef, '$_origin/versions/a');
+    expect((await workspace.listSourceBindings(_subject.subjectId)).single.sourceRef, '$_origin/versions/b');
+    sent.clear();
+    final restored = await sources.playerArgs(AnimePlayLaunchRequest(subject: _subject, sourceId: id, progress: saved));
+    expect(restored.current!.sourceDigest, first.current!.sourceDigest);
+    expect(sent, ['/versions/a']);
   });
 
   test('同源两个面板交错选集，别名按命中的那轮记录，换版后旧命中不能重新授权', () async {
@@ -356,16 +415,21 @@ void main() {
     expect(fresh.score, isNull);
   });
 
-  test('混合直链和网页只禁止网页集自动播放', () async {
+  test('混合线路可连播网页和直链，两者都要复核联网策略', () async {
     final args = await sources.playerArgs(await select(await enable('mix')));
     final source = args.current!;
-    expect(source.episodes.map(source.canAutoPlayEpisode), [true, true, false]);
-    await expectLater(source.resolveAuto!(source.episodes.last, stop.future), denied);
-    expect(resolver.requests, isEmpty);
+    expect(source.episodes.map(source.canAutoPlayEpisode), [true, true, true]);
+    final pageLease = await source.resolveAuto!(source.episodes.last, stop.future);
+    addTearDown(pageLease.release);
+    expect(resolver.requests.single.episodePageUrl.path, '/play/page');
+    expect((await _read(pageLease.url)).body, 'video');
     final lease = await source.resolveAuto!(source.episodes[1], stop.future);
     addTearDown(lease.release);
     sent.clear();
     policy.denied.add(NetworkService.animeAuto);
+    await expectLater(source.resolveAuto!(source.episodes.last, stop.future), denied);
+    expect(resolver.requests, hasLength(1));
+    expect((await _read(pageLease.url)).statusCode, 404);
     await expectLater(source.resolveAuto!(source.episodes[1], stop.future), denied);
     expect((await _read(lease.url)).statusCode, 404);
     expect(sent, isEmpty);
@@ -488,7 +552,7 @@ defineAnimeSource({
     expect(sent, ['/play/show-1.mp4']);
   });
 
-  test('已启用签名源经脚本取集、测速和解析，媒体逐跳受清单路径和授权代次约束', () async {
+  test('已启用签名脚本可连播，媒体允许跳转到动态路径，授权代次仍受控', () async {
     await installSigned();
     final extensions = workspace.extensions;
     final route = (await sources.probeSource('sample', cancel: stop.future)).single;
@@ -507,14 +571,16 @@ defineAnimeSource({
     expect(download.allowTarget(Uri.parse('$_origin/private/outside.mp4')), isFalse);
     final media = await play(args);
     expect((await _read(media.url)).body, _video);
-    final redirect = await args.current!.resolve(args.current!.episodes.last, stop.future);
+    expect(args.current!.canAutoPlayEpisode(args.current!.episodes.last), isTrue);
+    final redirect = await args.current!.resolveAuto!(args.current!.episodes.last, stop.future);
     addTearDown(redirect.release);
-    expect((await _read(redirect.url)).statusCode, 502);
+    expect((await _read(redirect.url)).statusCode, 200);
+    expect(redirect.lastRequest?.call(), (stage: '视频流', status: 200, host: 'source.example.test'));
     await extensions.setEnabled('sample', false);
     await extensions.setEnabled('sample', true);
     expect(download.allowTarget(download.candidate.url), isFalse);
     expect((await _read(media.url)).statusCode, 404);
-    expect(sent, ['/play/probe', '/play/show-1.mp4', '/play/redirect.mp4']);
+    expect(sent, ['/play/probe', '/play/show-1.mp4', '/play/redirect.mp4', '/private/outside.mp4']);
     expect(resolver.requests, isEmpty);
   });
 
@@ -778,7 +844,7 @@ defineAnimeSource({
 
   test('网页线路只在前台选播后观察，撤掉网页解析权限不得调用原生桥', () async {
     final args = await sources.playerArgs(await select(await enable('web')));
-    expect(args.current!.canAutoNext, isFalse);
+    expect(args.current!.canAutoNext, isTrue);
     expect(resolver.requests, isEmpty);
     final media = await play(args);
     expect(resolver.requests.single.episodePageUrl.path, '/play/page');
@@ -790,7 +856,105 @@ defineAnimeSource({
     expect(sent, ['/web/search', '/web/show', '/play/resolved.mp4']);
   });
 
-  test('签名声明式扩展只获路径授权时，不能把路径权限放大为整站网页解析权限', () async {
+  test('同源连续两集复用隔离分区，停用再启用后更换分区，分屏失焦仍能解析', () async {
+    final id = await enable('web');
+    final args = await sources.playerArgs(await select(id));
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    addTearDown(() => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed));
+    await (await play(args)).release();
+    await (await play(args)).release();
+    final partition = resolver.requests.first.sourceId;
+    expect(resolver.requests.last.sourceId, partition);
+    await workspace.extensions.setEnabled(id, false);
+    await workspace.extensions.setEnabled(id, true);
+    await (await play(await sources.playerArgs(await select(id)))).release();
+    expect(resolver.requests.last.sourceId, isNot(partition));
+  });
+
+  test('网页验证仅在用户选择后启动，同源搜源、观察和取流使用验证会话', () async {
+    final id = await enable('waf');
+    final blocked = await sources.searchSources(_subject.title, [id]).single;
+    expect(blocked.status, AnimeSourceStatus.needVerify);
+    expect(resolver.verified, isEmpty);
+    expect(await sources.verifySource(id, cancel: stop.future), isTrue);
+    expect(resolver.verified.single.path, '/waf/search');
+    expect(resolver.verified.single.queryParameters['q'], _subject.title);
+    final media = await play(await sources.playerArgs(await select(id)));
+    expect(resolver.requests.single.sourceId, matches(RegExp(r'^[a-f0-9]{64}$')));
+    expect(resolver.requests.single.sourceId, isNot(id));
+    expect(resolver.requests.single.cookie, 'demo=verified');
+    expect(resolver.requests.single.userAgent, 'browser/1');
+    expect((await _read(media.url)).body, 'video');
+    expect(sentHeaders.skip(1), everyElement(containsPair('cookie', 'demo=verified')));
+    expect(await select(await enable('main')), isA<AnimePlayLaunchRequest>());
+    expect(sentHeaders.last.containsKey('cookie'), isFalse);
+  });
+
+  test('工作区重开后恢复网页下载和历史，重新观察 POST 清单且不重放、不重搜', () async {
+    final id = await enable('web');
+    final request = await select(id);
+    final initial = await sources.playerArgs(request);
+    await initial.current!.onFirstFrame!();
+    await workspace.upsertSubject(request.subject);
+    await workspace.upsertEpisode(request.episode);
+    await workspace.saveProgress(progress(initial));
+    final paused = AnimeOfflineId(
+      subjectId: request.subject.subjectId,
+      episodeId: request.episodeId,
+      roadKey: request.roadKey,
+      sourceId: id,
+      sourceRef: request.sourceRef,
+      sourceDigest: initial.current!.sourceDigest,
+    );
+    await workspace.offlineStore.stage(paused);
+    await workspace.close();
+    sent.clear();
+    await open();
+    final saved = (await workspace.listHistory()).single;
+    final args = await sources.playerArgs(AnimePlayLaunchRequest(subject: _subject, sourceId: id, progress: saved));
+    expect(args.start, const Duration(seconds: 17));
+    resolver.candidate = AnimeMediaCandidate(
+      url: Uri.parse('https://cdn.example.test:8443/api/list'),
+      format: AnimeMediaFormat.hls,
+      httpMethod: 'POST',
+      discoveredBy: 'fetch',
+      manifestBody: '#EXTM3U\n#EXTINF:3,\npart.ts\n#EXT-X-ENDLIST\n',
+      cookie: 'demo=media',
+    );
+    final media = await play(args);
+    expect((await _read(media.url)).body, contains('#EXTM3U'));
+    expect(media.remoteUrl, isNull);
+    await media.release();
+    final downloads = AnimeDownloadBinding(workspace, sources);
+    await downloads.downloadsReady();
+    expect(downloads.downloadTasks.single.needsSource, isTrue);
+    expect(await downloads.recoverDownload(paused.taskKey, cancel: stop.future), isTrue);
+    await workspace.downloads.waitIdle().timeout(const Duration(seconds: 5));
+    expect(downloads.downloadTasks.single.state, AnimeDownloadState.completed);
+    expect(resolver.requests, hasLength(2));
+    expect(sent, ['/web/show', '/web/show', '/api/part.ts']);
+    expect(sentHeaders.last, containsPair('cookie', 'demo=media'));
+  });
+
+  test('观察到的无后缀地址按实际正文识别为 HLS，下载只消费一次票据', () async {
+    final request = await select(await enable('web'));
+    resolver.candidate = AnimeMediaCandidate(
+      url: Uri.parse('https://cdn.example.test:8443/play/without-extension?key=one'),
+      format: AnimeMediaFormat.other,
+      httpMethod: 'GET',
+      discoveredBy: 'intercept',
+    );
+    final downloads = AnimeDownloadBinding(workspace, sources);
+    sent.clear();
+    expect(await downloads.enqueueEpisode(request), isTrue);
+    await workspace.downloads.waitIdle().timeout(const Duration(seconds: 5));
+    final task = downloads.downloadTasks.single;
+    expect(task.state, AnimeDownloadState.completed);
+    expect(await downloads.offlinePath(task.taskKey), endsWith('playlist.m3u8'));
+    expect(sent, ['/play/without-extension', '/play/first.ts']);
+  });
+
+  test('签名声明式扩展可打开授权路径内的播放页，第三方 CDN 无需整站授权', () async {
     final package = packAnimePlugin(
       manifest: animeManifest(mode: 'declarative')
         ..['network'] = [
@@ -816,10 +980,25 @@ defineAnimeSource({
     await workspace.extensions.setEnabled('sample', true);
     final request = await select('sample');
     final args = await sources.playerArgs(request);
-    await expectLater(args.current!.resolve(args.episode, stop.future), denied);
-    await expectLater(sources.downloadMedia(request), denied);
-    expect(resolver.requests, isEmpty);
-    expect(sent, ['/play/search', '/play/show']);
+    resolver.candidate = AnimeMediaCandidate(
+      url: Uri.parse('http://cdn.example.test:8080/file?q=1'),
+      format: AnimeMediaFormat.other,
+      httpMethod: 'GET',
+      discoveredBy: 'intercept',
+      origin: Uri.parse(_origin),
+      referer: Uri.parse('$_origin/play/page'),
+      userAgent: 'media/1',
+      cookie: 'demo=media',
+    );
+    final media = await play(args);
+    expect(media.remoteUrl, resolver.candidate!.url);
+    expect((await _read(media.url)).body, 'video');
+    expect((await sources.downloadMedia(request)).candidate.url.host, 'cdn.example.test');
+    expect(resolver.requests, hasLength(2));
+    expect(sent, ['/play/search', '/play/show', '/file']);
+    expect(sentHeaders.last, containsPair('cookie', 'demo=media'));
+    expect(sentHeaders.last, containsPair('origin', _origin));
+    expect(media.externalHeaders, {'user-agent': 'media/1', 'referer': '$_origin/play/page'});
   });
 
   test('真实下载绑定传递清单分片进度，恢复记录后可检查并清理损坏成品', () async {

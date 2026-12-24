@@ -90,7 +90,7 @@ Future<_Mpv> _mount(WidgetTester tester, FlowFixture flow) async {
 }
 
 void _livePlayerTests() {
-  testWidgets('需主动解析的线路只接受手选下一集，播完不会再开观察窗口', (tester) async {
+  testWidgets('来源明确禁止连播时只接受手选下一集', (tester) async {
     final flow = FlowFixture();
     await flow.mount(tester);
     flow.engine.completed.add(true);

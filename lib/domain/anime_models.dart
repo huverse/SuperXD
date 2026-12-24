@@ -1,4 +1,8 @@
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
 import 'package:superxd/domain/anime_catalog.dart' show AnimeBangumiHostMode;
+import 'package:superxd/domain/anime_media_resolve.dart' show campusPublicUrl;
 
 export 'package:superxd/domain/anime_catalog.dart' show AnimeBangumiHostMode;
 
@@ -354,7 +358,7 @@ final class AnimeFollowRecord {
 
 final _animeSourceDigest = RegExp(r'^sha256:[0-9a-f]{64}$');
 
-/// 条目引用可能是带临时参数的地址，进度与离线清单只接受不可逆摘要。
+/// 进度与离线任务键只接受不可逆摘要，避免把临时参数当作可移植身份。
 String? animeSourceDigest(Object? value) => switch (value) {
   null => null,
   String text when _animeSourceDigest.hasMatch(text) => text,
@@ -373,6 +377,7 @@ final class AnimeWatchProgress {
     this.sourceId = '',
     this.roadKey = '',
     this.sourceDigest,
+    this._sourceRef,
     this.episodeNumber = 0,
     this.episodeTitle = '',
     this.positionMs = 0,
@@ -390,6 +395,9 @@ final class AnimeWatchProgress {
   final String sourceId;
   final String roadKey;
   final String? sourceDigest;
+  // 每集绑定自己的公开条目，换到同源另一个版本不会影响旧集续看。仅存于本机。
+  final String? _sourceRef;
+  String? get sourceRef => animeResumableSourceRef(_sourceRef, sourceDigest);
   final double episodeNumber;
   final String episodeTitle;
   final int positionMs;
@@ -420,6 +428,7 @@ final class AnimeWatchProgress {
     'sourceId': sourceId,
     'roadKey': roadKey,
     'sourceDigest': ?animeSourceDigest(sourceDigest),
+    'sourceRef': ?sourceRef,
     'episodeNumber': episodeNumber,
     'episodeTitle': episodeTitle,
     'positionMs': positionMs,
@@ -440,6 +449,7 @@ final class AnimeWatchProgress {
     sourceId: json['sourceId'] as String,
     roadKey: json['roadKey'] as String,
     sourceDigest: animeSourceDigest(json['sourceDigest']),
+    sourceRef: json['sourceRef'] as String?,
     episodeNumber: (json['episodeNumber'] as num).toDouble(),
     episodeTitle: json['episodeTitle'] as String,
     positionMs: json['positionMs'] as int,
@@ -512,12 +522,39 @@ final class AnimeOpEdSegment {
   );
 }
 
+String animeSourceRefDigest(String ref) => 'sha256:${sha256.convert(utf8.encode(ref))}';
+
+final _sourceRefId = RegExp(r'^[\w-][\w.-]{0,63}$');
+final _sourceRefQuery = RegExp(r'^(?:id|vod_id|vodid|subject|show|series)=\d{1,18}$', caseSensitive: false);
+final _privateRef = RegExp(
+  r'(?:token|password|passwd|secret|credential|cookie|session|authorization|api[_-]?key|signature|bearer)|'
+  r'\.(?:m3u8|mp4|mkv|webm|avi|flv|mov)(?:\b|$)|[\w-]{48,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+',
+  caseSensitive: false,
+);
+
+/// [人工决策-2026-12-24 17:20:00] 本机续播和下载保留公开条目页或站内编号。
+/// 按原摘要核对，带临时凭据、非编号查询或媒体直链的条目仍走原搜源路径。
+String? animeResumableSourceRef(String? raw, String? digest) {
+  if (raw == null || digest == null || raw.length > 2048 || raw.isEmpty ||
+      animeSourceRefDigest(raw) != digest || _privateRef.hasMatch(raw)) {
+    return null;
+  }
+  if (_sourceRefId.hasMatch(raw)) return raw;
+  final uri = campusPublicUrl(raw);
+  if (uri == null || uri.hasFragment || uri.path.isEmpty || raw.contains('%') ||
+      uri.path.contains('=') || uri.hasQuery && !_sourceRefQuery.hasMatch(uri.query)) {
+    return null;
+  }
+  return raw;
+}
+
 final class AnimeSourceBinding {
   const AnimeSourceBinding({
     required this.subjectId,
     required this.sourceId,
     required this.sourceSubjectId,
     required this.updatedAt,
+    this._sourceRef,
     this.searchAlias = '',
     this.roadKey = '',
   });
@@ -525,6 +562,8 @@ final class AnimeSourceBinding {
   final String subjectId;
   final String sourceId;
   final String sourceSubjectId;
+  final String? _sourceRef;
+  String? get sourceRef => animeResumableSourceRef(_sourceRef, sourceSubjectId);
   // 仅保存该番在这个来源上确认过的检索词，不随追番备份同步。
   final String searchAlias;
   final String roadKey;
@@ -534,6 +573,7 @@ final class AnimeSourceBinding {
     'subjectId': subjectId,
     'sourceId': sourceId,
     'sourceSubjectId': sourceSubjectId,
+    'sourceRef': ?sourceRef,
     if (searchAlias.isNotEmpty) 'searchAlias': searchAlias,
     'roadKey': roadKey,
     'updatedAt': updatedAt.toUtc().toIso8601String(),
@@ -543,6 +583,7 @@ final class AnimeSourceBinding {
     subjectId: json.key('subjectId'),
     sourceId: json.key('sourceId'),
     sourceSubjectId: json.key('sourceSubjectId'),
+    sourceRef: json['sourceRef'] as String?,
     searchAlias: json['searchAlias'] as String? ?? '',
     roadKey: json['roadKey'] as String,
     updatedAt: json.instant('updatedAt'),
@@ -744,6 +785,9 @@ final class AnimeSettings {
     this.startupMode = CinemaStartupMode.normal,
     this.bangumiHostMode = AnimeBangumiHostMode.auto,
     this.bangumiMirror = '',
+    this.showNsfw = false,
+    this.kazumiRepository = '',
+    this.filterHlsAds = false,
     this.followLayout = AnimeFollowLayout.grid,
     this.followSort = AnimeFollowSort.recent,
     this.incognito = false,
@@ -763,6 +807,10 @@ final class AnimeSettings {
   // 路径仅作用于本机公共目录，不随同步快照传播，也不用于追踪和授权。
   final AnimeBangumiHostMode bangumiHostMode;
   final String bangumiMirror;
+  // [人工决策-2026-12-24 17:20:00] 成人用户可在本机主动开启 Bangumi 分级条目，默认隐藏。
+  final bool showNsfw;
+  final String kazumiRepository;
+  final bool filterHlsAds;
   final AnimeFollowLayout followLayout;
   final AnimeFollowSort followSort;
   final bool incognito;
@@ -787,6 +835,9 @@ final class AnimeSettings {
     CinemaStartupMode? startupMode,
     AnimeBangumiHostMode? bangumiHostMode,
     String? bangumiMirror,
+    bool? showNsfw,
+    String? kazumiRepository,
+    bool? filterHlsAds,
     AnimeFollowLayout? followLayout,
     AnimeFollowSort? followSort,
     bool? incognito,
@@ -802,6 +853,9 @@ final class AnimeSettings {
     startupMode: startupMode ?? this.startupMode,
     bangumiHostMode: bangumiHostMode ?? this.bangumiHostMode,
     bangumiMirror: bangumiMirror ?? this.bangumiMirror,
+    showNsfw: showNsfw ?? this.showNsfw,
+    kazumiRepository: kazumiRepository ?? this.kazumiRepository,
+    filterHlsAds: filterHlsAds ?? this.filterHlsAds,
     followLayout: followLayout ?? this.followLayout,
     followSort: followSort ?? this.followSort,
     incognito: incognito ?? this.incognito,
@@ -819,6 +873,9 @@ final class AnimeSettings {
     'startupMode': startupMode.name,
     'bangumiHostMode': bangumiHostMode.name,
     if (bangumiMirror.isNotEmpty) 'bangumiMirror': bangumiMirror,
+    'showNsfw': showNsfw,
+    if (kazumiRepository.isNotEmpty) 'kazumiRepository': kazumiRepository,
+    'filterHlsAds': filterHlsAds,
     'followLayout': followLayout.name,
     'followSort': followSort.name,
     'incognito': incognito,
@@ -849,6 +906,12 @@ final class AnimeSettings {
         String raw when raw.length <= 512 => raw,
         _ => '',
       },
+      showNsfw: json['showNsfw'] == true,
+      kazumiRepository: switch (json['kazumiRepository']) {
+        String raw when raw.length <= 2048 => raw,
+        _ => '',
+      },
+      filterHlsAds: json['filterHlsAds'] == true,
       followLayout: option('followLayout', AnimeFollowLayout.values, defaults.followLayout),
       followSort: option('followSort', AnimeFollowSort.values, defaults.followSort),
       // 无痕状态损坏时阻止历史写入，不能按默认值继续。

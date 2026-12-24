@@ -68,6 +68,7 @@ void registerMediaTests() {
       MockClientStreamHandler? stream,
       FutureOr<bool> Function()? before,
       bool Function(int)? current,
+      AnimeSourceCookieJar? cookieJar,
     }) {
       final gateway = AnimeMediaGateway(
         client: stream != null
@@ -80,6 +81,7 @@ void registerMediaTests() {
               }),
         onBeforeRequest: before,
         isGenerationCurrent: current,
+        cookieJar: cookieJar,
       );
       addTearDown(gateway.close);
       return gateway;
@@ -333,15 +335,15 @@ void registerMediaTests() {
       expect(requests, isEmpty);
     });
 
-    test('注册拒绝非 HTTPS、用户信息、私有地址与白名单外主机', () async {
+    test('注册拒绝非 HTTP(S)、用户信息、私有地址与本机主机名', () async {
       final gateway = open();
       for (final address in [
-        'http://cdn.example.com/a',
+        'file:///private/a',
         'https://user@cdn.example.com/a',
         'https://127.0.0.1/a',
         'https://[::1]/a',
         'https://10.0.0.4/a',
-        'https://cdn.example.com.attacker.example/a',
+        'http://localhost:8080/a',
       ]) {
         final url = Uri.parse(address);
         await expectLater(
@@ -359,12 +361,14 @@ void registerMediaTests() {
       expect(requests, isEmpty);
     });
 
-    test('注册只接收安全的 UA 和 Referer', () async {
+    test('注册拒绝注入头及非公网 Referer 和 Origin', () async {
       final gateway = open();
       for (final headers in [
         {'Authorization': 'token'},
         {'User-Agent': 'first\r\nX-Extra: hidden'},
         {'Referer': 'https://localhost/private'},
+        {'Origin': 'http://10.0.0.1:80/'},
+        {'Cookie': 'a=b\r\nX-Extra: hidden'},
       ]) {
         await expectLater(
           gateway.registerStream(
@@ -379,18 +383,22 @@ void registerMediaTests() {
       expect(requests, isEmpty);
     });
 
-    test('注册时冻结白名单和请求头，播放器无法覆盖 UA 或夹带 Cookie', () async {
+    test('动态 CDN 可跨域跳转，沿用冻结的 UA、Origin 和 Referer，隔离 Cookie 与参数', () async {
       final hosts = {..._hosts};
       final headers = {
         'User-Agent': 'player/1',
-        'Referer': 'https://page.example.com/',
+        'Referer': 'https://page.example.com/watch?token=private',
+        'Origin': 'https://page.example.com',
+        'Cookie': 'session=first',
       };
       final gateway = open(
-        reply: (_) async => http.Response(
-          '',
-          302,
-          headers: {'location': 'https://edge.example.com/next'},
-        ),
+        reply: (r) async => r.url == _movie
+            ? http.Response(
+                '',
+                302,
+                headers: {'location': 'http://edge.example.com:8080/next'},
+              )
+            : http.Response('media', 200),
       );
       final lease = await gateway.registerStream(
         _movie,
@@ -398,17 +406,224 @@ void registerMediaTests() {
         generation: 9,
         headers: headers,
       );
-      hosts.add('edge.example.com');
+      hosts.clear();
       headers['User-Agent'] = 'changed';
       final result = await get(
         lease.url,
         headers: {'user-agent': 'override', 'cookie': 'local=secret'},
       );
-      expect(result.statusCode, 502);
-      final seen = requests.single.headers;
+      expect(result.body, 'media');
+      expect(requests.length, 2);
+      final initial = requests.first.headers;
+      expect(initial['user-agent'], 'player/1');
+      expect(initial['cookie'], 'session=first');
+      expect(initial['referer'], 'https://page.example.com/watch');
+      final seen = requests.last.headers;
       expect(seen['user-agent'], 'player/1');
-      expect(seen['referer'], 'https://page.example.com/');
+      expect(seen['origin'], 'https://page.example.com');
+      expect(seen['referer'], 'https://page.example.com/watch');
       expect(seen, isNot(contains('cookie')));
+      expect(logs.join(), isNot(contains('session=')));
+      expect(lease.lastRequest, (
+        stage: '视频流',
+        host: 'edge.example.com',
+        status: 200,
+      ));
+    });
+
+    test('跨站清单、密钥和分片逐跳按来源与端口匹配验证会话', () async {
+      final edge = Uri.parse('http://edge.example.com:8080/master.m3u8');
+      final key = Uri.parse('https://keys.example.com:8443/k');
+      final chunk = Uri.parse('http://edge.example.com:9090/clip.ts');
+      final jar = AnimeSourceCookieJar()
+        ..save('a', edge, cookie: 'edge=1', userAgent: 'edge-agent')
+        ..save('b', key, cookie: 'key=b', userAgent: 'other-agent')
+        ..save('a', key, cookie: 'key=a', userAgent: 'key-agent');
+      final gateway = open(
+        cookieJar: jar,
+        reply: (r) async {
+          if (r.url == edge) {
+            return http.Response(
+              '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="$key"\n'
+              '#EXTINF:4,\n$chunk\n#EXT-X-ENDLIST\n',
+              200,
+            );
+          }
+          return http.Response(r.url == key ? 'k' * 16 : 'media', 200);
+        },
+      );
+      final lease = await gateway.registerHls(
+        edge,
+        allowedHosts: _hosts,
+        generation: 1,
+        sourceId: 'a',
+        headers: {'user-agent': 'ordinary-agent'},
+        allowTarget: (uri) => _hosts.contains(uri.host),
+      );
+      final body = (await get(lease.url)).body;
+      expect(body, isNot(contains('.example.com')));
+      expect((await get(_attributes(body).single)).body, 'k' * 16);
+      expect((await get(_lines(body).single)).body, 'media');
+      expect(requests.map((r) => r.url), [edge, key, chunk]);
+      expect(requests.map((r) => r.headers['cookie']), [
+        'edge=1',
+        'key=a',
+        null,
+      ]);
+      expect(requests.map((r) => r.headers['user-agent']), [
+        'edge-agent',
+        'key-agent',
+        'ordinary-agent',
+      ]);
+      expect(lease.lastRequest?.stage, '分片');
+    });
+
+    test('主清单变量与原始查询值传入子清单，修复转义符并忽略外部调度', () async {
+      const master = r'''#EXTM3U
+#EXT-X-DEFINE:NAME="cdn",VALUE="https:\/\/edge.example.com:8443"
+#EXT-X-DEFINE:QUERYPARAM="s"
+#EXT-X-CONTENT-STEERING:SERVER-URI="https://127.0.0.1/injected"
+#EXT-X-CUSTOM:VALUE="metadata"
+#EXT-X-STREAM-INF:BANDWIDTH=42
+{$cdn}/child.m3u8
+''';
+      const variant = r'''#EXTM3U
+#EXT-X-DEFINE:IMPORT="s"
+#EXT-X-MAP:URI="data\init.m4s"
+#EXTINF:5,
+data\part.m4s?s={$s}
+#EXT-X-ENDLIST
+''';
+      final gateway = open(
+        reply: (r) async => http.Response(
+          r.url.path.endsWith('.m3u8') ? variant : 'media',
+          200,
+        ),
+      );
+      final lease = await gateway.registerHls(
+        Uri.parse('https://cdn.example.com/show.m3u8?s=sig%2Fpart+tail'),
+        allowedHosts: _hosts,
+        generation: 1,
+        body: master,
+      );
+      final body = (await get(lease.url)).body;
+      expect(body, contains('#EXT-X-CUSTOM:VALUE="metadata"'));
+      expect(body, isNot(contains('DEFINE')));
+      expect(body, isNot(contains('injected')));
+      final child = (await get(_lines(body).single)).body;
+      expect(child, isNot(contains('sig')));
+      expect((await get(_attributes(child).single)).body, 'media');
+      expect((await get(_lines(child).single)).body, 'media');
+      expect(requests.map((r) => r.url.toString()), [
+        'https://edge.example.com:8443/child.m3u8',
+        'https://edge.example.com:8443/data/init.m4s',
+        'https://edge.example.com:8443/data/part.m4s?s=sig%2Fpart+tail',
+      ]);
+    });
+
+    test('手动开启过滤只移除普通点播中的插播组，保留正片、直播和加密上下文', () async {
+      const raw =
+          '#EXTM3U\n#EXT-X-TARGETDURATION:60\n'
+          '#EXTINF:60,\na.ts\n'
+          '#EXT-X-DISCONTINUITY\n#EXTINF:5,\nad.ts\n'
+          '#EXT-X-DISCONTINUITY\n#EXTINF:50,\nb.ts\n#EXT-X-ENDLIST\n';
+      final gateway = open();
+      Future<List<Uri>> rewrite(String body) async {
+        final lease = await gateway.registerHls(
+          _manifest,
+          allowedHosts: _hosts,
+          generation: 1,
+          body: body,
+          filterAds: true,
+        );
+        final response = await get(lease.url);
+        expect(response.statusCode, 200);
+        return _lines(response.body);
+      }
+
+      final source = await rewrite(raw);
+      expect(source, hasLength(2));
+      for (final url in source) {
+        expect((await get(url)).body, 'data');
+      }
+      expect(requests.map((r) => r.url.path), ['/path/a.ts', '/path/b.ts']);
+      expect(
+        await rewrite(raw.replaceFirst('#EXT-X-ENDLIST', '')),
+        hasLength(3),
+      );
+      expect(
+        await rewrite(
+          raw.replaceFirst(
+            '#EXTM3U',
+            '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key"',
+          ),
+        ),
+        hasLength(3),
+      );
+      expect(
+        await rewrite(
+          raw
+              .replaceFirst('#EXT-X-DISCONTINUITY', '#EXT-X-CUE-OUT:30')
+              .replaceFirst('#EXT-X-DISCONTINUITY', '#EXT-X-CUE-IN')
+              .replaceFirst('#EXTINF:5,', '#EXTINF:30,'),
+        ),
+        hasLength(2),
+      );
+    });
+
+    test('流式响应支持分块 gzip、deflate 和已经由网络层解压的内容', () async {
+      final raw = utf8.encode('video' * 2000);
+      for (final (encoding, payload) in [
+        ('gzip', gzip.encode(raw)),
+        ('deflate', zlib.encode(raw)),
+        ('gzip', raw),
+      ]) {
+        final gateway = open(
+          stream: (_, _) async => http.StreamedResponse(
+            Stream.fromIterable([payload.sublist(0, 1), payload.sublist(1)]),
+            200,
+            headers: {'Content-Encoding': encoding},
+            contentLength: 123,
+          ),
+        );
+        final response = await get((await movie(gateway)).url);
+        expect(response.statusCode, 200);
+        expect(response.headers, isNot(contains('content-encoding')));
+        expect(response.bodyBytes, raw);
+      }
+    });
+
+    test('压缩清单解码后仍经过改写和字节上限检查', () async {
+      final gateway = open(
+        reply: (r) async => http.Response.bytes(
+          gzip.encode(
+            utf8.encode(
+              requests.length == 1 ? _vod : '#EXTM3U\n${'x' * (2 << 20)}',
+            ),
+          ),
+          200,
+          headers: {'content-encoding': 'gzip'},
+        ),
+      );
+      expect(
+        _lines((await get((await hls(gateway)).url)).body).single.host,
+        '127.0.0.1',
+      );
+      expect((await get((await hls(gateway)).url)).statusCode, 502);
+    });
+
+    test('上游失败只交付主机、阶段与真实 HTTP 状态', () async {
+      final gateway = open(reply: (r) async => http.Response('private', 403));
+      final lease = await hls(gateway);
+      final response = await get(lease.url);
+      expect(response.statusCode, 502);
+      expect(response.body, isEmpty);
+      expect(lease.lastRequest, (
+        stage: '清单',
+        host: _manifest.host,
+        status: 403,
+      ));
+      expect(logs.join(), isNot(contains('secret')));
     });
 
     test('非 GET 原文仅留内存，按原 URL 改写初始段、部分分片与完整分片', () async {
@@ -549,10 +764,11 @@ void registerMediaTests() {
     test('清单中的违规密钥、初始化段、分片或子清单均整份拒绝', () async {
       const malformed = [
         '#EXT-X-KEY:METHOD=AES-128,URI="https://127.0.0.1/key"',
-        '#EXT-X-MAP:URI="http://cdn.example.com/init"',
-        '#EXTINF:5,\n//evil.example.com/seg.ts',
+        '#EXT-X-MAP:URI="http://10.0.0.1:8080/init"',
+        '#EXTINF:5,\n//[::ffff:127.0.0.1]/seg.ts',
         '#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://[::1]/variant',
-        '#EXT-X-CONTENT-STEERING:SERVER-URI="steer.json"',
+        '#EXT-X-DEFINE:NAME="root",VALUE="http://localhost/"\n'
+            r'{$root}seg.ts',
         '#EXT-X-KEY:METHOD=AES-128,URI="a",URI="b"',
         '#EXT-X-KEY:METHOD=AES-128,URI="key',
       ];
@@ -574,7 +790,7 @@ void registerMediaTests() {
     test('清单后半段越权时回滚前半段已分配的资源编号', () async {
       const invalid =
           '#EXTM3U\n#EXTINF:1,\nfirst.ts\n'
-          '#EXTINF:2,\nhttps://other.example.com/blocked.ts\n';
+          '#EXTINF:2,\nhttps://localhost/blocked.ts\n';
       final gateway = open(reply: (_) async => http.Response(invalid, 200));
       final lease = await hls(gateway);
       expect((await get(lease.url)).statusCode, 502);
@@ -646,13 +862,13 @@ void registerMediaTests() {
       expect(requests.map((r) => r.url), [_movie, _movie.resolve('/next')]);
     });
 
-    test('直链重定向禁回环、内网、降级 HTTP 与非白名单主机', () async {
+    test('直链重定向仍禁止回环、内网、链路本地与非 HTTP(S)', () async {
       final redirects = [
         'https://127.0.0.1/target',
         'https://[::1]/target',
         'https://192.168.3.4/target',
-        'http://cdn.example.com/target',
-        'https://child.cdn.example.com/target',
+        'http://169.254.169.254/target',
+        'file:///private/target',
       ];
       final gateway = open(
         reply: (_) async => http.Response(
@@ -726,7 +942,7 @@ void registerMediaTests() {
       expect(result.headers, isNot(contains('set-cookie')));
     });
 
-    test('206 缺失或错报范围时拒收，透传 416 的文件总长', () async {
+    test('206 接受 CDN 调整范围，保留响应实际区间，拒收损坏范围并透传 416 总长', () async {
       final gateway = open(
         reply: (_) async => switch (requests.length) {
           1 => http.Response('abc', 206),
@@ -750,8 +966,14 @@ void registerMediaTests() {
       final url = (await movie(gateway)).url;
       for (var i = 0; i < 3; i++) {
         final result = await get(url, headers: {'range': 'bytes=4-6'});
-        expect(result.statusCode, 502);
-        expect(result.headers, isNot(contains('content-range')));
+        if (i == 1) {
+          expect(result.statusCode, 206);
+          expect(result.headers['content-range'], 'bytes 0-2/100');
+          expect(result.body, 'abc');
+        } else {
+          expect(result.statusCode, 502);
+          expect(result.headers, isNot(contains('content-range')));
+        }
       }
       final result = await get(url, headers: {'range': 'bytes=123-'});
       expect(result.statusCode, 416);
@@ -795,6 +1017,64 @@ void registerMediaTests() {
       expect(result.bodyBytes, [0xef, ...next]);
     });
 
+    test('无后缀的直连按响应类型和跨块文件头识别 HLS，所有分片必须回到租约', () async {
+      var calls = 0;
+      final gateway = open(
+        stream: (_, _) async => http.StreamedResponse(
+          Stream.fromIterable([
+            utf8.encode('#EXT'),
+            utf8.encode(_vod.substring(4)),
+          ]),
+          200,
+          contentLength: _vod.length,
+          headers: {
+            'content-type': ++calls == 1
+                ? 'application/x-mpegURL'
+                : 'video/mp4',
+          },
+        ),
+      );
+      for (var i = 0; i < 2; i++) {
+        final lease = await gateway.registerStream(
+          _movie.resolve('play?credential=temporary'),
+          allowedHosts: _hosts,
+          generation: 2,
+        );
+        expect(lease.detectedPlaylist, isNull);
+        expect((await get(lease.url.resolve('0.m3u8'))).statusCode, 404);
+        final response = await get(lease.url);
+        expect(response.statusCode, 200);
+        expect(response.headers['content-type'], contains('mpegurl'));
+        expect(_lines(response.body).single.origin, lease.url.origin);
+        expect(lease.lastRequest?.stage, '清单');
+        final playlist = lease.detectedPlaylist!;
+        expect(playlist.origin, lease.url.origin);
+        expect(playlist.path, endsWith('/0.m3u8'));
+        expect((await get(lease.url.resolve('0.mp4'))).statusCode, 404);
+        expect((await get(playlist)).body, response.body);
+        expect((await get(lease.url)).body, response.body);
+        expect(calls, i + 1);
+        await gateway.releaseLease(lease.leaseId);
+        expect(lease.detectedPlaylist, isNull);
+        expect((await get(playlist)).statusCode, 404);
+      }
+    });
+
+    test('直连直播的格式交接只复用一份首帧清单，后续请求可读到最新序号', () async {
+      final gateway = open(
+        reply: (_) async => http.Response(
+          '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:${requests.length}\n#EXTINF:2,\nseg.ts\n',
+          200,
+        ),
+      );
+      final lease = await movie(gateway);
+      final initial = await get(lease.url);
+      final playlist = lease.detectedPlaylist!;
+      expect((await get(playlist)).body, initial.body);
+      expect((await get(playlist)).body, contains('#EXT-X-MEDIA-SEQUENCE:2'));
+      expect(requests, hasLength(2));
+    });
+
     test('拒绝伪装成直链的清单，覆盖 MIME 与跨块文件头', () async {
       var calls = 0;
       final gateway = open(
@@ -815,9 +1095,10 @@ void registerMediaTests() {
           );
         },
       );
-      final url = (await movie(gateway)).url;
-      expect((await get(url)).statusCode, 502);
-      expect((await get(url)).statusCode, 502);
+      final lease = await movie(gateway);
+      expect((await get(lease.url)).statusCode, 502);
+      expect((await get(lease.url)).statusCode, 502);
+      expect(lease.detectedPlaylist, isNull);
     });
 
     test('授权代次改变时旧缓存与租约立即失效', () async {

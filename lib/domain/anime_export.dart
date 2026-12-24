@@ -5,6 +5,11 @@ final class AnimeProtectedMedia implements Exception {
   const AnimeProtectedMedia();
 }
 
+/// 文件已保存，改名失败或结果未知。不得自动再次导出。
+final class AnimeExportRenameFailed implements Exception {
+  const AnimeExportRenameFailed();
+}
+
 abstract interface class AnimeExportPort {
   Future<List<AnimeExportKind>> exportChoices(String taskKey);
 

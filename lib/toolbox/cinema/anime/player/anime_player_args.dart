@@ -22,6 +22,7 @@ typedef AnimeDanDanShow = ({String title, String description, Future<List<AnimeD
 typedef AnimeDanDanSearch = Future<List<AnimeDanDanShow>> Function(String keyword);
 typedef AnimeDanDanMatch = Future<int?> Function(AnimeEpisode episode, bool Function() allowed);
 typedef AnimePlayerResolve = Future<AnimePlayerMedia> Function(AnimeEpisode episode, Future<void> cancel);
+typedef AnimePlayerRequest = ({String stage, int? status, String host});
 
 /// 自动联网受限时跳过并返回空值，手动操作失败向调用方报告。
 typedef AnimePlayerSidecar = Future<Uint8List?> Function(Future<void> cancel, {required bool automatic});
@@ -31,6 +32,11 @@ final class AnimePlayerMedia {
   AnimePlayerMedia({
     required this.url,
     required this._release,
+    this.remoteUrl,
+    this.externalHeaders = const {},
+    this.lastRequest,
+    this.detectedPlaylist,
+    this.isAuthorized,
     this.playlist = false,
     this.canCast = true,
     this.readSubtitle,
@@ -42,6 +48,12 @@ final class AnimePlayerMedia {
   }
 
   final Uri url;
+  // 仅交给用户主动选择的外部应用。POST 清单仍需从本机租约取得，Cookie 只供网关使用。
+  final Uri? remoteUrl;
+  final Map<String, String> externalHeaders;
+  final AnimePlayerRequest? Function()? lastRequest;
+  final Uri? Function()? detectedPlaylist;
+  final bool Function()? isAuthorized;
   final bool playlist, canCast;
   // 附属文件跟随本集租约。界面只拿按需读取的能力，不接触扩展地址或请求头。
   final AnimePlayerSidecar? readSubtitle, readDanmaku;
@@ -59,13 +71,16 @@ typedef AnimePlayerRegister<T> = Future<T> Function(
 });
 
 /// 组合根传入工作区 media.registerHls、registerStream 与租约的取址、归还方法。
-/// T 只在接线处具体化，页面不持有网关实例、上游请求头或 WebView 会话。
+/// T 只在接线处具体化，页面不持有网关实例或 WebView 会话。
 final class AnimePlayerGateway<T> {
   AnimePlayerGateway({
     required this.registerHls,
     required this.registerStream,
     required this.url,
     required this.release,
+    this.lastRequest,
+    this.detectedPlaylist,
+    this.isAuthorized,
     this.subtitle,
     this.danmaku,
   });
@@ -82,6 +97,9 @@ final class AnimePlayerGateway<T> {
   registerHls;
   final Uri Function(T) url;
   final Future<void> Function(T) release;
+  final AnimePlayerRequest? Function(T)? lastRequest;
+  final Uri? Function(T)? detectedPlaylist;
+  final bool Function()? isAuthorized;
   final AnimePlayerSidecar? Function(T)? subtitle, danmaku;
   int _generation = 0;
 
@@ -90,7 +108,7 @@ final class AnimePlayerGateway<T> {
     return (episode, cancel) async => _register(candidate(episode), hosts, cancel);
   }
 
-  // [人工决策-2026-12-23 19:05:06] 仅前台手选触发隔离观察，不把网页地址直接交给播放器。
+  // [人工决策-2026-12-24 17:20:00] 前台播放和连播均可触发隔离观察，网页本身不交给播放器。
   AnimePlayerResolve observe(AnimeMediaResolvePort resolver, AnimeMediaResolveRequest Function(AnimeEpisode) request) =>
       (episode, cancel) async {
         final input = request(episode);
@@ -129,12 +147,11 @@ final class AnimePlayerGateway<T> {
   Future<AnimePlayerMedia> _register(AnimeMediaCandidate candidate, Set<String> hosts, Future<void> cancel) async {
     final hls = candidate.format == AnimeMediaFormat.hls;
     final post = candidate.httpMethod == 'POST';
-    if (!hosts.contains(candidate.url.host) ||
-        candidate.url.scheme != 'https' ||
+    if (campusPublicUrl(candidate.url.toString()) == null ||
         candidate.httpMethod != 'GET' && !(post && hls && candidate.manifestBody != null)) {
       throw const FormatException('媒体来源未获授权');
     }
-    final headers = <String, String>{'user-agent': ?candidate.userAgent, 'referer': ?candidate.referer?.toString()};
+    final headers = candidate.headers;
     final generation = ++_generation;
     final lease = await (hls
         ? registerHls(
@@ -149,6 +166,13 @@ final class AnimePlayerGateway<T> {
     try {
       return AnimePlayerMedia(
         url: url(lease),
+        remoteUrl: post ? null : candidate.url,
+        externalHeaders: post
+            ? const {}
+            : Map.unmodifiable({'user-agent': ?candidate.userAgent, 'referer': ?headers['referer']}),
+        isAuthorized: isAuthorized,
+        lastRequest: () => lastRequest?.call(lease),
+        detectedPlaylist: () => detectedPlaylist?.call(lease),
         playlist: hls,
         readSubtitle: subtitle?.call(lease),
         readDanmaku: danmaku?.call(lease),
@@ -180,6 +204,7 @@ final class AnimePlayerSource {
     required this.episodes,
     required this.resolve,
     this.sourceDigest,
+    this.sourceRef,
     this.ruleName = '',
     this.rttMs,
     this.health,
@@ -194,7 +219,7 @@ final class AnimePlayerSource {
   });
 
   final String sourceId, name, roadKey, roadName, ruleName;
-  final String? sourceDigest;
+  final String? sourceDigest, sourceRef;
   final List<AnimeEpisode> episodes;
   final AnimePlayerResolve resolve;
   final int? rttMs;
@@ -202,7 +227,7 @@ final class AnimePlayerSource {
   final double? score;
   final int? rank;
   final String? cutKey;
-  // 整条离线线路可统一允许。混合线路逐集核对，不自动打开观察窗口。
+  // 混合线路逐集复核授权，离线时逐集复核成品代次。
   final bool canAutoNext;
   final bool Function(AnimeEpisode)? canAutoPlay;
   // 自动续集的在线租约要在每次取流时另外核对自动联网权限。

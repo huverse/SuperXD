@@ -140,6 +140,21 @@ final class AnimePluginRepo {
   );
 }
 
+/// 只预览已验签的仓库。内置签名使用官方信任表，自荐公钥需在用户核对指纹后固定。
+final class AnimeExtensionRepoPreview {
+  const AnimeExtensionRepoPreview({
+    required this.repo,
+    required this.version,
+    required this.pluginCount,
+    this.keyId,
+    this.fingerprint,
+  });
+
+  final AnimePluginRepo repo;
+  final int version, pluginCount;
+  final String? keyId, fingerprint;
+}
+
 /// 每条规则独立保存已同意的权限。实际发起请求仍需核对联网策略和连接对端。
 final class AnimePermissionScope {
   const AnimePermissionScope({this.origins = const {}, this.allowPost = false, this.allowWebResolve = false});

@@ -1,5 +1,32 @@
 part of 'anime_extension_router_test.dart';
 
+final class _InteractiveSource implements AnimeSourceVerificationPort {
+  final opened = Completer<Uri>();
+  final completed = Completer<AnimeSourceVerification?>();
+  String? session;
+  bool cancelled = false;
+
+  @override
+  bool get isSupported => true;
+
+  @override
+  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId}) {
+    session = sessionId;
+    opened.complete(url);
+    return completed.future;
+  }
+
+  @override
+  Future<AnimeMediaResolveOutcome> resolve(AnimeMediaResolveRequest request) =>
+      throw StateError('手动验证不可启动嗅探');
+
+  @override
+  Future<void> cancel(String sessionId) async {
+    expect(sessionId, session);
+    cancelled = true;
+  }
+}
+
 String _busyParser(SendPort started) {
   started.send(true);
   final watch = Stopwatch()..start();
@@ -84,6 +111,8 @@ void animeSearchTests() {
 
     test('同一回调重试先复核授权，启用后请求并解析相对地址', () async {
       final id = (await service.importKazumi(jsonEncode(pageRule))).single;
+      expect((await service.requireEnabled(id)).enabled, isTrue);
+      await service.setEnabled(id, false);
       final lookup = adapter.source(id);
       final cancel = Completer<void>();
       await expectLater(
@@ -94,7 +123,9 @@ void animeSearchTests() {
       await service.setEnabled(id, true);
       final result = await lookup('合成 & 例', cancel.future);
       expect(sent.single.url.queryParameters, {'q': '合成 & 例'});
-      expect(sent.single.followRedirects, isFalse);
+      expect(sent.single.headers['user-agent'], startsWith('Mozilla/5.0'));
+      expect(sent.single.headers['accept-language'], contains('zh'));
+      expect(sent.single.headers['referer'], '$origin/');
       expect(result.items.single.name, '合成剧集');
       expect(result.items.single.sourceRef, '$origin/show/2');
     });
@@ -108,7 +139,13 @@ void animeSearchTests() {
           'request': {
             'method': 'POST',
             'url': '$origin/api',
-            'headers': {'Accept': 'application/json'},
+            'headers': {
+              'Accept': 'application/json',
+              'Referer': '$origin/client',
+              'Origin': origin,
+              'X-Requested-With': 'XMLHttpRequest',
+              'X-Public': 'local',
+            },
             'bodyType': 'json',
             'body': {'name': '@keyword'},
           },
@@ -118,10 +155,181 @@ void animeSearchTests() {
       final result = await search(id);
       expect(sent.single.method, 'POST');
       expect(sent.single.headers['accept'], 'application/json');
+      expect(sent.single.headers['referer'], '$origin/client');
+      expect(sent.single.headers['origin'], origin);
+      expect(sent.single.headers['x-requested-with'], 'XMLHttpRequest');
+      expect(sent.single.headers['x-public'], 'local');
       expect(jsonDecode(utf8.decode(sent.single.bodyBytes)), {
         'name': '合成 & 例',
       });
       expect(result.items.single.sourceRef, '17');
+    });
+
+    test('导入的 API Cookie 只供当前工作区原站原阶段使用，跨站、分享、停用均不带出', () async {
+      final rule = {
+        ...pageRule,
+        'searchMode': 'api',
+        'searchApiConfig': {
+          'request': {
+            'url': '$origin/api',
+            'headers': {'Cookie': 'site=sample'},
+          },
+        },
+      };
+      final id = (await service.importKazumi(jsonEncode(rule))).single;
+      final safe = (await service.installed()).single.rule!;
+      expect(safe.searchApiConfig.request.headers, isEmpty);
+      expect(exportRuleForShare(safe).json, isNot(contains('site=sample')));
+      respond = (request) => request.url.host == 'source.example.test'
+          ? http.Response('', 302, headers: {'location': 'https://cdn.example.test/find'})
+          : http.Response('{"data":[{"name":"ok","url":17}]}', 200);
+      await search(id);
+      expect(sent.first.headers['cookie'], 'site=sample');
+      expect(sent.last.headers['cookie'], isNull);
+      expect(adapter.cookieJar.headersFor(id, Uri.parse(origin)), isEmpty);
+      respond = (_) => http.Response('<section><a href="/play">ep1</a></section>', 200);
+      await adapter.chapters(id, '$origin/item', Completer<void>().future);
+      expect(sent.last.headers['cookie'], isNull);
+      await service.setEnabled(id, false);
+      await service.setEnabled(id, true);
+      respond = (_) => http.Response('{"data":[]}', 200);
+      await search(id);
+      expect(sent.last.headers['cookie'], isNull);
+    });
+
+    test('仅手动打开实际验证页，验证后的会话仅交回原番源和站点，停用后撤销', () async {
+      final id = await enableRule(pageRule);
+      final second = await enableRule({...pageRule, 'name': '另一个番源'});
+      final bridge = _InteractiveSource();
+      const other = 'https://site.example.test:8443';
+      respond = (req) {
+        if (req.url.host == 'source.example.test') {
+          return http.Response(
+            '',
+            302,
+            headers: {'location': '$other/show/find?q=sample'},
+          );
+        }
+        if (req.headers['cookie'] == 'verified=demo') {
+          return http.Response('<a href="detail">OK</a>', 200);
+        }
+        return http.Response(
+          '<html><title>Just a moment...</title></html>',
+          503,
+        );
+      };
+      final hit = await search(id);
+      expect(hit.captchaDetected, isTrue);
+      expect(bridge.opened.isCompleted, isFalse);
+      final verification = adapter.verifySource(
+        id,
+        bridge,
+        cancel: Completer<void>().future,
+      );
+      final target = await bridge.opened.future.timeout(
+        const Duration(seconds: 2),
+      );
+      expect(target.toString(), '$other/show/find?q=sample');
+      expect(bridge.session, isNotEmpty);
+      bridge.completed.complete(
+        const AnimeSourceVerification(
+          cookie: 'verified=demo',
+          userAgent: 'TestWebView',
+        ),
+      );
+      expect(await verification, isTrue);
+      expect(sent, hasLength(2));
+      final verified = await search(id);
+      expect(verified.items.single.sourceRef, '$other/show/detail');
+      expect(sent.last.headers['user-agent'], 'TestWebView');
+      expect(sent[2].headers['cookie'], isNull);
+      expect((await search(second)).captchaDetected, isTrue);
+      expect(sent.last.headers['cookie'], isNull);
+      await service.setEnabled(id, false);
+      expect(adapter.cookieJar.headersFor(id, target), isEmpty);
+      await service.setEnabled(id, true);
+      await expectLater(
+        adapter.verifySource(id, bridge, cancel: Completer<void>().future),
+        rejected(AnimeGatewayError.denied),
+      );
+    });
+
+    test('取消验证关闭窗口，迟到的 Cookie 不生效，普通 503 不是验证码', () async {
+      final id = await enableRule(pageRule);
+      final bridge = _InteractiveSource();
+      respond = (_) => http.Response('<html>captcha</html>', 403);
+      expect((await search(id)).captchaDetected, isTrue);
+      final stop = Completer<void>();
+      final verification = expectLater(
+        adapter.verifySource(id, bridge, cancel: stop.future),
+        rejected(AnimeGatewayError.cancelled),
+      );
+      final target = await bridge.opened.future.timeout(
+        const Duration(seconds: 2),
+      );
+      stop.complete();
+      await verification;
+      expect(bridge.cancelled, isTrue);
+      bridge.completed.complete(
+        const AnimeSourceVerification(
+          cookie: 'late=demo',
+          userAgent: 'TestWebView',
+        ),
+      );
+      respond = (_) => http.Response('overloaded', 503);
+      await expectLater(search(id), rejected(AnimeGatewayError.http));
+      expect(adapter.cookieJar.headersFor(id, target), isEmpty);
+    });
+
+    test('规则特有的验证码检测也保留查询参数供用户打开', () async {
+      final id = await enableRule({
+        ...pageRule,
+        'antiCrawlerConfig': {
+          'enabled': true,
+          'captchaDetectType': 2,
+          'captchaDetectValue': 'SITE_CHECK',
+        },
+      });
+      respond = (_) => http.Response('<div>SITE_CHECK</div>', 200);
+      expect((await search(id)).captchaDetected, isTrue);
+      final bridge = _InteractiveSource()..completed.complete(null);
+      expect(
+        await adapter.verifySource(
+          id,
+          bridge,
+          cancel: Completer<void>().future,
+        ),
+        isFalse,
+      );
+      expect((await bridge.opened.future).queryParameters['q'], '合成 & 例');
+      expect(sent, hasLength(1));
+    });
+
+    test('自定义验证标记在 503 正文与分集空页上均可识别', () async {
+      final id = await enableRule({
+        ...pageRule,
+        'antiCrawlerConfig': {
+          'enabled': true,
+          'captchaDetectType': 2,
+          'captchaDetectValue': 'SITE_CHECK',
+        },
+      });
+      respond = (_) => http.Response('<div>SITE_CHECK</div>', 503);
+      expect((await search(id)).captchaDetected, isTrue);
+      respond = (_) => http.Response('<div>SITE_CHECK</div>', 200);
+      await expectLater(
+        adapter.chapters(id, '$origin/show', Completer<void>().future),
+        throwsA(
+          isA<AnimeGatewayException>().having(
+            (e) => e.requiresVerification,
+            'verification',
+            isTrue,
+          ),
+        ),
+      );
+      final bridge = _InteractiveSource()..completed.complete(null);
+      await adapter.verifySource(id, bridge, cancel: Completer<void>().future);
+      expect((await bridge.opened.future).path, '/show');
     });
 
     test('草稿可联测搜索和分集，不安装规则，每步重新检查联网权限', () async {
@@ -188,6 +396,82 @@ void animeSearchTests() {
         rejected(AnimeGatewayError.denied),
       );
       expect(sent, isEmpty);
+    });
+
+    test('签名脚本跨线路允许长篇，按单路拒绝超长结果', () async {
+      await enablePackage(
+        packAnimePlugin(
+          manifest: animeManifest(),
+          license: 'MIT',
+          script: '''
+defineAnimeSource({
+  episodes: ({sourceRef}) => ({
+    type: 'Done',
+    value: ['a', 'b'].map(name => ({
+      name,
+      episodes: Array.from({length:Number(sourceRef)}, (_,i) => ({name:'EP'+i,url:String(i)}))
+    }))
+  })
+});
+''',
+        ),
+      );
+      final stop = Completer<void>();
+      final result = await adapter.chapters(sample, '6000', stop.future);
+      expect(result.roads.map((r) => r.episodes.length), [6000, 6000]);
+      await expectLater(
+        adapter.chapters(sample, '10001', stop.future),
+        rejected(AnimeGatewayError.invalidResponse),
+      );
+    });
+
+    test('签名脚本验证由宿主持有且不会把响应头凭据交回脚本', () async {
+      await enablePackage(
+        packAnimePlugin(
+          manifest: animeManifest(),
+          license: 'MIT',
+          script:
+              '''
+defineAnimeSource({
+  search(input, state) {
+    if (!state) return {
+      type: 'NeedHttp',
+      plan: {method:'GET', uri:'$origin/list?query=sample'},
+      continuation:1
+    };
+    if (input.response.headers['set-cookie'] || input.response.headers.cookie) throw Error();
+    return {type:'Done', value:[{name:input.response.body,sourceRef:'ok'}]};
+  }
+});
+''',
+        ),
+      );
+      respond = (req) => req.headers['cookie'] == 'verified=demo'
+          ? http.Response(
+              'catalog',
+              200,
+              headers: {'set-cookie': 'session=sample'},
+            )
+          : http.Response('<title>Just a moment...</title>', 200);
+      expect((await search(sample)).captchaDetected, isTrue);
+      final bridge = _InteractiveSource();
+      bridge.completed.complete(
+        const AnimeSourceVerification(
+          cookie: 'verified=demo',
+          userAgent: 'TestWebView',
+        ),
+      );
+      expect(
+        await adapter.verifySource(
+          sample,
+          bridge,
+          cancel: Completer<void>().future,
+        ),
+        isTrue,
+      );
+      expect((await bridge.opened.future).query, 'query=sample');
+      expect((await search(sample)).items.single.name, 'catalog');
+      expect(sent.last.headers['user-agent'], 'TestWebView');
     });
 
     test('签名脚本分集与解析共用内部标识，拒收坏分集和停用后的请求', () async {
@@ -365,6 +649,7 @@ defineAnimeSource({
         ),
         signer: signer,
       );
+      await service.setEnabled(sample, false);
       await expectLater(
         adapter.probeEnabled(sample, router),
         rejected(AnimeGatewayError.denied),
