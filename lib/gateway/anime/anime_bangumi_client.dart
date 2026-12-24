@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
 import 'package:superxd/domain/anime_catalog.dart';
 import 'package:superxd/domain/campus_clock.dart'
@@ -311,7 +312,36 @@ Map<String, String> _page(int limit, int offset) {
 
 int _id(int value) => value > 0 ? value : throw _badInput;
 
+// [人工决策-2026-12-24 21:00:00] 公开目录可经自选、第一方边缘和内置镜像回退。
+// 仅官方模式不走镜像。镜像一律不带认证，账号授权与同步始终由独立客户端直连。
+const _edgeMirror = String.fromEnvironment('SUPERXD_ANIME_BANGUMI_MIRROR');
+const _next = 'https://next.bgm.tv';
+const _api = 'https://api.bgm.tv';
+const _publicMirror = 'https://api.bgmapi.com';
+
+enum _Endpoint { discovery, v0Only, detail, comments }
+
+bool _supportsP1(String base) =>
+    base != _api && Uri.parse(base).host != 'api.bgmapi.com';
+
+final class _Route {
+  const _Route(this.base, this.timeout);
+  final String base;
+  final Duration timeout;
+  AnimeCatalogSource get source => switch (base) {
+    _next => AnimeCatalogSource.next,
+    _api => AnimeCatalogSource.api,
+    _ => AnimeCatalogSource.mirror,
+  };
+
+  String get detailVersion => _supportsP1(base) ? 'p1' : 'v0';
+}
+
 final class AnimeBangumiClient {
+  /// 离线回放可为已有的单站样本补充其他站点的响应。真实传输始终使用 publicOnly。
+  @visibleForTesting
+  static http.Client Function(http.Client)? wrapReplayClient;
+
   AnimeBangumiClient({
     http.Client? client,
     AnimeBeforeRequest? onBeforeRequest,
@@ -326,15 +356,15 @@ final class AnimeBangumiClient {
        _now = now ?? DateTime.now,
        _http = AnimeGatewayHttp(
          'AnimeBangumi',
-         client: client,
+         client: client == null
+             ? null
+             : wrapReplayClient?.call(client) ?? client,
          onBeforeRequest: onBeforeRequest,
        ),
-       _headers = {
-         'Accept': 'application/json',
-         'User-Agent': userAgent,
-         if (accessToken != null && accessToken.trim().isNotEmpty)
-           'Authorization': 'Bearer ${accessToken.trim()}',
-       },
+       _headers = {'Accept': 'application/json', 'User-Agent': userAgent},
+       _authorization = accessToken == null || accessToken.trim().isEmpty
+           ? null
+           : 'Bearer ${accessToken.trim()}',
        _cache = AnimeTtlCache(
          capacity: 128,
          ttl: cacheTtl,
@@ -345,25 +375,41 @@ final class AnimeBangumiClient {
   final AnimeGatewayHttp _http;
   final DateTime Function() _now;
   final Map<String, String> _headers;
+  final String? _authorization;
   final AnimeTtlCache<(Uri, String?), String> _cache;
   AnimeBangumiHostMode _hostMode;
   bool _showNsfw;
   String _mirror;
+  String? _preferred;
+  String? _preferredComments;
+  static const _probe = Duration(seconds: 6);
+  static const _timeout = Duration(seconds: 15);
+  static final _edge = _configuredEdge();
+
+  static String _configuredEdge() {
+    try {
+      return validateMirror(_edgeMirror);
+    } on AnimeGatewayException catch (error, stack) {
+      // 可选构建参数无效时不向该地址发请求，官方目录仍可使用。
+      campusLog(
+        '[AnimeBangumi] action=configure_edge errorType=${error.code.name}\n$stack',
+      );
+      return '';
+    }
+  }
 
   // [人工决策-2026-12-24 17:20:00] 搜索请求和目录、详情、关联使用同一个本机分级开关。
   bool visible(AnimeBangumiSubject subject) => _showNsfw || !subject.nsfw;
 
-  /// 自选镜像仅承接公开搜索和旧版日历。不接受路径、认证信息或查询参数。
+  /// 公开镜像可挂在子路径下，地址长度与设备偏好保持一致。
   static String validateMirror(String raw) {
     final text = raw.trim();
     if (text.isEmpty) return '';
     final uri = animePublicUri(text);
-    if (uri == null ||
-        uri.hasQuery ||
-        (uri.path.isNotEmpty && uri.path != '/')) {
-      throw _badInput;
-    }
-    return uri.origin;
+    if (uri == null || uri.hasQuery) throw _badInput;
+    final normalized = uri.toString().replaceFirst(RegExp(r'/+$'), '');
+    if (normalized.length > 512) throw _badInput;
+    return normalized;
   }
 
   void configure({
@@ -380,36 +426,88 @@ final class AnimeBangumiClient {
     _hostMode = hostMode;
     _showNsfw = showNsfw;
     _mirror = next;
+    _preferred = null;
+    _preferredComments = null;
   }
 
-  AnimeCatalogSource get _api =>
-      _hostMode != AnimeBangumiHostMode.official && _mirror.isNotEmpty
-      ? AnimeCatalogSource.mirror
-      : AnimeCatalogSource.api;
-
-  /// 两条路径协议不同，只有传输和 HTTP 失败才切换一次。取消、策略和解析错误原样返回。
-  Future<T> _select<T>(Future<T> Function(AnimeCatalogSource) fetch) async {
-    final generation = _http.generation;
-    final apiFirst = _hostMode == AnimeBangumiHostMode.apiFirst;
-    try {
-      return await fetch(apiFirst ? _api : AnimeCatalogSource.next);
-    } on AnimeGatewayException catch (error, stack) {
-      _http.checkGeneration(generation);
-      if (!const {
-        AnimeGatewayError.network,
-        AnimeGatewayError.timeout,
-        AnimeGatewayError.http,
-        AnimeGatewayError.rateLimited,
-        AnimeGatewayError.quotaExceeded,
-      }.contains(error.code)) {
-        rethrow;
-      }
-      final next = apiFirst ? AnimeCatalogSource.next : _api;
-      campusLog(
-        '[AnimeBangumi] action=fallback source=${next.name} errorType=${error.code.name}\n$stack',
-      );
-      return fetch(next);
+  List<String> _routes(_Endpoint endpoint, AnimeCatalogSource? pageSource) {
+    final mirrors = _hostMode != AnimeBangumiHostMode.official;
+    final custom = mirrors && _mirror.isNotEmpty;
+    final comments = endpoint == _Endpoint.comments;
+    final p1 = endpoint != _Endpoint.v0Only;
+    // 已有凭据的详情仍先问官方 p1；只有公开副本可转交镜像。
+    final apiFirst =
+        _hostMode == AnimeBangumiHostMode.apiFirst &&
+        !comments &&
+        !(endpoint == _Endpoint.detail && _authorization != null);
+    final bases = <String>{
+      if (apiFirst && custom) _mirror,
+      if (apiFirst) _api,
+      if (p1) _next,
+      if (!comments) _api,
+      if (custom) _mirror,
+      if (mirrors && _edge.isNotEmpty) _edge,
+      if (mirrors && !comments) _publicMirror,
+    };
+    // 趋势与热度搜索的偏移不可混用，后续页只切同协议的入口。
+    if (comments || pageSource == AnimeCatalogSource.next) {
+      bases.removeWhere((base) => !_supportsP1(base));
+    } else if (pageSource != null) {
+      bases.remove(_next);
     }
+    final preferred = comments ? _preferredComments : _preferred;
+    return [
+      if (preferred != null && bases.remove(preferred)) preferred,
+      ...bases,
+    ];
+  }
+
+  /// 每个入口只试一次。解析、权限、取消与限流错误直接返回，不把它们当作线路不可达。
+  Future<T> _select<T>(
+    _Endpoint endpoint,
+    Future<T> Function(_Route) fetch, {
+    AnimeCatalogSource? pageSource,
+    Duration? budget,
+  }) async {
+    final generation = _http.generation;
+    final routes = _routes(endpoint, pageSource);
+    final elapsed = Stopwatch()..start();
+    for (final (index, base) in routes.indexed) {
+      final last = index == routes.length - 1;
+      final remaining = budget == null ? _timeout : budget - elapsed.elapsed;
+      if (remaining <= Duration.zero) {
+        throw const AnimeGatewayException(AnimeGatewayError.timeout);
+      }
+      final cap = last ? _timeout : _probe;
+      final route = _Route(base, remaining < cap ? remaining : cap);
+      try {
+        final result = await fetch(route);
+        _http.checkGeneration(generation);
+        // 仅故障切换会改变偏好，普通 v0 查询成功不改变首页的 p1 优先级。
+        if (index > 0) {
+          if (endpoint == _Endpoint.comments) {
+            _preferredComments = base;
+          } else {
+            _preferred = base;
+          }
+        }
+        return result;
+      } on AnimeGatewayException catch (error, stack) {
+        _http.checkGeneration(generation);
+        if (last ||
+            !const {
+              AnimeGatewayError.network,
+              AnimeGatewayError.timeout,
+              AnimeGatewayError.http,
+            }.contains(error.code)) {
+          rethrow;
+        }
+        campusLog(
+          '[AnimeBangumi] action=fallback source=${route.source.name} errorType=${error.code.name}\n$stack',
+        );
+      }
+    }
+    throw _badInput;
   }
 
   void close() {
@@ -422,6 +520,7 @@ final class AnimeBangumiClient {
 
   // 只缓存通过结构校验的原文，按 UTF-16 大小估重。凭据固定在实例内。
   Future<T> _read<T>(
+    _Route route,
     String action,
     String path,
     T Function(Object? data) parse, {
@@ -430,19 +529,11 @@ final class AnimeBangumiClient {
     bool refresh = false,
     Future<void>? cancel,
     bool Function()? allowed,
-    bool mirror = false,
-    Duration timeout = const Duration(seconds: 15),
   }) async {
     final generation = _http.generation;
     _http.checkGeneration(generation);
-    if (mirror && _api != AnimeCatalogSource.mirror) throw _badInput;
-    final uri = mirror
-        ? Uri.parse(_mirror).replace(path: path, queryParameters: params)
-        : Uri.https(
-            path.startsWith('/p1/') ? 'next.bgm.tv' : 'api.bgm.tv',
-            path,
-            params,
-          );
+    final uri = Uri.parse('${route.base}$path')
+        .replace(queryParameters: params);
     final encoded = body == null ? null : jsonEncode(body);
     final key = (uri, encoded);
     final hit = refresh ? null : _cache.get(key);
@@ -456,11 +547,19 @@ final class AnimeBangumiClient {
           body: encoded,
           cancel: cancel,
           allowed: allowed,
-          timeout: timeout,
+          timeout: route.timeout,
+          beforeSend: (target, _) {
+            // 仅接受同一公开接口的规范化跳转。跨站、换接口只能通过路由表。
+            if (target.origin != uri.origin ||
+                target.path != uri.path && target.path != '${uri.path}/') {
+              throw const AnimeGatewayException(AnimeGatewayError.http);
+            }
+            return const {};
+          },
           headers: {
-            for (final entry in _headers.entries)
-              if (!mirror || entry.key != 'Authorization')
-                entry.key: entry.value,
+            ..._headers,
+            if (route.source != AnimeCatalogSource.mirror)
+              'Authorization': ?_authorization,
             if (encoded != null)
               'Content-Type': 'application/json; charset=utf-8',
           },
@@ -497,12 +596,12 @@ final class AnimeBangumiClient {
     required int limit,
     required int offset,
     required Set<int> excludeIds,
-    required AnimeCatalogSource source,
+    AnimeCatalogSource? pageSource,
     AnimeBangumiSearchQuery? query,
     bool refresh = false,
     Future<void>? cancel,
     bool Function()? allowed,
-    Duration timeout = const Duration(seconds: 15),
+    Duration? budget,
   }) async {
     final params = _page(limit, offset);
     final weekdays = query?.weekdays ?? const <int>[];
@@ -526,7 +625,7 @@ final class AnimeBangumiClient {
           source: AnimeCatalogSource.next,
         );
       }
-      final item = await fetchSubjectDetail(
+      final (item, source) = await _subjectDetail(
         id,
         refresh: refresh,
         cancel: cancel,
@@ -538,41 +637,52 @@ final class AnimeBangumiClient {
         1,
         offset,
         limit,
-        source: AnimeCatalogSource.next,
+        source: source,
       );
     }
-    if (query == null) params['type'] = '2';
-    return _read(
-      query == null ? 'trending' : 'search',
-      query == null ? '/p1/trending/subjects' : '/v0/search/subjects',
-      (data) {
-        final rows = _rawRows(data);
-        final total = _map(data)['total'];
-        final items = <AnimeBangumiSubject>[];
-        var valid = 0;
-        for (final row in rows) {
-          final item = _catalogEntry(row);
-          if (item == null) continue;
-          valid++;
-          if (include(item)) items.add(item);
-        }
-        if (rows.isNotEmpty && valid == 0) throw _badResponse;
-        return AnimeBangumiPage._(
-          items,
-          rows.length,
-          total is int && total >= 0 ? total : null,
-          offset,
-          limit,
-          source: source,
+    return _select(
+      query == null ? _Endpoint.discovery : _Endpoint.v0Only,
+      (route) {
+        final trending =
+            query == null &&
+            (route.base == _next || pageSource == AnimeCatalogSource.next);
+        final source = trending ? AnimeCatalogSource.next : route.source;
+        return _read(
+          route,
+          trending ? 'trending' : 'search',
+          trending ? '/p1/trending/subjects' : '/v0/search/subjects',
+          (data) {
+            final rows = _rawRows(data);
+            final total = _map(data)['total'];
+            final items = <AnimeBangumiSubject>[];
+            var valid = 0;
+            for (final row in rows) {
+              final item = _catalogEntry(row);
+              if (item == null) continue;
+              valid++;
+              if (include(item)) items.add(item);
+            }
+            if (rows.isNotEmpty && valid == 0) throw _badResponse;
+            return AnimeBangumiPage._(
+              items,
+              rows.length,
+              total is int && total >= 0 ? total : null,
+              offset,
+              limit,
+              source: source,
+            );
+          },
+          params: trending ? {...params, 'type': '2'} : params,
+          body: trending
+              ? null
+              : (query ?? _recent()).toBody(showNsfw: _showNsfw),
+          refresh: refresh,
+          cancel: cancel,
+          allowed: allowed,
         );
       },
-      params: params,
-      body: query?.toBody(showNsfw: _showNsfw),
-      refresh: refresh,
-      cancel: cancel,
-      allowed: allowed,
-      mirror: source == AnimeCatalogSource.mirror,
-      timeout: timeout,
+      pageSource: pageSource,
+      budget: budget,
     );
   }
 
@@ -592,7 +702,6 @@ final class AnimeBangumiClient {
     refresh: refresh,
     cancel: cancel,
     allowed: allowed,
-    source: _api,
   );
 
   // 热门替代页只搜最近半年已开播的动画，按校园日界截断，月末向前钳位。
@@ -618,20 +727,15 @@ final class AnimeBangumiClient {
     bool Function()? allowed,
     AnimeCatalogSource? source,
   }) {
-    Future<AnimeBangumiPage<AnimeBangumiSubject>> fetch(
-      AnimeCatalogSource route,
-    ) => _subjects(
+    return _subjects(
       limit: limit,
       offset: offset,
       excludeIds: excludeIds,
       refresh: refresh,
       cancel: cancel,
       allowed: allowed,
-      source: route,
-      query: route == AnimeCatalogSource.next ? null : _recent(),
+      pageSource: offset > 0 ? source : null,
     );
-    // 趋势和热度搜索不是同一张榜，翻页锁定第一页的来源。
-    return offset > 0 && source != null ? fetch(source) : _select(fetch);
   }
 
   /// 换一批时传上一页的 nextOffset，并把已展示的 ID 放入 excludeIds。
@@ -659,14 +763,15 @@ final class AnimeBangumiClient {
     Future<void>? cancel,
     bool Function()? allowed,
   }) => _select(
-    (source) => _read(
+    _Endpoint.discovery,
+    (route) => _read(
+      route,
       'calendar',
-      source == AnimeCatalogSource.next ? '/p1/calendar' : '/calendar',
-      (payload) => _calendar(payload, source),
+      route.base == _next ? '/p1/calendar' : '/calendar',
+      (payload) => _calendar(payload, route.source),
       refresh: refresh,
       cancel: cancel,
       allowed: allowed,
-      mirror: source == AnimeCatalogSource.mirror,
     ),
   );
 
@@ -737,6 +842,7 @@ final class AnimeBangumiClient {
     final seen = <int>{};
     var offset = 0;
     var partial = false;
+    var source = AnimeCatalogSource.api;
     AnimeCatalogFailure? failure;
     for (var page = 0; page < maxPages; page++) {
       try {
@@ -744,7 +850,6 @@ final class AnimeBangumiClient {
         if (remaining <= Duration.zero) {
           throw const AnimeGatewayException(AnimeGatewayError.timeout);
         }
-        const perPage = Duration(seconds: 15);
         final result = await _subjects(
           query: query,
           offset: offset,
@@ -753,10 +858,10 @@ final class AnimeBangumiClient {
           refresh: refresh,
           cancel: cancel,
           allowed: allowed,
-          timeout: remaining < perPage ? remaining : perPage,
-          source: _api,
+          budget: remaining,
         );
         _http.checkGeneration(generation);
+        source = result.source;
         for (final subject in result) {
           week[subject.weekday]?.add(subject);
           seen.add(subject.id);
@@ -790,7 +895,7 @@ final class AnimeBangumiClient {
     }
     return AnimeCatalogCalendar(
       week,
-      source: _api,
+      source: source,
       partial: partial,
       failure: failure,
     );
@@ -805,56 +910,93 @@ final class AnimeBangumiClient {
     bool refresh = false,
     Future<void>? cancel,
     bool Function()? allowed,
-  }) => _read(
-    'subject',
-    '/p1/subjects/${_id(subjectId)}',
-    (value) {
-      final row = _map(value);
-      if (!_validSubject(row) || _int(row['id']) != subjectId) {
-        throw _badResponse;
-      }
-      return _subject(row);
-    },
+  }) async => (await _subjectDetail(
+    subjectId,
     refresh: refresh,
     cancel: cancel,
     allowed: allowed,
+  )).$1;
+
+  Future<(AnimeBangumiSubject, AnimeCatalogSource)> _subjectDetail(
+    int subjectId, {
+    required bool refresh,
+    Future<void>? cancel,
+    bool Function()? allowed,
+  }) => _select(
+    _Endpoint.detail,
+    (route) => _read(
+      route,
+      'subject',
+      '/${route.detailVersion}/subjects/${_id(subjectId)}',
+      (value) {
+        final row = _map(value);
+        if (!_validSubject(row) || _int(row['id']) != subjectId) {
+          throw _badResponse;
+        }
+        return (_subject(row), route.source);
+      },
+      refresh: refresh,
+      cancel: cancel,
+      allowed: allowed,
+    ),
+  );
+
+  Future<T> _list<T>(
+    String action,
+    String path,
+    T Function(List<_Json>) parse, {
+    Map<String, String>? params,
+  }) => _select(
+    path.startsWith('/p1/') ? _Endpoint.comments : _Endpoint.v0Only,
+    (route) => _read(
+      route,
+      action,
+      path,
+      (data) => parse(_rows(data)),
+      params: params,
+    ),
   );
 
   Future<List<AnimeBangumiCharacter>> fetchSubjectCharacters(int subjectId) =>
-      _read(
+      _list(
         'characters',
         '/v0/subjects/${_id(subjectId)}/characters',
-        (data) => _characters(_rows(data)),
+        _characters,
       );
 
   Future<AnimeBangumiCharacter> fetchCharacterDetail(int characterId) =>
-      _read('character', '/p1/characters/${_id(characterId)}', (data) {
-        final item = _character(_map(data));
-        if (item.id != characterId) throw _badResponse;
-        return item;
-      });
-
-  Future<List<AnimeBangumiComment>> fetchCharacterComments(int characterId) =>
-      _read(
-        'characterComments',
-        '/p1/characters/${_id(characterId)}/comments',
-        (data) => _comments(_rows(data)),
+      _select(
+        _Endpoint.detail,
+        (route) => _read(
+          route,
+          'character',
+          '/${route.detailVersion}/characters/${_id(characterId)}',
+          (data) {
+            final item = _character(_map(data));
+            if (item.id != characterId) throw _badResponse;
+            return item;
+          },
+        ),
       );
 
-  Future<List<AnimeBangumiStaff>> fetchSubjectStaff(int subjectId) => _read(
-    'staff',
-    '/v0/subjects/${_id(subjectId)}/persons',
-    (data) => _staff(_rows(data)),
-  );
+  Future<List<AnimeBangumiComment>> fetchCharacterComments(int characterId) =>
+      _list(
+        'characterComments',
+        '/p1/characters/${_id(characterId)}/comments',
+        _comments,
+      );
+
+  Future<List<AnimeBangumiStaff>> fetchSubjectStaff(int subjectId) =>
+      _list('staff', '/v0/subjects/${_id(subjectId)}/persons', _staff);
 
   Future<List<AnimeBangumiComment>> fetchSubjectComments(
     int subjectId, {
     int limit = 20,
     int offset = 0,
-  }) => _read(
+  }) => _list(
     'subjectComments',
     '/p1/subjects/${_id(subjectId)}/comments',
-    (data) => _comments(_rows(data)),
+    _comments,
     params: _page(limit, offset),
   );
 
@@ -863,47 +1005,54 @@ final class AnimeBangumiClient {
     int limit = 100,
     int offset = 0,
     int? type,
-  }) => _read(
-    'episodes',
-    '/v0/episodes',
-    (data) {
-      final rows = _rows(data);
-      final total = _map(data)['total'];
-      if (rows.length > limit ||
-          rows.any(
-            (row) =>
-                row.containsKey('subject_id') &&
-                _int(row['subject_id']) != subjectId,
-          )) {
-        throw _badResponse;
-      }
-      return AnimeBangumiPage._(
-        _episodes(rows),
-        rows.length,
-        total is int && total >= 0 ? total : null,
-        offset,
-        limit,
-      );
-    },
-    params: {
-      'subject_id': '${_id(subjectId)}',
-      ..._page(limit, offset),
-      if (type != null) 'type': '$type',
-    },
+    bool Function()? allowed,
+  }) => _select(
+    _Endpoint.v0Only,
+    (route) => _read(
+      route,
+      'episodes',
+      '/v0/episodes',
+      (data) {
+        final rows = _rows(data);
+        final total = _map(data)['total'];
+        if (rows.length > limit ||
+            rows.any(
+              (row) =>
+                  row.containsKey('subject_id') &&
+                  _int(row['subject_id']) != subjectId,
+            )) {
+          throw _badResponse;
+        }
+        return AnimeBangumiPage._(
+          _episodes(rows),
+          rows.length,
+          total is int && total >= 0 ? total : null,
+          offset,
+          limit,
+          source: route.source,
+        );
+      },
+      params: {
+        'subject_id': '${_id(subjectId)}',
+        ..._page(limit, offset),
+        if (type != null) 'type': '$type',
+      },
+      allowed: allowed,
+    ),
   );
 
   Future<List<AnimeBangumiComment>> fetchEpisodeComments(int episodeId) =>
-      _read(
+      _list(
         'episodeComments',
         '/p1/episodes/${_id(episodeId)}/comments',
-        (data) => _comments(_rows(data)),
+        _comments,
       );
 
   Future<AnimeBangumiRelationGraph> fetchRelationGraph(int subjectId) async {
     final generation = _http.generation;
     final graph = await _relationGraph(_id(subjectId), (id) {
       _http.checkGeneration(generation);
-      return _read('relations', '/v0/subjects/$id/subjects', _rows);
+      return _list('relations', '/v0/subjects/$id/subjects', (rows) => rows);
     });
     _http.checkGeneration(generation);
     return graph;

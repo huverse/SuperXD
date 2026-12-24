@@ -50,7 +50,7 @@ class AnimeImageSearchPage extends StatefulWidget {
 
 const _maxImageBytes = 25 << 20;
 
-// 链接方式沿用网关约定，确认后发送用户填写的原链接。先在本机检查每一跳和实际连接对端。
+// 链接方式沿用网关约定，确认后发送用户填写的原链接。每跳校验目标，直连另查实际对端。
 Uri _publicUri(String raw) {
   const invalid = FormatException();
   if (raw.length > 8192 || raw.contains(RegExp(r'[\s\\#\x00-\x1f\x7f]')) || !validMangaHttpAuthority(raw)) {
@@ -229,7 +229,9 @@ class _AnimeImageSearchPageState extends State<AnimeImageSearchPage> {
       if (cancel.isCompleted) return;
       if (error is! FormatException && error is! ToolboxException) _log(input.name, error, stack);
       _error = switch (error) {
-        ToolboxException() || FormatException() || CampusHttpPrivateAddress() when url != null => '输入公网 HTTPS 图片链接',
+        ToolboxException() || FormatException() when url != null => '输入公网 HTTPS 图片链接',
+        CampusHttpPrivateAddress() => '图片地址未连接到公网',
+        SocketException() || TimeoutException() when url != null => '网络异常，检查连接后重试',
         CampusHttpTooLarge() || AnimeCatalogFailure(code: AnimeGatewayError.tooLarge) => '图片太大，换一张试试',
         AnimeCatalogFailure(code: AnimeGatewayError.denied) => '联网设置已关闭动漫浏览',
         _ => '无法预览，检查图片后再试',
@@ -279,6 +281,7 @@ class _AnimeImageSearchPageState extends State<AnimeImageSearchPage> {
         AnimeCatalogFailure(code: AnimeGatewayError.quotaExceeded) => '今天的识别次数用完了',
         AnimeCatalogFailure(code: AnimeGatewayError.rateLimited) => '识别太频繁，稍后再试',
         AnimeCatalogFailure(code: AnimeGatewayError.denied) => '联网设置已关闭动漫浏览',
+        AnimeCatalogFailure(code: AnimeGatewayError.network || AnimeGatewayError.timeout) => '网络异常，检查连接后重试',
         AnimeCatalogFailure(code: AnimeGatewayError.cancelled) => null,
         _ => '识别失败，检查图片后再试',
       };

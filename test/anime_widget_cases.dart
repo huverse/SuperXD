@@ -32,6 +32,7 @@ import 'package:superxd/toolbox/cinema/cinema_service.dart';
 import 'package:superxd/toolbox/cinema/cinema_shell.dart';
 import 'package:superxd/toolbox/cinema/cinema_store.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
+import 'package:superxd/toolbox/toolbox_image.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 import 'anime_shortcut_cases.dart' show AnimeTestGate;
@@ -282,9 +283,11 @@ void animeWidgetTests() {
 
   testWidgets('历史分段切换滑动期间切栏，隐藏分段释放交互标记并保留选项', (tester) async {
     await _withCinema(tester, (cinema) async {
+      await tester.resolve(cinema.seed());
       await cinema.show(initialMode: CinemaMode.anime);
-      await tester.see(find.text('当前版本尚未接入番剧库'));
+      await tester.see(find.text('查看在看'));
       await cinema.tab('历史', 3);
+      await tester.see(find.text('2025年1月1日'));
       await tester.tap(find.text('离线'));
       await tester.pump();
       await tester.tap(find.descendant(of: find.byType(CampusNavigationBar), matching: find.text('推荐')));
@@ -292,6 +295,7 @@ void animeWidgetTests() {
       expect(campusInteractionActive.value, isFalse);
       await cinema.tab('历史', 3);
       expect(find.text('离线'), findsOneWidget);
+      await tester.see(find.text('没有离线观看记录'));
     });
   });
 
@@ -477,6 +481,8 @@ void animeWidgetTests() {
       await tester.see(find.text('当前版本尚未接入番剧库'));
       await cinema.tab('追番', 2);
       expect(find.text('还没有追番'), findsOneWidget);
+      expect(find.text('手动添加'), findsNothing);
+      await tester.tapWhenReady(find.byTooltip('更多操作'));
       await tester.tapWhenReady(find.text('手动添加'));
       await tester.see(find.text('手动添加追番'));
       final name = find.byType(TextField);
@@ -498,7 +504,7 @@ void animeWidgetTests() {
       await tester.see(find.byType(AnimeFollowView));
       await tester.see(find.text(_title));
       final service = tester.widget<AnimeFollowView>(find.byType(AnimeFollowView)).service;
-      await tester.longPress(find.text(_title));
+      await tester.longPress(find.widgetWithText(ToolboxImageButton, _title));
       await tester.pump(const Duration(milliseconds: 300));
       await tester.tapWhenReady(find.text('状态'));
       await tester.tapWhenReady(find.text('修改番名'));
@@ -551,8 +557,9 @@ void animeWidgetTests() {
       await tester.tapWhenReady(find.text('评分'));
       await tester.tapWhenReady(find.text('应用'));
       await tester.until(() => !service.busy && service.settings.followSort == AnimeFollowSort.rating, '保存排序');
-      await tester.tapWhenReady(find.byTooltip('切换到列表'));
-      await tester.see(find.byTooltip('切换到纯封面'));
+      await tester.tapWhenReady(find.byTooltip('追番布局'));
+      await tester.tapWhenReady(find.text('列表'));
+      await tester.until(() => !service.busy && service.settings.followLayout == AnimeFollowLayout.list, '保存列表布局');
       expect((await tester.resolve(workspace.loadSettings())).followLayout, AnimeFollowLayout.list);
       for (final next in [
         AnimeFollowStatus.wish,
@@ -609,6 +616,9 @@ void animeWidgetTests() {
       await tester.tapWhenReady(find.text('清空历史'));
       await tester.tapWhenReady(find.text('清空'));
       await tester.see(find.text('还没有观看记录'));
+      expect(find.text('去发现新番'), findsNothing);
+      expect(find.byTooltip('选择'), findsNothing);
+      expect(find.text('在线'), findsNothing);
       expect(await tester.resolve(workspace.listHistory()), isEmpty);
       expect(await tester.resolve(workspace.listFollows()), hasLength(1));
     });
@@ -638,7 +648,7 @@ void animeWidgetTests() {
       await tester.until(() => !service.busy && service.settings.startupMode == CinemaStartupMode.anime, '保存默认动漫模式');
       expect(await tester.resolve(cinema.prefs.loadStartupMode()), CinemaStartupMode.anime);
       await tester.tapWhenReady(find.byTooltip('返回'));
-      await tester.tapWhenReady(find.text('隐私与高级'));
+      await tester.tapWhenReady(find.text('隐私与数据'));
       await tester.tapWhenReady(find.text('清除全部动漫数据'));
       await tester.see(find.text('确认清除动漫数据？'));
       expect(await tester.resolve(workspace.listHistory()), hasLength(2));

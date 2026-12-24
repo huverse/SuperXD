@@ -10,6 +10,7 @@ import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_paste_button.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
@@ -1482,12 +1483,15 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
                   ),
                 ),
                 Expanded(
-                  child: PageView.builder(
-                    controller: _pages,
-                    itemCount: AnimeExtensionsTab.values.length,
-                    physics: locked ? const NeverScrollableScrollPhysics() : null,
-                    onPageChanged: (index) => _selectTab(AnimeExtensionsTab.values[index]),
-                    itemBuilder: (_, index) => CampusScrollFade(child: _body(AnimeExtensionsTab.values[index])),
+                  child: CampusSlideScope(
+                    listenable: _pages,
+                    child: PageView.builder(
+                      controller: _pages,
+                      itemCount: AnimeExtensionsTab.values.length,
+                      physics: locked ? const NeverScrollableScrollPhysics() : null,
+                      onPageChanged: (index) => _selectTab(AnimeExtensionsTab.values[index]),
+                      itemBuilder: (_, index) => CampusScrollFade(child: _body(AnimeExtensionsTab.values[index])),
+                    ),
                   ),
                 ),
               ],

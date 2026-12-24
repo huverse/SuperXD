@@ -6,7 +6,8 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:superxd/domain/anime_catalog.dart'
     show AnimeCatalogFailure, AnimeGatewayError;
-import 'package:superxd/domain/anime_kazumi_rule.dart' show AnimeKazumiRule;
+import 'package:superxd/domain/anime_kazumi_rule.dart'
+    show AnimeKazumiRule, animeIsCaptchaPage;
 import 'package:superxd/domain/anime_media_resolve.dart' show campusPublicUrl;
 import 'package:superxd/domain/anime_rule_origins.dart';
 import 'package:superxd/domain/campus_http.dart';
@@ -58,7 +59,7 @@ Future<void> checkAnimeAccess(
 }
 
 /// [人工决策-2026-12-24 17:20:00] 旧番源和动态 CDN 支持公网 HTTP 与非默认端口。
-/// 与原生观察桥共用地址校验。连接时仍由 CampusHttp.publicOnly 检查实际对端。
+/// 与原生观察桥共用地址校验。CampusHttp.publicOnly 直连时另查实际对端。
 Uri? animePublicUri(String raw, {bool allowHttp = false}) {
   final target = campusPublicUrl(raw, allowHttpMedia: allowHttp);
   return target == null || target.hasFragment ? null : target;
@@ -206,7 +207,7 @@ bool animeRequiresVerification(
   if (animeHeader(headers, 'cf-mitigated')?.toLowerCase() == 'challenge') {
     return true;
   }
-  if (status != 403 && status != 503 && status != 200) return false;
+  if (status != 200 && !_restrictedStatus.contains(status)) return false;
   final preview = body.substring(0, body.length.clamp(0, 64 << 10)).trimLeft();
   final html =
       preview.startsWith('<') ||
@@ -217,24 +218,87 @@ bool animeRequiresVerification(
           false);
   if (status == 403 && (html || preview.isEmpty)) return true;
   if (status == 200 && !html) return false;
-  final prefix = preview.toLowerCase();
-  return prefix.contains('_cf_chl_opt') ||
-      prefix.contains('cf-chl-widget') ||
-      prefix.contains('/cdn-cgi/challenge-platform/') ||
-      prefix.contains('<title>just a moment') ||
-      prefix.contains('<title>attention required') ||
-      prefix.contains('verify you are human') ||
-      prefix.contains('cf-turnstile') ||
-      prefix.contains('g-recaptcha') ||
-      prefix.contains('h-captcha') ||
-      prefix.contains('<title>captcha') ||
-      prefix.contains('<title>人机验证') ||
-      prefix.contains('<title>安全验证') ||
-      status != 200 && (prefix.contains('captcha') || prefix.contains('验证码'));
+  return animeIsCaptchaPage(preview) ||
+      status != 200 &&
+          (preview.toLowerCase().contains('captcha') || preview.contains('验证码'));
 }
 
-const _redirects = {301, 302, 303, 307, 308};
+const _restrictedStatus = {403, 429, 503};
+const animeRedirectStatuses = {301, 302, 303, 307, 308};
 const _portableHeaders = {'accept', 'accept-language', 'user-agent'};
+
+typedef AnimeHttpResponse = ({
+  CampusHttpStreamHead head,
+  String text,
+  Duration? retryAfter,
+});
+
+/// 脚本和普通网关共用有界收包。重定向不收正文，验证页不超预算才解析。
+/// 429 的冷却由响应头决定，正文超限或传输中断都不能清除已经收到的限流。
+Future<AnimeHttpResponse> readAnimeResponse(
+  CampusHttp client,
+  String method,
+  Uri uri, {
+  required Duration timeout,
+  required int limit,
+  required Future<void> cancel,
+  required Uri logUri,
+  required Map<String, String> headers,
+  String? body,
+  List<int>? bodyBytes,
+  bool forScript = false,
+  Duration Function(Uri, Duration)? onRateLimit,
+}) async {
+  final bytes = BytesBuilder(copy: false);
+  CampusHttpStreamHead? throttled;
+  Duration? retryAfter;
+  final CampusHttpStreamResult response;
+  try {
+    response = await client.sendStream(
+      method,
+      uri,
+      timeout: timeout,
+      limit: limit,
+      cancel: cancel,
+      logUri: logUri,
+      headers: headers,
+      body: body,
+      bodyBytes: bodyBytes,
+      onHeaders: (head) {
+        final status = head.statusCode;
+        if (animeRedirectStatuses.contains(status)) {
+          return CampusHttpStreamDecision.reject;
+        }
+        retryAfter = animeRetryAfter(animeHeader(head.headers, 'retry-after'));
+        if (status == 429) {
+          // 收到头就阻止同主机的并发请求抢跑，不等验证页读完。
+          if (onRateLimit != null) {
+            retryAfter = onRateLimit(uri, retryAfter ?? const Duration(seconds: 30));
+          }
+          throttled = head;
+        }
+        if (forScript && status != 429 || status >= 200 && status < 300) {
+          return CampusHttpStreamDecision.accept;
+        }
+        return _restrictedStatus.contains(status) && (head.contentLength ?? 0) <= limit
+            ? CampusHttpStreamDecision.accept
+            : CampusHttpStreamDecision.reject;
+      },
+      onChunk: bytes.add,
+    );
+  } on Exception catch (error) {
+    final head = throttled;
+    if (head == null || error is http.RequestAbortedException) rethrow;
+    return (head: head, text: '', retryAfter: retryAfter);
+  }
+  final head = response.head;
+  final ok = head.statusCode >= 200 && head.statusCode < 300;
+  return (
+    head: head,
+    text: utf8.decode(bytes.takeBytes(), allowMalformed: forScript || !ok),
+    retryAfter: retryAfter,
+  );
+}
 
 Uri? _resolveRedirect(Uri from, String? location, bool allowHttp) {
   if (location == null ||
@@ -317,6 +381,7 @@ final class AnimeGatewayHttp {
     Map<String, String> Function(Uri target, String method)? beforeSend,
     void Function(Uri target)? onResponseUri,
     void Function(String body)? onRestrictedBody,
+    Duration Function(Uri, Duration)? onRateLimit,
   }) async {
     final start = generation;
     checkGeneration(start);
@@ -358,8 +423,8 @@ final class AnimeGatewayHttp {
         if (visited.length > 5 || !visited.add((method, uri))) {
           throw const AnimeGatewayException(AnimeGatewayError.http);
         }
-        final bytes = BytesBuilder(copy: false);
-        final response = await _http.sendStream(
+        final response = await readAnimeResponse(
+          _http,
           method,
           uri,
           timeout: remaining,
@@ -369,21 +434,12 @@ final class AnimeGatewayHttp {
           headers: {...headers, ...?beforeSend?.call(uri, method)},
           body: body,
           bodyBytes: bodyBytes,
-          onHeaders: (head) {
-            final status = head.statusCode;
-            // 429 只读响应头，403 和 503 需要正文才能区分验证页与上游故障。
-            return status >= 200 && status < 300 ||
-                    (status == 403 || status == 503) &&
-                        (head.contentLength ?? 0) <= limit
-                ? CampusHttpStreamDecision.accept
-                : CampusHttpStreamDecision.reject;
-          },
-          onChunk: bytes.add,
+          onRateLimit: onRateLimit,
         );
         checkCancelled();
         final head = response.head;
         final status = head.statusCode;
-        if (followRedirects && _redirects.contains(status)) {
+        if (followRedirects && animeRedirectStatuses.contains(status)) {
           final next = _resolveRedirect(
             uri,
             animeHeader(head.headers, 'location'),
@@ -423,11 +479,11 @@ final class AnimeGatewayHttp {
         }
         onResponseUri?.call(uri);
         final ok = status >= 200 && status < 300;
-        final text = utf8.decode(bytes.takeBytes(), allowMalformed: !ok);
+        final text = response.text;
         final challenge = animeRequiresVerification(status, head.headers, text);
         if (!ok || challenge) {
           if (!challenge &&
-              (status == 403 || status == 503) &&
+              _restrictedStatus.contains(status) &&
               text.isNotEmpty) {
             onRestrictedBody?.call(text);
           }
@@ -439,9 +495,7 @@ final class AnimeGatewayHttp {
             },
             statusCode: status,
             requiresVerification: challenge,
-            retryAfter: animeRetryAfter(
-              animeHeader(head.headers, 'retry-after'),
-            ),
+            retryAfter: response.retryAfter,
           );
         }
         return text;
@@ -453,7 +507,7 @@ final class AnimeGatewayHttp {
       checkCancelled();
       final code = switch (error) {
         http.RequestAbortedException() => AnimeGatewayError.cancelled,
-        CampusHttpPrivateAddress() => AnimeGatewayError.denied,
+        CampusHttpPrivateAddress() => AnimeGatewayError.network,
         CampusHttpTooLarge() => AnimeGatewayError.tooLarge,
         TimeoutException() => AnimeGatewayError.timeout,
         FormatException() => AnimeGatewayError.invalidResponse,
@@ -504,7 +558,7 @@ final class AnimeTtlCache<K, V> {
     return entry.value;
   }
 
-  void put(K key, V value, {required int weight}) {
+  void put(K key, V value, {required int weight, DateTime? retainFrom}) {
     _weight -= _entries.remove(key)?.weight ?? 0;
     if (capacity <= 0 ||
         weight < 0 ||
@@ -515,7 +569,9 @@ final class AnimeTtlCache<K, V> {
     while (_entries.length >= capacity || _weight > maxWeight - weight) {
       _weight -= _entries.remove(_entries.keys.first)!.weight;
     }
-    _entries[key] = (value: value, expires: _now().add(ttl), weight: weight);
+    final now = _now();
+    final start = retainFrom != null && retainFrom.isAfter(now) ? retainFrom : now;
+    _entries[key] = (value: value, expires: start.add(ttl), weight: weight);
     _weight += weight;
   }
 

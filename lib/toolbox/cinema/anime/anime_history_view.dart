@@ -67,6 +67,9 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
 
   bool get _busy => service.busy || _working != null || _opening != null;
   bool get _searchResults => _searching && _keyword.isNotEmpty;
+  // 当前分段没命中时仍要保留返回「全部」的入口，不能只看筛选后的货架。
+  bool get _emptyHistory =>
+      !_searchResults && _shelf.items.isEmpty && !_hasMore && animePlaybackHistory(service).isEmpty;
   bool get _needsIndex => service.onlyDownloaded || _scope != AnimeHistoryScope.all;
   bool get _loading => _searchResults ? service.loadingHistory : _firstLoad || _shelf.loading;
   bool get _hasMore => _searchResults
@@ -511,23 +514,11 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
   }
 
   Widget _empty() {
-    final host = widget.host;
-    if (!_searchResults && !_needsIndex) {
-      return CampusIllustratedEmpty(
+    if (_emptyHistory) {
+      return const CampusIllustratedEmpty(
         icon: CampusIcons.history,
         title: '还没有观看记录',
         subtitle: '看过的番会按日期排在这里',
-        action: host == null
-            ? null
-            : CampusActionCard(
-                actions: [
-                  CampusEmptyAction(
-                    icon: CampusIcons.compass,
-                    label: '去发现新番',
-                    onTap: () => host.select(AnimeSection.discover),
-                  ),
-                ],
-              ),
       );
     }
     return CampusActivityEmpty(
@@ -537,25 +528,24 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
           : _scope == AnimeHistoryScope.online
           ? '没有在线观看记录'
           : '没有离线观看记录',
-      action: TextButton.icon(
-        onPressed: () {
-          _exitSearch();
-          _selectScope(AnimeHistoryScope.all);
-          if (service.onlyDownloaded) {
-            if (host == null) {
-              service.setOnlyDownloaded(false);
-            } else {
-              host.setOnlyDownloaded(false);
-            }
-          }
-        },
-        icon: const CampusIcon(CampusIcons.history),
-        label: const Text('看全部'),
-      ),
+      action: service.onlyDownloaded
+          ? TextButton.icon(
+              onPressed: () {
+                if (widget.host case final host?) {
+                  host.setOnlyDownloaded(false);
+                } else {
+                  service.setOnlyDownloaded(false);
+                }
+              },
+              icon: const CampusIcon(CampusIcons.close),
+              label: const Text('关闭仅看已下载'),
+            )
+          : null,
     );
   }
 
   Widget _list(BuildContext context, List<AnimeWatchProgress> rows) => AnimeSkeleton.rows(
+    label: '正在加载观看历史',
     height: 88,
     loading: _loading && rows.isEmpty,
     child: CampusScrollFade(
@@ -601,6 +591,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
     }
     return CampusModuleBar(
       title: AnimeSectionTitle(host: widget.host),
+      incognito: service.settings.incognito,
       search: _searching
           ? CampusBarSearch(
               controller: _query,
@@ -617,12 +608,13 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
           onPressed: _busy ? null : () => setState(() => _searching = true),
           icon: const CampusIcon(CampusIcons.search),
         ),
-        CampusGlassCircleButton(
-          label: '选择',
-          size: 44,
-          onPressed: empty || _busy || _loading ? null : _toggle,
-          icon: const CampusIcon(CampusIcons.selectMultiple),
-        ),
+        if (!empty)
+          CampusGlassCircleButton(
+            label: '选择',
+            size: 44,
+            onPressed: _busy || _loading ? null : _toggle,
+            icon: const CampusIcon(CampusIcons.selectMultiple),
+          ),
       ],
     );
   }
@@ -649,7 +641,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
               child: Column(
                 children: [
                   if (service.settings.incognito) AnimeIncognitoBar(service: service),
-                  if (!_searching && !_selecting)
+                  if (!_searching && !_emptyHistory)
                     Padding(
                       padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
                       child: CampusSegmented<AnimeHistoryScope>(
@@ -661,7 +653,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
                           AnimeHistoryScope.offline => '离线',
                         },
                         selected: _scope,
-                        onSelected: _busy ? null : _selectScope,
+                        onSelected: _busy || _selecting ? null : _selectScope,
                       ),
                     ),
                   Expanded(child: _list(context, rows)),

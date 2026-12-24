@@ -27,9 +27,11 @@ import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_shader_assets.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
+import 'package:superxd/toolbox/cinema/cinema_player_controls.dart' show CinemaFit;
 
 class AnimeSettingsPage extends StatelessWidget {
-  const AnimeSettingsPage({super.key, required this.service, this.initialSection});
+  const AnimeSettingsPage({super.key, required this.service, AnimeSettingsSection? initialSection})
+    : initialSection = initialSection == AnimeSettingsSection.picture ? AnimeSettingsSection.player : initialSection;
 
   final AnimeService service;
   final AnimeSettingsSection? initialSection;
@@ -51,14 +53,13 @@ class AnimeSettingsPage extends StatelessWidget {
 extension _SectionStyle on AnimeSettingsSection {
   (String, IconData) get style => switch (this) {
     AnimeSettingsSection.browse => ('浏览与追番', CampusIcons.gridView),
-    AnimeSettingsSection.player => ('播放器与手势', CampusIcons.resume),
-    AnimeSettingsSection.picture => ('画面与解码', CampusIcons.image),
-    AnimeSettingsSection.danmaku => ('弹幕与字幕', CampusIcons.messages),
+    AnimeSettingsSection.player || AnimeSettingsSection.picture => ('播放', CampusIcons.resume),
+    AnimeSettingsSection.danmaku => ('弹幕', CampusIcons.messages),
     AnimeSettingsSection.downloads => ('下载与存储', CampusIcons.download),
     AnimeSettingsSection.network => ('番源与网络', CampusIcons.route),
     AnimeSettingsSection.sync => ('账号与同步', CampusIcons.sync),
     AnimeSettingsSection.reminders => ('追番提醒', CampusIcons.reminder),
-    AnimeSettingsSection.privacy => ('隐私与高级', CampusIcons.hatGlasses),
+    AnimeSettingsSection.privacy => ('隐私与数据', CampusIcons.hatGlasses),
   };
 }
 
@@ -117,7 +118,7 @@ class _SettingsHubState extends State<_SettingsHub> {
       final query = _searchKey(_search.text);
       final rows = <Widget>[];
       final hits = <(AnimeSettingsSection, String?)>[];
-      for (final section in AnimeSettingsSection.values) {
+      for (final section in AnimeRoutes.settingsSections) {
         final (label, icon) = section.style;
         final summary = _data.summary(section);
         if (summary == null) continue;
@@ -148,7 +149,7 @@ class _SettingsHubState extends State<_SettingsHub> {
         if (query.isEmpty) continue;
         for (final group in _data.groups(section, context)) {
           for (final row in group.rows) {
-            if (!_searchKey('${row.title}\n${row.aliases}').contains(query)) continue;
+            if (!_searchKey('${row.title}\n${row.aliases}\n${group.title ?? ''}').contains(query)) continue;
             hits.add((section, row.id));
             rows.add(
               CampusSettingRow(
@@ -204,10 +205,7 @@ class _SettingsHubState extends State<_SettingsHub> {
     final initial = widget.initialSection;
     if (!wide && initial != null) return _detailPage(initial, null);
     return Scaffold(
-      appBar: CampusModuleBar(
-        title: const Text('动漫设置'),
-        actions: [AnimeDataMenu(service: widget.service, navigation: true)],
-      ),
+      appBar: const CampusModuleBar(title: Text('动漫设置')),
       body: SafeArea(
         bottom: false,
         child: wide
@@ -299,7 +297,11 @@ class _SectionContentState extends State<_SectionContent> {
             child: SingleChildScrollView(
               key: PageStorageKey(widget.section),
               primary: false,
-              padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
+              padding: campusScrollPadding(
+                context,
+                const EdgeInsets.all(CampusGap.large)
+                    .copyWith(top: !widget.heading && groups.firstOrNull?.title != null ? 0 : CampusGap.large),
+              ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -549,12 +551,11 @@ class _SettingsData extends ChangeNotifier {
     final quota = animeBytes(settings.offlineQuotaBytes);
     return switch (section) {
       AnimeSettingsSection.browse => '${_layouts[settings.followLayout]} · ${_sort(settings.followSort)}',
-      AnimeSettingsSection.player =>
+      AnimeSettingsSection.player || AnimeSettingsSection.picture =>
         defaults == null
             ? '片头片尾${_skip[settings.skipMode]}'
             : '${_speed(defaults.currentDefault(AnimeDefault.playbackSpeed))} · '
                   '${defaults.currentDefault(AnimeDefault.autoNext) ? '连播' : '不连播'}',
-      AnimeSettingsSection.picture => cinemaSupportsMpv ? 'Anime4K' : '系统超分',
       AnimeSettingsSection.danmaku => settings.danmakuEnabled ? '已开启 · ${_percent(settings.danmakuOpacity)}' : '默认关闭',
       AnimeSettingsSection.downloads => _usage.value == null ? '上限 $quota' : '${_usage.value} / $quota',
       AnimeSettingsSection.network =>
@@ -637,16 +638,8 @@ extension _SettingsSections on _SettingsData {
             icon: CampusIcons.coverView,
             read: (_) => service.discoverDensity,
             values: AnimePosterDensity.values,
-            format: (density) => switch (density) {
-              AnimePosterDensity.grid => '标准',
-              AnimePosterDensity.comfortable => '宽松',
-              AnimePosterDensity.cover => '紧凑',
-            },
-            subtitle: '仅本次会话',
-            save: (value) async {
-              service.setDiscoverDensity(value);
-              return true;
-            },
+            format: (density) => kAnimeDensityItems.firstWhere((item) => item.value == density).label,
+            save: service.setDiscoverDensity,
           ),
           '版式 宽松 紧凑 标准',
         ),
@@ -657,7 +650,7 @@ extension _SettingsSections on _SettingsData {
               service: service,
               label: '显示成人条目',
               icon: CampusIcons.eye,
-              subtitle: '限成年人开启，按 Bangumi 分级显示',
+              subtitle: '仅限成年人，按 Bangumi 分级',
               read: (s) => s.showNsfw,
               save: (value) => service.updateSettings((s) => s.copyWith(showNsfw: value)),
             ),
@@ -665,69 +658,7 @@ extension _SettingsSections on _SettingsData {
           ),
       ]),
     ],
-    AnimeSettingsSection.player => [
-      _group([
-        if (_ports.defaults != null) ...[
-          _defaultChoice(
-            AnimeDefault.playbackSpeed,
-            '默认倍速',
-            CampusIcons.speed,
-            [.5, .75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0],
-            _speed,
-            '播放速度',
-          ),
-          _defaultToggle(AnimeDefault.autoNext, '自动连播', CampusIcons.skipNext, '自动下一集 连续播放'),
-          _Setting.preference(
-            'filterHlsAds',
-            _Toggle(
-              service: service,
-              label: '过滤 HLS 插播广告',
-              icon: CampusIcons.filter,
-              subtitle: '若正片缺失，请关闭后重播',
-              read: (s) => s.filterHlsAds,
-              save: (value) => service.updateSettings((s) => s.copyWith(filterHlsAds: value)),
-            ),
-            'M3U8 分片 跳过广告',
-          ),
-        ],
-        _Setting.preference(
-          'skip',
-          _Segments<AnimeSkipMode>(
-            service: service,
-            label: '跳过片头片尾',
-            icon: CampusIcons.skipIntro,
-            read: (s) => s.skipMode,
-            options: _skip,
-            save: (value) => service.updateSettings((s) => s.copyWith(skipMode: value)),
-          ),
-          '片尾 OP ED',
-        ),
-      ]),
-    ],
-    AnimeSettingsSection.picture => [
-      _group([
-        // 当前引擎只能在播放中确认硬件支持与实际生效档位，没有全局持久化开关。
-        if (cinemaSupportsMpv)
-          _Setting(
-            'shader',
-            'Anime4K 超分',
-            CampusIcons.parse,
-            CampusSettingRow(
-              title: 'Anime4K 超分',
-              icon: CampusIcons.parse,
-              subtitle: '播放时切至 mpv，可选${AnimeShaderPreset.values.skip(1).map((p) => p.label).join('、')}。',
-            ),
-            '锐化 效率 质量 mpv',
-          )
-        else
-          const _Setting(
-            'hardware',
-            '系统硬件超分',
-            CampusIcons.parse,
-            CampusSettingRow(title: '系统硬件超分', icon: CampusIcons.parse, subtitle: '鸿蒙 API 18 起，设备和视频支持时可在播放设置中开启。'),
-          ),
-      ]),
-    ],
+    AnimeSettingsSection.player || AnimeSettingsSection.picture => _playback(),
     AnimeSettingsSection.danmaku => _danmaku(context),
     AnimeSettingsSection.downloads => [
       _group([
@@ -781,7 +712,7 @@ extension _SettingsSections on _SettingsData {
               _Choice<AnimeBangumiHostMode>(
                 service: service,
                 label: '访问方式',
-                icon: CampusIcons.web,
+                icon: CampusIcons.route,
                 read: (s) => s.bangumiHostMode,
                 values: AnimeBangumiHostMode.values,
                 format: _host,
@@ -847,6 +778,115 @@ extension _SettingsSections on _SettingsData {
     ],
   };
 
+  List<_Group> _playback() {
+    final defaults = _ports.defaults;
+    final engine = defaults == null ? null : animePlaybackEngine(defaults.currentDefault(AnimeDefault.playbackEngine));
+    return [
+      _group([
+        if (defaults != null) ...[
+          _defaultChoice(
+            AnimeDefault.playbackSpeed,
+            '默认倍速',
+            CampusIcons.speed,
+            [.5, .75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0],
+            _speed,
+            '播放速度',
+          ),
+          _defaultToggle(AnimeDefault.autoNext, '自动连播', CampusIcons.skipNext, '自动下一集 连续播放'),
+        ],
+        _Setting.preference(
+          'skip',
+          _Segments<AnimeSkipMode>(
+            service: service,
+            label: '跳过片头片尾',
+            icon: CampusIcons.skipIntro,
+            read: (s) => s.skipMode,
+            options: _skip,
+            save: (value) => service.updateSettings((s) => s.copyWith(skipMode: value)),
+          ),
+          '片尾 OP ED',
+        ),
+        if (defaults != null)
+          _Setting.preference(
+            'filterHlsAds',
+            _Toggle(
+              service: service,
+              label: '过滤 HLS 插播广告',
+              icon: CampusIcons.filter,
+              subtitle: '若正片缺失，请关闭后重播',
+              read: (s) => s.filterHlsAds,
+              save: (value) => service.updateSettings((s) => s.copyWith(filterHlsAds: value)),
+            ),
+            'M3U8 分片 跳过广告',
+          ),
+      ]),
+      if (defaults != null) ...[
+        _group([
+          if (cinemaSupportsMpv)
+            _Setting.preference(
+              'playbackEngine',
+              _Choice<CinemaEngineKind>(
+                service: service,
+                label: '默认播放内核',
+                icon: CampusIcons.video,
+                read: (_) => engine,
+                values: cinemaAvailableEngines,
+                format: (v) => v == CinemaEngineKind.system ? '系统播放器' : 'mpv',
+                save: (v) => service.saveDefault(AnimeDefault.playbackEngine, v.index),
+              ),
+              '系统播放器 ExoPlayer mpv',
+            ),
+          _defaultChoice(
+            AnimeDefault.videoFit,
+            '默认画面比例',
+            CampusIcons.aspectRatio,
+            [for (final fit in CinemaFit.values) fit.index],
+            (v) => CinemaFit.values[v].label,
+            '裁切 拉伸 填充 16:9 4:3',
+          ),
+          if (cinemaSupportsMpv)
+            _Setting.preference(
+              'shaderPreset',
+              _Choice<AnimeShaderPreset>(
+                service: service,
+                label: 'Anime4K 默认档位',
+                icon: CampusIcons.parse,
+                unavailable: engine == CinemaEngineKind.mpv ? null : '需 mpv 内核',
+                read: (_) => AnimeShaderPreset.values[defaults.currentDefault(AnimeDefault.shaderPreset)],
+                values: AnimeShaderPreset.values,
+                format: (preset) => preset.label,
+                save: (preset) => service.saveDefault(AnimeDefault.shaderPreset, preset.index),
+              ),
+              '锐化 效率 质量 超分 mpv',
+            )
+          else
+            _Setting.preference(
+              'systemSuperResolution',
+              _Toggle(
+                service: service,
+                label: '系统硬件超分',
+                subtitle: '支持时自动开启',
+                icon: CampusIcons.parse,
+                read: (_) => defaults.currentDefault(AnimeDefault.systemSuperResolution),
+                save: (enabled) => service.saveDefault(AnimeDefault.systemSuperResolution, enabled),
+              ),
+            ),
+        ], '画面'),
+        _group([
+          _defaultChoice(
+            AnimeDefault.holdSpeed,
+            '长按倍速',
+            CampusIcons.fastForward,
+            AnimeDefault.holdSpeeds,
+            (v) => v == 0 ? '关闭' : _speed(v),
+          ),
+          _defaultToggle(AnimeDefault.doubleTapPlayback, '双击播放或暂停', CampusIcons.resume),
+          _defaultToggle(AnimeDefault.volumeOnLeft, '左侧调音量，右侧调亮度', CampusIcons.volume),
+        ], '手势'),
+      ],
+    ];
+  }
+
   _Setting _link(
     String id,
     String title,
@@ -909,16 +949,6 @@ extension _SettingsSections on _SettingsData {
         ),
         '弹幕开关',
       ),
-      _link(
-        'shield',
-        '屏蔽词管理',
-        CampusIcons.shieldAlert,
-        () => service.pushPage<void>(
-          context,
-          CampusPageRoute(builder: (_) => AnimeShieldPage(workspace: service.workspace)),
-        ),
-        aliases: '屏蔽词 正则 过滤 黑名单 导入导出',
-      ),
       _Setting.preference(
         'opacity',
         _Choice<double>(
@@ -975,7 +1005,7 @@ extension _SettingsSections on _SettingsData {
         ),
         '弹幕区域',
       ),
-    ]),
+    ], '外观'),
     if (_ports.defaults != null) ...[
       _group([
         _defaultToggle(AnimeDefault.scroll, '滚动弹幕', CampusIcons.skipIntro),
@@ -1053,7 +1083,9 @@ extension _SettingsSections on _SettingsData {
           100,
         ], (v) => '$v 条'),
       ], '播放与密度'),
-      _group([
+    ],
+    _group([
+      if (_ports.defaults != null) ...[
         if (_supportsDanDan) ...[
           _defaultToggle(AnimeDefault.danDan, '弹弹play', CampusIcons.messages),
           _defaultChoice(
@@ -1067,13 +1099,23 @@ extension _SettingsSections on _SettingsData {
               _ => '原文',
             },
           ),
+          _defaultToggle(AnimeDefault.bilibili, '哔哩哔哩', CampusIcons.video, 'B站'),
+          _defaultToggle(AnimeDefault.gamer, '巴哈姆特', CampusIcons.cinema),
         ],
-        _defaultToggle(AnimeDefault.bilibili, '哔哩哔哩', CampusIcons.video, 'B站'),
-        _defaultToggle(AnimeDefault.gamer, '巴哈姆特', CampusIcons.cinema),
         _defaultToggle(AnimeDefault.local, '本地导入', CampusIcons.folder),
         _defaultToggle(AnimeDefault.room, '一起看', CampusIcons.nearby),
-      ], '弹幕来源'),
-    ],
+      ],
+      _link(
+        'shield',
+        '屏蔽词管理',
+        CampusIcons.shieldAlert,
+        () => service.pushPage<void>(
+          context,
+          CampusPageRoute(builder: (_) => AnimeShieldPage(workspace: service.workspace)),
+        ),
+        aliases: '屏蔽词 正则 过滤 黑名单 导入导出',
+      ),
+    ], '弹幕来源'),
   ];
 
   _Group _reminders(BuildContext context) => _group([
@@ -1154,23 +1196,24 @@ class _MirrorPreference extends _Preference<String> {
   @override
   Widget control(
     BuildContext context,
-    Widget leading,
+    bool saving,
     String selected,
     ValueChanged<String>? onChanged,
     GlobalKey anchor,
   ) {
     final official = service.settings.bangumiHostMode == AnimeBangumiHostMode.official;
-    return ListTile(
-      leading: leading,
-      title: Text(label),
-      subtitle: Text(
-        official
-            ? '仅官方模式下停用'
-            : selected.isEmpty
-            ? '未设置'
-            : selected,
+    return CampusSettingRow(
+      icon: icon,
+      title: label,
+      status: official ? null : selected.isEmpty ? '自动回退' : selected,
+      unavailable: official ? '仅官方模式下停用' : null,
+      busy: saving,
+      trailing: CampusIcon(
+        CampusIcons.expand,
+        key: anchor,
+        size: 20,
+        color: official ? CampusPalette.of(context).onSurfaceVariant.withValues(alpha: .42) : CampusPalette.of(context).onSurfaceVariant,
       ),
-      trailing: const CampusIcon(CampusIcons.next, size: 20),
       onTap: official || onChanged == null
           ? null
           : () async {
@@ -1193,6 +1236,7 @@ class _MirrorPreference extends _Preference<String> {
                       spacing: campusFieldGap(dialog),
                       children: [
                         const Text('镜像可收到搜索词、筛选条件和日历请求。账号授权只发给官方。'),
+                        const Text('使用公网 HTTPS 地址，留空自动使用内置回退。'),
                         TextFormField(
                           key: field,
                           initialValue: selected,
@@ -1200,9 +1244,13 @@ class _MirrorPreference extends _Preference<String> {
                           autocorrect: false,
                           enableSuggestions: false,
                           maxLength: 512,
-                          decoration: const InputDecoration(labelText: 'HTTPS 地址，留空停用', errorMaxLines: 2),
+                          decoration: const InputDecoration(
+                            labelText: '镜像地址',
+                            floatingLabelBehavior: FloatingLabelBehavior.always,
+                            errorMaxLines: 2,
+                          ),
                           onFieldSubmitted: (_) => submit(),
-                          validator: (input) => normalize(input) == null ? '仅填写公网 HTTPS 域名及可选端口' : null,
+                          validator: (input) => normalize(input) == null ? '请检查公网 HTTPS 地址和镜像路径' : null,
                         ),
                       ],
                     ),
@@ -1290,17 +1338,6 @@ class AnimeQuotaControl extends StatelessWidget {
     format: (value) => '${_number(value / (1 << 30))} GiB',
     save: (value) => service.updateSettings((s) => s.copyWith(offlineQuotaBytes: value)),
   );
-}
-
-String animeStorageSize(int bytes) {
-  if (bytes < 1024) return '$bytes B';
-  final (shift, unit) = bytes >= 1 << 30
-      ? (30, 'GiB')
-      : bytes >= 1 << 20
-      ? (20, 'MiB')
-      : (10, 'KiB');
-  final number = (bytes / (1 << shift)).toStringAsFixed(1).replaceFirst(RegExp(r'\.0$'), '');
-  return '$number $unit';
 }
 
 /// 入口共用同一套清除范围、凭据提醒和工作区重绑流程。
@@ -1391,96 +1428,13 @@ class _DataRemovalState extends State<_DataRemoval> {
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.service,
-    builder: (context, _) {
-      final danger = CampusPalette.of(context).danger;
-      return ListTile(
-        minTileHeight: 60,
-        leading: _active && widget.service.busy
-            ? _icon(context, widget.icon, saving: true)
-            : CampusIcon(widget.icon, color: danger),
-        title: BalancedText(widget.title, style: TextStyle(color: danger)),
-        onTap: widget.service.busy || _active ? null : _remove,
-      );
-    },
-  );
-}
-
-enum _DataAction { covers, all }
-
-class AnimeDataMenu extends StatefulWidget {
-  const AnimeDataMenu({super.key, required this.service, this.navigation = false});
-  final AnimeService service;
-  final bool navigation;
-
-  @override
-  State<AnimeDataMenu> createState() => _AnimeDataMenuState();
-}
-
-class _AnimeDataMenuState extends State<AnimeDataMenu> {
-  bool _clearing = false;
-
-  Future<void> _clearCovers() async {
-    final service = widget.service;
-    setState(() => _clearing = true);
-    final int bytes;
-    try {
-      bytes = await service.coverCacheBytes();
-    } catch (error, stack) {
-      campusLog('[Anime] action=cover_cache_bytes errorType=${error.runtimeType}\n$stack');
-      if (mounted) showCampusToast(context, '封面缓存统计失败，请重试');
-      return;
-    } finally {
-      if (mounted) setState(() => _clearing = false);
-    }
-    if (!mounted || service.busy) return;
-    if (bytes == 0) {
-      showCampusToast(context, '暂无封面缓存');
-      return;
-    }
-    final confirmed = await showCampusConfirm(
-      context,
-      title: '清除封面缓存？',
-      message: '动漫封面占用 ${animeStorageSize(bytes)}。已下载的剧集和普通影院海报会保留。',
-      action: '清除',
+    builder: (context, _) => CampusSettingRow(
+      title: widget.title,
+      icon: widget.icon,
       destructive: true,
-    );
-    if (!confirmed || !mounted || service.busy) return;
-    setState(() => _clearing = true);
-    final ok = await service.clearCoverCache();
-    if (!mounted) return;
-    setState(() => _clearing = false);
-    showCampusToast(context, ok ? '已清除封面缓存' : '封面缓存清除失败，请重试');
-  }
-
-  Future<void> _manage(BuildContext anchor) async {
-    final service = widget.service;
-    final action = await showCampusMenu<_DataAction>(
-      anchor,
-      items: const [
-        CampusMenuItem(value: _DataAction.covers, label: '清除封面缓存', icon: CampusIcons.images),
-        CampusMenuItem(value: _DataAction.all, label: '清除动漫数据', icon: CampusIcons.delete, destructive: true),
-      ],
-    );
-    if (action == null || !mounted || service.busy) return;
-    if (action == _DataAction.covers) return _clearCovers();
-    setState(() => _clearing = true);
-    try {
-      await clearAnimeData(context, service);
-    } finally {
-      if (mounted) setState(() => _clearing = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.service,
-    builder: (anchor, _) => widget.navigation
-        ? CampusMenuButton(label: '数据管理', busy: _clearing, onOpen: _clearing || widget.service.busy ? null : _manage)
-        : IconButton(
-            tooltip: '数据管理',
-            onPressed: _clearing || widget.service.busy ? null : () => _manage(anchor),
-            icon: _icon(context, CampusIcons.manage, saving: _clearing),
-          ),
+      busy: _active && widget.service.busy,
+      onTap: widget.service.busy || _active ? null : _remove,
+    ),
   );
 }
 
@@ -1500,7 +1454,7 @@ abstract class _Preference<T extends Object> extends StatefulWidget {
   final T? Function(AnimeSettings) read;
   final Future<bool> Function(T) save;
 
-  Widget control(BuildContext context, Widget leading, T selected, ValueChanged<T>? onChanged, GlobalKey anchor);
+  Widget control(BuildContext context, bool saving, T selected, ValueChanged<T>? onChanged, GlobalKey anchor);
 
   @override
   State<_Preference<T>> createState() => _PreferenceState<T>();
@@ -1525,13 +1479,7 @@ class _PreferenceState<T extends Object> extends State<_Preference<T>> {
     builder: (context, _) {
       final value = widget.read(widget.service.settings);
       if (value == null) return const SizedBox.shrink();
-      return widget.control(
-        context,
-        _icon(context, widget.icon, saving: _saving),
-        value,
-        _saving || widget.service.busy ? null : _change,
-        _anchor,
-      );
+      return widget.control(context, _saving, value, _saving || widget.service.busy ? null : _change, _anchor);
     },
   );
 }
@@ -1549,26 +1497,21 @@ class _Toggle extends _Preference<bool> {
   final String? subtitle;
 
   @override
-  Widget control(
-    BuildContext context,
-    Widget leading,
-    bool selected,
-    ValueChanged<bool>? onChanged,
-    GlobalKey anchor,
-  ) => CampusGlassScope(
-    mode: CampusGlassMode.off,
-    capped: false,
-    child: IgnorePointer(
-      ignoring: onChanged == null,
-      child: CampusSwitchTile(
-        leading: leading,
-        title: BalancedText(label),
-        subtitle: subtitle == null ? null : BalancedText(subtitle!),
-        value: selected,
-        onChanged: (value) => onChanged?.call(value),
-      ),
-    ),
-  );
+  Widget control(BuildContext context, bool saving, bool selected, ValueChanged<bool>? onChanged, GlobalKey anchor) =>
+      CampusGlassScope(
+        mode: CampusGlassMode.off,
+        capped: false,
+        child: IgnorePointer(
+          ignoring: onChanged == null,
+          child: CampusSwitchTile(
+            leading: _icon(context, icon, saving: saving),
+            title: BalancedText(label),
+            subtitle: subtitle == null ? null : BalancedText(subtitle!),
+            value: selected,
+            onChanged: (value) => onChanged?.call(value),
+          ),
+        ),
+      );
 }
 
 class _Segments<T extends Object> extends _Preference<T> {
@@ -1584,22 +1527,19 @@ class _Segments<T extends Object> extends _Preference<T> {
   final Map<T, String> options;
 
   @override
-  Widget control(BuildContext context, Widget leading, T selected, ValueChanged<T>? onChanged, GlobalKey anchor) =>
+  Widget control(BuildContext context, bool saving, T selected, ValueChanged<T>? onChanged, GlobalKey anchor) =>
       Padding(
-        padding: const EdgeInsets.fromLTRB(CampusGap.medium, CampusGap.large, CampusGap.medium, CampusGap.small),
+        padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.large, CampusGap.large, CampusGap.medium),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: CampusGap.small,
           children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: CampusGap.tight),
-              child: Row(
-                spacing: CampusGap.large,
-                children: [
-                  leading,
-                  Expanded(child: BalancedText(label, style: Theme.of(context).textTheme.bodyLarge)),
-                ],
-              ),
+            Row(
+              spacing: CampusGap.medium,
+              children: [
+                _icon(context, icon, saving: saving),
+                Expanded(child: BalancedText(label, style: Theme.of(context).textTheme.bodyLarge)),
+              ],
             ),
             LayoutBuilder(
               builder: (context, box) {
@@ -1650,40 +1590,33 @@ class _Choice<T extends Object> extends _Preference<T> {
     required this.values,
     required this.format,
     this.subtitle,
+    this.unavailable,
     this.slider = false,
   });
 
   final List<T> values;
   final String Function(T) format;
   final String? subtitle;
+  final String? unavailable;
   final bool slider;
 
   @override
-  Widget control(BuildContext context, Widget leading, T selected, ValueChanged<T>? onChanged, GlobalKey anchor) {
+  Widget control(BuildContext context, bool saving, T selected, ValueChanged<T>? onChanged, GlobalKey anchor) {
     final palette = CampusPalette.of(context);
-    final text = Theme.of(context).textTheme;
     final menuIcon = campusNativeMenu && campusSymbol(icon) == null ? CampusIcons.filter : icon;
-    Widget row(T value) => ListTile(
-      leading: leading,
-      minTileHeight: 60,
-      title: Wrap(
-        alignment: WrapAlignment.spaceBetween,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        spacing: CampusGap.small,
-        runSpacing: CampusGap.tight,
-        children: [
-          BalancedText(label, style: text.bodyLarge),
-          Text(
-            format(value),
-            style: text.bodyMedium?.copyWith(
-              color: palette.onSurfaceVariant,
-              fontFeatures: const [FontFeature.tabularFigures()],
-            ),
-          ),
-        ],
+    Widget row(T value) => CampusSettingRow(
+      icon: icon,
+      title: label,
+      subtitle: subtitle,
+      busy: saving,
+      status: format(value),
+      unavailable: unavailable,
+      trailing: CampusIcon(
+        CampusIcons.expand,
+        key: anchor,
+        size: 20,
+        color: unavailable != null ? palette.onSurfaceVariant.withValues(alpha: .42) : palette.onSurfaceVariant,
       ),
-      subtitle: subtitle == null ? null : BalancedText(subtitle!),
-      trailing: CampusIcon(CampusIcons.expand, key: anchor, size: 20, color: palette.onSurfaceVariant),
       onTap: onChanged == null
           ? null
           : () async {

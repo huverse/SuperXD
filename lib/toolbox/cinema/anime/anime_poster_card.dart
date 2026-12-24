@@ -66,6 +66,21 @@ class _PosterAccess extends InheritedWidget {
 
 bool _denyPoster() => false;
 
+// [人工决策-2026-12-24 21:00:00] Bangumi 公开图片直连连续失败后在本次会话优先用可达图床。
+const _posterHosts = ['lain.bgm.tv', 'wsrv.nl', 'images.weserv.nl'];
+final _posterRoutes = ToolboxImageRoutes(_posterHosts);
+
+Iterable<String> _posterMirrors(String url) sync* {
+  if (url.length > 8192) return;
+  final uri = Uri.tryParse(url);
+  if (uri == null || uri.scheme != 'https' || uri.authority != _posterHosts.first || uri.path.isEmpty) return;
+  // 仅交付公开路径，查询串、片段与其他主机的图片不发往图床。
+  final path = Uri.encodeQueryComponent(uri.path).replaceAll('%2F', '/');
+  for (final host in _posterHosts.skip(1)) {
+    yield 'https://$host/?url=${uri.host}$path';
+  }
+}
+
 ToolboxRemoteImage animePosterProvider(
   BuildContext context, {
   required String url,
@@ -75,9 +90,15 @@ ToolboxRemoteImage animePosterProvider(
 }) {
   final ratio = MediaQuery.devicePixelRatioOf(context);
   final access = context.dependOnInheritedWidgetOfExactType<_PosterAccess>();
+  final mirrors = List<String>.unmodifiable({
+    ..._posterMirrors(url),
+    if (fallbackUrl != null && fallbackUrl != url) ..._posterMirrors(fallbackUrl),
+  });
   return ToolboxRemoteImage(
     url,
     fallbackUrl: fallbackUrl,
+    fallbackUrls: mirrors,
+    routes: mirrors.isEmpty ? null : _posterRoutes,
     module: 'Anime',
     publicOnly: true,
     canRequest: access?.canRequest ?? _denyPoster,

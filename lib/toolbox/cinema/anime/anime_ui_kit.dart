@@ -6,6 +6,7 @@ import 'package:superxd/domain/anime_catalog.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -33,6 +34,12 @@ export 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart' show AnimeF
 abstract final class AnimeWidth {
   static const grid = 900.0, list = 720.0, form = 620.0;
 }
+
+const kAnimeDensityItems = [
+  CampusMenuItem(value: AnimePosterDensity.grid, label: '标准', icon: CampusIcons.gridView),
+  CampusMenuItem(value: AnimePosterDensity.comfortable, label: '宽松', icon: CampusIcons.images),
+  CampusMenuItem(value: AnimePosterDensity.cover, label: '紧凑', icon: CampusIcons.coverView),
+];
 
 /// 内容列只负责限宽。横向留白由各自的 sliver 或横滚条提供。
 /// 使用顶部居中且 heightFactor: 1，在松高度弹层（如 CampusSheetPanel）中紧贴顶部不产生大段留白，
@@ -75,9 +82,9 @@ class AnimeEdgeStrip extends StatelessWidget {
     height: height,
     child: AnimeContent(
       width: AnimeWidth.grid,
-      // 宽屏只在内容列边缘裁剪，首尾留白跟随列表滚走。
+      // 翻页中途也只画到本页内容列边缘，首尾留白跟随列表滚走。
       child: ClipRect(
-        clipBehavior: MediaQuery.sizeOf(context).width > AnimeWidth.grid ? Clip.hardEdge : Clip.none,
+        clipBehavior: Clip.hardEdge,
         child: ListView.separated(
           controller: controller,
           scrollDirection: Axis.horizontal,
@@ -100,12 +107,12 @@ abstract final class AnimeSkeleton {
   static Widget posters({
     required AnimePosterDensity density,
     required int count,
+    String label = '正在加载番剧',
     bool loading = true,
+    bool preview = false,
     Widget child = const SizedBox.shrink(),
-  }) => CampusSkeletonGroup(
-    label: '正在加载热门番剧',
-    loading: loading,
-    skeleton: _SkeletonColumn(
+  }) {
+    final skeleton = _SkeletonColumn(
       width: AnimeWidth.grid,
       child: LayoutBuilder(
         builder: (context, constraints) => GridView.builder(
@@ -130,45 +137,64 @@ abstract final class AnimeSkeleton {
           ),
         ),
       ),
-    ),
-    child: child,
-  );
+    );
+    // 横向翻页可能早于普通加载提示结束，预览页从第一帧起保留占位。
+    if (loading && preview) return Semantics(label: label, excludeSemantics: true, child: skeleton);
+    return CampusSkeletonGroup(label: label, loading: loading, skeleton: skeleton, child: child);
+  }
 
-  static Widget airing({int count = 5, bool loading = true, Widget child = const SizedBox.shrink()}) =>
-      _list('正在加载放送表', count, const _CoverRow(width: 72), loading, child);
+  static Widget airing({
+    int count = 5,
+    String label = '正在加载放送表',
+    bool loading = true,
+    Widget child = const SizedBox.shrink(),
+  }) => _list(
+    label,
+    count,
+    const Padding(padding: EdgeInsets.all(CampusGap.medium), child: _CoverRow(width: 72)),
+    loading,
+    child,
+  );
 
   static Widget rows({
     int count = 6,
     double height = 72,
+    String label = '正在加载列表',
     bool loading = true,
     Widget child = const SizedBox.shrink(),
-  }) => _list('正在加载列表', count, CampusSkeletonBox(height: height), loading, child);
+  }) => _list(label, count, CampusSkeletonBox(height: height), loading, child);
 
-  static Widget detail({bool loading = true, Widget child = const SizedBox.shrink()}) => CampusSkeletonGroup(
-    label: '正在加载番剧详情',
-    loading: loading,
-    skeleton: const _SkeletonColumn(
-      child: SingleChildScrollView(
-        primary: false,
-        physics: NeverScrollableScrollPhysics(),
-        padding: _insets,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          spacing: CampusGap.section,
-          children: [
-            _CoverRow(width: 108),
-            CampusSkeletonBox(height: 16),
-            CampusSkeletonBox(height: 16),
-            CampusSkeletonBox(height: 16),
-          ],
+  static Widget detail({String label = '正在加载番剧详情', bool loading = true, Widget child = const SizedBox.shrink()}) =>
+      CampusSkeletonGroup(
+        label: label,
+        loading: loading,
+        skeleton: const _SkeletonColumn(
+          child: SingleChildScrollView(
+            primary: false,
+            physics: NeverScrollableScrollPhysics(),
+            padding: _insets,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              spacing: CampusGap.section,
+              children: [
+                _CoverRow(width: 108),
+                CampusSkeletonBox(height: 16),
+                CampusSkeletonBox(height: 16),
+                CampusSkeletonBox(height: 16),
+              ],
+            ),
+          ),
         ),
-      ),
-    ),
-    child: child,
-  );
+        child: child,
+      );
 
-  static Widget episodes({int count = 6, bool loading = true, Widget child = const SizedBox.shrink()}) => _list(
-    '正在加载分集',
+  static Widget episodes({
+    int count = 6,
+    String label = '正在加载分集',
+    bool loading = true,
+    Widget child = const SizedBox.shrink(),
+  }) => _list(
+    label,
     count,
     const SizedBox(
       height: 72,
@@ -394,7 +420,7 @@ class AnimeStaleBar extends StatelessWidget {
   final VoidCallback onRetry;
 
   @override
-  Widget build(BuildContext context) => _NoticeBar(
+  Widget build(BuildContext context) => AnimeNoticeBar(
     message: '刷新失败，正在看 ${formatCampusClock(loadedAt)} 的内容',
     action: TextButton.icon(onPressed: onRetry, icon: const CampusIcon(CampusIcons.sync), label: const Text('重试')),
   );
@@ -436,7 +462,7 @@ class _AnimeIncognitoBarState extends State<AnimeIncognitoBar> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.service,
     builder: (_, _) => widget.service.settings.incognito
-        ? _NoticeBar(
+        ? AnimeNoticeBar(
             message: '无痕中，不会新增记录',
             action: TextButton.icon(
               onPressed: _saving ? null : _turnOff,
@@ -448,18 +474,22 @@ class _AnimeIncognitoBarState extends State<AnimeIncognitoBar> {
   );
 }
 
-class _NoticeBar extends StatelessWidget {
-  const _NoticeBar({required this.message, required this.action});
+class AnimeNoticeBar extends StatelessWidget {
+  const AnimeNoticeBar({super.key, required this.message, this.action});
   final String message;
-  final Widget action;
+  final Widget? action;
 
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     return Container(
       constraints: const BoxConstraints(minHeight: 48),
-      color: palette.attention.withValues(alpha: .08),
-      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+      margin: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+      decoration: BoxDecoration(
+        color: palette.attention.withValues(alpha: .08),
+        borderRadius: BorderRadius.circular(CampusGap.large),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium),
       child: Row(
         spacing: CampusGap.small,
         children: [
@@ -469,7 +499,7 @@ class _NoticeBar extends StatelessWidget {
               style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: palette.attentionText),
             ),
           ),
-          action,
+          ?action,
         ],
       ),
     );

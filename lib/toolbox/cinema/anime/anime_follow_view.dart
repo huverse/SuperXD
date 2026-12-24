@@ -670,10 +670,10 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
       color: CampusPalette.of(context).onSurfaceVariant,
       fontFeatures: const [FontFeature.tabularFigures()],
     );
-    final (next, label, icon) = switch (_layout) {
-      AnimeFollowLayout.grid => (AnimeFollowLayout.list, '列表', CampusIcons.dailySchedule),
-      AnimeFollowLayout.list => (AnimeFollowLayout.cover, '纯封面', CampusIcons.coverView),
-      AnimeFollowLayout.cover => (AnimeFollowLayout.grid, '网格', CampusIcons.gridView),
+    final icon = switch (_layout) {
+      AnimeFollowLayout.grid => CampusIcons.gridView,
+      AnimeFollowLayout.list => CampusIcons.dailySchedule,
+      AnimeFollowLayout.cover => CampusIcons.coverView,
     };
     final filters = _filters;
     final count = service.followCounts[status] ?? 0;
@@ -713,10 +713,9 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
             ),
           Builder(
             builder: (anchor) => IconButton(
-              tooltip: '切换到$label',
+              tooltip: '追番布局',
               icon: CampusIcon(icon, size: 20),
-              onPressed: () => _switchLayout(next),
-              onLongPress: () => _layoutMenu(anchor),
+              onPressed: _selecting ? null : () => _layoutMenu(anchor),
             ),
           ),
         ],
@@ -747,27 +746,13 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
       icon: CampusIcons.follow,
       title: '还没有追番',
       subtitle: '看到喜欢的番，点一下就能收进来',
-      action: CampusActionCard(
-        actions: [
-          CampusEmptyAction(
-            icon: CampusIcons.compass,
-            label: '去发现新番',
-            onTap: () {
-              if (widget.host case final host?) {
-                host.select(AnimeSection.discover);
-              } else {
-                unawaited(AnimeRoutes.search(context, service));
-              }
-            },
-          ),
-          CampusEmptyAction(
-            icon: CampusIcons.sync,
-            label: '同步 Bangumi',
-            onTap: () => AnimeRoutes.sync(context, service),
-          ),
-          CampusEmptyAction(icon: CampusIcons.add, label: '手动添加', onTap: _add),
-        ],
-      ),
+      action: service.ports.tracking == null
+          ? null
+          : TextButton.icon(
+              onPressed: () => AnimeRoutes.sync(context, service),
+              icon: const CampusIcon(CampusIcons.sync),
+              label: const Text('同步 Bangumi'),
+            ),
     );
   }
 
@@ -927,8 +912,9 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
             page: index,
           );
           return _layout == AnimeFollowLayout.list
-              ? AnimeSkeleton.rows(height: 108, loading: loading, child: child)
+              ? AnimeSkeleton.rows(label: '正在加载追番', height: 108, loading: loading, child: child)
               : AnimeSkeleton.posters(
+                  label: '正在加载追番',
                   density: _layout == AnimeFollowLayout.cover ? AnimePosterDensity.cover : AnimePosterDensity.grid,
                   count: 9,
                   loading: loading,
@@ -949,24 +935,33 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (!_searching && !_selecting)
-              AnimeContent(
-                width: AnimeWidth.grid,
-                child: CampusTabs<AnimeFollowStatus?>(
-                  values: _states,
-                  controller: _pages,
-                  selected: _states[_index],
-                  label: (status) => status?.label ?? '全部',
-                  count: (status) => service.followCounts[status],
-                  onSelected: _go,
+            if (!_searching)
+              CampusReloadGuard(
+                loading: _selecting,
+                child: Column(
+                  children: [
+                    AnimeContent(
+                      width: AnimeWidth.grid,
+                      child: Opacity(
+                        opacity: _selecting ? .5 : 1,
+                        child: CampusTabs<AnimeFollowStatus?>(
+                          values: _states,
+                          controller: _pages,
+                          selected: _states[_index],
+                          label: (status) => status?.label ?? '全部',
+                          count: (status) => service.followCounts[status],
+                          onSelected: _go,
+                        ),
+                      ),
+                    ),
+                    AnimeRestoreGuide(service: service),
+                  ],
                 ),
               ),
-            if (!_searching && !_selecting) AnimeRestoreGuide(service: service),
-            if (!_selecting)
-              AnimeContent(
-                width: _layout == AnimeFollowLayout.list ? AnimeWidth.list : AnimeWidth.grid,
-                child: _statusBar(context, _states[_index]),
-              ),
+            AnimeContent(
+              width: _layout == AnimeFollowLayout.list ? AnimeWidth.list : AnimeWidth.grid,
+              child: _statusBar(context, _states[_index]),
+            ),
             Expanded(
               child: _searching
                   ? _list(
@@ -978,16 +973,19 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
                       reload: () => _query(_search.text),
                       more: () => _query(_search.text, append: true),
                     )
-                  : PageView.builder(
-                      controller: _pages,
-                      itemCount: _states.length,
-                      physics: _selecting ? const NeverScrollableScrollPhysics() : null,
-                      onPageChanged: (index) {
-                        if (_animatingTo != null && index != _animatingTo) return;
-                        setState(() => _index = index);
-                        _readPage(index);
-                      },
-                      itemBuilder: _page,
+                  : CampusSlideScope(
+                      listenable: _pages,
+                      child: PageView.builder(
+                        controller: _pages,
+                        itemCount: _states.length,
+                        physics: _selecting ? const NeverScrollableScrollPhysics() : null,
+                        onPageChanged: (index) {
+                          if (_animatingTo != null && index != _animatingTo) return;
+                          setState(() => _index = index);
+                          _readPage(index);
+                        },
+                        itemBuilder: _page,
+                      ),
                     ),
             ),
           ],

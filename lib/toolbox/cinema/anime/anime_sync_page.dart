@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
@@ -125,11 +126,13 @@ class _AnimeSyncPageState extends State<AnimeSyncPage> {
                         Expanded(
                           child: CampusReloadGuard(
                             loading: hydrating,
-                            child: PageView(
-                              controller: _pages,
-                              onPageChanged: _changed,
-                              physics: _locked ? const NeverScrollableScrollPhysics() : null,
-                              children: [
+                            child: CampusSlideScope(
+                              listenable: _pages,
+                              child: PageView(
+                                controller: _pages,
+                                onPageChanged: _changed,
+                                physics: _locked ? const NeverScrollableScrollPhysics() : null,
+                                children: [
                                 _Panel(
                                   active: _tab == AnimeSyncTab.bangumi,
                                   child: AnimeBangumiPanel(
@@ -146,6 +149,7 @@ class _AnimeSyncPageState extends State<AnimeSyncPage> {
                               ],
                             ),
                           ),
+                        ),
                         ),
                       ],
                     ),

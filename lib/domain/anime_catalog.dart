@@ -1,6 +1,7 @@
 import 'dart:collection';
 
-/// auto 优先 p1，official 忽略自选镜像，apiFirst 优先使用 v0 和旧版日历。
+/// auto 优先官方 p1，apiFirst 优先自选镜像或官方 v0。两者可切换公开目录。
+/// official 只访问官方 next 与 api，忽略自选、编译期和内置镜像。
 enum AnimeBangumiHostMode { auto, official, apiFirst }
 
 /// 标明本批实际使用的接口，翻页时不要混用趋势和按热度排序的搜索。

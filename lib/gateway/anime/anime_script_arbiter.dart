@@ -51,6 +51,10 @@ final class AnimeRequestWindow {
   final _windows = <String, List<DateTime>>{};
   final _cooldowns = <String, DateTime>{};
   static const _limit = 128;
+  static const maxCooldown = Duration(hours: 1);
+
+  DateTime nowUtc() => _now().toUtc();
+  DateTime? cooldownUntil(Uri url) => _cooldowns[url.host];
 
   /// 无签名规则没有清单配额，仍与签名扩展共享上游主机的冷却时间。
   void reserve(AnimePluginManifest? manifest, Uri url) {
@@ -65,8 +69,8 @@ final class AnimeRequestWindow {
 
   /// 返回 null 表示已预扣。只有本机配额不足可等待，上游 429 立即终止。
   Duration? reserveOrWait(AnimePluginManifest? manifest, Uri url) {
-    final now = _now().toUtc();
-    final until = _cooldowns[url.host];
+    final now = nowUtc();
+    final until = cooldownUntil(url);
     if (until != null && until.isAfter(now)) {
       throw AnimeGatewayException(
         AnimeGatewayError.rateLimited,
@@ -87,8 +91,8 @@ final class AnimeRequestWindow {
   }
 
   Duration coolDown(Uri url, Duration duration) {
-    final now = _now().toUtc();
-    final until = now.add(Duration(seconds: duration.inSeconds.clamp(1, 3600)));
+    final now = nowUtc();
+    final until = now.add(Duration(seconds: duration.inSeconds.clamp(1, maxCooldown.inSeconds)));
     final old = _cooldowns[url.host];
     if (old != null && old.isAfter(until)) return old.difference(now);
     _cooldowns.remove(url.host);
@@ -761,13 +765,12 @@ final class AnimeScriptArbiter {
       );
       final timeout = task.limit(const Duration(seconds: 15));
       window.reserve(manifest, uri);
-      final bytes = BytesBuilder(copy: false);
-      const redirects = {301, 302, 303, 307, 308};
-      final CampusHttpStreamResult stream;
+      final AnimeHttpResponse stream;
       try {
         // 用户手动验证后的会话只由宿主逐跳注入，不写回脚本的请求计划和响应。
         final session = sourceHeaders?.call(manifest.id, uri);
-        stream = await _http.sendStream(
+        stream = await readAnimeResponse(
+          _http,
           method,
           uri,
           headers: {
@@ -777,16 +780,12 @@ final class AnimeScriptArbiter {
             'user-agent': ?session?['user-agent'],
           },
           bodyBytes: body == null ? null : utf8.encode(body),
-          followRedirects: false,
+          forScript: true,
+          onRateLimit: window.coolDown,
           limit: 2 << 20,
           timeout: timeout,
           cancel: task.signal.future,
           logUri: Uri(path: '/anime/script'),
-          onHeaders: (head) =>
-              head.statusCode == 429 || redirects.contains(head.statusCode)
-              ? CampusHttpStreamDecision.reject
-              : CampusHttpStreamDecision.accept,
-          onChunk: bytes.add,
         );
       } catch (error, stack) {
         final code = switch (error) {
@@ -803,21 +802,20 @@ final class AnimeScriptArbiter {
       task.left;
       final response = stream.head;
       final status = response.statusCode;
-      if (status == 429) {
-        final delay = animeRetryAfter(
-          animeHeader(response.headers, 'retry-after'),
-        );
-        final wait = window.coolDown(uri, delay ?? const Duration(seconds: 30));
-        throw AnimeScriptException(
-          AnimeScriptError.rateLimited,
-          retryAfter: wait,
-        );
-      }
-      if (!redirects.contains(status)) {
-        final text = utf8.decode(bytes.takeBytes(), allowMalformed: true);
+      if (!animeRedirectStatuses.contains(status)) {
+        final text = stream.text;
         if (animeRequiresVerification(status, response.headers, text)) {
           onChallenge?.call(manifest.id, uri);
-          throw const AnimeScriptException(AnimeScriptError.needVerify);
+          throw AnimeScriptException(
+            AnimeScriptError.needVerify,
+            retryAfter: status == 429 ? stream.retryAfter : null,
+          );
+        }
+        if (status == 429) {
+          throw AnimeScriptException(
+            AnimeScriptError.rateLimited,
+            retryAfter: stream.retryAfter,
+          );
         }
         return {
           'status': status,

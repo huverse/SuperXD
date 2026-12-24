@@ -987,6 +987,7 @@ void downloadsTests() {
 
   _downloadTest('下载页调整默认 8 GiB 配额，已用空间占比同步更新', [], (tester, queue) async {
     expect(find.text('还没有离线番剧'), findsOneWidget);
+    expect(find.text('去找番'), findsNothing);
     expect(find.text('1 GB / 8 GB'), findsOneWidget);
     expect(_bars(tester, '离线空间用量').single, 1 / 8);
     await _press(tester, find.byTooltip('队列操作'));

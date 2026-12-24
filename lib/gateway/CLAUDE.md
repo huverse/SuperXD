@@ -14,7 +14,8 @@
 - anime_gateway_http.dart 为浏览、图搜与弹幕封装公网请求、取消、超时和错误分类。AnimeTtlCache 限时、限条数与总权重。重定向逐跳复核，图搜上传和弹幕签名不转发。
 - AnimeSourceCookieJar 只在工作区内按番源和精确 origin 保存交互验证结果。过期、来源变更或退出清理，供搜源、播放与下载共用。导入的 API Cookie 仅用于原站原阶段，不随规则持久化。
 - anime_bangumi_client.dart 管发现、搜索和条目，作品和分集按上游原始页长翻页，主动刷新绕过缓存。showNsfw 默认关闭，变更后取消旧请求并清空缓存。anime_bangumi_query.dart 兼容导出领域查询条件。
-- 公共趋势和日历遇网络或 HTTP 故障可切换接口。镜像只接收公开搜索与日历，不带令牌。季度查询同享整轮预算，错误隔离和取消见 anime_catalog_gateway_test.dart。
+- 公开目录按 _routes 切换，_probe 限制非末站时长，季度共用整轮预算。普通目录和评论分别记本次会话的可用入口。仅官方模式排除所有镜像，后台追番沿用设备偏好。见 anime_catalog_gateway_test.dart 和 anime_catalog_binding_test.dart。
+- 自选镜像及 SUPERXD_ANIME_BANGUMI_MIRROR 可带 HTTPS 路径前缀，边缘转发见 server/edge/bangumi_forward.ts。内置公开镜像只接收 v0 和旧日历。镜像不带认证，账号同步只走官方。
 - anime_bangumi_graph.dart 排列前传与续集，anime_bangumi_people.dart 解析人物、吐槽与分集。
 - anime_trace_moe_client.dart 支持单次取消解码与传输，仅上传校正方向并脱敏的 JPEG 或用户选择的公网图片链接。anime_dandan_client.dart 管弹弹play 选集与弹幕缓存。构建时缺 SUPERXD_DANDAN_APPID 或 SUPERXD_DANDAN_SECRET 即停用该来源。
 - anime_media_resolve_guard.dart 在调用原生桥和交付候选前核对 animeWebResolve，清除时取消在途会话。手动验证用 verifySource，观察按工作区、番源授权和 Cookie 分区。
@@ -25,7 +26,8 @@
 - 容量见 _repoLimit、animeKazumiRuleLimit、animePluginInstallLimit 和 _registryLimit。anime_kazumi_catalog.dart 管内置镜像轮换与自定目录，见 anime_kazumi_catalog_test.dart。
 - 签名仓库身份、目录和一笔待登记记录原子落盘，持锁登记 SQLite 列表。中断后查询或操作前先对账，见 anime_extensions_binding_test.dart。
 - 移除仓库时清理候选并撤权，保留已装包及其签名指纹与防回退水位至卸载。排序和置顶随安装数量受限。
-- anime_extension_search.dart 在搜索、选集与解析时复查来源授权，草稿测试独立于已安装规则。验证页只保留最近一次失败入口，等待用户亲自操作。
+- anime_extension_search.dart 在搜索、选集与解析时复查来源授权。验证页只保留最近一次失败入口，等待用户亲自操作。草稿只返回验证诊断，不保存入口。
+- readAnimeResponse 为规则与脚本有界收取验证页。429 收到头即登记冷却，最长见 AnimeRequestWindow.maxCooldown。验证入口保留期从冷却结束起算，见 anime_search_cases.dart 和 anime_router_cases.dart。
 - anime_script_arbiter.dart 按计算步骤借用 QuickJS，教务优先，等待网络或 DOM 查询前归还。anime_source_router.dart 管并发搜索、失败冷却和线路体检，与脚本共用 AnimeRequestWindow。
 - 测速保留手动锁定。未签名规则只探测授权搜索站点的根路径，不携带查询词和自定义请求头。
 - anime_download_queue.dart 管 HLS、MP4、弹幕与字幕的独立下载。任务达到 maxTasks 时拒绝新任务，移除后补入旧成品，见 anime_download_cases.dart。

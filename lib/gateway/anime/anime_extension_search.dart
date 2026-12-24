@@ -15,6 +15,9 @@ const _denied = AnimeGatewayException(AnimeGatewayError.denied);
 const _cancelled = AnimeGatewayException(AnimeGatewayError.cancelled);
 const _invalid = AnimeGatewayException(AnimeGatewayError.invalidResponse);
 const _badInput = AnimeGatewayException(AnimeGatewayError.invalidInput);
+const _verification = AnimeRuleSearchResult([], [
+  AnimeRuleTrace('captcha', 1, '需要手动验证'),
+], captchaDetected: true);
 
 /// [人工决策-2026-12-23 19:05:06] 两轨使用同一搜索接口。回调仅保留来源标识，
 /// 每次调度或单源重试时重新检查启用状态。变更立即中止旧授权下的请求。
@@ -47,10 +50,11 @@ final class AnimeExtensionSearch {
   late final AnimeScriptArbiter _scripts;
   late final StreamSubscription<String> _changes;
   AnimeSourceCookieJar get cookieJar => _service.cookieJar;
-  final _challenges = AnimeTtlCache<String, Uri>(
+  late final _challenges = AnimeTtlCache<String, Uri>(
     capacity: 256,
     ttl: const Duration(minutes: 15),
     maxWeight: 512 << 10,
+    now: _window.nowUtc,
   );
   final _redirects = AnimeTtlCache<String, String>(
     capacity: 256,
@@ -62,7 +66,8 @@ final class AnimeExtensionSearch {
 
   void _rememberChallenge(String id, Uri url) {
     if (!_closed && animePublicHttp(url)) {
-      _challenges.put(id, url, weight: url.toString().length);
+      // 冷却中界面不显示验证按钮，保留时间从冷却结束起算。
+      _challenges.put(id, url, weight: url.toString().length, retainFrom: _window.cooldownUntil(url));
     }
   }
 
@@ -136,10 +141,9 @@ final class AnimeExtensionSearch {
               );
       });
     } on AnimeGatewayException catch (error) {
-      if (!error.requiresVerification) rethrow;
-      return const AnimeRuleSearchResult([], [
-        AnimeRuleTrace('captcha', 1, '需要手动验证'),
-      ], captchaDetected: true);
+      // 只有实际登记的 429 冷却才推迟验证，其他验证页可立即手动打开。
+      if (!error.requiresVerification || error.code == AnimeGatewayError.rateLimited) rethrow;
+      return _verification;
     }
   }
 
@@ -186,9 +190,14 @@ final class AnimeExtensionSearch {
     AnimeKazumiRule rule,
     String keyword,
     Future<void> cancel,
-  ) => _run(cancel, (stop) {
+  ) => _run(cancel, (stop) async {
     if (keyword.length > 16384 || keyword.trim().isEmpty) throw _badInput;
-    return _searchRule(rule, null, keyword, stop);
+    try {
+      return await _searchRule(rule, null, keyword, stop);
+    } on AnimeGatewayException catch (error) {
+      if (!error.requiresVerification) rethrow;
+      return _verification;
+    }
   });
 
   Future<AnimeRuleChaptersResult> testChapters(
@@ -270,7 +279,9 @@ final class AnimeExtensionSearch {
         AnimeScriptError.budgetExceeded => AnimeGatewayError.timeout,
         AnimeScriptError.cancelled => AnimeGatewayError.cancelled,
         AnimeScriptError.network => AnimeGatewayError.network,
-        AnimeScriptError.needVerify => AnimeGatewayError.http,
+        AnimeScriptError.needVerify => error.retryAfter == null
+            ? AnimeGatewayError.http
+            : AnimeGatewayError.rateLimited,
         _ => AnimeGatewayError.invalidResponse,
       };
       Error.throwWithStackTrace(
@@ -445,40 +456,31 @@ final class AnimeExtensionSearch {
         },
         onResponseUri: (target) => effective = target,
         onRestrictedBody: (body) => restricted = body,
+        onRateLimit: _window.coolDown,
         bodyBytes: body == null ? null : utf8.encode(body),
       );
     } on AnimeGatewayException catch (error, stack) {
-      // 站点可能在 503 正文里仅放规则自定义的验证标记。用同一隔离解析器检测，
-      // 不把失败正文作为正常检索结果，不将验证页原文带入异常。
-      if (restricted case final body?
-          when id != null &&
-              rule.antiCrawlerConfig.enabled &&
-              rule.searchMode == 'xpath') {
-        final challenge = await runAnimeParser(
-          (rule, body, effective),
+      // 草稿也在独立线程检测规则标记，但不保存验证入口。
+      var challenge = error.requiresVerification;
+      if (restricted case final body? when rule.antiCrawlerConfig.enabled) {
+        challenge = await runAnimeParser(
+          (rule, body),
           _ruleChallenge,
           cancel: stop,
           timeout: const Duration(seconds: 2),
         );
-        if (challenge && !stop.isCompleted) {
-          _rememberChallenge(id, effective);
-          throw AnimeGatewayException(
-            error.code,
-            statusCode: error.statusCode,
-            requiresVerification: true,
-          );
-        }
       }
-      if (error.requiresVerification && id != null && !stop.isCompleted) {
+      if (challenge && id != null && !stop.isCompleted) {
         _rememberChallenge(id, effective);
       }
-      if (error.statusCode == 429) {
-        final wait = _window.coolDown(
-          effective,
-          error.retryAfter ?? const Duration(seconds: 30),
-        );
+      if (challenge != error.requiresVerification) {
         Error.throwWithStackTrace(
-          AnimeGatewayException(error.code, statusCode: 429, retryAfter: wait),
+          AnimeGatewayException(
+            error.code,
+            statusCode: error.statusCode,
+            retryAfter: error.retryAfter,
+            requiresVerification: challenge,
+          ),
           stack,
         );
       }
@@ -509,11 +511,11 @@ final class AnimeExtensionSearch {
 AnimeRuleSearchResult _parse((AnimeKazumiRule, String, Uri) input) =>
     parseSearchResponse(input.$1, input.$2, input.$3);
 
-bool _ruleChallenge((AnimeKazumiRule, String, Uri) input) {
+bool _ruleChallenge((AnimeKazumiRule, String) input) {
   try {
-    return _parse(input).captchaDetected;
+    return detectAnimeRuleCaptcha(input.$1, input.$2);
   } on FormatException {
-    // 检索字段不适用于错误页，沿用原来的 HTTP 分类。
+    // 自定义检测无效时，沿用原来的 HTTP 分类。
     return false;
   }
 }
@@ -522,12 +524,12 @@ AnimeRuleChaptersResult _parseChapters(
   (AnimeKazumiRule, String, Uri, String) input,
 ) {
   final (rule, body, url, sourceRef) = input;
-  final result = parseChaptersResponse(rule, body, url, sourceRef: sourceRef);
-  if (result.roads.isEmpty &&
-      rule.antiCrawlerConfig.enabled &&
-      rule.searchMode == 'xpath' &&
-      rule.chapterMode == 'xpath' &&
-      _ruleChallenge((rule, body, url))) {
+  // 正常 XPath 选集页可能也加载验证组件，仅在没有有效线路时补查自定义标记。
+  // API 收到 HTML 时要在 JSON 解析前识别验证页。
+  late final result = parseChaptersResponse(rule, body, url, sourceRef: sourceRef);
+  if (rule.antiCrawlerConfig.enabled &&
+      (rule.chapterMode == 'xpath' ? result.roads.isEmpty : body.trimLeft().startsWith('<')) &&
+      _ruleChallenge((rule, body))) {
     throw const AnimeScriptException(AnimeScriptError.needVerify);
   }
   return result;

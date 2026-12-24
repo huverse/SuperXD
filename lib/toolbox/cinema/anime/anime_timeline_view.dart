@@ -350,22 +350,25 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> implements AnimeS
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  PageView.builder(
-                    controller: _pages,
-                    physics: const BouncingScrollPhysics(),
-                    itemCount: 7,
-                    onPageChanged: (index) => setState(() => _day = index + 1),
-                    itemBuilder: (_, index) => _TimelineDay(
-                      child: TickerMode(
-                        enabled: widget.active && index == _day - 1,
-                        child: CampusScrollFade(
-                          bottom: MediaQuery.paddingOf(context).bottom,
-                          child: Padding(
-                            // 摘要视觉高 40，清除钮的 48 触区复用卡片前 8dp 留白。
-                            padding: selected > 0 && week != null
-                                ? EdgeInsets.zero
-                                : const EdgeInsets.only(top: CampusGap.small),
-                            child: AnimeSkeleton.airing(loading: loading, child: _list(context, index + 1, progress)),
+                  CampusSlideScope(
+                    listenable: _pages,
+                    child: PageView.builder(
+                      controller: _pages,
+                      physics: const BouncingScrollPhysics(),
+                      itemCount: 7,
+                      onPageChanged: (index) => setState(() => _day = index + 1),
+                      itemBuilder: (_, index) => _TimelineDay(
+                        child: TickerMode(
+                          enabled: widget.active && index == _day - 1,
+                          child: CampusScrollFade(
+                            bottom: MediaQuery.paddingOf(context).bottom,
+                            child: Padding(
+                              // 摘要视觉高 40，清除钮的 48 触区复用卡片前 8dp 留白。
+                              padding: selected > 0 && week != null
+                                  ? EdgeInsets.zero
+                                  : const EdgeInsets.only(top: CampusGap.small),
+                              child: AnimeSkeleton.airing(loading: loading, child: _list(context, index + 1, progress)),
+                            ),
                           ),
                         ),
                       ),
@@ -522,19 +525,12 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> implements AnimeS
 
   Widget _emptyDay(int day) {
     final filtered = (_week![day]?.isNotEmpty ?? false) && _options.filters.isNotEmpty;
-    final today = _today.weekday;
     return CampusActivityEmpty(
       icon: filtered ? CampusIcons.filter : CampusIcons.video,
       title: filtered ? '没有符合条件的番' : '这天没有放送',
       action: filtered
           ? TextButton.icon(onPressed: _clear, icon: const CampusIcon(CampusIcons.close), label: const Text('清除筛选'))
-          : day == today
-          ? null
-          : TextButton.icon(
-              onPressed: () => _select(today),
-              icon: const CampusIcon(CampusIcons.undo),
-              label: const Text('回到今天'),
-            ),
+          : null,
     );
   }
 }

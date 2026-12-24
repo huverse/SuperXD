@@ -46,24 +46,6 @@ class AnimeDanmakuSession extends ChangeNotifier {
     this.matchDanDan,
     this.danmakuAutoAllowed,
   }) {
-    _sources = {
-      if (_settings.readDefault(AnimeDefault.danDan)) AnimeDanmakuSource.danDan,
-      if (_settings.readDefault(AnimeDefault.bilibili)) AnimeDanmakuSource.bilibili,
-      if (_settings.readDefault(AnimeDefault.gamer)) AnimeDanmakuSource.gamer,
-      if (_settings.readDefault(AnimeDefault.local)) AnimeDanmakuSource.local,
-      if (_settings.readDefault(AnimeDefault.room)) AnimeDanmakuSource.room,
-    };
-    _scroll = _settings.readDefault(AnimeDefault.scroll);
-    _top = _settings.readDefault(AnimeDefault.top);
-    _bottom = _settings.readDefault(AnimeDefault.bottom);
-    _color = _settings.readDefault(AnimeDefault.color);
-    _merge = _settings.readDefault(AnimeDefault.deduplication);
-    _followSpeed = _settings.readDefault(AnimeDefault.followSpeed);
-    _bold = _settings.readDefault(AnimeDefault.bold);
-    _massive = _settings.readDefault(AnimeDefault.massive);
-    _perSecond = _settings.readDefault(AnimeDefault.maxPerSecond);
-    _onScreen = _settings.readDefault(AnimeDefault.maxOnScreen);
-    _stroke = _settings.readDefault(AnimeDefault.strokeWidth);
     controller = AnimeDanmakuController(clock: clock, visible: _settings.danmakuEnabled, config: _config);
     avoidBottomFraction.addListener(_style);
   }
@@ -85,6 +67,10 @@ class AnimeDanmakuSession extends ChangeNotifier {
   late final AnimeDanmakuController controller;
   AnimeSettings _settings;
   final _writes = AnimeSyncLock();
+  // 与播放进度共用工作区代次。退场仍可收尾，但清库后的旧面板不得写入新库。
+  bool Function()? canSave;
+  Timer? _saveStyleTimer;
+  final _pendingSliders = <_StyleSlider, double>{};
   late final Future<void> _ready = _preferences();
   AnimeDanmakuMap? _mapping;
   int? _temporaryId;
@@ -94,10 +80,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
   List<AnimeDanmakuItem> _items = const [];
   List<AnimeDanmakuItem>? _filtered;
   final _sent = <AnimeDanmakuItem>[];
-  late final Set<AnimeDanmakuSource> _sources;
-  late bool _scroll, _top, _bottom, _color, _merge, _followSpeed, _bold, _massive;
-  late int _perSecond, _onScreen;
-  late double _stroke;
+  Set<AnimeDanmakuSource> get _sources => controller.config.sources;
   bool _disposed = false, _loading = false, _loaded = false;
   bool _imported = false, _unmatched = false;
   int _generation = 0;
@@ -117,18 +100,24 @@ class AnimeDanmakuSession extends ChangeNotifier {
   }
 
   AnimeDanmakuConfig get _config => AnimeDanmakuConfig(
-    sources: _sources,
-    scroll: _scroll,
-    top: _top,
-    bottom: _bottom,
-    color: _color,
-    deduplication: _merge,
-    followSpeed: _followSpeed,
-    strokeWidth: _stroke,
-    fontWeight: _bold ? FontWeight.w700 : FontWeight.w400,
-    massive: _massive,
-    maxOnScreen: _onScreen,
-    maxPerSecond: _perSecond,
+    sources: {
+      if (_settings.readDefault(AnimeDefault.danDan)) AnimeDanmakuSource.danDan,
+      if (_settings.readDefault(AnimeDefault.bilibili)) AnimeDanmakuSource.bilibili,
+      if (_settings.readDefault(AnimeDefault.gamer)) AnimeDanmakuSource.gamer,
+      if (_settings.readDefault(AnimeDefault.local)) AnimeDanmakuSource.local,
+      if (_settings.readDefault(AnimeDefault.room)) AnimeDanmakuSource.room,
+    },
+    scroll: _settings.readDefault(AnimeDefault.scroll),
+    top: _settings.readDefault(AnimeDefault.top),
+    bottom: _settings.readDefault(AnimeDefault.bottom),
+    color: _settings.readDefault(AnimeDefault.color),
+    deduplication: _settings.readDefault(AnimeDefault.deduplication),
+    followSpeed: _settings.readDefault(AnimeDefault.followSpeed),
+    strokeWidth: _settings.readDefault(AnimeDefault.strokeWidth),
+    fontWeight: _settings.readDefault(AnimeDefault.bold) ? FontWeight.w700 : FontWeight.w400,
+    massive: _settings.readDefault(AnimeDefault.massive),
+    maxOnScreen: _settings.readDefault(AnimeDefault.maxOnScreen),
+    maxPerSecond: _settings.readDefault(AnimeDefault.maxPerSecond),
     opacity: _settings.danmakuOpacity,
     fontSize: _settings.danmakuFontSize.clamp(14, 48),
     area: _settings.danmakuArea,
@@ -205,20 +194,6 @@ class AnimeDanmakuSession extends ChangeNotifier {
     }
     _settings = previous._settings;
     _temporaryId = previous._temporaryId;
-    _sources
-      ..clear()
-      ..addAll(previous._sources);
-    _scroll = previous._scroll;
-    _top = previous._top;
-    _bottom = previous._bottom;
-    _color = previous._color;
-    _merge = previous._merge;
-    _followSpeed = previous._followSpeed;
-    _stroke = previous._stroke;
-    _bold = previous._bold;
-    _massive = previous._massive;
-    _perSecond = previous._perSecond;
-    _onScreen = previous._onScreen;
     controller.visible = previous.enabled;
     _style();
     if (!previous._loaded && previous._sent.isEmpty) return;
@@ -342,20 +317,38 @@ class AnimeDanmakuSession extends ChangeNotifier {
     _error = null;
   }
 
-  Future<void> _saveSettings() {
-    final settings = _settings;
-    return _writes.synchronized(
-      () => updateAnimePlayerSettings(
-        workspace,
-        (latest) => latest.copyWith(
-          danmakuEnabled: settings.danmakuEnabled,
-          danmakuOpacity: settings.danmakuOpacity,
-          danmakuFontSize: settings.danmakuFontSize,
-          danmakuArea: settings.danmakuArea,
-          danmakuSpeed: settings.danmakuSpeed,
-        ),
-      ),
-    );
+  // 只把当前操作合入工作区最新设置，避免用开播时的快照覆盖其他页面的修改。
+  Future<void> _saveSettings(AnimeSettings Function(AnimeSettings) change) =>
+      _writes.synchronized(() async {
+        if (canSave?.call() == false) return;
+        await updateAnimePlayerSettings(workspace, (latest) {
+          if (canSave?.call() == false) throw StateError('弹幕工作区已切换');
+          return change(latest);
+        });
+      });
+
+  // 仅写入末次预览值。手势中断、收起面板和切集都会提前提交，不等待防抖计时。
+  Future<void> _commitSliders() async {
+    _saveStyleTimer?.cancel();
+    _saveStyleTimer = null;
+    if (_pendingSliders.isEmpty) return;
+    final changes = Map.of(_pendingSliders);
+    _pendingSliders.clear();
+    await _saveSettings((settings) {
+      for (final entry in changes.entries) {
+        settings = entry.key.apply(settings, entry.value);
+      }
+      return settings;
+    });
+  }
+
+  Future<void> flushSettings() async {
+    try {
+      await _commitSliders();
+      await _writes.synchronized(() async {});
+    } catch (error, stack) {
+      _log('flush_style', error, stack);
+    }
   }
 
   Future<void> setEnabled(bool value) async {
@@ -364,7 +357,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
     controller.visible = value;
     if (!value) _invalidate();
     _refresh();
-    await _saveSettings();
+    await _saveSettings((latest) => latest.copyWith(danmakuEnabled: value));
     if (value) await initialize(automatic: false);
   }
 
@@ -498,11 +491,32 @@ class AnimeDanmakuSession extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    if (_pendingSliders.isNotEmpty) unawaited(flushSettings());
     _invalidate();
     avoidBottomFraction.removeListener(_style);
     controller.dispose();
     super.dispose();
   }
+}
+
+enum _StyleSlider {
+  fontSize,
+  opacity,
+  area,
+  speed,
+  strokeWidth,
+  maxOnScreen,
+  maxPerSecond;
+
+  AnimeSettings apply(AnimeSettings settings, double value) => switch (this) {
+    fontSize => settings.copyWith(danmakuFontSize: value),
+    opacity => settings.copyWith(danmakuOpacity: value),
+    area => settings.copyWith(danmakuArea: value),
+    speed => settings.copyWith(danmakuSpeed: value),
+    strokeWidth => settings.withDefault(AnimeDefault.strokeWidth, value),
+    maxOnScreen => settings.withDefault(AnimeDefault.maxOnScreen, value.round()),
+    maxPerSecond => settings.withDefault(AnimeDefault.maxPerSecond, value.round()),
+  };
 }
 
 class _DanmakuPanel extends StatefulWidget {
@@ -515,7 +529,6 @@ class _DanmakuPanel extends StatefulWidget {
 
 class _DanmakuPanelState extends State<_DanmakuPanel> {
   AnimeDanmakuSession get session => widget.session;
-  Timer? _saveStyleTimer;
   final _message = TextEditingController();
   final _mapping = TextEditingController();
   final _patternInput = TextEditingController();
@@ -677,43 +690,40 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
     onSubmitted: (_) => submit(),
   );
 
-  Widget _chip(String name, bool selected, ValueChanged<bool> change) => CampusGlassChip(
-    label: name,
-    selected: selected,
-    leading: const CampusIcon(CampusIcons.filter, size: 16),
-    onSelected: (value) {
-      change(value);
-      session._style();
-      session._refresh();
-    },
-  );
-
-  // 拖动即时预览，落盘合并。系统中断手势、读屏增减或收起面板也要保存最后一档。
-  void _flushStyle() {
-    if (_saveStyleTimer == null) return;
-    _saveStyleTimer!.cancel();
-    _saveStyleTimer = null;
-    unawaited(_persistStyle());
+  void _setFlag(AnimeDefault<bool> key, bool value) {
+    if (session._disposed) return;
+    AnimeSettings change(AnimeSettings settings) => settings.withDefault(key, value);
+    session._settings = change(session._settings);
+    session._style();
+    if (!value &&
+        session._loading &&
+        !session.offline &&
+        (!session._onlineSources || key == AnimeDefault.danDan && session._sidecarCancel == null)) {
+      session._invalidate();
+    }
+    session._refresh();
+    unawaited(_persistStyle(session._saveSettings(change)));
   }
 
-  Future<void> _persistStyle() async {
+  Widget _chip(String name, AnimeDefault<bool> key) => CampusGlassChip(
+    label: name,
+    selected: session._settings.readDefault(key),
+    leading: const CampusIcon(CampusIcons.filter, size: 16),
+    onSelected: (value) => _setFlag(key, value),
+  );
+
+  Future<void> _persistStyle(Future<void> write) async {
     try {
-      await session._saveSettings();
+      await write;
     } catch (e, stack) {
       _log('style', e, stack);
       if (mounted) showCampusToast(context, '样式未保存');
     }
   }
 
-  Widget _slider(
-    String name,
-    double value,
-    double min,
-    double max,
-    int steps,
-    ValueChanged<double> change, {
-    bool save = true,
-  }) => Column(
+  void _flushStyle() => unawaited(_persistStyle(session._commitSliders()));
+
+  Widget _slider(String name, double value, double min, double max, int steps, _StyleSlider slider) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       Text(name, style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
@@ -722,17 +732,18 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
         value: (value.clamp(min, max) - min) / (max - min),
         onChanged: (fraction) {
           if (session._disposed) return;
-          final next = min + (max - min) * (fraction * steps).round() / steps;
-          if (value == next) return;
-          change(next);
+          final step = (fraction * steps).round();
+          // 不透明度和设置页共用 5% 档位，整数换算确保满档精确回到 1。
+          final next = slider == _StyleSlider.opacity ? (step + 2) / 20 : min + (max - min) * step / steps;
+          if ((session._pendingSliders[slider] ?? value) == next) return;
+          session._settings = slider.apply(session._settings, next);
           session._style();
           session._refresh();
-          if (save) {
-            _saveStyleTimer?.cancel();
-            _saveStyleTimer = Timer(const Duration(milliseconds: 300), _flushStyle);
-          }
+          session._pendingSliders[slider] = next;
+          session._saveStyleTimer?.cancel();
+          session._saveStyleTimer = Timer(const Duration(milliseconds: 300), _flushStyle);
         },
-        onChangeEnd: save ? (_) => _flushStyle() : null,
+        onChangeEnd: (_) => _flushStyle(),
       ),
     ],
   );
@@ -741,38 +752,10 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
     final style = session.controller.config;
     final speed = 8 / style.durationSec;
     return [
-      _slider(
-        '字号 ${style.fontSize.round()}',
-        style.fontSize,
-        CampusFontSize.secondary,
-        48,
-        34,
-        (v) => session._settings = session._settings.copyWith(danmakuFontSize: v),
-      ),
-      _slider(
-        '不透明度 ${(style.opacity * 100).round()}%',
-        style.opacity,
-        .1,
-        1,
-        18,
-        (v) => session._settings = session._settings.copyWith(danmakuOpacity: v),
-      ),
-      _slider(
-        '显示区域 ${(style.area * 100).round()}%',
-        style.area,
-        .125,
-        1,
-        7,
-        (v) => session._settings = session._settings.copyWith(danmakuArea: v),
-      ),
-      _slider(
-        '速度 ${speed.toStringAsFixed(2)}×',
-        speed,
-        .5,
-        4,
-        14,
-        (v) => session._settings = session._settings.copyWith(danmakuSpeed: v),
-      ),
+      _slider('字号 ${style.fontSize.round()}', style.fontSize, CampusFontSize.secondary, 48, 34, _StyleSlider.fontSize),
+      _slider('不透明度 ${(style.opacity * 100).round()}%', style.opacity, .1, 1, 18, _StyleSlider.opacity),
+      _slider('显示区域 ${(style.area * 100).round()}%', style.area, .125, 1, 7, _StyleSlider.area),
+      _slider('速度 ${speed.toStringAsFixed(2)}×', speed, .5, 4, 14, _StyleSlider.speed),
       _offset(),
     ];
   }
@@ -792,41 +775,12 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
           value: enabled,
           onChanged: (on) {
             if (!available || session._gateway == null) return;
-            _filter(AnimeDanmakuSource.danDan, on);
-            session._style();
-            session._refresh();
+            _setFlag(AnimeDefault.danDan, on);
           },
         ),
       ),
     );
   }
-
-  void _filter(AnimeDanmakuSource source, bool on) {
-    if (on) {
-      session._sources.add(source);
-      return;
-    }
-    session._sources.remove(source);
-    if (session._loading &&
-        !session.offline &&
-        (!session._onlineSources || source == AnimeDanmakuSource.danDan && session._sidecarCancel == null)) {
-      session._invalidate();
-    }
-  }
-
-  Widget _sources() => Wrap(
-    spacing: CampusGap.small,
-    runSpacing: CampusGap.small,
-    children: [
-      for (final (source, label) in [
-        (AnimeDanmakuSource.bilibili, '哔哩哔哩'),
-        (AnimeDanmakuSource.gamer, '巴哈姆特'),
-        (AnimeDanmakuSource.local, '本机'),
-        if (!session.offline && session.sendChat != null) (AnimeDanmakuSource.room, '房间弹幕'),
-      ])
-        _chip(label, session._sources.contains(source), (on) => _filter(source, on)),
-    ],
-  );
 
   Widget _styles() {
     final style = session.controller.config;
@@ -837,50 +791,34 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
       expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (session._gateway != null) _danDanSwitch(available: true),
-        _sources(),
+        Wrap(
+          spacing: CampusGap.small,
+          runSpacing: CampusGap.small,
+          children: [
+            if (session._gateway != null) ...[_chip('哔哩哔哩', AnimeDefault.bilibili), _chip('巴哈姆特', AnimeDefault.gamer)],
+            _chip('本机', AnimeDefault.local),
+            if (!session.offline && session.sendChat != null) _chip('房间弹幕', AnimeDefault.room),
+          ],
+        ),
         const Divider(),
         Wrap(
           spacing: CampusGap.small,
           runSpacing: CampusGap.small,
           children: [
-            _chip('滚动', style.scroll, (v) => session._scroll = v),
-            _chip('顶部', style.top, (v) => session._top = v),
-            _chip('底部', style.bottom, (v) => session._bottom = v),
-            _chip('彩色', style.color, (v) => session._color = v),
-            _chip('粗体', session._bold, (v) => session._bold = v),
-            _chip('允许重叠', style.massive, (v) => session._massive = v),
-            _chip('合并重复', style.deduplication, (v) => session._merge = v),
-            _chip('跟随倍速', style.followSpeed, (v) => session._followSpeed = v),
+            _chip('滚动', AnimeDefault.scroll),
+            _chip('顶部', AnimeDefault.top),
+            _chip('底部', AnimeDefault.bottom),
+            _chip('彩色', AnimeDefault.color),
+            _chip('粗体', AnimeDefault.bold),
+            _chip('允许重叠', AnimeDefault.massive),
+            _chip('合并重复', AnimeDefault.deduplication),
+            _chip('跟随倍速', AnimeDefault.followSpeed),
           ],
         ),
         const SizedBox(height: CampusGap.large),
-        _slider(
-          '描边 ${style.strokeWidth.toStringAsFixed(1)}',
-          style.strokeWidth,
-          0,
-          3,
-          6,
-          (v) => session._stroke = v,
-          save: false,
-        ),
-        _slider(
-          '同屏最多 ${style.maxOnScreen} 条',
-          style.maxOnScreen.toDouble(),
-          10,
-          500,
-          49,
-          (v) => session._onScreen = v.round(),
-          save: false,
-        ),
-        _slider(
-          '每秒最多 ${style.maxPerSecond} 条',
-          style.maxPerSecond.toDouble(),
-          1,
-          100,
-          99,
-          (v) => session._perSecond = v.round(),
-          save: false,
-        ),
+        _slider('描边 ${style.strokeWidth.toStringAsFixed(1)}', style.strokeWidth, 0, 3, 6, _StyleSlider.strokeWidth),
+        _slider('同屏最多 ${style.maxOnScreen} 条', style.maxOnScreen.toDouble(), 10, 500, 49, _StyleSlider.maxOnScreen),
+        _slider('每秒最多 ${style.maxPerSecond} 条', style.maxPerSecond.toDouble(), 1, 100, 99, _StyleSlider.maxPerSecond),
         _shields(),
         TextField(
           controller: _message,

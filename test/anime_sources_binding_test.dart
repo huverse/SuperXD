@@ -137,6 +137,9 @@ void main() {
           return http.Response('<html><title>Just a moment</title></html>', 403);
         }
         if (request.url.queryParameters['q'] case final query?) queries.add(query);
+        if (path == '/lmm/search') {
+          return http.Response.bytes(utf8.encode('<title>搜索验证</title>'), 429, headers: {'retry-after': '9'});
+        }
         if (path == '/limited/search') return http.Response('', 429, headers: {'retry-after': '36'});
         if (path == '/failed/search') return http.Response('', 503);
         if (path == '/timeout/search') throw TimeoutException('合成超时');
@@ -390,6 +393,18 @@ void main() {
       expect(hit.label, contains('后重试'));
     }
     expect(sent.where((path) => path == '/limited/search'), hasLength(1));
+  });
+
+  test('LMM 搜索验证保留手动入口与 429 等待时间，冷却中不重新发请求', () async {
+    final id = await enable('lmm');
+    final before = DateTime.now().toUtc();
+    final hit = await sources.searchSources(_subject.title, [id]).single;
+    expect(hit.status, AnimeSourceStatus.needVerify);
+    expect(hit.retryAt!.difference(before).inSeconds, greaterThanOrEqualTo(8));
+    expect(resolver.verified, isEmpty);
+    final next = await sources.searchSources(_subject.title, [id]).single;
+    expect(next.status, AnimeSourceStatus.rateLimited);
+    expect(sent, ['/lmm/search']);
   });
 
   test('真实测速进入换源候选，首帧统计进入排序，重新授权后旧评分和探测数据失效', () async {

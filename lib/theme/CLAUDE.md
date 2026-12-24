@@ -13,9 +13,9 @@
   - campusFieldGap 随浮标字号留空，campusSystemOverlay 保持系统栏透明。CampusScrollBehavior 弹性回弹、不拉伸玻璃，iOS 拖动收键盘。按压整块变暗不用水波。CampusBackground 仅作兼容。
   - campus_icons.dart 映射 Lucide。反选用 invertSelection，与 replaceSchedule 共用替换图标及系统符号。CampusIcon 负责静态图标和 iOS 返回尖角，CampusMorphIcon 仅切换时挂形变。启动用 configureCampusIcons 与 precacheCampusMorphIcons。CampusMenuGlyph 自绘两长一短的侧栏图标。
 - 模块共用组件：
-  - campus_module_bar.dart 的 CampusModuleBar 处理返回、多选关闭和无痕提示。CampusModeTitle 按余宽切短名，CampusBarSearch 复用页面持有的控制器与焦点，筛选留给页面。
+  - campus_module_bar.dart 的 CampusModuleBar 处理返回、多选关闭和无痕图标，操作触区与视觉尺寸见类内决策。CampusModeTitle 按两种模式较长名称量宽，余宽不足切短名。CampusBarSearch 复用页面持有的控制器与焦点。
   - campus_tabs.dart 的 CampusTabs 按选中字重量宽，放不下时横滚并居中。PageController 驱动下划线，减少动画时只跟随选中项。
-  - campus_setting_row.dart 的 CampusSettingRow 与 CampusSettingGroup 提供设置行和分组卡。长状态折到下方，忙碌和不可用时禁用操作。
+  - campus_setting_row.dart 的 CampusSettingGroup 统一组内列表与开关留白，长列表用 sliver 按需建行。CampusSettingRow 长状态折到下方，忙碌和不可用时禁用操作，破坏操作省略导航箭头。
   - campus_metrics.dart 的 CampusMetrics 按最宽指标整组改排。嵌入已有卡片用 content，读屏可提供完整值。
   - campus_empty.dart 的 CampusActivityEmpty、CampusIllustratedEmpty 和 CampusActionCard 提供图标空态、扇形插画和行动卡。书架单独复用插画。
   - campus_section_header.dart 的 CampusSectionHeader 提供分区标题、数量与行尾操作，漫画日期头复用默认样式。
@@ -30,7 +30,7 @@
   - wallpaper_tone.dart：壁纸色调网格 WallpaperTone（导入时解码成小图记每格最暗最亮像素）与可读下限 wallpaperVeilAlphas、wallpaperVeilAlpha：叠在最不利的像素上，正文、次要文字和主色文字都不低于 4.8:1。改动后要在模拟器上用高反差测试图复测。
 - 动效与转场：
   - campus_motion.dart 的 CampusMotion 管装饰动效，减少动画、后台、不可见、路由被遮住及省电时停。campusDecorTick 按 50ms 共用节拍，仅有监听时计时。云雾空闲不影响此刻点的漾开。
-  - campusInteractionActive 表示转场、切栏或侧栏移动，暂停云雾并让后台调度避让。campusDecorPaused 用于静态遮挡，只停装饰。CampusSlideMotion 同步滑动与渐隐贴图，campusSpringCurve 是无回弹转场曲线。
+  - campusInteractionActive 表示转场、切栏或侧栏移动，暂停云雾并让后台调度避让。campusDecorPaused 用于静态遮挡，只停装饰。CampusSlideMotion 与合并包装 CampusSlideScope 同步滑动与渐隐贴图（横向 PageView 须套 CampusSlideScope），campusSpringCurve 是无回弹转场曲线。
   - CampusFirstFrameVsync 在 offstage 预布局时冻结起点，限制起步帧步长。具体补偿与刷新率条件见 holdWhile 及类内判断。
   - campus_transitions.dart：统一时长（进入 360ms、返回 320ms、弹层 300ms；iOS 的页面推入与返回是系统的 500ms）与全部路由、弹窗：
     - 页面统一用 campusPage 和 CampusPageRoute，开发者模式按页面类名记推入和返回。新旧页并排平移，鸿蒙交接边与裁剪按同一进度对齐物理像素。_CampusCoverRoute 预布局时进度归零，避免首帧白闪。
@@ -110,7 +110,7 @@
 
 # 测试
 
-- campus_module_kit_test.dart 覆盖共享组件排版、原地搜索、分栏跟手、左滑和读屏、骨架时序、减少动画、菜单符号及奖牌文字对比度。
+- campus_module_kit_test.dart 覆盖顶栏视觉尺寸与触区、分组对齐与按需构建、原地搜索、分栏跟手、左滑和读屏、骨架时序、减少动画、菜单符号及奖牌文字对比度。
 - app_pr7_polish_test.dart 检查原地回读、菜单锚点、刷新互斥、原生符号与搜索框空态高度和清空触区。
 - navigation_drag_test.dart 覆盖底栏拖动、跨栏图文复用、光随指动、弹性回位、栏目数变化与同一面板内的操作条切换。campus_glass_test.dart 检查悬浮栏双影、各配色对比度及自绘头图切换渐隐时保留滚动位置。
 - campus_smart_reach_test.dart：握姿订阅、动画、嵌套分享、动态启用与页面载荷和临时文件生命周期。

@@ -167,6 +167,9 @@ void registerDanmakuTests() {
       await tester.tap(more);
       await tester.pumpAndSettle();
       expect(find.text('弹弹play'), findsNothing);
+      expect(find.text('哔哩哔哩'), findsNothing);
+      expect(find.text('巴哈姆特'), findsNothing);
+      expect(find.text('本机'), findsOneWidget);
       expect(find.text('房间弹幕'), findsNothing);
       expect(find.text('房间聊天'), findsNothing);
       expect(workspace.requests, isEmpty);
@@ -548,6 +551,7 @@ void registerDanmakuTests() {
       await tester.pumpAndSettle();
       workspace.settings = workspace.settings.copyWith(
         skipMode: AnimeSkipMode.ask,
+        danmakuOpacity: .45,
       );
       await tester.tap(size);
       await tester.pumpAndSettle();
@@ -557,10 +561,130 @@ void registerDanmakuTests() {
         session.controller.config.fontSize,
       );
       expect(workspace.settings.skipMode, AnimeSkipMode.ask);
+      expect(workspace.settings.danmakuOpacity, .45);
+      final reopened = _session(workspace).controller.config;
+      expect(reopened.sources, isNot(contains(AnimeDanmakuSource.bilibili)));
+      expect(reopened.followSpeed, isFalse);
       expect(workspace.requests, [17]);
       Navigator.of(tester.element(find.text('显示弹幕'))).pop();
       await tester.pumpAndSettle();
       await sheet;
+    });
+
+    testWidgets('来源、样式和密度写回默认值，收起时合并未松手的滑杆', (tester) async {
+      final workspace = _DanmakuWorkspace();
+      final session = _session(
+        workspace,
+        tester: tester,
+        sendChat: (_) async {},
+      );
+      await session.initialize();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: Scaffold(body: session.panel()),
+        ),
+      );
+      for (final label in [
+        '更多弹幕设置',
+        '哔哩哔哩',
+        '巴哈姆特',
+        '本机',
+        '房间弹幕',
+        '滚动',
+        '顶部',
+        '底部',
+        '彩色',
+        '粗体',
+        '允许重叠',
+        '合并重复',
+        '跟随倍速',
+        '弹弹play',
+      ]) {
+        final item = find.text(label);
+        await tester.ensureVisible(item);
+        await tester.pumpAndSettle();
+        await tester.tap(item);
+        await tester.pumpAndSettle();
+      }
+      final sliders = tester
+          .widgetList<CampusSlider>(find.byType(CampusSlider))
+          .toList();
+      expect(sliders, hasLength(7));
+      for (final slider in sliders) {
+        slider.onChanged!(slider.label.startsWith('显示区域') ? 0 : 1);
+      }
+      expect(session.controller.config.maxOnScreen, 500);
+      expect(workspace.settings.readDefault(AnimeDefault.maxOnScreen), 100);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+
+      workspace.settings = AnimeSettings.fromJson(workspace.settings.toJson());
+      final reopened = _session(workspace);
+      await reopened.initialize();
+      expect(workspace.requests, [17]);
+      final style = reopened.controller.config;
+      expect(style.sources, isEmpty);
+      expect(style.scroll, isFalse);
+      expect(style.top, isFalse);
+      expect(style.bottom, isTrue);
+      expect(style.color, isFalse);
+      expect(style.fontWeight, FontWeight.w700);
+      expect(style.massive, isTrue);
+      expect(style.deduplication, isTrue);
+      expect(style.followSpeed, isFalse);
+      expect(style.fontSize, 48);
+      expect(style.opacity, 1);
+      expect(style.area, .125);
+      expect(style.durationSec, 2);
+      expect(style.strokeWidth, 3);
+      expect(style.maxOnScreen, 500);
+      expect(style.maxPerSecond, 100);
+    });
+
+    testWidgets('切集提前提交滑杆末次预览，切换工作区不串写', (tester) async {
+      final first = _DanmakuWorkspace();
+      final second = _DanmakuWorkspace();
+      final session = _session(first, tester: tester);
+      Widget mount(AnimeDanmakuSession active) => MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(body: active.panel()),
+      );
+      await tester.pumpWidget(mount(session));
+      final change = tester
+          .widget<CampusSlider>(find.byType(CampusSlider).first)
+          .onChanged!;
+      change(0);
+      change(1);
+      expect(first.settings.danmakuFontSize, 20);
+      await session.flushSettings();
+      expect(first.settings.danmakuFontSize, 48);
+      await tester.pumpWidget(mount(_session(second, tester: tester)));
+      first.settings = first.settings.copyWith(danmakuFontSize: 25);
+      await tester.pump(const Duration(seconds: 1));
+      expect(first.settings.danmakuFontSize, 25);
+      expect(second.settings.danmakuFontSize, 20);
+    });
+
+    testWidgets('清空工作区后，旧面板待提交的预览与排队写入均作废', (tester) async {
+      final workspace = _DanmakuWorkspace();
+      var current = true;
+      final session = _session(workspace, tester: tester)
+        ..canSave = () => current;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: Scaffold(body: session.panel()),
+        ),
+      );
+      tester.widget<CampusSlider>(find.byType(CampusSlider).first).onChanged!(1);
+      final toggle = session.setEnabled(false);
+      current = false;
+      await session.flushSettings();
+      await toggle;
+      expect(workspace.settings.danmakuFontSize, 20);
+      expect(workspace.settings.danmakuEnabled, isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
     });
 
     testWidgets('网络失败只允许手动重试，成功后清除失败提示', (tester) async {

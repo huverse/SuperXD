@@ -361,6 +361,33 @@ void imageTests() {
     expect(find.text('没认出来'), findsOneWidget);
   });
 
+  testWidgets('图搜区分图片解析到内网、识别网络故障与浏览权限拦截', (tester) async {
+    var private = true;
+    final images = await _open(
+      tester,
+      load: (request) async {
+        if (private) throw CampusHttpPrivateAddress(request.url.host);
+        return http.Response.bytes(_png, 200);
+      },
+    );
+    await _preview(tester);
+    await awaitAnimeSearchResult(tester, '图片地址未连接到公网');
+    expect(images.urls, isEmpty);
+    private = false;
+    final failed = images.pending = Completer<List<AnimeImageMatch>>();
+    await _submit(tester);
+    failed.completeError(const AnimeCatalogFailure(AnimeGatewayError.network));
+    await tester.pumpAndSettle();
+    expect(find.text('网络异常，检查连接后重试'), findsOneWidget);
+    expect(find.text('仅这次识别'), findsNothing);
+    final denied = images.pending = Completer<List<AnimeImageMatch>>();
+    await _send(tester);
+    denied.completeError(const AnimeCatalogFailure(AnimeGatewayError.denied));
+    await tester.pumpAndSettle();
+    expect(find.text('联网设置已关闭动漫浏览'), findsOneWidget);
+    expect(find.text('仅这次识别'), findsOneWidget);
+  });
+
   testWidgets('图搜识别时锁住重复提交，页面退出后迟到结果不再更新', (tester) async {
     final images = await _open(tester);
     final pending = images.pending = Completer<List<AnimeImageMatch>>();

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
@@ -83,7 +84,12 @@ class _UsageState extends State<_Usage> {
   Future<void> _readQueue({bool retry = false}) async {
     final queue = _queue;
     if (queue == null) return;
-    if (retry) setState(() => _unreadable = false);
+    if (retry) {
+      setState(() {
+        _unreadable = false;
+        _offline = null;
+      });
+    }
     try {
       await queue.downloadsReady(retry: retry);
       if (!_current) return;
@@ -170,6 +176,11 @@ class _UsageState extends State<_Usage> {
     await _readCovers();
   }
 
+  Widget _action(IconData icon, String label) => Tooltip(
+    message: label,
+    child: CampusIcon(icon, size: 20, color: CampusPalette.of(context).onSurfaceVariant),
+  );
+
   @override
   Widget build(BuildContext context) => ListView(
     padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
@@ -184,10 +195,14 @@ class _UsageState extends State<_Usage> {
             CampusSettingRow(
               title: '离线视频',
               icon: CampusIcons.video,
-              status: _unreadable ? '重试' : '管理下载',
-              subtitle: _unreadable ? '读不到离线目录' : null,
+              status: _unreadable
+                  ? '读不到离线目录'
+                  : _offline == null
+                  ? null
+                  : animeBytes(_offline!),
               statusWarning: _unreadable,
               busy: _offline == null && !_unreadable,
+              trailing: _unreadable ? _action(CampusIcons.sync, '重新读取离线目录') : null,
               onTap: _unreadable ? () => _readQueue(retry: true) : _downloads,
             ),
           CampusSettingRow(
@@ -196,15 +211,12 @@ class _UsageState extends State<_Usage> {
             status: _covers == null
                 ? _counting
                       ? null
-                      : '重试'
+                      : '统计失败'
                 : animeBytes(_covers!),
-            subtitle: !_counting && _covers == null ? '无法统计图片缓存' : null,
+            statusWarning: !_counting && _covers == null,
             busy: _counting || _clearing,
-            trailing: IconButton(
-              tooltip: _covers == null ? '重新统计' : '清理图片缓存',
-              onPressed: _service.busy ? null : _clearCovers,
-              icon: CampusIcon(_covers == null ? CampusIcons.sync : CampusIcons.delete),
-            ),
+            trailing: _covers == null ? _action(CampusIcons.sync, '重新统计') : _action(CampusIcons.delete, '清理图片缓存'),
+            onTap: _service.busy ? null : _clearCovers,
           ),
           if (_queue != null && _offline != null && !_unreadable)
             CampusSettingRow(

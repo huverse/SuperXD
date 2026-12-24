@@ -2,7 +2,7 @@
 // 此层只计算请求和解析离线响应，网络策略、授权与重定向由调用方处理。
 import 'dart:convert';
 
-import 'package:html/dom.dart' show Node;
+import 'package:html/dom.dart' show Element, Node, Text;
 import 'package:superxd/domain/anime_xpath.dart';
 
 typedef _Json = Map<String, Object?>;
@@ -826,34 +826,165 @@ List<AnimeRuleTrace> _trace(
   for (final warning in rule.warnings) AnimeRuleTrace('warning', 1, warning),
 ];
 
+/// 在线网关与离线规则测试共用。只检查 HTML 前缀，不因普通结果提及“验证码”就拦截。
+bool animeIsCaptchaPage(String html) {
+  final prefix = html
+      .substring(0, html.length.clamp(0, 64 << 10))
+      .trimLeft()
+      .toLowerCase();
+  if (prefix.startsWith('{') || prefix.startsWith('[')) return false;
+  return prefix.contains('_cf_chl_opt') ||
+      prefix.contains('cf-chl-widget') ||
+      prefix.contains('/cdn-cgi/challenge-platform/') ||
+      prefix.contains('<title>just a moment') ||
+      prefix.contains('<title>attention required') ||
+      prefix.contains('verify you are human') ||
+      prefix.contains('cf-turnstile') ||
+      prefix.contains('g-recaptcha') ||
+      prefix.contains('h-captcha') ||
+      prefix.contains('<title>captcha') ||
+      prefix.contains('<title>人机验证') ||
+      prefix.contains('<title>安全验证') ||
+      prefix.contains('搜索验证') ||
+      prefix.contains('输入验证码');
+}
+
+/// 错误页和分集页不一定符合搜索协议。只跑规则的验证检测，按需解析 DOM。
+bool detectAnimeRuleCaptcha(AnimeKazumiRule rule, String body) =>
+    _detectCaptcha(rule.antiCrawlerConfig, AnimeXPath(), null, body, []);
+
+// 转义和字符类是单个原子，不能把其中的括号或星号当成分组和量词。
+final _captchaTokens = RegExp(
+  r'\\.|\[(?:\\.|[^\]\\])*\]|\(\?:|\(\?|\{(\d+)(?:,(\d*))?\}|.',
+  dotAll: true,
+);
+final _literalBranch = RegExp(r'^[\w\u4e00-\u9fff-]+$');
+final _literalGroup = RegExp(r'^\((?:\?:)?[\w\u4e00-\u9fff|-]+\)$');
+
+// 重复分支只接收没有前缀歧义的字面量，例如 verify|valid，拒绝 a|aa。
+bool _disjointBranches(String group) {
+  final options = group.split('|')..sort();
+  for (final (index, option) in options.indexed) {
+    if (!_literalBranch.hasMatch(option) ||
+        index > 0 && option.startsWith(options[index - 1])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// 两个大范围量词之间须有前一个重复项不能吞掉的分隔符。
+bool _separatedRepeats(String atom, String separator) {
+  if (separator.isEmpty || separator != RegExp.escape(separator)) return false;
+  if (_literalBranch.hasMatch(atom) || _literalGroup.hasMatch(atom)) {
+    return !atom.contains(separator[0]);
+  }
+  return const [r'\s', r'\d', r'\w'].contains(atom) &&
+      !RegExp(atom).hasMatch(separator[0]);
+}
+
+bool _safeCaptchaPattern(String pattern) {
+  if (pattern.length > AnimeXPath.maxExprLength) return false;
+  final groups = <({int start, int body, int repeats, int branches})>[];
+  var repeats = 0, branches = 0, paths = 1, wide = 0;
+  var lastWideEnd = -1, atomStart = 0;
+  var lastWideAtom = '';
+  var repeatable = true;
+  for (final match in _captchaTokens.allMatches(pattern)) {
+    final token = match[0]!;
+    if (token == '(?' ||
+        token.startsWith(r'\k') ||
+        token.startsWith(r'\') &&
+            token.length == 2 &&
+            int.tryParse(token[1]) != null) {
+      return false;
+    }
+    if (token == '(' || token == '(?:') {
+      groups.add((
+        start: match.start,
+        body: match.end,
+        repeats: repeats,
+        branches: branches,
+      ));
+    } else if (token == ')') {
+      if (groups.isEmpty) return false;
+      final group = groups.removeLast();
+      // 组内已有量词，或分支可在同一位置匹配时，不允许再对整组重复。
+      repeatable =
+          group.repeats == repeats &&
+          (group.branches == branches ||
+              _disjointBranches(pattern.substring(group.body, match.start)));
+      atomStart = group.start;
+      continue;
+    } else if (token == '|') {
+      branches++;
+      paths *= 2;
+    } else if (token == '+' ||
+        token == '*' ||
+        token == '?' ||
+        match[1] != null) {
+      if (!repeatable) return false;
+      repeats++;
+      final min = int.tryParse(match[1] ?? '0');
+      final max = switch (token) {
+        '+' || '*' => null,
+        '?' => 1,
+        _ when match[2] == '' => null,
+        _ => int.tryParse(match[2] ?? match[1]!) ?? -1,
+      };
+      if (min == null || min > 512 || max != null && (max < min || max > 512)) {
+        return false;
+      }
+      if (max == null || max - min > 8) {
+        if (++wide > 2 || atomStart <= lastWideEnd) return false;
+        if (wide == 2 &&
+            !_separatedRepeats(
+              lastWideAtom,
+              pattern.substring(lastWideEnd, atomStart),
+            )) {
+          return false;
+        }
+        lastWideAtom = pattern.substring(atomStart, match.start);
+        lastWideEnd = match.end;
+      } else {
+        paths *= max - min + 1;
+      }
+    }
+    if (paths > 32) return false;
+    atomStart = match.start;
+    repeatable = true;
+  }
+  return groups.isEmpty;
+}
+
 bool _detectCaptcha(
   AnimeAntiCrawlerConfig config,
   AnimeXPath xpath,
-  Node document,
+  Node? document,
   String body,
   List<AnimeRuleTrace> trace,
 ) {
   if (!config.enabled) return false;
-  var pattern = config.captchaDetectValue;
+  final pattern = config.captchaDetectValue;
   if (config.captchaDetectType == 1) {
-    if (pattern.isEmpty) {
-      pattern = config.captchaImage.isNotEmpty
-          ? config.captchaImage
-          : config.captchaButton;
-    }
-    return pattern.isNotEmpty && xpath.queryNodes(document, pattern).isNotEmpty;
+    final paths = pattern.isNotEmpty
+        ? [pattern]
+        : [config.captchaImage, config.captchaInput, config.captchaButton];
+    late final root = document ?? parseAnimeHtml(body);
+    return paths.any(
+      (path) => path.isNotEmpty && xpath.queryNodes(root, path).isNotEmpty,
+    );
   }
   if (pattern.isEmpty) return false;
   if (config.captchaDetectType == 2) {
     if (pattern.length > AnimeXPath.maxExprLength) {
       throw const FormatException('验证文本过长');
     }
-    return body.contains(pattern);
+    return body.toLowerCase().contains(pattern.toLowerCase());
   }
   // [人工决策-2026-12-24 17:20:00] 允许分组和量词检测验证页，仅提示用户手动完成。
-  // 限制表达式及扫描窗口，拦截重复分组和反向引用。线上响应另有解析 isolate 限时。
-  if (pattern.length <= AnimeXPath.maxExprLength &&
-      !RegExp(r'\)[+*{]|\\(?:\d|k<)').hasMatch(pattern)) {
+  // 限制表达式及扫描窗口，线上响应另有解析 isolate 限时。
+  if (_safeCaptchaPattern(pattern)) {
     try {
       const limit = 128 * 1024;
       return RegExp(pattern)
@@ -901,7 +1032,24 @@ AnimeRuleSearchResult parseSearchResponse(
     items.add(AnimeRuleSearchItem(name, source));
   }
 
-  if (rule.searchMode == 'api') {
+  final api = rule.searchMode == 'api';
+  final xpath = AnimeXPath();
+  final document = !api || body.trimLeft().startsWith('<')
+      ? parseAnimeHtml(body)
+      : null;
+  if (document != null &&
+      (animeIsCaptchaPage(body) ||
+          _detectCaptcha(
+            rule.antiCrawlerConfig,
+            xpath,
+            document,
+            body,
+            trace,
+          ))) {
+    trace.add(const AnimeRuleTrace('captcha', 1, '需要手动验证'));
+    return AnimeRuleSearchResult(const [], trace, captchaDetected: true);
+  }
+  if (api) {
     final config = rule.searchApiConfig;
     config._validate();
     final paths = _Paths();
@@ -914,13 +1062,7 @@ AnimeRuleSearchResult parseSearchResponse(
       );
     }
   } else {
-    final xpath = AnimeXPath();
-    final document = parseAnimeHtml(body);
-    if (_detectCaptcha(rule.antiCrawlerConfig, xpath, document, body, trace)) {
-      trace.add(const AnimeRuleTrace('captcha', 1, '需要手动验证'));
-      return AnimeRuleSearchResult(const [], trace, captchaDetected: true);
-    }
-    final rows = xpath.queryNodes(document, rule.searchList);
+    final rows = xpath.queryNodes(document!, rule.searchList);
     trace.add(AnimeRuleTrace('searchList', rows.length, '匹配条目'));
     for (final row in rows) {
       add(
@@ -998,20 +1140,22 @@ final _movie = RegExp('剧场|劇場|电影|電影|movie', caseSensitive: false)
 
 AnimeRuleEpisode _episode(String title, String url, int index) {
   if (title.length > 4096) throw const FormatException('分集标题过长');
-  final compact = title.replaceAll(_space, '');
-  final name = compact.isEmpty ? '第${index + 1}集' : compact;
-  final halfWidth = name.replaceAllMapped(
+  final normalized = title.trim().replaceAll(_space, ' ');
+  final name = normalized.isEmpty ? '第${index + 1}集' : normalized;
+  // 分类型、认编号时仍兼容“第 2 集”“SP 01”，展示保留词间空格。
+  final compact = normalized.replaceAll(' ', '');
+  final halfWidth = compact.replaceAllMapped(
     RegExp('[０-９]'),
     (m) => String.fromCharCode(m[0]!.codeUnitAt(0) - 0xfee0),
   );
   // 空标题仅补展示文案，不能按列表下标猜出可同步的分集编号。
   final digits = compact.isEmpty ? null : _number.firstMatch(halfWidth)?[1];
   final number = digits == null ? null : double.tryParse(digits);
-  final kind = switch (name) {
-    _ when _preview.hasMatch(name) => AnimeEpisodeKind.trailer,
-    _ when _movie.hasMatch(name) => AnimeEpisodeKind.movie,
-    _ when _ova.hasMatch(name) => AnimeEpisodeKind.ova,
-    _ when _special.hasMatch(name) => AnimeEpisodeKind.special,
+  final kind = switch (compact) {
+    _ when _preview.hasMatch(compact) => AnimeEpisodeKind.trailer,
+    _ when _movie.hasMatch(compact) => AnimeEpisodeKind.movie,
+    _ when _ova.hasMatch(compact) => AnimeEpisodeKind.ova,
+    _ when _special.hasMatch(compact) => AnimeEpisodeKind.special,
     _ when number != null => AnimeEpisodeKind.regular,
     _ => AnimeEpisodeKind.unknown,
   };
@@ -1036,13 +1180,43 @@ Iterable<String> _split(String input, String separator) sync* {
 typedef _Entry = ({String title, String raw, int index});
 typedef _Road = ({String name, Iterable<_Entry> entries});
 
+String _htmlRoadName(AnimeXPath xpath, Node road) {
+  if (road is! Element || road.localName == 'a') return '';
+  for (final attr in const [
+    'data-road-name',
+    'data-name',
+    'data-title',
+    'data-label',
+    'title',
+    'aria-label',
+    'name',
+    'data-road',
+  ]) {
+    final label = road.attributes[attr]?.trim();
+    if (label != null && label.isNotEmpty) return label;
+  }
+  // 只取容器直属标题或文本，避免把整组分集名拼成线路名。
+  const headings = {'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'legend'};
+  const labels = {'title', 'road-name', 'road-title', 'line-name'};
+  for (final node in road.nodes) {
+    if (node is Text ||
+        node is Element &&
+            (headings.contains(node.localName) ||
+                node.localName != 'a' && node.classes.any(labels.contains))) {
+      final label = xpath.queryText(node, '.').trim();
+      if (label.isNotEmpty) return label;
+    }
+  }
+  return '';
+}
+
 Iterable<_Road> _htmlRoads(AnimeKazumiRule rule, String body) sync* {
   final xpath = AnimeXPath.chapters();
   final roads = xpath.queryNodes(parseAnimeHtml(body), rule.chapterRoads);
   for (final road in roads) {
     final anchors = xpath.queryNodes(road, rule.chapterResult);
     yield (
-      name: '',
+      name: _htmlRoadName(xpath, road),
       entries: anchors.indexed.map(
         (pair) => (
           index: pair.$1,

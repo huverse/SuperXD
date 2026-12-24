@@ -97,10 +97,10 @@ void animeServiceTests() {
       );
     }
 
-    test('T19 工作区把纯封面布局按网格写出，重开仍是纯封面，仅看已下载随会话结束', () async {
+    test('T19 纯封面布局按网格写出，重开保留纯封面与推荐密度，仅看已下载随会话结束', () async {
       expect(await service.load(), isTrue);
       expect(await service.setFollowLayout(AnimeFollowLayout.cover), isTrue);
-      service.setDiscoverDensity(AnimePosterDensity.comfortable);
+      expect(await service.setDiscoverDensity(AnimePosterDensity.comfortable), isTrue);
       expect(service.discoverDensity, AnimePosterDensity.comfortable);
       service.setOnlyDownloaded(true);
       expect(service.onlyDownloaded, isTrue);
@@ -122,6 +122,7 @@ void animeServiceTests() {
       service = await open();
       expect(await service.load(), isTrue);
       expect(service.settings.followLayout, AnimeFollowLayout.cover);
+      expect(service.discoverDensity, AnimePosterDensity.comfortable);
       expect(service.onlyDownloaded, isFalse);
     });
 
@@ -454,7 +455,17 @@ void animeComponentTests() {
         ),
       ),
     );
-    expect(tester.getSize(find.byType(AnimeStaleBar)).height, 48);
+    final notice = find.byType(AnimeNoticeBar);
+    final bar = tester.getRect(notice);
+    expect(bar.height, 48);
+    final background = find
+        .descendant(
+          of: notice,
+          matching: find.byWidgetPredicate((widget) => widget is DecoratedBox && widget.decoration is BoxDecoration),
+        )
+        .first;
+    expect(tester.getRect(background), Rect.fromLTRB(bar.left + 16, bar.top, bar.right - 16, bar.bottom));
+    expect((tester.widget<DecoratedBox>(background).decoration as BoxDecoration).borderRadius, isNotNull);
     expect(find.textContaining('10:24'), findsOneWidget);
     expect(find.textContaining('刷新失败'), findsOneWidget);
     await tester.tap(find.text('重试'));

@@ -8,6 +8,7 @@ import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_airing_card.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
@@ -308,8 +309,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.getCenter(indicator).dx, tester.getCenter(_day(2)).dx);
     expect(find.text('这天没有放送'), findsOneWidget);
-    await _tap(tester, find.text('回到今天'));
+    expect(tester.widget<CampusActivityEmpty>(find.byType(CampusActivityEmpty)).action, isNull);
+    await _tap(tester, _day(1));
     expect(tester.getCenter(indicator).dx, tester.getCenter(_day(1)).dx);
+    expect(find.text('星轨'), findsOneWidget);
   });
 
   testWidgets('各天保留独立滚动位置，回顶只影响当前日期且不刷新', (tester) async {
@@ -376,7 +379,11 @@ void main() {
       expect(find.descendant(of: day, matching: find.text('$count')), findsOneWidget);
       await _tap(tester, day);
       expect(find.byType(AnimeAiringCard), findsNWidgets(count));
-      if (count == 0) expect(find.text('没有符合条件的番'), findsOneWidget);
+      if (count == 0) {
+        expect(find.text('没有符合条件的番'), findsOneWidget);
+        expect(tester.widget<CampusActivityEmpty>(find.byType(CampusActivityEmpty)).action, isA<TextButton>());
+        expect(find.text('清除筛选'), findsOneWidget);
+      }
     }
     await _tap(tester, find.byTooltip('排序与筛选，已选 2 项'));
     await _tap(tester, find.text('只看在追的番'));
@@ -421,6 +428,9 @@ void main() {
     final cards = tester.widgetList<AnimeAiringCard>(find.byType(AnimeAiringCard));
     expect(cards.map((card) => card.subject.title), ['晨光', '夜航', '花开']);
     expect(tester.getSize(find.byType(AnimePosterImage).first), const Size(72, 108));
+    final surface = find.descendant(of: find.byType(AnimeAiringCard).first, matching: find.byType(CampusSurface));
+    expect(tester.widget<CampusSurface>(surface).radius, 24);
+    expect(tester.getSize(surface).height, 132);
     await _tap(tester, find.byKey(ValueKey(('play', _flower.subjectId))));
     expect(workspace.launch?.episodeId, 'ep:12');
     expect(workspace.launch?.roadKey, 'road:3');
@@ -464,7 +474,10 @@ void main() {
     expect(workspace.manualCalendar, isTrue);
     expect(find.bySemanticsLabel('正在加载放送表'), findsOneWidget);
     expect(find.descendant(of: find.byType(AnimeWeekStrip), matching: find.text('…')), findsNWidgets(7));
-    expect(tester.getTopLeft(find.byType(CampusSkeletonBox).first).dx, (900 - AnimeWidth.list) / 2 + 16);
+    final covers = find.byWidgetPredicate((widget) => widget is CampusSkeletonBox && widget.width == 72);
+    expect(tester.getSize(covers.first), const Size(72, 108));
+    expect(tester.getTopLeft(covers.first).dx, (900 - AnimeWidth.list) / 2 + 16 + 12);
+    expect(tester.getTopLeft(covers.at(1)).dy - tester.getTopLeft(covers.first).dy, 132 + 12);
     await tester.tap(find.byTooltip('选择季度'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
