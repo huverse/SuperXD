@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 import 'package:superxd/domain/anime_kazumi_rule.dart';
+import 'package:superxd/domain/anime_media_resolve.dart';
 import 'package:superxd/domain/anime_rule_origins.dart';
 import 'package:superxd/gateway/anime/anime_extension_service.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
@@ -25,20 +26,83 @@ final class AnimeExtensionSearch {
     http.Client Function()? createClient,
   }) : _window = window,
        _createClient = createClient,
-       _guard = onBeforeRequest,
-       _scripts = AnimeScriptArbiter(
-         client: createClient?.call(),
-         onBeforeRequest: onBeforeRequest,
-         window: window,
-       );
+       _guard = onBeforeRequest {
+    _changes = _service.changes.listen((id) {
+      _challenges.removeWhere((key) => key == id);
+      _redirects.removeWhere((key) => key == id);
+    });
+    _scripts = AnimeScriptArbiter(
+      sourceHeaders: cookieJar.headersFor,
+      onChallenge: _rememberChallenge,
+      client: createClient?.call(),
+      onBeforeRequest: onBeforeRequest,
+      window: window,
+    );
+  }
 
   final AnimeExtensionService _service;
   final AnimeRequestWindow _window;
   final AnimeBeforeRequest _guard;
   final http.Client Function()? _createClient;
-  final AnimeScriptArbiter _scripts;
+  late final AnimeScriptArbiter _scripts;
+  late final StreamSubscription<String> _changes;
+  AnimeSourceCookieJar get cookieJar => _service.cookieJar;
+  final _challenges = AnimeTtlCache<String, Uri>(
+    capacity: 256,
+    ttl: const Duration(minutes: 15),
+    maxWeight: 512 << 10,
+  );
+  final _redirects = AnimeTtlCache<String, String>(
+    capacity: 256,
+    ttl: const Duration(hours: 1),
+    maxWeight: 128 << 10,
+  );
   final _pending = <Completer<void>, Completer<void>>{};
   bool _closed = false;
+
+  void _rememberChallenge(String id, Uri url) {
+    if (!_closed && animePublicHttp(url)) {
+      _challenges.put(id, url, weight: url.toString().length);
+    }
+  }
+
+  /// [人工决策-2026-12-24 17:20:00] 必须由用户点击，且只访问最近实际返回验证页的地址。
+  /// 地址、Cookie 和 UA 都不进脚本、UI 状态、数据库或日志。
+  Future<bool> verifySource(
+    String id,
+    AnimeMediaResolvePort bridge, {
+    required Future<void> cancel,
+  }) => _withSource(id, cancel, (installed, stop) async {
+    final url = _challenges.get(id);
+    if (url == null || !bridge.isSupported) throw _denied;
+    await checkAnimeAccess(_guard, stop.future, const Duration(seconds: 10));
+    if (stop.isCompleted) throw _cancelled;
+    final session = newAnimeResolveSessionId();
+    final AnimeSourceVerification? result;
+    try {
+      result = await Future.any([
+        bridge.verifySource(url, sessionId: session),
+        stop.future.then<AnimeSourceVerification?>((_) => throw _cancelled),
+      ]).timeout(const Duration(minutes: 5));
+    } on TimeoutException {
+      await bridge.cancel(session);
+      throw const AnimeGatewayException(AnimeGatewayError.timeout);
+    } on AnimeGatewayException {
+      await bridge.cancel(session);
+      rethrow;
+    }
+    if (stop.isCompleted) throw _cancelled;
+    if (result == null) return false;
+    if (!cookieJar.save(
+      id,
+      url,
+      cookie: result.cookie,
+      userAgent: result.userAgent,
+    )) {
+      throw _invalid;
+    }
+    return true;
+  });
 
   AnimeSourceSearch<AnimeRuleSearchResult> source(String id) =>
       (query, cancel) => _search(id, query, cancel);
@@ -50,20 +114,33 @@ final class AnimeExtensionSearch {
   ) async {
     if (_closed) throw _cancelled;
     if (query.length > 16384 || query.trim().isEmpty) throw _badInput;
-    return _withSource(id, cancel, (installed, stop) async {
-      final package = installed.package;
-      if (package != null &&
-          !package.manifest.capabilities.contains('search')) {
-        throw _denied;
-      }
-      return package?.script != null
-          ? _scriptResult(
-              await _scripts.execute(package!, 'search', {
-                'keyword': query,
-              }, cancel: stop.future),
-            )
-          : await _searchRule(installed.rule!, package?.manifest, query, stop);
-    });
+    try {
+      return await _withSource(id, cancel, (installed, stop) async {
+        final package = installed.package;
+        if (package != null &&
+            !package.manifest.capabilities.contains('search')) {
+          throw _denied;
+        }
+        return package?.script != null
+            ? _scriptResult(
+                await _scripts.execute(package!, 'search', {
+                  'keyword': query,
+                }, cancel: stop.future),
+              )
+            : await _searchRule(
+                installed.rule!,
+                package?.manifest,
+                query,
+                stop,
+                id: id,
+              );
+      });
+    } on AnimeGatewayException catch (error) {
+      if (!error.requiresVerification) rethrow;
+      return const AnimeRuleSearchResult([], [
+        AnimeRuleTrace('captcha', 1, '需要手动验证'),
+      ], captchaDetected: true);
+    }
   }
 
   Future<AnimeRuleChaptersResult> chapters(
@@ -84,7 +161,13 @@ final class AnimeExtensionSearch {
         }, cancel: stop.future),
       );
     }
-    return _chapterRule(installed.rule!, package?.manifest, sourceRef, stop);
+    return _chapterRule(
+      installed.rule!,
+      package?.manifest,
+      sourceRef,
+      stop,
+      id: id,
+    );
   });
 
   /// 解析入口的输出仍是非可信数据，取流前须复核媒体地址与当前清单授权。
@@ -98,7 +181,7 @@ final class AnimeExtensionSearch {
     return _scripts.execute(package, 'resolve', input, cancel: stop.future);
   });
 
-  /// 用户逐次确认的草稿共用无签名规则的请求边界，不安装、启用或借用已装扩展。
+  /// 草稿共用无签名规则的请求边界，不安装、启用或借用已装扩展的验证会话。
   Future<AnimeRuleSearchResult> testSearch(
     AnimeKazumiRule rule,
     String keyword,
@@ -187,9 +270,17 @@ final class AnimeExtensionSearch {
         AnimeScriptError.budgetExceeded => AnimeGatewayError.timeout,
         AnimeScriptError.cancelled => AnimeGatewayError.cancelled,
         AnimeScriptError.network => AnimeGatewayError.network,
+        AnimeScriptError.needVerify => AnimeGatewayError.http,
         _ => AnimeGatewayError.invalidResponse,
       };
-      Error.throwWithStackTrace(AnimeGatewayException(code, retryAfter: error.retryAfter), stack);
+      Error.throwWithStackTrace(
+        AnimeGatewayException(
+          code,
+          retryAfter: error.retryAfter,
+          requiresVerification: error.code == AnimeScriptError.needVerify,
+        ),
+        stack,
+      );
     } on AnimeGatewayException {
       rethrow;
     } catch (_, stack) {
@@ -209,26 +300,43 @@ final class AnimeExtensionSearch {
     AnimeKazumiRule rule,
     AnimePluginManifest? manifest,
     String query,
-    Completer<void> stop,
-  ) async {
+    Completer<void> stop, {
+    String? id,
+  }) async {
     final request = buildSearchRequest(rule, query);
     // 只允许静态声明的搜索来源，禁止在协议、主机或端口中插入搜索词。
     if (animeRuleSearchOrigin(rule) != request.url.origin) throw _denied;
-    final text = await _send(request, manifest, stop, 'anime/search');
-    return runAnimeParser(
-      (rule, text, request.url),
+    final (text, effective) = await _send(
+      rule,
+      request,
+      manifest,
+      stop,
+      'anime/search',
+      id,
+    );
+    final result = await runAnimeParser(
+      (rule, text, effective),
       _parse,
       cancel: stop,
       timeout: const Duration(seconds: 2),
     );
+    if (id != null && !stop.isCompleted) {
+      if (result.captchaDetected) {
+        _rememberChallenge(id, effective);
+      } else if (manifest == null && effective.origin != request.url.origin) {
+        _redirects.put(id, effective.origin, weight: effective.origin.length);
+      }
+    }
+    return result;
   }
 
   Future<AnimeRuleChaptersResult> _chapterRule(
     AnimeKazumiRule rule,
     AnimePluginManifest? manifest,
     String sourceRef,
-    Completer<void> stop,
-  ) async {
+    Completer<void> stop, {
+    String? id,
+  }) async {
     final request = buildChaptersRequest(rule, sourceRef);
     final target = request.url.origin;
     if (rule.chapterMode == 'api') {
@@ -236,41 +344,55 @@ final class AnimeExtensionSearch {
         throw _denied;
       }
     } else if (manifest == null) {
-      // 搜索结果本身没有跨域授权。只接受规则声明的静态来源。
-      if (!animeRuleOrigins(rule).contains(target)) throw _denied;
+      // 只接受静态来源与本次已启用规则实际跳转到的站点，不信任任意结果链接。
+      if (!animeRuleOrigins(rule).contains(target) &&
+          (id == null || _redirects.get(id) != target)) {
+        throw _denied;
+      }
     }
-    final text = await _send(request, manifest, stop, 'anime/chapters');
-    return runAnimeParser(
-      (rule, text, request.url, sourceRef),
-      _parseChapters,
-      cancel: stop,
-      timeout: const Duration(seconds: 2),
+    final (text, effective) = await _send(
+      rule,
+      request,
+      manifest,
+      stop,
+      'anime/chapters',
+      id,
     );
+    try {
+      return await runAnimeParser(
+        (rule, text, effective, sourceRef),
+        _parseChapters,
+        cancel: stop,
+        timeout: const Duration(seconds: 2),
+      );
+    } on AnimeScriptException catch (error) {
+      if (id != null &&
+          error.code == AnimeScriptError.needVerify &&
+          !stop.isCompleted) {
+        _rememberChallenge(id, effective);
+      }
+      rethrow;
+    }
   }
 
-  Future<String> _send(
+  Future<(String, Uri)> _send(
+    AnimeKazumiRule rule,
     AnimeRuleRequest request,
     AnimePluginManifest? manifest,
     Completer<void> stop,
     String action,
+    String? id,
   ) async {
     final url = request.url;
-    if (!animePublicHttps(url)) throw _denied;
+    if (!animePublicHttp(url)) throw _denied;
     final headers = <String, String>{};
     for (final entry in request.headers.entries) {
       final key = entry.key.toLowerCase();
       final value = entry.value;
       if (headers.containsKey(key) ||
-          value.length > 1024 ||
-          value.codeUnits.any((unit) => unit < 32 || unit > 126) ||
-          manifest == null &&
-              !const {
-                'accept',
-                'accept-language',
-                'content-type',
-                'user-agent',
-                'x-requested-with',
-              }.contains(key)) {
+          !animePluginHeaderAllowed(key, value) ||
+          value.length > (key == 'cookie' ? 8192 : 2048) ||
+          value.codeUnits.any((unit) => unit < 32 || unit > 126)) {
         throw _denied;
       }
       headers[key] = value;
@@ -285,48 +407,100 @@ final class AnimeExtensionSearch {
           ? 'application/json; charset=utf-8'
           : 'application/x-www-form-urlencoded; charset=utf-8';
     }
-    if (manifest != null && !manifest.allows(url, request.method, headers)) {
-      throw _denied;
-    }
-    await checkAnimeAccess(_guard, stop.future, const Duration(seconds: 10));
-    if (stop.isCompleted) throw _cancelled;
-    _window.reserve(manifest, url);
-
-    // 每次操作单独持有可取消的请求内核，关闭时不影响其他源。
+    // 逐跳只将规则声明的头交给清单核对。宿主附加的浏览器头和站点会话不交回脚本。
+    final defaults = animeBrowserHeaders(rule, url);
     final gateway = AnimeGatewayHttp(
       'AnimeSearch',
       client: _createClient?.call(),
+      onBeforeRequest: _guard,
     );
-    unawaited(stop.future.then((_) => gateway.cancelPending()));
+    var effective = url;
+    String? restricted;
     final String text;
     try {
       text = await gateway.send(
         request.method,
         url,
         action: action,
-        headers: headers,
+        cancel: stop.future,
+        allowHttp: manifest == null,
+        beforeSend: (target, method) {
+          if (stop.isCompleted) throw _cancelled;
+          final fields = {
+            if (target.origin == url.origin)
+              for (final entry in headers.entries)
+                if (entry.key != 'content-type' || method == request.method)
+                  entry.key: entry.value,
+          };
+          if (manifest != null && !manifest.allows(target, method, fields)) {
+            throw _denied;
+          }
+          _window.reserve(manifest, target);
+          return {
+            ...defaults,
+            if (target.origin != url.origin) 'referer': '${url.origin}/',
+            ...fields,
+            if (id != null) ...cookieJar.headersFor(id, target, action: action),
+          };
+        },
+        onResponseUri: (target) => effective = target,
+        onRestrictedBody: (body) => restricted = body,
         bodyBytes: body == null ? null : utf8.encode(body),
       );
     } on AnimeGatewayException catch (error, stack) {
+      // 站点可能在 503 正文里仅放规则自定义的验证标记。用同一隔离解析器检测，
+      // 不把失败正文作为正常检索结果，不将验证页原文带入异常。
+      if (restricted case final body?
+          when id != null &&
+              rule.antiCrawlerConfig.enabled &&
+              rule.searchMode == 'xpath') {
+        final challenge = await runAnimeParser(
+          (rule, body, effective),
+          _ruleChallenge,
+          cancel: stop,
+          timeout: const Duration(seconds: 2),
+        );
+        if (challenge && !stop.isCompleted) {
+          _rememberChallenge(id, effective);
+          throw AnimeGatewayException(
+            error.code,
+            statusCode: error.statusCode,
+            requiresVerification: true,
+          );
+        }
+      }
+      if (error.requiresVerification && id != null && !stop.isCompleted) {
+        _rememberChallenge(id, effective);
+      }
       if (error.statusCode == 429) {
-        final wait = _window.coolDown(url, error.retryAfter ?? const Duration(seconds: 30));
-        Error.throwWithStackTrace(AnimeGatewayException(error.code, statusCode: 429, retryAfter: wait), stack);
+        final wait = _window.coolDown(
+          effective,
+          error.retryAfter ?? const Duration(seconds: 30),
+        );
+        Error.throwWithStackTrace(
+          AnimeGatewayException(error.code, statusCode: 429, retryAfter: wait),
+          stack,
+        );
       }
       rethrow;
     } finally {
       gateway.close();
     }
     if (stop.isCompleted) throw _cancelled;
-    return text;
+    return (text, effective);
   }
 
   Future<void> close() async {
     _closed = true;
+    _challenges.clear();
+    _redirects.clear();
+    cookieJar.clear();
     for (final stop in _pending.keys) {
       if (!stop.isCompleted) stop.complete();
     }
     await Future.wait([
       _scripts.close(),
+      _changes.cancel(),
       for (final task in _pending.values) task.future,
     ]);
   }
@@ -335,9 +509,29 @@ final class AnimeExtensionSearch {
 AnimeRuleSearchResult _parse((AnimeKazumiRule, String, Uri) input) =>
     parseSearchResponse(input.$1, input.$2, input.$3);
 
+bool _ruleChallenge((AnimeKazumiRule, String, Uri) input) {
+  try {
+    return _parse(input).captchaDetected;
+  } on FormatException {
+    // 检索字段不适用于错误页，沿用原来的 HTTP 分类。
+    return false;
+  }
+}
+
 AnimeRuleChaptersResult _parseChapters(
   (AnimeKazumiRule, String, Uri, String) input,
-) => parseChaptersResponse(input.$1, input.$2, input.$3, sourceRef: input.$4);
+) {
+  final (rule, body, url, sourceRef) = input;
+  final result = parseChaptersResponse(rule, body, url, sourceRef: sourceRef);
+  if (result.roads.isEmpty &&
+      rule.antiCrawlerConfig.enabled &&
+      rule.searchMode == 'xpath' &&
+      rule.chapterMode == 'xpath' &&
+      _ruleChallenge((rule, body, url))) {
+    throw const AnimeScriptException(AnimeScriptError.needVerify);
+  }
+  return result;
+}
 
 final _unsafe = RegExp(r'[\x00-\x1f\x7f]');
 bool _validField(String value, int limit) =>
@@ -347,7 +541,9 @@ bool _validField(String value, int limit) =>
 
 /// sourceRef 是扩展内部标识，后续仍须通过同一扩展解析，不授予联网权限。
 AnimeRuleSearchResult _scriptResult(Object? value) {
-  if (value is! List<Object?> || value.length > 2000) throw _invalid;
+  if (value is! List<Object?> || value.length > animeRuleResultLimit) {
+    throw _invalid;
+  }
   final items = <AnimeRuleSearchItem>[];
   for (final item in value) {
     if (item case {'name': String name, 'sourceRef': String ref}) {
@@ -362,14 +558,17 @@ AnimeRuleSearchResult _scriptResult(Object? value) {
   ]);
 }
 
+/// [人工决策-2026-12-24 17:20:00] 每条线路独立计算分集上限。
 /// 脚本返回的 url 也可能是只能交回 resolve 的内部标识，不在此步发起请求。
 AnimeRuleChaptersResult _scriptRoads(Object? value) {
-  if (value is! List<Object?> || value.length > 2000) throw _invalid;
+  if (value is! List<Object?> || value.length > animeRuleResultLimit) {
+    throw _invalid;
+  }
   final roads = <AnimeRuleRoad>[];
   var count = 0;
   for (final road in value) {
     if (road case {'name': String name, 'episodes': List<Object?> items}) {
-      if (!_validField(name, 512) || items.length > 2000 - count) {
+      if (!_validField(name, 512) || items.length > animeRuleResultLimit) {
         throw _invalid;
       }
       if (items.isEmpty) continue;

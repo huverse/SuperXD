@@ -156,8 +156,8 @@ void main() {
     await service.close();
   });
 
-  for (final scenario in ['提交实际剧集身份', '剪辑变化拒绝连接', '退后台再回前台拒绝旧确认']) {
-    testWidgets('播放器只预填邀请，取消不入房，确认时$scenario', (tester) async {
+  for (final scenario in ['提交实际剧集身份', '剪辑变化拒绝连接', '退后台再回前台按当前身份加入']) {
+    testWidgets('播放器只预填邀请，点一次加入时$scenario', (tester) async {
       final flow = FlowFixture();
       final events = StreamController<AnimeRoomEvent>.broadcast();
       addTearDown(events.close);
@@ -215,15 +215,10 @@ void main() {
         await tester.pumpAndSettle();
       }
 
-      await join();
-      await tester.tap(find.text('取消'));
-      await tester.pumpAndSettle();
-      expect(joined, isEmpty);
-      await join();
       if (scenario == '剪辑变化拒绝连接') {
         flow.engine.correctDuration(const Duration(minutes: 30));
         await tester.pump();
-      } else if (scenario == '退后台再回前台拒绝旧确认') {
+      } else if (scenario == '退后台再回前台按当前身份加入') {
         for (final state in [
           AppLifecycleState.inactive,
           AppLifecycleState.hidden,
@@ -236,9 +231,9 @@ void main() {
           await tester.pump();
         }
       }
-      await tester.tap(find.text('确认加入'));
-      await tester.pumpAndSettle();
-      if (scenario != '提交实际剧集身份') {
+      await join();
+      expect(find.text('确认加入'), findsNothing);
+      if (scenario == '剪辑变化拒绝连接') {
         expect(joined, isEmpty);
       } else {
         expect(joined.single, (

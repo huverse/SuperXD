@@ -47,6 +47,8 @@ AnimeMediaCandidate _video(AnimeEpisode episode) => AnimeMediaCandidate(
   discoveredBy: 'dom',
   userAgent: 'test/1',
   referer: _page,
+  origin: Uri.parse(_page.origin),
+  cookie: 'demo=one',
 );
 
 final class _Observer implements AnimeMediaResolvePort {
@@ -144,6 +146,10 @@ void registerMediaTests() {
       expect(sent.single.url, _stream);
       expect(sent.single.headers['user-agent'], 'test/1');
       expect(sent.single.headers['referer'], _page.toString());
+      expect(sent.single.headers['origin'], _page.origin);
+      expect(sent.single.headers['cookie'], 'demo=one');
+      expect(media.remoteUrl, _stream);
+      expect(media.externalHeaders, {'user-agent': 'test/1', 'referer': _page.toString()});
       await media.release();
       expect((await read(media.url)).statusCode, 404);
       expect(sent, hasLength(1));
@@ -184,6 +190,8 @@ void registerMediaTests() {
       );
       final media = await pending;
       expect(media.playlist, isTrue);
+      expect(media.remoteUrl, isNull);
+      expect(media.externalHeaders, isEmpty);
       final playlist = await read(media.url);
       expect(playlist.statusCode, 200);
       expect(sent, isEmpty);
@@ -207,12 +215,24 @@ void registerMediaTests() {
       expect(sent, isEmpty);
     });
 
-    test('快照授权名单，后续添加候选域名不能给既有线路扩权', () async {
-      final hosts = {_page.host};
-      final resolve = adapter.direct(_video, hosts);
-      hosts.add(_stream.host);
-      await expectLater(resolve(_episode, Completer<void>().future), throwsFormatException);
-      expect(sent, isEmpty);
+    test('跨站 CDN 可以播放，但内网地址即使写在名单里也不能创建租约', () async {
+      final media = await adapter.direct(_video, {_page.host})(_episode, Completer<void>().future);
+      expect((await read(media.url)).body, 'video');
+      expect(sent.single.url, _stream);
+      await media.release();
+      for (final host in ['localhost', '127.0.0.1', '192.168.1.1']) {
+        final resolve = adapter.direct(
+          (_) => AnimeMediaCandidate(
+            url: Uri.http(host, '/video.mp4'),
+            format: AnimeMediaFormat.mp4,
+            httpMethod: 'GET',
+            discoveredBy: 'dom',
+          ),
+          {host},
+        );
+        await expectLater(resolve(_episode, Completer<void>().future), throwsFormatException);
+      }
+      expect(sent, hasLength(1));
     });
 
     test('网关交付了非回环地址时立即撤销真实租约', () async {

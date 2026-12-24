@@ -127,6 +127,7 @@ final class AnimeDanDanClient {
     return _http.send(
       'GET',
       uri,
+      followRedirects: false,
       action: action,
       headers: _signer.headers(uri.toString(), timestamp: timestamp),
       timeout: const Duration(seconds: 15),

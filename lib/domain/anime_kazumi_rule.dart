@@ -7,6 +7,19 @@ import 'package:superxd/domain/anime_xpath.dart';
 
 typedef _Json = Map<String, Object?>;
 
+/// [人工决策-2026-12-24 17:20:00] 在线目录和本地批量导入共用容量。
+const animeKazumiRuleLimit = 500;
+const animeRuleResultLimit = AnimeXPath.maxResults;
+
+typedef AnimeKazumiOffer = ({
+  String name,
+  String version,
+  String author,
+  bool useNativePlayer,
+  bool antiCrawlerEnabled,
+  DateTime? lastUpdate,
+});
+
 _Json _object(Object? value) => switch (value) {
   null => const {},
   _Json map => map,
@@ -461,7 +474,6 @@ String _scalar(Object? value) => switch (value) {
   _ => '',
 };
 
-const _maxResults = 2000;
 const _maxResponseBytes = 4 * 1024 * 1024;
 
 List<Object?> queryAnimeJsonPath(Object? root, String path) =>
@@ -469,7 +481,7 @@ List<Object?> queryAnimeJsonPath(Object? root, String path) =>
 
 class _Paths {
   final _compiled = <String, List<Object?>>{};
-  int _remaining = 50000;
+  int _remaining = 50 * animeRuleResultLimit;
 
   List<Object?> select(Object? root, String path) {
     final steps = _compiled.putIfAbsent(path, () => _parsePath(path));
@@ -482,7 +494,7 @@ class _Paths {
           next.add(node[step]);
         } else if (node is List<Object?>) {
           if (step == null) {
-            if (node.length > _maxResults - next.length) {
+            if (node.length > animeRuleResultLimit - next.length) {
               throw const FormatException('JSONPath 结果过多');
             }
             next.addAll(node);
@@ -520,8 +532,8 @@ void _checkJsonStructure(String text, {bool rules = false}) {
       continue;
     }
     if (rules && depth == itemDepth && c > 32 && c != 44 && c != 93) {
-      if (c != 123 || ++count > _maxBatchRules) {
-        throw const FormatException('规则应为对象，每批最多 100 条');
+      if (c != 123 || ++count > animeKazumiRuleLimit) {
+        throw const FormatException('规则应为对象，每批最多 $animeKazumiRuleLimit 条');
       }
       start = i;
     }
@@ -838,10 +850,14 @@ bool _detectCaptcha(
     }
     return body.contains(pattern);
   }
-  // 不向回溯引擎传入来自规则的复杂量词、分组或反向引用。
-  if (pattern.length <= 128 && !RegExp(r'[?*+{(]|\\\d').hasMatch(pattern)) {
+  // [人工决策-2026-12-24 17:20:00] 允许分组和量词检测验证页，仅提示用户手动完成。
+  // 限制表达式及扫描窗口，拦截重复分组和反向引用。线上响应另有解析 isolate 限时。
+  if (pattern.length <= AnimeXPath.maxExprLength &&
+      !RegExp(r'\)[+*{]|\\(?:\d|k<)').hasMatch(pattern)) {
     try {
-      return RegExp(pattern).hasMatch(body);
+      const limit = 128 * 1024;
+      return RegExp(pattern)
+          .hasMatch(body.length <= limit ? body : body.substring(0, limit));
     } on FormatException {
       // 与不受支持的表达式统一降级为手动检查。
     }
@@ -1005,7 +1021,7 @@ AnimeRuleEpisode _episode(String title, String url, int index) {
 /// 按字面量增量拆分，避免把整份响应中的连续分隔符一次展开成一个大数组。
 Iterable<String> _split(String input, String separator) sync* {
   var start = 0;
-  for (var i = 0; i < _maxResults; i++) {
+  for (var i = 0; i < animeRuleResultLimit; i++) {
     final end = input.indexOf(separator, start);
     if (end < 0) {
       yield input.substring(start);
@@ -1021,7 +1037,7 @@ typedef _Entry = ({String title, String raw, int index});
 typedef _Road = ({String name, Iterable<_Entry> entries});
 
 Iterable<_Road> _htmlRoads(AnimeKazumiRule rule, String body) sync* {
-  final xpath = AnimeXPath();
+  final xpath = AnimeXPath.chapters();
   final roads = xpath.queryNodes(parseAnimeHtml(body), rule.chapterRoads);
   for (final road in roads) {
     final anchors = xpath.queryNodes(road, rule.chapterResult);
@@ -1128,7 +1144,11 @@ AnimeRuleChaptersResult parseChaptersResponse(
   for (final (roadIndex, road) in candidates.indexed) {
     final episodes = <AnimeRuleEpisode>[];
     for (final entry in road.entries) {
-      if (++count > _maxResults) throw const FormatException('分集过多');
+      // [人工决策-2026-12-24 17:20:00] 逐线路限量，所有线路仍共享响应与模板预算。
+      if (entry.index >= animeRuleResultLimit) {
+        throw const FormatException('单条线路分集过多');
+      }
+      count++;
       Uri? url;
       if (page != null && page.url.isNotEmpty) {
         final renderer = _Render({
@@ -1169,7 +1189,6 @@ AnimeRuleChaptersResult parseChaptersResponse(
 /// 剪贴板和文件共用同一批量限制。链接按解码后的 UTF-8 原文计单条大小。
 const _maxRuleBytes = 128 * 1024;
 const _maxBatchBytes = 2 * 1024 * 1024;
-const _maxBatchRules = 100;
 
 void _checkRuleBytes(String text, int limit) {
   if (text.length > limit || utf8.encode(text).length > limit) {
@@ -1266,9 +1285,9 @@ List<AnimeKazumiRule> importKazumiRules(String input) {
       );
       final links = _shareScheme
           .allMatches(decoded)
-          .take(_maxBatchRules + 1)
+          .take(animeKazumiRuleLimit + 1)
           .toList();
-      if (links.length > _maxBatchRules) {
+      if (links.length > animeKazumiRuleLimit) {
         throw const FormatException('导入规则条数超限');
       }
       for (var i = 0; i < links.length; i++) {
@@ -1292,8 +1311,29 @@ final class AnimeRuleShare {
   final List<String> warnings;
 }
 
-bool _sensitiveHeader(String name) {
+// [人工决策-2026-12-24 17:20:00] 公开 API 可以使用明确标为 publishable 的
+// 客户端标识。仅接受已知头名和完整格式，其余 Authorization、密钥及 Cookie 仍脱敏。
+final _publishable = RegExp(r'^sb_publishable_[a-zA-Z0-9_-]{20,128}$');
+
+bool animePublishableHeader(String name, Object? value) {
+  if (value is! String) return false;
+  return switch (name.toLowerCase()) {
+    'apikey' => _publishable.hasMatch(value),
+    'authorization' =>
+      value.startsWith('Bearer ') && _publishable.hasMatch(value.substring(7)),
+    _ => false,
+  };
+}
+
+final _standaloneSecret = RegExp(
+  r'(?:^|[^a-z])(?:pwd|key)(?:$|[^a-z])',
+  caseSensitive: false,
+);
+
+/// 分享、入库和脚本响应保留公开自定义头，过滤凭据。
+bool animeSensitiveHeader(String name) {
   final key = name.toLowerCase().replaceAll(RegExp('[^a-z0-9]'), '');
+  if (_standaloneSecret.hasMatch(name)) return true;
   return const [
     'auth',
     'cookie',
@@ -1322,7 +1362,8 @@ AnimeRuleShare exportRuleForShare(AnimeKazumiRule rule) {
     final headers = request['headers'] as _Json;
     final safe = <String, Object?>{};
     for (final entry in headers.entries) {
-      if (_sensitiveHeader(entry.key)) {
+      if (animeSensitiveHeader(entry.key) &&
+          !animePublishableHeader(entry.key, entry.value)) {
         warnings.add('$stage 已移除敏感请求头 ${entry.key}');
       } else {
         safe[entry.key] = entry.value;

@@ -596,11 +596,8 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
       showCampusToast(context, '请输入有效的分集编号');
       return;
     }
-    if (session.mappedId != null && session.mappedId != id) {
-      final ok = await showCampusConfirm(context, title: '更换弹幕分集？', message: '本集将改用弹弹play 分集 $id。', action: '更换');
-      if (!ok || !mounted || session._disposed) return;
-    }
-    if (!_canMap) return;
+    // [人工决策-2026-12-24 17:20:00] 选择分集即切换映射。
+    if (!_canMap || session._disposed) return;
     await session.mapEpisode(id);
     if (mounted) {
       _matches = const [];

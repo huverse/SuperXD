@@ -381,7 +381,7 @@ void animeComponentTests() {
       (AnimeCatalogFailure(AnimeGatewayError.timeout), '番剧库响应太慢', '重试'),
       (AnimeCatalogFailure(AnimeGatewayError.http, statusCode: 503), '番剧库暂时不可用', '重试'),
       (AnimeCatalogFailure(AnimeGatewayError.quotaExceeded), '请求太频繁', '重试'),
-      (AnimeCatalogFailure(AnimeGatewayError.denied), '仅本机模式未联网', '加载'),
+      (AnimeCatalogFailure(AnimeGatewayError.denied), '联网设置已关闭动漫浏览', '重试'),
       (AnimeCatalogFailure(AnimeGatewayError.invalidResponse), '番剧库返回了异常数据', '重试'),
       (AnimeCatalogFailure(AnimeGatewayError.tooLarge), '番剧库返回了异常数据', '重试'),
       (AnimeCatalogFailure(AnimeGatewayError.invalidInput), '筛选条件无效', '修改条件'),

@@ -1,14 +1,15 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleListener, AppLifecycleState, WidgetsBinding;
 
 import 'package:superxd/domain/anime_media_resolve.dart';
 import 'package:superxd/domain/campus_platform.dart';
 
-final class DeviceAnimeMediaResolver implements AnimeMediaResolvePort {
-  DeviceAnimeMediaResolver({required this.canResolve, this.allowHttpMedia = false});
+final class DeviceAnimeMediaResolver implements AnimeSourceVerificationPort {
+  DeviceAnimeMediaResolver({required this.canResolve, this.allowHttpMedia = true});
 
-  /// 组合根实时核对前台、联网模式和来源的 WebView 授权。仅本机禁止嗅探。
+  /// 组合根实时核对前台、联网模式和来源的 WebView 授权。
   final bool Function() canResolve;
   final bool allowHttpMedia;
 
@@ -23,19 +24,48 @@ final class DeviceAnimeMediaResolver implements AnimeMediaResolvePort {
   @override
   Future<AnimeMediaResolveOutcome> resolve(AnimeMediaResolveRequest request) {
     final session = _Session(this, request);
+    _open(session);
+    return session.outcome.future;
+  }
+
+  @override
+  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId}) async {
+    final request = AnimeMediaResolveRequest(sessionId: sessionId, episodePageUrl: url, allowedHosts: {url.host});
+    final session = _Session(this, request, interactive: true);
+    _open(session);
+    await session.outcome.future;
+    return session.verification;
+  }
+
+  void _open(_Session session) {
     final previous = _active;
     if (previous != null) _abort(previous, AnimeMediaResolveStatus.cancelled);
     _active = session;
     if (!isSupported) {
       session.finish(AnimeMediaResolveStatus.unsupported);
-    } else if (!request.isValid) {
+    } else if (!session.request.isValid || !allowHttpMedia && session.request.episodePageUrl.scheme == 'http') {
       session.finish(AnimeMediaResolveStatus.blocked);
     } else {
-      // 挂好回执和总预算再发原生请求。等待旧窗口清库也计入本集预算。
-      session.timer = Timer(request.timeout, () => _abort(session, AnimeMediaResolveStatus.timedOut));
+      // 挂好回执和总预算再发原生请求。等待上一集交接也计入总预算。
+      session.timer = Timer(session.timeout, () => _abort(session, AnimeMediaResolveStatus.timedOut));
       unawaited(_start(session));
     }
-    return session.outcome.future;
+  }
+
+  // [人工决策-2026-12-24 17:20:00] 系统弹窗切焦点会先回送验证结果，稍后才通知 resumed。
+  // 交接仍计入当前会话预算。若实际进入后台、撤权或取消，不再交付候选与凭据。
+  Future<void> _waitForFocus(_Session session) async {
+    final changed = Completer<void>();
+    final listener = AppLifecycleListener(
+      onStateChange: (state) {
+        if (state != AppLifecycleState.inactive && !changed.isCompleted) changed.complete();
+      },
+    );
+    try {
+      await Future.any([changed.future, session.outcome.future.then((_) {})]);
+    } finally {
+      listener.dispose();
+    }
   }
 
   Future<void> _start(_Session session) async {
@@ -44,32 +74,51 @@ final class DeviceAnimeMediaResolver implements AnimeMediaResolvePort {
       if (closing != null) await closing;
       if (_active != session) return;
       final request = session.request;
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.inactive) {
+        await _waitForFocus(session);
+        if (_active != session) return;
+      }
       if (!canResolve()) return session.finish(AnimeMediaResolveStatus.blocked);
-      final remaining = request.timeout.inMilliseconds - session.watch.elapsedMilliseconds;
+      final remaining = session.timeout.inMilliseconds - session.watch.elapsedMilliseconds;
       if (remaining <= 0) return session.finish(AnimeMediaResolveStatus.timedOut);
       session.started = true;
-      final reply = await _channel.invokeMethod<Object?>('resolve', {
+      final reply = await _channel.invokeMethod<Object?>(session.interactive ? 'verifySource' : 'resolve', {
         'sessionId': session.id,
-        'episodePageUrl': request.episodePageUrl.toString(),
-        'allowedHosts': request.allowedHosts.toList(),
-        'userAgent': ?request.userAgent,
-        'referer': ?request.referer?.removeFragment().toString(),
-        'useLegacyIframeParser': request.useLegacyIframeParser,
-        if (allowHttpMedia) 'allowHttpMedia': true,
         'timeoutMs': remaining,
-        'observerScript': animeMediaObserverScript,
+        if (session.interactive)
+          'url': request.episodePageUrl.toString()
+        else ...{
+          'sourceId': ?request.sourceId,
+          'cookie': ?request.cookie,
+          'episodePageUrl': request.episodePageUrl.toString(),
+          'allowedHosts': request.allowedHosts.toList(),
+          'userAgent': ?request.userAgent,
+          'referer': ?request.refererHeader,
+          'useLegacyIframeParser': request.useLegacyIframeParser,
+          'allowHttpMedia': allowHttpMedia,
+          'observerScript': animeMediaObserverScript,
+        },
       });
       if (_active != session) return;
       if (reply is! Map<Object?, Object?> || reply['sessionId'] is! String) {
         return _abort(session, AnimeMediaResolveStatus.error);
       }
       if (reply['sessionId'] != session.id) return;
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.inactive) {
+        await _waitForFocus(session);
+        if (_active != session) return;
+      }
       if (!canResolve()) return session.finish(AnimeMediaResolveStatus.blocked);
       final status = AnimeMediaResolveStatus.values.firstWhere(
         (item) => item.name == reply['status'],
         orElse: () => AnimeMediaResolveStatus.error,
       );
       if (status != AnimeMediaResolveStatus.found) return session.finish(status);
+      if (session.interactive) {
+        if (session.watch.elapsed >= session.timeout) return session.finish(AnimeMediaResolveStatus.timedOut);
+        session.verification = AnimeSourceVerification.fromReply(reply);
+        return session.finish(session.verification == null ? AnimeMediaResolveStatus.error : status);
+      }
       final raw = reply['candidates'];
       if (raw is! List<Object?>) return session.finish(AnimeMediaResolveStatus.error);
       final candidates = sanitizeAnimeResolveCandidates(raw, request: request, allowHttpMedia: allowHttpMedia);
@@ -116,7 +165,11 @@ final class DeviceAnimeMediaResolver implements AnimeMediaResolvePort {
 }
 
 final class _Session {
-  _Session(this.owner, this.request);
+  _Session(this.owner, this.request, {this.interactive = false});
+
+  final bool interactive;
+  AnimeSourceVerification? verification;
+  Duration get timeout => interactive ? const Duration(minutes: 5) : request.timeout;
 
   final DeviceAnimeMediaResolver owner;
   final AnimeMediaResolveRequest request;
@@ -131,11 +184,13 @@ final class _Session {
     DeviceAnimeMediaResolver._active = null;
     timer?.cancel();
     watch.stop();
-    outcome.complete(AnimeMediaResolveOutcome(
-      status: status,
-      candidates: candidates,
-      elapsedMs: watch.elapsedMilliseconds,
-      diagnosticCode: status == AnimeMediaResolveStatus.found ? null : status.name,
-    ));
+    outcome.complete(
+      AnimeMediaResolveOutcome(
+        status: status,
+        candidates: candidates,
+        elapsedMs: watch.elapsedMilliseconds,
+        diagnosticCode: status == AnimeMediaResolveStatus.found ? null : status.name,
+      ),
+    );
   }
 }

@@ -15,25 +15,36 @@ import 'package:superxd/gateway/anime/anime_media_playlist.dart';
 
 /// url 只交给播放器。换源或退出时用 leaseId 撤销整棵资源树。
 final class AnimeMediaLease {
-  const AnimeMediaLease._(this.leaseId, this.url, this.generation);
+  AnimeMediaLease._(this.leaseId, this.url, this.generation);
   final String leaseId;
   final Uri url;
   final int generation;
+
+  // 仅在直连首个媒体实际返回清单并完成本地化后才交给播放器。复用同一授权和资源树。
+  Uri? _detectedPlaylist;
+  Uri? get detectedPlaylist => _detectedPlaylist;
+
+  // 只给用户查看最近一次媒体请求，永不保存地址、参数、凭据或正文。
+  ({String stage, int? status, String host})? _lastRequest;
+  ({String stage, int? status, String host})? get lastRequest => _lastRequest;
 }
 
-/// [人工决策-2026-12-23 19:05:06] 动漫播放按授权代次隔离，公网 HTTPS 逐跳检查。
+/// [人工决策-2026-12-24 17:20:00] 媒体逐跳校验公网 HTTP(S)，播放器可用动态 CDN。
+/// 片源撤权和代次隔离照旧，扩展的主机与路径限制仍用于附属文件。
 /// 本机入口只认识宿主登记的资源编号，不接受播放器传入任意上游地址。
 final class AnimeMediaGateway {
   AnimeMediaGateway({
     http.Client? client,
     this.onBeforeRequest,
     this.isGenerationCurrent,
+    this.cookieJar,
   }) : _http = client == null
            ? CampusHttp.publicOnly('animeMedia')
            : CampusHttp('animeMedia', client: client);
 
   final AnimeBeforeRequest? onBeforeRequest;
   final bool Function(int generation)? isGenerationCurrent;
+  final AnimeSourceCookieJar? cookieJar;
   final CampusHttp _http;
   final _leases = <String, _Lease>{};
   final _random = Random.secure();
@@ -43,7 +54,7 @@ final class AnimeMediaGateway {
   final _active = <_Transfer>{};
 
   static const _maxLeases = 8;
-  static const _maxRequests = 16;
+  static const _maxRequests = 64;
   static const _manifestLimit = 2 << 20;
   static const _streamLimit = 32 << 30;
   static const _timeout = Duration(seconds: 15);
@@ -60,7 +71,9 @@ final class AnimeMediaGateway {
     required Set<String> allowedHosts,
     required int generation,
     Map<String, String> headers = const {},
+    String? sourceId,
     String? body,
+    bool filterAds = false,
     Future<void>? cancel,
     bool Function(Uri)? allowTarget,
     bool Function()? isAuthorized,
@@ -71,6 +84,8 @@ final class AnimeMediaGateway {
     headers,
     cancel,
     body,
+    sourceId,
+    filterAds,
     allowTarget,
     isAuthorized,
   );
@@ -80,6 +95,8 @@ final class AnimeMediaGateway {
     required Set<String> allowedHosts,
     required int generation,
     Map<String, String> headers = const {},
+    String? sourceId,
+    bool filterAds = false,
     Future<void>? cancel,
     bool Function(Uri)? allowTarget,
     bool Function()? isAuthorized,
@@ -90,6 +107,8 @@ final class AnimeMediaGateway {
     headers,
     cancel,
     null,
+    sourceId,
+    filterAds,
     allowTarget,
     isAuthorized,
   );
@@ -101,6 +120,8 @@ final class AnimeMediaGateway {
     Map<String, String> headers,
     Future<void>? cancel,
     String? body,
+    String? sourceId,
+    bool filterAds,
     bool Function(Uri)? allowTarget,
     bool Function()? isAuthorized,
   ) async {
@@ -114,10 +135,10 @@ final class AnimeMediaGateway {
       throw ArgumentError('媒体主机名单超限');
     }
     final hosts = allowedHosts.map((s) => s.toLowerCase()).toSet();
-    if (!_allowed(root.$2, hosts) || allowTarget?.call(root.$2) == false) {
+    if (!animePublicHttp(root.$2)) {
       throw ArgumentError('媒体地址无效或未授权');
     }
-    final outgoing = _requestHeaders(headers);
+    final outgoing = animeMediaHeaders(headers);
     final id = _newId();
     var revoked = false;
     if (cancel != null) {
@@ -149,12 +170,15 @@ final class AnimeMediaGateway {
       hosts,
       outgoing,
       body,
+      sourceId,
+      filterAds,
       allowTarget,
       isAuthorized,
     );
     final local = lease.localize(root.$2, root.$1);
+    lease.handle = AnimeMediaLease._(id, local, generation);
     _leases[id] = lease;
-    return AnimeMediaLease._(id, local, generation);
+    return lease.handle;
   }
 
   Future<HttpServer> _bind() async {
@@ -199,7 +223,7 @@ final class AnimeMediaGateway {
     final lease = _leases[media.leaseId];
     if (lease == null ||
         !_current(lease) ||
-        !lease.permits(target) ||
+        !lease.permitsSidecar(target) ||
         !authorized()) {
       throw const AnimeGatewayException(AnimeGatewayError.denied);
     }
@@ -292,7 +316,7 @@ final class AnimeMediaGateway {
         throw const _Failure(404);
       }
       final target = lease.lookup(parts[2]);
-      if (target == null || !lease.permits(target.$2)) {
+      if (target == null || !animePublicHttp(target.$2)) {
         throw const _Failure(404);
       }
       if (_active.length >= _maxRequests) throw const _Failure(503);
@@ -360,6 +384,10 @@ final class AnimeMediaGateway {
   ) async {
     final cached = lease.cache.get(target);
     if (cached != null) return cached;
+    if (lease.firstLiveSnapshot case final first? when target == first.target) {
+      lease.firstLiveSnapshot = null;
+      if (first.age.elapsed < const Duration(seconds: 5)) return first.bytes;
+    }
     final body = target == lease.targets.first ? lease.body : null;
     final (url, bytes) = body == null
         ? await _fetch(lease, transfer, target, null)
@@ -370,7 +398,7 @@ final class AnimeMediaGateway {
       lease.cache.put(target, bytes, weight: bytes.length);
       return bytes;
     }
-    final playlist = lease.rewrite(body ?? utf8.decode(bytes), url);
+    final playlist = lease.rewrite(body ?? utf8.decode(bytes), url, target);
     final data = utf8.encode(playlist.text);
     if (playlist.cacheable) lease.cache.put(target, data, weight: data.length);
     return data;
@@ -401,7 +429,10 @@ final class AnimeMediaGateway {
     var forwardHeaders = true;
     final visited = <Uri>{};
     for (var hop = 0; hop <= 5; hop++) {
-      if (!lease.permits(url) || !visited.add(url)) {
+      if (!(sidecar == null
+              ? animePublicHttp(url)
+              : lease.permitsSidecar(url)) ||
+          !visited.add(url)) {
         throw const _Failure(502);
       }
       _check(lease, transfer);
@@ -412,39 +443,73 @@ final class AnimeMediaGateway {
         await checkAnimeAccess(authorize, transfer.aborted.future, _timeout);
         _check(lease, transfer);
       }
+      final stage = switch (target.$1) {
+        AnimeMediaKind.playlist => '清单',
+        AnimeMediaKind.key => '密钥',
+        AnimeMediaKind.stream => lease.targets.first == target ? '视频流' : '分片',
+      };
+      void record(int? status) {
+        if (sidecar == null) {
+          lease.handle._lastRequest = (
+            stage: stage,
+            status: status,
+            host: url.host,
+          );
+        }
+      }
+
+      final sourceId = lease.sourceId;
+      final decoder = AnimeMediaDecoder(limit, (chunk) async {
+        _check(lease, transfer);
+        if (stream) {
+          await transfer.write(chunk);
+        } else {
+          bytes.add(chunk);
+        }
+      });
+      record(null);
       final result = await _http.sendStream(
         player?.method ?? 'GET',
         url,
         headers: {
-          if (forwardHeaders) ...lease.headers,
+          if (forwardHeaders)
+            ...animeMediaTargetHeaders(
+              lease.headers,
+              lease.targets.first.$2,
+              url,
+              session: sourceId == null
+                  ? const {}
+                  : cookieJar?.headersFor(sourceId, url) ?? const {},
+            ),
           'accept-encoding': 'identity',
           'range': ?range,
         },
         followRedirects: false,
         timeout: stream ? _streamTimeout : _timeout,
         idleTimeout: _timeout,
-        limit: limit,
+        // 压缩密钥有额外封装字节，解压后仍只允许 16 字节。
+        limit: max(limit, 1024),
         logUri: Uri(path: '/anime/media/${sidecar?.name ?? target.$1.name}'),
         cancel: transfer.aborted.future,
         onHeaders: (head) {
           _check(lease, transfer);
+          record(head.statusCode);
           if (head.statusCode != 200 && !(stream && head.statusCode == 206)) {
             return CampusHttpStreamDecision.reject;
           }
+          decoder.encoding =
+              animeHeader(
+                head.headers,
+                'content-encoding',
+              )?.trim().toLowerCase() ??
+              'identity';
           if (stream) {
-            transfer.setHeaders(head, range);
+            transfer.setHeaders(head, compressed: decoder.compressed);
             if (player.method == 'HEAD') return CampusHttpStreamDecision.reject;
           }
           return CampusHttpStreamDecision.accept;
         },
-        onChunk: (chunk) async {
-          _check(lease, transfer);
-          if (stream) {
-            await transfer.write(chunk);
-          } else {
-            bytes.add(chunk);
-          }
-        },
+        onChunk: decoder.add,
       );
       _check(lease, transfer);
       final head = result.head;
@@ -473,10 +538,36 @@ final class AnimeMediaGateway {
       if (status != 200 && !(stream && status == 206)) {
         throw const _Failure(502);
       }
-      if (stream && player.method != 'HEAD') {
-        transfer.finish(result.receivedBytes);
+      if (player?.method != 'HEAD') {
+        await decoder.finish();
+        if (stream) {
+          _check(lease, transfer);
+          final manifest = transfer.manifest;
+          if (manifest == null) {
+            transfer.finish(decoder.received);
+          } else {
+            lease.handle._lastRequest = (
+              stage: '清单',
+              host: url.host,
+              status: status,
+            );
+            final text = utf8.decode(manifest.takeBytes());
+            final playlist = lease.rewrite(text, url, target);
+            final data = utf8.encode(playlist.text);
+            if (target == lease.targets.first) {
+              lease.publishPlaylist(
+                target.$2,
+                data,
+                cacheable: playlist.cacheable,
+              );
+            }
+            transfer.response.contentLength = data.length;
+            transfer.add(data);
+          }
+        }
       }
       if (sidecar != null &&
+          !decoder.compressed &&
           head.contentLength != null &&
           head.contentLength != bytes.length) {
         throw const _Failure(502);
@@ -514,25 +605,59 @@ final class AnimeMediaGateway {
   }
 }
 
-bool _allowed(Uri uri, Set<String> hosts) =>
-    hosts.contains(uri.host) && animePublicHttps(uri);
-
-Map<String, String> _requestHeaders(Map<String, String> headers) {
+/// [人工决策-2026-12-24 17:20:00] 播放和下载共用浏览器媒体头，禁止播放器注入头。
+Map<String, String> animeMediaHeaders(Map<String, String> headers) {
   final result = <String, String>{};
   for (final entry in headers.entries) {
     final name = entry.key.toLowerCase();
     final value = entry.value;
-    if ((name != 'user-agent' && name != 'referer') ||
+    if (!const {'user-agent', 'referer', 'origin', 'cookie'}.contains(name) ||
         result.containsKey(name) ||
         value.isEmpty ||
-        value.length > 4096 ||
-        value.codeUnits.any((n) => n < 32 || n > 126) ||
-        (name == 'referer' && animePublicUri(value) == null)) {
+        value.length > 8192 ||
+        value.codeUnits.any((n) => n < 32 || n > 126)) {
       throw ArgumentError('不支持的媒体请求头');
     }
-    result[name] = value;
+    if (name == 'referer' || name == 'origin') {
+      final uri = animePublicMediaUri(value);
+      if (uri == null ||
+          name == 'origin' &&
+              (uri.hasQuery || uri.path != '' && uri.path != '/')) {
+        throw ArgumentError('媒体来源地址无效');
+      }
+      result[name] = name == 'origin' ? uri.origin : value;
+    } else {
+      result[name] = value;
+    }
   }
   return result;
+}
+
+/// WebView 的 Cookie 绑定实际媒体源。跨域不向下游泄露 Cookie 和防盗链参数。
+Map<String, String> animeMediaTargetHeaders(
+  Map<String, String> headers,
+  Uri source,
+  Uri target, {
+  Map<String, String> session = const {},
+}) {
+  final same = source.origin == target.origin;
+  final ref = headers['referer'];
+  final stripQuery =
+      ref != null &&
+      ref.contains('?') &&
+      (!same || Uri.parse(ref).origin != target.origin);
+  // 观察桥刚取得的 Cookie 与 UA 优先。跨域时只用目标站自己的验证会话。
+  final useSession =
+      session.isNotEmpty && (!same || !headers.containsKey('cookie'));
+  if (same && !stripQuery && !useSession) return headers;
+  return {
+    for (final entry in headers.entries)
+      if (same || entry.key != 'cookie')
+        entry.key: stripQuery && entry.key == 'referer'
+            ? entry.value.split('?').first
+            : entry.value,
+    if (useSession) ...session,
+  };
 }
 
 typedef _Target = (AnimeMediaKind, Uri);
@@ -545,6 +670,8 @@ final class _Lease {
     this.hosts,
     this.headers,
     this.body,
+    this.sourceId,
+    this.filterAds,
     this.allowTarget,
     this.isAuthorized,
   );
@@ -554,12 +681,16 @@ final class _Lease {
   final Set<String> hosts;
   final Map<String, String> headers;
   final String? body;
+  final String? sourceId;
+  final bool filterAds;
+  late final AnimeMediaLease handle;
   final bool Function(Uri)? allowTarget;
   final bool Function()? isAuthorized;
 
-  // 主机白名单不能代替扩展对具体路径、请求头和授权代次的约束。
-  bool permits(Uri url) =>
-      _allowed(url, hosts) && (allowTarget?.call(url) ?? true);
+  bool permitsSidecar(Uri url) =>
+      animePublicHttp(url) &&
+      hosts.contains(url.host) &&
+      (allowTarget?.call(url) ?? true);
 
   final active = <_Transfer>{};
   final targets = <_Target>[];
@@ -579,7 +710,7 @@ final class _Lease {
 
   Uri localize(Uri uri, AnimeMediaKind kind) {
     final url = uri.removeFragment();
-    if (!permits(url)) throw const _Failure(502);
+    if (!animePublicHttp(url)) throw const _Failure(502);
     final target = (kind, url);
     final name = _names.putIfAbsent(target, () {
       final size = url.toString().length;
@@ -602,15 +733,64 @@ final class _Lease {
     final id = int.tryParse(name.split('.').first);
     if (id == null || id < 0 || id >= targets.length) return null;
     final target = targets[id];
+    // 原生播放和外播只接受编号 0。格式校正后两种后缀都指向同一份清单。
+    if (id == 0 &&
+        handle.detectedPlaylist != null &&
+        (name == '0.m3u8' || name == _names[target])) {
+      return (AnimeMediaKind.playlist, target.$2);
+    }
     return _names[target] == name ? target : null;
   }
 
+  // ExoPlayer 依赖格式提示。首次按直连打开后若实际是 HLS，使用 .m3u8
+  // 回环地址重开，避免二次消费带签名的原请求。直播首份快照只可短暂交接一次。
+  ({_Target target, Uint8List bytes, Stopwatch age})? firstLiveSnapshot;
+
+  void publishPlaylist(Uri source, Uint8List bytes, {required bool cacheable}) {
+    final target = (AnimeMediaKind.playlist, source);
+    handle._detectedPlaylist = base.resolve('0.m3u8');
+    if (cacheable) {
+      cache.put(target, bytes, weight: bytes.length);
+    } else {
+      firstLiveSnapshot = (
+        target: target,
+        bytes: bytes,
+        age: Stopwatch()..start(),
+      );
+    }
+  }
+
+  final _imports = <_Target, Map<String, String>>{};
+
   // 整份改写通过后才发布编号。失败时回滚本轮刚追加的资源，避免留下可猜测的本机入口。
-  ({String text, bool cacheable}) rewrite(String text, Uri url) {
+  ({String text, bool cacheable}) rewrite(
+    String text,
+    Uri url,
+    _Target target,
+  ) {
     final before = targets.length;
     final size = _urlSize;
     try {
-      return rewriteAnimeMediaPlaylist(text, url, localize);
+      final exports = <String, String>{};
+      final result = rewriteAnimeMediaPlaylist(
+        text,
+        url,
+        localize,
+        filterAds: filterAds,
+        imports: _imports[target] ?? const {},
+        exports: exports,
+      );
+      if (exports.isNotEmpty && targets.length > before) {
+        _urlSize += exports.entries.fold<int>(
+          0,
+          (n, e) => n + e.key.length + e.value.length,
+        );
+        if (_urlSize > 8 << 20) throw const _Failure(502);
+        for (final child in targets.skip(before)) {
+          if (child.$1 == AnimeMediaKind.playlist) _imports[child] = exports;
+        }
+      }
+      return result;
     } catch (_) {
       while (targets.length > before) {
         _names.remove(targets.removeLast());
@@ -622,6 +802,10 @@ final class _Lease {
 
   void clear() {
     cache.clear();
+    handle._detectedPlaylist = null;
+    firstLiveSnapshot = null;
+    _imports.clear();
+    headers.clear();
     _names.clear();
     targets.clear();
   }
@@ -672,41 +856,39 @@ final class _Transfer {
     response.add(bytes);
   }
 
-  void setHeaders(CampusHttpStreamHead head, String? range) {
+  void setHeaders(CampusHttpStreamHead head, {required bool compressed}) {
     final rawType = animeHeader(head.headers, 'content-type') ?? '';
     final type = rawType.split(';').first.trim().toLowerCase();
-    if (type.contains('mpegurl') ||
-        type.contains('dash+xml') ||
-        (animeHeader(head.headers, 'content-encoding') ?? 'identity') !=
-            'identity') {
-      throw const _Failure(502);
+    if (type.contains('dash+xml')) throw const _Failure(502);
+    if (type.contains('mpegurl')) {
+      if (!compressed &&
+          (head.contentLength ?? 0) > AnimeMediaGateway._manifestLimit) {
+        throw const _Failure(502);
+      }
+      _asPlaylist();
+      return;
     }
     response.statusCode = head.statusCode;
     if (head.statusCode == 206) {
+      // [人工决策-2026-12-24 17:20:00] CDN 可按块对齐范围，按响应的实际区间回传。
+      // 压缩时 dart:io 可能已解码，传输长度不能当作播放器收到的正文长度。
       final value = animeHeader(head.headers, 'content-range') ?? '';
-      final actual = _contentRange.firstMatch(value);
-      final expected = range == null ? null : _rangePattern.firstMatch(range);
-      if (actual == null || expected == null) throw const _Failure(502);
+      final actual = _contentRange.firstMatch(value.trim().toLowerCase());
+      if (actual == null) throw const _Failure(502);
       final start = int.parse(actual[1]!);
       final end = int.parse(actual[2]!);
       final total = int.tryParse(actual[3]!);
-      final from = int.tryParse(expected[1]!);
-      final to = int.tryParse(expected[2]!);
       if (start > end ||
-          (total != null && end >= total) ||
-          (from == null
-              ? total == null ||
-                    start != max(0, total - to!) ||
-                    end != total - 1
-              : start != from || (to != null && end > to)) ||
-          (head.contentLength != null &&
-              head.contentLength != end - start + 1)) {
+          total != null && end >= total ||
+          !compressed &&
+              head.contentLength != null &&
+              head.contentLength != end - start + 1) {
         throw const _Failure(502);
       }
-      response.headers.set('content-range', value);
-      response.contentLength = end - start + 1;
-    } else if (head.contentLength case final length?) {
-      response.contentLength = length;
+      response.headers.set('content-range', actual.input);
+      if (!compressed) response.contentLength = end - start + 1;
+    } else if (!compressed && head.contentLength != null) {
+      response.contentLength = head.contentLength!;
     }
     if (animeHeader(head.headers, 'accept-ranges') == 'bytes' ||
         head.statusCode == 206) {
@@ -722,9 +904,34 @@ final class _Transfer {
     response.bufferOutput = false;
   }
 
-  // 错标成视频的清单也不能直交播放器。只暂存尚有可能是 HLS 的开头，兼容跨块和 BOM。
+  // 无后缀的媒体可能直到上游返回头部或正文才能确认为 HLS。先缓冲，再逐项本地化。
+  BytesBuilder? manifest;
+
+  void _asPlaylist() {
+    manifest = BytesBuilder(copy: false);
+    response.statusCode = 200;
+    response.contentLength = -1;
+    response.headers.removeAll('content-range');
+    response.headers.removeAll('accept-ranges');
+    response.headers.contentType = ContentType(
+      'application',
+      'vnd.apple.mpegurl',
+    );
+  }
+
+  void _bufferPlaylist(List<int> bytes) {
+    if (manifest!.length + bytes.length > AnimeMediaGateway._manifestLimit) {
+      throw const _Failure(502);
+    }
+    manifest!.add(bytes);
+  }
+
   Future<void> write(List<int> bytes) async {
     if (bytes.isEmpty) return;
+    if (manifest != null) {
+      _bufferPlaylist(bytes);
+      return;
+    }
     if (!sent) {
       final buffered = _prefix.length;
       _prefix.addAll(bytes.take(64 - buffered));
@@ -732,7 +939,12 @@ final class _Transfer {
           .decode(_prefix, allowMalformed: true)
           .trimLeft()
           .toUpperCase();
-      if (text.startsWith('#EXTM3U')) throw const _Failure(502);
+      if (text.startsWith('#EXTM3U')) {
+        _asPlaylist();
+        if (buffered > 0) _bufferPlaylist(_prefix.sublist(0, buffered));
+        _bufferPlaylist(bytes);
+        return;
+      }
       if ('#EXTM3U'.startsWith(text) ||
           (_prefix.first == 0xef && _prefix.length < 3)) {
         if (_prefix.length == 64) throw const _Failure(502);
@@ -750,5 +962,65 @@ final class _Transfer {
       throw const _Failure(502);
     }
     if (!sent && _prefix.isNotEmpty) add(_prefix);
+  }
+}
+
+/// dart:io 通常已解开 gzip，部分上游或注入的客户端仍给出压缩内容。
+/// 只探测前两个字节，增量解码时也等待播放器消费，并按解压后大小再限一次。
+final class AnimeMediaDecoder {
+  AnimeMediaDecoder(this.limit, this.consume);
+  final int limit;
+  final Future<void> Function(List<int> bytes) consume;
+  late final String encoding;
+  bool get compressed => encoding != 'identity' && encoding.isNotEmpty;
+  int received = 0;
+  RawZLibFilter? _inflater;
+  int? _first;
+  bool _checked = false;
+
+  Future<void> _emit(List<int> chunk) {
+    received += chunk.length;
+    if (received > limit) throw CampusHttpTooLarge(limit);
+    return consume(chunk);
+  }
+
+  Future<void> add(List<int> chunk) async {
+    if (chunk.isEmpty) return;
+    if (compressed && !_checked) {
+      if (_first != null) {
+        chunk = Uint8List.fromList([_first!, ...chunk]);
+        _first = null;
+      } else if (chunk.length == 1) {
+        _first = chunk.first;
+        return;
+      }
+      _checked = true;
+      if (encoding == 'gzip' && chunk[0] == 0x1f && chunk[1] == 0x8b) {
+        _inflater = RawZLibFilter.inflateFilter(gzip: true);
+      } else if (encoding == 'deflate') {
+        final zlibHeader =
+            chunk[0] & 15 == 8 && (chunk[0] * 256 + chunk[1]) % 31 == 0;
+        _inflater = RawZLibFilter.inflateFilter(raw: !zlibHeader);
+      }
+    }
+    if (_inflater case final decoder?) {
+      decoder.process(chunk, 0, chunk.length);
+      await _drain(decoder, end: false);
+    } else {
+      await _emit(chunk);
+    }
+  }
+
+  Future<void> _drain(RawZLibFilter decoder, {required bool end}) async {
+    while (true) {
+      final data = decoder.processed(flush: end, end: end);
+      if (data == null) return;
+      await _emit(data);
+    }
+  }
+
+  Future<void> finish() async {
+    if (_first case final byte?) await _emit([byte]);
+    if (_inflater case final decoder?) await _drain(decoder, end: true);
   }
 }

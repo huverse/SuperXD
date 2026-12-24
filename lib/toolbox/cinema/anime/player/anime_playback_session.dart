@@ -37,7 +37,7 @@ final class AnimePlayerInput {
   bool get _publicationCurrent => download?.isCurrent?.call() ?? true;
   Uri? get castUri => _publicationCurrent ? _castMp4?.url : null;
 
-  /// 鸿蒙离线 MP4 仅在用户同意投屏后补签回环租约，本机播放始终走私有文件。
+  /// 鸿蒙和 iOS 离线 MP4 仅在用户点投屏后补签回环租约，本机播放始终走私有文件。
   Future<void> prepareCast(Future<AnimePlayerMedia> Function(String path)? bind) async {
     if (bind == null || download == null || _media != null || _cancel.isCompleted) return;
     if (_castMp4 == null && _publicationCurrent) {
@@ -61,10 +61,39 @@ final class AnimePlayerInput {
     await previous?.release();
   }
 
-  Uri? get url => _media?.url;
-  bool get canCast => _publicationCurrent && (_media?.canCast ?? download?.path.endsWith('/video.mp4') == true);
+  Uri? _playlist;
+  Uri? get url => _playlist ?? _media?.url;
+  bool get onlineHls => source != null && (_media?.playlist == true || _media?.detectedPlaylist?.call() != null);
+  Uri? get remoteUrl => _media?.remoteUrl;
+  Map<String, String> get externalHeaders => _media?.externalHeaders ?? const {};
+  AnimePlayerRequest? get lastRequest => _media?.lastRequest?.call();
+  bool get canCast =>
+      _publicationCurrent &&
+      _media?.isAuthorized?.call() != false &&
+      (_media?.canCast ?? download?.path.endsWith('/video.mp4') == true);
   String get sourceId => source?.sourceId ?? download!.sourceId;
   String get roadKey => source?.roadKey ?? download!.roadKey;
+
+  // 无后缀地址偶尔返回 HLS。网关已确认清单时复用同一租约，仅允许这次改用 HLS 类型。
+  bool useDetectedPlaylist() {
+    final media = _media;
+    if (media == null ||
+        media.playlist ||
+        _playlist != null ||
+        _cancel.isCompleted ||
+        media.isAuthorized?.call() == false) {
+      return false;
+    }
+    final replacement = media.detectedPlaylist?.call();
+    if (replacement == null ||
+        replacement.origin != media.url.origin ||
+        replacement.resolve('.') != media.url.resolve('.') ||
+        !replacement.path.endsWith('.m3u8')) {
+      return false;
+    }
+    _playlist = replacement;
+    return true;
+  }
 
   Future<void> resolve([Future<AnimePlayerMedia> Function(String path)? offlineHls]) async {
     if (_media != null || _cancel.isCompleted) return;
@@ -97,7 +126,7 @@ final class AnimePlayerInput {
       await engine.openLocal(file.path, start: start);
     } else {
       final media = _media!;
-      await engine.open(media.url.toString(), const {}, start: start, playlist: media.playlist);
+      await engine.open(url!.toString(), const {}, start: start, playlist: media.playlist || _playlist != null);
     }
     if (!_publicationCurrent) throw StateError('离线成品已撤销');
   }

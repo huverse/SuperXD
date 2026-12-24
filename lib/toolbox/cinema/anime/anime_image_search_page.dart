@@ -231,7 +231,7 @@ class _AnimeImageSearchPageState extends State<AnimeImageSearchPage> {
       _error = switch (error) {
         ToolboxException() || FormatException() || CampusHttpPrivateAddress() when url != null => '输入公网 HTTPS 图片链接',
         CampusHttpTooLarge() || AnimeCatalogFailure(code: AnimeGatewayError.tooLarge) => '图片太大，换一张试试',
-        AnimeCatalogFailure(code: AnimeGatewayError.denied) => '仅本机模式未联网',
+        AnimeCatalogFailure(code: AnimeGatewayError.denied) => '联网设置已关闭动漫浏览',
         _ => '无法预览，检查图片后再试',
       };
     } finally {
@@ -278,7 +278,7 @@ class _AnimeImageSearchPageState extends State<AnimeImageSearchPage> {
         AnimeCatalogFailure(code: AnimeGatewayError.tooLarge) => '图片太大，换一张试试',
         AnimeCatalogFailure(code: AnimeGatewayError.quotaExceeded) => '今天的识别次数用完了',
         AnimeCatalogFailure(code: AnimeGatewayError.rateLimited) => '识别太频繁，稍后再试',
-        AnimeCatalogFailure(code: AnimeGatewayError.denied) => '仅本机模式未联网',
+        AnimeCatalogFailure(code: AnimeGatewayError.denied) => '联网设置已关闭动漫浏览',
         AnimeCatalogFailure(code: AnimeGatewayError.cancelled) => null,
         _ => '识别失败，检查图片后再试',
       };
@@ -809,7 +809,7 @@ class _ClipPreviewState extends State<_ClipPreview> {
       if (_cancel.isCompleted) return;
       final file = await File('${temp.path}/preview.mp4').writeAsBytes(bytes);
       if (_cancel.isCompleted) return;
-      final player = _player = createCinemaEngine(cinemaDefaultEngine);
+      final player = _player = createAnimeCinemaEngine(cinemaDefaultEngine);
       await player.setVolume(0).timeout(const Duration(seconds: 5));
       if (_cancel.isCompleted) return;
       if (widget.page.service.ports.detail?.browseAllowed != true) {

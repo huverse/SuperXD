@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/gateway/anime/anime_syncplay_client.dart';
+import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_syncplay_sheet.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 
@@ -15,6 +16,7 @@ const _identity = (subjectId: 'show', episodeId: 'ep1', cutDurationMs: 60000);
 // 组合根拿到 workspace.openSyncPlay 的客户端后可以直接用这组适配。传输层仍只依赖原协议实现。
 AnimeSyncplayRoom _adapt(AnimeSyncPlayClient client) => AnimeSyncplayRoom(
   connect: client.connect,
+  configureFile: client.configureFile,
   close: client.close,
   sendChat: client.sendChat,
   rttMs: () => client.rttMs,
@@ -43,6 +45,8 @@ class _PlayingRoom {
   final events = StreamController<AnimeRoomEvent>.broadcast(sync: true);
   final chats = StreamController<AnimeRoomChat>.broadcast(sync: true);
   final sent = <String>[];
+  final servers = <Uri>[];
+  final episodes = <AnimeEpisode>[];
   final updates = <({int ms, bool seek, bool remote, bool paused})>[];
   final announcements = <AnimeRoomIdentity>[];
   Duration duration = const Duration(minutes: 1);
@@ -86,6 +90,7 @@ class _PlayingRoom {
     String? password,
   }) async {
     announcements.add(identity);
+    servers.add(endpoint);
     await openWait?.future;
     return AnimeSyncplayRoom(
       events: asyncEvents ? events.stream.asyncMap((event) async => event) : events.stream,
@@ -97,23 +102,25 @@ class _PlayingRoom {
       close: () async {
         closed = true;
       },
+      configureFile: (_, episode) => episodes.add(episode),
       setIdentity: (id) async {
         announcements.add(id);
         await identityWait?.future;
       },
       sendChat: (text) async => sent.add(text),
-      updatePlayback: ({
-        required positionMs,
-        required paused,
-        required rate,
-        required buffering,
-        required doSeek,
-        required fromRemote,
-      }) async {
-        clocks.add(rate);
-        updates.add((ms: positionMs, paused: paused, seek: doSeek, remote: fromRemote));
-        await updateWait?.future;
-      },
+      updatePlayback:
+          ({
+            required positionMs,
+            required paused,
+            required rate,
+            required buffering,
+            required doSeek,
+            required fromRemote,
+          }) async {
+            clocks.add(rate);
+            updates.add((ms: positionMs, paused: paused, seek: doSeek, remote: fromRemote));
+            await updateWait?.future;
+          },
       takeInvitation: (title, episode) => SyncPlayInvitation(room: room, title: title, episode: episode).take(),
     );
   }
@@ -230,6 +237,7 @@ void registerSyncplayTests() {
       fixture.remote();
       expect(fixture.position, Duration.zero);
       expect(fixture.announcements.last, (subjectId: 'show', episodeId: 'ep2', cutDurationMs: 56000));
+      expect(fixture.episodes, [_first, _second]);
       expect(fixture.closed, isFalse);
     });
 
@@ -245,13 +253,69 @@ void registerSyncplayTests() {
       await expectLater(fixture.controller.sendChat('消息'), throwsStateError);
     });
 
-    test('邀请卡只包含房间、番剧与集数', () async {
-      await fixture.join();
-      final card = fixture.controller.invitation();
-      expect(card, contains('测试房间'));
-      expect(card, contains('合成番剧 · 第一集'));
-      expect(card, isNot(contains('example.org')));
-      expect(card, isNot(contains('fixture-only')));
+    test('可反复使用的链接只含公开服务器、连接方式和房间，支持一键加入', () async {
+      for (final (address, mode) in [('room.example.org:8999', 'starttls'), ('tls://room.example.org:8999', 'tls')]) {
+        await fixture.join(address: address);
+        final link = fixture.controller.invitation();
+        expect(link, fixture.controller.invitation());
+        final uri = Uri.parse(link);
+        expect(uri.scheme, 'syncplay');
+        expect(uri.host, 'room.example.org');
+        expect(uri.port, 8999);
+        expect(uri.queryParameters, {'room': '测试房间', if (mode != 'starttls') 'transport': mode});
+        expect(link, isNot(contains('fixture-only')));
+        await fixture.controller.leave();
+        await fixture.controller.join(address: link, username: '乙', room: '');
+        expect(fixture.controller.connected, isTrue);
+        expect(fixture.servers.last, Uri.parse('$mode://room.example.org:8999'));
+        expect(fixture.controller.invitation(), link);
+        await fixture.controller.leave();
+      }
+    });
+
+    test('邀请不能静默降级、夹带密码、重复参数或指向内网', () async {
+      for (final address in [
+        'syncplay://room.example.org:8999?room=one&transport=tcp',
+        'syncplay://room.example.org:8999?room=one&password=fixture',
+        'syncplay://room.example.org:8999?room=one&room=two',
+        'syncplay://room.example.org:8999?room=%74oken%3Dexample',
+        'syncplay://127.0.0.1:8999?room=one',
+        'syncplay://room.example.org:9999999999999999999999999999?room=one',
+      ]) {
+        await fixture.controller.join(address: address, username: '乙', room: '');
+        expect(fixture.controller.connected, isFalse, reason: address);
+      }
+      expect(fixture.servers, isEmpty);
+    });
+
+    testWidgets('粘贴明文邀请只预填，显式打开 TCP 后清掉密码并连接', (tester) async {
+      const link = 'syncplay://room.example.org:9876?room=one&transport=tcp';
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: const Scaffold(body: Text('播放画面')),
+        ),
+      );
+      unawaited(fixture.controller.show(tester.element(find.text('播放画面'))));
+      await tester.pumpAndSettle();
+      final fields = find.byType(TextField);
+      await tester.enterText(fields.at(0), link);
+      await tester.enterText(fields.at(1), '乙');
+      await tester.enterText(fields.at(2), 'fixture-only');
+      expect(tester.widget<TextField>(fields.at(3)).controller!.text, 'one');
+      expect(fixture.servers, isEmpty);
+      for (final action in ['使用明文 TCP', '加入房间']) {
+        final button = find.text(action);
+        await tester.ensureVisible(button);
+        await tester.pumpAndSettle();
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+      }
+      expect(fixture.servers.single, Uri.parse('tcp://room.example.org:9876'));
+      expect(fixture.controller.invitation(), link);
+      expect(fixture.controller.invitationCard, throwsStateError);
+      expect(find.textContaining('明文 TCP 已连接'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
     });
 
     test('重连期间拦截聊天和播放命令，恢复后按新片长纠偏', () async {
@@ -406,7 +470,12 @@ void registerSyncplayTests() {
     });
 
     testWidgets('创建房间自动生成房间名，退出再入房不带上次密码', (tester) async {
-      await tester.pumpWidget(const MaterialApp(home: Scaffold(body: Text('播放画面'))));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: const Scaffold(body: Text('播放画面')),
+        ),
+      );
       unawaited(fixture.controller.show(tester.element(find.text('播放画面'))));
       await tester.pumpAndSettle();
       final fields = find.byType(TextField);
@@ -414,6 +483,7 @@ void registerSyncplayTests() {
       await tester.enterText(fields.at(1), '甲');
       await tester.enterText(fields.at(2), 'fixture-only');
       await tester.ensureVisible(find.text('创建房间'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('创建房间'));
       await tester.pumpAndSettle();
       expect(fixture.controller.connected, isTrue);
@@ -429,6 +499,7 @@ void registerSyncplayTests() {
       await fixture.join();
       await tester.pumpWidget(
         MaterialApp(
+          theme: campusTheme(),
           home: Scaffold(
             body: Builder(
               builder: (context) =>

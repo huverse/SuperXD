@@ -134,6 +134,7 @@ void animeDownloadTests() {
       FutureOr<bool> Function()? before,
       FutureOr<bool> Function()? beforeDanmaku,
       AnimeDanDanClient? danDan,
+      AnimeSourceCookieJar? cookieJar,
     }) async {
       store = quota == null
           ? AnimeOfflineStore(root)
@@ -143,6 +144,7 @@ void animeDownloadTests() {
         onBeforeRequest: before ?? () => true,
         onBeforeDanmakuRequest: beforeDanmaku,
         danDan: danDan,
+        cookieJar: cookieJar,
         client: _DownloadClient(server.port, sent),
         episodeConcurrency: episodes,
         segmentConcurrency: segments,
@@ -575,6 +577,134 @@ void animeDownloadTests() {
       });
     }
 
+    test('观察到的 POST 主清单不重放，子清单导入变量，广告可选过滤，凭据隔离到来源和站点', () async {
+      final jar = AnimeSourceCookieJar();
+      final edge = Uri.parse('https://edge.example.org:8443/show');
+      expect(jar.save('src', edge, cookie: 'edge=example', userAgent: 'Sample'), isTrue);
+      await open(cookieJar: jar, segments: 1);
+      final request = AnimeDownloadRequest(
+        id: identity(),
+        url: media('series/manifest'),
+        kind: AnimeDownloadKind.hls,
+        headers: const {'Cookie': 'source=secret', 'User-Agent': 'Initial'},
+        manifestBody: '\uFEFF#EXTM3U\n#EXT-X-DEFINE:NAME="edge",VALUE="http://cdn.example.org:8080/"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=123\nhttps://edge.example.org:8443/show\n',
+        filterAds: true,
+      );
+      reply = (r) {
+        if (r.uri.path == '/show') {
+          final bytes = gzip.encode(utf8.encode(
+            '#EXTM3U\n#EXT-X-DEFINE:IMPORT="edge"\n'
+            '#EXTINF:10,secret\n{\$edge}a.ts\n#EXT-X-CUE-OUT:8\n#EXTINF:8,\nad.ts\n'
+            '#EXT-X-CUE-IN\n#EXTINF:5,\nb.ts\n#EXT-X-ENDLIST\n',
+          ));
+          r.response.headers.set('content-encoding', 'gzip');
+          r.response.add(bytes);
+        } else {
+          r.response.write(r.uri.path);
+        }
+      };
+      final dir = await download(request);
+      expect(paths(), ['/show', '/a.ts', '/b.ts']);
+      expect(sent.map((r) => r.method), everyElement('GET'));
+      expect(sent.map((r) => r.headers['cookie']), ['edge=example', null, 'edge=example']);
+      expect(sent.map((r) => r.headers['user-agent']), ['Sample', 'Initial', 'Sample']);
+      expect(sent[1].url.toString(), 'http://cdn.example.org:8080/a.ts');
+      for (final file in ['playlist.m3u8', 'meta.json']) {
+        expect(read(dir, file), isNot(contains('secret')));
+        expect(read(dir, file), isNot(contains('example.org')));
+      }
+    });
+
+    test('POST 清单暂停即丢弃旧会话，续传须重新解析，私网分片禁止下载', () async {
+      await open(segments: 1);
+      const ref = 'https://site.example.org/detail/123';
+      final id = AnimeOfflineId(
+        subjectId: 's1', episodeId: 'e1', sourceId: 'src', roadKey: 'main',
+        sourceDigest: animeSourceRefDigest(ref), sourceRef: ref, searchAlias: '合成别名',
+      );
+      AnimeDownloadRequest request(String body) => AnimeDownloadRequest(
+        id: id, url: media('post'), kind: AnimeDownloadKind.hls, manifestBody: body,
+      );
+      final block = hold();
+      reply = (r) async {
+        if (r.uri.path == '/b.ts') await block.future;
+        r.response.write(r.uri.path);
+      };
+      await queue.enqueue(request(_offlineVod));
+      await _waitDownload(() => paths().contains('/b.ts'));
+      await queue.pause(id.taskKey);
+      block.complete();
+      expect(queue.tasks.single.needsSource, isTrue);
+      await queue.resumeAll();
+      expect(queue.tasks.single.status, AnimeDownloadStatus.paused);
+      expect(paths(), ['/a.ts', '/b.ts']);
+      await queue.close();
+      await open(segments: 1);
+      expect(queue.tasks.single.id.sourceRef, ref);
+      expect(queue.tasks.single.id.searchAlias, '合成别名');
+      await queue.resume(id.taskKey, request: request(_offlineVod.replaceFirst('b.ts', 'http://127.0.0.1/b.ts')));
+      await idle();
+      expect(queue.tasks.single.error, AnimeDownloadError.restricted);
+      expect(paths(), ['/a.ts', '/b.ts']);
+      await queue.retry(id.taskKey, request: request(_offlineVod));
+      await published(request(_offlineVod));
+      expect(paths(), ['/a.ts', '/b.ts', '/b.ts']);
+    });
+
+    for (final mime in ['application/vnd.apple.mpegurl', 'application/octet-stream']) {
+      test('无后缀 HLS 识别 $mime，沿用跳转目录，不重复请求原地址', () async {
+        await open(segments: 1);
+        reply = (r) async {
+          if (r.uri.path == '/manifest') {
+            r.response.statusCode = 302;
+            r.response.headers.set('location', '/edge/list');
+          } else if (r.uri.path == '/edge/list') {
+            r.response.headers.set('content-type', mime);
+            r.response.bufferOutput = false;
+            r.response.write('#EXT');
+            await r.response.flush();
+            r.response.write(_offlineVod.substring(4));
+          } else {
+            r.response.write(r.uri.path);
+          }
+        };
+        final dir = await download(AnimeDownloadRequest(
+          id: identity(), url: media('manifest'), kind: AnimeDownloadKind.auto,
+        ));
+        expect(paths(), ['/manifest', '/edge/list', '/edge/a.ts', '/edge/b.ts']);
+        expect(read(dir, 'playlist.m3u8'), contains('seg_1.ts'));
+        expect(File('${dir.path}/video.mp4').existsSync(), isFalse);
+      });
+    }
+
+    test('无后缀的 MP4 按原始字节保存，不重复请求', () async {
+      await open();
+      final dir = await download(AnimeDownloadRequest(
+        id: identity(), url: media('video'), kind: AnimeDownloadKind.auto,
+      ));
+      expect(paths(), ['/video']);
+      expect(read(dir, 'video.mp4'), _mp4Start + _mp4End);
+    });
+
+    test('POST 清单预算覆盖等待指令与排队的任务，配额失败后返还', () async {
+      await open(quota: 1);
+      final body = _offlineVod.padRight(2 << 20);
+      AnimeDownloadRequest request(int index) => AnimeDownloadRequest(
+        id: identity(episode: 'ep$index'), url: media('post'), kind: AnimeDownloadKind.hls, manifestBody: body,
+      );
+      final limit = AnimeDownloadQueue.manifestBudgetBytes ~/ (body.length * 2);
+      final pending = [for (var i = 0; i < limit; i++) queue.enqueue(request(i))];
+      await expectLater(queue.enqueue(request(limit)), throwsStateError);
+      await Future.wait(pending);
+      expect(queue.tasks, hasLength(limit));
+      expect(queue.tasks.map((task) => task.error), everyElement(AnimeDownloadError.quota));
+      expect(queue.tasks.map((task) => task.needsSource), everyElement(isTrue));
+      await queue.enqueue(request(limit));
+      expect(queue.tasks, hasLength(limit + 1));
+      expect(sent, isEmpty);
+    });
+
     test('HLS 主清单和密钥不占分片进度，重复引用计入且断点复用不重下', () async {
       await open(segments: 1);
       final gate = hold();
@@ -753,7 +883,7 @@ void animeDownloadTests() {
       expect(sent, hasLength(1));
     });
 
-    test('跨主机重定向移除来源头，即使两站都在授权范围内', () async {
+    test('跨站跳转保留防盗链头，查询参数与验证会话仅给原站', () async {
       await open();
       reply = (r) {
         if (r.uri.path == '/video.mp4') {
@@ -768,27 +898,35 @@ void animeDownloadTests() {
           id: identity(),
           url: media('video.mp4'),
           kind: AnimeDownloadKind.mp4,
-          allowedHosts: const {_mediaHost, 'edge.example.org'},
-          headers: const {'Referer': 'https://source.example.org/'},
+          headers: const {
+            'Referer': 'https://media.example.org/?signed=example',
+            'Origin': 'https://source.example.org',
+            'Cookie': 'session=example',
+            'User-Agent': 'Sample',
+          },
         ),
       );
       expect(sent, hasLength(2));
-      expect(sent.first.headers['referer'], 'https://source.example.org/');
-      expect(sent.last.headers['referer'], isNull);
+      expect(sent.first.headers['referer'], 'https://media.example.org/?signed=example');
+      expect(sent.last.headers['referer'], 'https://media.example.org/');
+      expect(sent.last.headers['origin'], 'https://source.example.org');
+      expect(sent.last.headers['user-agent'], 'Sample');
+      expect(sent.first.headers['cookie'], 'session=example');
+      expect(sent.last.headers['cookie'], isNull);
     });
 
-    test('拒绝未授权的重定向主机', () async {
+    test('拒绝重定向至私网主机', () async {
       await open();
       reply = (r) {
         r.response.statusCode = 307;
-        r.response.headers.set('location', 'https://outside.example.org/clip');
+        r.response.headers.set('location', 'https://192.168.1.8:8443/clip');
       };
       await failed(movie(), AnimeDownloadError.restricted);
       expect(sent, hasLength(1));
     });
 
-    test('禁止外部注入登录凭据和续传请求头', () {
-      for (final name in ['Cookie', 'Authorization', 'Range', 'If-Range']) {
+    test('禁止外部注入授权令牌和续传请求头', () {
+      for (final name in ['Authorization', 'Range', 'If-Range']) {
         expect(
           () => AnimeDownloadRequest(
             id: identity(),
@@ -1337,6 +1475,14 @@ void animeDownloadTests() {
       expect(sent.single.headers['range'], isNull);
     });
 
+    test('无后缀的 Range 媒体按文件头区分 MP4 和其它资源', () async {
+      await open();
+      final directory = await download(movie(path: 'movie'));
+      expect(read(directory, 'video.mp4'), _mp4Start + _mp4End);
+      reply = (r) => r.response.write('wOFFexample');
+      await failed(movie(path: 'font', id: identity(episode: 'e2')), AnimeDownloadError.invalidMedia);
+    });
+
     for (final spaces in [0, 62, 64]) {
       test('标成 MP4 的播放清单不交给离线播放器，前导空格 $spaces 个', () async {
         await open();
@@ -1366,22 +1512,27 @@ void animeDownloadTests() {
       expect(sent, hasLength(2));
     });
 
-    test('签名扩展的路径限制同样约束同主机下载重定向', () async {
+    test('主视频允许动态路径，签名扩展的路径限制仍约束附件重定向', () async {
       await open();
       reply = (r) {
-        r.response.statusCode = 302;
-        r.response.headers.set('location', '/private/video.mp4');
+        if (r.uri.path == '/private/video.mp4') {
+          r.response.write(_mp4Start + _mp4End);
+        } else {
+          r.response.statusCode = 302;
+          r.response.headers.set('location', '/private/video.mp4');
+        }
       };
-      await failed(
+      await download(
         AnimeDownloadRequest(
           id: identity(),
           url: media('public/video.mp4'),
           kind: AnimeDownloadKind.mp4,
+          subtitle: media('public/subtitle'),
           allowTarget: (uri) => uri.path.startsWith('/public/'),
         ),
-        AnimeDownloadError.restricted,
       );
-      expect(paths(), ['/public/video.mp4']);
+      expect(paths(), ['/public/video.mp4', '/private/video.mp4', '/public/subtitle']);
+      expect(queue.tasks.single.sidecarStatus[AnimeSidecarKind.subtitle], AnimeSidecarStatus.failed);
     });
 
     test('长视频传输中扩展停用，后续块不能继续写入或交付成品', () async {

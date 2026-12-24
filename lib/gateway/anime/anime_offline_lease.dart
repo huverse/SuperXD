@@ -12,13 +12,14 @@ import 'package:superxd/local/anime_offline_store.dart';
 /// 单个文件描述符或 FileProvider 授权无法包含离线 HLS 的相对分片。
 /// 复用媒体网关的随机租约、请求限额和清单改写，只注入本机文件传输。
 final class AnimeOfflineLease {
-  AnimeOfflineLease._(this._publication, this._gateway, this.url, this.canCast);
+  AnimeOfflineLease._(this._publication, this._gateway, this.url);
 
   final AnimeOfflinePublication _publication;
   final AnimeMediaGateway _gateway;
   final Uri url;
-  // 清单中的离线密钥只能由本机内核经租约读取，不能把同一租约交给其他应用或设备。
-  final bool canCast;
+  // [人工决策-2026-12-24 17:20:00] 密钥与分片同属本机根租约，外播不单独暴露文件路径或密钥。
+  bool get canCast => _publication.isCurrent() && !_closed;
+  bool _closed = false;
 
   static Future<File> _published(
     AnimeOfflinePublication publication,
@@ -67,7 +68,7 @@ final class AnimeOfflineLease {
         generation: 1,
         isAuthorized: publication.isCurrent,
       );
-      return AnimeOfflineLease._(publication, gateway, lease.url, true);
+      return AnimeOfflineLease._(publication, gateway, lease.url);
     } catch (_) {
       await gateway.close();
       publication.detach(gateway.close);
@@ -116,12 +117,7 @@ final class AnimeOfflineLease {
         isAuthorized: publication.isCurrent,
         body: playlist,
       );
-      return AnimeOfflineLease._(
-        publication,
-        gateway,
-        lease.url,
-        !resources.keys.any((uri) => uri.path.endsWith('.key')),
-      );
+      return AnimeOfflineLease._(publication, gateway, lease.url);
     } catch (_) {
       await gateway.close();
       publication.detach(gateway.close);
@@ -130,6 +126,7 @@ final class AnimeOfflineLease {
   }
 
   Future<void> close() async {
+    _closed = true;
     await _gateway.close();
     _publication.detach(_gateway.close);
   }

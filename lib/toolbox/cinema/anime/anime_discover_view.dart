@@ -71,6 +71,7 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView>
   final _pages = PageController();
   final _scroll = {for (final feed in _Feed.values) feed: ScrollController()};
   _Feed _selected = _Feed.trending;
+  int? _animatingTo;
 
   @override
   void dispose() {
@@ -90,12 +91,19 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView>
 
   void _select(_Feed feed) {
     if (feed == _selected) return;
-    // 跨分栏直达，避免触发途经分栏的请求。
-    if (!CampusMotion.allowed(context) || (feed.index - _selected.index).abs() > 1) {
+    if (!CampusMotion.allowed(context)) {
+      _animatingTo = null;
       _pages.jumpToPage(feed.index);
     } else {
+      final delta = feed.index - _selected.index;
+      _animatingTo = feed.index;
+      if (delta.abs() > 2) _pages.jumpToPage(feed.index - delta.sign);
       unawaited(
-        _pages.animateToPage(feed.index, duration: const Duration(milliseconds: 320), curve: campusSpringCurve),
+        _pages
+            .animateToPage(feed.index, duration: const Duration(milliseconds: 300), curve: campusSpringCurve)
+            .whenComplete(() {
+              if (mounted && _animatingTo == feed.index) _animatingTo = null;
+            }),
       );
     }
   }
@@ -187,7 +195,10 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView>
                   child: PageView.builder(
                     controller: _pages,
                     itemCount: browse == null ? 1 : _Feed.values.length,
-                    onPageChanged: (index) => setState(() => _selected = _Feed.values[index]),
+                    onPageChanged: (index) {
+                      if (_animatingTo != null && index != _animatingTo) return;
+                      setState(() => _selected = _Feed.values[index]);
+                    },
                     itemBuilder: (_, index) {
                       final feed = _Feed.values[index];
                       final active = widget.active && _selected == feed;
@@ -256,10 +267,8 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
   AnimeCatalogSource? _source;
   DateTime? _queryDate;
   Completer<void>? _pending;
-  bool _automatic = false;
   Object? _error;
   bool _retryRefresh = false;
-  int? _manualFrom;
 
   @override
   bool get wantKeepAlive => true;
@@ -279,9 +288,9 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
 
   void _syncAccess() {
     final allowed = _browse?.autoBrowseAllowed == true;
-    if (!widget.active || (!allowed && _automatic)) _cancel();
+    if (!widget.active || !allowed) _cancel();
     if (widget.active && allowed && _loadedAt == null && _pending == null && _error == null) {
-      unawaited(_fetch(manual: false));
+      unawaited(_fetch(userInitiated: false));
     }
   }
 
@@ -312,7 +321,7 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
     if (position.hasContentDimensions &&
         position.pixels >= 0 &&
         position.extentAfter <= position.viewportDimension * 1.5) {
-      unawaited(_fetch(append: true, manual: false));
+      unawaited(_fetch(append: true, userInitiated: false));
     }
   }
 
@@ -337,14 +346,14 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
     }
   }
 
-  Future<void> _fetch({bool append = false, bool refresh = false, bool manual = true}) async {
+  Future<void> _fetch({bool append = false, bool refresh = false, bool userInitiated = true}) async {
     final browse = _browse;
-    if (!widget.active || browse == null || (append && (_pending != null || _next == null))) return;
+    if (!widget.active || browse == null || !browse.autoBrowseAllowed) return;
+    if (append && (_pending != null || _next == null)) return;
     _cancel();
     final pending = Completer<void>();
     final offset = append ? _next! : 0;
     setState(() {
-      _automatic = !manual;
       _pending = pending;
       _error = null;
     });
@@ -360,7 +369,7 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
               refresh: refresh,
               ranked: widget.feed == _Feed.ranking,
               source: append ? _source : null,
-              userInitiated: manual,
+              userInitiated: userInitiated,
               cancel: pending.future,
             );
       if (!mounted || pending.isCompleted) return;
@@ -368,13 +377,10 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
         if (!append) {
           _ids.clear();
           _items.clear();
-          _manualFrom = null;
           _loadedAt = DateTime.now().toUtc();
           _source = page.source;
           _queryDate = date;
         }
-        // 手动放行只覆盖本次请求，不能延伸到后续自动预取的封面。
-        _manualFrom = manual ? _manualFrom ?? _items.length : null;
         _items.addAll(page.items.where((item) => _ids.add(item.subjectId)));
         // 一页可能被完整滤除；仍须按上游原始偏移提供下一页。
         _next = page.hasMore && page.nextOffset > offset ? page.nextOffset : null;
@@ -384,7 +390,7 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
       if (!append && _next != null) WidgetsBinding.instance.addPostFrameCallback((_) => _prefetch());
     } catch (error, stack) {
       if (!mounted || pending.isCompleted) return;
-      if (!manual && !browse.autoBrowseAllowed) {
+      if (!browse.autoBrowseAllowed) {
         setState(() => _pending = null);
         return;
       }
@@ -600,7 +606,6 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
               sliver: AnimePosterGrid(
                 service: service,
                 subjects: _items,
-                manualFrom: _manualFrom,
                 density: density,
                 rankFrom: widget.feed == _Feed.ranking ? 1 : null,
                 onLongPress: density == AnimePosterDensity.cover ? _posterMenu : null,

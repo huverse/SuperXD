@@ -12,6 +12,8 @@ import 'package:superxd/domain/anime_export.dart';
 import 'package:superxd/domain/anime_offline_playlist.dart';
 import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/share_card.dart';
 
 const _invalid = FormatException('动漫导出文件无效');
 const _channel = MethodChannel('superxd/toolbox_files');
@@ -26,6 +28,20 @@ const _mime = {
 };
 
 Future<FileSystemEntityType> _type(String path) => FileSystemEntity.type(path, followLinks: false);
+
+// [人工决策-2026-12-24 17:20:00] 导出按公开番名和集号命名。禁用路径、双向控制符和隐藏文件名。
+String _episodeName(String? title, String? label) {
+  String clean(String? raw, int limit, String fallback) {
+    if (raw == null || !isPublicAnimeLabel(raw)) return fallback;
+    final safe = raw.replaceAll(RegExp(r'[/\\:*?"<>|#%]+'), ' ').replaceAll(RegExp(r'\s+'), ' ');
+    final part = String.fromCharCodes(safe.runes.take(limit)).replaceAll(RegExp(r'^[. ]+|[. ]+$'), '');
+    return part.isEmpty ? fallback : part;
+  }
+
+  final number = RegExp(r'^(?:ep:)?(\d{1,5}(?:\.\d+)?)$').firstMatch(label ?? '')?[1];
+  final episode = number == null ? clean(label, 16, '正片') : '第$number集';
+  return '${clean(title, 40, '动漫')} - $episode';
+}
 
 /// 只接受组合根给出的私有动漫目录。文件名、类型和导出路径均由本机生成。
 final class AnimeExternalExport {
@@ -46,7 +62,14 @@ final class AnimeExternalExport {
     }
   }
 
-  Future<bool> episode(String taskKey, AnimeExportKind kind, File source, {required bool Function() current}) async {
+  Future<bool> episode(
+    String taskKey,
+    AnimeExportKind kind,
+    File source, {
+    required bool Function() current,
+    String? title,
+    String? episodeLabel,
+  }) async {
     if (!current()) return false;
     await _checkBase();
     final downloads = p.join(_base.path, 'downloads');
@@ -66,8 +89,9 @@ final class AnimeExternalExport {
         await _type(source.path) != FileSystemEntityType.file) {
       throw _invalid;
     }
+    final display = _episodeName(title, episodeLabel);
     if (kind == AnimeExportKind.mp4 || kind == AnimeExportKind.subtitle) {
-      return _publish(source, current);
+      return _publish(source, current, display: display);
     }
     return _prepared(current, (folder) {
       final filename = switch (kind) {
@@ -77,7 +101,7 @@ final class AnimeExternalExport {
       };
       final target = File(p.join(folder.path, filename));
       return _prepare(source, target, kind);
-    });
+    }, display: display);
   }
 
   /// 等上一份临时包释放后再取快照，避免排队期间密钥变化或同时持有多份归档。
@@ -88,7 +112,7 @@ final class AnimeExternalExport {
       });
 
   /// 上次异常退出留下的临时包在下次导出前回收。大文件串行打包，避免同时占用多份磁盘空间。
-  Future<bool> _prepared(bool Function() current, Future<File> Function(Directory) prepare) =>
+  Future<bool> _prepared(bool Function() current, Future<File> Function(Directory) prepare, {String? display}) =>
       _staging.synchronized(() async {
         if (!current()) return false;
         await _checkBase();
@@ -102,7 +126,7 @@ final class AnimeExternalExport {
         try {
           if (!_session.hasMatch(p.basename(folder.path))) throw _invalid;
           final source = await prepare(folder);
-          return await _publish(source, current);
+          return await _publish(source, current, display: display);
         } finally {
           try {
             if (await folder.exists()) await folder.delete(recursive: true);
@@ -112,17 +136,30 @@ final class AnimeExternalExport {
         }
       });
 
-  Future<bool> _publish(File source, bool Function() current) async {
+  Future<bool> _publish(File source, bool Function() current, {String? display}) async {
     if (await _type(source.path) != FileSystemEntityType.file || await source.length() == 0) throw _invalid;
     if (!current()) return false;
     final extension = p.extension(source.path);
-    final id = const Uuid().v4().replaceAll('-', '');
+    // 原生导出器只接受随机名。完成后用返回的单个 URI 和本次随机名核对归属，再独占改名。
+    final temporary = 'Anime_${const Uuid().v4().replaceAll('-', '')}$extension';
     final uri = await _channel.invokeMethod<String>('publishAnime', {
       'source': source.path,
-      'filename': 'Anime_$id$extension',
+      'filename': temporary,
       'mimeType': _mime[extension]!,
     });
-    return uri != null && uri.isNotEmpty;
+    if (uri == null || uri.isEmpty) return false;
+    if (display == null) return true;
+    final rename = MethodChannel(campusIsOhos ? 'superxd/anime_resolve' : 'superxd/anime_cast');
+    try {
+      final renamed = await rename
+          .invokeMethod<bool>('renameExport', {'uri': uri, 'filename': temporary, 'displayName': '$display$extension'})
+          .timeout(const Duration(seconds: 10));
+      if (renamed != true) throw const AnimeExportRenameFailed();
+      return true;
+    } catch (error, stack) {
+      campusLog('[AnimeExport] action=rename errorType=${error.runtimeType}\n$stack');
+      throw const AnimeExportRenameFailed();
+    }
   }
 }
 

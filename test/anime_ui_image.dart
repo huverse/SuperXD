@@ -591,7 +591,7 @@ void imageTests() {
       },
     );
     await _preview(tester);
-    await awaitAnimeSearchResult(tester, '仅本机模式未联网');
+    await awaitAnimeSearchResult(tester, '联网设置已关闭动漫浏览');
     expect(images.fetched.single.url, Uri.parse(_url));
     expect(find.text('开始识别'), findsNothing);
     expect(images.urls, isEmpty);

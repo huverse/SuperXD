@@ -19,7 +19,6 @@ class AnimeAiringCard extends StatelessWidget {
     required this.subject,
     this.status,
     this.progress,
-    this.manualImages = false,
     this.allowImages = true,
   });
 
@@ -27,7 +26,6 @@ class AnimeAiringCard extends StatelessWidget {
   final AnimeSubject subject;
   final AnimeFollowStatus? status;
   final AnimeWatchProgress? progress;
-  final bool manualImages;
   final bool allowImages;
 
   @override
@@ -68,7 +66,7 @@ class AnimeAiringCard extends StatelessWidget {
             child: SizedBox(
               width: 72,
               height: 108,
-              child: AnimePosterImage.cover(allowImages ? subject : null, manual: manualImages),
+              child: AnimePosterImage.cover(allowImages ? subject : null),
             ),
           ),
           const SizedBox(width: CampusGap.medium),

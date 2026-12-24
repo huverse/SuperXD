@@ -43,8 +43,7 @@ Future<String> installAnimeAppSource(AnimeUiPorts ports) async {
     expected: AnimeSourceExpectation.rules([_rule.name], const []),
   );
   final installed = await extensions.installedSources();
-  expectSync(installed.single.enabled, isFalse);
-  await extensions.setEnabledAll(ids, true, expected: AnimeSourceExpectation.items(installed));
+  expectSync(installed.single.enabled, isTrue);
   return ids.single;
 }
 
@@ -364,7 +363,7 @@ void registerAnimeAppPortsTests() {
     test('绑定后撤销各项联网权限，诊断、检索、图搜、授权与同步不发出请求', () async {
       final id = await installAnimeAppSource(ports);
       network.denied.addAll({NetworkService.animeAuto, NetworkService.animeTracker, NetworkService.animeSync});
-      expect(ports.browse!.autoBrowseAllowed, isFalse);
+      expect(ports.browse!.autoBrowseAllowed, isTrue);
       await expectLater(ports.tracking!.connectPat('synthetic-pat'), denied);
       expect(await ports.tracking!.trackingAccount(), isNull);
       expect((await ports.webDav!.readWebDavProfile()).syncAllowed, isFalse);
@@ -373,6 +372,7 @@ void registerAnimeAppPortsTests() {
       expect(requests, isEmpty);
       expect((await ports.browse!.discover()).items.single.bangumiId, 42);
       network.denied.add(NetworkService.animeBrowse);
+      expect(ports.browse!.autoBrowseAllowed, isFalse);
       final cancel = Completer<void>();
       addTearDown(cancel.complete);
       await expectLater(ports.browse!.discover(refresh: true), denied);

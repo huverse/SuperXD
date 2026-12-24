@@ -2,10 +2,14 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:http/http.dart' as http;
+import 'package:superxd/domain/anime_kazumi_rule.dart'
+    show animeKazumiRuleLimit;
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_script_arbiter.dart';
 import 'package:superxd/local/anime_plugin_package.dart';
+import 'package:superxd/local/anime_plugin_store.dart'
+    show animePluginInstallLimit;
 
 /// 每次调用独立取消，实际传输与脚本均应监听 cancel。
 typedef AnimeSourceSearch<T> = Future<T> Function(
@@ -21,6 +25,7 @@ enum AnimeSearchStatus {
   coolingDown,
   denied,
   rateLimited,
+  needVerify,
 }
 
 final class AnimeSearchHit<T> {
@@ -240,7 +245,9 @@ final class AnimeSourceRouter {
     String query,
     Map<String, AnimeSourceSearch<T>> sources,
   ) {
-    if (sources.length > 128 || query.trim().isEmpty || query.length > 16384) {
+    if (sources.length > animeKazumiRuleLimit + animePluginInstallLimit ||
+        query.trim().isEmpty ||
+        query.length > 16384) {
       throw ArgumentError('搜索参数无效');
     }
     final snapshot = Map.of(sources);
@@ -322,6 +329,8 @@ final class AnimeSourceRouter {
             AnimeGatewayException(
               code: AnimeGatewayError.timeout,
             ) => AnimeSearchStatus.timeout,
+            AnimeGatewayException(requiresVerification: true) =>
+              AnimeSearchStatus.needVerify,
             AnimeGatewayException(code: AnimeGatewayError.denied) =>
               AnimeSearchStatus.denied,
             AnimeGatewayException(code: AnimeGatewayError.cancelled) =>
@@ -452,7 +461,7 @@ final class AnimeSourceRouter {
     required Future<void> cancel,
   }) async {
     if (_closed) throw _cancelled;
-    if (!animePublicHttps(origin) || origin.toString() != origin.origin) {
+    if (!animePublicHttp(origin) || origin.toString() != origin.origin) {
       throw const AnimeGatewayException(AnimeGatewayError.denied);
     }
     final ticket = _Ticket();
@@ -481,11 +490,11 @@ final class AnimeSourceRouter {
     if (ticket.cancelled) throw _cancelled;
     final timer = Stopwatch()..start();
     int? status, rtt;
-    var challenge = false;
+    Map<String, String> headers = const {};
     var restricted = false;
     var health = AnimeRouteHealth.unavailable;
     try {
-      if (!animePublicHttps(url) || manifest?.allows(url, 'GET') == false) {
+      if (!animePublicHttp(url) || manifest?.allows(url, 'GET') == false) {
         throw const AnimeGatewayException(AnimeGatewayError.denied);
       }
       var remaining = probeTimeout;
@@ -537,18 +546,14 @@ final class AnimeSourceRouter {
               );
               _window.coolDown(url, delay ?? const Duration(seconds: 30));
             }
-            challenge =
-                status == 403 ||
-                animeHeader(head.headers, 'cf-mitigated')?.toLowerCase() ==
-                    'challenge';
+            headers = head.headers;
             final html =
                 animeHeader(
-                  head.headers,
+                  headers,
                   'content-type',
                 )?.toLowerCase().contains('text/html') ??
                 false;
-            return !challenge &&
-                    (status == 503 || status == 200 && html) &&
+            return (status == 403 || status == 503 || status == 200 && html) &&
                     (head.contentLength ?? 0) <= 2 << 20
                 ? CampusHttpStreamDecision.accept
                 : CampusHttpStreamDecision.reject;
@@ -567,13 +572,10 @@ final class AnimeSourceRouter {
       } on _EnoughPrefix {
         // 只识别验证页的有界前缀。
       }
-      final text = prefix.toString().toLowerCase();
       health = switch (status ?? 0) {
         429 => AnimeRouteHealth.rateLimited,
-        _
-            when challenge ||
-                text.contains('_cf_chl_opt') ||
-                text.contains('<title>just a moment') =>
+        final code
+            when animeRequiresVerification(code, headers, prefix.toString()) =>
           AnimeRouteHealth.needVerify,
         >= 200 && < 300 => AnimeRouteHealth.ok,
         _ => AnimeRouteHealth.unavailable,

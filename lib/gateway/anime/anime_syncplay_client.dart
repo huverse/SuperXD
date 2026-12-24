@@ -6,7 +6,11 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:superxd/domain/anime_media_resolve.dart' show campusPublicUrl;
+import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/share_card.dart' show isPublicAnimeLabel;
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 
 typedef _Json = Map<String, dynamic>;
@@ -35,17 +39,12 @@ bool _chat(Object? value) =>
 bool _label(Object? value, int max) =>
     value is String && value.length <= max && value.trim().isNotEmpty && !RegExp(r'[\x00-\x1f\x7f]').hasMatch(value);
 
-/// 邀请卡只交付一次。跨设备的消费与防重放由私信投递层负责。
+/// [人工决策-2026-12-24 17:20:00] 房间邀请可重复分享，只交付公开信息。
 final class SyncPlayInvitation {
   SyncPlayInvitation({required this.room, required this.title, required this.episode}) {
-    final link = RegExp(
-      r'://|www\.|(?:^|\s)//|%3a%2f%2f|(?:^|[\s?&;])(?:bearer\s+|(?:token|access_token|password|key|authorization|cookie)\s*[:=])',
-      caseSensitive: false,
-    );
-    if (!_label(room, 128) ||
-        !_label(title, 160) ||
-        !_label(episode, 64) ||
-        [room, title, episode].any(link.hasMatch)) {
+    if (!isPublicAnimeLabel(room, maxLength: 128) ||
+        !isPublicAnimeLabel(title, maxLength: 160) ||
+        !isPublicAnimeLabel(episode, maxLength: 64)) {
       throw ArgumentError('无效的一起看邀请');
     }
   }
@@ -53,16 +52,10 @@ final class SyncPlayInvitation {
   final String room;
   final String title;
   final String episode;
-  bool _used = false;
-
-  Map<String, String> take() {
-    if (_used) throw StateError('邀请已分享');
-    _used = true;
-    return Map.unmodifiable({'room': room, 'title': title, 'episode': episode});
-  }
+  Map<String, String> take() => Map.unmodifiable({'room': room, 'title': title, 'episode': episode});
 }
 
-/// 文件名是稳定的跨番源身份，完全不携带播放地址、标题或本机文件路径。
+/// SuperXD 房间的文件名是跨番源身份，不带标题、播放地址或本机路径。
 final class SyncPlayIdentity {
   SyncPlayIdentity({required this.subjectId, required this.episodeId, required this.cutDurationMs}) {
     if (!_id.hasMatch(subjectId) ||
@@ -120,6 +113,105 @@ final class SyncPlayIdentity {
   int get hashCode => Object.hash(subjectId, episodeId, cutDurationMs);
 }
 
+// [人工决策-2026-12-24 17:20:00] 普通房间允许按公开片名和集号互认。
+// 只使用完整文件名，不读取群友提供的路径、链接或播放列表内容。
+final class _StandardEpisode {
+  _StandardEpisode(List<String> names, this.episode)
+    : titles = [
+        for (final name in names.take(24))
+          if (isPublicAnimeLabel(name, maxLength: 160)) name.trim(),
+      ];
+
+  static const toleranceSeconds = 2;
+  final AnimeEpisode episode;
+  final List<String> titles;
+  late final _keys = titles.map(_fold).where((key) => key.isNotEmpty).toSet();
+  static final _unsafe = RegExp(r'[/\\]|[?#].*=');
+  static final _kazumi = RegExp(r'^(\d{1,12})\[(\d{1,6})\]$');
+  static final _release = RegExp(
+    r'[ ._-]*(?:\[(?!(?:s\d{1,3})?(?:ep?|episode|第|sp|ova|oad|op|ed|pv|mad|movie)?\d{1,6}(?:话|話|集)?\])'
+    r'[^\]]{1,64}\]|\([^()]{1,64}\)|(?:480|576|720|1080|1440|2160)p|x26[45]|hevc|avc|web-dl)$',
+  );
+  static final _ext = RegExp(r'\.(?:mp4|mkv|webm|mov|ts|avi|m4v|flv|m3u8)$');
+  static final _group = RegExp(r'^\[[^\]]{1,64}\]\s*');
+  // 数字之间的分隔符有语义，不能把 1.5 或 1-5 合并成第 15 集。
+  static final _separators = RegExp(r'[\s._·:~!?"「」『』()\[\]【】–—-]+');
+  static final _number = RegExp(
+    r'^\.?(?:s(\d{1,3}))?(ep?|episode|第|sp|ova|oad|op|ed|pv|mad|movie)?(\d{1,6})(?:v\d)?(?:话|話|集)?$',
+  );
+
+  static String _width(String name) =>
+      name.replaceAllMapped(RegExp(r'[！-～]'), (m) => String.fromCharCode(m[0]!.codeUnitAt(0) - 0xfee0)).toLowerCase();
+  static String _fold(String name) {
+    final raw = _width(name);
+    bool digit(int i) => i >= 0 && i < raw.length && raw.codeUnitAt(i) >= 48 && raw.codeUnitAt(i) <= 57;
+    return raw.replaceAllMapped(_separators, (m) => digit(m.start - 1) && digit(m.end) ? '.' : '');
+  }
+
+  bool forIdentity(SyncPlayIdentity id) =>
+      episode.subjectId == id.subjectId &&
+      episode.episodeId == id.episodeId &&
+      !id.episodeId.startsWith('src:') &&
+      episode.kind != AnimeEpisodeKind.other &&
+      episode.episodeNumber >= 1 &&
+      episode.episodeNumber <= 999999 &&
+      episode.episodeNumber == episode.episodeNumber.truncate();
+
+  String? get fileName {
+    final title = titles.firstOrNull;
+    if (title == null || _unsafe.hasMatch(_width(title))) return null;
+    final kind = episode.kind == AnimeEpisodeKind.main ? 'EP' : episode.kind.name.toUpperCase();
+    final season = RegExp(r'^s([1-9]\d{0,2})$').firstMatch(episode.seasonId)?[1];
+    final prefix = season == null || season == '1' ? '' : 'S${season.padLeft(2, '0')}';
+    return '$title - $prefix$kind${episode.episodeNumber.toInt().toString().padLeft(2, '0')}';
+  }
+
+  bool matches(String name, Object? duration, SyncPlayIdentity id) {
+    if (!forIdentity(id)) return false;
+    final raw = _width(name.trim());
+    if (_unsafe.hasMatch(raw)) return false;
+    // Kazumi v2.5.1 使用固定的占位片长，须同时核对 Bangumi 条目和正片集号。
+    final kazumi = _kazumi.firstMatch(raw);
+    if (kazumi != null) {
+      return episode.kind == AnimeEpisodeKind.main &&
+          episode.subjectId == 'bgm:${kazumi[1]}' &&
+          int.parse(kazumi[2]!) == episode.episodeNumber;
+    }
+    if (duration != null &&
+        (duration is! num ||
+            !duration.isFinite ||
+            duration < 0 ||
+            duration != 0 && (duration - id.cutDurationMs / 1000).abs() > toleranceSeconds)) {
+      return false;
+    }
+    var stem = raw.replaceFirst(_ext, '');
+    // 清理片尾发布标签时保留 [01] 这类集号。
+    for (var i = 0; i < 8; i++) {
+      final shorter = stem.replaceFirst(_release, '');
+      if (shorter == stem) break;
+      stem = shorter;
+    }
+    for (final key in {_fold(stem), _fold(stem.replaceFirst(_group, ''))}) {
+      for (final title in _keys) {
+        if (!key.startsWith(title)) continue;
+        final suffix = _number.firstMatch(key.substring(title.length));
+        if (suffix == null || int.parse(suffix[3]!) != episode.episodeNumber) continue;
+        if (suffix[1] != null) {
+          final season = int.parse(suffix[1]!);
+          if (episode.seasonId != 's$season') continue;
+        }
+        final kind = switch (suffix[2]) {
+          null || 'e' || 'ep' || 'episode' || '第' => 'main',
+          'oad' => 'ova',
+          final marker => marker,
+        };
+        if (kind == episode.kind.name) return true;
+      }
+    }
+    return false;
+  }
+}
+
 enum SyncPlayEventType { connected, disconnected, reconnecting, mismatch, episode, playback, users, error }
 
 final class SyncPlayEvent {
@@ -174,6 +266,7 @@ final class AnimeSyncPlayClient {
     required this._identity,
     String? password,
     bool allowInsecureLan = false,
+    bool allowPlainTcp = false,
     this.securityContext,
     this.onBeforeConnect,
     this.autoReconnect = true,
@@ -182,10 +275,11 @@ final class AnimeSyncPlayClient {
     this.timeout = const Duration(seconds: 10),
     DateTime Function()? now,
     Stopwatch? playbackClock,
-  }) : _now = now ?? DateTime.now,
+  }) : _allowLan = allowInsecureLan && _privateLiteral(endpoint.host),
+       _now = now ?? DateTime.now,
        _playing = playbackClock ?? Stopwatch(),
        _password = password == null || password.isEmpty ? null : md5.convert(utf8.encode(password)).toString() {
-    // [人工决策-2026-12-23 19:05:06] 默认 TLS，明文仅供显式选择的局域网测试。
+    // [人工决策-2026-12-24 17:20:00] 公网明文须单独开启，禁止发送密码摘要，TLS 失败不降级。
     if (!const {'syncplay', 'starttls', 'tls', 'https', 'tcp'}.contains(endpoint.scheme) ||
         endpoint.host.isEmpty ||
         endpoint.userInfo.isNotEmpty ||
@@ -193,7 +287,8 @@ final class AnimeSyncPlayClient {
         endpoint.hasFragment ||
         !{'', '/'}.contains(endpoint.path) ||
         endpoint.hasPort && (endpoint.port < 1 || endpoint.port > 65535) ||
-        endpoint.scheme == 'tcp' && (!allowInsecureLan || !_privateLiteral(endpoint.host) || _password != null) ||
+        !_allowLan && campusPublicUrl(Uri(scheme: 'https', host: endpoint.host).toString()) == null ||
+        endpoint.scheme == 'tcp' && (!allowPlainTcp && !_allowLan || _password != null) ||
         !_label(username, 128) ||
         !_label(room, 128) ||
         heartbeat.inMilliseconds <= 0 ||
@@ -204,6 +299,7 @@ final class AnimeSyncPlayClient {
   }
 
   final Uri endpoint;
+  final bool _allowLan;
   final String username;
   final String room;
   final String? _password;
@@ -227,8 +323,33 @@ final class AnimeSyncPlayClient {
   bool _disposed = false;
   bool get connected => _self != null;
   final _idle = Stopwatch();
-  final _peers = <String, SyncPlayIdentity?>{};
-  List<SyncPlayIdentity?> _playlist = const [];
+  final _peers = <String, _Json?>{};
+  List<String?> _playlist = const [];
+  _StandardEpisode? _episode;
+
+  void configureFile(List<String> titles, AnimeEpisode episode) {
+    _episode = _StandardEpisode(titles, episode);
+  }
+
+  bool get _superXdRoom => room.startsWith('SXD-') || room.startsWith('sxd1-');
+
+  Map<String, Object> get _file {
+    final episode = _episode;
+    if (episode == null || !episode.forIdentity(_identity) || _superXdRoom) {
+      return _identity.file;
+    }
+    final name = episode.fileName;
+    return name == null ? _identity.file : {'name': name, 'duration': _identity.cutDurationMs / 1000, 'size': 0};
+  }
+
+  SyncPlayIdentity? _readFile(Object? file) {
+    if (file is! _Json) return null;
+    final name = file['name'];
+    if (!_label(name, 512)) return null;
+    if ((name as String).startsWith(SyncPlayIdentity._prefix)) return SyncPlayIdentity.fromFile(file);
+    return _episode?.matches(name, file['duration'], _identity) == true ? _identity : null;
+  }
+
   final _pendingPings = <double>{};
   double? _rttMs;
   double? _lastEcho;
@@ -249,7 +370,7 @@ final class AnimeSyncPlayClient {
   }
 
   Future<void> _join({required bool retrying}) async {
-    final wire = _Wire(timeout);
+    final wire = _Wire(timeout, allowLan: _allowLan);
     _wire = wire;
     try {
       if (onBeforeConnect case final guard?) {
@@ -372,7 +493,7 @@ final class AnimeSyncPlayClient {
     _clientAck = 0;
     _setPlayback(0, true);
     await session.send({
-      'Set': {'file': identity.file},
+      'Set': {'file': _file},
     });
   }
 
@@ -432,9 +553,17 @@ final class AnimeSyncPlayClient {
       }
       _self = hello['username'] as String;
       wire.push({
-        'Set': {'file': _identity.file},
+        'Set': {'file': _file},
       });
       wire.push({'List': null});
+      final features = hello['features'];
+      if (features is _Json && features['readiness'] == true) {
+        wire.push({
+          'Set': {
+            'ready': {'isReady': true, 'manuallyInitiated': false},
+          },
+        });
+      }
       wire.accept();
       _heartbeatTimer = Timer.periodic(heartbeat, (timer) {
         if (_wire != wire) return;
@@ -477,15 +606,13 @@ final class AnimeSyncPlayClient {
     if (state is _Json) _handleState(wire, state);
   }
 
-  /// 服务端可能同步共享列表。只识别我方编码的文件名，不打开列表中的路径或网址。
+  /// 列表只缓存有界名称，选择时根据当时播放的剧集重新匹配。
   void _playlistEvent(_Json set) {
     final change = set['playlistChange'];
     if (change is _Json) {
       final files = change['files'];
       _playlist = files is List<Object?> && files.length <= 512
-          ? [
-              for (final file in files) SyncPlayIdentity.fromFile({'name': file}),
-            ]
+          ? [for (final file in files) _label(file, 512) ? file as String : null]
           : const [];
     }
     final selected = set['playlistIndex'];
@@ -493,7 +620,8 @@ final class AnimeSyncPlayClient {
     final user = selected['user'];
     final name = _label(user, 128) ? user as String : null;
     final index = selected['index'];
-    final id = index is int && index >= 0 && index < _playlist.length ? _playlist[index] : null;
+    if (index == null) return;
+    final id = index is int && index >= 0 && index < _playlist.length ? _readFile({'name': _playlist[index]}) : null;
     if (id != _identity) {
       if (name != null) {
         _peers.remove(name);
@@ -522,8 +650,13 @@ final class AnimeSyncPlayClient {
       }
       if (_peers.length >= 512 && !_peers.containsKey(name)) throw _protocol;
       if (info.containsKey('file')) {
-        final id = SyncPlayIdentity.fromFile(info['file']);
-        _peers[name] = id;
+        final file = info['file'];
+        // 对方可能先于本机切集。仅保留文件名与片长，收到控制时按当前剧集复核。
+        final record = _peers[name] =
+            file is _Json && _label(file['name'], 512) && (file['duration'] == null || file['duration'] is num)
+            ? {'name': file['name'], 'duration': file['duration']}
+            : null;
+        final id = _readFile(record);
         if (id != _identity) _identityWarning(name, id);
       } else if (event is _Json && event['joined'] == true) {
         _peers[name] = null;
@@ -603,20 +736,26 @@ final class AnimeSyncPlayClient {
     var valid = true;
     int? targetMs;
     bool? targetPaused;
-    if (remote is _Json && remote['setBy'] != _self) {
-      final by = remote['setBy'];
-      final sender = by is String ? by : null;
-      final id = _peers[sender];
+    // 空房的初始时钟可能不带设置者，不能当成陌生成员的播放命令。
+    if (remote is _Json && _label(remote['setBy'], 128) && remote['setBy'] != _self) {
+      final sender = remote['setBy'] as String;
+      final file = _peers[sender];
+      final id = _readFile(file);
+      // 普通房间片尾沿用文件匹配的时长容差。目标和回执都截到本地片尾，旧身份仍严格校验。
+      final name = file?['name'];
+      final grace = !_superXdRoom && name is String && !name.startsWith(SyncPlayIdentity._prefix)
+          ? _StandardEpisode.toleranceSeconds
+          : 0;
       final position = remote['position'];
       final paused = remote['paused'];
       // 状态可以否决旧文件声明，但不能代替 Set 或 List 授权新身份。
       final conflict = [
         remote,
         state,
-      ].where((data) => data.containsKey('file') && SyncPlayIdentity.fromFile(data['file']) != _identity).firstOrNull;
+      ].where((data) => data.containsKey('file') && _readFile(data['file']) != _identity).firstOrNull;
       if (conflict != null) {
         _peers.remove(sender);
-        _identityWarning(sender, SyncPlayIdentity.fromFile(conflict['file']));
+        _identityWarning(sender, _readFile(conflict['file']));
         valid = false;
       } else if (id != _identity) {
         _identityWarning(sender, id);
@@ -624,7 +763,7 @@ final class AnimeSyncPlayClient {
       } else if (position is! num ||
           !position.isFinite ||
           position < 0 ||
-          position > _identity.cutDurationMs / 1000 ||
+          position > _identity.cutDurationMs / 1000 + grace ||
           paused is! bool) {
         throw _protocol;
       } else if (_clientAck == 0) {
@@ -668,7 +807,9 @@ SyncPlayException _failureOf(Object error) => switch (error) {
 /// 连接同时持有原始 TCP 和 TLS 层，握手卡住也能从底层取消。
 /// 每条写入有回执，部分写入仅在下次可写通知时继续。
 final class _Wire {
-  _Wire(this.timeout);
+  _Wire(this.timeout, {required this.allowLan});
+
+  final bool allowLan;
 
   static const _maxLine = 64 << 10;
   final Duration timeout;
@@ -709,10 +850,7 @@ final class _Wire {
   Future<void> _dial(Uri endpoint, SecurityContext? context) async {
     try {
       final port = endpoint.hasPort || endpoint.scheme == 'https' ? endpoint.port : 8999;
-      final attempt = await RawSocket.startConnect(
-        endpoint.scheme == 'tcp' ? InternetAddress(endpoint.host) : endpoint.host,
-        port,
-      );
+      final attempt = await RawSocket.startConnect(endpoint.host, port);
       _attempt = attempt;
       if (failure != null) attempt.cancel();
       final tcp = await attempt.socket;
@@ -722,6 +860,9 @@ final class _Wire {
         return;
       }
       _tcp = _channel = tcp;
+      if (!allowLan && !campusPublicPeer(tcp.remoteAddress)) {
+        throw const SyncPlayException(SyncPlayFailure.rejected);
+      }
       tcp.setOption(SocketOption.tcpNoDelay, true);
       final startTls = endpoint.scheme == 'starttls' || endpoint.scheme == 'syncplay';
       StreamSubscription<RawSocketEvent>? subscription;

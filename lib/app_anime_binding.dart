@@ -8,7 +8,8 @@ import 'package:superxd/device/anime_widget_publisher.dart';
 import 'package:superxd/domain/anime_kazumi_rule.dart'
     show AnimeKazumiRule, AnimeRuleChaptersResult, AnimeRuleSearchResult;
 import 'package:superxd/domain/anime_models.dart';
-import 'package:superxd/domain/anime_plugin_models.dart' show AnimeExtensionTrust, AnimePluginRepo, AnimeRepoRefreshStatus;
+import 'package:superxd/domain/anime_plugin_models.dart'
+    show AnimeExtensionRepoPreview, AnimeExtensionTrust, AnimePluginRepo, AnimeRepoRefreshStatus;
 import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_clock.dart';
@@ -20,6 +21,8 @@ import 'package:superxd/gateway/anime/anime_bangumi_sync.dart';
 import 'package:superxd/gateway/anime/anime_extension_service.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
+import 'package:superxd/gateway/anime/anime_kazumi_catalog.dart';
+import 'package:superxd/gateway/anime/anime_script_arbiter.dart' show runAnimeParser;
 import 'package:superxd/gateway/anime/anime_trace_moe_client.dart';
 import 'package:superxd/gateway/anime/anime_webdav_sync.dart' as dav;
 import 'package:superxd/local/anime_plugin_package.dart' show AnimePluginPackage;
@@ -29,6 +32,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_image_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_kazumi_shop.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_rule_test_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_settings_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_merge.dart';
@@ -55,7 +59,9 @@ AnimeUiPorts bindAnimeGatewayUi(
     images: catalog,
     sources: sources,
     extensions: extensions,
+    officialCenter: Uri.parse('https://huverse.github.io/superxd-plugins-hub/anime/catalog.json'),
     ruleTest: extensions,
+    runRuleSample: runAnimeParser,
     downloads: AnimeDownloadBinding(port, sources),
     tracking: AnimeTrackingBinding(port),
     webDav: AnimeWebDavBinding(port),
@@ -135,8 +141,9 @@ final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, Ani
   final AnimeGatewayWorkspace workspace;
   final void Function(AnimeCalendarWeek)? onCalendar;
 
+  // [人工决策-2026-12-24 17:20:00] 打开动漫页面就可以读取目录与封面，后台维护仍单独检查 animeAuto。
   @override
-  bool get autoBrowseAllowed => workspace.allows(NetworkService.animeBrowse, userInitiated: false);
+  bool get autoBrowseAllowed => browseAllowed;
 
   @override
   bool get browseAllowed => workspace.allows(NetworkService.animeBrowse);
@@ -151,7 +158,9 @@ final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, Ani
   }
 
   AnimeSubject _subject(catalog.AnimeBangumiSubject item) {
-    if (item.type != 2 || item.nsfw) throw const AnimeGatewayException(AnimeGatewayError.invalidResponse);
+    if (item.type != 2 || !workspace.bangumi.visible(item)) {
+      throw const AnimeGatewayException(AnimeGatewayError.invalidResponse);
+    }
     return AnimeSubject(
       subjectId: 'bgm:${item.id}',
       bangumiId: item.id,
@@ -408,11 +417,11 @@ final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, Ani
     final subjects = <int, AnimeSubject>{
       subjectId: root ?? _subject(graph.subjects[subjectId] ?? await client.fetchSubjectDetail(subjectId)),
       for (final entry in graph.subjects.entries)
-        if (entry.key != subjectId && !entry.value.nsfw) entry.key: _subject(entry.value),
+        if (entry.key != subjectId && client.visible(entry.value)) entry.key: _subject(entry.value),
     };
     List<AnimeSubject> group(Iterable<catalog.AnimeBangumiSubject> items) => [
       for (final item in items)
-        if (!item.nsfw) subjects[item.id] ?? _subject(item),
+        if (client.visible(item)) subjects[item.id] ?? _subject(item),
     ];
     return AnimeSeries(
       watchOrder: [for (final id in graph.watchOrder) ?subjects[id]],
@@ -427,7 +436,7 @@ final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, Ani
       },
       books: [
         for (final book in graph.relatedBooks)
-          if (!book.nsfw && book.title.isNotEmpty)
+          if (client.visible(book) && book.title.isNotEmpty)
             (
               bangumiId: book.id,
               title: book.title,
@@ -602,9 +611,29 @@ final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, Ani
 }
 
 /// 将扩展包映射为授权摘要。脚本和归档不会交给页面，确认的版本在服务持锁期间复查。
-final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestPort {
+final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestPort, AnimeKazumiShopPort {
   const AnimeExtensionBinding(this.workspace);
   final AnimeGatewayWorkspace workspace;
+
+  @override
+  String get kazumiRepository => workspace.currentSettings.kazumiRepository;
+
+  @override
+  Future<void> saveKazumiRepository(String raw) => workspace.updateSettings(
+    (settings) => settings.copyWith(kazumiRepository: AnimeKazumiCatalog.normalize(raw)),
+  );
+
+  @override
+  Future<List<AnimeKazumiOffer>> kazumiIndex(String repository, Future<void> cancel) =>
+      workspace.kazumiCatalog.index(repository, cancel);
+
+  @override
+  Future<String> kazumiRule(String repository, String name, String version, Future<void> cancel) =>
+      workspace.kazumiCatalog.rule(repository, name, version, cancel);
+
+  @override
+  Future<AnimeExtensionRepoPreview> inspectExtensionRepo(Uri url, {String? expectedFingerprint}) =>
+      workspace.extensions.inspectExtensionRepo(url, expectedFingerprint: expectedFingerprint);
 
   AnimeExtensionVersion? _version(AnimePluginPackage? package) {
     if (package == null) return null;
@@ -719,6 +748,12 @@ final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestP
     version: item.version,
     sha256: item.sha256,
     url: item.url,
+    name: item.name,
+    summary: item.summary,
+    changelog: item.changelog,
+    lang: item.lang,
+    iconUrl: item.iconUrl,
+    maxContentRating: item.maxContentRating,
     compatible: item.minAppBuild <= workspace.extensions.appBuild,
   );
 

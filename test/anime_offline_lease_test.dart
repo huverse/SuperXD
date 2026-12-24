@@ -283,12 +283,18 @@ void main() {
     expect((await read(video)).bodyBytes, [3, 4, 5, 6, 7]);
   });
 
-  test('含本地密钥的清单只能在本机播放，普通分片清单允许外播', () async {
-    expect((await open()).canCast, isFalse);
+  test('含密钥与普通清单都可外播，关闭后不可复用', () async {
+    final media = await open();
+    expect(media.canCast, isTrue);
+    await media.close();
+    expect(media.canCast, isFalse);
     await playlist.writeAsString(
       _playlist.replaceFirst(RegExp(r'#EXT-X-KEY:[^\n]+\n'), ''),
     );
-    expect((await open()).canCast, isTrue);
+    final plain = await open();
+    expect(plain.canCast, isTrue);
+    await store.deleteEpisode(_id.taskKey);
+    expect(plain.canCast, isFalse);
   });
 
   test('离线分片响应 HEAD、单段 Range 与越界请求', () async {

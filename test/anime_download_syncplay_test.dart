@@ -11,6 +11,7 @@ import 'package:superxd/domain/anime_export.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/gateway/anime/anime_dandan_client.dart';
 import 'package:superxd/gateway/anime/anime_download_queue.dart';
+import 'package:superxd/gateway/anime/anime_gateway_http.dart' show AnimeSourceCookieJar;
 import 'package:superxd/gateway/anime/anime_syncplay_client.dart';
 import 'package:superxd/local/anime_offline_store.dart';
 

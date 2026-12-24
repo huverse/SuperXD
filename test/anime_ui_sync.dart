@@ -238,12 +238,9 @@ class _Scene {
 
   Future<void> startBatch() async {
     await tap('预览变更');
-    await press(find.textContaining('合并收藏'));
     tracker.gate = Completer<void>();
-    await tester.tap(find.text('确认合并'));
-    for (var frame = 0; frame < 20 && find.byType(CampusGlassDialog).evaluate().isNotEmpty; frame++) {
-      await tester.pump(const Duration(milliseconds: 60));
-    }
+    await tester.tap(find.textContaining('合并收藏'));
+    await tester.pump();
     expect(find.byType(CampusGlassDialog), findsNothing);
     expect(find.text('已处理 1 / 2'), findsOneWidget);
     expect(tester.widget<CampusProgressRing>(find.byType(CampusProgressRing)).progress, .5);
@@ -356,7 +353,7 @@ void syncTests() {
     expect(find.textContaining('合成短评'), findsNothing);
     await scene.press(find.byKey(const ValueKey('tracker-select-42')));
     await scene.press(find.textContaining('合并收藏'));
-    await scene.tap('确认合并');
+    expect(find.byType(CampusGlassDialog), findsNothing);
     expect(scene.tracker.writes.single, {42, 91});
     expect(scene.tracker.episodeCommits, 0);
   });
@@ -370,7 +367,7 @@ void syncTests() {
     expect(find.textContaining('合并收藏'), findsNothing);
     await scene.tap('分集进度');
     await scene.tap('同步分集');
-    await scene.tap('确认同步');
+    expect(find.byType(CampusGlassDialog), findsNothing);
     expect(scene.tracker.episodeCommits, 1);
     expect(scene.tracker.writes, isEmpty);
     expect(scene.tracker.requests, [42]);
@@ -413,12 +410,11 @@ void syncTests() {
     expect(find.text('吐槽  旧评价 → 合成短评'), findsOneWidget);
     expect(find.text('标签  冒险 → 日常'), findsOneWidget);
     await scene.press(find.textContaining('合并收藏'));
-    await scene.tap('确认合并');
+    expect(find.text('确认覆盖'), findsOneWidget);
     expect(scene.tracker.writes, isEmpty);
     await scene.tap('取消');
     expect(scene.tracker.writes, isEmpty);
     await scene.press(find.textContaining('合并收藏'));
-    await scene.tap('确认合并');
     await scene.tap('确认覆盖');
     expect(scene.tracker.writes, [
       {42, 91},
@@ -706,16 +702,14 @@ void syncTests() {
     expect(scene.tracker.writes, isEmpty);
   });
 
-  _syncTest('收藏取消确认不写，勾选变化只提交选中条目', (tester, scene) async {
+  _syncTest('收藏预览不写，点合并直接提交选中条目', (tester, scene) async {
     await scene.open();
     await scene.tap('预览变更');
     await scene.press(find.byKey(const ValueKey('tracker-select-42')));
     expect(tester.widget<Checkbox>(find.byKey(const ValueKey('tracker-select-42'))).value, isFalse);
-    await scene.press(find.textContaining('合并收藏'));
-    await scene.tap('取消');
     expect(scene.tracker.writes, isEmpty);
     await scene.press(find.textContaining('合并收藏'));
-    await scene.tap('确认合并');
+    expect(find.byType(CampusGlassDialog), findsNothing);
     expect(scene.tracker.writes, [
       {91},
     ]);
@@ -752,16 +746,16 @@ void syncTests() {
     expect(tester.takeException(), isNull);
   });
 
-  _syncTest('分集预览分开列真实推送与拉取编号，确认后单独回写', (tester, scene) async {
+  _syncTest('分集预览分开列真实推送与拉取编号，点同步直接回写', (tester, scene) async {
     await scene.open();
     await scene.tap('预览变更');
     await scene.tap('分集进度');
     expect(scene.tracker.requests, [42]);
     expect(find.text('推送已看 #15342'), findsOneWidget);
     expect(find.text('拉取已看 #15433'), findsOneWidget);
-    await scene.tap('同步分集');
     expect(scene.tracker.episodeCommits, 0);
-    await scene.tap('确认同步');
+    await scene.tap('同步分集');
+    expect(find.byType(CampusGlassDialog), findsNothing);
     expect(scene.tracker.episodeCommits, 1);
     expect(scene.tracker.reloads, 2);
     expect(scene.tracker.writes, isEmpty);
@@ -777,7 +771,6 @@ void syncTests() {
     await scene.tap('预览变更');
     await scene.tap('分集进度');
     await scene.tap('同步分集');
-    await scene.tap('确认同步');
     expect(scene.tracker.episodeCommits, 1);
     expect(scene.tracker.retries, 0);
     expect(find.text('重试'), findsOneWidget);
@@ -820,12 +813,13 @@ void syncTests() {
     expect(scene.tracker.requests, isEmpty);
   });
 
-  _syncTest('取消分集确认不影响本机与远端收藏', (tester, scene) async {
+  _syncTest('关闭已看分集撤回旧预览，不影响本机与远端收藏', (tester, scene) async {
     await scene.open();
     await scene.tap('预览变更');
     await scene.tap('分集进度');
-    await scene.tap('同步分集');
-    await scene.tap('取消');
+    expect(find.text('同步分集'), findsOneWidget);
+    await scene.tap('已看分集');
+    expect(find.text('同步分集'), findsNothing);
     expect(scene.tracker.episodeCommits, 0);
     expect(scene.tracker.writes, isEmpty);
   });

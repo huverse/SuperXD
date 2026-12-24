@@ -230,7 +230,7 @@ void animeRouterTests() {
     test('空检索或超量批次在排队前拒绝', () {
       final r = router();
       expect(() => r.search<int>('   ', {}), throwsArgumentError);
-      expect(() => r.search<int>('合成', {for (var i = 0; i < 129; i++) '源$i': (_, _) async => i}), throwsArgumentError);
+      expect(() => r.search<int>('合成', {for (var i = 0; i <= animePluginInstallLimit + animeKazumiRuleLimit; i++) '源$i': (_, _) async => i}), throwsArgumentError);
     });
   });
 

@@ -39,6 +39,7 @@ class AnimeDetailTabs extends StatefulWidget {
     required this.controller,
     required this.initialTab,
     required this.onPageChanged,
+    this.animatingTo,
   });
 
   final AnimeService service;
@@ -49,6 +50,7 @@ class AnimeDetailTabs extends StatefulWidget {
   final PageController controller;
   final AnimeDetailTab initialTab;
   final ValueChanged<int> onPageChanged;
+  final int? Function()? animatingTo;
 
   @override
   State<AnimeDetailTabs> createState() => _AnimeDetailTabsState();
@@ -64,6 +66,8 @@ class _AnimeDetailTabsState extends State<AnimeDetailTabs> {
     controller: widget.controller,
     itemCount: AnimeDetailTab.values.length,
     onPageChanged: (index) {
+      final target = widget.animatingTo?.call();
+      if (target != null && index != target) return;
       setState(() {
         _visited.add(index);
         _active = index;
@@ -374,10 +378,7 @@ class AnimePlayerCommentsPanel extends StatelessWidget {
     required this.service,
     required this.episode,
     required this.completed,
-    this.userInitiated = false,
   });
-
-  final bool userInitiated;
 
   final AnimeService? service;
   final AnimeEpisode episode;
@@ -396,7 +397,6 @@ class AnimePlayerCommentsPanel extends StatelessWidget {
         port: port,
         id: id,
         completed: completed,
-        canLoad: userInitiated || service!.ports.browse?.autoBrowseAllowed != false,
       ),
     );
   }
@@ -408,10 +408,7 @@ class _EpisodeComments extends StatefulWidget {
     required this.port,
     required this.id,
     required this.completed,
-    required this.canLoad,
   });
-
-  final bool canLoad;
 
   final AnimeDetailPort port;
   final int id;
@@ -423,20 +420,9 @@ class _EpisodeComments extends StatefulWidget {
 
 class _EpisodeCommentsState extends State<_EpisodeComments> {
   bool? _collapsed;
-  bool _requested = false;
 
   @override
   Widget build(BuildContext context) {
-    // 仅本机模式不能把本集的主动读取沿用到自动连播的下一集。
-    if (!widget.canLoad && !_requested) {
-      return Center(
-        child: FilledButton.tonalIcon(
-          onPressed: () => setState(() => _requested = true),
-          icon: const CampusIcon(CampusIcons.messages),
-          label: const Text('联网查看本集评论'),
-        ),
-      );
-    }
     final collapsed = _collapsed ?? !widget.completed;
     return CustomScrollView(
       primary: false,
@@ -496,7 +482,6 @@ class AnimeEpisodeThreadSheet extends StatelessWidget {
             service: service,
             episode: episode,
             completed: completed,
-            userInitiated: true,
           ),
         ),
       ],
@@ -784,6 +769,7 @@ class _AnimeDetailEpisodesState extends State<AnimeDetailEpisodes> {
           episodeTitle: _title(row),
           sourceId: previous?.sourceId ?? '',
           sourceDigest: previous?.sourceDigest,
+          sourceRef: previous?.sourceRef,
           roadKey: previous?.roadKey ?? '',
           positionMs: previous?.positionMs ?? 0,
           durationMs: previous?.durationMs ?? row.durationMs,

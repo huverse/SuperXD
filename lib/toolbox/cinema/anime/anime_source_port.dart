@@ -49,3 +49,13 @@ abstract interface class AnimeSourcePort {
     AnimeSourceHit? hit,
   });
 }
+
+/// 由用户主动打开验证窗口。验证地址、Cookie 和 UA 仅在设备和网关层之间传递。
+abstract interface class AnimeSourceChallengePort implements AnimeSourcePort {
+  Future<bool> verifySource(String id, {required Future<void> cancel});
+}
+
+/// 请求分集时站点要求手动验证，保留原选集结果供验证完毕重试。
+final class AnimeSourceChallenge implements Exception {
+  const AnimeSourceChallenge();
+}

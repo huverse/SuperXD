@@ -28,16 +28,19 @@ void animeStoreTests() {
       store = AnimePluginStore(base);
     });
 
-    test('安装默认停用，重新打开仍由同仓库持有', () async {
+    test('安装默认启用，重新打开仍由同仓库持有', () async {
       await install(1);
       expect(await store.list(), [id]);
       final state = await read();
       expect(state.repoId, repo);
       expect(state.current.sha256, build(1).sha256);
       expect(state.previous, isNull);
-      expect(state.enabled, isFalse);
+      expect(state.enabled, isTrue);
       expect(state.revoked, isFalse);
       expect(state.pending, isNull);
+      await store.setEnabled(id, false);
+      await install(2);
+      expect((await read()).enabled, isFalse);
     });
 
     test('升级仅留一版，回滚后不能借低版本替换已知最高版', () async {
@@ -205,6 +208,7 @@ void animeStoreTests() {
       await store.install(build(1, name: 'Sample'), repoId: repo);
       await store.uninstall('Sample');
       expect(await store.list(), [id]);
+      expect(animePluginInstallLimit, 100);
       for (var i = 1; i < animePluginInstallLimit; i++) {
         await store.install(build(1, name: 'source$i'), repoId: repo);
       }

@@ -41,7 +41,7 @@ String _capability(String raw) => switch (raw) {
   _ => raw,
 };
 
-String _rating(String raw) => switch (raw) {
+String animeContentRating(String raw) => switch (raw) {
   'everyone' => '全年龄',
   'teen' => '青少年',
   'mature' => '成熟观众',
@@ -60,7 +60,7 @@ String _pacing(AnimeExtensionVersion version) =>
 
 String _signed(AnimeExtensionVersion version) => [
   '版本 ${version.version}（${_mode(version.mode)}）',
-  '内容分级 ${_rating(version.maxContentRating)}',
+  '内容分级 ${animeContentRating(version.maxContentRating)}',
   _pacing(version),
   version.capabilities.map(_capability).join('、'),
   ...version.network.map(_scope),
@@ -76,12 +76,12 @@ String _changes(AnimeExtensionVersion current, AnimeExtensionVersion pending) {
     if (changed.isNotEmpty) '新增或变更的网络权限\n${changed.join('\n')}',
     if (current.mode != pending.mode) '运行模式  ${_mode(current.mode)} → ${_mode(pending.mode)}',
     if (current.maxContentRating != pending.maxContentRating)
-      '内容分级  ${_rating(current.maxContentRating)} → ${_rating(pending.maxContentRating)}',
+      '内容分级  ${animeContentRating(current.maxContentRating)} → ${animeContentRating(pending.maxContentRating)}',
     if (current.pacing != pending.pacing) '请求频率  ${_pacing(current)} → ${_pacing(pending)}',
   ].join('\n\n');
 }
 
-String _kazumi(AnimeKazumiRule rule) {
+String animeKazumiPermissions(AnimeKazumiRule rule) {
   final search = rule.searchApiConfig.request;
   final chapters = rule.chapterApiConfig.request;
   final api = rule.searchMode == 'api';
@@ -100,7 +100,7 @@ String _kazumi(AnimeKazumiRule rule) {
     else
       '分集  GET 仅限下列来源的详情页',
     if (origins.isNotEmpty) '允许访问\n${origins.join('\n')}',
-    if (rule.useWebview) '需要手动启动网页验证窗口。',
+    if (rule.useWebview) '通过网页解析视频，遇到验证时需手动完成。',
     ...rule.warnings,
   ].join('\n');
 }
@@ -108,7 +108,7 @@ String _kazumi(AnimeKazumiRule rule) {
 String animeExtensionPermissions(AnimeExtensionItem item) {
   final rule = item.rule;
   final version = item.current;
-  if (item.isKazumi && rule != null) return _kazumi(rule);
+  if (item.isKazumi && rule != null) return animeKazumiPermissions(rule);
   if (version == null) return '扩展信息不可用';
   return [
     '签名仓库 ${item.repoId}',
@@ -308,25 +308,10 @@ Future<AnimeKazumiRule?> animeRuleDraft(String input) async {
   return importKazumiRules(exportRuleForShare(rules.single).json).single;
 }
 
-Future<AnimeSourceExpectation?> confirmAnimeImport(
-  BuildContext context,
-  String input,
-  Iterable<AnimeExtensionItem> installed, {
-  required bool editing,
-}) async {
-  final names = (await _parseInput(input)).map((r) => r.name.trim()).toList();
-  if (!context.mounted) return null;
-  final expected = AnimeSourceExpectation.rules(names, installed);
-  final replacing = expected.replacing;
-  final action = editing ? '保存' : '导入';
-  final confirmed = await showCampusConfirm(
-    context,
-    title: '$action ${names.length} 条规则？',
-    message: [names.join('、'), if (replacing != 0) '将覆盖 $replacing 条同名规则。', '未签名规则默认停用。敏感请求头和验证脚本将移除。'].join('\n\n'),
-    action: replacing == 0 ? '确认$action' : '覆盖$action',
-    destructive: replacing != 0,
-  );
-  return confirmed ? expected : null;
+// [人工决策-2026-12-24 17:20:00] 主动导入与复制不再弹窗。仍核对同名版本，复制前剔除凭据和验证脚本。
+Future<AnimeSourceExpectation> prepareAnimeImport(String input, Iterable<AnimeExtensionItem> installed) async {
+  final rules = await _parseInput(input);
+  return AnimeSourceExpectation.rules(rules.map((rule) => rule.name), installed);
 }
 
 // 领域层已经移除凭据头和脚本。再查脱敏后的完整副本，未启用的请求和嵌套字段同样会出现在链接里。
@@ -338,7 +323,10 @@ bool _privateField(String key) => _privateKey.hasMatch(key.toLowerCase().replace
 
 bool _hasCredential(Object? value) {
   if (value is Map<String, Object?>) {
-    return value.entries.any((entry) => _privateField(entry.key) || _hasCredential(entry.value));
+    return value.entries.any(
+      (entry) =>
+          _privateField(entry.key) && !animePublishableHeader(entry.key, entry.value) || _hasCredential(entry.value),
+    );
   }
   if (value is List<Object?>) return value.any(_hasCredential);
   if (value is! String) return false;
@@ -366,13 +354,6 @@ Future<bool> copyAnimeRule(BuildContext context, AnimeKazumiRule rule) async {
     showCampusToast(context, '规则含凭据，请移除后再分享');
     return false;
   }
-  final approved = await showCampusConfirm(
-    context,
-    title: '分享规则？',
-    message: '「${rule.name}」链接会移除敏感请求头和验证脚本。请确认网址和请求参数中没有私人信息。',
-    action: '复制链接',
-  );
-  if (!approved || !context.mounted) return false;
   await Clipboard.setData(ClipboardData(text: share.link));
   return true;
 }

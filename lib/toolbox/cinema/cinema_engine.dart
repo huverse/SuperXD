@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart' hide VideoTrack;
 
 import 'package:superxd/domain/campus_log.dart';
@@ -53,9 +54,15 @@ CinemaEngineKind cinemaEngineOf(String? saved) => cinemaAvailableEngines.where((
 @visibleForTesting
 CinemaEngine Function(CinemaEngineKind kind)? debugCinemaEngineFactory;
 
-CinemaEngine createCinemaEngine(CinemaEngineKind kind) {
+CinemaEngine createCinemaEngine(CinemaEngineKind kind) => _createEngine(kind, anime: false);
+
+// [人工决策-2026-12-24 17:20:00] 缓存、断流重连和变速保调仅用于动漫模式的 mpv。
+CinemaEngine createAnimeCinemaEngine(CinemaEngineKind kind) => _createEngine(kind, anime: true);
+
+CinemaEngine _createEngine(CinemaEngineKind kind, {required bool anime}) {
   final effective = cinemaAvailableEngines.contains(kind) ? kind : cinemaDefaultEngine;
-  return debugCinemaEngineFactory?.call(effective) ?? (effective == CinemaEngineKind.system ? CinemaSystemEngine() : CinemaMpvEngine());
+  return debugCinemaEngineFactory?.call(effective) ??
+      (effective == CinemaEngineKind.system ? CinemaSystemEngine() : CinemaMpvEngine(anime: anime));
 }
 
 // 系统播放器打不开（播放页据此退回 mpv 或原地报打不开）；message 是原因，只进日志、记之前打码。
@@ -206,20 +213,20 @@ var _mediaKitReady = false;
 
 // mpv（media_kit）：原来的播放器，跳转与缓存的真实状态经 CinemaPlaybackTruth 问 libmpv。
 class CinemaMpvEngine with CinemaEngineExtras implements CinemaEngine {
-  factory CinemaMpvEngine() {
+  factory CinemaMpvEngine({bool anime = false}) {
     if (!_mediaKitReady) {
       MediaKit.ensureInitialized();
       _mediaKitReady = true;
     }
     final player = Player();
-    return CinemaMpvEngine._(player, VideoController(player));
+    return CinemaMpvEngine._(player, VideoController(player), anime);
   }
 
   // 测试用：接一个已有的播放器（测试替身没有画面）。
   @visibleForTesting
-  CinemaMpvEngine.wrap(Player player) : this._(player, null);
+  CinemaMpvEngine.wrap(Player player, {bool anime = false}) : this._(player, null, anime);
 
-  CinemaMpvEngine._(this._player, this._video) : _truth = CinemaPlaybackTruth(_player) {
+  CinemaMpvEngine._(this._player, this._video, this._anime) : _truth = CinemaPlaybackTruth(_player) {
     final source = _player.stream;
     stream = CinemaEngineStreams(position: source.position, duration: source.duration, playing: source.playing, buffering: source.buffering, completed: source.completed, error: source.error, width: source.width, height: source.height);
   }
@@ -227,6 +234,9 @@ class CinemaMpvEngine with CinemaEngineExtras implements CinemaEngine {
   final Player _player;
   final VideoController? _video;
   final CinemaPlaybackTruth _truth;
+  final bool _anime;
+  Future<void>? _configured;
+  bool _disposing = false;
   var _customSubtitles = false;
   // 自动模式也有正在解码的视频轨道，只有用户手动指定的清晰度才标选中。
   String? _manualVideoId;
@@ -371,11 +381,41 @@ class CinemaMpvEngine with CinemaEngineExtras implements CinemaEngine {
   @override
   int? get inputRate => _truth.inputRate;
 
+  Future<void> _configureAnime() async {
+    final native = _native;
+    if (native == null) return;
+    Future<void> configure(String key, Future<void> Function() apply) async {
+      if (_disposing) return;
+      try {
+        await apply();
+      } catch (error, stack) {
+        campusLog('[Anime] action=mpv_options option=$key errorType=${error.runtimeType}\n$stack');
+      }
+    }
+    await configure('demuxer-cache-dir', () async {
+      // media_kit 已开启 cache-on-disk，mpv 在临时目录自行管理缓存文件。
+      final temp = await getTemporaryDirectory().timeout(const Duration(seconds: 2));
+      if (!_disposing) await native.setProperty('demuxer-cache-dir', temp.path);
+    });
+    // 追加到流和 HLS 解复用器各自的选项，保留 media_kit 原有的 protocol_whitelist。
+    const reconnect = 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5';
+    for (final key in ['stream-lavf-o', 'demuxer-lavf-o']) {
+      await configure(key, () => native.command(['change-list', key, 'add', reconnect]));
+    }
+    await configure('af', () => native.setProperty('af', 'scaletempo2=max-speed=8'));
+  }
+
+  Future<void> _openAnime(Media media) async {
+    await (_configured ??= _configureAnime());
+    if (!_disposing) await _player.open(media);
+  }
+
   @override
   Future<void> open(String uri, Map<String, String> headers, {Duration start = Duration.zero, bool playlist = false}) {
     ++_videoRevision;
     _manualVideoId = null;
-    return _player.open(Media(uri, httpHeaders: headers, start: start > Duration.zero ? start : null));
+    final media = Media(uri, httpHeaders: headers, start: start > Duration.zero ? start : null);
+    return _anime ? _openAnime(media) : _player.open(media);
   }
 
   @override
@@ -417,7 +457,9 @@ class CinemaMpvEngine with CinemaEngineExtras implements CinemaEngine {
 
   @override
   Future<void> dispose() async {
+    _disposing = true;
     _truth.dispose();
+    if (_configured != null) await _configured;
     await _player.dispose();
   }
 }

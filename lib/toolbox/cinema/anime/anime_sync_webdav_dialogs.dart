@@ -20,19 +20,18 @@ Widget animeWebDavCodeField(
   BuildContext context,
   GlobalKey<FormFieldState<String>> field, {
   bool enabled = true,
-  VoidCallback? submit,
+  bool autofocus = false,
 }) => Padding(
   padding: EdgeInsets.only(top: campusFieldGap(context)),
   child: TextFormField(
     key: field,
     enabled: enabled,
-    autofocus: submit != null,
+    autofocus: autofocus,
     obscureText: true,
     enableSuggestions: false,
     enableIMEPersonalizedLearning: false,
     autocorrect: false,
     decoration: const InputDecoration(labelText: '恢复码', hintText: 'SXDA-…', errorMaxLines: 3),
-    onFieldSubmitted: (_) => submit?.call(),
     validator: (input) {
       final text = input?.trim() ?? '';
       if (text.length != 64 || !text.startsWith('SXDA-')) return '请填写完整的动漫恢复码';
@@ -53,6 +52,9 @@ Future<T?> _showKeyDialog<T>({
   return Navigator.of(context, rootNavigator: true).push(route);
 }
 
+// [人工决策-2026-12-24 17:20:00] 密钥轮换在输入或保存恢复码时只确认一次，返回不启用候选码。
+const _replaceWarning = BalancedText('没有原恢复码，将无法再打开旧密钥加密的快照。');
+
 Future<String?> askAnimeWebDavCode(BuildContext context, AnimeService service) {
   final field = GlobalKey<FormFieldState<String>>();
   return _showKeyDialog<String>(
@@ -68,13 +70,19 @@ Future<String?> askAnimeWebDavCode(BuildContext context, AnimeService service) {
         child: CampusGlassDialog(
           title: const Text('导入恢复码'),
           scrollable: true,
-          content: animeWebDavCodeField(dialog, field, submit: submit),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: CampusGap.medium,
+            children: [_replaceWarning, animeWebDavCodeField(dialog, field, autofocus: true)],
+          ),
           actions: [
             _cancel(dialog),
             FilledButton.icon(
+              style: campusDestructive,
               onPressed: submit,
               icon: const CampusIcon(CampusIcons.installFile),
-              label: const Text('导入'),
+              label: const Text('确认替换'),
             ),
           ],
         ),
@@ -89,65 +97,49 @@ Widget _cancel(BuildContext dialog) => TextButton.icon(
   label: const Text('取消'),
 );
 
-Future<bool?> showAnimeWebDavCode(BuildContext context, AnimeService service, String code) {
-  var confirming = false;
+Future<bool?> showAnimeWebDavCode(BuildContext context, AnimeService service, String code, {required bool replacing}) {
   return _showKeyDialog<bool>(
     context: context,
     service: service,
     barrierDismissible: false,
-    builder: (dialog) => PopScope<bool>(
-      canPop: false,
-      onPopInvokedWithResult: (popped, _) async {
-        if (popped || confirming) return;
-        confirming = true;
-        final discard = await showCampusConfirm(
-          dialog,
-          title: '放弃保存恢复码？',
-          message: '将取消生成新密钥，当前密钥保持不变。',
-          action: '放弃保存',
-          cancel: '继续查看',
-          destructive: true,
-        );
-        confirming = false;
-        if (discard && dialog.mounted && ModalRoute.isCurrentOf(dialog) == true) Navigator.pop(dialog, false);
-      },
-      child: CampusPrivacyGuard(
-        child: CampusGlassDialog(
-          scrollable: true,
-          title: const BalancedText('保存一次性恢复码'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: CampusGap.medium,
-            children: [
-              const BalancedText('仅显示一次，请离线妥善保管。确认后才会启用。'),
-              Text(code, textAlign: TextAlign.center, style: Theme.of(dialog).textTheme.titleMedium),
-              OutlinedButton.icon(
-                icon: const CampusIcon(CampusIcons.copy),
-                label: const Text('复制恢复码'),
-                onPressed: () async {
-                  try {
-                    await Clipboard.setData(ClipboardData(text: code));
-                    if (dialog.mounted) showCampusToast(dialog, '已复制，请及时清空剪贴板');
-                  } catch (error, stack) {
-                    campusLog('[AnimeSync] action=copy_code errorType=${error.runtimeType}\n$stack');
-                    if (dialog.mounted) showCampusToast(dialog, '复制失败，请手动记录');
-                  }
-                },
-              ),
-            ],
-          ),
-          actions: [
-            _cancel(dialog),
-            FilledButton.icon(
-              onPressed: () {
-                if (!confirming && ModalRoute.isCurrentOf(dialog) == true) Navigator.pop(dialog, true);
+    builder: (dialog) => CampusPrivacyGuard(
+      child: CampusGlassDialog(
+        scrollable: true,
+        title: const BalancedText('保存一次性恢复码'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: CampusGap.medium,
+          children: [
+            if (replacing) _replaceWarning,
+            const BalancedText('仅显示一次，请离线妥善保管。确认后才会启用。'),
+            Text(code, textAlign: TextAlign.center, style: Theme.of(dialog).textTheme.titleMedium),
+            OutlinedButton.icon(
+              icon: const CampusIcon(CampusIcons.copy),
+              label: const Text('复制恢复码'),
+              onPressed: () async {
+                try {
+                  await Clipboard.setData(ClipboardData(text: code));
+                  if (dialog.mounted) showCampusToast(dialog, '已复制，请及时清空剪贴板');
+                } catch (error, stack) {
+                  campusLog('[AnimeSync] action=copy_code errorType=${error.runtimeType}\n$stack');
+                  if (dialog.mounted) showCampusToast(dialog, '复制失败，请手动记录');
+                }
               },
-              icon: const CampusIcon(CampusIcons.check),
-              label: const Text('我已保存'),
             ),
           ],
         ),
+        actions: [
+          _cancel(dialog),
+          FilledButton.icon(
+            style: replacing ? campusDestructive : null,
+            onPressed: () {
+              if (ModalRoute.isCurrentOf(dialog) == true) Navigator.pop(dialog, true);
+            },
+            icon: const CampusIcon(CampusIcons.check),
+            label: Text(replacing ? '已保存并替换' : '我已保存'),
+          ),
+        ],
       ),
     ),
   );

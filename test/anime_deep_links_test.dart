@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/device/manga_oauth_callback.dart';
+import 'package:superxd/domain/anime_kazumi_rule.dart';
 import 'package:superxd/domain/anime_plugin_models.dart';
 import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
@@ -23,6 +24,7 @@ const _catalog = 'https://repo.example.test/catalog.json';
 const _redirect = 'superxd-anime://oauth/bangumi';
 const _callback = '$_redirect?state=sample-state&code=sample-code';
 const _channel = MethodChannel('superxd/manga_oauth');
+const _links = MethodChannel('superxd/anime_links');
 const _root = 'superxd-plugins://add-repo';
 final _fingerprint = 'aB' * 32;
 final _repo = '$_root?module=anime&url=${Uri.encodeQueryComponent(_catalog)}&fingerprint=$_fingerprint';
@@ -40,6 +42,33 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeGatewayPort, AnimeEx
   int disconnects = 0;
   int reads = 0;
   final callbacks = <Uri>[];
+  final imported = <String>[];
+  @override
+  Future<List<String>> importKazumi(String input, {required AnimeSourceExpectation expected}) async {
+    imported.add(importKazumiRules(input).single.name);
+    return ['sample'];
+  }
+
+  @override
+  Future<AnimeExtensionRepoPreview> inspectExtensionRepo(Uri url, {String? expectedFingerprint}) async {
+    expect(expectedFingerprint, _fingerprint.toUpperCase());
+    return AnimeExtensionRepoPreview(
+      repo: AnimePluginRepo(
+        repoId: 'sample',
+        url: url,
+        name: '合成目录',
+        updatedAt: DateTime.utc(2026),
+        trust: AnimeExtensionTrust.thirdPartyPinned,
+        pinnedPublicKey: 'A' * 43,
+        enabled: true,
+      ),
+      version: 1,
+      pluginCount: 2,
+      fingerprint: expectedFingerprint,
+      keyId: 'sample',
+    );
+  }
+
   final attempts = <AnimeOAuthAttempt>[];
   Completer<bool>? exchange;
   @override
@@ -69,6 +98,8 @@ void main() {
   const port = DeviceMangaOAuthCallback();
   String? pending;
   setUp(() {
+    messenger.setMockMethodCallHandler(_links, (_) async => <String>[]);
+    addTearDown(() => messenger.setMockMethodCallHandler(_links, null));
     messenger.setMockMethodCallHandler(_channel, (call) async {
       expect(call.method, 'takePending');
       final result = pending;
@@ -113,6 +144,53 @@ void main() {
       pending = bad;
       expect(await port.takePendingCallback(), isNull);
     }
+  });
+
+  testWidgets('Kazumi 冷热启动保留编码大小写，外部链接只能预填，点一次导入', (tester) async {
+    await animePump(tester, const Scaffold(body: Text('原页面')));
+    final context = tester.element(find.text('原页面'));
+    final workspace = _Workspace();
+    final gate = _Gate();
+    final inbox = AnimeLinkInbox(
+      port: port,
+      runtime: ToolboxRuntime(catalog: (_) => [], features: gate, openAnimeGatewayWorkspace: () async => workspace),
+      navigatorContext: () => context,
+      canOpen: () => true,
+    );
+    addTearDown(inbox.dispose);
+    final link = exportRuleForShare(const AnimeKazumiRule(name: '合成星河 A', baseUrl: 'https://example.test')).link;
+    messenger.setMockMethodCallHandler(_links, (call) async {
+      expect(call.method, 'takePending');
+      return ['kazumi://%xx', 'kazumi://bad?data', 'kazumi://${'a' * 131072}', link, link];
+    });
+    await inbox.takePendingCallback();
+    await tester.pump();
+    expect(find.text('合成星河 A'), findsNothing);
+    gate.enabled = true;
+    inbox.resume();
+    await tester.pumpAndSettle();
+    expect(find.text('合成星河 A'), findsOneWidget);
+    expect(workspace.imported, isEmpty);
+    await messenger.handlePlatformMessage(
+      _links.name, _links.codec.encodeMethodCall(MethodCall('callback', link)), null,
+    );
+    await tester.tap(find.text('导入规则'));
+    await tester.pumpAndSettle();
+    expect(workspace.imported, ['合成星河 A']);
+    Navigator.of(context).pop();
+    await tester.pumpAndSettle();
+    expect(workspace.closed, 1);
+    final next = exportRuleForShare(const AnimeKazumiRule(name: '合成星河 B')).link;
+    await messenger.handlePlatformMessage(
+      _links.name, _links.codec.encodeMethodCall(MethodCall('callback', next)), null,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('合成星河 B'), findsOneWidget);
+    gate.enabled = false;
+    inbox.resume();
+    await tester.pumpAndSettle();
+    expect(workspace.imported, ['合成星河 A']);
+    expect(workspace.closed, 2);
   });
 
   testWidgets('冷启动等灰度和前台，热启动加仓先确认，撤权归还独立句柄', (tester) async {

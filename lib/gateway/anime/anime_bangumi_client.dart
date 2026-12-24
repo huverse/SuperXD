@@ -317,6 +317,7 @@ final class AnimeBangumiClient {
     AnimeBeforeRequest? onBeforeRequest,
     String? accessToken,
     this._hostMode = AnimeBangumiHostMode.auto,
+    this._showNsfw = false,
     String mirror = '',
     String userAgent = 'SuperXD/2.0 (https://github.com/huverse/SuperXD)',
     DateTime Function()? now,
@@ -346,7 +347,11 @@ final class AnimeBangumiClient {
   final Map<String, String> _headers;
   final AnimeTtlCache<(Uri, String?), String> _cache;
   AnimeBangumiHostMode _hostMode;
+  bool _showNsfw;
   String _mirror;
+
+  // [人工决策-2026-12-24 17:20:00] 搜索请求和目录、详情、关联使用同一个本机分级开关。
+  bool visible(AnimeBangumiSubject subject) => _showNsfw || !subject.nsfw;
 
   /// 自选镜像仅承接公开搜索和旧版日历。不接受路径、认证信息或查询参数。
   static String validateMirror(String raw) {
@@ -364,12 +369,16 @@ final class AnimeBangumiClient {
   void configure({
     required AnimeBangumiHostMode hostMode,
     required String mirror,
+    bool showNsfw = false,
   }) {
     final next = validateMirror(mirror);
-    if (_hostMode == hostMode && _mirror == next) return;
+    if (_hostMode == hostMode && _mirror == next && _showNsfw == showNsfw) {
+      return;
+    }
     cancelPending();
     _cache.clear();
     _hostMode = hostMode;
+    _showNsfw = showNsfw;
     _mirror = next;
   }
 
@@ -500,7 +509,7 @@ final class AnimeBangumiClient {
     final seen = <int>{};
     bool include(AnimeBangumiSubject subject) =>
         subject.type == 2 &&
-        !subject.nsfw &&
+        visible(subject) &&
         !excludeIds.contains(subject.id) &&
         (weekdays.isEmpty || weekdays.contains(subject.weekday)) &&
         seen.add(subject.id);
@@ -558,7 +567,7 @@ final class AnimeBangumiClient {
         );
       },
       params: params,
-      body: query?.toBody(),
+      body: query?.toBody(showNsfw: _showNsfw),
       refresh: refresh,
       cancel: cancel,
       allowed: allowed,
@@ -661,7 +670,7 @@ final class AnimeBangumiClient {
     ),
   );
 
-  static AnimeCatalogCalendar<AnimeBangumiSubject> _calendar(
+  AnimeCatalogCalendar<AnimeBangumiSubject> _calendar(
     Object? payload,
     AnimeCatalogSource source,
   ) {
@@ -682,7 +691,7 @@ final class AnimeBangumiClient {
           continue;
         }
         valid = true;
-        if (item.type == 2 && !item.nsfw && seen.add((day, item.id))) {
+        if (item.type == 2 && visible(item) && seen.add((day, item.id))) {
           week[day]!.add(item);
         }
       }

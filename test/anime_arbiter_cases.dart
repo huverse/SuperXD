@@ -128,6 +128,36 @@ defineAnimeSource({search({text, size}) {
       }
     });
 
+    test('注释、字符串、模板文本和正则内的 async 和 import 不影响同步入口', () async {
+      final source = _scriptPackage(r'''
+// async
+/* import('module') */
+defineAnimeSource({search: () => ({
+  type: 'Done',
+  value: ['async', "import", `async ${'import'}`, /import/.test('import')]
+})});
+''');
+      expect(await arbiter.execute(source, 'search', const {}), [
+        'async',
+        'import',
+        'async import',
+        true,
+      ]);
+    });
+
+    test('模板表达式内动态导入仍在执行前被拒绝', () async {
+      final source = _scriptPackage(r'''
+defineAnimeSource({search: () => ({
+  type: 'Done',
+  value: `async ${import('./helper.js')}`
+})});
+''');
+      await expectLater(
+        arbiter.execute(source, 'search', const {}),
+        fails(AnimeScriptError.restricted),
+      );
+    });
+
     test('执行前拒绝异步入口', () async {
       final source = _scriptPackage('''
 defineAnimeSource({async search() { return {type:'Done', value:1}; }});
@@ -324,13 +354,17 @@ defineAnimeSource({search(input, state) {
       expect(requests, hasLength(1));
     });
 
-    test('HTTP 回复只暴露允许的响应头，调用方不能注入预置回复', () async {
+    test('HTTP 回复保留公开响应头并过滤密钥，调用方不能注入预置回复', () async {
       respond = (_) => http.Response(
         'ok',
         200,
         headers: {
           'set-cookie': 'private',
-          'x-custom': 'extra',
+          'X-Custom': 'extra',
+          'content-range': 'bytes 1-2/3',
+          'X-Api-Key': 'private',
+          'X-Access-Token': 'private',
+          'Authorization': 'private',
           'etag': '"revision"',
         },
       );
@@ -342,8 +376,61 @@ defineAnimeSource({search(input, state) {
 }});
 ''');
       expect(await arbiter.execute(source, 'search', {'response': 'fake'}), {
+        'x-custom': 'extra',
+        'content-range': 'bytes 1-2/3',
         'etag': '"revision"',
       });
+    });
+
+    test('手动验证后由宿主逐跳注入 Cookie 和 UA，在另一站点停止转发', () async {
+      final challenges = <(String, Uri)>[];
+      var verified = false;
+      final session = AnimeScriptArbiter(
+        client: MockClient((request) async {
+          requests.add(request);
+          if (!verified) {
+            return http.Response('<title>Just a moment...</title>', 503);
+          }
+          return request.url.origin == _scriptOrigin
+              ? http.Response(
+                  '',
+                  302,
+                  headers: {'location': '$_secondOrigin/list'},
+                )
+              : http.Response('ok', 200);
+        }),
+        onBeforeRequest: () => true,
+        sourceHeaders: (id, url) =>
+            verified && id == 'sample' && url.origin == _scriptOrigin
+            ? {'cookie': 'theme=dark', 'user-agent': 'sample-user-agent'}
+            : {},
+        onChallenge: (id, url) => challenges.add((id, url)),
+      );
+      addTearDown(session.close);
+      final plugin = _scriptPackage(_readPage, mirror: true);
+      const input = {
+        'plan': {'uri': '$_scriptOrigin/list', 'method': 'GET'},
+      };
+      await expectLater(
+        session.execute(plugin, 'search', input),
+        fails(AnimeScriptError.needVerify),
+      );
+      expect(challenges, [('sample', Uri.parse('$_scriptOrigin/list'))]);
+      expect(requests, hasLength(1));
+      verified = true;
+      expect(await session.execute(plugin, 'search', input), [
+        2,
+        200,
+        '$_secondOrigin/list',
+        'ok',
+      ]);
+      expect(requests.map((request) => request.headers['cookie']), [
+        null,
+        'theme=dark',
+        null,
+      ]);
+      expect(requests[1].headers['user-agent'], 'sample-user-agent');
+      expect(requests.last.headers['user-agent'], isNot('sample-user-agent'));
     });
 
     test('等待策略时取消，迟到放行不会发出请求', () async {
@@ -501,7 +588,11 @@ defineAnimeSource({search(input, state) {
       Matcher limited(int seconds) => throwsA(
         isA<AnimeScriptException>()
             .having((e) => e.code, 'code', AnimeScriptError.rateLimited)
-            .having((e) => e.retryAfter, 'retryAfter', Duration(seconds: seconds)),
+            .having(
+              (e) => e.retryAfter,
+              'retryAfter',
+              Duration(seconds: seconds),
+            ),
       );
       await expectLater(readPage(), limited(5));
       final other = _scriptPackage(
@@ -510,10 +601,7 @@ defineAnimeSource({search(input, state) {
       );
       respond = (_) => http.Response('ok', 200);
       now = now.add(const Duration(seconds: 4));
-      await expectLater(
-        readPage(package: other),
-        limited(1),
-      );
+      await expectLater(readPage(package: other), limited(1));
       expect(requests, hasLength(1));
       now = now.add(const Duration(seconds: 1));
       expect(await readPage(package: other), [
