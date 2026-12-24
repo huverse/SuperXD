@@ -81,23 +81,12 @@ class _EditorState extends State<MangaServerEditor> {
     } on MangaRemoteException {
       return (host: uri.host, private: true);
     }
-    return (
-      host: uri.host,
-      private: widget.existing?.allowPrivateNetwork == true || uri.host.endsWith('.lan') || uri.host.endsWith('.home.arpa'),
-    );
+    return (host: uri.host, private: widget.existing?.allowPrivateNetwork == true);
   }
 
-  Future<void> _setPrivate(bool value) async {
+  // [人工决策-2026-12-24 17:20:00] 开关仅修改草稿，点击「连接并保存」才发起请求。
+  void _setPrivate(bool value) {
     if (_pending) return;
-    if (value) {
-      final allowed = await showCampusConfirm(
-        context,
-        title: '允许访问私有网络？',
-        message: '该图源可通过 HTTPS 连接内网设备。请只允许你信任的服务。',
-        action: '允许',
-      );
-      if (!allowed || !mounted) return;
-    }
     setState(() => _allowPrivate = value);
   }
 
@@ -108,7 +97,7 @@ class _EditorState extends State<MangaServerEditor> {
   }
 
   Future<void> _submit() async {
-    if (_pending) return;
+    if (_pending || ModalRoute.isCurrentOf(context) != true) return;
     FocusScope.of(context).unfocus();
     final MangaRemoteServerConfig config;
     try {
@@ -134,26 +123,11 @@ class _EditorState extends State<MangaServerEditor> {
       showCampusToast(context, error.message);
       return;
     } on FormatException {
-      showCampusToast(context, '请检查 HTTPS 地址与私有网络权限');
+      showCampusToast(context, '请检查服务地址与局域网权限');
       return;
     }
-    final old = widget.existing;
-    final change = old == null
-        ? ''
-        : old.authKind != _auth || old.secret != config.secret || old.username != config.username
-        ? '\n保存新凭据会取消该图源未完成的下载。'
-        : old.allowPrivateNetwork != _allowPrivate
-        ? '\n保存私网权限变更会暂停该图源的下载。'
-        : '';
-    final approved = await showCampusConfirm(
-      context,
-      title: '连接「${config.displayName}」？',
-      // 长文案：首次连接前说明目标、认证及服务端可见数据。
-      message: '连接 ${config.origin.origin} 时会发送所填凭据，服务方能看到搜索、阅读和下载请求。完整地址和凭据仅存入本机安全存储。$change',
-      action: '同意连接',
-    );
-    if (!mounted || !approved || _pending || ModalRoute.of(context)?.isCurrent != true) return;
     setState(() => _pending = true);
+    final isNew = widget.existing == null;
     final service = widget.service;
     final workspace = service.workspace;
     var stagedSession = false;
@@ -164,7 +138,7 @@ class _EditorState extends State<MangaServerEditor> {
         () => workspace.testRemoteServer(config),
         saveSession: (id, session) async {
           await workspace.saveSourceSession(id, session);
-          stagedSession = old == null;
+          stagedSession = isNew;
         },
       );
       if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
@@ -219,6 +193,7 @@ class _EditorState extends State<MangaServerEditor> {
 
   Widget _form(MangaRemoteKind kind) {
     final preview = _preview;
+    final current = widget.existing;
     final gap = SizedBox(height: campusFieldGap(context));
     final secretLabel = switch (_auth) {
       MangaRemoteAuthKind.bearer => 'Bearer Token',
@@ -237,12 +212,14 @@ class _EditorState extends State<MangaServerEditor> {
           textInputAction: TextInputAction.next,
           autocorrect: false,
           enableSuggestions: false,
-          decoration: const InputDecoration(labelText: '服务地址', hintText: 'https://'),
+          decoration: const InputDecoration(labelText: '服务地址', hintText: 'https:// 或局域网 http://'),
         ),
+        if (_address.text.trimLeft().toLowerCase().startsWith('http://'))
+          const Text('HTTP 会明文传输请求和凭据，请仅在可信网络使用。'),
         if (preview.private)
           CampusSwitchTile(
             contentPadding: EdgeInsets.zero,
-            title: const Text('允许局域网/私有网络 HTTPS'),
+            title: const Text('允许局域网访问'),
             value: _allowPrivate,
             onChanged: _setPrivate,
           ),
@@ -267,6 +244,7 @@ class _EditorState extends State<MangaServerEditor> {
           TextField(
             controller: _username,
             enabled: !_pending,
+            onChanged: current == null ? null : (_) => setState(() {}),
             autocorrect: false,
             enableSuggestions: false,
             textInputAction: TextInputAction.next,
@@ -278,12 +256,18 @@ class _EditorState extends State<MangaServerEditor> {
           TextField(
             controller: _secret,
             enabled: !_pending,
+            onChanged: current == null ? null : (_) => setState(() {}),
             obscureText: true,
             autocorrect: false,
             enableSuggestions: false,
             decoration: InputDecoration(labelText: secretLabel),
           ),
         ],
+        if (current != null)
+          if (current.authKind != _auth || current.secret != _secret.text || current.username != _username.text.trim())
+            const Text('更换凭据将取消该图源未完成的下载。')
+          else if (current.allowPrivateNetwork != _allowPrivate)
+            const Text('更改局域网权限将暂停该图源的下载。'),
         if (kind == MangaRemoteKind.suwayomi)
           IgnorePointer(
             ignoring: _pending || widget.existing != null,

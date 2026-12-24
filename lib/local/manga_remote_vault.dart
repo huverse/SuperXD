@@ -26,7 +26,8 @@ Uri _checkLink(Uri? uri) {
       uri.host.isEmpty ||
       uri.hasFragment ||
       uri.userInfo.isNotEmpty ||
-      uri.scheme != 'https' && !(uri.scheme == 'http' && (uri.host == 'localhost' || uri.host == '127.0.0.1'))) {
+      // [人工决策-2026-12-24 17:20:00] OPDS 可保存局域网 HTTP 目录，联网时再核对实例同源和私网开关。
+      uri.scheme != 'https' && !(uri.scheme == 'http' && isMangaLocalHost(uri.host))) {
     throw _invalid;
   }
   return uri;
@@ -55,7 +56,7 @@ MangaRemoteServerConfig _decode(String id, String raw) {
       consentVersion: data['consentVersion'] as int,
       useRest: data['useRest'] as bool,
       cacheId: data['cacheId'] as String,
-    )..validateStoredFields();
+    )..validate();
   } catch (_) {
     // JSON 与枚举的原异常会附带输入。解析失败不覆盖、不删除原值。
     throw _invalid;

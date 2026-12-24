@@ -66,6 +66,14 @@ void main() {
     expect(MangaModuleSettings.fromJson(ask.toJson()).defaultCategoryId, isNull);
   });
 
+  test('章节下载和全局搜源并发数均可保存一到八路', () {
+    for (var n = 1; n <= 8; n++) {
+      final saved = _settings.copyWith(downloadConcurrency: n, globalSearchConcurrency: n);
+      final restored = MangaModuleSettings.fromJson(saved.toJson());
+      expect((restored.downloadConcurrency, restored.globalSearchConcurrency), (n, n));
+    }
+  });
+
   test('旧版、未知和越界设置按字段回退，不覆盖其余有效设置', () {
     const defaults = MangaModuleSettings();
     expect(defaults.autoSwitchFastestRoute, isFalse);
@@ -77,7 +85,7 @@ void main() {
       'showDownloadedBadge': 0,
       'showLanguageBadge': true,
       'defaultCategoryId': -1,
-      'downloadConcurrency': 5,
+      'downloadConcurrency': 9,
       'downloadRetries': -1,
       'downloadWifiOnly': 'false',
       'pageCacheLimitMb': 100,

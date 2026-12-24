@@ -1,0 +1,79 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/manga/manga_parts.dart';
+import 'package:superxd/toolbox/manga/manga_settings_page.dart';
+
+import 'manga_ui_support.dart';
+
+void main() {
+  setUpAll(() {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfiNoIsolate;
+  });
+
+  void check(String title, Future<void> Function(WidgetTester, MangaTestRuntime) verify) {
+    testWidgets(title, (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(420, 920);
+      addTearDown(tester.view.reset);
+      final runtime = await openMangaTestRuntime(tester);
+      try {
+        await verify(tester, runtime);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.resolve(runtime.manga.close());
+      }
+    });
+  }
+
+  check('下载与全局搜源都能选到八路，并分别保存', (tester, runtime) async {
+    Future<void> chooseEight(Widget page, String label) async {
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: page));
+      await tester.tapWhenReady(find.text(label));
+      expect(find.text('9'), findsNothing);
+      await tester.tapWhenReady(find.text('8'));
+      final row = find.ancestor(of: find.text(label), matching: find.byType(MangaSettingRow));
+      await tester.see(find.descendant(of: row, matching: find.text('8')));
+    }
+
+    final service = runtime.manga;
+    await chooseEight(MangaDownloadSettingsPage(runtime: runtime, service: service), '最大并发数');
+    await chooseEight(MangaBrowseSettingsPage(runtime: runtime, service: service), '全局搜源并发数');
+    final settings = await tester.resolve(service.workspace.moduleSettings());
+    expect((settings.downloadConcurrency, settings.globalSearchConcurrency), (8, 8));
+  });
+
+  check('新章自动下载联动书架更新，自动追踪独立生效，均无需二次确认', (tester, runtime) async {
+    Future<void> toggle(String label, bool value) async {
+      await tester.tapWhenReady(find.text(label));
+      expect(find.text('允许自动联网？'), findsNothing);
+      final tile = find.ancestor(of: find.text(label), matching: find.byType(CampusSwitchTile));
+      await tester.until(() => tester.widget<CampusSwitchTile>(tile).value == value, label);
+    }
+
+    final service = runtime.manga;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: MangaDownloadSettingsPage(runtime: runtime, service: service),
+      ),
+    );
+    await toggle('新章自动下载', true);
+    final enabled = await tester.resolve(service.workspace.maintenancePreferences());
+    expect((enabled.autoUpdate, enabled.autoDownloadNewChapters, enabled.autoTrack), (true, true, false));
+    await toggle('自动更新书架', false);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: MangaTrackerSettingsPage(runtime: runtime, service: service),
+      ),
+    );
+    await toggle('读完自动同步进度', true);
+    final prefs = await tester.resolve(service.workspace.maintenancePreferences());
+    expect((prefs.autoUpdate, prefs.autoDownloadNewChapters, prefs.autoTrack), (false, false, true));
+  });
+}

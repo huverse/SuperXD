@@ -289,7 +289,7 @@ void main() {
     expect((await workspace.webDavSummary()).lastEtag, server.tag);
   });
 
-  test('仅本机阻断测试和同步，私网需要显式同意，跨来源不跟随也不复用密码', () async {
+  test('仅本机阻断测试和同步，私网需要启用开关，跨来源不跟随也不复用密码', () async {
     policy.mode = NetworkMode.local;
     expect((await workspace.syncWebDav()).status, MangaSyncStatus.blockedLocalMode);
     await expectLater(workspace.testWebDavConnection(_config), throwsA(isA<MangaRemoteException>()));
@@ -298,6 +298,8 @@ void main() {
     for (final url in [
       'http://127.0.0.1',
       'http://dav.example.org',
+      'http://nas.local:4567',
+      'http://192.168.1.50:25600',
       'https://u:p@dav.example.org',
       'https://127.0.0.1',
       'https://[::1]',
@@ -321,6 +323,34 @@ void main() {
     expect((await workspace.syncWebDav()).status, MangaSyncStatus.failed);
     expect(server.requests, hasLength(2));
     expect(server.requests.last.followRedirects, isFalse);
+  });
+
+  test('局域网 HTTP WebDAV 保留反代目录与同源认证，密文可同步，重定向不外发', () async {
+    const lan = MangaWebDavConfig(
+      serverUrl: 'http://nas.local:4567/dav/account',
+      username: 'reader',
+      password: 'synthetic-only',
+      allowPrivateNetwork: true,
+    );
+    await workspace.testWebDavConnection(lan);
+    await workspace.saveWebDavConfig(lan);
+    expect((await credentials.read())!.collectionUri, lan.collectionUri);
+    expect((await workspace.syncWebDav(pushOnly: true)).status, MangaSyncStatus.uploaded);
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.upToDate);
+    expect(server.puts.single.url.path, '/dav/account/superxd-manga/superxd-manga-snapshot.sxdenc');
+    expect(ascii.decode(server.snapshot!.take(5).toList()), 'SXDW1');
+    final sent = server.requests.length;
+    server.redirect = true;
+    await expectLater(workspace.testWebDavConnection(lan), throwsA(isA<MangaRemoteException>()));
+    expect(server.requests, hasLength(sent + 1));
+    for (final request in server.requests) {
+      expect(request.url.origin, 'http://nas.local:4567');
+      expect(request.followRedirects, isFalse);
+      expect(request.headers['authorization'], startsWith('Basic '));
+    }
+    for (final value in [lan.password, 'nas.local', 'Basic ', '/dav/account']) {
+      expect(logs.join(), isNot(contains(value)));
+    }
   });
 
   test('自动同步独立调度，遇到冲突只记状态，更换密钥撤销自动授权', () async {

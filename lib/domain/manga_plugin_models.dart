@@ -3,7 +3,6 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:superxd/domain/campus_crypto.dart';
-import 'package:superxd/domain/edu_plugin.dart' show eduPluginLicenses;
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
@@ -78,7 +77,6 @@ MangaAddRepoLink? parseMangaAddRepoLink(Uri uri) {
       return null;
     }
     final url = _publicUri(params['url']?.single);
-    if (url.host.endsWith('.lan')) return null;
     final raw = params['fingerprint']?.single ?? params['fp']?.single;
     if (raw == null || raw.isEmpty) return MangaAddRepoLink(url: url);
     if (raw.length > 128 || _unsafe.hasMatch(raw)) return null;
@@ -150,6 +148,7 @@ final class MangaExtensionRepoPreview {
     this.expiresAt,
     required this.signingKey,
     required this.official,
+    this.trustedRepoId,
   });
 
   final Uri url;
@@ -160,6 +159,10 @@ final class MangaExtensionRepoPreview {
   final DateTime? expiresAt;
   final MangaRepoSigningKey signingKey;
   final bool official;
+
+  /// 同一地址已固定同一签名者时，直接按仓库编号刷新。
+  final String? trustedRepoId;
+  bool get alreadyTrusted => trustedRepoId != null;
 }
 
 final class MangaInstalledPluginSummary {
@@ -649,7 +652,41 @@ final class MangaPluginSourceDef {
   };
 }
 
-const mangaPluginLicenses = eduPluginLicenses;
+// [人工决策-2026-12-24 17:20:00] 漫画扩展按 SPDX 标识和表达式语法读取，不依赖教务许可白名单。
+final _spdxId = RegExp(r'^(?:DocumentRef-[a-zA-Z0-9.-]+:LicenseRef-)?[a-zA-Z0-9][a-zA-Z0-9.-]*\+?$');
+
+String _license(Object? raw) {
+  final text = _text(raw, 512);
+  var depth = 0;
+  var operand = true, exception = false, canAddException = false;
+  for (final token in text.replaceAll('(', ' ( ').replaceAll(')', ' ) ').split(' ')) {
+    if (token.isEmpty) continue;
+    if (operand) {
+      if (token == '(' && !exception) {
+        depth++;
+        continue;
+      }
+      if (!_spdxId.hasMatch(token) ||
+          const {'AND', 'OR', 'WITH', 'UNKNOWN', 'NONE', 'NOASSERTION'}.contains(token.toUpperCase())) {
+        _invalid();
+      }
+      operand = false;
+      canAddException = !exception;
+      exception = false;
+    } else if (token == ')' && depth > 0) {
+      depth--;
+      canAddException = false;
+    } else if (token == 'WITH' && canAddException) {
+      operand = exception = true;
+    } else if (token == 'AND' || token == 'OR') {
+      operand = true;
+    } else {
+      _invalid();
+    }
+  }
+  if (operand || depth != 0) _invalid();
+  return text;
+}
 
 final class MangaPluginVersion implements Comparable<MangaPluginVersion> {
   const MangaPluginVersion(this.major, this.minor, this.patch, {this.pre = '', this.build = ''});
@@ -736,7 +773,7 @@ final class MangaPluginNetworkRule {
       path == pathPrefix || path.startsWith(pathPrefix.endsWith('/') ? pathPrefix : '$pathPrefix/');
 
   bool allowsOrigin(Uri uri) =>
-      uri.isScheme('https') &&
+      uri.scheme == origin.scheme &&
       uri.hasAuthority &&
       uri.host.isNotEmpty &&
       uri.userInfo.isEmpty &&
@@ -746,16 +783,23 @@ final class MangaPluginNetworkRule {
               (uri.host == origin.host || uri.host.endsWith('.${origin.host}'))
           : uri.origin == origin.origin);
 
-  bool allows(Uri uri, String method, String purpose) =>
-      allowsOrigin(uri) &&
-      methods.contains(method) &&
-      purpose == this.purpose &&
-      !_unsafePath.hasMatch(uri.path) &&
-      _matches(uri.path.isEmpty ? '/' : uri.path);
+  // [人工决策-2026-12-24 17:20:00] 图片 CDN 可声明 HTTP。已有 HTTPS 授权只允许
+  // 重定向时切换到同一主机范围的默认 HTTP 端口，路径、用途和方法授权保持不变。
+  bool allows(Uri uri, String method, String purpose, {bool imageRedirect = false}) {
+    if (purpose != this.purpose || !methods.contains(method)) return false;
+    var target = uri.removeFragment();
+    if (imageRedirect && purpose == 'image' && uri.isScheme('http') && !uri.hasPort &&
+        origin.isScheme('https') && !origin.hasPort) {
+      target = target.replace(scheme: 'https');
+    }
+    return allowsOrigin(target) && _matches(uri.path.isEmpty ? '/' : uri.path) && !_unsafePath.hasMatch(uri.path);
+  }
 }
 
 final class MangaPluginPacingRule {
-  const MangaPluginPacingRule({this.requests = 4, this.window = const Duration(seconds: 1)});
+  // [人工决策-2026-12-24 17:20:00] 未声明限频时采用每秒 16 次，仍尊重扩展的明确配置。
+  static const defaultRequests = 16;
+  const MangaPluginPacingRule({this.requests = defaultRequests, this.window = const Duration(seconds: 1)});
   final int requests;
   final Duration window;
 }
@@ -807,7 +851,7 @@ final class MangaPluginManifest {
       if (rule.allowedHeaders.isNotEmpty && rule.allows(uri, method, purpose)) ...rule.allowedHeaders,
   };
 
-  /// 请求、页和封面共用。额外请求头逐跳按规则授权，来源头始终只能指回清单中的 HTTPS 源。
+  /// 请求、页和封面共用。额外请求头逐跳按规则授权，来源头始终只能指回清单中的源。
   Map<String, String> validateHeaders(
     Object? raw, {
     required bool allowReferer,
@@ -915,10 +959,7 @@ final class MangaPluginManifest {
     final data = _payload(input, 64 << 10);
     final id = _pluginId(data['id']);
     final build = _integer(data['minAppBuild'] ?? 0);
-    final license = _text(data['license'], 32);
-    if (_integer(data['apiVersion']) != 1 ||
-        !mangaPluginLicenses.contains(license) ||
-        appBuild != null && build > appBuild) {
+    if (_integer(data['apiVersion']) != 1 || appBuild != null && build > appBuild) {
       _invalid();
     }
     final pacing = _object(data['pacing'] ?? const <String, Object?>{});
@@ -927,10 +968,10 @@ final class MangaPluginManifest {
       name: _text(data['name'], 80),
       version: MangaPluginVersion.parse(data['version']),
       minAppBuild: build,
-      license: license,
+      license: _license(data['license']),
       network: List.unmodifiable([for (final value in _list(data['network'], 32)) _network(value)]),
       pacing: MangaPluginPacingRule(
-        requests: _integer(pacing['requests'] ?? 4, min: 1, max: 100),
+        requests: _integer(pacing['requests'] ?? MangaPluginPacingRule.defaultRequests, min: 1, max: 100),
         window: Duration(milliseconds: _integer(pacing['windowMs'] ?? 1000, min: 100, max: 600000)),
       ),
       rawSources: _list(data['sources'], 20, min: 1),
@@ -957,7 +998,7 @@ final class MangaPluginScope {
           continue;
         }
         final usage = rule.purpose == 'image' ? '图片' : '目录';
-        final origin = rule.includeSubdomains ? 'https://*.${rule.origin.authority}' : rule.origin.origin;
+        final origin = rule.includeSubdomains ? '${rule.origin.scheme}://*.${rule.origin.authority}' : rule.origin.origin;
         final target = '$usage $method $origin${rule.pathPrefix}';
         final headers = rule.allowedHeaders.toList()..sort();
         extra.add(headers.isEmpty ? target : '$target 请求头 ${headers.join(', ')}');
@@ -1075,7 +1116,7 @@ final class MangaExtensionCatalog {
       final iconUrl = row['iconUrl'] == null ? null : _publicUri(row['iconUrl']);
       if (iconUrl == null) {
         if (row['iconSha256'] != null) _invalid();
-      } else if (iconUrl.host.endsWith('.lan') || iconUrl.origin != url.origin) {
+      } else if (iconUrl.origin != url.origin) {
         _invalid();
       }
       final metadata = MangaCatalogPlugin.parseMetadata(row);
@@ -1216,14 +1257,13 @@ DateTime _time(Object? value) {
   return date;
 }
 
-Uri _publicUri(Object? value) {
+Uri _publicUri(Object? value, {bool image = false}) {
   final input = _text(value, 2048);
   try {
-    final uri = parseMangaRemoteOrigin(input, allowPrivateNetwork: false, preserveDirectory: true);
-    if (!uri.isScheme('https') ||
-        uri.host == 'localhost' ||
-        uri.host == '127.0.0.1' ||
-        _unsafePath.hasMatch(input)) {
+    final uri = parseMangaRemoteOrigin(
+      input, allowPrivateNetwork: false, preserveDirectory: true, allowPublicHttpImage: image,
+    );
+    if (isMangaLoopbackHost(uri.host) || _unsafePath.hasMatch(input)) {
       _invalid();
     }
     return uri;
@@ -1232,11 +1272,14 @@ Uri _publicUri(Object? value) {
   }
 }
 
-// 对这类公共或共享后缀，至少再限定租户与图源两层，不能直接向整个平台申请通配权限。
-const _sharedSuffixes = {
+// [人工决策-2026-12-24 17:20:00] 二级公共后缀之下的注册域可通配。共享托管平台仍需再限定租户与图源。
+const _publicSuffixes = {
   'co.uk', 'org.uk', 'ac.uk', 'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'com.hk',
   'com.tw', 'org.tw', 'edu.tw', 'co.jp', 'ne.jp', 'or.jp', 'ac.jp', 'go.jp', 'co.kr', 'or.kr',
-  'com.au', 'com.br', 'com.sg', 'github.io', 'githubusercontent.com', 'pages.dev', 'workers.dev',
+  'com.au', 'com.br', 'com.sg',
+};
+const _sharedSuffixes = {
+  'github.io', 'githubusercontent.com', 'pages.dev', 'workers.dev',
   'vercel.app', 'netlify.app', 'herokuapp.com', 'appspot.com', 'cloudfront.net', 'amazonaws.com',
   'azurewebsites.net', 'r2.dev', 's3.amazonaws.com',
 };
@@ -1244,7 +1287,8 @@ const _sharedSuffixes = {
 bool _wildcardHost(String host) {
   if (!validMangaDnsHost(host)) return false;
   final dot = host.indexOf('.');
-  return dot != -1 && !_sharedSuffixes.contains(host) && !_sharedSuffixes.contains(host.substring(dot + 1));
+  return dot != -1 && !_publicSuffixes.contains(host) &&
+      !_sharedSuffixes.contains(host) && !_sharedSuffixes.contains(host.substring(dot + 1));
 }
 
 final _headerName = RegExp(r'^[a-z0-9][a-z0-9-]{0,47}$', caseSensitive: false);
@@ -1257,22 +1301,23 @@ bool _overrideMethod(String key) => const {
   '_method', 'x-http-method-override', 'x-http-method', 'x-method-override', 'x-original-url', 'x-rewrite-url',
 }.contains(key.toLowerCase());
 
+// [人工决策-2026-12-24 17:20:00] 可显式声明 referer 和 origin，值仍由 validateHeaders 核对来源。
 bool _forbiddenHeader(String name) =>
     name.startsWith('proxy-') ||
     name.startsWith('x-forwarded-') ||
     const {
       'host', 'cookie', 'set-cookie', 'connection', 'keep-alive', 'te', 'trailer', 'transfer-encoding',
-      'upgrade', 'content-length', 'expect', 'forwarded', 'via', 'accept-encoding', 'origin', 'referer',
+      'upgrade', 'content-length', 'expect', 'forwarded', 'via', 'accept-encoding',
     }.contains(name);
 
 MangaPluginNetworkRule _network(Object? raw) {
   final rule = _object(raw);
-  final origin = _publicUri(rule['origin']);
+  final purpose = _text(rule['purpose'], 8);
+  final origin = _publicUri(rule['origin'], image: purpose == 'image');
   final includeSubdomains = _flag(rule, 'includeSubdomains');
   // parseMangaRemoteOrigin 会移除末尾的点。通配授权还要校验原始主机。
   if (includeSubdomains && !_wildcardHost(Uri.parse(rule['origin'] as String).host)) _invalid();
   final path = _text(rule['pathPrefix'], 512);
-  final purpose = _text(rule['purpose'], 8);
   final methods = {for (final m in _list(rule['methods'], 2, min: 1)) _text(m, 4)};
   final allowedHeaders = <String>{};
   if (rule.containsKey('allowedHeaders')) {
@@ -1403,12 +1448,12 @@ MangaPluginRouteOptionDef _routeOption(
   Map<String, Object?> row,
 ) {
   final input = _text(row['probeUri'], 2048);
-  // Uri 解析会折叠路径穿越，先按清单公网规则检查原始地址，再保留静态查询参数。
-  final base = _publicUri(input.split('?').first);
-  final uri = Uri.tryParse(input);
-  if (uri == null || base.host != uri.host || _unsafePath.hasMatch(input)) _invalid();
-  final method = row.containsKey('method') ? _text(row['method'], 4) : 'GET';
   final purpose = _text(row['purpose'], 8);
+  // Uri 解析会折叠路径穿越，先按清单公网规则检查原始地址，再保留静态查询参数。
+  final base = _publicUri(input.split('?').first, image: purpose == 'image');
+  final uri = Uri.tryParse(input);
+  if (uri == null || uri.hasFragment || base.host != uri.host || _unsafePath.hasMatch(input)) _invalid();
+  final method = row.containsKey('method') ? _text(row['method'], 4) : 'GET';
   final Map<String, String> headers;
   try {
     headers = manifest.validateRouteHeaders(

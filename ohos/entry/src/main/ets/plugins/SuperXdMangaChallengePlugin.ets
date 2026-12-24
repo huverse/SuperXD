@@ -11,21 +11,26 @@ const CONTROL_PATTERN = /[\x00-\x1f\x7f]/;
 const validHost = (host: string): boolean =>
   HOST_PATTERN.test(host) && !host.startsWith('.') && !host.endsWith('.') && !host.includes('..');
 
-// 比较原始 authority，拒绝用户信息、主机转义、反斜杠和端口混淆。
-const origin = (value: string): string => {
-  if (value.length > 8192 || /[\\\x00-\x20\x7f]/.test(value)) return '';
-  const match = /^https:\/\/([a-zA-Z0-9.-]{1,253})(?::([1-9][0-9]{0,4}))?(?:[/?#]|$)/.exec(value);
+// [人工决策-2026-12-24 17:20:00] 保留完整查询与片段，顶层仍只认授权 HTTPS 原始主机与端口。
+const origin = (value: string, subresource: boolean = false): string => {
+  if ((!subresource && value.length > 8192) || /[\\\x00-\x20\x7f]/.test(value)) return '';
+  const match = /^https?:\/\/([a-zA-Z0-9.-]{1,253})(?::([1-9][0-9]{0,4}))?(?:[/?#]|$)/.exec(value);
   if (!match) return '';
+  const secure = value.startsWith('https:');
+  if (!secure && !subresource) return '';
   const host = match[1].toLowerCase();
   if (!validHost(host)) return '';
-  const port = match[2] === undefined ? 443 : Number(match[2]);
+  const port = match[2] === undefined ? (secure ? 443 : 80) : Number(match[2]);
   if (port > 65535) return '';
   return host + ':' + port.toString();
 };
 
 const clearPrivateData = (): void => {
-  webview.WebCookieManager.clearAllCookiesSync(true);
-  webview.WebStorage.deleteAllData(true);
+  try {
+    webview.WebCookieManager.clearAllCookiesSync(true);
+  } finally {
+    webview.WebStorage.deleteAllData(true);
+  }
 };
 
 interface ChallengeResult {
@@ -38,7 +43,6 @@ export class SuperXdMangaChallengePlugin implements FlutterPlugin, MethodCallHan
   private channel: MethodChannel | null = null;
   private readonly host: SuperXdHostState = SuperXdHostState.getInstance();
   private cancel: (() => void) | null = null;
-  private readonly onBackground = (): void => this.cancel?.();
 
   getUniqueClassName(): string {
     return 'SuperXdMangaChallengePlugin';
@@ -47,11 +51,9 @@ export class SuperXdMangaChallengePlugin implements FlutterPlugin, MethodCallHan
   onAttachedToEngine(binding: FlutterPluginBinding): void {
     this.channel = new MethodChannel(binding.getBinaryMessenger(), 'superxd/manga_challenge');
     this.channel.setMethodCallHandler(this);
-    this.host.addBackgroundListener(this.onBackground);
   }
 
   onDetachedFromEngine(_binding: FlutterPluginBinding): void {
-    this.host.removeBackgroundListener(this.onBackground);
     this.cancel?.();
     this.channel?.setMethodCallHandler(null);
     this.channel = null;
@@ -73,7 +75,7 @@ export class SuperXdMangaChallengePlugin implements FlutterPlugin, MethodCallHan
         if (validHost(clean) && !hosts.includes(clean)) hosts.push(clean);
       }
     }
-    if (!target || !site || /[?#]/.test(target) || hosts.length < 1 || hosts.length > 16 ||
+    if (!target || !site || hosts.length < 1 || hosts.length > 16 ||
       !hosts.includes(site.split(':')[0])) {
       result.error('ARGUMENT', '图源地址不可用', null);
       return;
@@ -92,10 +94,11 @@ export class SuperXdMangaChallengePlugin implements FlutterPlugin, MethodCallHan
 
   private async open(main: window.Window, target: string, site: string, hosts: Array<string>): Promise<ChallengeResult> {
     let dialogs: PromptAction | null = null;
-    let restorePrivacy = false;
+    let restoreCookiePolicy = false;
     const controller = new webview.WebviewController();
     let content: ComponentContent<MangaChallengeWindow> | null = null;
     let closing = false;
+    let mounted = false;
     let attached = false;
     let unavailable = false;
     let complete: ((value: ChallengeResult) => void) | null = null;
@@ -143,7 +146,8 @@ export class SuperXdMangaChallengePlugin implements FlutterPlugin, MethodCallHan
       if (closing) return;
       closing = true;
       try {
-        if (confirmed && attached && this.host.isForeground() && allowsMain(origin(controller.getUrl()))) {
+        if (confirmed && attached && this.host.isForeground() && this.host.getMainWindow() === main &&
+          allowsMain(origin(controller.getUrl()))) {
           complete?.(captureSession());
         } else {
           complete?.({ completed: false });
@@ -152,41 +156,63 @@ export class SuperXdMangaChallengePlugin implements FlutterPlugin, MethodCallHan
         complete?.({ completed: false });
       }
     };
+    // [人工决策-2026-12-24 17:20:00] 切到验证器时保留会话，不更改主窗隐私状态。
+    // 若切后台恰好发生在 Web 挂载前，回到前台补发首次导航，已有页面不重载。
+    const loadWhenReady = (): void => {
+      if (!mounted || closing || attached || !this.host.isForeground()) return;
+      try {
+        if (this.host.getMainWindow() !== main || !controller.isIncognitoMode()) throw new Error('incognito');
+        attached = true;
+        clearPrivateData();
+        // ArkWeb 的开关由进程共享，只在本次验证期间开启。
+        if (!webview.WebCookieManager.isThirdPartyCookieAllowed()) {
+          restoreCookiePolicy = true;
+          webview.WebCookieManager.putAcceptThirdPartyCookieEnabled(true);
+        }
+        controller.loadUrl(target);
+      } catch (_) {
+        unavailable = true;
+        finish(false);
+      }
+    };
     this.cancel = (): void => finish(false);
     const timer = setTimeout(() => finish(false), 180000);
+    this.host.addForegroundListener(loadWhenReady);
     try {
       const ui = main.getUIContext();
       dialogs = ui.getPromptAction();
-      if (!main.getWindowProperties().isPrivacyMode) {
-        await main.setWindowPrivacyMode(true);
-        restorePrivacy = true;
-      }
-      if (closing || !this.host.isForeground() || this.host.getMainWindow() !== main) return { completed: false };
       const session: MangaChallengeWindow = {
         controller: controller,
         ready: (): void => {
-          if (closing || attached || !this.host.isForeground()) return;
-          try {
-            if (!controller.isIncognitoMode()) throw new Error('incognito');
-            attached = true;
-            clearPrivateData();
-            controller.loadUrl(target);
-          } catch (_) {
-            unavailable = true;
-            finish(false);
-          }
+          mounted = true;
+          loadWhenReady();
         },
         allows: (url: string, mainFrame: boolean): boolean => {
-          const destination = origin(url);
-          return !closing && destination.length > 0 && (!mainFrame || allowsMain(destination));
+          if (closing || !attached) return false;
+          if (mainFrame) return allowsMain(origin(url));
+          return url === 'about:blank' || url === 'about:srcdoc' || url.startsWith('data:') ||
+            url.startsWith('blob:') || origin(url, true).length > 0;
+        },
+        openPopup: (url: string, userTrigger: boolean): void => {
+          if (!userTrigger || closing || !attached || !this.host.isForeground() || !allowsMain(origin(url))) return;
+          try {
+            controller.loadUrl(url);
+          } catch (_) {
+            finish(false);
+          }
         },
         finish: finish
       };
       content = new ComponentContent<MangaChallengeWindow>(ui, wrapBuilder(mangaChallengeDialog), session);
-      await dialogs.openCustomDialog(content, {
+      // 即使系统未回传开窗结果，超时及引擎解绑仍可结束会话。
+      dialogs.openCustomDialog(content, {
         autoCancel: false,
         onWillDismiss: () => finish(false),
         onDidDisappear: () => finish(false)
+      }).catch(() => {
+        if (closing) return;
+        unavailable = true;
+        finish(false);
       });
       const outcome = await closed;
       if (unavailable) throw new Error('incognito');
@@ -197,6 +223,7 @@ export class SuperXdMangaChallengePlugin implements FlutterPlugin, MethodCallHan
     } finally {
       clearTimeout(timer);
       closing = true;
+      this.host.removeForegroundListener(loadWhenReady);
       // 即使系统已收窗或内核已退出，也逐项释放。清理失败不能报告验证完成。
       let released = true;
       if (attached) {
@@ -207,10 +234,16 @@ export class SuperXdMangaChallengePlugin implements FlutterPlugin, MethodCallHan
         }
       }
       if (content && dialogs) {
+        let closeTimer = -1;
         try {
-          await dialogs.closeCustomDialog(content);
+          const limit = new Promise<void>((_, reject) => {
+            closeTimer = setTimeout(() => reject(new Error('close')), 1500);
+          });
+          await Promise.race([dialogs.closeCustomDialog(content), limit]);
         } catch (_) {
           released = false;
+        } finally {
+          clearTimeout(closeTimer);
         }
         try {
           content.dispose();
@@ -225,9 +258,9 @@ export class SuperXdMangaChallengePlugin implements FlutterPlugin, MethodCallHan
           released = false;
         }
       }
-      if (restorePrivacy) {
+      if (restoreCookiePolicy) {
         try {
-          await main.setWindowPrivacyMode(false);
+          webview.WebCookieManager.putAcceptThirdPartyCookieEnabled(false);
         } catch (_) {
           released = false;
         }

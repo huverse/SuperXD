@@ -20,7 +20,6 @@ import 'package:superxd/toolbox/manga/manga_backup_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
-const mangaTrackingConsent = '向已授权的追踪服务同步绑定书目的编号和进度，不自动新增远端记录。';
 const mangaBackupMirrorNotice = '外部目录的 autobackup/ 副本未加密，可能含阅读历史、追踪和笔记。';
 final mangaBackupKeepOptions = Map<int, String>.unmodifiable({
   for (var count = 1; count <= 10; count++) count: '$count 份',
@@ -110,13 +109,11 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
     }
   }
 
-  void _save(MangaMaintenanceEdit edit, {String? consent}) => _run(_Action.save, () async {
-    if (consent != null) {
-      final ok = await showCampusConfirm(context, title: '允许自动联网？', message: consent, action: '允许');
-      if (!mounted || !ok) return;
-    }
-    await widget.service.workspace.updateMaintenancePreferences(edit);
-  });
+  // [人工决策-2026-12-24 17:20:00] 与设置页一致，开关直接保存，恢复和删除另行确认。
+  void _save(MangaMaintenanceEdit edit) => _run(
+    _Action.save,
+    () => widget.service.workspace.updateMaintenancePreferences(edit),
+  );
 
   Future<void> _maintain() async {
     final result = await widget.service.workspace.runMaintenanceNow(keepGoing: () => mounted && !_cancelled);
@@ -216,7 +213,6 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
                 p.autoUpdate,
                 (v) => _save(
                   (latest) => latest.copyWith(autoUpdate: v, autoDownloadNewChapters: v && latest.autoDownloadNewChapters),
-                  consent: v ? '按设定间隔向已授权图源查询书架作品的章节列表。' : null,
                 ),
               ),
               if (p.autoUpdate) ...[
@@ -229,20 +225,10 @@ class _MaintenanceState extends State<MangaMaintenancePage> {
                 _toggle(
                   '新章自动加入下载',
                   p.autoDownloadNewChapters,
-                  (v) => _save(
-                    (latest) => latest.copyWith(autoDownloadNewChapters: v && latest.autoUpdate),
-                    consent: v ? '从已授权图源下载新章，将使用网络流量和离线配额。' : null,
-                  ),
+                  (v) => _save((latest) => latest.copyWith(autoDownloadNewChapters: v && latest.autoUpdate)),
                 ),
               ],
-              _toggle(
-                '自动同步追踪进度',
-                p.autoTrack,
-                (v) => _save(
-                  (latest) => latest.copyWith(autoTrack: v),
-                  consent: v ? mangaTrackingConsent : null,
-                ),
-              ),
+              _toggle('自动同步追踪进度', p.autoTrack, (v) => _save((latest) => latest.copyWith(autoTrack: v))),
               _toggle('仅 Wi-Fi', p.wifiOnly, (v) => _save((latest) => latest.copyWith(wifiOnly: v))),
               if (p.wifiOnly)
                 Padding(

@@ -127,7 +127,7 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
         final fallback = switch (label) {
           '生成密钥' => '请核对密钥指纹，必要时重新导入恢复码',
           '导入恢复码' => '导入失败，请核对恢复码',
-          '测试连接' || '保存配置' => '请检查 HTTPS 地址、目录、凭据和网络权限',
+          '测试连接' || '保存配置' => '请检查 WebDAV 地址、目录、凭据和网络权限',
           _ => '操作失败，请检查配置与网络',
         };
         showMangaError(context, error, stack, message: fallback);
@@ -139,53 +139,15 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
     }
   }
 
-  Future<void> _toggle(bool value, {bool auto = false}) async {
+  // [人工决策-2026-12-24 17:20:00] 配置开关直接修改草稿，切换目标时重置，覆盖冲突仍需确认。
+  void _toggle(bool value, VoidCallback edit) {
     if (!_idle) return;
-    if (value) {
-      if (auto && _blocked) {
-        showCampusToast(context, _status(MangaSyncStatus.blockedLocalMode));
-        return;
-      }
-      if (_url.text.trim().isEmpty) {
-        showCampusToast(context, '请先填写 WebDAV 地址');
-        return;
-      }
-      final ok = await showCampusConfirm(
-        context,
-        title: auto ? '允许后台自动同步？' : '允许访问私有网络？',
-        message: auto ? '后台维护可将加密快照上传到此书库。发生冲突时暂停，等待手动处理。' : '允许通过 HTTPS 访问此地址所在的私有网络。请仅连接你信任的服务器。',
-        action: '允许',
-      );
-      if (!mounted || !ok) return;
+    if (value && _url.text.trim().isEmpty) {
+      showCampusToast(context, '请先填写 WebDAV 地址');
+      return;
     }
     setState(() {
-      if (auto) {
-        _auto = value;
-      } else {
-        _lan = value;
-      }
-      _dirty = true;
-    });
-  }
-
-  Future<void> _toggleCompat(bool value) async {
-    if (!_idle) return;
-    if (value) {
-      if (_url.text.trim().isEmpty) {
-        showCampusToast(context, '请先填写 WebDAV 地址');
-        return;
-      }
-      final ok = await showCampusConfirm(
-        context,
-        title: '兼容弱 ETag 网盘？',
-        // 长文案：必须说明条件写入被拒后回退的并发风险。
-        message: '手动推送前后会核对密文。条件写入被拒时可改用普通上传。弱校验下同时写入仍可能覆盖其他设备的快照。',
-        action: '开启兼容',
-      );
-      if (!mounted || !ok) return;
-    }
-    setState(() {
-      _compat = value;
+      edit();
       _dirty = true;
     });
   }
@@ -350,10 +312,6 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
 
   Future<String?> _sync(MangaWebDavSummary summary, {bool push = false, bool pull = false}) async {
     final workspace = widget.service.workspace;
-    if (pull) {
-      final ok = await showCampusConfirm(context, title: '拉取并合并远端快照？', message: '会更新本机书库、阅读偏好和进度，不会自动启用仓库或后台开关。', action: '确认合并');
-      if (!mounted || !ok) return null;
-    }
     var result = await workspace.syncWebDav(pushOnly: push, pullOnly: pull);
     while (mounted && result.status == MangaSyncStatus.conflict && result.conflict != null) {
       final conflict = result.conflict!;
@@ -428,7 +386,7 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
       anchor,
       items: const [
         CampusMenuItem(value: true, label: '推送', icon: CampusIcons.send),
-        CampusMenuItem(value: false, label: '拉取', icon: CampusIcons.download),
+        CampusMenuItem(value: false, label: '拉取并合并', icon: CampusIcons.download),
       ],
     );
     if (push == null || !mounted || _blocked || _dirty) return;
@@ -545,7 +503,7 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
             _serverOpen,
             () => setState(() => _serverOpen = !_serverOpen),
             [
-              _field('HTTPS 地址', _url),
+              _field('WebDAV 地址', _url),
               _field('远端目录', _path),
               _field('用户名', _user),
               _field('密码', _password, password: true, helper: passwordHint),
@@ -554,12 +512,19 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
                 ignoring: !_idle,
                 child: Column(
                   children: [
-                    CampusSwitchTile(title: const Text('允许私有网络'), contentPadding: EdgeInsets.zero, value: _lan, onChanged: _toggle),
+                    CampusSwitchTile(
+                      title: const Text('允许私有网络'),
+                      subtitle: _url.text.trim().toLowerCase().startsWith('http://') ? const Text('局域网 HTTP 会明文传输账号凭据') : null,
+                      contentPadding: EdgeInsets.zero,
+                      value: _lan,
+                      onChanged: (v) => _toggle(v, () => _lan = v),
+                    ),
                     CampusSwitchTile(
                       title: const Text('兼容弱 ETag 网盘'),
+                      subtitle: _compat ? const Text('同时写入可能覆盖其他设备的快照') : null,
                       contentPadding: EdgeInsets.zero,
                       value: _compat,
-                      onChanged: _toggleCompat,
+                      onChanged: (v) => _toggle(v, () => _compat = v),
                     ),
                     CampusSwitchTile(
                       title: const Text('自动同步'),
@@ -570,7 +535,11 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
                           showCampusToast(context, _dirty ? '请先保存配置并设置密钥' : '请先生成或导入密钥');
                           return;
                         }
-                        _toggle(v, auto: true);
+                        if (v && _blocked) {
+                          showCampusToast(context, _status(MangaSyncStatus.blockedLocalMode));
+                          return;
+                        }
+                        _toggle(v, () => _auto = v);
                       },
                     ),
                   ],

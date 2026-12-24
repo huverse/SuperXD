@@ -4,6 +4,7 @@ export interface MangaChallengeWindow {
   controller: webview.WebviewController;
   ready: () => void;
   allows: (url: string, mainFrame: boolean) => boolean;
+  openPopup: (url: string, userTrigger: boolean) => void;
   finish: (confirmed: boolean) => void;
 }
 
@@ -19,10 +20,16 @@ export function mangaChallengeDialog(session: MangaChallengeWindow) {
       .geolocationAccess(false)
       .databaseAccess(false)
       .domStorageAccess(true)
-      .mixedMode(MixedMode.None)
+      // [人工决策-2026-12-24 17:20:00] 验证可使用第三方组件，手势弹窗复用当前无痕窗口。
+      .mixedMode(MixedMode.Compatible)
       .cacheMode(CacheMode.Online)
       .allowWindowOpenMethod(false)
-      .multiWindowAccess(false)
+      .multiWindowAccess(true)
+      .onWindowNew(event => {
+        // ArkWeb 规定拒绝新建窗口也必须回传 null，否则会阻塞渲染进程。
+        event.handler.setWebController(null!);
+        session.openPopup(event.targetUrl, event.isUserTrigger);
+      })
       .onControllerAttached(() => session.ready())
       .onLoadIntercept(event => !session.allows(event.data.getRequestUrl(), event.data.isMainFrame()))
       .onOverrideUrlLoading(request => !session.allows(request.getRequestUrl(), request.isMainFrame()))

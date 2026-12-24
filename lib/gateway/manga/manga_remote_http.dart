@@ -17,6 +17,27 @@ import 'package:superxd/local/manga_plugin_package.dart';
 
 typedef MangaRemoteResponse = ({Uint8List bytes, Map<String, String> headers, Uri uri, int statusCode});
 
+/// 局域网明文只允许直连。对 .local 等本地域名，在实际建立连接、发送请求之前复核对端，
+/// 不用先查 DNS 再按域名重连。覆盖范围仅限这一个 CampusHttp 的构造。
+CampusHttp mangaLanHttp(String module, {http.Client? client}) => client == null
+    ? HttpOverrides.runWithHttpOverrides(() => CampusHttp(module), _LanConnections())
+    : CampusHttp(module, client: client);
+
+final class _LanConnections extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(SecurityContext? context) => super.createHttpClient(context)
+    ..findProxy = ((_) => 'DIRECT')
+    ..connectionFactory = (uri, _, _) async {
+      if (uri.scheme != 'http' || !isMangaLocalHost(uri.host)) throw CampusHttpPrivateAddress(uri.host);
+      final task = await Socket.startConnect(uri.host, uri.port);
+      return ConnectionTask.fromSocket(task.socket.then((socket) {
+        if (isMangaLocalHost(socket.remoteAddress.address)) return socket;
+        socket.destroy();
+        throw CampusHttpPrivateAddress(uri.host);
+      }), task.cancel);
+    };
+}
+
 typedef _SnapshotKey = (String, String, String);
 
 /// 仅同一图源、同一次单书同步可读。保留原始字节，超过整轮剩余额度的响应不缓存。
@@ -35,7 +56,8 @@ final class MangaSnapshotCache {
   }
 
   void _save(_SnapshotKey key, MangaRemoteResponse response) {
-    if (response.bytes.length > _remaining || response.headers['cf-mitigated']?.toLowerCase() == 'challenge') return;
+    // 调用方仅写入已经验过状态、完整性和验证页标记的成功响应。
+    if (response.bytes.length > _remaining) return;
     _remaining -= response.bytes.length;
     _responses[key] = response;
   }
@@ -46,7 +68,7 @@ final class MangaSnapshotCache {
   }
 }
 
-enum _Payload { metadata, image, archive, icon }
+enum _Payload { metadata, image, archive, icon, extension }
 
 // 读到足够的错误页前缀后立即取消流。成功图片仍须完整读取并校验长度。
 final class _ErrorPrefixRead implements Exception {
@@ -76,10 +98,12 @@ final class MangaRemoteHttp {
        _direct = CampusHttp('manga', client: client) {
     // 只有测试会注入客户端。公网连接必须在发送前核实真实对端。
     _public = client == null ? CampusHttp.publicOnly('manga') : _direct;
+    _lan = client == null ? mangaLanHttp('manga') : _direct;
   }
 
-  static const globalLimit = 4;
-  static const perSourceLimit = 2;
+  // [人工决策-2026-12-24 17:20:00] 阅读、下载和前台测速共用并发预算，单源与单主机分别计数。
+  static const globalLimit = 16;
+  static const perSourceLimit = 6;
   static const metadataLimit = 4 << 20;
   static const coverLimit = 8 << 20;
   static const pageLimit = mangaRemotePageByteLimit;
@@ -88,6 +112,7 @@ final class MangaRemoteHttp {
   static final _logMetadata = Uri(path: '/manga/metadata');
   static final _logPage = Uri(path: '/manga/page');
   static final _logProbe = Uri(path: '/manga/probe');
+  static final _logExtension = Uri(path: '/manga/extensions');
   static const _probeTimeout = Duration(seconds: 6);
   static const _probePrefix = 32 << 10;
 
@@ -96,6 +121,7 @@ final class MangaRemoteHttp {
   final Future<MangaChallengeSession?> Function(String sourceId)? _readSession;
   final CampusHttp _direct;
   late final CampusHttp _public;
+  late final CampusHttp _lan;
   final _windows = <String, List<DateTime>>{};
   final _cooldowns = <String, DateTime>{};
   final _active = <_Slot>{};
@@ -128,14 +154,23 @@ final class MangaRemoteHttp {
     followRedirects: followRedirects,
   );
 
-  /// 仓库小图没有图源身份，不读取验证会话，不随重定向发送。
-  Future<Uint8List> pluginIcon(Uri uri, Future<void>? cancel) async {
+  /// [人工决策-2026-12-24 17:20:00] 仓库分发允许跳转至公网 HTTPS CDN。首跳由目录约束，
+  /// 后续允许签名查询串，全程不读取图源会话、不携带凭据。
+  Future<Uint8List> extensionFile(Uri uri, int limit, Future<void> cancel, {bool automatic = false}) =>
+      _distribution(uri, _Payload.extension, limit, cancel, automatic: automatic);
+
+  Future<Uint8List> pluginIcon(Uri uri, Future<void>? cancel) =>
+      _distribution(uri, _Payload.icon, mangaPluginIconByteLimit, cancel);
+
+  Future<Uint8List> _distribution(
+    Uri uri, _Payload payload, int limit, Future<void>? cancel, {
+    bool automatic = false,
+  }) async {
     mangaHttpsOrigin(uri.toString());
     final response = await _request(
-      null, uri, _Payload.icon, 'GET', const {}, null, MangaPurpose.prefetch, cancel, false,
-      followRedirects: false,
+      null, uri, payload, 'GET', const {}, null, automatic ? MangaPurpose.maintenance : MangaPurpose.browse, cancel, false,
+      distributionLimit: limit, followRedirects: true,
     );
-    if (response.statusCode != 200) throw _invalid;
     return response.bytes;
   }
 
@@ -179,7 +214,7 @@ final class MangaRemoteHttp {
     plan.method,
     plan.headers,
     plan.body,
-    request.userInitiated ? request.purpose : MangaPurpose.maintenance,
+    request.userInitiated || request.purpose == MangaPurpose.prefetch ? request.purpose : MangaPurpose.maintenance,
     request.cancel,
     false,
     decrypt: image ? decrypt : null,
@@ -192,7 +227,7 @@ final class MangaRemoteHttp {
     ),
   );
 
-  // 与脚本共用滑动窗口。封面为详情和章节留位置，故障测速给目录重载留位置，章节续页与探测等待窗口开放。
+  // 与脚本共用滑动窗口。故障测速给目录重载留位置，封面、章节续页与探测等待窗口开放。
   Duration? reservePluginRequest(MangaPluginManifest manifest, DateTime now, {int reserve = 0, bool wait = false}) {
     final pacing = manifest.pacing;
     final window = _windows.putIfAbsent(manifest.id, () => []);
@@ -217,28 +252,28 @@ final class MangaRemoteHttp {
     required bool Function() active,
     bool reserveReload = false,
   }) async {
-    // 仅本机允许手动浏览。即使是只测目录，测速也必须额外通过 mangaAuto。
+    // [人工决策-2026-12-24 17:20:00] 手动测速和封面与前台目录使用同一联网策略。
     void check() {
-      _checkPolicy(MangaPurpose.browse, true);
+      _checkPolicy(MangaPurpose.browse, _Payload.metadata);
       if (_closed || !active()) throw _cancelled;
     }
 
     try {
       check();
       final uri = server?.origin ?? option?.probeUri;
-      if (uri == null || !uri.isScheme('https')) throw _unsafe;
+      if (uri == null) throw _unsafe;
       final method = option?.method ?? 'GET';
       final headers = {'accept-encoding': 'identity'};
       if (server != null) {
         if (option != null || manifest != null) throw _unsafe;
         server.validate();
-        if (!server.allowPrivateNetwork && (uri.host == 'localhost' || uri.host == '127.0.0.1')) throw _unsafe;
+        if (!server.allowPrivateNetwork && isMangaLoopbackHost(uri.host)) throw _unsafe;
         if (server.secret.isNotEmpty && _containsCredential(uri, {server.secret, server.basicToken})) throw _unsafe;
       } else {
         if (manifest == null || option == null) throw _unsafe;
         headers.addAll(manifest.validateRouteHeaders(uri, method, option.purpose, option.headers));
       }
-      final transport = _directAllowed(server, uri) ? _direct : _public;
+      final transport = _transport(server, uri, image: option?.purpose == 'image');
       final elapsed = Stopwatch()..start();
       while (true) {
         check();
@@ -305,8 +340,8 @@ final class MangaRemoteHttp {
           head = response;
           final status = head.statusCode;
           if (status == 429) _recordCooldown(uri.host, head.headers['retry-after']);
-          challenge = head.headers['cf-mitigated']?.toLowerCase() == 'challenge';
-          return method == 'GET' && (status == 403 || status == 503) && !challenge &&
+          challenge = _challengeHeader(status, head.headers);
+          return method == 'GET' && (status == 403 || status == 503 || status == 200 && _html(head.headers)) && !challenge &&
               (head.contentLength ?? 0) <= metadataLimit
               ? CampusHttpStreamDecision.accept
               : CampusHttpStreamDecision.reject;
@@ -315,10 +350,10 @@ final class MangaRemoteHttp {
           final take = chunk.length.clamp(0, remaining);
           final text = tail + String.fromCharCodes(chunk, 0, take).toLowerCase();
           remaining -= take;
-          challenge = _challengeMarker(text);
+          challenge = _challengeMarker(text, error: head.statusCode != 200);
           if (challenge || remaining == 0) throw _ErrorPrefixRead(head);
           // 保留跨分块标记的最短必要尾部，避免重复扫描整个前缀。
-          tail = text.length < _challengeTitle.length ? text : text.substring(text.length - _challengeTitle.length + 1);
+          tail = text.length <= _markerTail ? text : text.substring(text.length - _markerTail);
         },
       );
     } on _ErrorPrefixRead {
@@ -327,22 +362,22 @@ final class MangaRemoteHttp {
     return (statusCode: head.statusCode, rttMs: rtt.elapsedMilliseconds, challenge: challenge);
   }
 
-  bool get allowsProbe => _allows(MangaPurpose.browse, true, false);
+  bool get allowsProbe => _allows(MangaPurpose.browse, _Payload.metadata);
 
-  bool _allows(MangaPurpose purpose, bool cover, bool icon) {
+  bool _allows(MangaPurpose purpose, _Payload payload) {
     final service = switch (purpose) {
-      MangaPurpose.read || MangaPurpose.browse => NetworkService.mangaBrowse,
+      MangaPurpose.read || MangaPurpose.browse || MangaPurpose.prefetch => NetworkService.mangaBrowse,
       MangaPurpose.download => NetworkService.mangaDownload,
       _ => NetworkService.mangaAuto,
     };
     return network.allows(service) &&
-        network.allows(icon ? NetworkService.mangaExtensions : NetworkService.mangaRemote) &&
-        (!cover || network.allows(NetworkService.mangaAuto)) &&
+        network.allows(payload == _Payload.icon || payload == _Payload.extension
+            ? NetworkService.mangaExtensions : NetworkService.mangaRemote) &&
         (purpose != MangaPurpose.track || network.allows(NetworkService.mangaTracker));
   }
 
-  void _checkPolicy(MangaPurpose purpose, bool cover, [bool icon = false]) {
-    if (!_allows(purpose, cover, icon)) {
+  void _checkPolicy(MangaPurpose purpose, _Payload payload) {
+    if (!_allows(purpose, payload)) {
       throw const MangaRemoteException('联网偏好已阻止本次访问', code: MangaErrorCode.restricted);
     }
   }
@@ -384,23 +419,24 @@ final class MangaRemoteHttp {
   static const _invalid = MangaRemoteException('图源返回的内容不完整或格式异常', code: MangaErrorCode.corrupt);
   static const _cancelled = MangaRemoteException('请求已取消', code: MangaErrorCode.cancelled);
 
+  // [人工决策-2026-12-24 17:20:00] 明文仅限已配置的局域网实例或无认证的公网图床。
   // 仅已确认的实例本身能使用私网权限和回环例外。CDN、目录链接和重定向目标重新检查。
-  static bool _directAllowed(MangaRemoteServerConfig? config, Uri target) {
+  CampusHttp _transport(MangaRemoteServerConfig? config, Uri target, {required bool image}) {
     if (!target.hasAuthority ||
         target.host.isEmpty ||
         target.host.endsWith('.') ||
         target.userInfo.isNotEmpty ||
         target.authority.contains('@') ||
-        target.hasFragment ||
         !const {'https', 'http'}.contains(target.scheme)) {
       throw _unsafe;
     }
     final same = config != null && target.origin == config.origin.origin;
-    final loopback = target.host == '127.0.0.1' || target.host == 'localhost';
-    if (!same && (loopback || target.scheme != 'https')) throw _unsafe;
+    final loopback = isMangaLoopbackHost(target.host);
+    if (!same && loopback) throw _unsafe;
     final direct = same && (config.allowPrivateNetwork || loopback);
-    parseMangaRemoteOrigin(target.origin, allowPrivateNetwork: direct);
-    return direct;
+    parseMangaRemoteOrigin(target.origin, allowPrivateNetwork: direct, allowPublicHttpImage: image && !same);
+    if (!direct) return _public;
+    return target.scheme == 'http' ? _lan : _direct;
   }
 
   // 即使服务端将本次授权信息拼进跳转链接，也不能把它作为路径或参数交给 CDN。
@@ -410,6 +446,7 @@ final class MangaRemoteHttp {
       ...uri.pathSegments,
       ...uri.queryParametersAll.keys,
       ...uri.queryParametersAll.values.expand((values) => values),
+      if (uri.hasFragment) Uri.decodeComponent(uri.fragment),
     ];
     return credentials.any(
       (secret) => components.any((value) => value == secret || secret.length >= 8 && value.contains(secret)),
@@ -428,6 +465,7 @@ final class MangaRemoteHttp {
     bool authenticate, {
     bool sameOriginOnly = false,
     bool followRedirects = true,
+    int? distributionLimit,
     _Script? script,
     MangaImageDecryptSpec? decrypt,
   }) async {
@@ -443,72 +481,102 @@ final class MangaRemoteHttp {
       if (payload == _Payload.image && method != 'GET') throw _unsafe;
       final origin = config?.origin.origin ?? uri.origin;
       final cover = payload == _Payload.image && purpose == MangaPurpose.browse;
-      final icon = payload == _Payload.icon;
+      final distribution = distributionLimit != null;
       if (script != null && body != null && (method != 'POST' || utf8.encode(body).length > 65536)) {
         throw _unsafe;
       }
-      final budget =
-          script?.timeout ?? (payload == _Payload.metadata || icon ? const Duration(seconds: 15) : const Duration(seconds: 60));
+      final budget = script?.timeout ?? switch (payload) {
+        _Payload.extension => const Duration(seconds: 30),
+        _Payload.metadata || _Payload.icon => const Duration(seconds: 15),
+        _ => const Duration(seconds: 60),
+      };
       final elapsed = Stopwatch()..start();
       Set<String> allowedHeaders() =>
           script?.manifest.allowedHeadersFor(uri, method, payload == _Payload.image ? 'image' : 'metadata') ?? const {};
-      final outgoing = icon
-          ? {'accept-encoding': 'identity', 'accept': 'image/png, image/webp'}
+      final outgoing = distribution
+          ? {'accept-encoding': 'identity', if (payload == _Payload.icon) 'accept': 'image/png, image/webp'}
           : _headers(config, headers, authenticate, script, allowedHeaders());
-      final scriptHeaders = script == null ? null : outgoing.keys.toSet();
       final sessionSource = config?.instanceId ?? script?.sourceId;
-      if (_readSession != null && sessionSource != null && uri.scheme == 'https') {
-        final session = await _readSession(sessionSource);
-        if (session != null && session.isValidAt(_now())) {
-          final cookie = session.cookieForHost(uri.host);
-          if (cookie != null && !outgoing.containsKey('cookie')) outgoing['cookie'] = cookie;
-          if (session.userAgent != null && !outgoing.containsKey('user-agent')) {
-            outgoing['user-agent'] = session.userAgent!;
-          }
-        }
-      }
+      MangaChallengeSession? session;
+      var sessionRead = false;
       final credentials = {
         if (config != null && config.secret.isNotEmpty) config.secret,
         if (outgoing['authorization'] case final value?) value.split(' ').last,
         ?outgoing['x-api-key'],
-        ?outgoing['cookie'],
       }..remove('');
+      void rememberCookie(String cookie) {
+        credentials.add(cookie);
+        for (final pair in cookie.split(';')) {
+          final value = pair.substring(pair.indexOf('=') + 1).trim();
+          if (value.length >= 8) credentials.add(value);
+        }
+      }
+      if (outgoing['cookie'] case final String cookie) rememberCookie(cookie);
       var redirects = 0;
       final cache = script?.cache;
       _SnapshotKey? cacheKey;
       while (true) {
-        _checkPolicy(purpose, cover, icon);
-        final direct = _directAllowed(config, uri);
+        _checkPolicy(purpose, payload);
+        final transport = _transport(config, uri, image: payload == _Payload.image);
+        if (uri.toString().length > 8192) throw _unsafe;
+        var declared = uri.origin == origin;
         if (script != null) {
           final kind = payload == _Payload.image ? 'image' : 'metadata';
-          if (uri.toString().length > 8192 || !script.manifest.network.any((rule) => rule.allows(uri, method, kind))) {
+          declared = script.manifest.network.any((rule) => rule.allows(uri, method, kind, imageRedirect: redirects > 0));
+          // 公网图床可由已授权的图片入口重定向，不接受脚本直接发来的未声明地址。
+          if (!declared && (redirects == 0 || payload != _Payload.image || uri.origin == origin)) {
             throw const MangaRemoteException('扩展请求不在允许范围内', code: MangaErrorCode.restricted);
-          }
-          if (cache != null && redirects == 0) {
-            if (_closed) throw _cancelled;
-            cacheKey = cache._key(uri, outgoing, script.responseEncoding);
-            final cached = cache._responses[cacheKey];
-            if (cached != null) return cached;
           }
         }
         if (uri.origin != origin) {
           if (sameOriginOnly || _containsCredential(uri, credentials)) throw _unsafe;
-          if (scriptHeaders != null) {
-            // 只保留脚本声明且已获准的请求头，剥离验证会话。目标和新方法在发送前逐跳授权。
-            outgoing.removeWhere((key, _) => !scriptHeaders.contains(key));
-          } else {
-            if (!authenticate || method != 'GET' || body != null) throw _unsafe;
+          outgoing.remove('authorization');
+          outgoing.remove('x-api-key');
+          if (!declared) {
+            if (config != null && !authenticate || method != 'GET' || body != null) throw _unsafe;
             outgoing.removeWhere((key, _) => key != 'accept' && key != 'accept-encoding');
           }
         }
+        if (script != null && uri.scheme == 'http') {
+          outgoing.removeWhere((key, _) => !_scriptRedirectHeaders.contains(key) && key != 'referer' && key != 'origin');
+          // 降级到明文时不能把签名查询参数借来源头带给图床。
+          for (final key in const ['referer', 'origin']) {
+            if (outgoing[key] case final value?) {
+              outgoing[key] = key == 'origin' ? Uri.parse(value).origin : value.split('?').first;
+            }
+          }
+        }
+        // [人工决策-2026-12-24 17:20:00] 会话按每一跳的已授权主机重新匹配，避免把上一站的 Cookie 转交给下一站。
+        final actual = {...outgoing};
+        final allowSession = declared && uri.scheme == 'https';
+        if (allowSession && !sessionRead && sessionSource != null && _readSession != null) {
+          session = await _readSession(sessionSource);
+          sessionRead = true;
+        }
+        if (allowSession && session != null && session.isValidAt(_now())) {
+          final cookie = session.cookieForHost(uri.host);
+          if (cookie != null) {
+            actual['cookie'] ??= cookie;
+            rememberCookie(cookie);
+          }
+          if (session.userAgent != null && (cookie != null || uri.origin == origin)) {
+            actual['user-agent'] ??= session.userAgent!;
+          }
+        }
+        if (cache != null && script != null && redirects == 0) {
+          if (_closed) throw _cancelled;
+          cacheKey = cache._key(uri, actual, script.responseEncoding);
+          final cached = cache._responses[cacheKey];
+          if (cached != null) return cached;
+        }
         _checkCooldown(uri.host);
-        final source = icon ? 'catalog-icons' : config?.instanceId ?? script!.manifest.id;
-        final slot = _Slot(source, uri.host, cover ? MangaPurpose.prefetch : purpose, cancel);
+        final source = distribution ? 'catalog' : config?.instanceId ?? script!.manifest.id;
+        final slot = _Slot(source, uri.host, cover || payload == _Payload.icon ? MangaPurpose.prefetch : purpose, cancel);
         final MangaRemoteResponse response;
         try {
           await _acquire(slot, budget - elapsed.elapsed);
           if (_closed || slot.stop.isCompleted) throw _cancelled;
-          _checkPolicy(purpose, cover, icon);
+          _checkPolicy(purpose, payload);
           _checkCooldown(uri.host);
           final remaining = budget - elapsed.elapsed;
           if (remaining <= Duration.zero) throw TimeoutException('图源请求超时');
@@ -520,18 +588,19 @@ final class MangaRemoteHttp {
             if (_closed || slot.stop.isCompleted) throw _cancelled;
             continue;
           }
-          final transport = direct ? _direct : _public;
-          if (payload == _Payload.metadata || icon) {
+          // 锚点交给前台验证窗口，传输只发送路径和查询参数。跳转由外层逐跳验证。
+          final wireUri = uri.removeFragment();
+          if (payload == _Payload.metadata || distribution) {
             final result = await transport.send(
               method,
-              uri,
+              wireUri,
               timeout: remaining,
-              limit: icon ? mangaPluginIconByteLimit : metadataLimit,
-              headers: outgoing,
+              limit: distributionLimit ?? metadataLimit,
+              headers: actual,
               body: body,
               followRedirects: false,
               cancel: slot.stop.future,
-              logUri: script == null ? _logMetadata : Uri(path: '/manga/script/metadata'),
+              logUri: distribution ? _logExtension : script == null ? _logMetadata : Uri(path: '/manga/script/metadata'),
             );
             response = (bytes: result.bodyBytes, headers: result.headers, uri: uri, statusCode: result.statusCode);
           } else {
@@ -542,17 +611,17 @@ final class MangaRemoteHttp {
             try {
               final result = await transport.sendStream(
                 'GET',
-                uri,
+                wireUri,
                 timeout: remaining,
                 idleTimeout: const Duration(seconds: 10),
                 limit: limit,
-                headers: outgoing,
+                headers: actual,
                 followRedirects: false,
                 cancel: slot.stop.future,
                 logUri: script == null ? _logPage : Uri(path: '/manga/script/page'),
                 onHeaders: (head) {
                   if ((head.statusCode == 403 || head.statusCode == 503) &&
-                      head.headers['cf-mitigated'] != 'challenge' && (head.contentLength ?? 0) <= limit) {
+                      !_challengeHeader(head.statusCode, head.headers) && (head.contentLength ?? 0) <= limit) {
                     inspecting = head;
                   }
                   return head.statusCode == 200 || inspecting != null
@@ -583,18 +652,19 @@ final class MangaRemoteHttp {
           }
           if (response.statusCode == 429) _limited(_recordCooldown(uri.host, response.headers['retry-after']));
           if (!_redirects.contains(response.statusCode)) {
-            if (_needsInteraction(response, payload, script != null)) {
+            if (!distribution && _needsInteraction(response, payload, script != null)) {
               MangaChallengeRequest? challenge;
-              if (network.allows(NetworkService.mangaAuto) &&
+              if (declared && uri.scheme == 'https' && MangaChallengeRequest.allowsPolicy(network) &&
                   (purpose == MangaPurpose.browse || purpose == MangaPurpose.read)) {
-                if (script != null) {
+                // 不把换票接口（如 Kavita 的 apiKey）、回显会话或写请求当作 WebView 的 GET 地址。
+                final safeGet = method == 'GET' && !_containsCredential(uri, credentials);
+                if (script != null && safeGet) {
                   challenge = script.challenge(uri, method);
-                } else if (config != null && uri.scheme == 'https' && uri.origin == config.origin.origin) {
-                  // 仅打开已确认的实例入口，绝不将图片、搜索词或带签名的请求地址传给网页。
+                } else if (config != null) {
                   challenge = MangaChallengeRequest(
                     sourceId: config.instanceId,
                     sourceName: config.displayName,
-                    targetUrl: config.origin,
+                    targetUrl: safeGet ? uri : config.origin,
                     reason: MangaChallengeReason.protectedPage,
                   );
                 }
@@ -654,21 +724,43 @@ final class MangaRemoteHttp {
   }
 
   static const _errorPrefix = 16 << 10;
-  static const _challengeTitle = '<title>just a moment';
-  static bool _challengeMarker(String text) => text.contains('_cf_chl_opt') || text.contains(_challengeTitle);
+  static const _markerTail = 48;
+  static bool _html(Map<String, String> headers) {
+    final type = headers['content-type']?.toLowerCase();
+    return type != null && (type.startsWith('text/html') || type.startsWith('application/xhtml+xml'));
+  }
+
+  // [人工决策-2026-12-24 17:20:00] 只识别需要交互的页面。普通 403/503 JSON 和正常的 HTML 图源仍按原路径处理。
+  static bool _challengeHeader(int status, Map<String, String> headers) {
+    if (status != 403 && status != 503 && status != 200) return false;
+    if (headers['cf-mitigated']?.toLowerCase() == 'challenge') return true;
+    if (status == 200) return false;
+    final server = headers['server']?.toLowerCase() ?? '';
+    return _html(headers) || server.contains('ddos-guard') || server.contains('akamaighost') ||
+        headers.containsKey('x-akamai-error') || headers.containsKey('x-ddos-guard');
+  }
+
+  // 正常的站点也会嵌入防护脚本。200 页面只认明确的验证页标记。
+  static bool _challengeMarker(String text, {required bool error}) =>
+      text.contains('_cf_chl_opt') || text.contains('<title>just a moment') ||
+      text.contains('<title>ddos-guard') || text.contains('check.ddos-guard.net/check.js') ||
+      text.contains('akamai bot manager') || text.contains('errors.edgesuite.net/') ||
+      error && (text.contains('<html') || text.contains('<!doctype html') || text.contains('<body') ||
+          text.contains('ddos-guard') || text.contains('akamai') || text.contains('/akam/13/') ||
+          text.contains('/cdn-cgi/challenge-platform/'));
 
   static bool _needsInteraction(MangaRemoteResponse response, _Payload payload, bool script) {
     final status = response.statusCode;
     if (status != 403 && status != 503 && status != 200) return false;
-    if (response.headers['cf-mitigated']?.toLowerCase() == 'challenge') return true;
-    final html = response.headers['content-type']?.toLowerCase().startsWith('text/html') == true;
+    if (_challengeHeader(status, response.headers)) return true;
+    final html = _html(response.headers);
     final error = status != 200;
     final data = response.bytes;
     if (!error && !html && (data.isEmpty || data.first > 32 && data.first != 60)) return false;
     final size = error || html ? _errorPrefix : 256;
     final start = utf8.decode(Uint8List.sublistView(data, 0, data.length.clamp(0, size)), allowMalformed: true)
         .trimLeft().toLowerCase();
-    if (_challengeMarker(start)) return true;
+    if (_challengeMarker(start, error: error)) return true;
     return !error && (!script || payload != _Payload.metadata) &&
         (html || start.startsWith('<!doctype html') || start.startsWith('<html'));
   }
@@ -678,9 +770,11 @@ final class MangaRemoteHttp {
     if (status == 401 || status == 403) {
       throw MangaRemoteException('请检查图源授权', code: MangaErrorCode.unauthorized, statusCode: status);
     }
-    if (status == 206) throw _invalid;
     if (status < 200 || status >= 300) {
       throw MangaRemoteException('图源请求失败（$status）', code: MangaErrorCode.network, statusCode: status);
+    }
+    if (status != 200 && (status == 206 || payload != _Payload.metadata)) {
+      throw MangaRemoteException(_invalid.message, code: _invalid.code, statusCode: status);
     }
     final data = response.bytes;
     final length = int.tryParse(response.headers['content-length'] ?? '');
@@ -805,6 +899,7 @@ final class MangaRemoteHttp {
     }
     _direct.close();
     if (!identical(_direct, _public)) _public.close();
+    if (!identical(_direct, _lan)) _lan.close();
   }
 }
 

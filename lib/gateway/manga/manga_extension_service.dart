@@ -17,7 +17,7 @@ typedef _Installation = ({
 });
 
 /// 脚本由已授权的摘要定位。目录中的新包、待审包、仅存在磁盘上的包都不能直接执行。
-abstract class _ExtensionService implements MangaExtensionWorkspacePort {
+abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaExtensionUpdatePort {
   _ExtensionService(
     this._db,
     this._gate,
@@ -26,9 +26,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
     this._preferences,
     this._verifier,
     this._appBuild,
-    http.Client? client,
-  ) : _distribution = client == null ? CampusHttp.publicOnly('manga') : CampusHttp('manga', client: client),
-      _executor = MangaScriptExecutor.shared(_http);
+  ) : _executor = MangaScriptExecutor.shared(_http);
 
   final MangaDatabase _db;
   final MangaStorageGate _gate;
@@ -37,12 +35,13 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
   final MangaSourceVault _preferences;
   final MangaSignedEnvelopeVerifier? _verifier;
   final int _appBuild;
-  final CampusHttp _distribution;
   final MangaScriptExecutor _executor;
   final _filterCache = _FilterCache();
   final _bindings = <String, _Binding>{};
   final _revoking = <String>{};
   final _changes = Lock();
+  final _checks = Lock();
+  final _checkingRepos = <String, Completer<void>>{};
   final _stop = Completer<void>();
   bool _closed = false;
 
@@ -68,7 +67,11 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
 
   Future<void> _stopDistribution() async {
     _stop.complete();
-    _distribution.close();
+    for (final cancel in _checkingRepos.values) {
+      cancel.complete();
+    }
+    _checkingRepos.clear();
+    await _checks.synchronized(() {});
     await _changes.synchronized(() {});
   }
 
@@ -77,28 +80,11 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
     return action();
   });
 
-  Future<Uint8List> _fetch(Uri uri, int limit) async {
+  Future<Uint8List> _fetch(Uri uri, int limit, {bool automatic = false, Future<void>? cancel}) async {
     if (_closed) throw _cancelled;
-    if (!_http.network.allows(NetworkService.mangaExtensions) || _verifier == null || uri.host.endsWith('.')) {
-      throw _restricted;
-    }
-    mangaHttpsOrigin(uri.toString());
-    try {
-      final result = await _distribution.send(
-        'GET',
-        uri,
-        followRedirects: false,
-        limit: limit,
-        timeout: const Duration(seconds: 30),
-        cancel: _stop.future,
-        logUri: Uri(path: '/manga/extensions'),
-      );
-      if (result.statusCode != 200) throw const MangaRemoteException('扩展下载失败');
-      return result.bodyBytes;
-    } catch (error, stack) {
-      campusLog('[Manga] action=fetch_extension errorType=${error.runtimeType}\n$stack');
-      throw _closed ? _cancelled : const MangaRemoteException('扩展下载失败');
-    }
+    if (_verifier == null) throw _restricted;
+    // [人工决策-2026-12-24 17:20:00] 与图标共用无凭据、公网 HTTPS 逐跳检查，支持发行页跳转到 CDN。
+    return _http.extensionFile(uri, limit, cancel ?? _stop.future, automatic: automatic);
   }
 
   Future<T> _readEnvelope<T>(Uint8List bytes, Future<T> Function(Object?) read) async {
@@ -187,6 +173,13 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
     return repos;
   });
 
+  // HTTPS 空路径与根路径会请求同一份目录，保留旧仓库的原始地址和安装关联。
+  MangaExtensionRepoSummary? _existingRepo(List<MangaExtensionRepoSummary> repos, Uri url) {
+    Uri address(Uri uri) => uri.path.isEmpty ? uri.replace(path: '/') : uri;
+    final target = address(url);
+    return repos.where((r) => address(r.url) == target).firstOrNull;
+  }
+
   @override
   Future<MangaExtensionRepoPreview> inspectExtensionRepo(Uri url, {String? expectedFingerprint}) async {
     String? expected;
@@ -203,6 +196,10 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
     if (expected != null && verified.signer.fingerprint != expected) {
       throw MangaRepoErrors.fingerprintMismatch;
     }
+    // [人工决策-2026-12-24 17:20:00] 同一地址和签名绑定直接刷新。授权被移除时不能据预览重新建仓。
+    final stored = await _changeExtension(() => _gate(_db.pluginRepos));
+    final existing = _existingRepo(stored, url);
+    final signer = verified.official ? null : verified.signer;
     return MangaExtensionRepoPreview(
       url: url,
       name: catalog.name,
@@ -212,6 +209,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
       expiresAt: catalog.expiresAt,
       signingKey: verified.signer,
       official: verified.official,
+      trustedRepoId: existing?.signingKey == signer ? existing?.id : null,
     );
   }
 
@@ -224,10 +222,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
   }) => _changeExtension(() async {
     if (!consent) throw _restricted;
     final repos = await _gate(_db.pluginRepos);
-    // HTTPS 空路径与根路径会请求同一份目录，保留旧仓库的原始地址和安装关联。
-    Uri address(Uri uri) => uri.path.isEmpty ? uri.replace(path: '/') : uri;
-    final target = address(url);
-    final existing = repos.where((r) => address(r.url) == target).firstOrNull;
+    final existing = _existingRepo(repos, url);
     if (existing != null) {
       if (existing.signingKey != pinnedKey) throw MangaRepoErrors.keyConflict;
       return _refresh(existing);
@@ -240,6 +235,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
   @override
   Future<void> removeExtensionRepo(String repoId) => _changeExtension(() async {
     final repo = await _repo(repoId);
+    _checkingRepos.remove(repo.id)?.complete();
     _invalidateIcons(repo.id);
     await _packages.removeCatalog(repo.id);
     await _gate(() => _db.removePluginRepo(repo.id), write: true);
@@ -248,15 +244,85 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
   @override
   Future<void> refreshExtensionRepo(String repoId) => _changeExtension(() async => _refresh(await _repo(repoId)));
 
+  // [人工决策-2026-12-24 17:20:00] 启动检查只取已安装扩展的可信目录。手动可检查全部，不下载包。
+  @override
+  Future<MangaExtensionCheck> checkExtensionUpdates({bool automatic = false}) => _checks.synchronized(() async {
+    if (_closed) throw _cancelled;
+    if (_verifier == null || !_http.network.allows(NetworkService.mangaExtensions) ||
+        automatic && !_http.network.allows(NetworkService.mangaAuto)) {
+      if (automatic) return (total: 0, failed: 0, changed: false);
+      throw _restricted;
+    }
+    // 和移除仓库共用写锁登记本轮请求，排队中撤销的仓库不再发请求，重新添加也不恢复旧检查。
+    final repos = await _changeExtension(() => _gate(() async {
+      final all = await _db.pluginRepos();
+      if (automatic && all.isNotEmpty) {
+        final installed = {for (final source in await _db.pluginSources()) source.repoId};
+        all.removeWhere((repo) => !installed.contains(repo.id));
+      }
+      if (_closed) throw _cancelled;
+      for (final repo in all) {
+        _checkingRepos[repo.id] = Completer<void>();
+      }
+      return all;
+    }));
+    var index = 0, failed = 0;
+    var changed = false;
+    Future<void> worker() async {
+      while (!_closed && index < repos.length) {
+        final repo = repos[index++];
+        final cancel = _checkingRepos[repo.id];
+        if (cancel == null) {
+          failed++;
+          continue;
+        }
+        try {
+          // 网络等待不占扩展写锁。取回后复核仓库仍在、签名绑定未变，避免重新写回已移除的仓库。
+          final bytes = await _fetch(repo.url, 2 << 20, automatic: automatic, cancel: cancel.future);
+          final catalog = await _verify(bytes, pinnedKey: repo.signingKey);
+          await _changeExtension(() async {
+            if (cancel.isCompleted) throw _cancelled;
+            final current = await _repo(repo.id);
+            if (current.url != repo.url || current.signingKey != repo.signingKey) throw _changed;
+            await _applyCatalog(current, bytes, catalog, onChange: () => changed = true);
+          });
+        } catch (error, stack) {
+          if (_closed) return;
+          failed++;
+          if (!cancel.isCompleted) campusLog('[Manga] action=check_extension errorType=${error.runtimeType}\n$stack');
+        } finally {
+          _checkingRepos.remove(repo.id);
+        }
+      }
+    }
+    await Future.wait(List.generate(min(4, repos.length), (_) => worker()));
+    if (_closed) throw _cancelled;
+    return (total: repos.length, failed: failed, changed: changed);
+  });
+
   Future<void> _refresh(MangaExtensionRepoSummary repo) async {
     final bytes = await _fetch(repo.url, 2 << 20);
     final catalog = await _verify(bytes, pinnedKey: repo.signingKey);
+    await _applyCatalog(repo, bytes, catalog);
+  }
+
+  Future<void> _applyCatalog(
+    MangaExtensionRepoSummary repo,
+    Uint8List bytes,
+    MangaExtensionCatalog catalog, {
+    void Function()? onChange,
+  }) async {
     _checkExpiry(catalog);
     if (catalog.version < repo.version) throw _changed;
     if (catalog.version == repo.version) {
       final cached = await _packages.readCatalog(repo.id);
-      if (cached != null && sha256.convert(bytes) != sha256.convert(cached)) throw _changed;
+      if (cached != null) {
+        if (sha256.convert(bytes) != sha256.convert(cached)) throw _changed;
+        return;
+      }
     }
+    // 撤销、移除旧包及保存目录可能部分生效，批末也须回读本机状态。
+    onChange?.call();
     // 先撤销已运行的源，再公布新目录。曾经撤销的槽位即使后续目录不再列出也不会恢复。
     final rows = await _gate(_db.pluginSources);
     for (final id in rows.where((s) => s.repoId == repo.id).map((s) => s.pluginId).toSet()) {
@@ -295,7 +361,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
   MangaPluginPackage _checked(Uint8List bytes, String id) {
     final package = parseMangaPluginPackage(bytes);
     final manifest = package.manifest;
-    // 解析包时已校验 API 版本和许可证白名单。
+    // 解析包时已校验 API 版本和许可声明。
     if (manifest.id != id || manifest.minAppBuild > _appBuild) throw _restricted;
     return package;
   }
@@ -518,7 +584,8 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort {
     previous: old?.revoked == true ? old?.previous : old?.current,
     pending: null,
     repoId: repoId,
-    enabled: old?.enabled ?? false,
+    // [人工决策-2026-12-24 17:20:00] 新安装立即启用，升级保留用户此前的停用选择。
+    enabled: old?.enabled ?? true,
     revoked: false,
   ));
 
@@ -838,7 +905,7 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
 
   Future<({MangaRemoteMangaItem book, List<MangaRemoteChapterItem> chapters, List<int> dates})>
   snapshot(MangaRemoteMangaItem item, MangaPurpose purpose, Future<void>? cancel) async {
-    if (!validMangaScriptKey(item.id) || !safeMangaRemoteText(item.title)) throw _invalid;
+    if (!validMangaScriptKey(item.id) || !safeMangaTitle(item.title)) throw _invalid;
     final request = _request(purpose, cancel);
     final cache = MangaSnapshotCache(request, source.instanceId);
     try {

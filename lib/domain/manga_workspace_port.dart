@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
@@ -35,8 +36,13 @@ abstract interface class MangaRemoteWorkspacePort {
     String query = '',
     String? cursor,
   });
-  /// 只返回工作区核验过的本机缩略图路径。禁止联网时仍可命中已有缓存。
-  Future<String?> resolveRemoteCover(String instanceId, MangaRemoteCoverRef cover, {Future<void>? cancel});
+  /// 返回核验过的本机缩略图路径。无痕模式未命中时仅向 onPreview 交付内存缩略图。
+  Future<String?> resolveRemoteCover(
+    String instanceId,
+    MangaRemoteCoverRef cover, {
+    Future<void>? cancel,
+    void Function(Uint8List)? onPreview,
+  });
   Future<int> syncRemoteManga(String instanceId, MangaRemoteMangaItem item, {bool favorite = true});
   Future<void> refreshRemoteManga(int mangaId, {bool automatic = false});
 
@@ -63,6 +69,13 @@ abstract interface class MangaRemoteWorkspacePort {
 abstract interface class MangaDownloadReceiptPort implements MangaRemoteWorkspacePort {
   @override
   Future<void> enqueueDownloads(Iterable<int> chapterIds, {void Function(Set<int>)? onAdded});
+}
+
+typedef MangaExtensionCheck = ({int total, int failed, bool changed});
+
+/// 只刷新可信目录，不自动安装扩展。启动检查只访问已安装扩展所属的仓库。
+abstract interface class MangaExtensionUpdatePort {
+  Future<MangaExtensionCheck> checkExtensionUpdates({bool automatic = false});
 }
 
 abstract interface class MangaExtensionWorkspacePort {

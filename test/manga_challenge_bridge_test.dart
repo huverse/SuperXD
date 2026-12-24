@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 import 'package:superxd/device/manga_challenge_bridge.dart';
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
@@ -24,18 +25,21 @@ import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 final class _Policy implements NetworkPolicy {
   NetworkMode mode = NetworkMode.online;
+  NetworkService? denied;
 
   @override
-  bool allows(NetworkService service) => networkModeAllows(mode, service);
+  bool allows(NetworkService service) => service != denied && networkModeAllows(mode, service);
 }
 
 final class _Display implements DisplayOrientationPort {
   final events = <bool>[];
   final owners = <Object>{};
+  bool unsupported = false;
 
   @override
   Future<void> setPrivacyCaptureSuppressed(Object owner, bool suppressed) async {
     if (suppressed) {
+      if (unsupported) throw UnsupportedError('不支持防截屏');
       owners.add(owner);
     } else {
       expect(owners.remove(owner), isTrue);
@@ -82,7 +86,7 @@ void main() {
   final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   tearDown(() => messenger.setMockMethodCallHandler(_channel, null));
 
-  test('仅本机、非 HTTPS、跨域及带授权参数的地址均不能打开，完成后只提取白名单会话', () async {
+  test('手动验证保留完整 HTTPS 地址，受联网权限与白名单约束，完成后只提取白名单会话', () async {
     final policy = _Policy()..mode = NetworkMode.local;
     final bridge = DeviceMangaChallengeBridge(network: policy);
     final calls = <MethodCall>[];
@@ -91,19 +95,23 @@ void main() {
       calls.add(call);
       return result.future;
     });
-    expect((await _failure(bridge.open(request()))).code, MangaErrorCode.restricted);
-    policy.mode = NetworkMode.online;
+    for (final service in [NetworkService.mangaBrowse, NetworkService.mangaRemote]) {
+      policy.denied = service;
+      expect((await _failure(bridge.open(request()))).code, MangaErrorCode.restricted);
+    }
+    policy.denied = null;
     for (final url in [
       'http://$_host/', 'https://evil.example.org/', 'https://$_host.evil.example.org/',
-      'file:///tmp/example', 'intent://$_host/feed', 'javascript:void(0)',
-      'https://x@$_host/feed', '$_url#fragment', '$_url?token=sample',
+      'file:///tmp/example', 'content://$_host/feed', 'intent://$_host/feed', 'javascript:void(0)',
+      'https://x@$_host/feed', 'https://$_host:65536/feed', '$_url?x=${'a' * 8192}',
     ]) {
       expect((await _failure(bridge.open(request(url)))).code, MangaErrorCode.restricted);
     }
     expect(calls, isEmpty);
-    final first = bridge.open(request());
+    final url = '$_url?next=%2Ffeed%2Fall&query=${'a' * 2048}#page-1';
+    final first = bridge.open(request(url));
     expect((await _failure(bridge.open(request()))).code, MangaErrorCode.restricted);
-    policy.mode = NetworkMode.local;
+    policy.denied = NetworkService.mangaRemote;
     result.complete({
       'completed': true,
       'cookies': {_host: 'cf_clearance=sample; sid=1', 'evil.example.org': 'leak=1'},
@@ -113,8 +121,8 @@ void main() {
     expect(cancelled.completed, isFalse);
     expect(cancelled.session, isNull);
     expect(calls.single.method, 'open');
-    expect(calls.single.arguments, {'targetUrl': _url, 'allowedHosts': [_host]});
-    policy.mode = NetworkMode.online;
+    expect(calls.single.arguments, {'targetUrl': url, 'allowedHosts': [_host]});
+    policy.denied = null;
     final outcome = await bridge.open(request());
     expect(outcome.completed, isTrue);
     expect(outcome.session!.cookiesByHost, {_host: 'cf_clearance=sample; sid=1'});
@@ -188,15 +196,18 @@ void main() {
     expect(await vault.hasSession(_config.instanceId, now: now), isFalse);
   });
 
-  test('区分 403 授权错误和 403、503 验证页，图像和目录仅携带配置入口，自动任务不产生入口', () async {
+  test('区分 403 授权错误和 403、503 验证页，保留同源的失败地址，自动任务不产生入口', () async {
     final policy = _Policy();
     var status = 403;
     var headers = <String, String>{};
     var body = 'unauthorized';
-    final transport = MangaRemoteHttp(network: policy, client: MockClient((r) async =>
-        http.Response(body, status, headers: headers)));
+    final wireUrls = <Uri>[];
+    final transport = MangaRemoteHttp(network: policy, client: MockClient((r) async {
+      wireUrls.add(r.url);
+      return http.Response(body, status, headers: headers);
+    }));
     addTearDown(transport.close);
-    final uri = Uri.parse('$_url/page?key=synthetic');
+    final uri = Uri.parse('$_url/page?key=synthetic#viewer');
     expect((await _failure(transport.send(_config, uri))).code, MangaErrorCode.unauthorized);
     for (final code in [403, 503]) {
       status = code;
@@ -208,7 +219,8 @@ void main() {
           await _failure(transport.page(_config, uri)),
         ]) {
           expect(error.code, MangaErrorCode.challengeRequired);
-          expect(error.challenge!.targetUrl, _config.origin);
+          expect(error.statusCode, code);
+          expect(error.challenge!.targetUrl, uri);
           expect(error.challenge!.allowedHosts, {_host});
           expect(error.toString(), isNot(contains(_host)));
         }
@@ -218,7 +230,10 @@ void main() {
       expect((await _failure(transport.page(_config, uri, purpose: purpose))).challenge, isNull);
     }
     policy.mode = NetworkMode.local;
+    expect((await _failure(transport.send(_config, uri))).challenge?.targetUrl, uri);
+    policy.denied = NetworkService.mangaBrowse;
     expect((await _failure(transport.send(_config, uri))).challenge, isNull);
+    expect(wireUrls, everyElement(uri.removeFragment()));
   });
 
   test('跨源跳转不会携带 Cookie、认证头或产生验证窗口入口', () async {
@@ -270,7 +285,7 @@ defineMangaSource({popular: input => input.interaction === 'confirm' ?
     expect((await _failure(run())).code, MangaErrorCode.challengeRequired);
   });
 
-  testWidgets('主动点击后才打开隔离窗口，退出时归还隐私保护、保存会话并重跑一次', (tester) async {
+  testWidgets('主动点击后直接打开隔离窗口，退出时归还隐私保护、保存会话并重跑一次', (tester) async {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     final display = _Display();
     final bridge = DeviceMangaChallengeBridge(network: const OnlineNetworkPolicy());
@@ -295,15 +310,71 @@ defineMangaSource({popular: input => input.interaction === 'confirm' ?
       }), child: const Text('加载'))))));
     await tester.tap(find.text('加载'));
     await tester.pumpAndSettle();
-    expect(opened, 0);
-    expect(reads, 1);
-    await tester.tap(find.text('进行验证'));
-    await tester.pumpAndSettle();
+    expect(find.text('图源需要验证'), findsNothing);
     expect(opened, 1);
     expect(reads, 2);
     expect(saved?.cookieForHost(_host), 'cf_clearance=widget_ok');
     expect(saved?.userAgent, 'SuperXD-Widget/1.0');
     expect(display.events, [true, false]);
     expect(display.owners, isEmpty);
+  });
+
+  testWidgets('宿主不支持防截屏仍可验证，平台清理失败后能重开，取消不保存会话', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final display = _Display()..unsupported = true;
+    final bridge = DeviceMangaChallengeBridge(network: const OnlineNetworkPolicy());
+    var calls = 0;
+    messenger.setMockMethodCallHandler(_channel, (call) async {
+      if (++calls == 1) throw PlatformException(code: 'cleanup', message: 'sensitive');
+      return {'completed': false, 'cookies': {_host: 'sid=ignored'}};
+    });
+    final first = await _failure(bridge.open(request()));
+    expect(first.code, MangaErrorCode.unsupported);
+    expect(first.toString(), isNot(contains('sensitive')));
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold(body: Text('前台'))));
+    final context = tester.element(find.text('前台'));
+    expect(await confirmMangaInteraction(
+      context, bridge, display, request(), saveSession: (_, _) async => fail('取消后不可保存'),
+    ), isFalse);
+    expect(display.owners, isEmpty);
+    expect(calls, 2);
+  });
+
+  testWidgets('平台清理超时后允许重开，旧会话迟到不能释放新窗口', (tester) async {
+    final bridge = DeviceMangaChallengeBridge(network: const OnlineNetworkPolicy());
+    final old = Completer<bool>();
+    final latest = Completer<bool>();
+    var calls = 0;
+    messenger.setMockMethodCallHandler(_channel, (_) => ++calls == 1 ? old.future : latest.future);
+    final expired = _failure(bridge.open(request()));
+    await tester.pump(const Duration(seconds: 191));
+    expect((await expired).code, MangaErrorCode.timeout);
+    final current = bridge.open(request());
+    old.complete(true);
+    await tester.pump();
+    expect((await _failure(bridge.open(request()))).code, MangaErrorCode.restricted);
+    latest.complete(false);
+    expect((await current).completed, isFalse);
+    expect(calls, 2);
+  });
+
+  testWidgets('图源错误只补一次 HTTP 状态及标准原因，不回显原始异常或凭据', (tester) async {
+    final logs = <String>[];
+    final previous = campusLog;
+    campusLog = logs.add;
+    addTearDown(() => campusLog = previous);
+    const error = MangaRemoteException('https://$_host/?token=sensitive', statusCode: 503);
+    const expected = '目录读取失败（HTTP 503 Service Unavailable）';
+    final message = mangaRemoteError(error, '目录读取失败');
+    expect(message, expected);
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold(body: Text('前台'))));
+    showMangaError(tester.element(find.text('前台')), error, StackTrace.current, message: message);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text(expected), findsOneWidget);
+    expect(logs.join(), isNot(contains('sensitive')));
+    expect(find.textContaining('sensitive'), findsNothing);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
   });
 }

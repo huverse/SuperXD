@@ -309,22 +309,18 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('逐服务同意，防截屏生效后才显示令牌，退场后解除并可断开', (tester) async {
+  testWidgets('连接直达授权页，防截屏生效后才显示令牌，退场后解除并可断开', (tester) async {
     await open(tester, MangaTrackersPage(service: service, runtime: runtime));
     expect(find.textContaining('MyAnimeList'), findsOneWidget);
     expect(find.textContaining('Comick'), findsOneWidget);
-    await tap(tester, '连接账号');
-    expect(find.textContaining('api.bgm.tv'), findsOneWidget);
-    await tap(tester, '取消');
-    expect(display.guards, isEmpty);
-    await tap(tester, '连接账号');
-    await tester.tap(find.text('同意并继续'));
+    await tester.tap(find.text('连接账号').first);
     await tester.pump(const Duration(seconds: 1));
     await tester.pump(const Duration(seconds: 1));
     expect(display.guards.single.$2, isTrue);
     expect(find.byType(TextField), findsNothing);
     display.ready.complete();
     await tester.pumpAndSettle();
+    expect(find.textContaining('api.bgm.tv'), findsOneWidget);
     expect(find.byType(CampusPrivacyGuard), findsOneWidget);
     expect(tester.widget<TextField>(find.byType(TextField).first).obscureText, isTrue);
     await tester.enterText(find.byType(TextField).first, 'synthetic');
@@ -344,7 +340,6 @@ void main() {
     await open(tester, MangaTrackersPage(service: service, runtime: runtime), narrow: true);
     await tap(tester, '连接账号');
     expect(find.textContaining('api.mangabaka.org'), findsOneWidget);
-    await tap(tester, '同意并继续');
     await tester.enterText(find.byType(TextField).last, 'client');
     await tap(tester, '浏览器授权');
     expect(find.textContaining('superxd-manga://oauth/mangabaka'), findsOneWidget);
@@ -366,7 +361,6 @@ void main() {
     workspace._connect(_bangumi, MangaTrackerAuthMode.personalToken);
     await open(tester, MangaTrackersPage(service: service, runtime: runtime));
     await tap(tester, '连接账号');
-    await tap(tester, '同意并继续');
     await tester.enterText(find.byType(TextField).last, 'client');
     await tap(tester, '浏览器授权');
     port.events.add(Uri.parse('superxd-manga://oauth/mangabaka?code=example&state=fixture'));
@@ -377,7 +371,7 @@ void main() {
     expect(display.guards.last.$2, isFalse);
   });
 
-  testWidgets('保留迁移记录，手动绑定、编辑确认、核对与本机解绑', (tester) async {
+  testWidgets('保留迁移记录，手动绑定、编辑后直接推送、核对与本机解绑', (tester) async {
     workspace._connect(_baka, MangaTrackerAuthMode.personalToken);
     workspace.entries.add(
       const MangaTrackerEntryView(
@@ -418,8 +412,6 @@ void main() {
     await tester.enterText(find.byType(TextFormField).at(2), '2026-02-28');
     await tap(tester, '私密');
     await tap(tester, '推送');
-    expect(workspace.sent, isNull);
-    await tap(tester, '确认推送');
     expect(workspace.sent?.lastChapterRead, 12.5);
     expect(workspace.sent?.private, isTrue);
     expect(workspace.sent?.startedAt, DateTime.utc(2026, 2, 28));
@@ -550,12 +542,18 @@ void main() {
     expect(find.textContaining('备份清单读取失败'), findsOneWidget);
   });
 
-  testWidgets('维护默认关闭，拒绝联网不生效，私有备份预览可取消、合并和删除', (tester) async {
+  testWidgets('维护默认关闭，切换直接生效，私有备份预览可取消、合并和删除', (tester) async {
     await open(tester, MangaMaintenancePage(service: service));
     expect(workspace.prefs.enabled, isFalse);
     await tap(tester, '自动更新书架');
-    await tap(tester, '取消');
+    expect(workspace.prefs.autoUpdate, isTrue);
+    await tap(tester, '新章自动加入下载');
+    expect(workspace.prefs.autoDownloadNewChapters, isTrue);
+    await tap(tester, '自动更新书架');
     expect(workspace.prefs.autoUpdate, isFalse);
+    expect(workspace.prefs.autoDownloadNewChapters, isFalse);
+    await tap(tester, '自动同步追踪进度');
+    expect(workspace.prefs.autoTrack, isTrue);
     await tap(tester, '自动私有备份');
     expect(workspace.prefs.autoBackup, isTrue);
     expect(find.text('备份间隔'), findsOneWidget);

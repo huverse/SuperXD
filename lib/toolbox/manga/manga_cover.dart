@@ -44,6 +44,7 @@ class MangaCoverTile extends StatelessWidget {
   const MangaCoverTile({
     super.key,
     required this.path,
+    this.preview,
     this.title,
     this.titleInset = 0,
     this.fallbackTitle,
@@ -60,6 +61,7 @@ class MangaCoverTile extends StatelessWidget {
   });
 
   final String? path;
+  final Uint8List? preview;
   final String? title;
   final double titleInset;
   final String? fallbackTitle;
@@ -107,7 +109,7 @@ class MangaCoverTile extends StatelessWidget {
     final overlay = Stack(
       fit: StackFit.expand,
       children: [
-        if (path == null && fallback != null) fallback,
+        if (path == null && preview == null && fallback != null) fallback,
         if (title case final name?)
           Positioned(
             bottom: 0,
@@ -168,7 +170,7 @@ class MangaCoverTile extends StatelessWidget {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            MangaCover(path: path, fallback: path == null && fallback != null ? const SizedBox.shrink() : fallback),
+            MangaCover(path: path, preview: preview, fallback: path == null && fallback != null ? const SizedBox.shrink() : fallback),
             if (onTap != null || onLongPress != null)
               Material(
                 type: MaterialType.transparency,

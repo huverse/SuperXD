@@ -159,6 +159,34 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     refresh();
   }
 
+  final _checkingExtensions = ValueNotifier(false);
+  ValueListenable<bool> get checkingExtensions => _checkingExtensions;
+  bool get canCheckExtensions => workspace is MangaExtensionUpdatePort;
+  bool _checkedOnOpen = false;
+
+  // [人工决策-2026-12-24 17:20:00] 每次打开工作区至多自动核对一次已安装扩展的目录，手动可随时查全部。
+  Future<MangaExtensionCheck?> checkExtensionUpdates({bool automatic = false}) async {
+    final port = workspace;
+    if (port is! MangaExtensionUpdatePort || _shutdown != null || _checkingExtensions.value ||
+        _updatingAll.value != null || _togglingAll.value != null) {
+      return null;
+    }
+    if (automatic && (_checkedOnOpen || !mangaUnlocked)) return null;
+    _checkedOnOpen = true;
+    _checkingExtensions.value = true;
+    try {
+      final result = await (port as MangaExtensionUpdatePort).checkExtensionUpdates(automatic: automatic);
+      if (result.changed && _shutdown == null) refreshExtensions();
+      return result;
+    } catch (error, stack) {
+      if (!automatic) rethrow;
+      campusLog('[Manga] action=checkExtensions errorType=${error.runtimeType}\n$stack');
+      return null;
+    } finally {
+      if (_shutdown == null) _checkingExtensions.value = false;
+    }
+  }
+
   // 工作区共享同一批次，逐项进度不触发整个书库重读。
   final _updatingAll = ValueNotifier<({int done, int total})?>(null);
   ValueListenable<({int done, int total})?> get extensionUpdates => _updatingAll;
@@ -518,6 +546,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
         await workspace.close();
       }
     } finally {
+      _checkingExtensions.dispose();
       _updatingAll.dispose();
       _togglingAll.dispose();
       dispose();

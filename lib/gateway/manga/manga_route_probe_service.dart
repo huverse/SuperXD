@@ -204,7 +204,7 @@ final class MangaRouteProbeService {
             : expected.contains(status);
         health = switch (status) {
           429 => MangaRouteHealth.rateLimited,
-          403 || 503 when response.challenge => MangaRouteHealth.challengeRequired,
+          _ when response.challenge => MangaRouteHealth.challengeRequired,
           _ => accepted ? MangaRouteHealth.available : MangaRouteHealth.unavailable,
         };
       } on MangaRemoteException catch (error) {

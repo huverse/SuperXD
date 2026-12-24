@@ -487,29 +487,27 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
       case _Action.retry:
       case _Action.verify:
         await _catalog(item, verify: action == _Action.verify);
-      case _Action.remove:
       case _Action.disable:
-        final plugin = item.plugin;
+        // [人工决策-2026-12-24 17:20:00] 停用当前扩展直接生效，删除服务仍确认清除配置与凭据。
+        await _run(item.id, () async {
+          await service.changeExtension(() => service.disableExtension(item.plugin!));
+          if (mounted) showCampusToast(context, '扩展已停用');
+        });
+      case _Action.remove:
         final agreed = await showCampusConfirm(
           context,
-          title: plugin != null ? '停用「${plugin.manifest.name}」？' : '删除图源？',
-          message: plugin != null
-              ? '该扩展未完成的下载会取消。'
-              : '将删除「${item.name}」的配置和凭据，取消未完成的下载。书架和离线章节保留。',
-          action: plugin != null ? '停用' : '删除',
+          title: '删除图源？',
+          message: '将删除「${item.name}」的配置和凭据，取消未完成的下载。书架和离线章节保留。',
+          action: '删除',
           destructive: true,
         );
         if (!agreed || !mounted || _service != service) return;
         await _run(item.id, () async {
-          if (plugin != null) {
-            await service.changeExtension(() => service.disableExtension(plugin));
-          } else {
-            await service.workspace.removeRemoteServer(item.id);
-            _health.remove(item.id);
-            service.setNeedsVerification(item.id, false);
-            service.refresh();
-          }
-          if (mounted) showCampusToast(context, plugin != null ? '扩展已停用' : '图源已删除');
+          await service.workspace.removeRemoteServer(item.id);
+          _health.remove(item.id);
+          service.setNeedsVerification(item.id, false);
+          service.refresh();
+          if (mounted) showCampusToast(context, '图源已删除');
         });
     }
   }
@@ -574,9 +572,10 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
       _select(1);
       return;
     }
-    final server = item.server;
-    if (server != null && server.consentVersion != mangaRemoteConsentVersion) return _edit(server);
+    // [人工决策-2026-12-24 17:20:00] 旧版保存的自托管服务也直接进入目录。
     if (!_service.needsVerification(item.id)) return _catalog(item);
+    final service = _service;
+    final revision = (service.lockRevision, service.extensionRevision);
     final action = await showCampusSheet<_Action>(
       context: context,
       builder: (sheet) => MangaSheet(
@@ -603,7 +602,12 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
         ),
       ),
     );
-    if (mounted && action != null) await _runAction(item, action);
+    if (action == null || !mounted || _service != service || !widget.active || _tab != 0 ||
+        ModalRoute.isCurrentOf(context) == false || !mangaRouteForeground(service) ||
+        revision != (service.lockRevision, service.extensionRevision)) {
+      return;
+    }
+    await _runAction(item, action);
   }
 
   Widget _glyph(_Source item, {double size = 40}) {

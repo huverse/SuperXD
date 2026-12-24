@@ -64,7 +64,7 @@ final class MangaPluginIconCache extends MangaPreviewCache {
     final start = generation;
     final path = await lookup(key, expectedDigest: expected);
     if (start != generation) return null;
-    bool allowed() => !offline && network.allows(NetworkService.mangaAuto) &&
+    bool allowed() => !offline && network.allows(NetworkService.mangaBrowse) &&
         network.allows(NetworkService.mangaExtensions);
     if (path != null || !allowed()) return path;
     final bytes = await fetch(url, cancel);

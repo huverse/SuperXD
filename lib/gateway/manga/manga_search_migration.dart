@@ -29,16 +29,16 @@ mixin _SearchMigration on _ExtensionService {
         kind: MangaRuntimeKind.local,
         pinned: pinned.contains('local'),
       ),
+      // [人工决策-2026-12-24 17:20:00] 已保存的自托管书库继续参与浏览与搜源，连接时复核实际地址。
       for (final server in servers)
-        if (server.consentVersion == mangaRemoteConsentVersion)
-          MangaSourceDescriptor(
-            instanceId: server.instanceId,
-            sourceId: server.sourceId,
-            name: server.displayName,
-            kind: MangaRuntimeKind.https,
-            remoteKind: server.kind,
-            pinned: pinned.contains(server.instanceId),
-          ),
+        MangaSourceDescriptor(
+          instanceId: server.instanceId,
+          sourceId: server.sourceId,
+          name: server.displayName,
+          kind: MangaRuntimeKind.https,
+          remoteKind: server.kind,
+          pinned: pinned.contains(server.instanceId),
+        ),
       for (final plugin in plugins)
         if (plugin.enabled && !plugin.revoked)
           for (final source in plugin.manifest.sources)

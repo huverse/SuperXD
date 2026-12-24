@@ -180,7 +180,7 @@ extension MangaM6Database on MangaDatabase {
     if (target == null) {
       return MangaWidgetSnapshot(hasReading: false, emptyHint: row['downloaded_only'] == 1 ? '暂无可读的离线章节' : '暂无可阅读章节');
     }
-    String label(String text) => safeMangaRemoteText(text) ? String.fromCharCodes(text.runes.take(128)) : '';
+    String label(String text) => safeMangaTitle(text) ? String.fromCharCodes(text.runes.take(128)) : '';
 
     final page = target.lastPageRead.clamp(0, 0x7fffffff) + 1;
     return MangaWidgetSnapshot(

@@ -7,7 +7,6 @@ import 'package:flutter/services.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
-import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -27,6 +26,13 @@ import 'package:superxd/toolbox/manga/manga_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
+
+// [人工决策-2026-12-24 17:20:00] 插件中心只固定这一个目录与公钥，其他仓库不继承信任。
+final _hubUrl = Uri.parse('https://huverse.github.io/superxd-plugins-hub/catalog.json');
+final _hubKey = MangaRepoSigningKey(
+  keyId: 'superxd-community',
+  publicKey: 'Rz30NFUGnOG-ST3GVoIUroxaAcTOUdfHuFMNsx8pHuY',
+);
 
 class MangaExtensionsPage extends StatefulWidget {
   const MangaExtensionsPage({
@@ -93,6 +99,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
   String _query = '';
   String _language = '';
   MangaExtensionRepoSummary? _changingRepo;
+  bool _addingHub = false;
   int _catalogRevision = -1;
   bool _selecting = false;
   bool get selecting => _selecting;
@@ -142,6 +149,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
   }
 
   bool get _changing =>
+      _addingHub ||
       _changingRepo != null ||
       widget.service.extensionUpdates.value != null ||
       widget.service.extensionToggles.value != null;
@@ -329,16 +337,13 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
   bool _foreground(MangaService service) => widget.active && widget.service == service &&
       ModalRoute.isCurrentOf(context) != false && mangaRouteForeground(service);
 
-  // 锁屏遮罩不改变当前路由，确认期间锁过屏或目录已变都须重新确认。
+  // 锁屏遮罩不改变当前路由，菜单返回时还需核对锁和目录修订。
   (int, int) get _batchRevision => (widget.service.lockRevision, widget.service.extensionRevision);
 
   Future<void> _toggleBatch(List<MangaInstalledPluginSummary> targets, {required bool enabled}) async {
-    if (_changing || targets.isEmpty) return;
+    if (targets.isEmpty || !_canChangeSelection || !_foreground(widget.service)) return;
     FocusScope.of(context).unfocus();
     final service = widget.service;
-    final revision = _batchRevision;
-    if (!await _confirmBatchToggle(context, targets, enabled: enabled)) return;
-    if (!mounted || !_foreground(service) || _changing || revision != _batchRevision) return;
     if (_selecting) _exitSelection();
     final unchecked = await service.setExtensionsEnabled(targets, enabled: enabled);
     if (!mounted || !_foreground(service)) return;
@@ -399,18 +404,10 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
   }
 
   Future<void> _updateAll(List<_Offer> offers) async {
-    if (_changing || offers.isEmpty) return;
+    // [人工决策-2026-12-24 17:20:00] 可信仓库直接更新当前匹配项，扩大的权限在详情里单独批准。
+    if (offers.isEmpty || !_canChangeSelection || !_foreground(widget.service)) return;
     FocusScope.of(context).unfocus();
     final service = widget.service;
-    final revision = _batchRevision;
-    // [人工决策-2026-12-22 17:36:37] 全部更新前确认匹配数量和未完成下载的影响。
-    final agreed = await showCampusConfirm(
-      context,
-      title: '全部更新？',
-      message: '将更新 ${offers.length} 个扩展，切换版本会取消未完成的下载。新增权限需另行确认。',
-      action: '更新',
-    );
-    if (!agreed || !mounted || !_foreground(service) || _changing || revision != _batchRevision) return;
     await service.updateExtensions([for (final offer in offers) (repoId: offer.repoId, plugin: offer.plugin)]);
     if (!mounted || !_foreground(service)) return;
     // 批末已触发本页重读。复用同一快照核对安装及权限审查结果。
@@ -444,22 +441,55 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
     ].join('，'));
   }
 
+  Future<void> _checkUpdates() async {
+    final service = widget.service;
+    if (_changing || !_foreground(service)) return;
+    try {
+      final result = await service.checkExtensionUpdates();
+      if (result == null || !mounted || !_foreground(service)) return;
+      if (result.failed > 0) {
+        showCampusToast(context, '已检查 ${result.total} 个仓库，${result.failed} 个失败');
+      } else {
+        showCampusToast(context, result.changed ? '扩展目录已更新' : '扩展目录已是最新');
+      }
+    } catch (error, stack) {
+      if (mounted && _foreground(service)) {
+        showMangaError(context, error, stack, message: _repoError(error, '检查扩展更新失败'));
+      }
+    }
+  }
+
+  Future<void> _addHub() async {
+    final service = widget.service;
+    if (_changing || !_foreground(service)) return;
+    setState(() => _addingHub = true);
+    try {
+      await service.changeExtension(() => service.workspace.addExtensionRepo(_hubUrl, consent: true, pinnedKey: _hubKey));
+      if (mounted && _foreground(service)) showCampusToast(context, '已添加 SuperXD 插件中心');
+    } catch (error, stack) {
+      if (mounted && _foreground(service)) {
+        showMangaError(context, error, stack, message: _repoError(error, '添加插件中心失败'));
+      }
+    } finally {
+      _addingHub = false;
+      if (mounted) _reload();
+    }
+  }
+
   Future<void> _repoDetails(MangaExtensionRepoSummary repo) async {
     if (_changing) return;
+    final revision = _batchRevision;
+    final service = widget.service;
     final action = await showCampusSheet<_RepoAction>(
       context: context,
       builder: (_) => _RepoDetailSheet(repo),
     );
-    if (mounted && action != null) await _changeRepo(repo, action);
-  }
-
-  Future<void> _refresh(MangaExtensionRepoSummary repo) async {
-    if (_changing || !await _confirmRepo(context, repo.url) || !mounted) return;
-    await _changeRepo(repo, _RepoAction.refresh);
+    if (!mounted || action == null || !_foreground(service) || revision != _batchRevision) return;
+    await _changeRepo(repo, action);
   }
 
   Future<void> _changeRepo(MangaExtensionRepoSummary repo, _RepoAction action) async {
-    if (_changing) return;
+    if (_changing || !_foreground(widget.service)) return;
     final service = widget.service;
     final remove = action == _RepoAction.remove;
     setState(() => _changingRepo = repo);
@@ -541,7 +571,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
 
   static final _titleNote = RegExp(r'^(.+?)（([^（）]+)）$');
 
-  // 名称末尾的全角括号另起一行，避免窄屏折出孤字。读屏仍念完整原名，搜索和确认不经过这里。
+  // 名称末尾的全角括号另起一行，避免窄屏折出孤字。读屏、搜索和详情仍用完整原名。
   Widget _row(String title, String version, String state, VoidCallback? action, {
     required Widget icon,
     VoidCallback? onLongPress,
@@ -691,6 +721,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
     final palette = CampusPalette.of(context);
     final chips = data.languages.length > 1;
     final menu = !_selecting && (operable.length >= 2 || operable.singleOrNull?.pendingUpgrade != null);
+    final check = !_selecting && widget.service.canCheckExtensions && data.repos.isNotEmpty;
     final Widget? action;
     if (updating != null) {
       action = _BatchProgress('更新中', CampusIcons.download, done: updating.done, total: updating.total);
@@ -714,13 +745,21 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
     } else if (chips) {
       leading = _languageBar(data.languages, _languageOf(data));
     } else {
-      leading = action ?? (menu ? Text('$total 个扩展', style: Theme.of(context).textTheme.bodyMedium) : null);
+      leading = action ?? (menu || check ? Text('$total 个扩展', style: Theme.of(context).textTheme.bodyMedium) : null);
     }
     return [
       if (leading != null)
         Row(
           children: [
             Expanded(child: leading),
+            if (check)
+              IconButton(
+                tooltip: '检查扩展更新',
+                onPressed: busy || widget.service.checkingExtensions.value ? null : _checkUpdates,
+                icon: widget.service.checkingExtensions.value
+                    ? const CampusLoader(size: 20)
+                    : const CampusIcon(CampusIcons.sync, size: 20),
+              ),
             if (menu)
               SizedBox.square(
                 dimension: kMinInteractiveDimension,
@@ -757,12 +796,15 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
       for (final plugin in [...pending, ...installed])
         if (_operable(plugin)) plugin,
     ];
+    final showHub = !data.repos.any((repo) => repo.url == _hubUrl);
     return ListenableBuilder(
-      listenable: Listenable.merge([widget.service.extensionUpdates, widget.service.extensionToggles]),
+      listenable: Listenable.merge([
+        widget.service.extensionUpdates, widget.service.extensionToggles, widget.service.checkingExtensions,
+      ]),
       builder: (_, _) {
         final updateProgress = widget.service.extensionUpdates.value;
         final toggleProgress = widget.service.extensionToggles.value;
-        final busy = _changingRepo != null || updateProgress != null || toggleProgress != null;
+        final busy = _changing;
         final noMatches = _selecting
             ? pending.isEmpty && installed.isEmpty
             : pending.isEmpty && installed.isEmpty && available.isEmpty;
@@ -803,6 +845,19 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
                   ),
                 ),
               ),
+            if (!searchable && data.repos.isNotEmpty && widget.service.canCheckExtensions)
+              SliverToBoxAdapter(
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+                    child: mangaAction(
+                      '检查扩展更新', CampusIcons.sync, busy ? null : _checkUpdates,
+                      busy: widget.service.checkingExtensions.value,
+                    ),
+                  ),
+                ),
+              ),
             for (final (title, plugins) in [('待审更新', pending), ('已安装', installed)])
               MangaBrowseSection<MangaInstalledPluginSummary>(
                 key: ValueKey(title),
@@ -811,17 +866,22 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
                 keyOf: (plugin) => ValueKey(plugin.id),
                 row: (plugin) => _plugin(plugin, data.upgrades[plugin.id], busy: busy),
               ),
-            if (firstUse && !_selecting)
-              MangaBrowseSection<String>(
-                items: const ['安装签名扩展', '添加自托管服务'],
-                keyOf: ValueKey.new,
-                row: (label) => MangaSettingRow(
-                  label: label,
-                  icon: label == '安装签名扩展' ? CampusIcons.download : CampusIcons.web,
-                  onTap: label == '安装签名扩展' ? _details : widget.onSources,
-                ),
-              ),
             if (!_selecting) ...[
+              if (firstUse || showHub)
+                MangaBrowseSection<(String, IconData, VoidCallback?)>(
+                  items: [
+                    if (showHub) ('一键添加 SuperXD 插件中心', CampusIcons.puzzle, _addHub),
+                    if (firstUse) ...[
+                      ('安装签名扩展', CampusIcons.download, _details),
+                      ('添加自托管服务', CampusIcons.web, widget.onSources),
+                    ],
+                  ],
+                  keyOf: (item) => ValueKey(item.$1),
+                  row: (item) => MangaSettingRow(
+                    label: item.$1, icon: item.$2, onTap: busy ? null : item.$3,
+                    trailing: _addingHub && item.$3 == _addHub ? const CampusLoader(size: 20) : null,
+                  ),
+                ),
               for (final compatible in [true, false])
                 MangaBrowseSection<_Offer>(
                   key: ValueKey(compatible),
@@ -845,14 +905,14 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
                         label: repo.name ?? repo.url.host,
                         icon: repo.official ? CampusIcons.privacy : CampusIcons.lock,
                         subtitle: [
-                          repo.official ? '官方' : '第三方',
+                          repo.official || repo.url == _hubUrl && repo.signingKey == _hubKey ? '官方' : '第三方',
                           'v${repo.version}',
                           if (repo.signingKey?.fingerprint case final fp?) '指纹 ${fp.substring(0, 4)}…${fp.substring(60)}',
                         ].join(' · '),
                         onTap: () => _repoDetails(repo),
                         trailing: IconButton(
                           tooltip: '刷新仓库',
-                          onPressed: () => _refresh(repo),
+                          onPressed: () => _changeRepo(repo, _RepoAction.refresh),
                           icon: _changingRepo == repo ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.sync),
                         ),
                       ),
@@ -934,59 +994,7 @@ String _repoError(Object error, String fallback) {
   return mangaRemoteError(error, fallback);
 }
 
-Future<bool> _confirmRepo(BuildContext context, Uri url) => showCampusConfirm(
-  context,
-  title: '刷新签名仓库？',
-  // 长文案：确认目标、直连和目录吊销的影响。
-  message: '将直接访问 ${url.host} 并校验签名。已吊销的扩展会停用，未完成的下载会取消。',
-  action: '同意连接',
-);
-
-Future<bool> _confirmBatchToggle(
-  BuildContext context,
-  List<MangaInstalledPluginSummary> targets, {
-  required bool enabled,
-}) async =>
-    await showCampusDialog<bool>(
-      context: context,
-      builder: (dialog) {
-        final palette = CampusPalette.of(dialog);
-        final text = Theme.of(dialog).textTheme;
-        final secondary = text.bodyMedium?.copyWith(color: palette.onSurfaceVariant);
-        final hasPending = enabled && targets.any((plugin) => plugin.pendingUpgrade != null);
-        return CampusGlassDialog(
-          title: Text('${enabled ? '启用' : '停用'} ${targets.length} 个扩展？'),
-          scrollable: true,
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            spacing: CampusGap.small,
-            children: [
-              BalancedText(enabled ? '所选图源可收到搜索词和阅读、下载请求。' : '这些扩展未完成的下载会取消。'),
-              if (hasPending)
-                BalancedText('含待审更新的扩展仅启用当前版本，新增权限需单独批准。', style: secondary),
-              for (final (index, plugin) in targets.indexed) ...[
-                if (index > 0) Divider(height: CampusGap.small, color: palette.outlineSubtle),
-                Text('${plugin.manifest.name} ${plugin.manifest.version}', style: text.titleSmall),
-                if (enabled)
-                  for (final entry in plugin.manifest.scope.entries)
-                    Text(entry, style: secondary),
-              ],
-            ],
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(dialog, false), child: const Text('取消')),
-            FilledButton(
-              style: enabled ? null : campusDestructive,
-              onPressed: () => Navigator.pop(dialog, true),
-              child: Text(enabled ? '同意启用' : '停用'),
-            ),
-          ],
-        );
-      },
-    ) == true;
-
-/// 手输和深链都只预检。确认后第三方仓库按本次验签公钥固定，链接里的指纹不代表信任。
+/// 手输和深链都核对签名。只有新第三方仓库需要一次指纹确认，链接里的指纹不代表信任。
 Future<bool> promptAddMangaExtensionRepo(
   BuildContext context,
   MangaService service,
@@ -1006,17 +1014,23 @@ Future<bool> promptAddMangaExtensionRepo(
       operation: () => service.workspace.inspectExtensionRepo(url, expectedFingerprint: expectedFingerprint),
     );
     if (!context.mounted || !current()) return false;
-    if (!await _confirmRepoTrust(context, preview)) return false;
+    if (url == _hubUrl && preview.signingKey != _hubKey) throw MangaRepoErrors.fingerprintMismatch;
+    if (!preview.official && !preview.alreadyTrusted && url != _hubUrl && !await _confirmRepoTrust(context, preview)) {
+      return false;
+    }
     if (!context.mounted || !current()) return false;
     adding = true;
+    final existing = preview.trustedRepoId;
     await showCampusWaiting(
       context,
-      label: '正在添加仓库',
-      operation: () => service.changeExtension(() => service.workspace.addExtensionRepo(
-        url, consent: true, pinnedKey: preview.official ? null : preview.signingKey,
-      )),
+      label: existing == null ? '正在添加仓库' : '正在刷新仓库',
+      operation: () => service.changeExtension(() => existing == null
+          ? service.workspace.addExtensionRepo(url, consent: true, pinnedKey: preview.official ? null : preview.signingKey)
+          : service.workspace.refreshExtensionRepo(existing)),
     );
-    if (context.mounted && canContinue?.call() != false) showCampusToast(context, '已添加扩展仓库');
+    if (context.mounted && canContinue?.call() != false) {
+      showCampusToast(context, existing == null ? '已添加扩展仓库' : '仓库已刷新');
+    }
     return true;
   } catch (error, stack) {
     if (context.mounted && canContinue?.call() != false) {
@@ -1030,7 +1044,7 @@ Future<bool> _confirmRepoTrust(BuildContext context, MangaExtensionRepoPreview p
     await showCampusDialog<bool>(
       context: context,
       builder: (dialog) => CampusGlassDialog(
-        title: Text(preview.official ? '添加官方扩展仓库？' : '信任第三方扩展仓库？'),
+        title: const Text('信任第三方扩展仓库？'),
         scrollable: true,
         content: _RepoIdentity(
           name: preview.name,
@@ -1045,7 +1059,7 @@ Future<bool> _confirmRepoTrust(BuildContext context, MangaExtensionRepoPreview p
           TextButton(onPressed: () => Navigator.pop(dialog, false), child: const Text('取消')),
           FilledButton(
             onPressed: () => Navigator.pop(dialog, true),
-            child: Text(preview.official ? '同意并添加' : '信任并添加'),
+            child: const Text('信任并添加'),
           ),
         ],
       ),
@@ -1074,7 +1088,8 @@ class _RepoIdentity extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final text = Theme.of(context).textTheme;
-    final status = official ? palette.onSurfaceVariant : palette.attentionText;
+    final hub = url == _hubUrl && signer == _hubKey;
+    final status = official || hub ? palette.onSurfaceVariant : palette.attentionText;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1089,7 +1104,7 @@ class _RepoIdentity extends StatelessWidget {
               decoration: ShapeDecoration(color: status.withValues(alpha: .08), shape: const StadiumBorder()),
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: CampusGap.small, vertical: CampusGap.tight),
-                child: Text(official ? '官方签名' : preview ? '第三方仓库' : '第三方已固定公钥', style: TextStyle(color: status)),
+                child: Text(hub ? '插件中心已固定公钥' : official ? '官方签名' : preview ? '第三方仓库' : '第三方已固定公钥', style: TextStyle(color: status)),
               ),
             ),
             if (!official && preview) Text('非官方审核', style: TextStyle(color: status)),
@@ -1139,17 +1154,15 @@ class _RepoDetailSheet extends StatelessWidget {
     }
   }
 
-  Future<void> _confirm(BuildContext context, _RepoAction action) async {
-    final ok = action == _RepoAction.refresh
-        ? await _confirmRepo(context, repo.url)
-        : await showCampusConfirm(
-            context,
-            title: '移除仓库？',
-            message: '${repo.url.host}\n移除后不再接收此仓库更新，已安装扩展仍保留并可随时卸载。',
-            action: '移除',
-            destructive: true,
-          );
-    if (ok && context.mounted && ModalRoute.isCurrentOf(context) == true) Navigator.pop(context, action);
+  Future<void> _remove(BuildContext context) async {
+    final ok = await showCampusConfirm(
+      context,
+      title: '移除仓库？',
+      message: '${repo.url.host}\n移除后不再接收此仓库更新，已安装扩展仍保留并可随时卸载。',
+      action: '移除',
+      destructive: true,
+    );
+    if (ok && context.mounted && ModalRoute.isCurrentOf(context) == true) Navigator.pop(context, _RepoAction.remove);
   }
 
   @override
@@ -1174,10 +1187,10 @@ class _RepoDetailSheet extends StatelessWidget {
               preview: false,
             ),
             if (key != null) mangaAction('复制指纹', CampusIcons.copy, () => _copy(context, key)),
-            mangaAction('刷新仓库', CampusIcons.sync, () => _confirm(context, _RepoAction.refresh)),
+            mangaAction('刷新仓库', CampusIcons.sync, () => Navigator.pop(context, _RepoAction.refresh)),
             TextButton.icon(
               style: TextButton.styleFrom(foregroundColor: danger, iconColor: danger),
-              onPressed: () => _confirm(context, _RepoAction.remove),
+              onPressed: () => _remove(context),
               icon: const CampusIcon(CampusIcons.delete),
               label: const Text('移除仓库'),
             ),
@@ -1240,7 +1253,7 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
   }
 
   Future<void> _run(Object target, Future<void> Function() action, {String? success}) async {
-    // 所有安装、启停及审批确认返回后都在写入前复核，不能依赖弹层是否已重建。
+    // 所有写入先复核前台和目录版本，不能依赖弹层是否已重建。
     if (!_ready || _stale || ModalRoute.isCurrentOf(context) == false || !mangaRouteForeground(widget.service)) return;
     final service = widget.service;
     setState(() => _busy = target);
@@ -1273,8 +1286,11 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
     final expected = _fingerprint.trim();
     setState(() => _busy = 'inspect');
     try {
+      final service = widget.service;
+      final lock = service.lockRevision;
       final added = await promptAddMangaExtensionRepo(
-        context, widget.service, url, expectedFingerprint: expected.isEmpty ? null : expected,
+        context, service, url, expectedFingerprint: expected.isEmpty ? null : expected,
+        canContinue: () => service.lockRevision == lock && mangaRouteForeground(service),
       );
       if (added && mounted && ModalRoute.isCurrentOf(context) == true) Navigator.pop(context);
     } finally {
@@ -1282,67 +1298,34 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
     }
   }
 
-  Future<void> _install(_Offer offer, bool installed) async {
-    final plugin = offer.plugin;
-    final ok = await showCampusConfirm(
-      context,
-      title: '${installed ? "更新" : "安装"}「${plugin.name}」？',
-      message: [
-        '从 ${plugin.url.host} 下载 ${plugin.version} 版并验证。',
-        if (installed) '切换版本会取消未完成的下载。新增权限需另行确认。' else '安装后需手动启用。',
-      ].join('\n'),
-      action: installed ? '更新扩展' : '安装扩展',
-    );
-    if (!mounted || !ok) return;
-    await _run(
-      plugin,
-      () => widget.service.workspace.installPlugin(offer.repoId, plugin.id, expectedVersion: plugin.version),
-      success: installed ? '已下载更新' : '已安装扩展',
-    );
-  }
+  // [人工决策-2026-12-24 17:20:00] 安装即启用，升级与启停不叠加确认。卸载仍先确认数据清除范围。
+  Future<void> _install(_Offer offer, bool installed) => _run(
+    offer.plugin,
+    () => widget.service.workspace.installPlugin(offer.repoId, offer.plugin.id, expectedVersion: offer.plugin.version),
+    success: installed ? '已下载更新' : '已安装并启用扩展',
+  );
 
-  Future<void> _permission(MangaInstalledPluginSummary plugin, {required bool upgrade}) async {
-    final manifest = upgrade ? plugin.pendingUpgrade! : plugin.manifest;
-    final scope = upgrade ? plugin.pendingExpandedScope! : manifest.scope;
-    final ok = await showCampusConfirm(
-      context,
-      title: upgrade ? '批准新增权限？' : '启用扩展？',
-      message: [
-        '${manifest.name} ${manifest.version}',
-        '图源可收到搜索词和阅读、下载请求。',
-        if (upgrade) '切换版本会取消未完成的下载。',
-        ...scope.entries,
-      ].join('\n'),
-      action: upgrade ? '批准升级' : '同意启用',
-    );
-    if (!mounted || !ok) return;
-    final workspace = widget.service.workspace;
-    await _run(
-      manifest,
-      () => upgrade
-          ? workspace.approvePluginUpgrade(plugin.id, expectedVersion: manifest.version)
-          : workspace.setPluginEnabled(plugin.id, true, expectedVersion: manifest.version),
-    );
-  }
+  Future<void> _toggle(MangaInstalledPluginSummary plugin, bool enabled) => _run(
+    plugin.manifest,
+    () => enabled
+        ? widget.service.workspace.setPluginEnabled(plugin.id, true, expectedVersion: plugin.manifest.version)
+        : widget.service.disableExtension(plugin),
+    success: enabled ? '已启用扩展' : '已停用扩展',
+  );
 
-  Future<void> _disable(MangaInstalledPluginSummary plugin, {bool uninstall = false}) async {
+  Future<void> _uninstall(MangaInstalledPluginSummary plugin) async {
     final ok = await showCampusConfirm(
       context,
-      title: '${uninstall ? "卸载" : "停用"}「${plugin.corrupted ? plugin.id : plugin.manifest.name}」？',
-      message: uninstall ? '清除扩展及其偏好和凭据，取消未完成的下载。书架和离线章节保留。' : '该扩展未完成的下载会取消。',
-      action: uninstall ? '卸载' : '停用',
+      title: '卸载「${plugin.corrupted ? plugin.id : plugin.manifest.name}」？',
+      message: '清除扩展及其偏好和凭据，取消未完成的下载。书架和离线章节保留。',
+      action: '卸载',
       destructive: true,
     );
     if (!mounted || !ok) return;
     final service = widget.service;
-    final workspace = service.workspace;
-    await _run(uninstall ? 'uninstall' : plugin.manifest, () async {
-      if (uninstall) {
-        await workspace.uninstallPlugin(plugin.id);
-        service.clearExtensionVerification(plugin);
-      } else {
-        await service.disableExtension(plugin);
-      }
+    await _run('uninstall', () async {
+      await service.workspace.uninstallPlugin(plugin.id);
+      service.clearExtensionVerification(plugin);
     });
   }
 
@@ -1382,17 +1365,8 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
     }
   }
 
-  Future<void> _rollback(MangaInstalledPluginSummary plugin) async {
-    final ok = await showCampusConfirm(
-      context,
-      title: '回退至 ${plugin.previousVersion}？',
-      message: '回退会取消未完成的下载。',
-      action: '回退',
-      destructive: true,
-    );
-    if (!ok || !mounted) return;
-    await _run('rollback', () => widget.service.workspace.rollbackPlugin(plugin.id), success: '已回退扩展');
-  }
+  Future<void> _rollback(MangaInstalledPluginSummary plugin) =>
+      _run('rollback', () => widget.service.workspace.rollbackPlugin(plugin.id), success: '已回退扩展');
 
   Future<void> _clear(String id) async {
     if (!_ready) return;
@@ -1496,18 +1470,27 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
             title: const Text('启用扩展'),
             leading: _busy == manifest ? const CampusLoader(size: 20) : null,
             value: plugin.enabled,
-            onChanged: (value) => value ? _permission(plugin, upgrade: false) : _disable(plugin),
+            onChanged: (value) => _toggle(plugin, value),
           ),
           for (final source in manifest.sources) _source(source, plugin),
         ],
-        if (plugin.pendingUpgrade case final pending?)
+        if (plugin.pendingUpgrade case final pending?) ...[
+          Text('${pending.version} 新增权限', style: Theme.of(context).textTheme.titleSmall),
+          if (plugin.pendingExpandedScope case final scope?)
+            for (final entry in scope.entries)
+              Text(entry, style: Theme.of(context).textTheme.bodyMedium),
           mangaAction(
-            '审核 ${pending.version} 新增权限',
+            '批准升级',
             CampusIcons.privacy,
-            plugin.pendingExpandedScope != null && !blocked ? () => _permission(plugin, upgrade: true) : null,
+            plugin.pendingExpandedScope == null || blocked ? null : () => _run(
+              pending,
+              () => widget.service.workspace.approvePluginUpgrade(plugin.id, expectedVersion: pending.version),
+              success: '已批准升级',
+            ),
             primary: true,
             busy: _busy == pending,
           ),
+        ],
         if (plugin.previousVersion case final previous?)
           mangaAction('回退至 $previous', CampusIcons.restore, () => _rollback(plugin), busy: _busy == 'rollback'),
       ],
@@ -1517,7 +1500,7 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
             foregroundColor: CampusPalette.of(context).danger,
             iconColor: CampusPalette.of(context).danger,
           ),
-          onPressed: () => _disable(plugin, uninstall: true),
+          onPressed: () => _uninstall(plugin),
           icon: _busy == 'uninstall' ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.delete),
           label: const Text('卸载扩展'),
         ),

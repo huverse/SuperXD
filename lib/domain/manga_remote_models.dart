@@ -18,18 +18,21 @@ final _hostLabel = RegExp(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$');
 final _numericLabel = RegExp(r'^(?:[0-9]+|0x[0-9a-f]+)$');
 final _authority = RegExp(r'^https?://(?:[a-z0-9.-]+|\[[a-f0-9.:]+\])(?::\d{1,5})?(?:[/?#]|$)', caseSensitive: false);
 final _unsafeUrl = RegExp(r'[\s\\\x00-\x1f\x7f]|%(?![\da-f]{2})|%(?:0[\da-f]|1[\da-f]|7f|5c|2f)', caseSensitive: false);
-final _unsafeLabel = RegExp(
-  r'[\x00-\x1f\x7f]|://|https?%3a|(?:api[_-]?key|token|password)\s*[=:]|\b(?:Basic|Bearer)\s+\S+',
-  caseSensitive: false,
-);
+final _unsafeTitle = RegExp(r'[\x00-\x1f\x7f]|://|https?%3a', caseSensitive: false);
+final _credentialLabel = RegExp(r'(?:api[_-]?key|token|password)\s*[=:]|\b(?:Basic|Bearer)\s+\S+', caseSensitive: false);
 
 bool validMangaInstanceId(String id) => _instancePattern.hasMatch(id);
 
 /// 先检查原始地址，避免 Uri 解析时折叠反斜线、空用户和非标准主机字符。
 bool validMangaHttpAuthority(String value) => _authority.hasMatch(value);
 
+/// [人工决策-2026-12-24 17:20:00] 书名里的 Basic、Bearer、token 等可以是正文。
+/// 真实凭据回显由持有凭据的连接器和 safeLabel 核对。书单外发和账号仍用 safeMangaRemoteText。
+bool safeMangaTitle(String value, {int maxLength = 512}) =>
+    value.length <= maxLength && value.trim().isNotEmpty && !_unsafeTitle.hasMatch(value);
+
 bool safeMangaRemoteText(String value, {int maxLength = 512}) =>
-    value.length <= maxLength && value.trim().isNotEmpty && !_unsafeLabel.hasMatch(value);
+    safeMangaTitle(value, maxLength: maxLength) && !_credentialLabel.hasMatch(value);
 
 /// 拒绝不同系统可另解为 IP 的简写、混合进制和无效地址。
 bool validMangaDnsHost(String host) {
@@ -38,9 +41,40 @@ bool validMangaDnsHost(String host) {
   return labels.every(_hostLabel.hasMatch) && !labels.every(_numericLabel.hasMatch);
 }
 
+/// 无需开启私网选项的两个既有回环入口。
+bool isMangaLoopbackHost(String host) => host == '127.0.0.1' || host == 'localhost';
+
+bool _localDnsName(String host) =>
+    !host.contains('.') || host.endsWith('.localhost') || host.endsWith('.local') ||
+    host.endsWith('.internal') || host.endsWith('.lan') || host.endsWith('.home.arpa');
+
+// [人工决策-2026-12-24 17:20:00] 自托管和 WebDAV 可用局域网明文地址。
+// 不将所有非公网地址视为局域网，尤其排除链路本地、未指定和组播地址。
+bool isMangaLocalHost(String host) {
+  final address = InternetAddress.tryParse(host);
+  return address == null ? validMangaDnsHost(host) && _localDnsName(host) : _localAddress(address);
+}
+
+bool _localAddress(InternetAddress address) {
+  if (address.isLoopback) return true;
+  final bytes = address.rawAddress;
+  final offset = bytes.length - 4;
+  if (offset != 0) {
+    if (bytes[0] & 0xfe == 0xfc) return true;
+    // ::ffff:a.b.c.d 按其中的 IPv4 归类。
+    if (bytes[10] != 0xff || bytes[11] != 0xff || bytes.take(10).any((byte) => byte != 0)) return false;
+  }
+  final a = bytes[offset], b = bytes[offset + 1];
+  return a == 10 || a == 127 || a == 172 && b >= 16 && b <= 31 || a == 192 && b == 168;
+}
+
 /// 保留反代前缀和 OPDS 目录路径。解析不查 DNS，连接时还要用 CampusHttp.publicOnly 核对对端。
-Uri parseMangaRemoteOrigin(String raw, {required bool allowPrivateNetwork, bool preserveDirectory = false}) {
-  const invalid = MangaRemoteException('请填写有效的 HTTPS 图源地址', code: MangaErrorCode.restricted);
+Uri parseMangaRemoteOrigin(String raw, {
+  required bool allowPrivateNetwork,
+  bool preserveDirectory = false,
+  bool allowPublicHttpImage = false,
+}) {
+  const invalid = MangaRemoteException('请填写有效的 HTTPS 或局域网 HTTP 地址', code: MangaErrorCode.restricted);
   final text = raw.trim();
   // Uri 对端口延迟解析，预先限制位数，避免 FormatException 携带用户输入。
   if (text.length > 2048 || _unsafeUrl.hasMatch(text) || !validMangaHttpAuthority(text)) throw invalid;
@@ -49,34 +83,30 @@ Uri parseMangaRemoteOrigin(String raw, {required bool allowPrivateNetwork, bool 
     throw invalid;
   }
   final host = uri.host.replaceFirst(RegExp(r'\.$'), '');
-  final loopback = host == '127.0.0.1' || host == 'localhost';
-  if (host.isEmpty || host.length > 253 || uri.scheme != 'https' && !loopback) throw invalid;
+  if (host.isEmpty || host.length > 253) throw invalid;
   final address = InternetAddress.tryParse(host);
   if (address == null && !validMangaDnsHost(host)) throw invalid;
-  if (!loopback &&
-      !allowPrivateNetwork &&
-      (address != null
-          ? !campusPublicAddress(address)
-          : !host.contains('.') ||
-                host.endsWith('.localhost') ||
-                host.endsWith('.local') ||
-                host.endsWith('.internal'))) {
-    throw const MangaRemoteException('使用私网 HTTPS 前请先确认允许局域网访问', code: MangaErrorCode.restricted);
+  if (!isMangaLoopbackHost(host)) {
+    final public = address == null ? !_localDnsName(host) : campusPublicAddress(address);
+    if (!allowPrivateNetwork && !public) {
+      throw const MangaRemoteException('请先开启局域网访问', code: MangaErrorCode.restricted);
+    }
+    if (uri.scheme == 'http' && (public ? !allowPublicHttpImage : address != null && !_localAddress(address))) {
+      throw invalid;
+    }
   }
   // OPDS 的相对链接依赖目录末尾的斜线。其余连接器追加固定 API 路径。
   final path = uri.path.replaceFirst(RegExp(r'/+$'), '');
   return uri.replace(host: host, path: preserveDirectory && path.isNotEmpty ? uri.path : path);
 }
 
-/// 公开书单和加密同步均不适用自托管连接器的明文回环例外。
+/// 公开书单与扩展仓库不适用自托管连接器的明文例外。
 Uri mangaHttpsOrigin(String raw, {bool allowPrivateNetwork = false}) {
   const invalid = MangaException(MangaErrorCode.restricted, '请填写可用的 HTTPS 地址');
   try {
     final uri = parseMangaRemoteOrigin(raw, allowPrivateNetwork: allowPrivateNetwork);
     if (uri.scheme != 'https' || raw.trim() != raw) throw invalid;
-    if (!allowPrivateNetwork && (uri.host == 'localhost' || uri.host == '127.0.0.1' || uri.host.endsWith('.lan'))) {
-      throw invalid;
-    }
+    if (!allowPrivateNetwork && isMangaLoopbackHost(uri.host)) throw invalid;
     return uri;
   } on MangaRemoteException {
     throw invalid;
@@ -186,7 +216,7 @@ final class MangaRemoteServerConfig {
   );
 
   bool safeLabel(String value) {
-    if (!safeMangaRemoteText(value) || value.trim() == username) return false;
+    if (!safeMangaTitle(value) || value.trim() == username) return false;
     if (secret.isEmpty) return true;
     // 短密码按独立字段识别，避免把每个包含同一个数字的章节编号都当作凭据。
     if (secret.length < 4 ? _shortSecret.hasMatch(value) : value.contains(secret)) return false;
@@ -194,15 +224,8 @@ final class MangaRemoteServerConfig {
     return !value.contains(_basicUnpadded) && !value.contains(_basicUrl);
   }
 
+  // [人工决策-2026-12-24 17:20:00] 旧同意版本只用于兼容存储，读写和请求按当前配置校验。
   void validate() {
-    validateStoredFields();
-    if (consentVersion != mangaRemoteConsentVersion) {
-      throw const MangaRemoteException('请重新确认图源联网授权', code: MangaErrorCode.restricted);
-    }
-  }
-
-  /// 旧版本授权可在编辑页重新确认。新保存或发起请求仍须校验当前同意版本。
-  void validateStoredFields() {
     parseMangaRemoteOrigin(origin.toString(), allowPrivateNetwork: allowPrivateNetwork);
     if (username.length > 256 ||
         secret.length > 8192 ||

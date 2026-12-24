@@ -214,9 +214,9 @@ void main() {
   });
 
   group('前台测速', () {
-    test('不同主机并发四路，按可用 RTT 推荐，重定向只看首跳，默认不写偏好', () async {
+    test('不同主机并发十六路，按可用 RTT 推荐，重定向只看首跳，默认不写偏好', () async {
       final manifest = _api(
-        options: ['a', 'b', 'c', 'd', 'e', 'f'],
+        options: List.generate(18, (i) => String.fromCharCode(97 + i)),
         first: {'method': 'HEAD', 'headers': {'Platform': 'app'}},
       );
       final requests = <http.Request>[];
@@ -226,7 +226,7 @@ void main() {
         requests.add(request);
         active++;
         if (active > peak) peak = active;
-        if (active == 4 && !ready.isCompleted) ready.complete();
+        if (active == 16 && !ready.isCompleted) ready.complete();
         try {
           await ready.future.timeout(const Duration(seconds: 2));
           if (request.url.host == 'a.example.org') {
@@ -243,8 +243,8 @@ void main() {
       }));
       final report = await service.probe(manifest, manifest.sources.single, const {}, save: (_) async => fail('开关默认关闭'));
       final group = report.groups.single;
-      expect(peak, 4);
-      expect(requests, hasLength(6));
+      expect(peak, 16);
+      expect(requests, hasLength(18));
       expect(requests.every((r) => !r.followRedirects && r.bodyBytes.isEmpty), isTrue);
       final head = requests.singleWhere((r) => r.method == 'HEAD');
       expect(head.headers['platform'], 'app');
@@ -306,6 +306,21 @@ void main() {
       expect(logs.join(), isNot(contains(RegExp(r'example\.org|/v1/catalog|limit=2|synthetic-'))));
     });
 
+    test('带验证标记的 200 和返回通用 HTML 的 403 不能判为可用线路', () async {
+      final manifest = _api();
+      final service = _service(MockClient((request) async {
+        final success = request.url.host == 'a.example.org';
+        return http.Response(
+          success ? '<html><title>Just a moment</title></html>' : '<html>Verification required</html>',
+          success ? 200 : 403,
+          headers: {'content-type': 'text/html'},
+        );
+      }));
+      final report = await service.probe(manifest, manifest.sources.single, const {});
+      expect(report.groups.single.results.map((r) => r.health), everyElement(MangaRouteHealth.challengeRequired));
+      expect(report.groups.single.recommendedValue, isNull);
+    });
+
     test('只看错误页前 32 KiB，识别跨块挑战标记并提前取消响应流', () async {
       final manifest = _api();
       final cancelled = <String>[];
@@ -351,6 +366,28 @@ void main() {
       expect(report.groups.single.results.last.health, MangaRouteHealth.unavailable);
     });
 
+    test('已授权的 HTTP 图床线路可测速', () async {
+      const origin = 'http://img.example.org';
+      final manifest = _manifest(
+        network: [{..._rule('img.example.org', '/img', image: true), 'origin': origin}],
+        preferences: [_choice('imageHost', ['a'])],
+        routes: [
+          {
+            'prefId': 'imageHost', 'kind': 'image', 'label': '图床',
+            'options': [
+              {'value': 'a', 'purpose': 'image', 'probeUri': '$origin/img/probe.jpg'},
+            ],
+          },
+        ],
+      );
+      final service = _service(MockClient((request) async {
+        expect(request.url, Uri.parse('$origin/img/probe.jpg'));
+        return http.Response('', 204);
+      }));
+      final report = await service.probe(manifest, manifest.sources.single, const {});
+      expect(report.groups.single.recommendedValue, 'a');
+    });
+
     test('体检以声明的当前阅读线路为准，不回退至无关目录主机', () async {
       final manifest = _manifest(
         network: [
@@ -387,23 +424,25 @@ void main() {
       expect(seen, ['img-b.example.org']);
     });
 
-    test('仅本机模式或任一服务被拒绝时零请求且不切换', () async {
+    test('仅本机或关闭自动联网时仍可手动测速，浏览或远端服务禁用时零请求', () async {
       final manifest = _api();
-      var requests = 0;
       for (final denied in [null, NetworkService.mangaBrowse, NetworkService.mangaRemote, NetworkService.mangaAuto]) {
+        var requests = 0;
         final service = _service(MockClient((_) async {
           requests++;
           return http.Response('', 200);
         }), network: _Policy(denied));
-        final report = await service.probe(manifest, manifest.sources.single, const {}, autoSwitch: true,
+        final blocked = denied == NetworkService.mangaBrowse || denied == NetworkService.mangaRemote;
+        final report = await service.probe(manifest, manifest.sources.single, const {}, autoSwitch: blocked,
           save: (_) async => fail('不应自动切换'));
-        expect(report.groups.single.results.every((r) => r.health == MangaRouteHealth.blocked), isTrue);
+        expect(report.groups.single.results.map((r) => r.health),
+            everyElement(blocked ? MangaRouteHealth.blocked : MangaRouteHealth.available));
         expect(report.autoSwitched, isFalse);
+        expect(requests, blocked ? 0 : 2);
       }
-      expect(requests, 0);
     });
 
-    test('自托管只访问已同意的 HTTPS 入口，私网需单独授权', () async {
+    test('已保存的旧版书库和授权私网 HTTP 可测速，拒绝公网明文和未授权私网', () async {
       final seen = <Uri>[];
       final service = _service(MockClient((request) async {
         seen.add(request.url);
@@ -421,20 +460,25 @@ void main() {
         );
         return summary.health;
       }
-      expect(await inspect('https://shelf.example.org', consent: 0), MangaRouteHealth.blocked);
-      expect(await inspect('http://localhost', allow: true), MangaRouteHealth.blocked);
+      expect(await inspect('http://shelf.example.org', allow: true), MangaRouteHealth.blocked);
+      expect(await inspect('http://192.168.1.10'), MangaRouteHealth.blocked);
       expect(await inspect('https://192.168.1.10'), MangaRouteHealth.blocked);
       expect(seen, isEmpty);
+      expect(await inspect('https://shelf.example.org', consent: 0), MangaRouteHealth.available);
+      expect(await inspect('http://localhost', allow: true), MangaRouteHealth.available);
+      expect(await inspect('http://192.168.1.10:25600', allow: true), MangaRouteHealth.available);
       expect(await inspect('https://192.168.1.10', allow: true), MangaRouteHealth.available);
-      expect(seen.single.host, '192.168.1.10');
+      expect(seen.map((u) => u.origin), [
+        'https://shelf.example.org', 'http://localhost', 'http://192.168.1.10:25600', 'https://192.168.1.10',
+      ]);
     });
 
     test('取消终止在途和排队请求，不保存部分结果', () async {
-      final manifest = _api(options: ['a', 'b', 'c', 'd', 'e', 'f']);
+      final manifest = _api(options: List.generate(18, (i) => String.fromCharCode(97 + i)));
       final cancel = Completer<void>(), started = Completer<void>(), release = Completer<void>();
       var requests = 0;
       final service = _service(MockClient((_) async {
-        if (++requests == 4) started.complete();
+        if (++requests == 16) started.complete();
         await release.future;
         return http.Response('', 200);
       }));
@@ -444,7 +488,7 @@ void main() {
         await started.future.timeout(const Duration(seconds: 2));
         cancel.complete();
         await expectLater(pending, throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.cancelled)));
-        expect(requests, 4);
+        expect(requests, 16);
       } finally {
         release.complete();
       }

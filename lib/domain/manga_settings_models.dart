@@ -42,6 +42,8 @@ final class MangaModuleSettings {
 
   /// null 表示有自定义分类时询问，0 表示默认分类。
   final int? defaultCategoryId;
+  // [人工决策-2026-12-24 17:20:00] 搜源和章节下载共用用户可调范围，传输层另按主机限流。
+  static const maxConcurrency = 8;
   final int downloadConcurrency;
   final int downloadRetries;
   final bool downloadWifiOnly;
@@ -134,6 +136,10 @@ final class MangaModuleSettings {
       int value when options.contains(value) => value,
       _ => fallback,
     };
+    int concurrency(String key, int fallback) => switch (json[key]) {
+      int value when value >= 1 && value <= maxConcurrency => value,
+      _ => fallback,
+    };
     bool flag(String key, bool fallback) => switch (json[key]) {
       bool value => value,
       _ => fallback,
@@ -157,7 +163,7 @@ final class MangaModuleSettings {
         int value when value >= 0 => value,
         _ => defaults.defaultCategoryId,
       },
-      downloadConcurrency: choice('downloadConcurrency', const {1, 2, 3, 4}, defaults.downloadConcurrency),
+      downloadConcurrency: concurrency('downloadConcurrency', defaults.downloadConcurrency),
       downloadRetries: choice('downloadRetries', const {0, 1, 2, 3}, defaults.downloadRetries),
       downloadWifiOnly: flag('downloadWifiOnly', defaults.downloadWifiOnly),
       pageCacheLimitMb: choice('pageCacheLimitMb', pageCacheLimitsMb, defaultPageCacheLimitMb),
@@ -168,7 +174,7 @@ final class MangaModuleSettings {
       defaultSourceLanguages: Set.unmodifiable(
         values<String>('defaultSourceLanguages').where((code) => code.trim().isNotEmpty && code.length <= 24),
       ),
-      globalSearchConcurrency: choice('globalSearchConcurrency', const {1, 2, 3, 4}, defaults.globalSearchConcurrency),
+      globalSearchConcurrency: concurrency('globalSearchConcurrency', defaults.globalSearchConcurrency),
       autoSwitchFastestRoute: flag('autoSwitchFastestRoute', defaults.autoSwitchFastestRoute),
       secureScreenMode: MangaSecureScreenMode.values.firstWhere(
         (mode) => mode.name == json['secureScreenMode'],

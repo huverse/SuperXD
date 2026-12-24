@@ -609,7 +609,7 @@ mixin _TrackerService on _ExtensionService {
     String label(Object? value) {
       if (value == null || value == '') return '';
       if (value is! String ||
-          !safeMangaRemoteText(value) ||
+          !safeMangaTitle(value) ||
           value.contains(credentials.accessToken) ||
           (credentials.refreshToken != null && value.contains(credentials.refreshToken!))) {
         throw _badTrackerData;
@@ -823,7 +823,7 @@ mixin _TrackerService on _ExtensionService {
 
   Future<MangaTrackerEntryView> bindTracker(int mangaId, MangaTrackerSearchItem item) =>
       _call(item.provider, (call) async {
-        if (item.mediaId <= 0 || !safeMangaRemoteText(item.title)) throw _badTrackerData;
+        if (item.mediaId <= 0 || !safeMangaTitle(item.title)) throw _badTrackerData;
         final entry = MangaTrackerEntryView(
           mangaId: mangaId,
           provider: item.provider,

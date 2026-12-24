@@ -8,6 +8,7 @@ import 'package:superxd/domain/manga_remote_models.dart';
 
 MangaPluginManifest _manifest({
   String origin = 'https://example.com',
+  String license = 'MIT',
   Object? wildcard,
   Object? allowedHeaders,
   List<Map<String, Object?>> extraRules = const [],
@@ -17,7 +18,7 @@ MangaPluginManifest _manifest({
       'name': '合成目录',
       'version': '1.0.0',
       'apiVersion': 1,
-      'license': 'MIT',
+      'license': license,
       'network': [
         {
           'origin': origin,
@@ -43,6 +44,18 @@ MangaPluginManifest _manifest({
 void main() {
   final restricted = throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.restricted));
 
+  test('接受 SPDX 标识、许可引用和表达式，拒绝空项和残缺表达式', () {
+    for (final license in [
+      'Unlicense', 'CC0-1.0', 'GPL-2.0', 'AGPL-3.0', 'GPL-2.0+', 'LicenseRef-sample',
+      'DocumentRef-example:LicenseRef-example', '(MIT OR GPL-2.0-only WITH Classpath-exception-2.0) AND BSD-3-Clause',
+    ]) {
+      expect(_manifest(license: license).license, license);
+    }
+    for (final license in ['', ' ', 'MIT\n', 'unknown', 'MIT OR', 'MIT + BSD', 'MIT)', '(MIT', '()']) {
+      expect(() => _manifest(license: license), throwsFormatException, reason: license);
+    }
+  });
+
   test('子域授权必须重审，不能改变端口、协议、路径段、用途或方法', () {
     const origin = 'https://example.com:8443';
     final old = _manifest(origin: origin);
@@ -61,7 +74,6 @@ void main() {
       uri.replace(port: 443),
       uri.replace(scheme: 'http'),
       uri.replace(userInfo: 'test'),
-      uri.replace(fragment: ''),
       uri.replace(host: 'cdn-example.com'),
       uri.replace(host: 'a..example.com'),
       uri.replace(host: '-cdn.example.com'),
@@ -77,12 +89,36 @@ void main() {
     for (final host in ['127.0.0.1', '[::1]', 'com', 'example.com.', '.example.com', 'a..example.com', 'cd_n.example.com']) {
       expect(() => _manifest(origin: 'https://$host', wildcard: true), throwsFormatException);
     }
-    for (final suffix in ['co.uk', 'com.cn', 'github.io', 'pages.dev', 'amazonaws.com', 's3.amazonaws.com']) {
+    for (final suffix in ['com.cn', 'co.jp', 'com.tw', 'com.hk', 'co.kr', 'co.uk']) {
+      expect(() => _manifest(origin: 'https://$suffix', wildcard: true), throwsFormatException);
+      final rule = _manifest(origin: 'https://example.$suffix', wildcard: true).network.single;
+      expect(rule.allows(Uri.parse('https://cdn.example.$suffix/image/1'), 'GET', 'image'), isTrue);
+      expect(rule.allows(Uri.parse('https://other.$suffix/image/1'), 'GET', 'image'), isFalse);
+    }
+    for (final suffix in ['github.io', 'pages.dev', 'amazonaws.com', 's3.amazonaws.com']) {
       for (final prefix in ['', 'example.']) {
         expect(() => _manifest(origin: 'https://$prefix$suffix', wildcard: true), throwsFormatException);
       }
       expect(_manifest(origin: 'https://cdn.example.$suffix', wildcard: true).network.single.includeSubdomains, isTrue);
     }
+  });
+
+  test('公网上的 HTTP 图片仅按声明或授权重定向使用，保留验证页参数', () {
+    final url = Uri.parse('http://img.example.com/image/1?lang=zh#page');
+    final manifest = _manifest(origin: 'http://example.com', wildcard: true);
+    expect(manifest.decodePage(url.toString()).uri, url);
+    expect(manifest.scope.entries, contains('图片 GET http://*.example.com/image'));
+    final secure = _manifest(wildcard: true).network.single;
+    expect(secure.allows(url, 'GET', 'image'), isFalse);
+    expect(secure.allows(url, 'GET', 'image', imageRedirect: true), isTrue);
+    expect(secure.allows(url.replace(port: 8080), 'GET', 'image', imageRedirect: true), isFalse);
+    expect(secure.allows(url.replace(host: 'cdn.example.org'), 'GET', 'image', imageRedirect: true), isFalse);
+    for (final host in ['192.168.2.5', '127.0.0.1', 'localhost', 'nas.local']) {
+      expect(() => _manifest(origin: 'http://$host'), throwsFormatException);
+    }
+    expect(() => _manifest(extraRules: [
+      {'origin': 'http://example.com', 'pathPrefix': '/', 'methods': ['GET'], 'purpose': 'metadata'},
+    ]), throwsFormatException);
   });
 
   test('每条规则最多声明 16 个互异、小写且格式有效的请求头，每次请求最多 20 项', () {
@@ -120,10 +156,23 @@ void main() {
   });
 
   test('清单与运行时都拒绝禁用头，来源头仅能走单独的来源校验', () {
-    final manifest = _manifest();
+    final manifest = _manifest(allowedHeaders: ['origin', 'referer']);
+    for (final name in ['origin', 'referer']) {
+      final declared = manifest.network.single.allowedHeaders;
+      expect(declared, contains(name));
+      for (final authorized in [true, false]) {
+        final value = {name: authorized ? 'https://example.com' : 'https://foreign.example.org'};
+        Map<String, String> validate() => manifest.validateHeaders(value, allowReferer: true, extraHeaders: declared);
+        if (authorized) {
+          expect(validate(), value);
+        } else {
+          expect(validate, restricted);
+        }
+      }
+    }
     for (final key in [
       'host', 'cookie', 'set-cookie', 'connection', 'keep-alive', 'te', 'trailer', 'transfer-encoding',
-      'upgrade', 'content-length', 'expect', 'forwarded', 'via', 'accept-encoding', 'origin', 'referer',
+      'upgrade', 'content-length', 'expect', 'forwarded', 'via', 'accept-encoding',
       'proxy-authenticate', 'proxy-authorization', 'x-forwarded-for', 'x-forwarded-host',
     ]) {
       expect(() => _manifest(allowedHeaders: [key]), throwsFormatException, reason: key);

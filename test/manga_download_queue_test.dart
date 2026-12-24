@@ -178,12 +178,13 @@ void main() {
   Future<void> open({
     DateTime Function()? now,
     Future<bool> Function()? wifiConnected,
+    Future<http.Response> Function(http.Request)? handler,
     Future<void> Function(MangaWidgetSnapshot)? onWidgetChanged,
   }) async {
     workspace = await openMangaGatewayWorkspace(
       base,
       network: const OnlineNetworkPolicy(),
-      client: MockClient(remote.send),
+      client: MockClient(handler ?? remote.send),
       vault: vault,
       onWidgetChanged: onWidgetChanged,
       now: now,
@@ -523,6 +524,244 @@ void main() {
     });
   }
 
+  test('每章最多四路，乱序响应仍按原序发布并回收预留', () async {
+    await open();
+    remote.pages = 9;
+    final id = (await seed()).single.id;
+    final firstFour = Completer<void>();
+    final release = Completer<void>();
+    var inflight = 0;
+    var peak = 0;
+    remote.onImage = (_, number) async {
+      inflight++;
+      if (inflight > peak) peak = inflight;
+      if (inflight == 4 && !firstFour.isCompleted) firstFour.complete();
+      try {
+        await firstFour.future.timeout(_wait);
+        if (number == 1) await release.future;
+        return _image(number);
+      } finally {
+        inflight--;
+      }
+    };
+    try {
+      await workspace.enqueueDownloads([id]);
+      await firstFour.future.timeout(_wait);
+      final progress = (await workspace.downloads()).single;
+      expect(progress.completedPages, 0);
+      expect(remote.requestedPages, [1, 2, 3, 4]);
+      expect((await workspace.downloadQuota()).reservedBytes, greaterThanOrEqualTo(4 * (32 << 20)));
+      await run([id], action: () async => release.complete());
+    } finally {
+      if (!release.isCompleted) release.complete();
+    }
+    expect(peak, 4);
+    expect(remote.requestedPages, List.generate(remote.pages, (i) => i + 1));
+    final cbz = (await _files(offline)).single;
+    final entries = _native.listFile(cbz.path).where((e) => e.name != 'ComicInfo.xml');
+    expect(entries, hasLength(remote.pages));
+    for (final (index, entry) in entries.indexed) {
+      expect(_native.extractEntryToMemory(cbz.path, entry.index), index == 0 ? _png : _jpg);
+    }
+    final usage = await workspace.downloadQuota();
+    expect((usage.reservedBytes, usage.stagingBytes), (0, 0));
+  });
+
+  test('等待前页落盘的图片合计不超过全局上限，等待名额时也能取消', () async {
+    await open();
+    await workspace.saveModuleSettings(const MangaModuleSettings(downloadConcurrency: 8));
+    remote.pages = 4;
+    final ids = [
+      for (var i = 0; i < 8; i++)
+        (await seed(instance: 'server$i', host: 'server$i.example.org')).single.id,
+    ];
+    final release = Completer<void>();
+    final full = Completer<void>();
+    final loading = <String>{};
+    remote.onImage = (request, number) async {
+      loading.add(request.url.host);
+      if (remote.requestedPages.length == 16) full.complete();
+      if (number == 1) await release.future;
+      return _image(number);
+    };
+    try {
+      await workspace.enqueueDownloads(ids);
+      await full.future.timeout(_wait);
+      await workspace.watchDownloads().firstWhere((tasks) =>
+          tasks.every((task) => task.status == MangaDownloadStatus.downloading)).timeout(_wait);
+      expect(remote.requestedPages, hasLength(16));
+      final waiting = ids.asMap().keys.firstWhere((i) => !loading.contains('server$i.example.org'));
+      await workspace.cancelDownload(ids[waiting]).timeout(_wait);
+      expect((await workspace.downloads())[waiting].status, MangaDownloadStatus.cancelled);
+      await workspace.pauseAllDownloads().timeout(_wait);
+      expect((await workspace.downloadQuota()).reservedBytes, 0);
+      expect(await _files(staging), isEmpty);
+    } finally {
+      release.complete();
+    }
+  });
+
+  test('后页先失败时中断同章阻塞请求，不再取新页或留下预留', () async {
+    await open();
+    remote.pages = 9;
+    final id = (await seed()).single.id;
+    final release = Completer<void>();
+    remote.onImage = (_, number) async {
+      if (number == 4) return http.Response('', 401);
+      await release.future;
+      return _image(number);
+    };
+    try {
+      await run([id], target: MangaDownloadStatus.authRequired);
+      expect(remote.requestedPages, [1, 2, 3, 4]);
+      expect(await _files(offline), isEmpty);
+      expect(await _files(staging), isEmpty);
+      final usage = await workspace.downloadQuota();
+      expect((usage.usedBytes, usage.reservedBytes, usage.stagingBytes), (0, 0, 0));
+    } finally {
+      release.complete();
+    }
+  });
+
+  test('只够一页的预留时按剩余额度缩减并发，不误报空间不足', () async {
+    await open();
+    remote.pages = 5;
+    final id = (await seed()).single.id;
+    await workspace.saveDownloadPreferences(const MangaDownloadPreferences(quotaBytes: 300 << 20));
+    await run([id]);
+    expect(remote.requestedPages, [1, 2, 3, 4, 5]);
+    final usage = await workspace.downloadQuota();
+    expect((usage.reservedBytes, usage.stagingBytes), (0, 0));
+  });
+
+  test('余量够两页时并发两章各能预留一页', () async {
+    await open();
+    remote
+      ..books = 2
+      ..pages = 3;
+    final ids = (await seed()).map((chapter) => chapter.id).toList();
+    await workspace.saveDownloadPreferences(const MangaDownloadPreferences(quotaBytes: 340 << 20));
+    final started = <String>{};
+    final bothStarted = Completer<void>();
+    remote.onImage = (request, number) async {
+      started.add(request.url.pathSegments[3]);
+      if (started.length == 2 && !bothStarted.isCompleted) bothStarted.complete();
+      await bothStarted.future.timeout(_wait);
+      return _image(number);
+    };
+    await run(ids);
+    expect(started, {'b1', 'b2'});
+    expect(remote.requestedPages, unorderedEquals([1, 2, 3, 1, 2, 3]));
+    expect((await workspace.downloadQuota()).reservedBytes, 0);
+  });
+
+  test('只够一页时新章等待清单额度，暂停不被其他章的在途请求卡住', () async {
+    await open();
+    remote
+      ..books = 2
+      ..pages = 1;
+    final ids = (await seed()).map((chapter) => chapter.id).toList();
+    await workspace.saveDownloadPreferences(const MangaDownloadPreferences(quotaBytes: 300 << 20));
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    remote.onImage = (_, number) async {
+      if (!entered.isCompleted) entered.complete();
+      await release.future;
+      return _image(number);
+    };
+    try {
+      await workspace.enqueueDownloads([ids.first]);
+      await entered.future.timeout(_wait);
+      for (final pause in [true, false]) {
+        if (pause) {
+          await workspace.enqueueDownloads([ids.last]);
+        } else {
+          await workspace.resumeDownload(ids.last);
+        }
+        await workspace.watchDownloads().firstWhere((tasks) =>
+            tasks.last.status == MangaDownloadStatus.resolving).timeout(_wait);
+        await workspace.moduleSettings();
+        if (pause) {
+          await workspace.pauseDownload(ids.last).timeout(_wait);
+          expect((await workspace.downloads()).last.status, MangaDownloadStatus.paused);
+        }
+      }
+      await run(ids, action: () async => release.complete());
+      expect(remote.requestedPages, [1, 1]);
+      expect((await workspace.downloadQuota()).reservedBytes, 0);
+    } finally {
+      if (!release.isCompleted) release.complete();
+    }
+  });
+
+  test('等待其他章释放页预留再打包，配额收紧不丢失已验页', () async {
+    await open();
+    remote
+      ..books = 2
+      ..pages = 1;
+    final ids = (await seed()).map((chapter) => chapter.id).toList();
+    final entered = Completer<void>();
+    final first = Completer<void>();
+    final second = Completer<void>();
+    remote.onImage = (_, number) async {
+      final release = remote.requestedPages.length == 1 ? first : second;
+      if (release == second) entered.complete();
+      await release.future;
+      return _image(number);
+    };
+    try {
+      await workspace.enqueueDownloads(ids);
+      await entered.future.timeout(_wait);
+      // 另一章仍占用单页预留，余下 6 KiB 不够支付打包开销。
+      const tight = MangaDownloadPreferences(quotaBytes: (288 << 20) + 8192);
+      await workspace.saveDownloadPreferences(tight);
+      first.complete();
+      await workspace.watchDownloads().firstWhere((tasks) =>
+          tasks.any((task) => task.status == MangaDownloadStatus.archiving)).timeout(_wait);
+      expect((await _files(staging)).where((file) => file.path.endsWith('.part')), hasLength(1));
+      await run(ids, action: () async => second.complete());
+      expect(remote.requestedPages, [1, 1]);
+      final usage = await workspace.downloadQuota();
+      expect((usage.reservedBytes, usage.stagingBytes), (0, 0));
+    } finally {
+      if (!first.isCompleted) first.complete();
+      if (!second.isCompleted) second.complete();
+    }
+  });
+
+  test('OPDS 两章只够一份临时归档与一页时依次完成，不互等租约', () async {
+    final zip = await File('test/fixtures/manga_native/page.zip').readAsBytes();
+    await open(handler: (request) async {
+      if (request.url.path == '/feed') {
+        return http.Response.bytes(
+          utf8.encode('<feed xmlns="http://www.w3.org/2005/Atom">'
+              '<entry><id>urn:example:book</id><title>图册</title>'
+              '<link rel="http://opds-spec.org/acquisition" type="application/vnd.comicbook+zip" '
+              'href="/book.cbz" /></entry></feed>'),
+          200,
+          headers: {'content-type': 'application/atom+xml'},
+        );
+      }
+      return http.Response.bytes(zip, 200, headers: {'content-type': 'application/vnd.comicbook+zip'});
+    });
+    final ids = <int>[];
+    for (final instance in ['opds-a', 'opds-b']) {
+      await workspace.saveRemoteServer(MangaRemoteServerConfig(
+        instanceId: instance,
+        kind: MangaRemoteKind.opds,
+        displayName: '样本书库 $instance',
+        origin: Uri.https('$instance.example.org', '/feed'),
+      ));
+      final item = (await workspace.browseRemote(instance)).items.single;
+      final manga = await workspace.syncRemoteManga(instance, item);
+      ids.add((await workspace.chapters(manga)).single.id);
+    }
+    await workspace.saveDownloadPreferences(const MangaDownloadPreferences(quotaBytes: 340 << 20));
+    await run(ids);
+    expect((await workspace.downloadQuota()).reservedBytes, 0);
+    expect((await _files(base)).where((file) => p.basename(file.path) == 'book'), isEmpty);
+  });
+
   test('保留空间不足拒绝任务，调高配额后可重试，删除后归还空间', () async {
     await open();
     final chapter = (await seed()).single;
@@ -545,7 +784,7 @@ void main() {
     final id = (await seed()).single.id;
     remote.onImage = (_, _) async => http.Response('', 401);
     await run([id], target: MangaDownloadStatus.authRequired);
-    expect(remote.requestedPages, [1]);
+    expect(remote.requestedPages, [1, 2]);
     expect(await _files(offline), isEmpty);
     remote.onImage = null;
     remote.secret = 'updated-synthetic-key';
@@ -554,7 +793,7 @@ void main() {
     expect(remote.requests, before);
     expect((await workspace.downloads()).single.status, MangaDownloadStatus.authRequired);
     await run([id], action: () => workspace.retryDownload(id));
-    expect(remote.requestedPages, [1, 1, 2]);
+    expect(remote.requestedPages, [1, 2, 1, 2]);
   });
 
   Future<void> interrupt(MangaChapterRecord chapter, {bool cancel = false}) async {
@@ -570,6 +809,7 @@ void main() {
     try {
       await workspace.enqueueDownloads([chapter.id]);
       await entered.future.timeout(_wait);
+      await workspace.watchDownloads().firstWhere((tasks) => tasks.single.completedPages == 1).timeout(_wait);
       expect(await workspace.offlineChapterIds(chapter.mangaId), isEmpty);
       expect(await _files(offline), isEmpty);
       final stop = cancel ? workspace.cancelDownload : workspace.pauseDownload;
@@ -646,6 +886,7 @@ void main() {
     try {
       await workspace.enqueueDownloads(ids);
       await entered.future.timeout(_wait);
+      await workspace.watchDownloads().firstWhere((tasks) => tasks[1].completedPages == 1).timeout(_wait);
       await workspace.pauseAllDownloads().timeout(_wait);
     } finally {
       remote.onImage = null;
@@ -654,10 +895,10 @@ void main() {
     final paused = await workspace.downloads();
     expect(paused.skip(1).map((task) => task.status), everyElement(MangaDownloadStatus.paused));
     expect(paused.skip(1).map((task) => task.completedPages), [1, 0, 0]);
-    expect(remote.requestedPages, [1, 1, 2]);
+    expect(remote.requestedPages, [1, 2, 1, 2]);
     await workspace.moveDownload(ids.first, ids.length);
     await run(ids, action: workspace.resumeAllDownloads);
-    expect(remote.requestedPages, [1, 1, 2, 1, 2, 1, 2, 2]);
+    expect(remote.requestedPages, [1, 2, 1, 2, 1, 2, 1, 2, 2]);
     final done = await workspace.downloads();
     expect(done.first.status, MangaDownloadStatus.authRequired);
     expect(done.map((task) => task.chapterId), [blocked, ...ids.skip(1), ids.first]);
@@ -666,7 +907,9 @@ void main() {
   test('仅 Wi-Fi 时断网暂停整队，恢复途中切换网络只保留已校验的页', () async {
     var wifi = false;
     await open(wifiConnected: () async => wifi);
-    remote.books = 3;
+    remote
+      ..books = 3
+      ..pages = 5;
     final chapters = await seed();
     final ids = chapters.map((chapter) => chapter.id).toList();
     await workspace.saveModuleSettings(const MangaModuleSettings(downloadWifiOnly: true, downloadConcurrency: 1));
@@ -675,49 +918,54 @@ void main() {
     expect(remote.requests, before);
     expect((await workspace.downloads()).map((t) => t.error), everyElement(contains('Wi-Fi')));
     wifi = true;
+    final release = Completer<void>();
     remote.onImage = (_, number) async {
       wifi = false;
+      if (number != 1) await release.future;
       return _image(number);
     };
-    await workspace.resumeDownload(ids.first);
-    await workspace.watchDownloads().firstWhere((tasks) {
-      final first = tasks.singleWhere((task) => task.chapterId == ids.first);
-      return first.status == MangaDownloadStatus.paused && first.completedPages == 1;
-    }).timeout(_wait);
-    expect(remote.requestedPages, [1]);
+    try {
+      await workspace.resumeDownload(ids.first);
+      await workspace.watchDownloads().firstWhere((tasks) {
+        final first = tasks.singleWhere((task) => task.chapterId == ids.first);
+        return first.status == MangaDownloadStatus.paused && first.completedPages == 1;
+      }).timeout(_wait);
+    } finally {
+      release.complete();
+    }
+    expect(remote.requestedPages, [1, 2, 3, 4]);
     remote.onImage = null;
     await workspace.saveModuleSettings(const MangaModuleSettings(downloadConcurrency: 1));
     await run([ids.first], action: () => workspace.resumeDownload(ids.first));
-    expect(remote.requestedPages, [1, 2]);
+    expect(remote.requestedPages, [1, 2, 3, 4, 2, 3, 4, 5]);
     expect(await workspace.offlineChapterIds(chapters.first.mangaId), {ids.first});
   });
 
   test('临时故障按章节共用重试次数，调至零立即停止重试', () async {
     await open();
     final id = (await seed()).single.id;
-    remote.onImage = (_, number) async {
-      if (remote.requestedPages.length == 2) return _image(number);
-      return http.Response('', 502);
-    };
+    remote.onImage = (_, number) async => number == 1 ? http.Response('', 502) : _image(number);
     await run([id], target: MangaDownloadStatus.failed);
-    expect(remote.requestedPages, [1, 1, 2]);
+    expect(remote.requestedPages, [1, 2, 1]);
     await workspace.saveModuleSettings(const MangaModuleSettings(downloadRetries: 0));
     await workspace.retryDownload(id);
     await workspace.watchDownloads()
         .firstWhere((tasks) => tasks.single.status == MangaDownloadStatus.failed)
         .timeout(_wait);
-    expect(remote.requestedPages, [1, 1, 2, 1]);
+    expect(remote.requestedPages.skip(3), [1, 2]);
     expect(await _files(offline), isEmpty);
     await workspace.saveModuleSettings(const MangaModuleSettings(downloadRetries: 2));
-    remote.onImage = (_, number) async =>
-        remote.requestedPages.length <= 6 ? http.Response('', 502) : _image(number);
+    final failures = <int>{};
+    remote.onImage = (_, number) async => failures.add(number) ? http.Response('', 502) : _image(number);
     await run([id], action: () => workspace.retryDownload(id));
-    expect(remote.requestedPages.skip(4), [1, 1, 1, 2]);
+    expect(remote.requestedPages.skip(5), unorderedEquals([1, 1, 2, 2]));
   });
 
-  test('并发设为一时严格串行，运行中调高上限可立即启动排队章节', () async {
+  test('并发设为一时章节严格串行，运行中调高上限可立即启动排队章节', () async {
     await open();
-    remote.books = 2;
+    remote
+      ..books = 2
+      ..pages = 1;
     final ids = (await seed()).map((chapter) => chapter.id).toList();
     await workspace.saveModuleSettings(const MangaModuleSettings(downloadConcurrency: 1));
     final first = Completer<void>();
@@ -741,9 +989,9 @@ void main() {
     }
   });
 
-  test('四个实例共用三个主机，同时进行至多四个请求，每台主机至多两个', () async {
+  test('四个实例共用三个主机，最多八章并发，每台主机至多六章', () async {
     await open();
-    await workspace.saveModuleSettings(const MangaModuleSettings(downloadConcurrency: 4));
+    await workspace.saveModuleSettings(const MangaModuleSettings(downloadConcurrency: 8));
     remote
       ..books = 3
       ..pages = 1;
@@ -764,7 +1012,7 @@ void main() {
       if (current > (peak[host] ?? 0)) peak[host] = current;
       final total = active.values.reduce((a, b) => a + b);
       if (total > maxTotal) maxTotal = total;
-      if (total == 4 && !release.isCompleted) release.complete();
+      if (total == 8 && !release.isCompleted) release.complete();
       try {
         await release.future.timeout(_wait);
         return _image(number);
@@ -777,9 +1025,10 @@ void main() {
     } finally {
       if (!release.isCompleted) release.complete();
     }
-    expect(maxTotal, 4);
+    expect(maxTotal, 8);
     expect(peak.keys, unorderedEquals([_host, 'another.example.org', 'third.example.org']));
-    expect(peak.values, everyElement(lessThanOrEqualTo(2)));
+    expect(peak[_host], 6);
+    expect(peak.values, everyElement(lessThanOrEqualTo(6)));
     expect(remote.requestedPages, hasLength(12));
   });
 

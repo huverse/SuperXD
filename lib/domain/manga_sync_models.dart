@@ -36,7 +36,8 @@ final class MangaWebDavConfig {
   /// 服务地址可带反代目录，远端路径只能在该目录之下。
   Uri get collectionUri {
     const invalid = MangaException(MangaErrorCode.restricted, '请检查 WebDAV 地址、目录和登录信息');
-    if (remotePath.length > 2048 ||
+    if (serverUrl.trim() != serverUrl ||
+        remotePath.length > 2048 ||
         !remotePath.startsWith('/') ||
         !remotePath.endsWith('/') ||
         remotePath.contains('//') ||
@@ -48,7 +49,10 @@ final class MangaWebDavConfig {
       throw invalid;
     }
     try {
-      final base = mangaHttpsOrigin(serverUrl, allowPrivateNetwork: allowPrivateNetwork);
+      // [人工决策-2026-12-24 17:20:00] 仅开启私网的 WebDAV 目录允许局域网 HTTP。
+      final base = allowPrivateNetwork
+          ? parseMangaRemoteOrigin(serverUrl, allowPrivateNetwork: true)
+          : mangaHttpsOrigin(serverUrl);
       for (final path in [serverUrl, remotePath]) {
         final decoded = Uri.decodeComponent(path);
         if (RegExp(r'%2[fF]|%25').hasMatch(path) ||
@@ -58,6 +62,8 @@ final class MangaWebDavConfig {
         }
       }
       return base.replace(path: '${base.path}$remotePath');
+    } on MangaRemoteException {
+      throw invalid;
     } on FormatException {
       throw invalid;
     }
