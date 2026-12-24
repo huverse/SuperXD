@@ -78,7 +78,7 @@ final class _Policy implements NetworkPolicy {
 
   @override
   bool allows(NetworkService service) =>
-      denied == null ? networkModeAllows(NetworkMode.local, service) : denied != service;
+      denied != service && networkModeAllows(NetworkMode.local, service);
 }
 
 MangaRouteProbeService _service(MockClient client, {NetworkPolicy network = const OnlineNetworkPolicy()}) {
@@ -387,10 +387,18 @@ void main() {
       expect(seen, ['img-b.example.org']);
     });
 
-    test('仅本机模式或任一服务被拒绝时零请求且不切换', () async {
+    test('仅本机模式允许测速，任一必要服务被拒绝时零请求且不切换', () async {
       final manifest = _api();
       var requests = 0;
-      for (final denied in [null, NetworkService.mangaBrowse, NetworkService.mangaRemote, NetworkService.mangaAuto]) {
+      final local = _service(MockClient((_) async {
+        requests++;
+        return http.Response('', 200);
+      }), network: _Policy(null));
+      final report = await local.probe(manifest, manifest.sources.single, const {});
+      expect(report.groups.single.results.map((r) => r.health), everyElement(MangaRouteHealth.available));
+      expect(requests, 2);
+      requests = 0;
+      for (final denied in [NetworkService.mangaBrowse, NetworkService.mangaRemote, NetworkService.mangaAuto]) {
         final service = _service(MockClient((_) async {
           requests++;
           return http.Response('', 200);

@@ -214,7 +214,7 @@ void _httpTests() {
   final config = _config(auth: MangaRemoteAuthKind.bearer);
   final url = config.origin.resolve('/privateShelf/tile?token=$_secret');
 
-  test('3A 仅本机允许手动浏览、读图和下载，预取与维护在请求前被拦截', () async {
+  test('3A 仅本机允许手动与自动访问，撤销自动联网后预取与维护在请求前被拦截', () async {
     final policy = _LocalPolicy();
     var calls = 0;
     final transport = _transport((request) async {
@@ -230,6 +230,11 @@ void _httpTests() {
     expect(await transport.page(config, url, purpose: MangaPurpose.download), _png);
     expect(policy.checked, containsAll([NetworkService.mangaRemote, NetworkService.mangaDownload]));
     policy.checked.clear();
+    expect(await transport.page(config, url, purpose: MangaPurpose.prefetch), _png);
+    await transport.send(config, url, purpose: MangaPurpose.maintenance);
+    expect(policy.checked, contains(NetworkService.mangaAuto));
+    policy.checked.clear();
+    policy.blocked = NetworkService.mangaAuto;
     await expectLater(transport.page(config, url, purpose: MangaPurpose.prefetch), _remoteFailure);
     await expectLater(transport.page(config, url, purpose: MangaPurpose.browse), _remoteFailure);
     await expectLater(transport.send(config, url, purpose: MangaPurpose.maintenance), _remoteFailure);
@@ -241,7 +246,7 @@ void _httpTests() {
     await expectLater(transport.page(config, url, purpose: MangaPurpose.download), _remoteFailure);
     policy.blocked = NetworkService.mangaBrowse;
     await expectLater(transport.page(config, url), _remoteFailure);
-    expect(calls, 3);
+    expect(calls, 5);
   });
 
   test('同源两项下载占满后优先读图，排队时取消的下载不会发出', () async {

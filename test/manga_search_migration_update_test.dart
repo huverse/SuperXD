@@ -26,9 +26,10 @@ import 'package:superxd/local/manga_remote_vault.dart';
 
 class _Policy implements NetworkPolicy {
   NetworkMode mode = NetworkMode.online;
+  NetworkService? denied;
 
   @override
-  bool allows(NetworkService service) => networkModeAllows(mode, service);
+  bool allows(NetworkService service) => service != denied && networkModeAllows(mode, service);
 }
 
 final _plugin = bundledMangaPlugin.manifest;
@@ -470,7 +471,7 @@ void main() {
     }
   });
 
-  test('上海零点日界、到期跳过、手动更新与取消、分类排除、仅本机策略和意外空章保留', () async {
+  test('上海零点日界、到期跳过、手动更新与取消、分类排除、自动更新限制和意外空章保留', () async {
     final id = await addBook();
     final book = (await workspace.manga(id))!;
     expect(book.data.nextUpdate, predicted.millisecondsSinceEpoch);
@@ -484,7 +485,7 @@ void main() {
     expect((await workspace.updateDueLibrary()).skipped, 1);
     expect((await workspace.overview()).lastCheckedAt, isPositive);
     expect((await workspace.updateLibrary(cancel: Future<void>.value())).cancelled, isTrue);
-    policy.mode = NetworkMode.local;
+    policy.denied = NetworkService.mangaAuto;
     await expectLater(workspace.updateDueLibrary(), blocked);
     await expectLater(workspace.refreshRemoteManga(id, automatic: true), blocked);
     await workspace.saveUpdatePreferences(const MangaUpdatePreferences(skipUnread: true));

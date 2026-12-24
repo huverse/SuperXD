@@ -38,6 +38,11 @@ class _Policy extends ChangeNotifier implements NetworkPolicy {
     notifyListeners();
   }
 
+  void deny(NetworkService service) {
+    denied.add(service);
+    notifyListeners();
+  }
+
   @override
   bool allows(NetworkService service) {
     checks.add(service);
@@ -252,7 +257,7 @@ void main() {
     expect(policy.checks.last, NetworkService.animeDownload);
   });
 
-  test('切到仅本机后，已开的同步、追踪、一起看、扩展和网页解析都重新检查策略', () async {
+  test('未通知策略变更时，已开的同步、追踪、一起看、扩展和网页解析仍重新检查相应用途', () async {
     final workspace = await open();
     await workspace.syncCredentialVault.write(_config);
     await workspace.syncKeyVault.generate();
@@ -264,7 +269,9 @@ void main() {
       return null;
     });
     // 此处故意不发偏好变更通知，逐次门禁仍要生效。
-    policy.mode = NetworkMode.local;
+    policy.denied.addAll({
+      NetworkService.animeSync, NetworkService.animeTracker, NetworkService.animeExtensions, NetworkService.animeWebResolve,
+    });
     policy.checks.clear();
     await expectLater(sync.sync(AnimeSyncSnapshot()), _denied);
     expect(policy.checks.last, NetworkService.animeSync);
@@ -283,11 +290,11 @@ void main() {
     expect(nativeCalls, 0);
   });
 
-  test('观察期间切到仅本机，原生返回的候选不再交付', () async {
+  test('观察期间撤回网页解析权限，原生返回的候选不再交付', () async {
     final workspace = await open();
     messenger.setMockMethodCallHandler(_resolveChannel, (call) async {
       final args = call.arguments as Map<Object?, Object?>;
-      policy.mode = NetworkMode.local;
+      policy.denied.add(NetworkService.animeWebResolve);
       return {
         'sessionId': args['sessionId'],
         'status': 'found',
@@ -302,7 +309,7 @@ void main() {
       };
     });
     final result = await workspace.mediaResolver.resolve(_request());
-    expect(policy.mode, NetworkMode.local);
+    expect(policy.denied, {NetworkService.animeWebResolve});
     expect(result.status, AnimeMediaResolveStatus.blocked);
     expect(result.candidates, isEmpty);
   });
@@ -326,6 +333,9 @@ void main() {
     final active = workspace.mediaResolver.resolve(_request());
     await started.future.timeout(_deadline);
     policy.switchToLocal();
+    await pumpEventQueue();
+    expect(cancelling.isCompleted, isFalse);
+    policy.deny(NetworkService.animeWebResolve);
     await cancelling.future.timeout(_deadline);
     expect((await active).status, AnimeMediaResolveStatus.cancelled);
     final clearing = workspace.clearAll();
@@ -474,10 +484,12 @@ void main() {
     await expectLater(beforeRemoval.sync(AnimeSyncSnapshot()), _cancelled);
   });
 
-  test('切到仅本机使旧追踪会话失效，旧客户端不能撤销当前授权', () async {
+  test('切到仅本机保留追踪会话，撤权后旧客户端不能撤销当前授权', () async {
     final workspace = await open();
     final tracker = workspace.bangumiSync;
     policy.switchToLocal();
+    expect(workspace.bangumiSync, same(tracker));
+    policy.deny(NetworkService.animeTracker);
     await expectLater(tracker.beginOAuth(clientId: 'demo'), _cancelled);
     await expectLater(workspace.bangumiSync.beginOAuth(clientId: 'demo'), _denied);
     await workspace.trackerVault.save(const AnimeTrackerTokenRecord(

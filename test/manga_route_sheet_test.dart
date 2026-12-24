@@ -66,9 +66,9 @@ final _manifest = MangaPluginManifest.decode({
 final _source = _manifest.sources.single;
 final _now = DateTime.utc(2026, 12, 21);
 
-class _Local implements NetworkPolicy {
+class _NoAuto implements NetworkPolicy {
   @override
-  bool allows(NetworkService service) => networkModeAllows(NetworkMode.local, service);
+  bool allows(NetworkService service) => service != NetworkService.mangaAuto;
 }
 
 class _Display extends Fake implements DisplayOrientationPort {
@@ -653,10 +653,10 @@ void main() {
     expect(workspace.failovers, 0);
   });
 
-  testWidgets('仅本机模式可手动浏览，超时后不触发自动测速', (tester) async {
+  testWidgets('停用自动联网仍可手动浏览，超时后不触发自动测速', (tester) async {
     workspace.settings = workspace.settings.copyWith(autoSwitchFastestRoute: true);
     workspace.failures.add(MangaErrorCode.timeout);
-    await open(tester, network: _Local());
+    await open(tester, network: _NoAuto());
     expect(find.text('重试'), findsOneWidget);
     expect(workspace.reads, [_primary]);
     expect(workspace.failovers, 0);

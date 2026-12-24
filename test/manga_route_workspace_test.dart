@@ -69,14 +69,14 @@ defineMangaSource({
 ''';
 
 class _Policy extends ChangeNotifier implements NetworkPolicy {
-  NetworkMode _mode = NetworkMode.online;
-  set mode(NetworkMode value) {
-    _mode = value;
+  NetworkService? _denied;
+  set denied(NetworkService? value) {
+    _denied = value;
     notifyListeners();
   }
 
   @override
-  bool allows(NetworkService service) => networkModeAllows(_mode, service);
+  bool allows(NetworkService service) => service != _denied;
 }
 
 Matcher _error(MangaErrorCode code) => throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', code));
@@ -275,7 +275,7 @@ void main() {
     checkAnonymous();
   });
 
-  test('仅本机、转后台和无界面工作区均禁止测速、体检与故障转移', () async {
+  test('禁用自动联网、转后台和无界面工作区均禁止测速、体检与故障转移', () async {
     await enableAuto();
     await addServer();
     Future<void> blocked() async {
@@ -288,9 +288,9 @@ void main() {
       expect(health.map((s) => s.health), everyElement(MangaRouteHealth.blocked));
       expect(probes, isEmpty);
     }
-    policy.mode = NetworkMode.local;
+    policy.denied = NetworkService.mangaAuto;
     await blocked();
-    policy.mode = NetworkMode.online;
+    policy.denied = null;
     foreground = false;
     await blocked();
     foreground = true;
@@ -317,7 +317,7 @@ void main() {
     expect((await workspace.sourcePreferences(_id))['api'], 'spare');
   });
 
-  for (final action in ['离开前台', '用户停止', '切至仅本机', '关闭工作区']) {
+  for (final action in ['离开前台', '用户停止', '撤销自动联网', '关闭工作区']) {
     test('测速中$action，迟到响应不能修改线路', () async {
       await enableAuto();
       final started = Completer<void>(), release = Completer<void>(), stop = Completer<void>();
@@ -334,8 +334,8 @@ void main() {
         } else {
           if (action == '用户停止') {
             stop.complete();
-          } else if (action == '切至仅本机') {
-            policy.mode = NetworkMode.local;
+          } else if (action == '撤销自动联网') {
+            policy.denied = NetworkService.mangaAuto;
           } else {
             await workspace.close().timeout(timeout);
           }

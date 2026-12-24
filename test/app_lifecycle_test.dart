@@ -111,15 +111,18 @@ void main() {
     expect(calls, ['rollout', 'account', 'late'], reason: '已经做过的不重复做');
   });
 
-  testWidgets('真的联网偏好：仅本机启动时挡下应用账号核对，改回联网马上补做', (tester) async {
+  testWidgets('仅本机时教务插件正常检查，改回联网只补做应用账号核对', (tester) async {
     await tester.pumpWidget(const SizedBox());
     final network = NetworkPreference(memory: FileNetworkModeMemory.memory(mode: NetworkMode.local));
+    addTearDown(network.dispose);
     final hooks = AppHooks(agreed: Future.value(), policy: network);
+    addTearDown(hooks.dispose);
     await tester.pump();
     final calls = <String>[];
     hooks.afterAgreed('AppAccounts', () => calls.add('account'), service: NetworkService.appAccount);
-    expect(calls, isEmpty);
+    hooks.afterAgreed('EduPlugins', () => calls.add('plugins'), service: NetworkService.eduPlugins);
+    expect(calls, ['plugins']);
     await network.setMode(NetworkMode.online);
-    expect(calls, ['account']);
+    expect(calls, ['plugins', 'account']);
   });
 }

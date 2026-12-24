@@ -91,13 +91,13 @@ MangaCatalogPlugin _plugin(Map<String, Object?> fields) =>
     MangaExtensionCatalog.decode(_catalog(fields)).plugins.single;
 
 class _Policy implements NetworkPolicy {
-  NetworkMode mode = NetworkMode.online;
+  NetworkService? denied;
   final checked = <NetworkService>{};
 
   @override
   bool allows(NetworkService service) {
     checked.add(service);
-    return networkModeAllows(mode, service);
+    return service != denied && networkModeAllows(NetworkMode.local, service);
   }
 }
 
@@ -247,7 +247,7 @@ void main() {
 
   test('缓存按漫画自动联网策略取图，命中只读磁盘，清理返回实际字节数', () async {
     final cache = MangaPluginIconCache(await _temporaryDirectory());
-    final policy = _Policy()..mode = NetworkMode.local;
+    final policy = _Policy()..denied = NetworkService.mangaAuto;
     final plugin = _plugin({'iconUrl': _icon, 'iconSha256': sha256.convert(_png).toString()});
     final calls = <Uri>[];
     Future<String?> resolve() => cache.resolve(plugin, network: policy, fetch: (url, cancel) async {
@@ -257,11 +257,11 @@ void main() {
     expect(await resolve(), isNull);
     expect(policy.checked, contains(NetworkService.mangaAuto));
     expect(calls, isEmpty);
-    policy.mode = NetworkMode.online;
+    policy.denied = null;
     final file = File((await resolve())!);
     expect(await file.readAsBytes(), _png);
     expect(await resolve(), file.path);
-    policy.mode = NetworkMode.local;
+    policy.denied = NetworkService.mangaAuto;
     expect(await resolve(), file.path);
     expect(calls, [plugin.iconUrl]);
     expect(await cache.size(), _png.length);
@@ -290,7 +290,7 @@ void main() {
     }
   });
 
-  test('仅本机也复核已签摘要，磁盘图标等长替换且时间未变时拒绝展示', () async {
+  test('禁用自动取图时仍复核已签摘要，磁盘图标等长替换且时间未变时拒绝展示', () async {
     final cache = MangaPluginIconCache(await _temporaryDirectory());
     final policy = _Policy();
     final plugin = _plugin({'iconUrl': _icon, 'iconSha256': sha256.convert(_png).toString()});
@@ -299,13 +299,13 @@ void main() {
     final modified = await file.lastModified();
     await file.writeAsBytes(Uint8List.fromList(_png)..[16] ^= 1);
     await file.setLastModified(modified);
-    policy.mode = NetworkMode.local;
+    policy.denied = NetworkService.mangaAuto;
     expect(await resolve(), isNull);
     expect(await cache.size(), 0);
     expect(await file.exists(), isFalse);
   });
 
-  test('取图期间清缓存或切到仅本机，迟到响应不会写回', () async {
+  test('取图期间清缓存或禁用自动取图，迟到响应不会写回', () async {
     final cache = MangaPluginIconCache(await _temporaryDirectory());
     final policy = _Policy();
     final plugin = _plugin({'iconUrl': _icon});
@@ -320,7 +320,7 @@ void main() {
       if (clear) {
         await cache.clear();
       } else {
-        policy.mode = NetworkMode.local;
+        policy.denied = NetworkService.mangaAuto;
       }
       response.complete(_png);
       expect(await result, isNull);
@@ -330,7 +330,7 @@ void main() {
 
   test('目录取图不读取图源会话、不携带凭据、禁跳转且传输不超过 128 KiB', () async {
     final url = Uri.parse(_icon);
-    final policy = _Policy()..mode = NetworkMode.local;
+    final policy = _Policy()..denied = NetworkService.mangaAuto;
     final calls = <http.Request>[];
     var sessionReads = 0;
     final transport = MangaRemoteHttp(
@@ -349,7 +349,7 @@ void main() {
     final restricted = throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.restricted));
     await expectLater(transport.pluginIcon(url, null), restricted);
     expect(calls, isEmpty);
-    policy.mode = NetworkMode.online;
+    policy.denied = null;
     await expectLater(transport.pluginIcon(url, null), restricted);
     expect(calls.single.followRedirects, isFalse);
     expect(calls.single.url, url);
@@ -447,10 +447,10 @@ void main() {
     });
     calls.clear();
     expect(await workspace.resolvePluginIcon(repo.id, spoof), isNull);
-    policy.mode = NetworkMode.local;
+    policy.denied = NetworkService.mangaAuto;
     expect(await workspace.resolvePluginIcon(repo.id, plugin), isNull);
     expect(calls, isEmpty);
-    policy.mode = NetworkMode.online;
+    policy.denied = null;
     final cached = File((await workspace.resolvePluginIcon(repo.id, plugin))!);
     expect(await cached.readAsBytes(), _png);
     expect(calls, [plugin.iconUrl]);

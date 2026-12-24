@@ -48,10 +48,10 @@ const _thumbnail = '/api/v1/series/s1/thumbnail';
 Finder _sourceActions(String id) => find.descendant(of: find.byKey(ValueKey(id)), matching: find.byTooltip('图源操作'));
 
 class _Network implements NetworkPolicy {
-  NetworkMode mode = NetworkMode.online;
+  NetworkService? denied;
 
   @override
-  bool allows(NetworkService service) => networkModeAllows(mode, service);
+  bool allows(NetworkService service) => service != denied && networkModeAllows(NetworkMode.local, service);
 }
 
 http.Response _json(Object value) =>
@@ -447,11 +447,11 @@ void main() {
   });
 
   for (final localOnly in [false, true]) {
-    checkPage('${localOnly ? '仅本机' : '仅限已下载'}下手动浏览不自动取封面，恢复后可重新加载', (tester) async {
+    checkPage('${localOnly ? '禁用自动联网' : '仅限已下载'}下手动浏览不自动取封面，恢复后可重新加载', (tester) async {
       await tester.resolve(register());
       final prefs = await tester.resolve(workspace.preferences());
       if (localOnly) {
-        network.mode = NetworkMode.local;
+        network.denied = NetworkService.mangaAuto;
       } else {
         await tester.resolve(workspace.savePreferences(prefs.copyWith(downloadedOnly: true)));
       }
@@ -462,7 +462,7 @@ void main() {
       final cover = tester.widget<MangaRemoteCover>(find.byType(MangaRemoteCover));
       expect(await tester.resolve(workspace.resolveRemoteCover(cover.instanceId!, cover.remote!)), isNull);
       expect(server.requests.where((r) => r.url.path == _thumbnail), isEmpty);
-      network.mode = NetworkMode.online;
+      network.denied = null;
       if (!localOnly) await tester.resolve(workspace.savePreferences(prefs));
       await tester.tapWhenReady(find.byTooltip('搜索'));
       await renderedCover(tester);

@@ -43,15 +43,15 @@ MangaRemoteServerConfig _config({
 );
 
 class _Policy extends ChangeNotifier implements NetworkPolicy {
-  NetworkMode _mode = NetworkMode.local;
+  NetworkService? _denied;
 
-  set mode(NetworkMode mode) {
-    _mode = mode;
+  set denied(NetworkService? value) {
+    _denied = value;
     notifyListeners();
   }
 
   @override
-  bool allows(NetworkService service) => networkModeAllows(_mode, service);
+  bool allows(NetworkService service) => service != _denied && networkModeAllows(NetworkMode.local, service);
 }
 
 void main() {
@@ -62,6 +62,7 @@ void main() {
   });
 
   late MangaWorkspacePort workspace;
+  late _Policy policy;
   late MemoryMangaRemoteVault vault;
   late Directory root;
   late List<http.Request> requests;
@@ -93,8 +94,8 @@ void main() {
     );
   }
 
-  Future<void> open([_Policy? policy]) async {
-    workspace = await openMangaGatewayWorkspace(root, network: policy ?? _Policy(), client: MockClient(handle), vault: vault);
+  Future<void> open() async {
+    workspace = await openMangaGatewayWorkspace(root, network: policy, client: MockClient(handle), vault: vault);
     addTearDown(workspace.close);
   }
 
@@ -107,6 +108,7 @@ void main() {
       if (await root.exists()) await root.delete(recursive: true);
     });
     vault = MemoryMangaRemoteVault();
+    policy = _Policy();
     await open();
   });
 
@@ -135,12 +137,10 @@ void main() {
   group('工作区封面', () {
     const host = 'example.com';
     final cover = MangaRemoteCoverRef(uri: Uri.https(host, '/book'));
-    late _Policy policy;
 
     setUp(() async {
       await workspace.close();
-      policy = _Policy()..mode = NetworkMode.online;
-      await open(policy);
+      await open();
       await workspace.saveRemoteServer(_config(host: host));
     });
 
@@ -164,17 +164,17 @@ void main() {
       expect(await cached.length(), size);
       await workspace.savePreferences((await workspace.preferences()).copyWith(downloadedOnly: true));
       await workspace.close();
-      await open(policy);
+      await open();
       expect(await workspace.resolveRemoteCover(_instance, cover), cached.path);
       final other = MangaRemoteCoverRef(uri: Uri.https(host, '/other'));
       expect(await workspace.resolveRemoteCover(_instance, other), isNull);
       await workspace.saveRemoteServer(_config(host: host, secret: 'new-example-token'));
       expect(await workspace.resolveRemoteCover(_instance, cover), isNull);
       await workspace.savePreferences((await workspace.preferences()).copyWith(downloadedOnly: false));
-      policy.mode = NetworkMode.local;
+      policy.denied = NetworkService.mangaAuto;
       expect(await workspace.resolveRemoteCover(_instance, cover), isNull);
       expect(requests, hasLength(1));
-      policy.mode = NetworkMode.online;
+      policy.denied = null;
       expect(await workspace.resolveRemoteCover(_instance, cover), isNot(cached.path));
       expect(requests.last.headers['authorization'], 'Bearer new-example-token');
       expect(await workspace.clearOrphanCovers(), size * 2);
@@ -227,7 +227,6 @@ void main() {
   });
 
   group('到期书架更新', () {
-    late _Policy policy;
     late bool wifi;
     late bool foreground;
     late Set<String> booksWithNewChapters;
@@ -264,7 +263,6 @@ void main() {
 
     Future<void> prepare(int books) async {
       await workspace.close();
-      policy = _Policy()..mode = NetworkMode.online;
       wifi = true;
       foreground = true;
       onImage = null;
@@ -355,7 +353,7 @@ void main() {
       expect(imageRequests, 0);
     });
 
-    test('切到仅本机时中止自动下载，不影响本地备份，迟到响应不能发布', () async {
+    test('撤销漫画自动联网时中止自动下载，不影响本地备份，迟到响应不能发布', () async {
       await prepare(1);
       await workspace.saveMaintenancePreferences(
         const MangaMaintenancePreferences(autoUpdate: true, autoDownloadNewChapters: true, autoBackup: true),
@@ -369,7 +367,7 @@ void main() {
       booksWithNewChapters.add('b1');
       final pending = workspace.runMaintenanceNow(deadline: DateTime.now().add(const Duration(minutes: 2)));
       await started.future.timeout(const Duration(seconds: 5));
-      policy.mode = NetworkMode.local;
+      policy.denied = NetworkService.mangaAuto;
       final result = await pending.timeout(const Duration(seconds: 3));
       expect(result.lastBackupAt, isNotNull);
       expect((await workspace.downloads()).single.status, MangaDownloadStatus.paused);
@@ -377,7 +375,7 @@ void main() {
       expect(await workspace.offlineChapterIds((await workspace.library()).single.id), isEmpty);
     });
 
-    test('中途索回打断网络，迟到章节不入库，后续仅本机禁止自动维护联网', () async {
+    test('中途索回打断网络，迟到章节不入库，后续禁用自动联网不再触发维护请求', () async {
       await prepare(2);
       final started = Completer<void>();
       final late = Completer<void>();
@@ -391,7 +389,7 @@ void main() {
       workspace.cancelMaintenance();
       expect((await pending.timeout(const Duration(seconds: 2))).lastUpdateAt, isNull);
       late.complete();
-      policy.mode = NetworkMode.local;
+      policy.denied = NetworkService.mangaAuto;
       await workspace.runMaintenanceNow();
       expect(updated, ['b1']);
       expect(await workspace.downloads(), isEmpty);
@@ -447,8 +445,9 @@ void main() {
     expect(requests.last.url.path, '/book');
   });
 
-  test('自动刷新和预取受仅本机约束，手动刷新成功，删除后解绑且无法复用旧编号', () async {
+  test('禁用漫画自动联网阻止自动刷新和预取，手动刷新成功，删除后解绑且无法复用旧编号', () async {
     final book = await seed();
+    policy.denied = NetworkService.mangaAuto;
     final blocked = throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.restricted));
     final count = requests.length;
     await expectLater(workspace.browseRemote(_instance, query: '书' * 513), throwsA(isA<MangaRemoteException>()));

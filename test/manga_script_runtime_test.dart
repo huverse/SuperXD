@@ -154,8 +154,10 @@ Future<(MangaWorkspacePort, String)> _install({
 }
 
 class _Local implements NetworkPolicy {
+  _Local({this.denied});
+  final NetworkService? denied;
   @override
-  bool allows(NetworkService service) => networkModeAllows(NetworkMode.local, service);
+  bool allows(NetworkService service) => service != denied && networkModeAllows(NetworkMode.local, service);
 }
 
 Matcher _error(MangaErrorCode code) => throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', code));
@@ -824,7 +826,7 @@ defineMangaSource({
     });
     final requests = <http.Request>[];
     final exec = MangaScriptExecutor(
-      network: _Local(),
+      network: _Local(denied: NetworkService.mangaAuto),
       client: MockClient((request) async {
         requests.add(request);
         if (request.url.path == '/pics/p') return http.Response.bytes([255, 216, 255], 200);

@@ -23,8 +23,9 @@ import 'package:superxd/local/manga_tachibk_codec.dart';
 
 class _Network implements NetworkPolicy {
   NetworkMode mode = NetworkMode.online;
+  NetworkService? denied;
   @override
-  bool allows(NetworkService service) => networkModeAllows(mode, service);
+  bool allows(NetworkService service) => service != denied && networkModeAllows(mode, service);
 }
 
 http.Response _json(Object value) => http.Response.bytes(utf8.encode(jsonEncode(value)), 200);
@@ -359,10 +360,12 @@ void main() {
         ),
       );
       requests.clear();
-      policy.mode = NetworkMode.local;
+      policy.denied = NetworkService.mangaTracker;
       await workspace.flushTrackerIntents();
       expect(requests, isEmpty);
-      policy.mode = NetworkMode.online;
+      policy
+        ..denied = null
+        ..mode = NetworkMode.local;
       handle = (req) => direct(req, progress: 9);
       expect(await workspace.flushTrackerIntents(), 1);
       expect((await workspace.trackerEntries(id)).single.lastChapterRead, 9);
@@ -442,7 +445,7 @@ void main() {
       final chapter = (await workspace.chapters(id)).single;
       await workspace.setChapter(chapter.id, read: true);
       requests.clear();
-      policy.mode = NetworkMode.local;
+      policy.denied = NetworkService.mangaAuto;
       await expectLater(
         workspace.syncEnhancedRemoteProgress(id, automatic: true),
         throwsA(isA<MangaRemoteException>()),

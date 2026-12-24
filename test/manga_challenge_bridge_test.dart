@@ -23,10 +23,10 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 final class _Policy implements NetworkPolicy {
-  NetworkMode mode = NetworkMode.online;
+  NetworkService? denied;
 
   @override
-  bool allows(NetworkService service) => networkModeAllows(mode, service);
+  bool allows(NetworkService service) => service != denied && networkModeAllows(NetworkMode.local, service);
 }
 
 final class _Display implements DisplayOrientationPort {
@@ -82,8 +82,8 @@ void main() {
   final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   tearDown(() => messenger.setMockMethodCallHandler(_channel, null));
 
-  test('仅本机、非 HTTPS、跨域及带授权参数的地址均不能打开，完成后只提取白名单会话', () async {
-    final policy = _Policy()..mode = NetworkMode.local;
+  test('策略拒绝、非 HTTPS、跨域及带授权参数的地址均不能打开，完成后只提取白名单会话', () async {
+    final policy = _Policy()..denied = NetworkService.mangaAuto;
     final bridge = DeviceMangaChallengeBridge(network: policy);
     final calls = <MethodCall>[];
     final result = Completer<Object?>();
@@ -92,7 +92,7 @@ void main() {
       return result.future;
     });
     expect((await _failure(bridge.open(request()))).code, MangaErrorCode.restricted);
-    policy.mode = NetworkMode.online;
+    policy.denied = null;
     for (final url in [
       'http://$_host/', 'https://evil.example.org/', 'https://$_host.evil.example.org/',
       'file:///tmp/example', 'intent://$_host/feed', 'javascript:void(0)',
@@ -103,7 +103,7 @@ void main() {
     expect(calls, isEmpty);
     final first = bridge.open(request());
     expect((await _failure(bridge.open(request()))).code, MangaErrorCode.restricted);
-    policy.mode = NetworkMode.local;
+    policy.denied = NetworkService.mangaAuto;
     result.complete({
       'completed': true,
       'cookies': {_host: 'cf_clearance=sample; sid=1', 'evil.example.org': 'leak=1'},
@@ -114,7 +114,7 @@ void main() {
     expect(cancelled.session, isNull);
     expect(calls.single.method, 'open');
     expect(calls.single.arguments, {'targetUrl': _url, 'allowedHosts': [_host]});
-    policy.mode = NetworkMode.online;
+    policy.denied = null;
     final outcome = await bridge.open(request());
     expect(outcome.completed, isTrue);
     expect(outcome.session!.cookiesByHost, {_host: 'cf_clearance=sample; sid=1'});
@@ -217,7 +217,7 @@ void main() {
     for (final purpose in [MangaPurpose.download, MangaPurpose.prefetch, MangaPurpose.maintenance]) {
       expect((await _failure(transport.page(_config, uri, purpose: purpose))).challenge, isNull);
     }
-    policy.mode = NetworkMode.local;
+    policy.denied = NetworkService.mangaAuto;
     expect((await _failure(transport.send(_config, uri))).challenge, isNull);
   });
 
