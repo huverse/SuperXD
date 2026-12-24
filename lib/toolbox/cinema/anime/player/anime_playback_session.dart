@@ -255,7 +255,7 @@ final class AnimePlaybackSession {
     if (state.duration > Duration.zero) duration = state.duration;
     position = start > Duration.zero && state.position == Duration.zero ? start : state.position;
     if (duration > Duration.zero && position > duration) position = duration;
-    clock.update(position: position, playing: state.playing, playbackRate: rate, sourceChanged: true);
+    clock.update(position: position, playing: state.playing, playbackRate: state.rate, sourceChanged: true);
   }
 
   void activate(void Function() onSubtitleError) {
@@ -332,7 +332,7 @@ final class AnimePlaybackSession {
 
   Future<void> setRate(double value) => command(() async {
     await engine.setRate(value);
-    if (!_disposed) clock.update(playbackRate: value);
+    if (!_disposed) clock.update(playbackRate: engine.state.rate);
   });
 
   void recordRoute(bool success) {

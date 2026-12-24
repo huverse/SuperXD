@@ -45,19 +45,38 @@ export const openAnimeOffline = (path: string, filesDir: string): fileIo.File =>
   }
 };
 
-// 旧版 AVPlayer 与投屏控制器只接受离散档位。
-export const animePlaybackSpeed = (rate: number): media.PlaybackSpeed => {
-  if (rate < 0.1875) return media.PlaybackSpeed.SPEED_FORWARD_0_125_X;
-  if (rate < 0.375) return media.PlaybackSpeed.SPEED_FORWARD_0_25_X;
-  if (rate < 0.625) return media.PlaybackSpeed.SPEED_FORWARD_0_50_X;
-  if (rate < 0.875) return media.PlaybackSpeed.SPEED_FORWARD_0_75_X;
-  if (rate < 1.125) return media.PlaybackSpeed.SPEED_FORWARD_1_00_X;
-  if (rate < 1.375) return media.PlaybackSpeed.SPEED_FORWARD_1_25_X;
-  if (rate < 1.625) return media.PlaybackSpeed.SPEED_FORWARD_1_50_X;
-  if (rate < 1.875) return media.PlaybackSpeed.SPEED_FORWARD_1_75_X;
-  if (rate < 2.5) return media.PlaybackSpeed.SPEED_FORWARD_2_00_X;
-  return media.PlaybackSpeed.SPEED_FORWARD_3_00_X;
+interface SpeedLevel {
+  rate: number;
+  speed: media.PlaybackSpeed;
+}
+
+// 旧版 AVPlayer 与投屏控制器共用离散档位。枚举值不按倍速大小排列。
+const SPEED_LEVELS: SpeedLevel[] = [
+  { rate: 0.125, speed: media.PlaybackSpeed.SPEED_FORWARD_0_125_X },
+  { rate: 0.25, speed: media.PlaybackSpeed.SPEED_FORWARD_0_25_X },
+  { rate: 0.5, speed: media.PlaybackSpeed.SPEED_FORWARD_0_50_X },
+  { rate: 0.75, speed: media.PlaybackSpeed.SPEED_FORWARD_0_75_X },
+  { rate: 1, speed: media.PlaybackSpeed.SPEED_FORWARD_1_00_X },
+  { rate: 1.25, speed: media.PlaybackSpeed.SPEED_FORWARD_1_25_X },
+  { rate: 1.5, speed: media.PlaybackSpeed.SPEED_FORWARD_1_50_X },
+  { rate: 1.75, speed: media.PlaybackSpeed.SPEED_FORWARD_1_75_X },
+  { rate: 2, speed: media.PlaybackSpeed.SPEED_FORWARD_2_00_X },
+  { rate: 3, speed: media.PlaybackSpeed.SPEED_FORWARD_3_00_X },
+];
+
+const nearestSpeedLevel = (rate: number): SpeedLevel => {
+  for (let index = 1; index < SPEED_LEVELS.length; index++) {
+    const previous = SPEED_LEVELS[index - 1];
+    if (rate < (previous.rate + SPEED_LEVELS[index].rate) / 2) return previous;
+  }
+  return SPEED_LEVELS[SPEED_LEVELS.length - 1];
 };
+
+export const animePlaybackSpeed = (rate: number): media.PlaybackSpeed => nearestSpeedLevel(rate).speed;
+
+interface RateReply {
+  appliedRate: number;
+}
 
 const TAG = 'SuperXdAnimeMedia';
 const METHOD_CHANNEL = 'superxd/anime_ohos_media';
@@ -347,9 +366,14 @@ class AnimeMediaSession {
   }
 
   private setRate(player: media.AVPlayer, rate: number): void {
-    if (deviceInfo.sdkApiVersion >= 20) player.setPlaybackRate(rate);
-    else player.setSpeed(animePlaybackSpeed(rate));
-    this.rate = rate;
+    if (deviceInfo.sdkApiVersion >= 20) {
+      player.setPlaybackRate(rate);
+      this.rate = rate;
+    } else {
+      const level = nearestSpeedLevel(rate);
+      player.setSpeed(level.speed);
+      this.rate = level.rate;
+    }
   }
 
   private async restorePlayback(): Promise<void> {
@@ -451,7 +475,7 @@ class AnimeMediaSession {
     }
   }
 
-  async command(call: MethodCall): Promise<void> {
+  async command(call: MethodCall): Promise<RateReply | null> {
     // 退后台的暂停可能在等待错误码或重建期间到达，先撤销旧路的续播意图。
     if (call.method === 'pause' && (this.recovering || this.player?.state === 'error')) this.playing = false;
     await this.recovery;
@@ -469,7 +493,7 @@ class AnimeMediaSession {
         break;
       case 'setRate':
         this.setRate(player, numberArgument(call, 'rate', 0.125, 4, false));
-        break;
+        return { appliedRate: this.rate };
       case 'setVolume':
         const volume = numberArgument(call, 'volume', 0, 1, false);
         player.setVolume(volume);
@@ -487,6 +511,7 @@ class AnimeMediaSession {
       default:
         throw new Error('method');
     }
+    return null;
   }
 }
 
@@ -544,13 +569,12 @@ export class SuperXdAnimeMediaPlugin implements FlutterPlugin, MethodCallHandler
     const current = this.sessions.get(id);
     if (call.method === 'dispose') {
       this.sessions.delete(id);
-      await current?.dispose();
+      if (current) await current.dispose();
       return null;
     }
     if (call.method !== 'create') {
       if (!current) throw new Error('inactive');
-      await current.command(call);
-      return null;
+      return current.command(call);
     }
     const registry = this.registry;
     const url = call.argument('url') as string;

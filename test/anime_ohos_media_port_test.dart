@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/device/anime_ohos_media.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_ohos_media_engine.dart';
 
 const _channel = MethodChannel('superxd/anime_ohos_media');
 const _events = EventChannel('superxd/anime_ohos_media/events');
@@ -97,6 +98,58 @@ void main() {
       'setSuperResolution',
       'dispose',
     ]);
+  });
+
+  test('鸿蒙内核只采用原生倍速回执，回执异常保留上次生效值', () async {
+    final engine = AnimeOhosMediaEngine(createPort());
+    addTearDown(engine.dispose);
+    await engine.open(_lease, const {});
+    final currentId = id(calls.first);
+    Object? reply;
+    messenger.setMockMethodCallHandler(_channel, (call) async {
+      expect(id(call), currentId);
+      if (call.method == 'dispose') return null;
+      expect(call.method, 'setRate');
+      calls.add(call);
+      return reply;
+    });
+    for (final (requested, applied) in [(2.5, 3), (1.05, 1), (0.95, 0.95)]) {
+      reply = {'appliedRate': applied};
+      await engine.setRate(requested);
+      expect(
+        (calls.last.arguments as Map<Object?, Object?>)['rate'],
+        requested,
+      );
+      expect(engine.state.rate, applied);
+    }
+    for (final invalid in [null, '1', 0, double.nan, double.infinity, 4.01]) {
+      reply = invalid == null ? null : {'appliedRate': invalid};
+      await expectLater(engine.setRate(1.5), throwsFormatException);
+      expect(engine.state.rate, 0.95);
+    }
+    final delayed = Completer<Object?>();
+    reply = delayed.future;
+    final pending = engine.setRate(2);
+    final stopped = engine.stream.error.first;
+    sink.success({'id': currentId, 'error': true, 'playing': false});
+    await stopped;
+    delayed.complete({'appliedRate': 2});
+    await pending;
+    expect(engine.state.rate, 0.95);
+  });
+
+  test('只取得纹理或片长时不把占位比例当作已识别的视频尺寸', () async {
+    final engine = AnimeOhosMediaEngine(createPort());
+    addTearDown(engine.dispose);
+    await engine.open(_lease, const {});
+    expect(engine.state.width, isNull);
+    expect(engine.state.height, isNull);
+    final currentId = id(calls.first);
+    final size = engine.stream.width.firstWhere((width) => width == 640);
+    sink.success({'id': currentId, 'width': 640, 'height': 360});
+    await size;
+    expect(engine.state.width, 640);
+    expect(engine.state.height, 360);
   });
 
   test('打开期间撤销即释放，不等待迟到的创建回执', () async {

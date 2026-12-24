@@ -4,7 +4,7 @@
 
 # 文件职责
 
-- anime_ohos_media.dart 经 SuperXdAnimeMediaPlugin.ets 逐会话管理纹理、播放指令与事件。超分仅限 API 18 起，只有 AVPlayer 终止状态下收到的错误码匹配当次超分拒绝才重建。见 anime_ohos_media_port_test.dart。
+- anime_ohos_media.dart 经 SuperXdAnimeMediaPlugin.ets 逐会话管理纹理、播放指令与事件。API 20 起回传连续倍速，旧版回传离散档位，见 test_anime_media.mjs。超分仅限 API 18 起，只有 AVPlayer 终止状态下收到的错误码匹配当次超分拒绝才重建。见 anime_ohos_media_port_test.dart。
 - anime_cast.dart 校验媒体来源，安卓 AnimeCastBridge.kt 用选择器和单文件只读授权，iOS AnimeCastBridge.swift 仅切系统路由。鸿蒙 SuperXdAnimeCastPlugin.ets 分开记录连接和静音，重选设备保留并核对原离线描述符。见 anime_cast_port_test.dart。
 - anime_widget_publisher.dart 通过 SuperXdWidgetPlugin.ets 发布续播摘要和校园周排期。AnimeCard.ets 三种尺寸只读展示字段，单日和整周上限见 CourseWidgetStore.ets。见 anime_widget_publisher_test.dart。
 - CourseWidgetStore.ets 在读写与逐卡交付时拦截点名已到期的快照。anime_clear_pending 标记未确认撤卡，retryAnimeClear 在原生发布队列内复核，后续有效快照取代待撤状态。
