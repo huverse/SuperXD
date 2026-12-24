@@ -32,6 +32,8 @@ final class MangaDownloadQueue {
 
   static const _capacityError = MangaRemoteException('队列已满，请先清空已结束的任务', code: MangaErrorCode.budgetExceeded);
   static const _noSpace = MangaRemoteException('离线空间不足，请清理或调高配额', code: MangaErrorCode.noSpace);
+  // [人工决策-2026-12-24 17:20:00] 每章至多四路并行取图，按原页序核验、暂存和报告进度。
+  static const _pageWorkers = 4;
   final MangaDatabase _db;
   // 下载表、离线索引和偏好不参与 .tachibk。仍经 gate 与影子替换串行，但不使预检失效。
   final MangaStorageGate _gate;
@@ -62,6 +64,15 @@ final class MangaDownloadQueue {
   Timer? _cleanup;
   Future<void>? _closing;
   int _reserved = 0;
+  int _pagesInFlight = 0;
+  int _heldArchiveBytes = 0;
+  int _committing = 0;
+  Completer<void>? _capacityChanged;
+
+  void _wakeWaiters() {
+    _capacityChanged?.complete();
+    _capacityChanged = null;
+  }
 
   // 同时串行用户指令与多个工作协程的状态写回，防止调序、取消被晚到的页进度覆盖。
   final _serial = Lock();
@@ -160,6 +171,7 @@ final class MangaDownloadQueue {
   Future<void> saveDownloadPreferences(MangaDownloadPreferences preferences) => _serial.synchronized(() async {
     await _gate(() => _db.saveDownloadPreferences(preferences));
     _preferences = preferences;
+    _wakeWaiters();
     if (!preferences.deleteAfterRead) _cleanup?.cancel();
     _notify();
   });
@@ -292,6 +304,7 @@ final class MangaDownloadQueue {
           final job = _active[task.chapterId];
           if (job != null) {
             job.stop(cancel: cancel);
+            _wakeWaiters();
             active.add(job.done.future);
           } else {
             changes.add(_stoppedTask(task, cancel));
@@ -321,7 +334,7 @@ final class MangaDownloadQueue {
   // 调度时先按实例、原始主机选章，避免同主机的多个实例占完所有工作槽。
   // 逐跳限流与在读请求优先级由共享的 MangaRemoteHttp 按实际目标检查。
   Future<void> _schedule() async {
-    final limit = _settings.downloadConcurrency;
+    final limit = _settings.downloadConcurrency.clamp(1, MangaModuleSettings.maxConcurrency);
     if (_closing != null || _active.length >= limit) {
       return;
     }
@@ -476,22 +489,31 @@ final class MangaDownloadQueue {
 
   // 同一 isolate 内同步预扣，任何 await 之前其他章都能看到本次预留。
   // 读图 LRU 有独立上限。私有配额同时覆盖已发布、暂存、写入中的副本和保护余量。
-  void _claim(int bytes) {
-    if (_store.usedBytes + _store.stagingBytes + _reserved + bytes + MangaDownloadPreferences.headroomBytes >
-        _preferences.quotaBytes) {
-      throw _noSpace;
+  bool _hasRoom(int bytes) =>
+      _store.usedBytes + _store.stagingBytes + _reserved + bytes + MangaDownloadPreferences.headroomBytes <=
+      _preferences.quotaBytes;
+
+  // 取清单、取图和发布都可能暂占额度。发布落库后还要清理暂存，不能提前判定其他章空间不足。
+  bool get _canRelease => _reserved > 0 || _committing > 0;
+  Future<void> get _capacity => (_capacityChanged ??= Completer<void>()).future;
+
+  Future<void> _claim(_Run job, int bytes, {bool manifest = false}) async {
+    // 可能持有 OPDS 归档时，下一份清单给解压至少留一页。没有在途任务时仍能在小配额下读普通清单。
+    final required = manifest ? bytes + _singlePage : bytes;
+    while (_canRelease && !_hasRoom(required)) {
+      await _capacity;
+      job.check();
     }
+    if (!_hasRoom(bytes)) throw _noSpace;
     _reserved += bytes;
   }
 
-  Future<T> _reserve<T>(int bytes, Future<T> Function() action) async {
-    _claim(bytes);
-    try {
-      return await action();
-    } finally {
-      _reserved -= bytes;
-    }
+  void _release(int bytes) {
+    _reserved -= bytes;
+    _wakeWaiters();
   }
+
+  static const _singlePage = MangaRemoteHttp.pageLimit + 2048;
 
   // 每章共享重试预算，只重取网络中断或临时不可用的清单和图片。认证、限流、验证及写盘失败均不自动重试。
   Future<T> _fetch<T>(_Run job, MangaRemoteConnector source, Future<T> Function() read, {bool image = false}) async {
@@ -513,7 +535,7 @@ final class MangaDownloadQueue {
       } on MangaRemoteException catch (error, stack) {
         final transient = error.code == MangaErrorCode.timeout ||
             error.code == MangaErrorCode.network && const {null, 408, 500, 502, 503, 504}.contains(error.statusCode);
-        if (!transient || job.stopped || job.retries >= _settings.downloadRetries ||
+        if (!transient || job.signal.isCompleted || job.retries >= _settings.downloadRetries ||
             !source.canRepeatDownload(image: image)) {
           rethrow;
         }
@@ -523,6 +545,81 @@ final class MangaDownloadQueue {
         if (job.retries > _settings.downloadRetries) rethrow;
       }
     }
+  }
+
+  Future<void> _downloadPages(
+    _Run job,
+    MangaRemoteConnector source,
+    MangaImageResolver? resolver,
+    MangaPurpose purpose,
+    List<MangaRemotePageItem> pages,
+    int completed,
+  ) async {
+    final reserve = _singlePage + (resolver == null ? 0 : MangaOfflineStore.maxStagedLayoutBytes);
+    final cancel = job.signal.future;
+    var next = completed;
+    var pending = 0;
+    var tail = Future<void>.value();
+    (Object, StackTrace)? failure;
+    Future<void> worker() async {
+      while (next < pages.length && !job.signal.isCompleted) {
+        // 额外并发给其他活跃章留出单页额度。已返回但等待按序落盘的图片仍计入全局并发。
+        if (pending > 0 && !_hasRoom(reserve * _active.length)) return;
+        // 归档只能在本章全部取完后释放。持有归档的工作协程不可互等其他归档。
+        final held = pages.first.releaseArchive == null ? 0 : _heldArchiveBytes;
+        final canRelease = _reserved > held || _committing > 0;
+        if (_pagesInFlight >= MangaRemoteHttp.globalLimit || canRelease && !_hasRoom(reserve)) {
+          await _capacity;
+          continue;
+        }
+        _pagesInFlight++;
+        pending++;
+        final index = next++;
+        final previous = tail;
+        final staged = Completer<void>();
+        tail = staged.future;
+        try {
+          if (!_hasRoom(reserve)) throw _noSpace;
+          _reserved += reserve;
+          try {
+            final page = resolver == null ? pages[index] : await _fetch(
+              job,
+              source,
+              () => resolver.resolvePage(pages[index], purpose: purpose, cancel: cancel),
+              image: true,
+            );
+            final bytes = await _fetch(
+              job,
+              source,
+              () => resolver == null
+                  ? source.page(page, purpose: purpose, cancel: cancel)
+                  : resolver.resolvedImage(page, purpose: purpose, cancel: cancel),
+              image: true,
+            );
+            await previous;
+            job.check();
+            await _store.stagePage(job.id, index, bytes,
+                descramble: page.descramble, persistLayout: resolver != null, cancel: cancel);
+          } finally {
+            _release(reserve);
+          }
+          await _progress(job, MangaDownloadStatus.downloading, completed: index + 1);
+        } catch (error, stack) {
+          // 保留原始失败，唤醒等待重试的同章请求。全部退出后才能清理暂存或释放 OPDS 归档。
+          failure ??= (error, stack);
+          job.abort();
+        } finally {
+          _pagesInFlight--;
+          _wakeWaiters();
+          pending--;
+          staged.complete();
+        }
+      }
+    }
+
+    await Future.wait([for (var i = 0; i < _pageWorkers && next < pages.length; i++) worker()]);
+    if (failure case (final error, final stack)) Error.throwWithStackTrace(error, stack);
+    job.check();
   }
 
   Future<void> _transfer(_Run job) async {
@@ -537,7 +634,7 @@ final class MangaDownloadQueue {
     job.check();
     // OPDS 可能一次取回整本临时归档，直到释放其租约才归还预留。
     var archiveBytes = MangaRemoteHttp.pageLimit;
-    _claim(archiveBytes);
+    await _claim(job, archiveBytes, manifest: true);
     List<MangaRemotePageItem> pages = const [];
     final MangaPageLayouts? initial;
     final MangaPageLayouts? layouts;
@@ -548,8 +645,10 @@ final class MangaDownloadQueue {
         () => source.pages(chapter.mangaKey, chapter.chapterKey, purpose: purpose, cancel: job.signal.future),
       );
       if (pages.firstOrNull?.releaseArchive == null) {
-        _reserved -= archiveBytes;
+        _release(archiveBytes);
         archiveBytes = 0;
+      } else {
+        _heldArchiveBytes += archiveBytes;
       }
       job.check();
       if (pages.isEmpty || pages.length >= mangaLocalEntries) {
@@ -567,31 +666,7 @@ final class MangaDownloadQueue {
       final count = await _store.resumePages(id, revision, cancel: job.signal.future);
       if (count > pages.length) throw const FormatException('续传页数异常');
       await _progress(job, MangaDownloadStatus.downloading, completed: count, total: pages.length);
-      final reserve = MangaRemoteHttp.pageLimit + 2048 + (resolver == null ? 0 : MangaOfflineStore.maxStagedLayoutBytes);
-      for (var index = count; index < pages.length; index++) {
-        job.check();
-        await _reserve(reserve, () async {
-          final cancel = job.signal.future;
-          final page = resolver == null ? pages[index] : await _fetch(
-            job,
-            source,
-            () => resolver.resolvePage(pages[index], purpose: purpose, cancel: cancel),
-            image: true,
-          );
-          final bytes = await _fetch(
-            job,
-            source,
-            () => resolver == null
-                ? source.page(page, purpose: purpose, cancel: cancel)
-                : resolver.resolvedImage(page, purpose: purpose, cancel: cancel),
-            image: true,
-          );
-          job.check();
-          await _store.stagePage(id, index, bytes,
-              descramble: page.descramble, persistLayout: resolver != null, cancel: cancel);
-        });
-        await _progress(job, MangaDownloadStatus.downloading, completed: index + 1);
-      }
+      await _downloadPages(job, source, resolver, purpose, pages, count);
       // 只恢复已验页的布局，不重新执行 resolveImage，也不保留临时请求头和跳转地址。
       layouts = resolver == null ? initial : MangaPageLayouts.fromPages([
         for (final (index, page) in pages.indexed)
@@ -601,7 +676,8 @@ final class MangaDownloadQueue {
       try {
         await pages.firstOrNull?.releaseArchive?.call();
       } finally {
-        _reserved -= archiveBytes;
+        if (pages.firstOrNull?.releaseArchive != null) _heldArchiveBytes -= archiveBytes;
+        if (archiveBytes > 0) _release(archiveBytes);
       }
     }
     await _progress(job, MangaDownloadStatus.verifying);
@@ -610,9 +686,11 @@ final class MangaDownloadQueue {
     job.check();
     final estimate = _store.stagedBytes(id) + (pages.length + 1) * 1024 + 16384 +
         (layouts == null ? 0 : layouts.bytes.length + 1024);
-    final offline = await _reserve(
-      estimate,
-      () => _store.publish(
+    await _claim(job, estimate);
+    final MangaOfflineChapter offline;
+    try {
+      job.check();
+      offline = await _store.publish(
         chapterId: id,
         mangaId: chapter.mangaId,
         sourceName: chapter.sourceName,
@@ -625,9 +703,17 @@ final class MangaDownloadQueue {
         resolvedLayouts: initial?.digest != layouts?.digest,
         keepStaging: true,
         cancel: job.signal.future,
-      ),
-    );
-    await _commit(job, offline);
+      );
+    } finally {
+      _release(estimate);
+    }
+    _committing++;
+    try {
+      await _commit(job, offline);
+    } finally {
+      _committing--;
+      _wakeWaiters();
+    }
   }
 
   Future<void> _commit(_Run job, MangaOfflineChapter offline) => _serial.synchronized(() async {
@@ -792,15 +878,20 @@ final class _Run {
   final done = Completer<void>();
   int retries = 0;
   bool cancelled = false;
-  bool get stopped => signal.isCompleted;
+  bool stopped = false;
 
   void stop({required bool cancel}) {
+    stopped = true;
     cancelled |= cancel;
-    if (!stopped) signal.complete();
+    abort();
+  }
+
+  void abort() {
+    if (!signal.isCompleted) signal.complete();
   }
 
   void check() {
-    if (stopped) {
+    if (signal.isCompleted) {
       throw const MangaRemoteException('下载已中断', code: MangaErrorCode.cancelled);
     }
   }

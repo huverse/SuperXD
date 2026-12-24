@@ -157,7 +157,8 @@ class _DownloadSettingsState extends _SettingsState<MangaDownloadSettingsPage, _
     return [
       group('下载队列', [
         choice('配额上限', CampusIcons.boxes, p.quotaBytes, mangaQuotaOptions, (v) => _download(p.copyWith(quotaBytes: v))),
-        choice('最大并发数', CampusIcons.hanoi, s.downloadConcurrency, _numbers(1, 4), (v) => save(s.copyWith(downloadConcurrency: v))),
+        choice('最大并发数', CampusIcons.hanoi, s.downloadConcurrency, _numbers(1, MangaModuleSettings.maxConcurrency),
+            (v) => save(s.copyWith(downloadConcurrency: v))),
         choice('失败重试次数', CampusIcons.restore, s.downloadRetries, _numbers(0, 3, ' 次'), (v) => save(s.copyWith(downloadRetries: v))),
         toggle('仅 Wi-Fi 下载', CampusIcons.web, s.downloadWifiOnly, (v) => save(s.copyWith(downloadWifiOnly: v))),
         toggle('保存为 CBZ', CampusIcons.exportLogs, p.saveAsCbz, (v) => _download(p.copyWith(saveAsCbz: v))),
@@ -171,22 +172,22 @@ class _DownloadSettingsState extends _SettingsState<MangaDownloadSettingsPage, _
       group('自动更新与下载', [
         toggle('自动更新书架', CampusIcons.sync, m.autoUpdate, (v) => saveMaintenance(
           (latest) => latest.copyWith(autoUpdate: v, autoDownloadNewChapters: v && latest.autoDownloadNewChapters),
-          consent: v ? '按设定间隔向已授权图源查询书架作品的新章节。' : null,
         )),
         if (m.autoUpdate)
           choice('更新间隔', CampusIcons.schulte, m.updateIntervalHours, {
             for (final hours in MangaMaintenancePreferences.updateIntervals) hours: '$hours 小时',
           }, (v) => saveMaintenance((latest) => latest.copyWith(updateIntervalHours: v))),
-        toggle('新章自动下载', CampusIcons.download, m.autoDownloadNewChapters, (v) => saveMaintenance(
-          (latest) {
-            // 只有确认文案明确包含自动更新时，才允许连带开启。
+        toggle(
+          '新章自动下载',
+          CampusIcons.download,
+          m.autoDownloadNewChapters,
+          (v) => saveMaintenance((latest) {
+            // 已在其他入口关闭自动更新时，不用旧页面状态重新打开。
             final update = latest.autoUpdate || (v && !m.autoUpdate);
             return latest.copyWith(autoUpdate: update, autoDownloadNewChapters: v && update);
-          },
-          consent: !v ? null : m.autoUpdate
-              ? '从已授权图源下载新章，将使用网络流量和离线配额。'
-              : '同时开启自动更新书架，定期向已授权图源查询并下载新章。',
-        )),
+          }),
+          subtitle: m.autoUpdate ? null : '将同时开启自动更新书架',
+        ),
         multi('排除分类', CampusIcons.tags, _categoryLabels(categories), s.autoDownloadExcludedCategories,
             (v) => save(s.copyWith(autoDownloadExcludedCategories: v))),
       ]),
@@ -240,7 +241,7 @@ class _BrowseSettingsState extends _SettingsState<MangaBrowseSettingsPage, _Brow
         ),
       ]),
       group('全局搜索', [
-        choice('全局搜源并发数', CampusIcons.search, s.globalSearchConcurrency, _numbers(1, 4),
+        choice('全局搜源并发数', CampusIcons.search, s.globalSearchConcurrency, _numbers(1, MangaModuleSettings.maxConcurrency),
             (v) => save(s.copyWith(globalSearchConcurrency: v))),
       ]),
     ];
@@ -292,10 +293,7 @@ class _TrackerSettingsState extends _SettingsState<MangaTrackerSettingsPage, Man
   @override
   List<Widget> sections(MangaMaintenancePreferences p) => [
     group('进度同步', [
-      toggle('读完自动同步进度', CampusIcons.sync, p.autoTrack, (v) => saveMaintenance(
-        (latest) => latest.copyWith(autoTrack: v),
-        consent: v ? mangaTrackingConsent : null,
-      )),
+      toggle('读完自动同步进度', CampusIcons.sync, p.autoTrack, (v) => saveMaintenance((latest) => latest.copyWith(autoTrack: v))),
       toggle('仅 Wi-Fi 同步', CampusIcons.web, p.wifiOnly, (v) => saveMaintenance((latest) => latest.copyWith(wifiOnly: v))),
     ]),
     Padding(

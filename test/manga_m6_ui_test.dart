@@ -101,6 +101,7 @@ class _Library extends Fake implements MangaWorkspacePort {
   }
 
   bool restored = false;
+  bool backupMatches = false;
   String? digest;
 
   @override
@@ -200,7 +201,7 @@ class _Library extends Fake implements MangaWorkspacePort {
     return MangaSidecarInspectReport(
       meta: MangaSidecarMeta(
         version: 1,
-        backupSha256: 'b' * 64,
+        backupSha256: (backupMatches ? 'a' : 'b') * 64,
         cipherSuite: 'AES',
         keyDerivation: 'HKDF',
         salt: [],
@@ -208,7 +209,7 @@ class _Library extends Fake implements MangaWorkspacePort {
         authenticationTag: [],
         createdAt: DateTime.utc(2026),
       ),
-      backupSha256Matches: false,
+      backupSha256Matches: backupMatches,
       bookSettingCount: 1,
       anchorCount: 3,
       readingDayCount: 1,
@@ -224,7 +225,11 @@ class _Library extends Fake implements MangaWorkspacePort {
     String? expectedBackupSha256,
     bool allowHashMismatch = false,
   }) async {
-    restored = allowHashMismatch && useSyncKey && passphrase == null && expectedBackupSha256 == digest;
+    restored = true;
+    expect(allowHashMismatch, !backupMatches);
+    expect(useSyncKey, isTrue);
+    expect(passphrase, isNull);
+    expect(expectedBackupSha256, digest);
     final result = await inspectSidecar(sidecarFile, expectedBackupSha256: expectedBackupSha256);
     return failSchedule ? result.withScheduleFailure() : result;
   }
@@ -320,7 +325,7 @@ void main() {
     expect(find.byType(TextField), findsNothing);
     expect(find.textContaining('0123456789abcdef'), findsNothing);
     expect(find.text('推送'), findsNothing);
-    expect(find.text('拉取'), findsNothing);
+    expect(find.text('拉取并合并'), findsNothing);
     await tap(tester, '密钥管理');
     expect(find.textContaining('0123456789abcdef'), findsOneWidget);
     await tap(tester, '服务器配置');
@@ -338,13 +343,11 @@ void main() {
     expect(display.guards, [true, false]);
   });
 
-  testWidgets('单向推送和拉取收进同步操作，拉取先确认，冲突仍由用户处理', (tester) async {
+  testWidgets('单向推送和拉取直接执行，遇到冲突先选择再确认覆盖', (tester) async {
     await open(tester, MangaSyncPage(service: service, runtime: runtime));
     await tester.tap(find.byTooltip('同步操作'));
     await tester.pumpAndSettle();
-    await tap(tester, '拉取');
-    expect(library.resolutions, isEmpty);
-    await tap(tester, '确认合并');
+    await tap(tester, '拉取并合并');
     expect(library.directions.single, (false, true));
     await tap(tester, '取消');
     expect(library.resolutions.last, MangaSyncResolution.cancel);
@@ -352,20 +355,21 @@ void main() {
     await tester.pumpAndSettle();
     await tap(tester, '推送');
     expect(library.directions.last, (true, false));
+    await tap(tester, '用本机覆盖远端');
+    expect(find.text('确认覆盖远端？'), findsOneWidget);
+    expect(library.resolutions.last, isNull);
     await tap(tester, '取消');
     expect(library.resolutions.last, MangaSyncResolution.cancel);
   });
 
-  testWidgets('兼容开关明确提示并发风险，切换服务器后撤销同意', (tester) async {
+  testWidgets('兼容开关直接启用并显示并发风险，切换服务器后关闭', (tester) async {
     await open(tester, MangaSyncPage(service: service, runtime: runtime));
     await tap(tester, '服务器配置');
     await tap(tester, '兼容弱 ETag 网盘');
     expect(find.textContaining('同时写入'), findsOneWidget);
-    await tap(tester, '开启兼容');
     await tap(tester, '保存配置');
     expect(library.saved!.allowWeakEtagCompat, isTrue);
     await tap(tester, '兼容弱 ETag 网盘');
-    await tap(tester, '开启兼容');
     await tester.enterText(find.byType(TextField).first, 'https://other.example.org');
     await tester.enterText(find.byType(TextField).last, 'synthetic-password');
     await tap(tester, '保存配置');
@@ -612,20 +616,39 @@ void main() {
     }
   });
 
-  testWidgets('仅本机模式即时阻止同步，私网、自动同步均需明确同意', (tester) async {
+  testWidgets('私网和自动同步直接修改配置，网络策略仍即时阻止同步', (tester) async {
     await open(tester, MangaSyncPage(service: service, runtime: runtime));
     await tap(tester, '服务器配置');
     await tap(tester, '允许私有网络');
-    expect(find.text('允许访问私有网络？'), findsOneWidget);
-    await tap(tester, '取消');
     await tap(tester, '自动同步');
-    expect(find.text('允许后台自动同步？'), findsOneWidget);
-    await tap(tester, '取消');
+    await tap(tester, '保存配置');
+    expect(library.saved!.allowPrivateNetwork, isTrue);
+    expect(library.saved!.autoSyncEnabled, isTrue);
     network.block();
     await tester.pumpAndSettle();
     expect(find.textContaining('仅本机模式已阻止'), findsOneWidget);
     await tap(tester, '立即同步');
     expect(library.resolutions, isEmpty);
+  });
+
+  testWidgets('WebDAV 局域网 HTTP 仅在开启私网开关后提交，地址变化后重新选择', (tester) async {
+    await open(tester, MangaSyncPage(service: service, runtime: runtime));
+    await tap(tester, '服务器配置');
+    final fields = find.byType(TextField);
+    const address = 'http://nas.local:4567';
+    await tester.enterText(fields.first, address);
+    await tester.enterText(fields.at(2), '');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('明文传输'), findsOneWidget);
+    await tap(tester, '保存配置');
+    expect(library.saved, isNull);
+    await tap(tester, '允许私有网络');
+    await tap(tester, '测试连接');
+    expect(library.tested?.serverUrl, address);
+    expect(library.tested?.allowPrivateNetwork, isTrue);
+    await tester.enterText(fields.first, 'http://10.0.0.5:8080');
+    await tap(tester, '保存配置');
+    expect(library.saved, isNull);
   });
 
   testWidgets('公开分享选区不超过 20 本，预览与实际发送都只用脱敏卡片', (tester) async {
@@ -706,22 +729,37 @@ void main() {
     }
   });
 
-  testWidgets('侧车预检通过隐私保护，摘要不匹配时必须再次确认', (tester) async {
+  Future<void> previewSidecar(WidgetTester tester) async {
     const selector = MethodChannel('plugins.flutter.io/file_selector');
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(selector, (_) async => ['synthetic']);
     addTearDown(() => messenger.setMockMethodCallHandler(selector, null));
     await open(tester, MangaBackupPage(runtime: runtime, service: service));
     await tap(tester, '恢复侧车');
+    expect(find.textContaining('.tachibk 核对摘要'), findsOneWidget);
     expect(display.guards, [true]);
     expect(tester.widget<TextField>(find.byType(TextField)).obscureText, isTrue);
     await tap(tester, '使用同步密钥');
     expect(display.guards, [true, false]);
-    await tap(tester, '选择标准备份');
-    await tap(tester, '选择侧车');
     expect(library.digest, 'a' * 64);
-    expect(find.text('标准备份摘要不匹配'), findsOneWidget);
+    expect(find.textContaining('3 处阅读位置'), findsOneWidget);
     expect(library.restored, isFalse);
+  }
+
+  testWidgets('配套侧车预检汇总位置与覆盖范围，取消后保持原书库', (tester) async {
+    library.backupMatches = true;
+    await previewSidecar(tester);
+    expect(find.text('侧车预检'), findsOneWidget);
+    expect(find.textContaining('覆盖匹配的偏好与位置'), findsOneWidget);
+    final revision = service.restoreRevision;
+    await tap(tester, '取消');
+    expect(library.restored, isFalse);
+    expect(service.restoreRevision, revision);
+  });
+
+  testWidgets('恢复侧车只在预检后确认，摘要不匹配时明确提示', (tester) async {
+    await previewSidecar(tester);
+    expect(find.text('标准备份摘要不匹配'), findsOneWidget);
     library.failSchedule = true;
     final before = service.restoreRevision;
     await tap(tester, '仍然恢复');

@@ -120,13 +120,17 @@ void main() {
     await expectLater(decompressMangaPayload(utf8.encode('{}')), _error(MangaErrorCode.corrupt));
   });
 
-  test('同步目录保留服务前缀，拒绝穿越、查询、控制字符和明文回环', () {
+  test('同步目录保留服务前缀，拒绝穿越、查询、控制字符和公网明文', () {
     const url = 'https://reader.example.org/dav/';
     expect(const MangaWebDavConfig(serverUrl: url).collectionUri.toString(), '${url}superxd-manga/');
     for (final path in ['//', '/x//y/', '/../', '/%2e%2e/', '/%252e/', '/%2f/', '/%00/', '/?token=hidden/', '/#a/']) {
       expect(() => MangaWebDavConfig(serverUrl: url, remotePath: path).validate(), _error(MangaErrorCode.restricted));
     }
-    for (final address in ['http://127.0.0.1/', 'https://user:pass@host.local', 'https://reader.example.org/dav/../']) {
+    for (final host in ['127.0.0.1', '192.168.1.50', '10.0.0.5', 'nas.local']) {
+      final lan = MangaWebDavConfig(serverUrl: 'http://$host:8080/dav/', allowPrivateNetwork: true);
+      expect(lan.collectionUri.toString(), 'http://$host:8080/dav/superxd-manga/');
+    }
+    for (final address in ['http://reader.example.org/', 'https://user:pass@host.local', 'https://reader.example.org/dav/../']) {
       expect(
         () => MangaWebDavConfig(serverUrl: address, allowPrivateNetwork: true).validate(),
         _error(MangaErrorCode.restricted),

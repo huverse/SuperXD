@@ -105,26 +105,8 @@ class _TrackersState extends State<MangaTrackersPage> {
     }
   }
 
+  // [人工决策-2026-12-24 17:20:00] 直达授权页，编辑提交即推送，解绑和断开账号仍需确认。
   Future<String?> _authorize(MangaTrackerProvider provider) async {
-    final host = switch (provider) {
-      MangaTrackerProvider.bangumi => 'bgm.tv 和 api.bgm.tv',
-      MangaTrackerProvider.mangaBaka => '$mangaBakaHost 和 $mangaBakaApiHost',
-      MangaTrackerProvider.aniList => 'anilist.co 和 graphql.anilist.co',
-      MangaTrackerProvider.myAnimeList => 'myanimelist.net 和 api.myanimelist.net',
-      MangaTrackerProvider.shikimori => 'shikimori.one',
-      MangaTrackerProvider.mangaUpdates => 'api.mangaupdates.com',
-      _ => throw StateError('此服务不支持直接授权'),
-    };
-    final agree = await showCampusConfirm(
-      context,
-      title: '连接 ${provider.displayName}？',
-      // 长文案：按服务说明授权、手动联网及写入范围。
-      message:
-          '通过 HTTPS 直连 $host 验证授权，令牌存入本机安全存储。\n'
-          '手动搜索与同步会发送搜索词、书目编号或追踪记录，「仅本机」下也会联网。自动同步需另行开启。',
-      action: '同意并继续',
-    );
-    if (!agree || !mounted) return null;
     final connected = await pushMangaPrivate<bool>(
       context,
       widget.runtime.displayOrientation,
@@ -179,13 +161,6 @@ class _TrackersState extends State<MangaTrackersPage> {
         builder: (_) => _Edit(entry: entry),
       );
       if (!mounted || draft == null) return null;
-      final confirm = await showCampusConfirm(
-        context,
-        title: '推送至 ${entry.provider.displayName}？',
-        message: '将新建或覆盖「${entry.title}」的远端记录，可能回退阅读进度。',
-        action: '确认推送',
-      );
-      if (!mounted || !confirm) return null;
     }
     final result = await widget.service.workspace.syncTrackerEntry(entry.mangaId, entry.provider, draft: draft, push: push);
     if (result.message.isNotEmpty) return result.message;
@@ -453,6 +428,16 @@ class _Authorization extends StatefulWidget {
 enum _Step { start, complete, token }
 
 class _AuthorizationState extends State<_Authorization> {
+  String get _host => switch (widget.provider) {
+    MangaTrackerProvider.bangumi => 'bgm.tv 和 api.bgm.tv',
+    MangaTrackerProvider.mangaBaka => '$mangaBakaHost 和 $mangaBakaApiHost',
+    MangaTrackerProvider.aniList => 'anilist.co 和 graphql.anilist.co',
+    MangaTrackerProvider.myAnimeList => 'myanimelist.net 和 api.myanimelist.net',
+    MangaTrackerProvider.shikimori => 'shikimori.one',
+    MangaTrackerProvider.mangaUpdates => 'api.mangaupdates.com',
+    _ => throw StateError('此服务不支持直接授权'),
+  };
+
   final _id = TextEditingController();
   final _redirect = TextEditingController();
   final _token = TextEditingController();
@@ -573,6 +558,9 @@ class _AuthorizationState extends State<_Authorization> {
                 padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
                 children: [
                   _providerHeading(context, widget.provider),
+                  const SizedBox(height: CampusGap.small),
+                  Text('直连 $_host，令牌仅存本机安全存储。', style: Theme.of(context).textTheme.bodyMedium),
+                  Text('手动搜索与同步会发送搜索词、书目编号或追踪记录。', style: Theme.of(context).textTheme.bodyMedium),
                   const SizedBox(height: CampusGap.medium),
                   CampusSurface(
                     child: Column(
@@ -823,6 +811,8 @@ class _EditState extends State<_Edit> {
               onChanged: (v) => setState(() => _private = v),
             ),
           const SizedBox(height: CampusGap.medium),
+          BalancedText('推送将写入 ${_provider.displayName}，可能覆盖原有进度。', style: Theme.of(context).textTheme.bodyMedium),
+          const SizedBox(height: CampusGap.small),
           FilledButton.icon(onPressed: _submit, icon: const CampusIcon(CampusIcons.send), label: const Text('推送')),
         ],
       ),

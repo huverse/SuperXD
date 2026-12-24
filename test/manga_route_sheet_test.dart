@@ -653,13 +653,13 @@ void main() {
     expect(workspace.failovers, 0);
   });
 
-  testWidgets('仅本机模式可手动浏览，超时后不触发自动测速', (tester) async {
+  testWidgets('仅本机模式主动浏览超时，已开启自动切换时可以测速并换线', (tester) async {
     workspace.settings = workspace.settings.copyWith(autoSwitchFastestRoute: true);
     workspace.failures.add(MangaErrorCode.timeout);
     await open(tester, network: _Local());
-    expect(find.text('重试'), findsOneWidget);
-    expect(workspace.reads, [_primary]);
-    expect(workspace.failovers, 0);
+    expect(find.text('潮汐'), findsOneWidget);
+    expect(workspace.reads, [_primary, _backup]);
+    expect(workspace.failovers, 1);
   });
 
   testWidgets('读取目录时退到后台，回前台再收到超时也不触发自动测速', (tester) async {

@@ -103,18 +103,19 @@ abstract base class MangaPreviewCache {
     }, load: false);
   }
 
-  Future<String?> lookup(String key, {String? expectedDigest}) =>
-      _run(() => _lookup(key, expectedDigest: expectedDigest));
+  Future<String?> lookup(String key, {String? expectedDigest, bool readOnly = false}) =>
+      _run(() => _lookup(key, expectedDigest: expectedDigest, readOnly: readOnly));
 
-  Future<String?> _lookup(String key, {String? expectedDigest}) async {
-    final entry = _lru[key];
+  Future<String?> _lookup(String key, {String? expectedDigest, bool readOnly = false}) async {
+    final entry = readOnly ? _lru.peek(key) : _lru[key];
     if (entry == null) return null;
     if ((expectedDigest == null || _name.firstMatch(p.basename(entry.file.path))?[2] == expectedDigest) &&
         await entry.valid(_fileLimit, recheck: expectedDigest != null)) {
-      await entry.file.setLastModified(DateTime.now().toUtc());
+      if (!readOnly) await entry.file.setLastModified(DateTime.now().toUtc());
       entry.verified = await entry.file.lastModified();
       return entry.file.path;
     }
+    if (readOnly) return null;
     _lru.remove(key);
     await _flushEvictions();
     return null;
@@ -153,14 +154,17 @@ final class MangaCoverCache extends MangaPreviewCache {
   MangaCoverCache(Directory cacheDirectory, {int limit = maxBytes})
     : super(Directory(p.join(cacheDirectory.path, 'manga_cover_cache')), limit.clamp(0, maxBytes), maxCoverBytes);
 
-  static const maxBytes = 32 << 20;
+  // [人工决策-2026-12-24 17:20:00] 加大封面缓存，单张输入和解码预算保持不变。
+  static const maxBytes = 128 << 20;
   static const maxCoverBytes = 8 << 20;
 
+  /// 无痕模式只交付内存缩略图，不写缓存或书库。
+  Future<Uint8List> preview(Uint8List bytes, {Future<void>? cancel}) async => (await _decode(bytes, cancel)).$1;
+
   Future<String> store(String key, Uint8List bytes, {Future<void>? cancel}) async {
-    if (!_key.hasMatch(key) || bytes.length < 12 || bytes.length > maxCoverBytes) throw _invalid;
+    if (!_key.hasMatch(key)) throw _invalid;
     final generation = _generation;
-    final request = mangaLocalRequest(MangaPurpose.browse, cancel: cancel, timeout: const Duration(seconds: 15));
-    final (preview, digest, extension) = await _decode(request, bytes);
+    final (preview, digest, extension) = await _decode(bytes, cancel);
     return storeVerified(key, digest, extension, preview, generation);
   }
 
@@ -210,23 +214,21 @@ final class _Entry {
 }
 
 // 独立作用域让 isolate 只捕获图像字节，避免并发查图时连同缓存锁一起传递。
-Future<(Uint8List, String, String)> _decode(MangaRequest request, Uint8List bytes) =>
-    MangaNativeImageService.run(request, (bridge) => _thumbnail(bridge, bytes));
+Future<(Uint8List, String, String)> _decode(Uint8List bytes, Future<void>? cancel) {
+  if (bytes.length < 12 || bytes.length > MangaCoverCache.maxCoverBytes) throw _invalid;
+  final request = mangaLocalRequest(MangaPurpose.browse, cancel: cancel, timeout: const Duration(seconds: 15));
+  return MangaNativeImageService.run(request, (bridge) => _thumbnail(bridge, bytes));
+}
 
-/// 先按魔数、尾部和解码预算核实输入，再生成不含原图元数据的静态缩略图。
-/// AVIF 和 JXL 也可直接交给三端原有的封面组件。
+/// [人工决策-2026-12-24 17:20:00] 接受尾部填充，由原生探图和有界解码判断能否生成静态缩略图。
 (Uint8List, String, String) _thumbnail(MangaNativeBridge bridge, Uint8List bytes) {
   final info = bridge.probeMemory(bytes);
-  final data = ByteData.sublistView(bytes);
-  final complete = switch (info.format) {
-    MangaNativeFormat.jpeg => data.getUint16(bytes.length - 2) == 0xffd9,
-    MangaNativeFormat.png => data.getUint32(bytes.length - 12) == 0 &&
-        data.getUint32(bytes.length - 8) == 0x49454e44 && data.getUint32(bytes.length - 4) == 0xae426082,
-    MangaNativeFormat.webp => data.getUint32(4, Endian.little) + 8 == bytes.length,
-    MangaNativeFormat.avif || MangaNativeFormat.jxl => true,
-    _ => false,
+  const supported = {
+    MangaNativeFormat.jpeg, MangaNativeFormat.png, MangaNativeFormat.webp, MangaNativeFormat.avif, MangaNativeFormat.jxl,
   };
-  if (!complete || MangaReaderPageProbe(width: info.width, height: info.height).giant) throw _invalid;
+  if (!supported.contains(info.format) || MangaReaderPageProbe(width: info.width, height: info.height).giant) {
+    throw _invalid;
+  }
   var sample = 1;
   while (info.width > 512 * sample || info.height > 512 * sample) {
     sample *= 2;

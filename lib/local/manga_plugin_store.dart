@@ -12,7 +12,8 @@ import 'package:superxd/local/manga_plugin_icon_cache.dart';
 import 'package:superxd/local/manga_plugin_package.dart';
 
 const mangaPluginInstallLimit = 20;
-const mangaRepositoryLimit = 20;
+// [人工决策-2026-12-24 17:20:00] 仓库与已安装扩展独立计数，放宽可信仓库数量。
+const mangaRepositoryLimit = 50;
 const _catalogLimit = 2 << 20;
 const _slots = {'current', 'previous', 'pending'};
 final _validId = RegExp(r'^[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,159}$');

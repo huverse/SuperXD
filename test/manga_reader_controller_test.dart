@@ -695,27 +695,29 @@ void main() {
     expect(workspace.writes, hasLength(1));
   });
 
-  testWidgets('高清页优先整页解码，同级瓦片不重复请求，首屏未完成时并行预取两页', (tester) async {
-    setupReader();
-    workspace.probe = const MangaReaderPageProbe(width: 2674, height: 3840);
-    workspace.blocked = true;
-    await reader.load();
-    await reader.updatePreferences(reader.preferences.copyWith(lowMemory: false));
-    final tiles = planReaderTiles(width: 2674, height: 3840, physicalScale: .5);
-    const base = MangaReaderTileSpec(source: (x: 0, y: 0, width: 2674, height: 3840), sampleSize: 2);
-    reader.requestTiles({3: tiles, 4: tiles});
-    await tester.pump();
-    final decoding = workspace.handles.where((page) => page.requests.isNotEmpty);
-    expect(decoding.map((page) => page.index), containsAll([3, 4]));
-    expect(decoding, hasLength(4));
-    for (final page in decoding) {
-      expect(page.requests, [base]);
-    }
-    final auto = workspace.requested.where((item) => item.$2 == MangaPurpose.prefetch).map((item) => item.$1);
-    expect(decoding.where((page) => auto.contains(page.index)), hasLength(2));
-    await reader.close();
-    expect(decoding.every((page) => page.canceled && page.closed), isTrue);
-  });
+  // 预留三份像素时，第二组的第六张底图会超过标准内存预算。
+  for (final (width, height, prefetch) in const [(2400, 3600, 4), (2674, 3840, 3)]) {
+    testWidgets('优先解码两张可见底图，$width×$height 可并行预取 $prefetch 页，同级瓦片不重复请求', (tester) async {
+      setupReader();
+      workspace.probe = MangaReaderPageProbe(width: width, height: height);
+      workspace.blocked = true;
+      await reader.load();
+      await reader.updatePreferences(reader.preferences.copyWith(lowMemory: false));
+      final tiles = planReaderTiles(width: width, height: height, physicalScale: .5);
+      final base = MangaReaderTileSpec(source: (x: 0, y: 0, width: width, height: height), sampleSize: 2);
+      reader.requestTiles({3: tiles, 4: tiles});
+      await tester.pump();
+      final decoding = workspace.handles.where((page) => page.requests.isNotEmpty);
+      expect(decoding.map((page) => page.index), containsAll([3, 4]));
+      expect(decoding, hasLength(2 + prefetch));
+      for (final page in decoding) {
+        expect(page.requests, [base]);
+      }
+      expect(decoding.where((page) => page.openRequest.purpose == MangaPurpose.prefetch), hasLength(prefetch));
+      await reader.close();
+      expect(decoding.every((page) => page.canceled && page.closed), isTrue);
+    });
+  }
 
   test('初次探图即解整页，放大补细块时保留底图，退出一并释放', () async {
     setupReader();

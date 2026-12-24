@@ -172,21 +172,49 @@ void main() {
       expect(await workspace.resolveRemoteCover(_instance, cover), isNull);
       await workspace.savePreferences((await workspace.preferences()).copyWith(downloadedOnly: false));
       policy.mode = NetworkMode.local;
-      expect(await workspace.resolveRemoteCover(_instance, cover), isNull);
-      expect(requests, hasLength(1));
+      final replacement = await workspace.resolveRemoteCover(_instance, cover);
+      expect(replacement, isNotNull);
+      expect(replacement, isNot(cached.path));
+      expect(requests, hasLength(2));
       policy.mode = NetworkMode.online;
-      expect(await workspace.resolveRemoteCover(_instance, cover), isNot(cached.path));
+      expect(await workspace.resolveRemoteCover(_instance, cover), replacement);
+      expect(requests, hasLength(2));
       expect(requests.last.headers['authorization'], 'Bearer new-example-token');
       expect(await workspace.clearOrphanCovers(), size * 2);
       expect((await workspace.storageBreakdown()).coverCacheBytes, 0);
       expect(await cached.exists(), isFalse);
     });
 
-    test('隐身不自动取图，清缓存时中止正在下载的封面并拒绝迟到的响应', () async {
-      await workspace.saveReaderPreferences((await workspace.readerPreferences()).copyWith(incognito: true));
-      expect(await workspace.resolveRemoteCover(_instance, cover), isNull);
-      expect(requests, isEmpty);
-      await workspace.saveReaderPreferences((await workspace.readerPreferences()).copyWith(incognito: false));
+    test('无痕共用内存缩略图，不落盘，命中已有缓存不修改时间或写入书库', () async {
+      final prefs = await workspace.readerPreferences();
+      await workspace.saveReaderPreferences(prefs.copyWith(incognito: true));
+      final previews = <Uint8List>[];
+      await Future.wait([
+        for (var i = 0; i < 2; i++)
+          workspace.resolveRemoteCover(_instance, cover, onPreview: previews.add),
+      ]);
+      expect(previews, hasLength(2));
+      expect(previews.first, same(previews.last));
+      expect(image.decodeImage(previews.first), isNotNull);
+      expect(requests, hasLength(1));
+      expect((await workspace.storageBreakdown()).coverCacheBytes, 0);
+      expect(await transient(), isEmpty);
+      await workspace.saveReaderPreferences(prefs);
+      final cached = File((await workspace.resolveRemoteCover(_instance, cover))!);
+      final before = DateTime.utc(2000);
+      await cached.setLastModified(before);
+      await workspace.saveReaderPreferences(prefs.copyWith(incognito: true));
+      expect(await workspace.resolveRemoteCover(_instance, cover), cached.path);
+      expect((await cached.lastModified()).toUtc(), before);
+      expect(requests, hasLength(2));
+      final book = (await workspace.browseSource(_instance)).items.single;
+      final id = await workspace.syncSourceManga(
+        _instance, MangaRemoteMangaItem(id: book.id, title: book.title, cover: cover), favorite: false,
+      );
+      expect((await workspace.manga(id))!.coverPath, isNull);
+    });
+
+    test('清缓存时中止正在下载的封面并拒绝迟到的响应', () async {
       final start = Completer<void>(), release = Completer<void>();
       beforeResponse = () {
         start.complete();
@@ -447,16 +475,20 @@ void main() {
     expect(requests.last.url.path, '/book');
   });
 
-  test('自动刷新和预取受仅本机约束，手动刷新成功，删除后解绑且无法复用旧编号', () async {
+  test('仅本机限制自动刷新，手动阅读可预取，删除后解绑且无法复用旧编号', () async {
     final book = await seed();
     final blocked = throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.restricted));
     final count = requests.length;
     await expectLater(workspace.browseRemote(_instance, query: '书' * 513), throwsA(isA<MangaRemoteException>()));
     await expectLater(workspace.refreshRemoteManga(book.manga, automatic: true), blocked);
-    await expectLater(workspace.openReaderPage(book.chapter, 0, mangaLocalRequest(MangaPurpose.prefetch)), blocked);
     expect(requests, hasLength(count));
+    final page = await workspace.openReaderPage(book.chapter, 0, mangaLocalRequest(MangaPurpose.prefetch));
+    expect(page.probe.width, greaterThan(0));
+    await page.close();
+    final afterRead = requests.length;
+    expect(afterRead, greaterThan(count));
     await workspace.refreshRemoteManga(book.manga);
-    expect(requests.length, greaterThan(count));
+    expect(requests.length, greaterThan(afterRead));
     await workspace.removeRemoteServer(_instance);
     expect(await vault.list(), isEmpty);
     expect(await workspace.remoteServers(), isEmpty);
@@ -602,6 +634,19 @@ void cacheTests() {
       }
     });
 
+    test('无痕只读不改变封面淘汰顺序', () async {
+      final bytes = await fixture('page.png');
+      final first = File(await cache.store(key, bytes));
+      final size = await first.length();
+      await first.setLastModified(DateTime.utc(2000));
+      final second = File(await cache.store('b' * 64, bytes));
+      cache = MangaCoverCache(root, limit: 2 * size);
+      expect(await cache.lookup(key, readOnly: true), first.path);
+      await cache.store('c' * 64, bytes);
+      expect(await first.exists(), isFalse);
+      expect(await second.exists(), isTrue);
+    });
+
     test('重开后恢复磁盘 LRU，命中续期，驱逐最久未使用的文件，拒绝复用损坏文件', () async {
       final bytes = await fixture('page.png');
       final file = File(await cache.store(key, bytes));
@@ -640,6 +685,17 @@ void cacheTests() {
       expect(await keep.readAsString(), 'sample');
     });
 
+    test('JPEG、PNG、WebP 允许尾部填充，原生解码后的缩略图相同', () async {
+      expect(MangaCoverCache.maxBytes, 128 << 20);
+      for (final name in ['page.jpg', 'page.png', 'page.webp']) {
+        final bytes = await fixture(name);
+        final padded = Uint8List.fromList([...bytes, 0, 0, 13, 10]);
+        final stored = await cache.store(key, padded);
+        expect(await File(stored).readAsBytes(), await cache.preview(bytes), reason: name);
+        await cache.clear();
+      }
+    });
+
     test('拒绝越界、巨图、伪图、不支持格式与截断图片，缓存不留临时文件', () async {
       final png = await fixture('page.png');
       for (final bytes in [
@@ -648,7 +704,7 @@ void cacheTests() {
         utf8.encode('<html>error</html>'),
         utf8.encode('<svg width="200" />'),
         await fixture('page.jp2'),
-        Uint8List.sublistView(png, 0, png.length - 1),
+        Uint8List.sublistView(png, 0, 24),
       ]) {
         await expectLater(cache.store(key, bytes), throwsA(isA<Exception>()));
       }

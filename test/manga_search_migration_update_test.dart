@@ -68,7 +68,7 @@ void main() {
       return http.Response('', 429, headers: {'retry-after': HttpDate.format(retryAt)});
     }
     if (url.host == 'check.example.org') return http.Response('', 403, headers: {'cf-mitigated': 'challenge'});
-    if (url.host == 'books.example.org') {
+    if (url.host == 'books.example.org' || url.host == 'books-alt.example.org') {
       if (url.path == '/api/v1/series') {
         return _json({
           'content': [
@@ -254,6 +254,33 @@ void main() {
     expect(hits.map((hit) => hit.source.instanceId), ids.toList());
     expect(hits.every((hit) => hit.error == null), isTrue);
     expect(peak, 1);
+  });
+
+  test('聚合搜索最多并发八个图源，跨两台主机派发且保留顺序', () async {
+    final ids = {for (var i = 0; i < 9; i++) 'book$i'};
+    for (final (i, id) in ids.indexed) {
+      await komga(id, host: i.isEven ? 'books.example.org' : 'books-alt.example.org');
+    }
+    await workspace.saveModuleSettings(const MangaModuleSettings(globalSearchConcurrency: 8));
+    final ready = Completer<void>(), release = Completer<void>();
+    var active = 0, peak = 0;
+    onRequest = (_) async {
+      active++;
+      if (active > peak) peak = active;
+      if (active == 8 && !ready.isCompleted) ready.complete();
+      await release.future;
+      active--;
+    };
+    final pending = workspace.aggregateSearch('星图', instanceIds: ids);
+    try {
+      await ready.future.timeout(const Duration(seconds: 5));
+    } finally {
+      release.complete();
+    }
+    final hits = await pending;
+    expect(peak, 8);
+    expect(hits.map((hit) => hit.source.instanceId), ids.toList());
+    expect(hits.every((hit) => hit.error == null), isTrue);
   });
 
   test('未读过的书跳过更新，开始后按开关刷新书名、标签和检索索引', () async {

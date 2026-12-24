@@ -274,6 +274,9 @@ final class MangaByteLruCache<K, V extends Object> {
 
   V? operator [](K key) => _touch(key)?.value;
 
+  /// 无痕读取不改变后续的淘汰顺序。
+  V? peek(K key) => _items[key]?.value;
+
   /// 缩容保留已预留或在用的条目。若仅固定项就超额，最后一个租约归还时继续回收。
   void resize(int maxBytes) {
     _maxBytes = RangeError.checkNotNegative(maxBytes, 'maxBytes');

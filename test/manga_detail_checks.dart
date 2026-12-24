@@ -3067,14 +3067,12 @@ void main() {
     });
   });
 
-  testWidgets('详情刷新章节遇验证，用户同意并保存会话后仅重读一次', (tester) async {
+  testWidgets('详情刷新章节直接打开验证，保存会话后仅重读一次', (tester) async {
     await open(tester, connected: true);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.tap(find.byTooltip('刷新章节'));
     await tester.pumpAndSettle();
-    expect(find.text('图源需要验证'), findsOneWidget);
-    expect(workspace.verification, ['刷新']);
-    await tap(tester, '进行验证');
+    expect(find.text('图源需要验证'), findsNothing);
     expect(workspace.verification, ['刷新', '验证', '保存', '刷新']);
     expect(workspace.offsets, [0, 0]);
   });

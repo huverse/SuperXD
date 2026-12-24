@@ -244,8 +244,11 @@ final class MangaHttpPlan {
     Map<String, String> headers = const {},
     this.body,
     this.responseEncoding = 'utf-8',
+    bool image = false,
   }) : headers = Map.unmodifiable(headers) {
-    if (!uri.isScheme('https') || uri.host.isEmpty || uri.userInfo.isNotEmpty || uri.hasFragment) {
+    // [人工决策-2026-12-24 17:20:00] 允许图床 GET 使用 HTTP，保留页面锚点供用户在验证窗口打开。
+    final httpImage = image && method == 'GET' && uri.isScheme('http');
+    if (!uri.isScheme('https') && !httpImage || uri.host.isEmpty || uri.userInfo.isNotEmpty) {
       throw const FormatException('漫画脚本请求地址无效');
     }
     if (!const {'utf-8', 'utf-8-lossy', 'latin1', 'base64'}.contains(responseEncoding)) {

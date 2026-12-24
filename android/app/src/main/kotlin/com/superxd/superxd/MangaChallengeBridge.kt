@@ -7,10 +7,10 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
-import android.view.WindowManager
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
@@ -23,6 +23,7 @@ import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import androidx.core.view.WindowCompat
 import androidx.webkit.ProcessGlobalConfig
@@ -38,6 +39,7 @@ import java.net.URI
 private const val REQUEST = 0x584D
 private const val PARTITION = "superxd_manga_challenge"
 private const val TIMEOUT = 180_000L
+private const val CLEAR_TIMEOUT = 3_000L
 private const val MAX_HOSTS = 16
 private const val MAX_COOKIE_PER_HOST = 4096
 private const val MAX_TOTAL_COOKIES = 16384
@@ -49,15 +51,14 @@ private val CONTROL_CHARS = Regex("[\\x00-\\x1f\\x7f]")
 private fun validHost(host: String): Boolean =
     HOST_PATTERN.matches(host) && !host.startsWith('.') && !host.endsWith('.') && !host.contains("..")
 
-// 入口与重定向都检查原始 authority。退出前只读取白名单域名会话并立即清除隔离数据区。
-private fun site(url: String, initial: Boolean = false): Pair<String, Int>? {
+// [人工决策-2026-12-24 17:20:00] 验证保留完整查询和片段，入口、弹窗和跳转均核对白名单 HTTPS 主机。
+private fun site(url: String): Pair<String, Int>? {
     if (url.length !in 1..8192 || '\\' in url) return null
     val value = runCatching { URI(url) }.getOrNull() ?: return null
     val host = value.host?.lowercase() ?: return null
     val port = value.port
     if (value.scheme != "https" || value.rawUserInfo != null || !validHost(host) ||
         (port != -1 && port !in 1..65535) || value.rawAuthority.lowercase() != host + if (port == -1) "" else ":$port") return null
-    if (initial && (value.rawQuery != null || value.rawFragment != null)) return null
     return host to if (port == -1) 443 else port
 }
 
@@ -71,7 +72,7 @@ class MangaChallengeBridge(private val activity: Activity) : MethodChannel.Metho
         val target = args?.get("targetUrl") as? String
         val rawHosts = args?.get("allowedHosts") as? List<*>
         val hosts = rawHosts?.mapNotNull { (it as? String)?.trim()?.lowercase() }?.distinct()
-        val origin = target?.let { site(it, initial = true) }
+        val origin = target?.let(::site)
         if (target == null || origin == null || hosts == null || hosts.size !in 1..MAX_HOSTS ||
             origin.first !in hosts || hosts.any { !validHost(it) }) {
             return result.error("ARGUMENT", "图源地址不可用", null)
@@ -127,20 +128,21 @@ class MangaChallengeActivity : Activity() {
     }
 
     private val timer = Handler(Looper.getMainLooper())
+    private val expiry = Runnable { finish() }
     private var ownsPartition = false
     private var closing = false
     private var browser: WebView? = null
+    private var popup: WebView? = null
     private var cookies: CookieManager? = null
     private var storage: WebStorage? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         val target = intent.getStringExtra("target")
         val rawHosts = intent.getStringArrayListExtra("allowedHosts")
         intent.removeExtra("target")
         intent.removeExtra("allowedHosts")
-        val origin = target?.let { site(it, initial = true) }
+        val origin = target?.let(::site)
         val allowedHosts = rawHosts?.map { it.trim().lowercase() }?.filter(::validHost)?.distinct().orEmpty()
         if (state != null || target == null || origin == null || busy ||
             allowedHosts.size !in 1..MAX_HOSTS || origin.first !in allowedHosts ||
@@ -150,7 +152,8 @@ class MangaChallengeActivity : Activity() {
         }
         ownsPartition = true
         busy = true
-        timer.postDelayed({ finish() }, TIMEOUT)
+        // [人工决策-2026-12-24 17:20:00] 切换验证器、密码管理器或录屏时保留窗口，仍限制会话总时长。
+        timer.postDelayed(expiry, TIMEOUT)
         try {
             // 此进程只供这个窗口使用。旧内核也须提供独立且排除备份的数据目录，否则拒绝打开。
             if (!configured) {
@@ -175,10 +178,10 @@ class MangaChallengeActivity : Activity() {
             }
             storage = profile?.webStorage ?: WebStorage.getInstance()
             cookies = profile?.cookieManager ?: CookieManager.getInstance()
-            cookies?.setAcceptThirdPartyCookies(web, false)
             // 进程异常中断可能留下旧数据。先清理，完成回调返回前一律不发请求。
-            clearPartition {
+            clearPartition { cleared ->
                 if (closing || isDestroyed) return@clearPartition
+                if (!cleared) return@clearPartition unavailable()
                 try {
                     open(web, target, origin, allowedHosts)
                 } catch (_: Exception) {
@@ -191,10 +194,9 @@ class MangaChallengeActivity : Activity() {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun open(web: WebView, target: String, origin: Pair<String, Int>, allowedHosts: List<String>) {
-        val allowedSet = allowedHosts.toSet()
-        fun allowedMain(destination: Pair<String, Int>): Boolean =
-            destination == origin || (destination.first in allowedSet && destination.second == 443)
+    private fun configure(web: WebView, client: WebViewClient, chrome: WebChromeClient) {
+        // [人工决策-2026-12-24 17:20:00] 第三方验证资源和 Cookie 只在本次隔离分区可用。
+        cookies?.setAcceptThirdPartyCookies(web, true)
         web.isSaveEnabled = false
         web.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         web.setOnLongClickListener { true }
@@ -202,7 +204,7 @@ class MangaChallengeActivity : Activity() {
         web.settings.apply {
             allowFileAccess = false
             allowContentAccess = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             cacheMode = WebSettings.LOAD_NO_CACHE
             setGeolocationEnabled(false)
             setSupportMultipleWindows(true)
@@ -210,13 +212,32 @@ class MangaChallengeActivity : Activity() {
             javaScriptEnabled = true
             domStorageEnabled = true
         }
-        web.webChromeClient = object : WebChromeClient() {
-            override fun onConsoleMessage(message: ConsoleMessage): Boolean = true
+        web.webChromeClient = chrome
+        web.webViewClient = client
+    }
+
+    private fun open(web: WebView, target: String, origin: Pair<String, Int>, allowedHosts: List<String>) {
+        val allowedSet = allowedHosts.toSet()
+        fun allowedMain(destination: Pair<String, Int>): Boolean =
+            destination == origin || (destination.first in allowedSet && destination.second == 443)
+        val content = FrameLayout(this).apply { addView(web) }
+        val complete = Button(this).apply { text = "完成验证" }
+        fun closePopup() {
+            val child = popup ?: return
+            popup = null
+            dispose(child)
+            complete.text = "完成验证"
         }
-        web.webViewClient = object : WebViewClient() {
+        val client = object : WebViewClient() {
             private fun allows(request: WebResourceRequest): Boolean {
-                val destination = site(request.url.toString()) ?: return false
-                return !request.isForMainFrame || allowedMain(destination)
+                val url = request.url
+                if (request.isForMainFrame) return site(url.toString())?.let(::allowedMain) == true
+                return when (url.scheme) {
+                    "https", "http" -> !url.host.isNullOrEmpty() && url.userInfo == null
+                    "data", "blob" -> true
+                    "about" -> url.toString() == "about:blank"
+                    else -> false
+                }
             }
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = !allows(request)
@@ -227,23 +248,53 @@ class MangaChallengeActivity : Activity() {
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                val destination = site(url)
-                if (destination == null || !allowedMain(destination)) finish()
+                if (site(url)?.let(::allowedMain) == true) return
+                if (view === popup) closePopup() else if (view === browser) finish()
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                if (browser === view) unavailable()
+                if (view === popup) closePopup() else if (view === browser) unavailable()
                 return true
             }
         }
+        val chrome = object : WebChromeClient() {
+            override fun onConsoleMessage(message: ConsoleMessage): Boolean = true
+
+            // 仅允许用户从主窗口打开一个同分区子窗口，复用导航检查，禁止嵌套和后台自动弹窗。
+            override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
+                if (view !== browser || popup != null || closing || !isUserGesture || !hasWindowFocus()) return false
+                val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+                return try {
+                    val child = WebView(this@MangaChallengeActivity)
+                    popup = child
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                        WebViewCompat.setProfile(child, PARTITION)
+                    }
+                    configure(child, client, this)
+                    content.addView(child)
+                    complete.text = "关闭弹窗"
+                    transport.webView = child
+                    resultMsg.sendToTarget()
+                    true
+                } catch (_: Exception) {
+                    closePopup()
+                    false
+                }
+            }
+
+            override fun onCloseWindow(window: WebView) {
+                if (window === popup) closePopup()
+            }
+        }
+        configure(web, client, chrome)
         val actions = LinearLayout(this)
         actions.addView(Button(this).apply {
             text = "取消"
             setOnClickListener { finish() }
         })
-        actions.addView(Button(this).apply {
-            text = "完成验证"
+        actions.addView(complete.apply {
             setOnClickListener {
+                if (popup != null) return@setOnClickListener closePopup()
                 val destination = site(web.url.orEmpty())
                 if (!closing && destination != null && allowedMain(destination)) {
                     val cookieBundle = Bundle()
@@ -275,7 +326,7 @@ class MangaChallengeActivity : Activity() {
         })
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             addView(actions)
             setOnApplyWindowInsetsListener { view, insets ->
                 val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
@@ -293,72 +344,75 @@ class MangaChallengeActivity : Activity() {
         finish()
     }
 
-    private fun clearPartition(done: () -> Unit) {
-        val store = storage ?: return done()
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)) {
-            WebStorageCompat.deleteBrowsingData(store) { done() }
-        } else {
-            store.deleteAllData()
-            val manager = checkNotNull(cookies)
-            manager.removeAllCookies {
-                manager.flush()
-                done()
+    // 清理超时也归还分区。下次打开须再次清理成功，迟到的旧回调不能解锁新会话。
+    private fun clearPartition(done: (Boolean) -> Unit) {
+        val store = storage ?: return done(true)
+        var answered = false
+        lateinit var timeout: Runnable
+        fun answer(cleared: Boolean) {
+            if (answered) return
+            answered = true
+            timer.removeCallbacks(timeout)
+            done(cleared)
+        }
+        timeout = Runnable { answer(false) }
+        timer.postDelayed(timeout, CLEAR_TIMEOUT)
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)) {
+                WebStorageCompat.deleteBrowsingData(store) { answer(true) }
+            } else {
+                store.deleteAllData()
+                val manager = checkNotNull(cookies)
+                manager.removeAllCookies {
+                    if (!answered) answer(runCatching { manager.flush() }.isSuccess)
+                }
             }
+        } catch (_: Exception) {
+            answer(false)
         }
     }
 
-    override fun onStop() {
-        if (!closing) finish()
-        super.onStop()
+    private fun dispose(web: WebView) {
+        fun clean(action: () -> Unit) {
+            try {
+                action()
+            } catch (_: RuntimeException) {
+                // 渲染进程异常退出后，单步收尾失败也要继续销毁窗口和清理分区。
+            }
+        }
+        clean { (web.parent as? ViewGroup)?.removeView(web) }
+        clean { web.stopLoading() }
+        // 绑定分区前失败时绝不清理默认数据。
+        if (storage != null && web === browser) clean { web.clearCache(true) }
+        clean { web.destroy() }
     }
 
     override fun finish() {
         if (closing) return
         closing = true
-        timer.removeCallbacksAndMessages(null)
+        timer.removeCallbacks(expiry)
         if (!ownsPartition) return super.finish()
-        release {
-            timer.removeCallbacksAndMessages(null)
-            super.finish()
-        }
+        release { if (!isDestroyed) super.finish() }
     }
 
     private fun release(done: () -> Unit) {
         ownsPartition = false
-        val web = browser
+        val child = popup
+        popup = null
+        child?.let(::dispose)
+        browser?.let(::dispose)
         browser = null
-        if (web != null) {
-            (web.parent as? ViewGroup)?.removeView(web)
-            runCatching { web.stopLoading() }
-            // 绑定分区前失败时绝不清理默认数据。
-            if (storage != null) runCatching { web.clearCache(true) }
-            runCatching { web.destroy() }
-        }
-        // 清理失败时拒绝下次复用。窗口销毁不能被 WebView 内核卡住。
-        var answered = false
-        fun answer() {
-            if (answered) return
-            answered = true
+        clearPartition { cleared ->
+            busy = false
+            if (!cleared) setResult(RESULT_FIRST_USER)
             done()
-        }
-        timer.postDelayed({
-            setResult(RESULT_FIRST_USER)
-            answer()
-        }, 3000)
-        try {
-            clearPartition {
-                busy = false
-                answer()
-            }
-        } catch (_: Exception) {
-            setResult(RESULT_FIRST_USER)
-            answer()
         }
     }
 
     override fun onDestroy() {
         closing = true
-        timer.removeCallbacksAndMessages(null)
+        // 即使 Activity 已销毁，也要保留异步清理的兜底定时器。
+        timer.removeCallbacks(expiry)
         if (ownsPartition) release {}
         super.onDestroy()
     }

@@ -813,7 +813,7 @@ void main() {
     expect(menu, findsOneWidget);
   });
 
-  testWidgets('320dp 内置参考源只拆视觉标题，读屏、完整搜索、详情与授权确认仍用原名', (tester) async {
+  testWidgets('320dp 内置参考源只拆视觉标题，读屏、完整搜索、详情仍用原名，启用无二次确认', (tester) async {
     final workspace = _Workspace([_reference, _plain]);
     await _open(tester, workspace, extensions: true, size: const Size(320, 800));
     expect(_reference.manifest.name, _referenceName);
@@ -834,10 +834,8 @@ void main() {
     expect(tester.widget<MangaSheet>(sheet).title, _referenceName);
     expect(find.descendant(of: sheet, matching: find.text(_referenceName)), findsOneWidget);
     await _tap(tester, find.text('启用扩展'));
-    expect(find.text('启用扩展？'), findsOneWidget);
-    expect(find.textContaining('$_referenceName ${_reference.manifest.version}'), findsOneWidget);
-    await _tap(tester, find.text('取消'));
-    expect(workspace.writes, isEmpty);
+    expect(find.text('启用扩展？'), findsNothing);
+    expect(workspace.writes, [_reference.id]);
   });
 
   for (final verb in ['启用', '停用', '更新']) {
@@ -849,12 +847,11 @@ void main() {
       ], upgrades: updating);
       await _open(tester, workspace, extensions: true);
       if (!updating) await _tap(tester, find.byTooltip('批量操作'));
-      await _tap(tester, find.text('全部$verb (2)'));
-      final confirm = find.widgetWithText(FilledButton, verb == '启用' ? '同意启用' : verb);
-      await tester.tap(confirm);
+      await tester.tap(find.text('全部$verb (2)'));
       final label = '$verb中 1/2';
       final line = find.byWidgetPredicate((w) => w is Semantics && w.properties.label == label);
-      await tester.until(() => confirm.evaluate().isEmpty && line.evaluate().isNotEmpty, '等待确认框退场并停在第二项');
+      await tester.until(() => line.evaluate().isNotEmpty, '等待批操作停在第二项');
+      expect(find.byType(CampusGlassDialog), findsNothing);
       expect(tester.getSize(line).height, closeTo(48, .01));
       expect(tester.getSemantics(line), isSemantics(label: label, isLiveRegion: true, isButton: false, hasTapAction: false));
       final text = find.text(label);
@@ -873,19 +870,15 @@ void main() {
     });
   }
 
-  testWidgets('批量启用确认名单保留内置参考源完整原名与版本', (tester) async {
+  testWidgets('批量启用包括内置参考源，每项只提交一次且无需额外确认', (tester) async {
     final other = _plugin('another', '星海', enabled: false);
     final workspace = _Workspace([_reference, other]);
     await _open(tester, workspace, extensions: true, size: const Size(320, 900));
     await _tap(tester, find.byTooltip('批量操作'));
+    workspace.wait.complete();
     await _tap(tester, find.text('全部启用 (2)'));
-    final dialog = find.byType(CampusGlassDialog);
-    expect(find.descendant(of: dialog, matching: find.text('启用 2 个扩展？')), findsOneWidget);
-    for (final (name, plugin) in [(_referenceName, _reference), ('星海', other)]) {
-      expect(find.descendant(of: dialog, matching: find.text('$name ${plugin.manifest.version}')), findsOneWidget);
-    }
-    await _tap(tester, find.text('取消'));
-    expect(workspace.writes, isEmpty);
+    expect(find.byType(CampusGlassDialog), findsNothing);
+    expect(workspace.writes, [_reference.id, other.id]);
   });
 
   for (final migration in [false, true]) {

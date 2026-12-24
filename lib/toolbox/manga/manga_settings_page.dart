@@ -313,13 +313,9 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
 
   Future<void> save(MangaModuleSettings value) => run(() => workspace.saveModuleSettings(value));
 
-  Future<void> saveMaintenance(MangaMaintenanceEdit edit, {String? consent}) => run(() async {
-    if (consent != null) {
-      final ok = await showCampusConfirm(context, title: '允许自动联网？', message: consent, action: '允许');
-      if (!ok || !mounted) return;
-    }
-    await workspace.updateMaintenancePreferences(edit);
-  }, notify: false);
+  // [人工决策-2026-12-24 17:20:00] 直接按用户切换的开关更新维护偏好，不再重复询问联网。
+  Future<void> saveMaintenance(MangaMaintenanceEdit edit) =>
+      run(() => workspace.updateMaintenancePreferences(edit), notify: false);
 
   Future<void> push(Widget page) => Navigator.push(context, CampusPageRoute<void>(builder: (_) => page));
 
@@ -331,8 +327,9 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
     ],
   );
 
-  Widget toggle(String label, IconData icon, bool value, ValueChanged<bool> change) => CampusSwitchTile(
+  Widget toggle(String label, IconData icon, bool value, ValueChanged<bool> change, {String? subtitle}) => CampusSwitchTile(
     title: BalancedText(label),
+    subtitle: subtitle == null ? null : Text(subtitle),
     leading: CampusIcon(icon, color: CampusPalette.of(context).primary),
     value: value,
     onChanged: change,

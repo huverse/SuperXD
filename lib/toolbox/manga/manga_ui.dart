@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show mapEquals;
@@ -28,6 +29,7 @@ import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 
@@ -84,8 +86,29 @@ String mangaRemoteError(Object? error, String fallback) {
   }
   if (error is! MangaRemoteException) return fallback;
   final retryAt = error.retryAt;
-  if (retryAt != null) return mangaRetryMessage(retryAt);
-  return mangaSourceError(error.code, fallback);
+  final message = retryAt != null ? mangaRetryMessage(retryAt) : mangaSourceError(error.code, fallback);
+  return _withHttpStatus(error, message);
+}
+
+// [人工决策-2026-12-24 17:20:00] 展示实际状态码和标准原因。服务端自定义原因和异常原文可能夹带凭据。
+String _withHttpStatus(Object error, String message) {
+  final status = error is MangaRemoteException ? error.statusCode : null;
+  if (status == null || status < 100 || status > 599) return message;
+  const reasons = {
+    200: 'OK', 206: 'Partial Content',
+    301: 'Moved Permanently', 302: 'Found', 303: 'See Other', 304: 'Not Modified',
+    307: 'Temporary Redirect', 308: 'Permanent Redirect',
+    400: 'Bad Request', 401: 'Unauthorized', 402: 'Payment Required', 403: 'Forbidden', 404: 'Not Found',
+    405: 'Method Not Allowed', 406: 'Not Acceptable', 407: 'Proxy Authentication Required', 408: 'Request Timeout',
+    409: 'Conflict', 410: 'Gone', 411: 'Length Required', 412: 'Precondition Failed', 413: 'Content Too Large',
+    414: 'URI Too Long', 415: 'Unsupported Media Type', 416: 'Range Not Satisfiable', 421: 'Misdirected Request',
+    422: 'Unprocessable Content', 423: 'Locked', 429: 'Too Many Requests', 451: 'Unavailable For Legal Reasons',
+    500: 'Internal Server Error', 501: 'Not Implemented', 502: 'Bad Gateway', 503: 'Service Unavailable',
+    504: 'Gateway Timeout', 505: 'HTTP Version Not Supported', 507: 'Insufficient Storage',
+  };
+  final reason = reasons[status];
+  final suffix = reason == null ? '（HTTP $status）' : '（HTTP $status $reason）';
+  return message.endsWith(suffix) ? message : '$message$suffix';
 }
 
 // 追踪服务的授权错误需保留当前步骤的提示，不能套用图源配置文案或回显回调地址。
@@ -129,7 +152,7 @@ void showMangaError(
 }) {
   // 不展示异常原文，避免泄露导入路径、备份数据或凭据。
   campusLog('[Manga] action=operation errorType=${error.runtimeType}\n$stack');
-  if (context.mounted) showCampusToast(context, message);
+  if (context.mounted) showCampusToast(context, _withHttpStatus(error, message));
 }
 
 /// 只供用户正在操作的前台页面调用。完成后保存白名单域名会话并立即清理隔离窗口。
@@ -144,16 +167,18 @@ Future<bool> confirmMangaInteraction(
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
   if (bridge == null || !current()) return false;
   final owner = Object();
+  var protected = false;
   try {
-    await display?.setPrivacyCaptureSuppressed(owner, true);
-    if (!context.mounted || !current()) return false;
-    final agreed = await showCampusConfirm(
-      context,
-      title: '图源需要验证',
-      message: '将在独立无痕窗口访问 ${request.targetUrl.authority}，关闭后立即清理窗口。',
-      action: '进行验证',
-    );
-    if (!agreed || !current()) return false;
+    // [人工决策-2026-12-24 17:20:00] 前台直接打开验证页，由用户在窗口内完成。宿主不支持防截屏也可继续。
+    if (display != null) {
+      try {
+        await display.setPrivacyCaptureSuppressed(owner, true);
+        protected = true;
+      } catch (error, stack) {
+        campusLog('[Manga] action=challengePrivacy errorType=${error.runtimeType}\n$stack');
+      }
+    }
+    if (!current()) return false;
     final outcome = await bridge.open(request);
     if (!outcome.completed) return false;
     if (outcome.session case final session? when saveSession != null) {
@@ -177,7 +202,7 @@ Future<bool> confirmMangaInteraction(
     return false;
   } finally {
     try {
-      await display?.setPrivacyCaptureSuppressed(owner, false);
+      if (protected) await display?.setPrivacyCaptureSuppressed(owner, false);
     } catch (error, stack) {
       campusLog('[Manga] action=releasePrivacy errorType=${error.runtimeType}\n$stack');
     }
@@ -284,7 +309,7 @@ class MangaRemoteCover extends StatefulWidget {
   final MangaRemoteCoverRef? remote;
   final State<StatefulWidget>? cacheScope;
   final bool paused;
-  final Widget Function(String? path)? builder;
+  final Widget Function(String? path, Uint8List? preview)? builder;
 
   @override
   State<MangaRemoteCover> createState() => _MangaRemoteCoverState();
@@ -296,6 +321,7 @@ class _MangaRemoteCoverState extends State<MangaRemoteCover> {
   static final _paths = Expando<LinkedHashMap<String, String>>();
   Completer<void>? _cancel;
   String? _path;
+  Uint8List? _preview;
 
   @override
   void initState() {
@@ -319,6 +345,7 @@ class _MangaRemoteCoverState extends State<MangaRemoteCover> {
     _cancel?.complete();
     _cancel = null;
     _path = widget.localPath;
+    _preview = null;
     final remote = widget.remote;
     final instanceId = widget.instanceId;
     if (_path != null || remote == null || instanceId == null) return;
@@ -329,8 +356,11 @@ class _MangaRemoteCoverState extends State<MangaRemoteCover> {
     if (widget.paused) return;
     final cancel = _cancel = Completer<void>();
     String? path;
+    Uint8List? preview;
     try {
-      path = await workspace.resolveRemoteCover(instanceId, remote, cancel: cancel.future);
+      path = await workspace.resolveRemoteCover(
+        instanceId, remote, cancel: cancel.future, onPreview: (bytes) => preview = bytes,
+      );
     } catch (error, stack) {
       if (!cancel.isCompleted) campusLog('[Manga] action=resolveCover errorType=${error.runtimeType}\n$stack');
     }
@@ -341,7 +371,12 @@ class _MangaRemoteCoverState extends State<MangaRemoteCover> {
       paths[key] = path;
       if (paths.length > _maxPaths) paths.remove(paths.keys.first);
     }
-    if (_path != path) setState(() => _path = path);
+    if (_path != path || preview != null) {
+      setState(() {
+        _path = path;
+        _preview = preview;
+      });
+    }
   }
 
   @override
@@ -351,14 +386,15 @@ class _MangaRemoteCoverState extends State<MangaRemoteCover> {
   }
 
   @override
-  Widget build(BuildContext context) => widget.builder?.call(_path) ?? MangaCover(path: _path);
+  Widget build(BuildContext context) => widget.builder?.call(_path, _preview) ?? MangaCover(path: _path, preview: _preview);
 }
 
 /// 只读工作区生成的本机封面。备份里的远端缩略图不会触发联网。
 class MangaCover extends StatefulWidget {
-  const MangaCover({super.key, required this.path, this.fallback, this.fit = BoxFit.cover});
+  const MangaCover({super.key, required this.path, this.preview, this.fallback, this.fit = BoxFit.cover});
 
   final String? path;
+  final Uint8List? preview;
   final Widget? fallback;
   final BoxFit fit;
 
@@ -381,12 +417,19 @@ class _MangaCoverState extends State<MangaCover> {
   void didUpdateWidget(MangaCover oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.path != widget.path) _release(oldWidget.path);
+    if (oldWidget.preview != widget.preview) _evict(oldWidget.preview);
   }
 
   @override
   void dispose() {
     _release(widget.path);
+    _evict(widget.preview);
     super.dispose();
+  }
+
+  // 无痕缩略图不进路径缓存，离屏也释放 Flutter 中对应的图像。
+  void _evict(Uint8List? preview) {
+    if (preview != null) PaintingBinding.instance.imageCache.evict(MemoryImage(preview));
   }
 
   @override
@@ -398,6 +441,12 @@ class _MangaCoverState extends State<MangaCover> {
         Center(
           child: CampusIcon(CampusIcons.manga, color: palette.onSurfaceVariant),
         );
+    if (widget.preview case final bytes?) {
+      return Image.memory(
+        bytes, width: double.infinity, height: double.infinity, fit: fit,
+        excludeFromSemantics: true, errorBuilder: (_, _, _) => placeholder,
+      );
+    }
     final file = widget.path;
     return ColoredBox(
       color: fit == BoxFit.contain ? Colors.transparent : palette.surfaceSelected,
@@ -537,15 +586,8 @@ Widget mangaRatingField(BuildContext context, ContentRating rating, ValueChanged
     label: '内容分级上限',
     value: rating,
     items: [for (final value in ContentRating.values) CampusMenuItem(value: value, label: mangaRatingLabel(value))],
-    onChanged: save == null
-        ? null
-        : (value) async {
-            if (value.index < rating.index) {
-              final agreed = await showCampusConfirm(context, title: '降低分级上限？', message: '超出上限的图源将不可用，未完成的下载会取消。', action: '确认调整');
-              if (!agreed || !context.mounted) return;
-            }
-            save(value);
-          },
+    // [人工决策-2026-12-24 17:20:00] 调整分级后直接保存。
+    onChanged: save,
   ),
 );
 
@@ -786,6 +828,7 @@ Future<String?> showMangaSecretSheet(
   BuildContext context, {
   required String title,
   required String label,
+  String? hint,
   DisplayOrientationPort? display,
   bool allowSyncKey = false,
 }) async {
@@ -807,6 +850,7 @@ Future<String?> showMangaSecretSheet(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (hint != null) BalancedText(hint),
                   SizedBox(height: campusFieldGap(sheet)),
                   TextField(
                     obscureText: true,

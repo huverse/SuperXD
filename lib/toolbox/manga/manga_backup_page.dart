@@ -164,6 +164,7 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
     showCampusToast(context, _exportSummary(location));
   }
 
+  // [人工决策-2026-12-24 17:20:00] 解密前说明选择顺序，预检后统一确认，摘要不匹配在同一处警告。
   Future<void> _sidecar({required bool export}) async {
     final service = widget.service;
     final workspace = service.workspace;
@@ -171,21 +172,12 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
       context,
       title: export ? '加密侧车' : '解密侧车',
       label: '独立口令',
+      hint: export ? '接下来选择配套的 .tachibk，请妥善保管口令或恢复码。' : '先选已恢复的 .tachibk 核对摘要，再选 .sxdsidecar。',
       allowSyncKey: true,
       display: widget.runtime.displayOrientation,
     );
     if (!_visible || secret == null) return;
     final phrase = secret.isEmpty ? null : secret;
-    if (!mounted ||
-        !await showCampusConfirm(
-          context,
-          title: '选择配套的 .tachibk',
-          message: export ? '将当前增强数据与选中的标准备份关联，请妥善保管口令或恢复码。' : '请先恢复对应的标准备份。接下来选择它核对摘要，不会重复导入。',
-          action: '选择标准备份',
-        ) ||
-        !_visible) {
-      return;
-    }
     if (export) {
       final result = await withMangaSelection<Uri>(service, (files) async {
         if (!_visible) return null;
@@ -204,9 +196,6 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
         }
       });
       if (!mounted || !_visible || sha == null) return;
-      if (!await showCampusConfirm(context, title: '选择 .sxdsidecar', message: '即将解密并预检增强数据。', action: '选择侧车') || !_visible) {
-        return;
-      }
       final restored = await withMangaSelection<String>(service, (files) async {
         if (!_visible) return null;
         final report = await workspace.inspectSidecar(

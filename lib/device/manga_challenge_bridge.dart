@@ -20,19 +20,20 @@ final class DeviceMangaChallengeBridge implements MangaChallengeBridgePort {
     if (!request.canOpen(network) || _active) throw _blocked;
     final uri = request.targetUrl;
     final host = uri.host.toLowerCase();
-    if (uri.scheme != 'https' || !uri.hasAuthority || host.isEmpty || !MangaChallengeSession.isValidHost(host) ||
-        uri.userInfo.isNotEmpty || uri.authority.contains('@') || uri.hasQuery || uri.hasFragment ||
-        uri.path.contains('//') || uri.toString().length > 2048 ||
+    // [人工决策-2026-12-24 17:20:00] 只用源地址核对主机，带查询和片段的失败地址原样传给隔离窗口。
+    final target = uri.toString();
+    if (target.length > 8192 || uri.scheme != 'https' || !validMangaHttpAuthority(target) ||
+        !MangaChallengeSession.isValidHost(host) || uri.userInfo.isNotEmpty ||
         request.allowedHosts.isEmpty || request.allowedHosts.length > MangaChallengeSession.maxHosts ||
         !request.allowedHosts.contains(host) ||
         request.allowedHosts.any((item) => !MangaChallengeSession.isValidHost(item))) {
       throw _blocked;
     }
-    mangaHttpsOrigin(uri.toString(), allowPrivateNetwork: true);
+    mangaHttpsOrigin(uri.origin, allowPrivateNetwork: true);
     _active = true;
     try {
       final raw = await _channel.invokeMethod<Object?>('open', {
-        'targetUrl': uri.toString(),
+        'targetUrl': target,
         'allowedHosts': request.allowedHosts.toList(),
       }).timeout(const Duration(seconds: 190));
       if (!request.canOpen(network)) return MangaChallengeOutcome.cancelled;

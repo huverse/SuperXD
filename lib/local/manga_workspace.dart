@@ -52,7 +52,8 @@ enum MangaReaderSource { local, offline, online }
 typedef MangaReaderFiles = ({List<MangaLocalPage> pages, MangaReaderSource source});
 
 abstract interface class MangaWorkspaceRemote
-    implements MangaDownloadReceiptPort, MangaExtensionWorkspacePort, MangaTrackerWorkspacePort, MangaM6RemotePort {
+    implements MangaDownloadReceiptPort, MangaExtensionWorkspacePort, MangaExtensionUpdatePort,
+        MangaTrackerWorkspacePort, MangaM6RemotePort {
   Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing});
   void cancelMaintenance();
   Future<MangaReaderFiles> readerPages(
@@ -187,7 +188,7 @@ Future<void> _prepareDirectory(Directory directory, {bool reset = false}) async 
   await directory.create(recursive: true);
 }
 
-final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptPort {
+final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptPort, MangaExtensionUpdatePort {
   _LocalWorkspace(
     this._base,
     this._storage,
@@ -527,6 +528,12 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
   Future<void> refreshExtensionRepo(String repoId) => _gateway.refreshExtensionRepo(repoId);
 
   @override
+  Future<MangaExtensionCheck> checkExtensionUpdates({bool automatic = false}) async {
+    if (_remote == null && _remoteError == null) return (total: 0, failed: 0, changed: false);
+    return _gateway.checkExtensionUpdates(automatic: automatic);
+  }
+
+  @override
   Future<void> installPlugin(String repoId, String pluginId, {MangaPluginVersion? expectedVersion}) =>
       _gateway.installPlugin(repoId, pluginId, expectedVersion: expectedVersion);
 
@@ -617,9 +624,14 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
           : Future.value();
 
   @override
-  Future<String?> resolveRemoteCover(String instanceId, MangaRemoteCoverRef cover, {Future<void>? cancel}) =>
+  Future<String?> resolveRemoteCover(
+    String instanceId,
+    MangaRemoteCoverRef cover, {
+    Future<void>? cancel,
+    void Function(Uint8List)? onPreview,
+  }) =>
       _closing == null && _remote != null
-          ? _gateway.resolveRemoteCover(instanceId, cover, cancel: cancel)
+          ? _gateway.resolveRemoteCover(instanceId, cover, cancel: cancel, onPreview: onPreview)
           : Future.value();
 
   @override

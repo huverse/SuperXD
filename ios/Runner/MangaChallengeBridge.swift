@@ -2,7 +2,8 @@ import Flutter
 import UIKit
 import WebKit
 
-// 每次呈现都创建新的无痕数据区；完成时仅读取白名单域名会话与 UA，随即销毁窗口与无痕存储。
+// [人工决策-2026-12-24 17:20:00] 保留验证地址的查询与片段，录屏或切换到验证码应用时保持会话。
+// 每次呈现都创建新的无痕数据区，用户点完成后仅读取白名单域名会话与 UA。
 final class MangaChallengeBridge {
   private var active: MangaChallengeController?
 
@@ -14,8 +15,7 @@ final class MangaChallengeBridge {
       }
       guard let arguments = call.arguments as? [String: Any], let text = arguments["targetUrl"] as? String,
             let rawHosts = arguments["allowedHosts"] as? [String],
-            let target = URL(string: text), target.query == nil, target.fragment == nil,
-            let site = mangaChallengeSite(target) else {
+            let target = URL(string: text), let site = mangaChallengeSite(target) else {
         result(FlutterError(code: "ARGUMENT", message: "图源地址不可用", details: nil))
         return
       }
@@ -27,7 +27,7 @@ final class MangaChallengeBridge {
       }
       guard self.active == nil, let presenter = UIApplication.shared.topViewController,
             let scene = presenter.viewIfLoaded?.window?.windowScene, scene.activationState == .foregroundActive,
-            !scene.screen.isCaptured, !presenter.isBeingDismissed, !presenter.isBeingPresented else {
+            !presenter.isBeingDismissed, !presenter.isBeingPresented else {
         result(FlutterError(code: "BUSY", message: "请从前台打开验证窗口", details: nil))
         return
       }
@@ -97,10 +97,16 @@ private final class MangaChallengeController: UIViewController, WKNavigationDele
     return origin == site || (allowedHostSet.contains(origin.host) && origin.port == 443)
   }
 
+  // [人工决策-2026-12-24 17:20:00] 验证组件可加载第三方 HTTPS 框架及其空白占位页，顶层仍限授权站点。
+  private func allowsNavigation(_ url: URL?, main: Bool) -> Bool {
+    if main { return allowsMain(mangaChallengeSite(url)) }
+    guard let url else { return false }
+    return url.absoluteString == "about:blank" || url.absoluteString == "about:srcdoc" ||
+      mangaChallengeSite(url) != nil
+  }
+
   func watch(_ scene: UIWindowScene) {
-    let events = NotificationCenter.default
-    events.addObserver(self, selector: #selector(cancel), name: UIScene.willDeactivateNotification, object: scene)
-    events.addObserver(self, selector: #selector(cancel), name: UIScreen.capturedDidChangeNotification, object: scene.screen)
+    NotificationCenter.default.addObserver(self, selector: #selector(cancel), name: UIScene.didDisconnectNotification, object: scene)
     let task = DispatchWorkItem { [weak self] in self?.cancel() }
     deadline = task
     DispatchQueue.main.asyncAfter(deadline: .now() + 180, execute: task)
@@ -115,6 +121,10 @@ private final class MangaChallengeController: UIViewController, WKNavigationDele
     navigationItem.rightBarButtonItem?.isEnabled = false
     let configuration = WKWebViewConfiguration()
     configuration.websiteDataStore = WKWebsiteDataStore.nonPersistent()
+    if #available(iOS 17.0, *) {
+      // 仅在本次无痕窗口允许 Cookie，跨站存储仍由 WebKit 管理。
+      configuration.websiteDataStore.httpCookieStore.setCookiePolicy(.allow, completionHandler: nil)
+    }
     configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
     configuration.mediaTypesRequiringUserActionForPlayback = .all
     let web = WKWebView(frame: .zero, configuration: configuration)
@@ -141,24 +151,36 @@ private final class MangaChallengeController: UIViewController, WKNavigationDele
 
   func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
-    guard reply != nil, let frame = navigationAction.targetFrame, !navigationAction.shouldPerformDownload,
-          let origin = mangaChallengeSite(navigationAction.request.url), !frame.isMainFrame || allowsMain(origin) else {
+    // 新窗口请求没有 targetFrame，按顶层规则校验。
+    let main = navigationAction.targetFrame?.isMainFrame ?? true
+    guard reply != nil, !navigationAction.shouldPerformDownload,
+          allowsNavigation(navigationAction.request.url, main: main) else {
       decisionHandler(.cancel)
       return
     }
     // 主框架的用户链接在本窗口加载，避免交给关联应用。
-    if navigationAction.navigationType == .linkActivated {
+    if main && navigationAction.navigationType == .linkActivated {
       decisionHandler(.cancel)
-      if frame.isMainFrame { webView.load(navigationAction.request) }
+      webView.load(navigationAction.request)
       return
     }
     decisionHandler(.allow)
   }
 
+  func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+               for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+    // 用户手势触发的 window.open 仍在这次无痕窗口内，不向系统浏览器交付地址。
+    if reply != nil, action.targetFrame == nil, !action.shouldPerformDownload,
+       allowsNavigation(action.request.url, main: true) {
+      webView.load(action.request)
+    }
+    return nil
+  }
+
   func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
-    guard reply != nil, response.canShowMIMEType, let origin = mangaChallengeSite(response.response.url),
-          !response.isForMainFrame || allowsMain(origin) else {
+    guard reply != nil, response.canShowMIMEType,
+          allowsNavigation(response.response.url, main: response.isForMainFrame) else {
       decisionHandler(.cancel)
       return
     }
@@ -166,7 +188,7 @@ private final class MangaChallengeController: UIViewController, WKNavigationDele
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-    navigationItem.rightBarButtonItem?.isEnabled = allowsMain(mangaChallengeSite(webView.url))
+    navigationItem.rightBarButtonItem?.isEnabled = !capturing && allowsMain(mangaChallengeSite(webView.url))
   }
 
   func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
@@ -236,9 +258,9 @@ private final class MangaChallengeController: UIViewController, WKNavigationDele
     browser?.removeFromSuperview()
     browser = nil
     if let navigationController, navigationController.presentingViewController != nil {
-      navigationController.dismiss(animated: false) { reply(payload) }
-    } else {
-      reply(payload)
+      navigationController.dismiss(animated: false)
     }
+    // 场景断开时 UIKit 可能没有转场回调，释放验证占位不依赖回调。
+    reply(payload)
   }
 }

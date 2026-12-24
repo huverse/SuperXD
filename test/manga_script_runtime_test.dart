@@ -869,7 +869,7 @@ defineMangaSource({
     await expectLater(get('$root/feed', method: 'POST'), _error(MangaErrorCode.restricted));
     await expectLater(get('$root/feed', purpose: 'image'), _error(MangaErrorCode.restricted));
     await expectLater(
-      exec.image(mangaLocalRequest(MangaPurpose.prefetch), pkg, source, Uri.parse('$root/pics/p')),
+      exec.image(mangaLocalRequest(MangaPurpose.maintenance), pkg, source, Uri.parse('$root/pics/p')),
       _error(MangaErrorCode.restricted),
     );
     expect(requests, isEmpty);
@@ -884,6 +884,8 @@ defineMangaSource({
       expect(headers.containsKey(key), isFalse);
     }
     await exec.image(mangaLocalRequest(MangaPurpose.download), pkg, source, Uri.parse('$root/pics/p'));
+    expect(await exec.image(mangaLocalRequest(MangaPurpose.prefetch), pkg, source, Uri.parse('$root/pics/p')),
+        [255, 216, 255]);
     expect(logs.join(), contains('/manga/script/metadata'));
     expect(logs.join(), contains('/manga/script/page'));
     expect(logs.join(), isNot(matches(RegExp('private-|example.com|<html>'))));
@@ -1041,7 +1043,7 @@ defineMangaSource({
     expect(sentCustom(2), isEmpty);
   });
 
-  test('通配子域验证保留实际主机和端口，只打开清单路径，重试读取该主机会话', () async {
+  test('通配子域验证打开失败页完整地址，重试读取该主机会话', () async {
     const cdn = 'https://cdn.example.com:8443';
     final pkg = _package(subdomains: true, origin: 'https://example.com:8443');
     MangaChallengeSession? session;
@@ -1056,7 +1058,7 @@ defineMangaSource({
     final exec = MangaScriptExecutor.shared(transport);
     addTearDown(exec.close);
     Future<Uint8List> image() => exec.image(
-      mangaLocalRequest(MangaPurpose.read), pkg, pkg.manifest.sources.single, Uri.parse('$cdn/pics/book?key=sample'),
+      mangaLocalRequest(MangaPurpose.read), pkg, pkg.manifest.sources.single, Uri.parse('$cdn/pics/book?key=sample#page'),
     );
     try {
       await image();
@@ -1064,7 +1066,7 @@ defineMangaSource({
     } on MangaRemoteException catch (error) {
       expect(error.code, MangaErrorCode.challengeRequired);
       final challenge = error.challenge!;
-      expect(challenge.targetUrl, Uri.parse('$cdn/pics'));
+      expect(challenge.targetUrl, Uri.parse('$cdn/pics/book?key=sample#page'));
       expect(challenge.allowedHosts.toList(), ['cdn.example.com', 'example.com']);
       session = MangaChallengeSession.sanitize(
         rawCookies: const {'cdn.example.com': 'session=sample'}, allowedHosts: challenge.allowedHosts,
@@ -1073,13 +1075,76 @@ defineMangaSource({
     expect(await image(), [255, 216, 255]);
   });
 
-  test('仅目录能力可取封面，窗口为手动请求预留次数，等待不占用 HTTP 槽位', () async {
+  test('仅本机主动浏览后脚本提出交互，打开最后取得的完整页面，锚点不交给服务端', () async {
+    final uri = Uri.parse('https://sub.example.com/feed/check?verify=1#step');
+    final requests = <Uri>[];
+    final exec = MangaScriptExecutor(network: _Local(), client: MockClient((request) async {
+      requests.add(request.url);
+      return http.Response('verify', 200);
+    }));
+    addTearDown(exec.close);
+    final pkg = _package(subdomains: true, script: '''
+defineMangaSource({popular:(input,state)=>state ? {type:"NeedInteraction",handle:"confirm"} :
+  {type:"NeedHttp",plan:input.plan,continuation:{next:true}}});
+''');
+    await expectLater(exec.execute(mangaLocalRequest(MangaPurpose.browse), pkg, pkg.manifest.sources.single, 'popular', {
+      'plan': {'method': 'GET', 'uri': uri.toString()},
+    }), throwsA(isA<MangaRemoteException>().having((e) => e.challenge?.targetUrl, 'targetUrl', uri)));
+    expect(requests, [uri.removeFragment()]);
+  });
+
+  test('仅获准的 HTTP 图床可用来源请求头，验证会话不进入明文传输', () async {
+    final pkg = _package(extraRules: [
+      {
+        'origin': 'http://img.example.org', 'pathPrefix': '/pics', 'methods': ['GET'],
+        'purpose': 'image', 'allowedHeaders': ['referer', 'origin'],
+      },
+    ]);
+    final page = pkg.manifest.decodePage({
+      'url': 'http://img.example.org/pics/1',
+      'headers': {'Referer': 'https://example.com/feed/1', 'Origin': 'https://example.com'},
+    });
+    final requests = <http.Request>[];
+    final transport = MangaRemoteHttp(
+      network: const OnlineNetworkPolicy(),
+      readSession: (_) async => MangaChallengeSession.sanitize(
+        rawCookies: const {'img.example.org': 'session=sample'}, allowedHosts: {'img.example.org'},
+      ),
+      client: MockClient((request) async {
+        requests.add(request);
+        return http.Response.bytes([255, 216, 255], 200);
+      }),
+    );
+    addTearDown(transport.close);
+    final exec = MangaScriptExecutor.shared(transport);
+    addTearDown(exec.close);
+    Future<Uint8List> image(Uri uri) => exec.image(
+      mangaLocalRequest(MangaPurpose.read), pkg, pkg.manifest.sources.single, uri, headers: page.headers,
+    );
+    await expectLater(image(Uri.parse('http://img.example.org/other')), _error(MangaErrorCode.restricted));
+    expect(await image(page.uri), [255, 216, 255]);
+    expect(requests.single.url, page.uri);
+    expect(requests.single.headers['referer'], 'https://example.com/feed/1');
+    expect(requests.single.headers['origin'], 'https://example.com');
+    expect(requests.single.headers['cookie'], isNull);
+  });
+
+  test('默认每秒十六次，显式设置仍按扩展约定', () {
+    final json = _package().manifest.toJson()..remove('pacing');
+    final rate = MangaPluginManifest.decode(json).pacing;
+    expect(rate.requests, 16);
+    expect(rate.window, const Duration(seconds: 1));
+    expect(const MangaPluginPacingRule().requests, rate.requests);
+    expect(_package(requests: 1).manifest.pacing.requests, 1);
+  });
+
+  test('仅目录能力可取封面，可用全部窗口，超出部分让出 HTTP 槽位再等待', () async {
     final pkg = _package(requests: 3, windowMs: 100, capabilities: const ['popular']);
     final source = pkg.manifest.sources.single;
     var now = DateTime.utc(2026);
     final paths = <String>[];
     final exec = MangaScriptExecutor(
-      network: const OnlineNetworkPolicy(),
+      network: _Local(),
       now: () => now,
       client: MockClient((request) async {
         paths.add(request.url.path);
@@ -1091,27 +1156,66 @@ defineMangaSource({
         exec.image(mangaLocalRequest(purpose), pkg, source, Uri.parse('https://example.com/pics/$id'));
     await expectLater(image(0, purpose: MangaPurpose.read), _error(MangaErrorCode.restricted));
     expect(await image(1), [255, 216, 255]);
-    final second = image(2);
-    final third = image(3);
-    for (var i = 0; i < 2; i++) {
-      final result = await exec.execute(mangaLocalRequest(MangaPurpose.browse), pkg, source, 'popular', {
-        'plan': {'method': 'GET', 'uri': 'https://example.com/feed'},
-      });
-      expect(result, 'ok');
-    }
-    expect(paths, ['/pics/1', '/feed', '/feed']);
+    await Future.wait([image(2), image(3)]).timeout(const Duration(seconds: 2));
+    final waiting = Future.wait([image(4), image(5)]);
+    await Future<void>.delayed(Duration.zero);
+    expect(paths, unorderedEquals(['/pics/1', '/pics/2', '/pics/3']));
     now = now.add(const Duration(milliseconds: 100));
-    expect(await Future.any([second, third]), [255, 216, 255]);
-    expect(paths, hasLength(4));
-    now = now.add(const Duration(milliseconds: 100));
-    await Future.wait([second, third]);
-    expect(paths.skip(3), unorderedEquals(['/pics/2', '/pics/3']));
+    await waiting.timeout(const Duration(seconds: 2));
+    expect(paths.skip(3), unorderedEquals(['/pics/4', '/pics/5']));
     final links = _package(capabilities: const ['resolveLink']);
     final uri = Uri.parse('https://example.com/pics/link');
     Future<Uint8List> linkImage(MangaPurpose purpose) =>
         exec.image(mangaLocalRequest(purpose), links, links.manifest.sources.single, uri);
     expect(await linkImage(MangaPurpose.browse), [255, 216, 255]);
     await expectLater(linkImage(MangaPurpose.read), _error(MangaErrorCode.restricted));
+  });
+
+  test('封面占满本机窗口后打开详情，等待下一窗口再发送一次', () async {
+    final pkg = _package(
+      requests: 1, windowMs: 100, capabilities: const ['details'], script: _plan.replaceFirst('popular', 'details'),
+    );
+    final paths = <String>[];
+    final exec = MangaScriptExecutor(
+      network: _Local(),
+      client: MockClient((request) async {
+        paths.add(request.url.path);
+        if (request.url.path == '/feed') return http.Response('ok', 200);
+        return http.Response.bytes([255, 216, 255], 200);
+      }),
+    );
+    addTearDown(exec.close);
+    final source = pkg.manifest.sources.single;
+    await exec.image(mangaLocalRequest(MangaPurpose.browse), pkg, source, Uri.parse('https://example.com/pics/1'));
+    expect(await exec.execute(mangaLocalRequest(MangaPurpose.browse), pkg, source, 'details', {
+      'plan': {'method': 'GET', 'uri': 'https://example.com/feed'},
+    }), 'ok');
+    expect(paths, ['/pics/1', '/feed']);
+  });
+
+  test('四页并发下载遇到两次本机窗口只等待未发出的页', () async {
+    final pkg = _package(requests: 2, windowMs: 100);
+    final paths = <String>[];
+    var now = DateTime.utc(2026);
+    final exec = MangaScriptExecutor(
+      network: const OnlineNetworkPolicy(),
+      now: () => now,
+      client: MockClient((request) async {
+        paths.add(request.url.path);
+        return http.Response.bytes([255, 216, 255], 200);
+      }),
+    );
+    addTearDown(exec.close);
+    final tasks = Future.wait([
+      for (var id = 1; id <= 4; id++)
+        exec.image(mangaLocalRequest(MangaPurpose.download), pkg, pkg.manifest.sources.single,
+            Uri.parse('https://example.com/pics/$id')),
+    ]);
+    await Future<void>.delayed(Duration.zero);
+    expect(paths, hasLength(2));
+    now = now.add(const Duration(milliseconds: 100));
+    await tasks.timeout(const Duration(seconds: 2));
+    expect(paths, unorderedEquals(['/pics/1', '/pics/2', '/pics/3', '/pics/4']));
   });
 
   test('滑动限频、429 冷却和过期，禁自动重试，热门目录连续 NeedHttp 最多八次', () async {

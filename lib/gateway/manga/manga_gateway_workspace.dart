@@ -139,7 +139,6 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
         preferences,
         envelopeVerifier,
         appBuild,
-        client,
         trackers,
         client == null ? CampusHttp.publicOnly('manga_tracker') : CampusHttp('manga_tracker', client: client),
         now ?? DateTime.now,
@@ -239,17 +238,22 @@ final class _Binding {
 final class _CoverLoad {
   final stop = Completer<void>();
   late final Future<String?> result;
+  Uint8List? preview;
   int readers = 0;
 
   void cancel() {
     if (!stop.isCompleted) stop.complete();
   }
 
-  Future<String?> read(Completer<void>? cancelled) async {
+  Future<String?> read(Completer<void>? cancelled, void Function(Uint8List)? onPreview) async {
     readers++;
     try {
-      if (cancelled == null) return await result;
-      return await Future.any([result, cancelled.future.then<String?>((_) => null)]);
+      final path = cancelled == null
+          ? await result
+          : await Future.any([result, cancelled.future.then<String?>((_) => null)]);
+      if (stop.isCompleted || cancelled?.isCompleted == true) return null;
+      if (preview case final bytes?) onPreview?.call(bytes);
+      return path;
     } finally {
       if (--readers == 0) cancel();
     }
@@ -273,7 +277,6 @@ final class _RemoteWorkspace extends _ExtensionService
     super.preferences,
     super.verifier,
     super.appBuild,
-    super.client,
     this._trackerVault,
     this._trackerHttp,
     this._clock,
@@ -405,7 +408,7 @@ final class _RemoteWorkspace extends _ExtensionService
   void _networkChanged() {
     super._networkChanged();
     if (!_http.allowsProbe) _cancelRouteProbes();
-    if (!_http.network.allows(NetworkService.mangaAuto)) cancelCovers();
+    if (!_http.network.allows(NetworkService.mangaBrowse)) cancelCovers();
   }
 
   @override
@@ -454,16 +457,26 @@ final class _RemoteWorkspace extends _ExtensionService
   }
 
   @override
-  Future<String?> resolveRemoteCover(String instanceId, MangaRemoteCoverRef cover, {Future<void>? cancel}) async {
+  Future<String?> resolveRemoteCover(
+    String instanceId,
+    MangaRemoteCoverRef cover, {
+    Future<void>? cancel,
+    void Function(Uint8List)? onPreview,
+  }) async {
     if (_closed || _background || instanceId == 'local' || _revoking.contains(instanceId)) return null;
-    return _preview(cover.cacheKey(instanceId), cancel, (load) => _loadCover(instanceId, cover, load));
+    return _preview(cover.cacheKey(instanceId), cancel, (load) => _loadCover(instanceId, cover, load), onPreview: onPreview);
   }
 
-  Future<String?> _preview(String key, Future<void>? cancel, Future<String?> Function(_CoverLoad) start) async {
+  Future<String?> _preview(
+    String key,
+    Future<void>? cancel,
+    Future<String?> Function(_CoverLoad) start, {
+    void Function(Uint8List)? onPreview,
+  }) async {
     final cancelled = cancel == null ? null : Completer<void>();
     if (cancelled != null) _Binding._forward(cancel!, WeakReference(cancelled));
     final pending = _loadingCovers[key];
-    if (pending != null && !pending.stop.isCompleted) return pending.read(cancelled);
+    if (pending != null && !pending.stop.isCompleted) return pending.read(cancelled, onPreview);
     if (_loadingCovers.length >= 128) return null;
     final load = _loadingCovers[key] = _CoverLoad();
     final timer = Timer(const Duration(seconds: 45), load.cancel);
@@ -471,14 +484,14 @@ final class _RemoteWorkspace extends _ExtensionService
       timer.cancel();
       if (_loadingCovers[key] == load) _loadingCovers.remove(key);
     });
-    return load.read(cancelled);
+    return load.read(cancelled, onPreview);
   }
 
   Future<String?> _loadCover(String id, MangaRemoteCoverRef cover, _CoverLoad load) async {
     bool stopped() => _closed || load.stop.isCompleted || _revoking.contains(id);
     try {
       final policy = await _previewPolicy();
-      if (stopped() || policy.incognito) return null;
+      if (stopped()) return null;
       final binding = await _binding(id);
       if (stopped()) return null;
       // 私服换凭据后使用新的授权代次。脚本升级后不复用旧清单的结果。
@@ -487,18 +500,25 @@ final class _RemoteWorkspace extends _ExtensionService
         _ => binding.cacheId,
       };
       final key = cover.cacheKey('$id:$scope');
-      final path = await binding.use((_) => _covers.lookup(key));
+      // [人工决策-2026-12-24 17:20:00] 用户浏览时可读封面。无痕不写缓存、访问时间或书库封面。
+      final path = await binding.use((_) => _covers.lookup(key, readOnly: policy.incognito));
       binding.check();
       if (stopped()) return null;
-      if (path != null || policy.offline || !_http.network.allows(NetworkService.mangaAuto)) return path;
+      if (path != null || policy.offline || !_http.network.allows(NetworkService.mangaBrowse)) return path;
       // 等全局槽位时不占图源租约。换账号、停用图源或关库时旧连接器拒绝接单。
       return await _coverPool.withResource(() async {
-        if (stopped() || !_http.network.allows(NetworkService.mangaAuto)) return null;
+        if (stopped() || !_http.network.allows(NetworkService.mangaBrowse)) return null;
         binding.check();
         return binding.use<String?>((stop) async {
           final bytes = await binding.connector.cover(cover, cancel: stop);
           binding.check();
           if (stopped()) return null;
+          if (policy.incognito) {
+            final preview = await _covers.preview(bytes, cancel: stop);
+            binding.check();
+            if (!stopped()) load.preview = preview;
+            return null;
+          }
           final path = await _covers.store(key, bytes, cancel: stop);
           binding.check();
           return stopped() ? null : path;
@@ -513,6 +533,7 @@ final class _RemoteWorkspace extends _ExtensionService
   // 同步书目已经成功。封面只补空缺，失败时保留书目，不重放详情或章节请求。
   Future<void> _persistCover(_Binding binding, String id, int mangaId, MangaRemoteCoverRef cover, Future<void> stop) async {
     try {
+      if ((await _previewPolicy()).incognito) return;
       final missing = await _gate(() => _db.raw.query(
         'manga', columns: ['id'], where: 'id=? AND cover_path IS NULL AND custom_cover_path IS NULL', whereArgs: [mangaId],
       ));
@@ -520,9 +541,10 @@ final class _RemoteWorkspace extends _ExtensionService
       binding.check();
       final path = await resolveRemoteCover(id, cover, cancel: stop);
       if (path == null) return;
-      await _gate(() {
+      await _gate(() async {
         binding.check();
-        return _covers.saveToLibrary(_db, mangaId, path);
+        if ((await _db.readerPreferences()).incognito) return;
+        await _covers.saveToLibrary(_db, mangaId, path);
       }, write: true);
     } catch (error, stack) {
       campusLog('[Manga] action=save_cover errorType=${error.runtimeType}\n$stack');
@@ -561,7 +583,8 @@ final class _RemoteWorkspace extends _ExtensionService
       if (config == null || config.instanceId != instanceId) throw _missing;
       // 单有安全存储中的条目或单有书库记录都不能作为联网授权。
       final summary = await _db.remoteServer(instanceId);
-      if (summary == null || summary.kind != config.kind || summary.consentVersion != mangaRemoteConsentVersion) {
+      // [人工决策-2026-12-24 17:20:00] 旧同意版本不影响已配对的书库与安全存储。
+      if (summary == null || summary.kind != config.kind) {
         throw _missing;
       }
       check();

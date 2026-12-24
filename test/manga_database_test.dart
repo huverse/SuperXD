@@ -1015,11 +1015,13 @@ void main() {
       );
       final longest = '组' * 120;
       final id = await sync('默认', longest);
-      for (final invalid in ['组' * 121, ' ', '组\n名', 'token=sample']) {
+      for (final invalid in ['组' * 121, ' ', '组\n名', 'https://example.org/?token=sample']) {
         await expectLater(sync('番外', invalid), throwsFormatException);
       }
       expect((await db.chapters(id)).first.data.scanlator, '默认');
       expect((await db.manga(id))!.scanlators, {'默认', '', longest});
+      await sync('Basic 组', 'token=sample');
+      expect((await db.manga(id))!.scanlators, {'Basic 组', '', 'token=sample'});
     });
 
     test('在线读不收藏，入架和跨批刷新保留已读、书签、笔记和分类', () async {

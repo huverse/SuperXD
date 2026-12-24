@@ -70,13 +70,19 @@ defineMangaSource({
 
 class _Policy extends ChangeNotifier implements NetworkPolicy {
   NetworkMode _mode = NetworkMode.online;
+  bool _browse = true;
+  void denyBrowse() {
+    _browse = false;
+    notifyListeners();
+  }
   set mode(NetworkMode value) {
     _mode = value;
     notifyListeners();
   }
 
   @override
-  bool allows(NetworkService service) => networkModeAllows(_mode, service);
+  bool allows(NetworkService service) =>
+      (_browse || service != NetworkService.mangaBrowse) && networkModeAllows(_mode, service);
 }
 
 Matcher _error(MangaErrorCode code) => throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', code));
@@ -143,7 +149,6 @@ void main() {
     await open();
     await workspace.addExtensionRepo(_repo, consent: true);
     await workspace.installPlugin((await workspace.extensionRepos()).single.id, _manifest.id);
-    await workspace.setPluginEnabled(_manifest.id, true);
     await workspace.saveSourcePreferences(_id, {'variant': '简体', 'token': 'synthetic-source'});
     await workspace.saveSourceSession(_id, MangaChallengeSession.sanitize(
       rawCookies: {'primary.example.org': 'fixture=session'},
@@ -275,7 +280,19 @@ void main() {
     checkAnonymous();
   });
 
-  test('仅本机、转后台和无界面工作区均禁止测速、体检与故障转移', () async {
+  test('仅本机模式下前台可以手动测速与体检，不附带登录或验证凭据', () async {
+    await addServer();
+    policy.mode = NetworkMode.local;
+    final report = await workspace.probeSourceRoutes(_id);
+    expect(report.groups.single.recommendedValue, 'backup');
+    expect(report.autoSwitched, isFalse);
+    final health = await workspace.probeEnabledSources().toList();
+    expect(health.singleWhere((s) => s.instanceId == 'shelf').health, MangaRouteHealth.available);
+    expect(probes, hasLength(_lines.length + 2));
+    checkAnonymous();
+  });
+
+  test('转后台和无界面工作区均禁止测速、体检与故障转移', () async {
     await enableAuto();
     await addServer();
     Future<void> blocked() async {
@@ -288,9 +305,6 @@ void main() {
       expect(health.map((s) => s.health), everyElement(MangaRouteHealth.blocked));
       expect(probes, isEmpty);
     }
-    policy.mode = NetworkMode.local;
-    await blocked();
-    policy.mode = NetworkMode.online;
     foreground = false;
     await blocked();
     foreground = true;
@@ -317,7 +331,7 @@ void main() {
     expect((await workspace.sourcePreferences(_id))['api'], 'spare');
   });
 
-  for (final action in ['离开前台', '用户停止', '切至仅本机', '关闭工作区']) {
+  for (final action in ['离开前台', '用户停止', '撤销浏览权限', '关闭工作区']) {
     test('测速中$action，迟到响应不能修改线路', () async {
       await enableAuto();
       final started = Completer<void>(), release = Completer<void>(), stop = Completer<void>();
@@ -334,8 +348,8 @@ void main() {
         } else {
           if (action == '用户停止') {
             stop.complete();
-          } else if (action == '切至仅本机') {
-            policy.mode = NetworkMode.local;
+          } else if (action == '撤销浏览权限') {
+            policy.denyBrowse();
           } else {
             await workspace.close().timeout(timeout);
           }

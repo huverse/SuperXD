@@ -148,14 +148,6 @@ void main() {
     });
     await tester.tap(connect);
     await tester.pumpAndSettle();
-    final consent = mangaActionButton('同意并继续');
-    await checkSizes(tester, (reason) async {
-      await tester.checkMangaTarget(consent);
-      await tester.checkMangaTarget(mangaActionButton('取消'));
-      tester.checkMangaLayout('$reason 授权说明');
-    });
-    await tester.tap(consent);
-    await tester.pumpAndSettle();
     expect(find.text('追踪授权'), findsOneWidget);
     final list = find.byType(ListView);
     final scroll = find.descendant(of: list, matching: find.byType(Scrollable)).first;

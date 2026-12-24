@@ -12,6 +12,7 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
+import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/theme/animated_branches.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -209,7 +210,7 @@ class _MangaBookLookupState extends State<_MangaBookLookup> {
   );
 }
 
-/// 外部链接仅发起预览。和公开书单搜源一样，先保护窗口并验证密码，再访问仓库。
+/// 先保护窗口并验证密码，再检查仓库。新第三方签名者需本人确认。
 Future<void> openMangaAddRepoLink(
   BuildContext context,
   ToolboxRuntime runtime,
@@ -516,6 +517,16 @@ class _MangaHomeState extends State<_MangaHome> {
     widget.service.addListener(_refresh);
     _refresh();
     _observeDownloads();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _incognito || !widget.service.mangaUnlocked ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+          ModalRoute.isCurrentOf(context) == false ||
+          widget.runtime.network?.allows(NetworkService.mangaAuto) == false ||
+          widget.runtime.network?.allows(NetworkService.mangaExtensions) == false) {
+        return;
+      }
+      unawaited(widget.service.checkExtensionUpdates(automatic: true));
+    });
   }
 
   @override

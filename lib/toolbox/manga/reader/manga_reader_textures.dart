@@ -77,8 +77,9 @@ final class MangaReaderTextures {
   MangaReaderWarmPage? _warm;
   bool _cropBorders = false;
   bool _webtoon = false;
-  static const _maxJobs = 4;
-  static const _maxPrefetchJobs = 2;
+  // [人工决策-2026-12-24 17:20:00] 邻页预取与前台阅读共用任务和纹理预算，给可见页保留两个槽位。
+  static const _maxJobs = 6;
+  static const _maxPrefetchJobs = 4;
   int get _maxOpenHandles => lowMemory ? 6 : 14;
   int _jobs = 0;
   int _prefetchJobs = 0;
@@ -550,7 +551,7 @@ final class MangaReaderTextures {
     } catch (error, stack) {
       if (page.cancel.isCompleted) return;
       if (!visible) {
-        // 仅本机时邻页预取被拒，翻到该页才按手动读图请求。
+        // 邻页预取失败不重试，翻到该页时再按可见请求打开。
         _skipPrefetch.add(index);
         _release(index);
         return;

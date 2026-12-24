@@ -261,7 +261,7 @@ extension MangaRemoteDatabase on MangaDatabase {
     )).firstOrNull;
     final fields = <String, Object?>{
       'title': manga.title,
-      if (manga.description case final text? when safeMangaRemoteText(text.replaceAll('\n', ' '), maxLength: 4096))
+      if (manga.description case final text? when safeMangaTitle(text.replaceAll('\n', ' '), maxLength: 4096))
         'description': text,
       if (manga.author case final author?) ...{
         'author': author,
@@ -645,7 +645,7 @@ MangaOfflineChapter _offlineChapter(Map<String, Object?> row) => MangaOfflineCha
 
 Map<String, Object?> _taskRow(MangaDownloadTask task) {
   if (!validMangaInstanceId(task.instanceId)) throw const FormatException('图源标识无效');
-  if (task.error != null) _checkRemoteText(task.error!);
+  if (task.error != null && !safeMangaRemoteText(task.error!)) throw const FormatException('图源内容无效');
   return {
     'chapter_id': task.chapterId,
     'instance_id': task.instanceId,
@@ -666,7 +666,7 @@ void _checkRemoteKey(String key) {
 }
 
 void _checkRemoteText(String text, {int maxLength = 512}) {
-  if (!safeMangaRemoteText(text, maxLength: maxLength)) {
+  if (!safeMangaTitle(text, maxLength: maxLength)) {
     throw const FormatException('图源内容无效');
   }
 }

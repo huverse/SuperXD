@@ -37,18 +37,20 @@ typedef _DavRead = ({MangaRemoteValidator version, Uint8List? data, bool identic
 class _DavSession {
   _DavSession(this.config, http.Client? client, this.check, this.cancel)
     : collection = config.collectionUri,
-      _owns = client == null,
-      _transport = client != null
-          ? CampusHttp('manga_sync', client: client)
-          : config.allowPrivateNetwork
-          ? CampusHttp('manga_sync')
-          : CampusHttp.publicOnly('manga_sync');
+      _owns = client == null {
+    // [人工决策-2026-12-24 17:20:00] HTTP 使用和自托管图源相同的局域网对端校验。
+    _transport = collection.isScheme('http')
+        ? mangaLanHttp('manga_sync', client: client)
+        : client != null || config.allowPrivateNetwork
+        ? CampusHttp('manga_sync', client: client)
+        : CampusHttp.publicOnly('manga_sync');
+  }
 
   final MangaWebDavConfig config;
   final Uri collection;
   final void Function() check;
   final Future<void> cancel;
-  final CampusHttp _transport;
+  late final CampusHttp _transport;
   final bool _owns;
 
   void close() {
@@ -67,7 +69,7 @@ class _DavSession {
     check();
     final uri = collection.resolve(file);
     // 只请求已确认的精确来源，不向任何重定向地址转发认证头或正文。
-    if (uri.scheme != 'https' || uri.origin != collection.origin) throw _restricted;
+    if (uri.origin != collection.origin || uri.userInfo.isNotEmpty) throw _restricted;
     final resource = switch (file) {
       _snapshotFile => 'snapshot',
       _manifestFile => 'manifest',
@@ -96,7 +98,11 @@ class _DavSession {
     );
     check();
     if (response.statusCode == 401 || response.statusCode == 403) {
-      throw const MangaRemoteException('请核对 WebDAV 账号及目录权限', code: MangaErrorCode.unauthorized);
+      throw MangaRemoteException(
+        '请核对 WebDAV 账号及目录权限',
+        code: MangaErrorCode.unauthorized,
+        statusCode: response.statusCode,
+      );
     }
     return response;
   }
@@ -402,7 +408,7 @@ extension _WebDav on _RemoteWorkspace {
       await _withDav(config, (dav) async {
         final response = await dav.send('HEAD', '');
         if (response.statusCode < 200 || response.statusCode >= 300) {
-          throw const MangaRemoteException('请核对远端目录或访问权限');
+          throw MangaRemoteException('请核对远端目录或访问权限', statusCode: response.statusCode);
         }
       });
     } on MangaRemoteException {

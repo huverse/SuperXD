@@ -675,6 +675,17 @@ final class MangaScriptExecutor {
         rule.origin.host,
   }.take(MangaChallengeSession.maxHosts).toSet();
 
+  // [人工决策-2026-12-24 17:20:00] 按实际失败页完整地址打开验证窗口，仅在内存中传递。
+  // 未发起网络请求的交互沿用清单入口。浏览器只能导航到清单准许 GET 的 HTTPS 地址。
+  static Uri? _challengePage(MangaPluginManifest manifest, String purpose, Uri? page) {
+    for (final rule in manifest.network) {
+      if (!rule.origin.isScheme('https') || rule.purpose != purpose || !rule.methods.contains('GET')) continue;
+      if (page == null) return rule.origin.replace(path: rule.pathPrefix);
+      if (rule.allows(page, 'GET', purpose)) return page;
+    }
+    return null;
+  }
+
   Future<Object?> execute(
     MangaRequest request,
     MangaPluginPackage package,
@@ -708,20 +719,21 @@ final class MangaScriptExecutor {
       },
     };
     String operation() => sha256.convert(utf8.encode(jsonEncode([package.sha256, entrypoint, input]))).toString();
-    final manual = request.userInitiated && _http.network.allows(NetworkService.mangaAuto) &&
+    final manual = request.userInitiated && MangaChallengeRequest.allowsPolicy(_http.network) &&
         (request.purpose == MangaPurpose.browse || request.purpose == MangaPurpose.read);
     if (manual) {
       final interaction = MangaChallengeRequest.takeInteraction(source.instanceId, operation);
       if (interaction != null) args['interaction'] = interaction;
     }
+    Uri? lastPage;
     MangaRemoteException interaction([String? handle]) {
-      final rule = manifest.network.where((r) => r.purpose == 'metadata' && r.methods.contains('GET')).firstOrNull;
+      final target = manual ? _challengePage(manifest, 'metadata', lastPage) : null;
       return MangaRemoteException(
         '图源需要手动验证',
         code: MangaErrorCode.challengeRequired,
-        challenge: !manual || rule == null ? null : MangaChallengeRequest(
-          sourceId: source.instanceId, sourceName: source.name, targetUrl: rule.origin.replace(path: rule.pathPrefix),
-          allowedHosts: _challengeHosts(manifest, rule.origin.host),
+        challenge: target == null ? null : MangaChallengeRequest(
+          sourceId: source.instanceId, sourceName: source.name, targetUrl: target,
+          allowedHosts: _challengeHosts(manifest, target.host),
           reason: MangaChallengeReason.interaction, handle: handle, operation: handle == null ? null : operation(),
         ),
       );
@@ -756,8 +768,9 @@ final class MangaScriptExecutor {
           if (plan.method == 'POST') request.markPost();
           final response = await _send(
             budget, manifest, source, plan, 'metadata', cache: cache,
-            chapterPage: entrypoint == 'chapters' && index > 0 && plan.method == 'GET',
+            waitForWindow: const {'details', 'chapters', 'pages', 'resolveImage'}.contains(entrypoint),
           );
+          lastPage = response.uri;
           try {
             final body = switch (plan.responseEncoding) {
               'utf-8' => utf8.decode(response.bytes),
@@ -822,7 +835,7 @@ final class MangaScriptExecutor {
     if (!package.manifest.sources.contains(source) || !cover && !source.capabilities.contains(MangaPluginCapability.pages)) {
       throw _restricted;
     }
-    final plan = MangaHttpPlan(method: 'GET', uri: uri, headers: headers);
+    final plan = MangaHttpPlan(method: 'GET', uri: uri, headers: headers, image: true);
     final result = await _send(_Budget(request), package.manifest, source, plan, 'image', decrypt: decrypt);
     return result.bytes;
   }
@@ -834,7 +847,7 @@ final class MangaScriptExecutor {
     MangaHttpPlan plan,
     String purpose, {
     MangaSnapshotCache? cache,
-    bool chapterPage = false,
+    bool waitForWindow = false,
     MangaImageDecryptSpec? decrypt,
   }) =>
       _http.script(
@@ -846,13 +859,11 @@ final class MangaScriptExecutor {
         image: purpose == 'image',
         decrypt: decrypt,
         timeout: budget.left,
-        challenge: (uri, method) {
-          final rule = manifest.network.where((r) => r.allows(uri, method, purpose) && r.methods.contains('GET')).firstOrNull;
-          if (rule == null) return null;
-          // 验证会话按主机匹配。使用实际命中的子域，但不给验证窗口传临时地址和查询参数。
+        challenge: (uri, _) {
+          if (_challengePage(manifest, purpose, uri) == null) return null;
           return MangaChallengeRequest(
             sourceId: source.instanceId, sourceName: source.name,
-            targetUrl: rule.origin.replace(host: uri.host, path: rule.pathPrefix),
+            targetUrl: uri,
             allowedHosts: _challengeHosts(manifest, uri.host),
             reason: MangaChallengeReason.protectedPage,
           );
@@ -860,11 +871,11 @@ final class MangaScriptExecutor {
         authorize: (uri, method, now) {
           if (_closed) throw _cancelled;
           if (budget.calls >= budget.maxCalls) throw _limit;
+          // [人工决策-2026-12-24 17:20:00] 封面可用全部窗口。并发读图或下载只在发送前等候，不重试 429。
           final wait = _http.reservePluginRequest(
             manifest,
             now,
-            reserve: purpose == 'image' && budget.request.purpose == MangaPurpose.browse ? 2 : 0,
-            wait: chapterPage && method == 'GET',
+            wait: method == 'GET' && (waitForWindow || purpose == 'image'),
           );
           if (wait != null) return wait;
           budget.calls++;
@@ -915,7 +926,7 @@ Uri? parseMangaScriptLink(MangaPluginManifest manifest, String url) {
 }
 
 bool _validText(String text, {int maxLength = 512}) {
-  if (!safeMangaRemoteText(text, maxLength: maxLength)) return false;
+  if (!safeMangaTitle(text, maxLength: maxLength)) return false;
   // 大批简介可能含连续的左尖括号，避免逐个起点重复扫描余下全文。
   final start = text.indexOf('<');
   return start < 0 || text.lastIndexOf('>') <= start + 1;

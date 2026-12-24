@@ -267,20 +267,21 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
       remote: item.cover,
       cacheScope: this,
       paused: pauseCovers,
-      builder: (path) => grid
+      builder: (path, preview) => grid
           ? MangaCoverTile(
               path: path,
+              preview: preview,
               title: item.title,
               plainPlaceholder: directory,
               semanticLabel: [if (directory) '目录', item.title, if (inLibrary) _LibraryBadge.label].join('，'),
               onTap: open,
             )
-          : directory && path == null
+          : directory && path == null && preview == null
           ? DecoratedBox(
               decoration: BoxDecoration(color: palette.surfaceSelected, borderRadius: BorderRadius.circular(CampusGap.small)),
               child: Center(child: CampusIcon(CampusIcons.folder, color: palette.onSurfaceVariant)),
             )
-          : MangaCoverTile(path: path, thumbnail: true),
+          : MangaCoverTile(path: path, preview: preview, thumbnail: true),
     );
     if (grid) {
       return Stack(
@@ -690,7 +691,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
   Future<bool> _tryFailover(Completer<void> stop) async {
     bool active() => mounted && !stop.isCompleted && _failover == stop &&
         mangaRouteForeground(widget.service) &&
-        widget.runtime.network?.allows(NetworkService.mangaAuto) != false &&
+        widget.runtime.network?.allows(NetworkService.mangaBrowse) != false &&
         ModalRoute.isCurrentOf(context) == true && TickerMode.valuesOf(context).enabled;
     try {
       if (!active()) return false;

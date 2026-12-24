@@ -94,7 +94,7 @@ http.Response _redirect(String location) => http.Response('', 302, headers: {'lo
 
 void main() {
   group('自托管地址校验', () {
-    test('HTTPS 支持端口，明文仅限两个指定回环地址', () {
+    test('HTTPS 支持端口，公网服务拒绝明文，默认允许指定回环地址', () {
       Uri parse(String raw) => parseMangaRemoteOrigin(raw, allowPrivateNetwork: false);
       expect(parse(' https://BOOKS.example.org:8443/ ').toString(), 'https://$_host:8443');
       final directory = parseMangaRemoteOrigin(
@@ -110,10 +110,8 @@ void main() {
         '',
         _host,
         'http://$_host',
-        'http://127.0.0.2',
         'http://localhost.example.org',
-        'http://[::1]',
-        'http://192.168.1.2',
+        'http://8.8.8.8:25600',
         'file:///tmp/feed.xml',
         'https://user:$_secret@$_host',
         'https://$_host?token=$_secret',
@@ -127,11 +125,13 @@ void main() {
       }
     });
 
-    test('内网 HTTPS 要明确同意，IPv4 映射 IPv6 地址也不能绕过', () {
-      for (final host in ['10.0.0.5', '192.168.1.2', 'nas.local', '[fd00::1]', '[::ffff:192.168.1.2]']) {
-        final address = 'https://$host';
-        expect(() => parseMangaRemoteOrigin(address, allowPrivateNetwork: false), _remoteFailure, reason: host);
-        expect(parseMangaRemoteOrigin(address, allowPrivateNetwork: true).scheme, 'https');
+    test('局域网 HTTP 与 HTTPS 均需开启私网选项，包含 IPv4 映射 IPv6 地址', () {
+      for (final host in ['10.0.0.5', '192.168.1.2', 'nas.local', '[fd00::1]', '[::ffff:192.168.1.2]', '[::1]', '127.0.0.2']) {
+        for (final scheme in ['http', 'https']) {
+          final address = '$scheme://$host:25600';
+          expect(() => parseMangaRemoteOrigin(address, allowPrivateNetwork: false), _remoteFailure, reason: address);
+          expect(parseMangaRemoteOrigin(address, allowPrivateNetwork: true), Uri.parse(address));
+        }
       }
     });
   });
@@ -140,7 +140,7 @@ void main() {
   group('自托管连接器', _connectorTests);
   group('OPDS', _opdsTests);
 
-  test('过期同意只允许取回表单重新确认，不能联网或原样保存', () async {
+  test('旧授权版本不阻止取回有效配置、同源请求和保存', () async {
     final storage = _Storage();
     FlutterSecureStorage.setMockInitialValues(storage);
     addTearDown(() => FlutterSecureStorage.setMockInitialValues({}));
@@ -154,14 +154,14 @@ void main() {
     final stale = (await vault.read(config.instanceId))!;
     expect(stale.displayName, config.displayName);
     expect(stale.consentVersion, isNot(mangaRemoteConsentVersion));
-    await expectLater(vault.save(stale), _remoteFailure);
-    var calls = 0;
-    final client = _transport((_) async {
-      calls++;
+    await vault.save(stale);
+    final requests = <http.Request>[];
+    final client = _transport((request) async {
+      requests.add(request);
       return _json({});
     });
-    await expectLater(client.send(stale, stale.origin), _remoteFailure);
-    expect(calls, 0);
+    await client.send(stale, stale.origin);
+    expect(requests.single.headers['authorization'], 'Basic $_basicToken');
     await vault.save(config);
     expect((await vault.read(config.instanceId))!.consentVersion, mangaRemoteConsentVersion);
   });
@@ -214,7 +214,7 @@ void _httpTests() {
   final config = _config(auth: MangaRemoteAuthKind.bearer);
   final url = config.origin.resolve('/privateShelf/tile?token=$_secret');
 
-  test('3A 仅本机允许手动浏览、读图和下载，预取与维护在请求前被拦截', () async {
+  test('手动浏览、封面和阅读预取共用浏览权限，自动维护单独受限', () async {
     final policy = _LocalPolicy();
     var calls = 0;
     final transport = _transport((request) async {
@@ -230,8 +230,11 @@ void _httpTests() {
     expect(await transport.page(config, url, purpose: MangaPurpose.download), _png);
     expect(policy.checked, containsAll([NetworkService.mangaRemote, NetworkService.mangaDownload]));
     policy.checked.clear();
-    await expectLater(transport.page(config, url, purpose: MangaPurpose.prefetch), _remoteFailure);
-    await expectLater(transport.page(config, url, purpose: MangaPurpose.browse), _remoteFailure);
+    expect(await transport.page(config, url, purpose: MangaPurpose.prefetch), _png);
+    expect(await transport.page(config, url, purpose: MangaPurpose.browse), _png);
+    expect(policy.checked, contains(NetworkService.mangaBrowse));
+    expect(policy.checked, isNot(contains(NetworkService.mangaAuto)));
+    policy.blocked = NetworkService.mangaAuto;
     await expectLater(transport.send(config, url, purpose: MangaPurpose.maintenance), _remoteFailure);
     expect(policy.checked, contains(NetworkService.mangaAuto));
     policy.blocked = NetworkService.mangaRemote;
@@ -241,16 +244,16 @@ void _httpTests() {
     await expectLater(transport.page(config, url, purpose: MangaPurpose.download), _remoteFailure);
     policy.blocked = NetworkService.mangaBrowse;
     await expectLater(transport.page(config, url), _remoteFailure);
-    expect(calls, 3);
+    expect(calls, 5);
   });
 
-  test('同源两项下载占满后优先读图，排队时取消的下载不会发出', () async {
+  test('同源六项下载占满后优先读图，排队时取消的下载不会发出', () async {
     const deadline = Duration(seconds: 5);
     final started = Completer<void>(), release = Completer<void>(), cancel = Completer<void>();
     final order = <String>[];
     final transport = _transport((request) async {
       order.add(request.url.path);
-      if (order.length == 2) started.complete();
+      if (order.length == 6) started.complete();
       await release.future.timeout(deadline);
       return _image();
     });
@@ -258,27 +261,27 @@ void _httpTests() {
       await transport.page(config, url.resolve('/$id'), purpose: MangaPurpose.download, cancel: cancel);
     }
 
-    final first = download(1), second = download(2);
+    final running = [for (var i = 1; i <= 6; i++) download(i)];
     await started.future.timeout(deadline);
-    final third = download(3);
+    final queued = download(7);
     final cancelled = expectLater(
-      download(4, cancel: cancel.future),
+      download(8, cancel: cancel.future),
       throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.cancelled)),
     );
-    final reading = transport.page(config, url.resolve('/5'));
+    final reading = transport.page(config, url.resolve('/9'));
     try {
       cancel.complete();
       await cancelled.timeout(deadline);
-      expect(order, ['/1', '/2']);
+      expect(order, ['/1', '/2', '/3', '/4', '/5', '/6']);
     } finally {
       release.complete();
     }
-    await Future.wait([first, second, third]).timeout(deadline);
+    await Future.wait([...running, queued]).timeout(deadline);
     expect(await reading.timeout(deadline), _png);
-    expect(order, ['/1', '/2', '/5', '/3']);
+    expect(order, ['/1', '/2', '/3', '/4', '/5', '/6', '/9', '/7']);
   });
 
-  test('授权版本过期时既不发包，也不暴露服务器信息', () async {
+  test('旧版授权不拦截已保存的实例', () async {
     var calls = 0;
     final transport = _transport((_) async {
       calls++;
@@ -291,9 +294,9 @@ void _httpTests() {
       origin: config.origin,
       consentVersion: 0,
     );
-    await expectLater(transport.send(stale, url), _remoteFailure);
-    await expectLater(transport.page(stale, url), _remoteFailure);
-    expect(calls, 0);
+    await transport.send(stale, url);
+    expect(await transport.page(stale, url), _png);
+    expect(calls, 2);
   });
 
   for (final reading in [false, true]) {
@@ -336,12 +339,12 @@ void _httpTests() {
     });
   }
 
-  test('公网实例的每一跳拒绝内网、回环、明文与带凭据地址', () async {
+  test('公网实例的每一跳拒绝内网、回环与带凭据地址', () async {
     for (final destination in [
       'https://10.0.0.1/page',
       'https://localhost/page',
       'http://127.0.0.1/page',
-      'http://$_host/page',
+      'http://192.168.1.20/page',
       'https://reader:$_secret@$_host/page',
     ]) {
       var calls = 0;
@@ -457,11 +460,11 @@ void _httpTests() {
     await expectLater(transport.page(config, url), _remoteFailure);
   });
 
-  test('声称是 PNG 的 HTML 挑战页、401 与 5xx 均失败且不重试', () async {
+  test('声称是 PNG 的 HTML 挑战页、401 与 503 均失败且不重试', () async {
     for (final (status, code) in [
       (200, MangaErrorCode.challengeRequired),
       (401, MangaErrorCode.unauthorized),
-      (503, MangaErrorCode.network),
+      (503, MangaErrorCode.challengeRequired),
     ]) {
       var calls = 0;
       final transport = _transport((_) async {
@@ -511,6 +514,46 @@ Future<void> _readBook(MangaRemoteConnector connector, MangaRemoteMangaItem book
 }
 
 void _connectorTests() {
+  test('四种自托管连接器均可按实例使用局域网 HTTP，保留反代目录和同源凭据', () async {
+    final logs = _captureDiagnostics();
+    for (final kind in MangaRemoteKind.values) {
+      final config = MangaRemoteServerConfig(
+        instanceId: 'test_${kind.name}',
+        displayName: '样本书库',
+        kind: kind,
+        origin: Uri.parse('http://nas.local:4567/library'),
+        allowPrivateNetwork: true,
+        authKind: kind == MangaRemoteKind.komga ? MangaRemoteAuthKind.basic : MangaRemoteAuthKind.bearer,
+        username: kind == MangaRemoteKind.komga ? 'reader' : '',
+        secret: _secret,
+      );
+      final requests = <http.Request>[];
+      final client = _transport((request) async {
+        requests.add(request);
+        return switch (kind) {
+          MangaRemoteKind.komga => _json({'content': <Object>[], 'last': true}),
+          MangaRemoteKind.kavita => _json(<Object>[]),
+          MangaRemoteKind.suwayomi => _json({
+            'data': {
+              'mangas': {'nodes': <Object>[], 'pageInfo': {'hasNextPage': false}},
+            },
+          }),
+          MangaRemoteKind.opds => _json({'publications': <Object>[]}),
+        };
+      });
+      final connector = createMangaRemoteConnector(client, config);
+      addTearDown(connector.close);
+      expect((await connector.browse()).items, isEmpty);
+      final request = requests.single;
+      expect(request.url.origin, config.origin.origin);
+      expect(request.url.path, startsWith('/library'));
+      expect(request.headers['authorization'], kind == MangaRemoteKind.komga ? 'Basic $_basicToken' : 'Bearer $_secret');
+    }
+    for (final fragment in [_secret, _basicToken, 'nas.local', '/library']) {
+      expect(logs.join(), isNot(contains(fragment)));
+    }
+  });
+
   test('目录检索的重定向不能将检索词交给其他主机', () async {
     var calls = 0;
     final client = _transport((request) async {

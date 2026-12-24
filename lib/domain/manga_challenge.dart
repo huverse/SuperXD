@@ -147,11 +147,11 @@ final class MangaChallengeRequest {
   final String? handle;
   final String? _operation;
 
-  // WebView 中脚本和子资源也能发请求，「仅本机」下不能只检查手动浏览权限。
-  bool canOpen(NetworkPolicy policy) =>
-      policy.allows(NetworkService.mangaAuto) &&
-      policy.allows(NetworkService.mangaBrowse) &&
-      policy.allows(NetworkService.mangaRemote);
+  // [人工决策-2026-12-24 17:20:00] 前台手动验证沿用手动浏览权限，后台任务不创建验证入口。
+  static bool allowsPolicy(NetworkPolicy policy) =>
+      policy.allows(NetworkService.mangaBrowse) && policy.allows(NetworkService.mangaRemote);
+
+  bool canOpen(NetworkPolicy policy) => allowsPolicy(policy);
 
   // 仅在本次重跑调用链中传递用户确认。并行搜索、下载、其它版本的脚本拿不到它。
   static final _scope = Object();
