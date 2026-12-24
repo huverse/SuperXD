@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/anime_kazumi_rule.dart';
@@ -6,6 +8,7 @@ import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_surface.dart';
@@ -16,6 +19,7 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_rule_diagnostics.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_rule_draft.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 
 class AnimeRuleEditorPage extends StatefulWidget {
   const AnimeRuleEditorPage({
@@ -24,11 +28,13 @@ class AnimeRuleEditorPage extends StatefulWidget {
     required this.onSave,
     this.initialRule,
     this.exportOnly = false,
+    this.initialDiagnostics = false,
   });
 
   final AnimeService service;
   final AnimeKazumiRule? initialRule;
   final bool exportOnly;
+  final bool initialDiagnostics;
   final Future<bool> Function(BuildContext context, AnimeKazumiRule rule) onSave;
 
   @override
@@ -38,8 +44,9 @@ class AnimeRuleEditorPage extends StatefulWidget {
 enum _Section {
   basic('基本'),
   search('搜索'),
-  chapters('分集'),
-  protection('验证'),
+  chapters('选集'),
+  playback('播放'),
+  advanced('高级'),
   test('测试');
 
   const _Section(this.title);
@@ -48,22 +55,85 @@ enum _Section {
 
 class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
   late final _draft = AnimeRuleDraft(widget.initialRule);
-  _Section _section = _Section.basic;
+  late _Section _section = widget.initialDiagnostics ? _Section.test : _Section.basic;
+  late final _pages = PageController(initialPage: _section.index);
+  final _fields = <String, ({String label, FocusNode node})>{};
+  String? _correction;
+  final _webFlag = GlobalKey();
   bool _dirty = false;
   bool _saving = false;
   bool _leaving = false;
-  bool _showHeaders = false;
+  String? _showHeaders;
 
   @override
   void dispose() {
+    for (final field in _fields.values) {
+      field.node.dispose();
+    }
+    _pages.dispose();
     _draft.dispose();
     super.dispose();
+  }
+
+  void _switch(_Section next) {
+    if (_section == next) return;
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _showHeaders = null;
+      _correction = null;
+      _section = next;
+    });
+  }
+
+  void _select(_Section next) {
+    if (_section == next) return;
+    if (CampusMotion.allowed(context) && (next.index - _section.index).abs() == 1) {
+      unawaited(
+        _pages.animateToPage(next.index, duration: const Duration(milliseconds: 200), curve: Curves.easeOutCubic),
+      );
+    } else {
+      _pages.jumpToPage(next.index);
+    }
+  }
+
+  void _locate(String path) {
+    final section = switch (path) {
+      'name' || 'api' || 'baseURL' => _Section.basic,
+      _ when path.startsWith('search') => _Section.search,
+      'useWebview' => _Section.playback,
+      _ when path.startsWith('chapterApiConfig.episodePage') || path == 'chapterApiConfig.variables' =>
+        _Section.playback,
+      _ when path.startsWith('chapter') => _Section.chapters,
+      _ => _Section.advanced,
+    };
+    _pages.jumpToPage(section.index);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _section != section) return;
+      if (path == 'useWebview') {
+        final field = _webFlag.currentContext;
+        if (field != null) unawaited(Scrollable.ensureVisible(field, alignment: .5));
+        return;
+      }
+      final node = _fields[path]?.node;
+      if (node == null) return;
+      final field = node.context;
+      if (field != null && field.mounted) {
+        unawaited(Scrollable.ensureVisible(field, alignment: .5));
+        node.requestFocus();
+      } else if (_correction != path) {
+        // 两套配置随规则一起保存。单独露出隐藏的错误字段，避免擅自改回 API、POST 或分集格式。
+        setState(() => _correction = path);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _correction == path) node.requestFocus();
+        });
+      }
+    });
   }
 
   Future<void> _save() async {
     if (_saving || _leaving) return;
     if (_draft.testing) {
-      showCampusToast(context, '请先停止或完成测试');
+      showCampusToast(context, '先停止或完成测试');
       return;
     }
     FocusScope.of(context).unfocus();
@@ -71,6 +141,7 @@ class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
     try {
       rule = _draft.build(saving: true, chapters: true);
     } on FormatException catch (error) {
+      if (error is AnimeRuleFieldError) _locate(error.path);
       showCampusToast(context, error.message);
       return;
     }
@@ -107,6 +178,7 @@ class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
     if (value == _draft.value(path)) return;
     setState(() {
       _dirty = true;
+      _correction = null;
       _draft.select(path, value);
     });
   }
@@ -115,6 +187,7 @@ class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
     padding: EdgeInsets.only(top: campusFieldGap(context)),
     child: TextField(
       key: ValueKey('rule.$path'),
+      focusNode: _fields.putIfAbsent(path, () => (label: title, node: FocusNode())).node,
       controller: _draft.input(path, jsonLabel: json ? title : null),
       decoration: InputDecoration(
         labelText: title,
@@ -122,15 +195,19 @@ class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
         alignLabelWithHint: true,
         suffixIcon: sensitive
             ? IconButton(
-                tooltip: _showHeaders ? '隐藏请求头' : '显示请求头',
-                icon: CampusIcon(_showHeaders ? CampusIcons.eyeClosed : CampusIcons.eye),
-                onPressed: () => setState(() => _showHeaders = !_showHeaders),
+                tooltip: _showHeaders == path ? '隐藏请求头' : '显示请求头',
+                icon: CampusIcon(_showHeaders == path ? CampusIcons.eyeClosed : CampusIcons.eye),
+                onPressed: () => setState(() => _showHeaders = _showHeaders == path ? null : path),
               )
             : null,
       ),
-      obscureText: sensitive && !_showHeaders,
+      obscureText: sensitive && _showHeaders != path,
       minLines: 1,
-      maxLines: sensitive ? 1 : json ? 4 : 2,
+      maxLines: sensitive
+          ? 1
+          : json
+          ? 4
+          : 2,
       autocorrect: false,
       enableSuggestions: false,
       smartDashesType: SmartDashesType.disabled,
@@ -189,16 +266,6 @@ class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
       _field('api', '兼容等级', hint: '1–10'),
       _field('type', '类型'),
     ]),
-    _card('兼容字段', CampusIcons.settings, [
-      _field('userAgent', 'User-Agent'),
-      _field('referer', 'Referer'),
-      _flag('muliSources', '多线路', CampusIcons.library),
-      _flag('useWebview', '网页解析', CampusIcons.web),
-      _flag('useNativePlayer', '原生播放', CampusIcons.video),
-      _flag('useLegacyParser', '旧版解析', CampusIcons.restore),
-      _flag('adBlocker', '过滤广告', CampusIcons.privacy),
-      const Text('仅保留规则声明，实际能力取决于播放器和授权。'),
-    ]),
   ];
 
   Widget _request(String path, String variable) => _card('接口请求', CampusIcons.web, [
@@ -223,7 +290,7 @@ class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
         _field('searchApiConfig.listPath', '搜索列表路径'),
         _field('searchApiConfig.namePath', '片名路径'),
         _field('searchApiConfig.sourcePath', '来源路径'),
-        _field('searchApiConfig.sourceTemplate', '来源模板 sourceTemplate', hint: '/detail/@source'),
+        _field('searchApiConfig.sourceTemplate', '来源模板', hint: '/detail/@source'),
       ]),
     ] else
       _card('搜索请求与提取', CampusIcons.search, [
@@ -240,7 +307,7 @@ class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
     if (_draft.value('chapterMode') == 'api') ...[
       _request('chapterApiConfig.request', '@source'),
       _card('分集格式', CampusIcons.episodes, [
-        _options('chapterApiConfig.format', const {'nested': 'nested', 'delimited': 'delimited'}),
+        _options('chapterApiConfig.format', const {'nested': '嵌套', 'delimited': '分隔'}),
         if (_draft.value('chapterApiConfig.format') == 'delimited') ...[
           _field('chapterApiConfig.roadNamesPath', '线路名称路径'),
           _field('chapterApiConfig.roadEpisodesPath', '线路分集路径'),
@@ -255,20 +322,27 @@ class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
           _field('chapterApiConfig.episodeUrlPath', '分集地址路径'),
         ],
       ]),
+    ] else
+      _card('线路与分集', CampusIcons.episodes, [_field('chapterRoads', '线路列表'), _field('chapterResult', '分集链接')]),
+  ];
+
+  List<Widget> _playback() => [
+    if (_draft.value('chapterMode') == 'api')
       _card('播放页模板', CampusIcons.video, [
-        _field('chapterApiConfig.episodePage.url', '播放页 episodePage', hint: '/play/@episodeUrl'),
+        _field('chapterApiConfig.episodePage.url', '播放页地址', hint: '/play/@episodeUrl'),
         _field('chapterApiConfig.episodePage.query', '播放页参数 JSON', json: true),
         _field('chapterApiConfig.variables', '变量路径 JSON', json: true),
       ]),
-    ] else
-      _card('线路与分集', CampusIcons.episodes, [
-        _field('chapterRoads', '线路列表'),
-        _field('chapterResult', '分集链接'),
-      ]),
+    _card('取流设置', CampusIcons.route, [
+      KeyedSubtree(key: _webFlag, child: _flag('useWebview', '网页解析', CampusIcons.web)),
+      if (_draft.value('useWebview') == true) _flag('useLegacyParser', '旧版解析', CampusIcons.restore),
+      _field('userAgent', 'User-Agent'),
+      _field('referer', 'Referer'),
+    ]),
   ];
 
-  List<Widget> _protection() => [
-    _card('反爬检测', CampusIcons.shieldAlert, [
+  List<Widget> _advanced() => [
+    _card('验证方式', CampusIcons.shieldAlert, [
       _flag('antiCrawlerConfig.enabled', '检测验证码', CampusIcons.scan),
       const Text('captchaScript 已按安全策略禁用'),
       if (_draft.value('antiCrawlerConfig.enabled') == true) ...[
@@ -290,7 +364,7 @@ class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
     canPop: !_dirty && !_saving,
     onPopInvokedWithResult: _back,
     child: Scaffold(
-      appBar: AppBar(
+      appBar: CampusModuleBar(
         title: Text(widget.initialRule == null ? '新建规则' : '编辑规则'),
         actions: [
           CampusGlassCircleButton(
@@ -304,49 +378,58 @@ class _AnimeRuleEditorPageState extends State<AnimeRuleEditorPage> {
       ),
       body: SafeArea(
         bottom: false,
-        child: Align(
-          alignment: Alignment.topCenter,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 720),
-            child: AbsorbPointer(
-              absorbing: _saving,
-              child: Column(children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
-                  child: CampusSegmented<_Section>(
-                    values: _Section.values,
-                    label: (section) => section.title,
-                    selected: _section,
-                    onSelected: (section) {
-                      FocusScope.of(context).unfocus();
-                      setState(() {
-                        _showHeaders = false;
-                        _section = section;
-                      });
+        child: AnimeContent(
+          width: AnimeWidth.form,
+          child: AbsorbPointer(
+            absorbing: _saving,
+            child: Column(
+              children: [
+                CampusTabs<_Section>(
+                  values: _Section.values,
+                  label: (section) => section.title,
+                  selected: _section,
+                  controller: _pages,
+                  onSelected: _select,
+                ),
+                Expanded(
+                  child: PageView.builder(
+                    controller: _pages,
+                    onPageChanged: (index) => _switch(_Section.values[index]),
+                    itemCount: _Section.values.length,
+                    itemBuilder: (context, index) {
+                      final section = _Section.values[index];
+                      return CampusScrollFade(
+                        child: SingleChildScrollView(
+                          key: PageStorageKey(section),
+                          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                          padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            spacing: CampusGap.medium,
+                            children: [
+                              if (_correction case final path? when _section == section)
+                                _card('修正未启用的字段', CampusIcons.warning, [
+                                  _field(path, _fields[path]!.label, json: true, sensitive: path.endsWith('.headers')),
+                                ]),
+                              ...switch (section) {
+                                _Section.basic => _basic(),
+                                _Section.search => _search(),
+                                _Section.chapters => _chapters(),
+                                _Section.playback => _playback(),
+                                _Section.advanced => _advanced(),
+                                _Section.test => [
+                                  if (_section == _Section.test)
+                                    AnimeRuleDiagnostics(service: widget.service, draft: _draft, onEdit: _locate),
+                                ],
+                              },
+                            ],
+                          ),
+                        ),
+                      );
                     },
                   ),
                 ),
-                Expanded(
-                  child: CampusScrollFade(
-                    key: ValueKey(_section),
-                    child: SingleChildScrollView(
-                      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                      padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        spacing: CampusGap.medium,
-                        children: switch (_section) {
-                          _Section.basic => _basic(),
-                          _Section.search => _search(),
-                          _Section.chapters => _chapters(),
-                          _Section.protection => _protection(),
-                          _Section.test => [AnimeRuleDiagnostics(service: widget.service, draft: _draft)],
-                        },
-                      ),
-                    ),
-                  ),
-                ),
-              ]),
+              ],
             ),
           ),
         ),
