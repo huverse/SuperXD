@@ -19,7 +19,7 @@
   - toolbox_store.dart：toolbox.db：downloads（下载记录）、consent（按来源与版本记录同意，清除工具数据时按工具 id 撤销）、resources（已装的按需资源）。旧版本的 toolbox_preferences、parse_history 属于短视频，由短视频库打开时搬走后删表。
   - toolbox_resource_manager.dart：重型按需资源的安装、校验（版本、sha256、字节数）与卸载；每个工具只留当前版本，卸载只删本工具的资源、不删用户已导出的文件。
   - toolbox_image.dart 的 ToolboxRemoteImage 按模块和 publicOnly 共用 CampusHttp，测试客户端用完即关。限并发与播放优先的人工决策见类头和 ToolboxImageGate。并发、时限与响应上限见 concurrency、timeout、limit。
-  - 小图逐跳检查公网 HTTPS，排队后、跳转前和交付前重查 canRequest。按实际显示尺寸解码，失败移出图片缓存，不自动重试。临时目录按模块限量缓存，清除用 clearDiskCache。
+  - 小图逐跳检查公网 HTTPS，排队后、跳转前和交付前重查 canRequest。按实际显示尺寸解码，失败移出图片缓存，不自动重试。临时目录按模块限量缓存，每 _diskCheckWrites 次写入或预计超限时复核。diskCacheBytes 和 clearDiskCacheOrThrow 按模块统计与清理，旧请求不能回填。
   - 禁止用 Image.network 和 NetworkImage，见 project_structure_test.dart。传输隔离和排队撤权见 toolbox_image_test.dart。
   - toolbox_url.dart：toolboxPublicUrl 只接受公开的 http 或 https 地址（拒绝本机、内网、带凭据或非标准端口，anyPort 时不限端口（电影院的媒体地址），长度上限 8192；地址判定用 domain/campus_http.dart 的 campusPublicAddress）；shortVideoInput 从分享文案中提取唯一的作品链接。
 - life 生活根目录（子模块共用，子模块之间不互引）：

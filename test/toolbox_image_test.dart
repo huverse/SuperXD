@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/painting.dart';
@@ -30,6 +31,110 @@ void main() {
   }
 
   setUp(() => PaintingBinding.instance.imageCache.clear());
+
+  test('动漫封面同尺寸失败后换备选，命中后复用，撤权后不再补发', () async {
+    for (final revoke in [false, true]) {
+      var allowed = true;
+      final paths = <String>[];
+      final provider = ToolboxRemoteImage(
+        'https://poster.example.test/medium',
+        fallbackUrl: 'https://poster.example.test/large',
+        module: 'Anime',
+        side: 48,
+        publicOnly: true,
+        canRequest: () => allowed,
+        client: () => MockClient((request) async {
+          paths.add(request.url.path);
+          if (request.url.path == '/medium') {
+            allowed = !revoke;
+            return http.Response('', 404);
+          }
+          return http.Response.bytes(wide, 200);
+        }),
+      );
+      final result = await load(provider);
+      if (revoke) {
+        expect(result, isA<FormatException>());
+        expect(paths, ['/medium']);
+      } else {
+        (result as ImageInfo).dispose();
+        (await load(provider) as ImageInfo).dispose();
+        expect(paths, ['/medium', '/large']);
+      }
+    }
+  });
+
+  group('图片磁盘缓存', () {
+    late Directory root;
+
+    setUp(() async {
+      root = await Directory.systemTemp.createTemp('toolbox_images_');
+      ToolboxRemoteImage.useDiskCacheForTesting(root);
+    });
+
+    tearDown(() async {
+      ToolboxRemoteImage.useDiskCacheForTesting(null);
+      if (await root.exists()) await root.delete(recursive: true);
+    });
+
+    Future<void> loadCover(String name, {String module = 'Anime', Future<void>? gate}) async {
+      final image = await load(ToolboxRemoteImage(
+        'https://poster.example.test/$name',
+        module: module,
+        side: 44,
+        client: () => MockClient((_) async {
+          await gate;
+          return http.Response.bytes(wide, 200);
+        }),
+      ));
+      (image as ImageInfo).dispose();
+    }
+
+    test('首次检查未超量，后续写入超过 24 MiB 仍回收到低水位', () async {
+      final dir = await Directory('${root.path}/Anime').create();
+      final old = File('${dir.path}/old.img');
+      final handle = await old.open(mode: FileMode.write);
+      await handle.truncate((24 << 20) - wide.length);
+      await handle.close();
+      await old.setLastModified(DateTime.utc(2020));
+      await loadCover('first');
+      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), 24 << 20);
+      await loadCover('second');
+      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), wide.length * 2);
+      expect(await old.exists(), isFalse);
+    });
+
+    test('并发写入越过文件数上限，按总目录清理最旧文件，周期复查遗留临时文件', () async {
+      final dir = await Directory('${root.path}/Anime').create();
+      for (var i = 0; i < 239; i++) {
+        await File('${dir.path}/$i.img').writeAsBytes([1]);
+      }
+      await loadCover('start');
+      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), 239 + wide.length);
+      await Future.wait([for (var i = 0; i < 4; i++) loadCover('extra$i', module: 'cinema')]);
+      expect(await ToolboxRemoteImage.diskCacheBytes('cinema'), 4 * wide.length);
+      expect(await dir.list().length, 179);
+      final stale = await File('${dir.path}/old.tmp').writeAsBytes([1]);
+      for (var i = 0; i < 32; i++) {
+        await loadCover('period$i');
+      }
+      await ToolboxRemoteImage.diskCacheBytes('Anime');
+      expect(await stale.exists(), isFalse);
+    });
+
+    test('动漫统计和清理不碰普通影院，清理前发起的请求不会回填旧缓存', () async {
+      await loadCover('anime');
+      await loadCover('cinema', module: 'cinema');
+      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), wide.length);
+      final gate = Completer<void>();
+      final pending = loadCover('late', gate: gate.future);
+      await ToolboxRemoteImage.clearDiskCache('Anime');
+      gate.complete();
+      await pending;
+      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), 0);
+      expect(await ToolboxRemoteImage.diskCacheBytes('cinema'), wide.length);
+    });
+  });
 
   // 人工决策见 toolbox_image.dart 的 ToolboxRemoteImage 与 ToolboxImageGate（11-21 总交接第 7.3、7.5 节）。
   test('没注入客户端时一个模块共用一份请求内核（跨图片复用连接），不同模块各一份', () {
