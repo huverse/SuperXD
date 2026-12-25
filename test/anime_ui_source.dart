@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/anime_kazumi_rule.dart' as rule;
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/theme/campus_empty.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_surface.dart';
@@ -62,11 +63,13 @@ class _Workspace extends FakeAnimeWorkspace
   final searches = <(String, List<String>)>[];
   final verifications = <String>[];
   final verify = Completer<bool>();
+  void Function()? verifyBackground;
   bool challengeChapters = false;
 
   @override
-  Future<bool> verifySource(String id, {required Future<void> cancel}) {
+  Future<bool> verifySource(String id, {required Future<void> cancel, void Function()? onBackground}) {
     verifications.add(id);
+    verifyBackground = onBackground;
     return verify.future;
   }
 
@@ -428,16 +431,135 @@ void sourceTests() {
     await scene.tap(find.text('验证'));
     expect(scene.workspace.verifications, ['beta']);
     expect(find.text('验证中'), findsOneWidget);
+    debugCampusOsOverride = CampusOs.android;
+    addTearDown(() => debugCampusOsOverride = null);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await scene.frame();
+    expect(find.text('验证中'), findsOneWidget);
     scene.workspace.verify.complete(true);
     await scene.frame();
     expect(scene.workspace.searches, hasLength(2));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await scene.frame();
     expect(scene.workspace.searches.last.$2, ['beta']);
     expect(find.text('可用'), findsNWidgets(2));
     expect(find.text('合成正片'), findsNothing);
     scene.checkLayout();
+  });
+
+  testWidgets('验证期间保留另一番源在途搜索，完成验证回前台后只重试已验证源', (tester) async {
+    debugCampusOsOverride = CampusOs.android;
+    addTearDown(() => debugCampusOsOverride = null);
+    final scene = _Scene(tester);
+    final stream = scene.workspace.holdSearch();
+    await scene.open();
+    stream.add(_hit('beta', captcha: true));
+    await scene.frame();
+    expect(find.text('需验证'), findsOneWidget);
+    await scene.tap(find.text('验证'));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await scene.frame();
+    expect(stream.hasListener, isTrue);
+    stream.add(_hit('alpha'));
+    await stream.close();
+    scene.workspace.verify.complete(true);
+    await scene.frame();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await scene.frame();
+    expect(scene.workspace.searches.last.$2, ['beta']);
+    expect(find.text('可用'), findsNWidgets(2));
+  });
+
+  testWidgets('Android 验证期间退后台且未完成验证时取消并发搜索，回前台无永久转圈', (tester) async {
+    debugCampusOsOverride = CampusOs.android;
+    addTearDown(() => debugCampusOsOverride = null);
+    final scene = _Scene(tester);
+    final hanging = scene.workspace.holdSearch();
+    await scene.open();
+    hanging.add(_hit('beta', captcha: true));
+    await scene.frame();
+    await scene.tap(find.text('验证'));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await scene.frame();
+    scene.workspace.verify.complete(false);
+    await scene.frame();
+    expect(hanging.hasListener, isFalse);
+    await hanging.close();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await scene.frame();
+    expect(find.text('已停止'), findsOneWidget);
+    expect(find.text('验证中'), findsNothing);
+  });
+
+  testWidgets('Android 验证页内按 Home 退后台时立即停止其他番源搜索，返回完成验证仅重试已验证源', (tester) async {
+    debugCampusOsOverride = CampusOs.android;
+    addTearDown(() => debugCampusOsOverride = null);
+    final scene = _Scene(tester);
+    final stream = scene.workspace.holdSearch();
+    await scene.open();
+    stream.add(_hit('beta', captcha: true));
+    await scene.frame();
+    await scene.tap(find.text('验证'));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await scene.frame();
+    expect(stream.hasListener, isTrue);
+
+    // 用户在验证页按 Home：原生通知宿主退后台，立即取消其他番源搜索但保留当前验证。
+    scene.workspace.verifyBackground?.call();
+    await scene.frame();
+    expect(stream.hasListener, isFalse);
+    await stream.close();
+    expect(find.text('验证中'), findsOneWidget);
+
+    // 用户返回并完成验证：仅重试已验证的 beta，alpha 保持已停止。
+    scene.workspace.verify.complete(true);
+    await scene.frame();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await scene.frame();
+    expect(scene.workspace.searches.last.$2, ['beta']);
+    expect(find.text('可用'), findsOneWidget);
+    expect(find.text('已停止'), findsOneWidget);
+  });
+
+  testWidgets('非 Android 平台验证中仅短暂失焦保留搜索，真实退后台立即撤销', (tester) async {
+    debugCampusOsOverride = CampusOs.ios;
+    addTearDown(() => debugCampusOsOverride = null);
+    final scene = _Scene(tester);
+    final stream = scene.workspace.holdSearch();
+    await scene.open();
+    stream.add(_hit('beta', captcha: true));
+    await scene.frame();
+    await scene.tap(find.text('验证'));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await scene.frame();
+    expect(stream.hasListener, isTrue);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await scene.frame();
+    expect(stream.hasListener, isFalse);
+    scene.workspace.verify.complete(true);
+    await stream.close();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await scene.frame();
+    expect(scene.workspace.searches, hasLength(1));
   });
 
   testWidgets('分集遇验证保留原条目，完成后只重试分集', (tester) async {

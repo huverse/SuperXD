@@ -945,23 +945,30 @@ test('没有克隆流的 WebView 通过原始 Response.text 旁观 POST 清单',
   }]);
 });
 
-test('Android 独立进程只对应用内绑定开放，订阅先于加载，退出清除 WebView 与共享内存', () => {
+test('Android 独立进程只对应用内绑定开放，订阅先于加载，验证页独立且不设防截屏，退出清除 WebView 与共享内存', () => {
   const android = path => readFileSync(new URL('../../android/app/src/main/' + path, import.meta.url), 'utf8');
   const manifest = android('AndroidManifest.xml');
   const files = 'kotlin/com/superxd/superxd/';
   const host = android(files + 'MainActivity.kt');
   const bridge = android(files + 'AnimeMediaResolveBridge.kt');
   assert.match(manifest, /<service\s+android:name="\.AnimeMediaResolveService"\s+android:exported="false"\s+android:process=":anime_resolve"/);
+  assert.match(manifest, /<activity[\s\S]*?android:name="\.AnimeVerifyActivity"[\s\S]*?android:exported="false"[\s\S]*?android:process=":anime_resolve"[\s\S]*?android:excludeFromRecents="true"/);
   assert.match(host, /override fun onPause\(\)\s*\{\s*animeResolve\?\.onPause\(\)/);
+  assert.match(host, /animeResolve\?\.onActivityResult\(/);
+  assert.match(host, /animeResolve\?\.close\(\)/);
   assert.match(bridge, /observe\(web, script\)[\s\S]*?web\.loadUrl\(/);
   for (const guard of [
     'setDirectoryBasePaths(', 'noBackupFilesDir', 'deleteBrowsingData(', 'WebViewCompat.addWebMessageListener(',
-    'safeBrowsingEnabled = false', 'getCookie(', 'SurfaceControlViewHost', 'verifySource', 'about:blank',
+    'safeBrowsingEnabled = false', 'getCookie(', 'AnimeVerifyActivity', 'verifySource', 'about:blank',
     'mediaPlaybackRequiresUserGesture = false', 'domStorageEnabled = true', 'setOf("*")', 'allowFileAccess = false', 'allowContentAccess = false',
     'WebViewCompat.addDocumentStartJavaScript(', 'shouldInterceptRequest(', 'onPageStarted(', 'onPageFinished(',
     'removeWebMessageListener(', 'web.destroy()', 'SharedMemory.unmap(', 'activity.unbindService(',
+    'onCreateWindow(', 'beginVerify(', 'endVerify(', 'usesExplicitProxyFor(', 'exclusionList', 'pacFileUrl',
+    'networkSnapshot(', 'afterEpoch != beforeEpoch', 'Runnable::run', 'unclaimedVerifyCodes',
+    'EXTRA_VISIBILITY_RECEIVER', 'verifyBackgrounded',
+    'REQUEST_VERIFY_BASE', 'expired()', 'onPageCommitVisible(', 'DnsOutcome.UNRESOLVED', '@Volatile private var closing',
   ]) assert.ok(bridge.includes(guard), guard);
-  assert.doesNotMatch(bridge, /addJavascriptInterface|hasWindowFocus\(|safeBrowsingEnabled = true|Log\.[diwe]\(/);
+  assert.doesNotMatch(bridge, /addJavascriptInterface|hasWindowFocus\(|safeBrowsingEnabled = true|Log\.[diwe]\(|FLAG_SECURE|setSecure\s*\(\s*true\s*\)|SurfaceControlViewHost/);
 });
 
 test('iOS 动漫桥在 Runner 组登记并由 Runner 的 Sources 编译', () => {

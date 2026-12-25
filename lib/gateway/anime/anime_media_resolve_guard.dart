@@ -47,7 +47,7 @@ final class AnimeMediaResolveGuard implements AnimeSourceVerificationPort {
   }
 
   @override
-  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId}) async {
+  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId, void Function()? onBackground}) async {
     final delegate = _delegate;
     if (!isSupported ||
         !_canResolve() ||
@@ -56,7 +56,12 @@ final class AnimeMediaResolveGuard implements AnimeSourceVerificationPort {
       return null;
     }
     final id = sessionId ?? newAnimeResolveSessionId();
-    return _run<AnimeSourceVerification?>(id, () => delegate.verifySource(url, sessionId: id), null, null);
+    return _run<AnimeSourceVerification?>(
+      id,
+      () => delegate.verifySource(url, sessionId: id, onBackground: onBackground),
+      null,
+      null,
+    );
   }
 
   // 同一编号可以复用。按本次回执区分会话，旧请求不能移除新请求或交付迟到的候选或凭据。

@@ -50,7 +50,7 @@ final class _Resolver implements AnimeSourceVerificationPort {
   AnimeMediaCandidate? candidate;
 
   @override
-  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId}) async {
+  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId, void Function()? onBackground}) async {
     verified.add(url);
     return const AnimeSourceVerification(cookie: 'demo=verified', userAgent: 'browser/1');
   }

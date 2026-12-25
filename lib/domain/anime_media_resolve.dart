@@ -122,14 +122,14 @@ final class AnimeSourceVerification {
 }
 
 abstract interface class AnimeSourceVerificationPort implements AnimeMediaResolvePort {
-  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId});
+  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId, void Function()? onBackground});
 }
 
 extension AnimeInteractiveResolver on AnimeMediaResolvePort {
-  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId}) {
+  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId, void Function()? onBackground}) {
     final resolver = this;
     if (resolver is AnimeSourceVerificationPort) {
-      return resolver.verifySource(url, sessionId: sessionId);
+      return resolver.verifySource(url, sessionId: sessionId, onBackground: onBackground);
     }
     return Future.value();
   }

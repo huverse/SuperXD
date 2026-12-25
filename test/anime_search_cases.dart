@@ -10,7 +10,7 @@ final class _InteractiveSource implements AnimeSourceVerificationPort {
   bool get isSupported => true;
 
   @override
-  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId}) {
+  Future<AnimeSourceVerification?> verifySource(Uri url, {String? sessionId, void Function()? onBackground}) {
     session = sessionId;
     opened.complete(url);
     return completed.future;

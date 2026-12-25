@@ -344,6 +344,110 @@ void main() {
     expect(calls.single.method, 'verifySource');
   });
 
+  testWidgets('独立验证页回传时 Android 宿主单调恢复可交付，回程退后台、超时及非 Android 退后台均拦截', (tester) async {
+    final binding = tester.binding;
+    final device = DeviceAnimeMediaResolver(canResolve: () => binding.lifecycleState == AppLifecycleState.resumed);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    mock((call) async {
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      return {'sessionId': _id(call), 'status': 'found', 'cookie': 'session=activity', 'userAgent': 'Test/2'};
+    });
+    var done = false;
+    final first = device.verifySource(Uri.parse(_page)).whenComplete(() => done = true);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(done, isFalse);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(done, isFalse);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect((await first)?.cookie, 'session=activity');
+
+    // Android 回程从 inactive 再次退回 hidden/paused（真实退后台）后再回来：立即拦截，绝不交付凭据。
+    mock((call) async {
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      return {'sessionId': _id(call), 'status': 'found', 'cookie': 'session=leaked', 'userAgent': 'Test/2'};
+    });
+    final regressed = device.verifySource(Uri.parse(_page));
+    await tester.pump(const Duration(milliseconds: 50));
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await tester.pump();
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(await regressed, isNull);
+
+    // Android 实际退后台未回到 resumed：3 秒交接限时后按 blocked 拦截，不悬挂也不交付凭据。
+    mock((call) async {
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      return {'sessionId': _id(call), 'status': 'found', 'cookie': 'session=stale', 'userAgent': 'Test/2'};
+    });
+    final timedOut = device.verifySource(Uri.parse(_page));
+    await tester.pump(const Duration(seconds: 3));
+    expect(await timedOut, isNull);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+
+    // iOS / 鸿蒙保持原有语义：进入 hidden/paused 立即拒绝，即使 3 秒内恢复前台也不交付。
+    for (final os in const [CampusOs.ios, CampusOs.ohos]) {
+      debugCampusOsOverride = os;
+      mock((call) async {
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        return {'sessionId': _id(call), 'status': 'found', 'cookie': 'session=other', 'userAgent': 'Test/2'};
+      });
+      final other = device.verifySource(Uri.parse(_page));
+      await tester.pump(const Duration(milliseconds: 50));
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(await other, isNull, reason: os.name);
+    }
+    debugCampusOsOverride = CampusOs.android;
+  });
+
+  testWidgets('原生验证页退入后台信号仅通知匹配的交互验证会话', (tester) async {
+    final reply = Completer<Object?>();
+    String? nativeId;
+    mock((call) async {
+      if (call.method == 'verifySource') {
+        nativeId = _id(call);
+        return reply.future;
+      }
+      return null;
+    });
+    var backgroundCalls = 0;
+    final pending = resolver.verifySource(Uri.parse(_page), onBackground: () => backgroundCalls++);
+    await tester.pump();
+    expect(nativeId, isNotNull);
+
+    Future<void> emitBackground(String id) async {
+      final bytes = const StandardMethodCodec().encodeMethodCall(
+        MethodCall('verifyBackgrounded', {'sessionId': id}),
+      );
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage('superxd/anime_resolve', bytes, (_) {});
+    }
+
+    await emitBackground('00000000000000000000000000000000');
+    expect(backgroundCalls, 0);
+    await emitBackground(nativeId!);
+    expect(backgroundCalls, 1);
+
+    reply.complete({'sessionId': nativeId, 'status': 'cancelled'});
+    expect(await pending, isNull);
+    await emitBackground(nativeId!);
+    expect(backgroundCalls, 1);
+  });
+
   test('复用键只在相同工作区、番源和验证会话内稳定，不泄露来源和凭据', () async {
     AnimeMediaResolveGuard createGuard() => AnimeMediaResolveGuard(resolver, canResolve: () => true);
     var guard = createGuard();

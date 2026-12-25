@@ -77,6 +77,7 @@ final class AnimeExtensionSearch {
     String id,
     AnimeMediaResolvePort bridge, {
     required Future<void> cancel,
+    void Function()? onBackground,
   }) => _withSource(id, cancel, (installed, stop) async {
     final url = _challenges.get(id);
     if (url == null || !bridge.isSupported) throw _denied;
@@ -86,7 +87,7 @@ final class AnimeExtensionSearch {
     final AnimeSourceVerification? result;
     try {
       result = await Future.any([
-        bridge.verifySource(url, sessionId: session),
+        bridge.verifySource(url, sessionId: session, onBackground: onBackground),
         stop.future.then<AnimeSourceVerification?>((_) => throw _cancelled),
       ]).timeout(const Duration(minutes: 5));
     } on TimeoutException {

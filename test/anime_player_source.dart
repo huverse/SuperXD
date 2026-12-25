@@ -38,7 +38,7 @@ class _ProbePort extends Fake implements AnimeSourcePort {
 class _ChallengePort extends Fake implements AnimeSourcePort, AnimeSourceChallengePort {
   final calls = <String>[];
   @override
-  Future<bool> verifySource(String id, {required Future<void> cancel}) async {
+  Future<bool> verifySource(String id, {required Future<void> cancel, void Function()? onBackground}) async {
     calls.add(id);
     return true;
   }
