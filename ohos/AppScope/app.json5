@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.superxd.superxd",
     "vendor": "huverse",
-    "versionCode": 20001,
-    "versionName": "2.0.0-spring.1",
+    "versionCode": 20002,
+    "versionName": "2.0.0-spring.2",
     "icon": "$media:sxd_app",
     "label": "$string:app_name"
   }
