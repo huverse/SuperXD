@@ -15,13 +15,13 @@ import 'package:superxd/local/rollout_memory.dart';
 import 'content_signing_support.dart';
 
 void animePlatformTests() {
-  test('动漫入口默认开启，远程收回与重新放开均不影响影院解析', () async {
+  test('动漫入口默认关闭，远程放开与收回均不影响影院解析', () async {
     expect(featureFlags.singleWhere((flag) => flag.id == 'toolbox.cinema.anime'), same(animeFlag));
     final memory = FileRolloutMemory.memory();
     final gate = Rollouts(memory: memory, channel: 'alpha', platform: 'android', versionCode: 1, accountId: () => null);
     addTearDown(gate.dispose);
-    expect(gate.isOn(animeFlag), isTrue);
-    for (final percent in [0, 100]) {
+    expect(gate.isOn(animeFlag), isFalse);
+    for (final percent in [100, 0]) {
       final rule = RolloutRule(id: animeFlag.id, percent: percent);
       await memory.save(RolloutConfig({rule.id: rule}), DateTime.utc(2026, 12, 23));
       expect(gate.isOn(animeFlag), percent == 100);
