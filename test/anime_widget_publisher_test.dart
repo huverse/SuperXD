@@ -164,12 +164,12 @@ void main() {
     return lifecycle;
   }
 
-  test('未接入灰度服务时默认开启，启动和恢复前台都不改写快照', () async {
+  test('未接入灰度服务时默认关闭，启动和恢复前台都不改写快照', () async {
     final lifecycle = AnimeWidgetLifecycle();
     addTearDown(lifecycle.dispose);
     lifecycle.start();
     lifecycle.resume();
-    expect(lifecycle.enabled, isTrue);
+    expect(lifecycle.enabled, isFalse);
     expect(calls, isEmpty);
   });
 

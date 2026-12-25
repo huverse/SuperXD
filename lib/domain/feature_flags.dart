@@ -30,7 +30,9 @@ const cinemaParseFlag = FeatureFlag('toolbox.cinema.parse', fallback: true);
 
 // [人工决策-2026-12-23 19:05:06] D11 动漫模式和快捷入口共用开关，开发期默认关闭。
 // [人工决策-2026-12-24 12:35:32] 动漫模式默认开启，保留远程急停开关。首次进入电影院仍显示普通模式。
-const animeFlag = FeatureFlag('toolbox.cinema.anime', fallback: true);
+// [人工决策-2026-12-25 14:43:12] 发版前将动漫模式重新设为默认隐藏（fallback: false，保留代码与远程点名开关），
+// 电影院对外仅展示普通模式，待后续体验打磨成熟后再向普通用户开放。
+const animeFlag = FeatureFlag('toolbox.cinema.anime', fallback: false);
 
 // [人工决策-2026-11-22 18:46:09] 百宝箱的「生活」与它的子模块两层灰度（用户选「两层灰度，先给你测」，没选「生活直接上、子模块灰度」「都直接全量」）：
 // 生活的开关 toolbox.life 与每个子模块自己的开关（住理生活是 toolbox.life.zhuli，随子模块登记）都默认关，先在灰度配置里点名给开发者测再放量；

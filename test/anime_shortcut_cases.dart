@@ -90,7 +90,7 @@ void animeShortcutTests() {
       final cinema = toolbox.module('cinema')!;
       final entry = cinema.shortcuts.singleWhere((item) => item.id == 'anime');
       expect((entry.label, entry.flag), ('动漫模式', animeFlag));
-      expect(entry.visible(null), isTrue, reason: '未接入灰度服务也开放动漫快捷入口');
+      expect(entry.visible(null), isFalse, reason: '未接入灰度服务时动漫快捷入口默认隐藏');
       expect((entry.builder(context) as CinemaShell).initialMode, CinemaMode.anime);
 
       final config = router.configuration;
