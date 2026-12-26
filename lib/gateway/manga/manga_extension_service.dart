@@ -475,8 +475,10 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     }
 
     var allSucceeded = true;
+    var markerWritten = false;
     try {
       await _packages.writeMarker(_retirePendingMarker, jsonEncode(cleanupIds.toList()..sort()));
+      markerWritten = true;
     } catch (error, stack) {
       allSucceeded = false;
       campusLog('[Manga] action=retire_builtin step=write_marker errorType=${error.runtimeType}\n$stack');
@@ -499,28 +501,13 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
         }
       }
 
-      if (sourceIds.isNotEmpty || orphanState) {
-        try {
-          await _gate(() async {
-            if (sourceIds.isNotEmpty) {
-              await _db.removePluginSources(_retiredBuiltinId);
-            }
-            for (final id in cleanupIds) {
-              await _db.raw.delete('manga_plugin_pref', where: 'instance_id=?', whereArgs: [id]);
-              await _db.raw.delete('manga_source_state', where: 'instance_id=?', whereArgs: [id]);
-            }
-          }, write: true);
-        } catch (error, stack) {
-          allSucceeded = false;
-          campusLog('[Manga] action=retire_builtin step=db errorType=${error.runtimeType}\n$stack');
-        }
-      }
-
+      var externalSucceeded = true;
       for (final id in cleanupIds) {
         try {
           await _preferences.remove(id);
         } catch (error, stack) {
           allSucceeded = false;
+          externalSucceeded = false;
           campusLog('[Manga] action=retire_builtin step=vault errorType=${error.runtimeType}\n$stack');
           // 偏好删除失败时仍尽力清理会话键，不因前一项抛错跳过。
           try {
@@ -537,7 +524,27 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
         await _packages.remove(_retiredBuiltinId);
       } catch (error, stack) {
         allSucceeded = false;
+        externalSucceeded = false;
         campusLog('[Manga] action=retire_builtin step=packages errorType=${error.runtimeType}\n$stack');
+      }
+
+      // 仅当待办标记已可靠落盘或外围清理全部成功时才删除数据库遗留行，避免双重故障丢失下次续清依据；
+      // 期间旧源已被 _summaries/_load/_source/_applyCatalog 严格屏蔽，不可见亦不可运行。
+      if ((sourceIds.isNotEmpty || orphanState) && (markerWritten || externalSucceeded)) {
+        try {
+          await _gate(() async {
+            if (sourceIds.isNotEmpty) {
+              await _db.removePluginSources(_retiredBuiltinId);
+            }
+            for (final id in cleanupIds) {
+              await _db.raw.delete('manga_plugin_pref', where: 'instance_id=?', whereArgs: [id]);
+              await _db.raw.delete('manga_source_state', where: 'instance_id=?', whereArgs: [id]);
+            }
+          }, write: true);
+        } catch (error, stack) {
+          allSucceeded = false;
+          campusLog('[Manga] action=retire_builtin step=db errorType=${error.runtimeType}\n$stack');
+        }
       }
 
       if (allSucceeded) {

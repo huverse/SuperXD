@@ -14,13 +14,17 @@ import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 // 发起页负责核对书目或批次。弹层接管当前路由后，仍沿用打开前的工作区代次。
 class _CategoryAccess {
-  _CategoryAccess(this.service, this._isCurrent) : _restore = service.restoreRevision;
+  _CategoryAccess(this.service, this._isCurrent)
+    : _restore = service.restoreRevision,
+      _lock = service.lockRevision;
 
   final MangaService service;
   final int _restore;
+  final int _lock;
   final bool Function() _isCurrent;
 
-  bool allowed(BuildContext context) => _isCurrent() && mangaCanAct(context, service, _restore);
+  bool allowed(BuildContext context) =>
+      _isCurrent() && mangaCanAct(context, service, _restore, lockRevision: _lock);
 
   void failed(BuildContext? context, Object error, StackTrace stack, {String message = '操作失败，请重试'}) {
     if (context != null && allowed(context)) {

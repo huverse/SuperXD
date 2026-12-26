@@ -147,7 +147,9 @@ class CampusAdaptiveNavigationBar extends StatelessWidget {
       );
     }
 
-    final showNative = active && !keyboard && !showReplacement;
+    // 仅当前顶层路由响应键盘隐藏原生底栏：避免被上层搜索页盖住时受键盘高度影响触发 hide，返回时产生重建淡入。
+    final isCurrentRoute = ModalRoute.isCurrentOf(context) ?? true;
+    final showNative = active && (!keyboard || !isCurrentRoute) && !showReplacement;
     final nativeBar = Positioned(
       left: 0,
       right: 0,

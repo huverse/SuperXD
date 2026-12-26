@@ -768,7 +768,12 @@ class MangaLibraryBatch extends ChangeNotifier {
   }
 
   // 无需覆盖分类的书由调用方一次入架，只有补分类的子集单独提交。
-  Future<bool> _addUngrouped(BuildContext context, MangaService service, bool Function() current) async {
+  Future<bool> _addUngrouped(
+    BuildContext context,
+    MangaService service,
+    bool Function() current,
+    bool Function() ownsLock,
+  ) async {
     final ungrouped = Map.fromEntries(_selected.entries.where((item) => item.value.isEmpty));
     if (ungrouped.isEmpty) return true;
     final workspace = service.workspace;
@@ -782,7 +787,7 @@ class MangaLibraryBatch extends ChangeNotifier {
     if (target != null && editable.any((group) => group.id == target)) {
       await workspace.setFavorite(ungrouped.keys.toSet(), true, categoryIds: {target});
     } else if (!await pickMangaCategories(
-      context, service, ungrouped, addToLibrary: true, isCurrent: () => _owns(context, service),
+      context, service, ungrouped, addToLibrary: true, isCurrent: ownsLock,
     )) {
       return false;
     }
@@ -796,17 +801,19 @@ class MangaLibraryBatch extends ChangeNotifier {
   Future<void> _run(BuildContext context, MangaService service, _Batch action) async {
     if (!active || _selected.isEmpty || _busy) return;
     final restore = service.restoreRevision;
+    final lock = service.lockRevision;
     final count = _selected.length;
     bool ownsBatch() => _owns(context, service);
-    bool current() => ownsBatch() && mangaCanAct(context, service, restore);
+    bool ownsLock() => ownsBatch() && service.lockRevision == lock;
+    bool current() => ownsBatch() && mangaCanAct(context, service, restore, lockRevision: lock);
     if (!current()) return;
     _action = action;
     notifyListeners();
     try {
       if (action == _Batch.categories) {
-        if (!await pickMangaCategories(context, service, _selected, isCurrent: ownsBatch)) return;
+        if (!await pickMangaCategories(context, service, _selected, isCurrent: ownsLock)) return;
       } else if (action == _Batch.download) {
-        if (!await downloadUnreadManga(context, service, _selected.keys, isCurrent: ownsBatch)) return;
+        if (!await downloadUnreadManga(context, service, _selected.keys, isCurrent: ownsLock)) return;
       } else {
         final favorite = action == _Batch.add || action == _Batch.remove;
         final confirmed = await showCampusConfirm(
@@ -823,7 +830,7 @@ class MangaLibraryBatch extends ChangeNotifier {
         if (!context.mounted || !confirmed || !current()) return;
         if (favorite) {
           final add = action == _Batch.add;
-          if (add && !await _addUngrouped(context, service, current)) return;
+          if (add && !await _addUngrouped(context, service, current, ownsLock)) return;
           if (_selected.isNotEmpty) {
             if (!current()) return;
             await service.workspace.setFavorite(_selected.keys.toSet(), add);
@@ -846,7 +853,7 @@ class MangaLibraryBatch extends ChangeNotifier {
         campusLog('[Manga] action=libraryBatch errorType=${error.runtimeType}\n$stack');
       }
     } finally {
-      if (restore != service.restoreRevision || !ownsBatch()) {
+      if (restore != service.restoreRevision || lock != service.lockRevision || !ownsBatch()) {
         _selected.clear();
         _active = false;
       } else if (_active && _selected.length < count) {

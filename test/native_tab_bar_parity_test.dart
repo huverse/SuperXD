@@ -1509,4 +1509,199 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     expect(campusPrivacyMaskDepth.value, 0);
   });
+
+  testWidgets('R2-X6 TodayCompass 首帧建树前立即关闭不残留浮层、不抛异常、深度归零且底层可点击', (tester) async {
+    final compass = TodayCompassController();
+    addTearDown(compass.dispose);
+    var underlyingTaps = 0;
+    late BuildContext hostContext;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          body: Builder(
+            builder: (context) {
+              hostContext = context;
+              return Center(
+                child: ElevatedButton(
+                  onPressed: () => underlyingTaps++,
+                  child: const Text('底层按钮'),
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // openInteractive() 与 dismiss(immediate: true) 之间不执行任何 pump（OverlayEntry.mounted 仍为 false）。
+    compass.openInteractive(
+      context: hostContext,
+      anchorRect: const Rect.fromLTWH(20, 40, 120, 44),
+      currentWeek: 5,
+      todayWeek: 5,
+      weekCount: 20,
+      termStartDate: '2026-09-01',
+      currentMode: TodayViewMode.week,
+      onCommitWeek: (_) {},
+      onCommitMode: (_) {},
+    );
+    compass.dismiss(immediate: true);
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(compass.isOpen, isFalse);
+    expect(campusOverlayDepth.value, 0);
+    expect(campusOverlayMountedDepth.value, 0);
+    await tester.tap(find.text('底层按钮'));
+    await tester.pump();
+    expect(underlyingTaps, 1, reason: '不得残留全屏 HitTestBehavior.opaque 遮罩挡住底层点击');
+  });
+
+  testWidgets('R1-X1 PIN 锁屏再重新解锁后，锁定前打开的批量操作确认弹窗不得继续写入', (tester) async {
+    debugCampusOhosOverride = true;
+    debugCampusOhosApiVersion = 26;
+    debugCampusOsOverride = CampusOs.ohos;
+    campusGlassReady.value = true;
+    final fixture = ToolboxFixture();
+    await tester.runAsync(fixture.initialize);
+    final workspace = _MangaWorkspace(pin: true);
+    final service = MangaService(
+      workspace: workspace,
+      publisher: _Publisher(),
+      filePicker: const DeviceMangaFilePicker(),
+    );
+    final runtime = ToolboxRuntime.testing(
+      catalog: toolboxCatalog,
+      store: fixture.store,
+      downloads: fixture.manager,
+      services: {MangaService.serviceId: service},
+      displayOrientation: _Display(),
+    );
+    try {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: MangaPage(runtime: runtime),
+        ),
+      );
+      await tester.pumpAndSettle();
+      // 首次 PIN 解锁（1234）
+      for (final digit in '1234'.split('')) {
+        await tester.tap(find.text(digit).first);
+        await tester.pump();
+      }
+      await tester.tap(find.text('解锁'));
+      await tester.pumpAndSettle();
+
+      // 长按进入多选并打开「未读」确认弹窗
+      await tester.longPress(find.text('合成星图'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('未读'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(find.text('标记未读'), findsOneWidget);
+
+      // 切后台触发 PIN 锁定（lockRevision 递增），回前台并再次输入 1234 解锁
+      final change = tester.binding.handleAppLifecycleStateChanged;
+      change(AppLifecycleState.resumed);
+      change(AppLifecycleState.inactive);
+      change(AppLifecycleState.hidden);
+      change(AppLifecycleState.paused);
+      await tester.pump();
+      change(AppLifecycleState.hidden);
+      change(AppLifecycleState.inactive);
+      change(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      for (final digit in '1234'.split('')) {
+        await tester.tap(find.text(digit).first);
+        await tester.pump();
+      }
+      await tester.tap(find.text('解锁'));
+      await tester.pumpAndSettle();
+
+      // 重新解锁后，锁定前残留的旧确认弹窗即使被点按确认，也绝不得写入数据库
+      if (find.text('标记未读').evaluate().isNotEmpty) {
+        await tester.tap(find.text('标记未读'));
+        await tester.pumpAndSettle();
+      }
+      expect(workspace.markAllReadCalls, 0, reason: '重新解锁后不得沿用锁定前的批量授权');
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      service.dispose();
+      await tester.runAsync(fixture.close);
+    }
+  });
+
+  testWidgets('R2-N2 被上层整页盖住的五栏页不受上层键盘影响触发 hide，返回无淡入', (tester) async {
+    debugCampusOhosOverride = true;
+    debugCampusOhosApiVersion = 26;
+    final nav = GlobalKey<NavigatorState>();
+    var keyboardInset = 0.0;
+    late StateSetter setAppState;
+    const fiveItems = [
+      CampusNavItem(label: '书架', icon: CampusIcons.library),
+      CampusNavItem(label: '更新', icon: CampusIcons.reminder),
+      CampusNavItem(label: '历史', icon: CampusIcons.history),
+      CampusNavItem(label: '浏览', icon: CampusIcons.compass),
+      CampusNavItem(label: '更多', icon: CampusIcons.manage),
+    ];
+
+    await tester.pumpWidget(
+      StatefulBuilder(
+        builder: (context, setState) {
+          setAppState = setState;
+          return MaterialApp(
+            navigatorKey: nav,
+            theme: campusTheme(),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(viewInsets: EdgeInsets.only(bottom: keyboardInset)),
+              child: child!,
+            ),
+            home: CampusAdaptiveNavScope(
+              builder: (context, nativeHeight) => Scaffold(
+                body: Stack(
+                  children: [
+                    const Center(child: Text('五栏页')),
+                    CampusAdaptiveNavigationBar(
+                      items: fiveItems,
+                      selected: 0,
+                      onSelected: (_) {},
+                      keyboard: MediaQuery.viewInsetsOf(context).bottom > 0,
+                      nativeHeight: nativeHeight,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 推入上层搜索页并在上层页弹出再收起键盘：底层五栏页全程 0 hide、0 重发 show
+    tabCalls.clear();
+    nav.currentState!.push<void>(CampusPageRoute<void>(builder: (_) => const Scaffold(body: Text('全局搜索'))));
+    await tester.pumpAndSettle();
+    setAppState(() => keyboardInset = 280);
+    await tester.pump();
+    setAppState(() => keyboardInset = 0);
+    await tester.pump();
+    nav.currentState!.pop();
+    await tester.pumpAndSettle();
+
+    expect(tabCalls.where((c) => c.method == 'hide'), isEmpty);
+    expect(tabCalls.where((c) => c.method == 'show'), isEmpty);
+    expect(lastGeometry()['visible'], isTrue);
+    expect(lastGeometry()['interactive'], isTrue);
+
+    // 回到顶层五栏页后自己弹出键盘：仍正常发 hide
+    tabCalls.clear();
+    setAppState(() => keyboardInset = 280);
+    await tester.pump();
+    expect(tabCalls.map((c) => c.method), contains('hide'));
+  });
 }

@@ -624,9 +624,12 @@ class TodayCompassController {
       _releaseMounted = null;
       if (notify && open.value) open.value = false;
       late final VoidCallback finalize;
+      var finalized = false;
       finalize = () {
+        if (finalized) return;
+        finalized = true;
         _closingEntries.remove(finalize);
-        if (entry?.mounted ?? false) entry!.remove();
+        entry?.remove();
         releaseMounted?.call();
         state?.dispose();
       };
@@ -656,7 +659,7 @@ class TodayCompassController {
     _state = null;
     _viewKey = null;
     _releaseMounted = null;
-    if (entry?.mounted ?? false) entry!.remove();
+    entry?.remove();
     releaseMounted?.call();
     state?.dispose();
     if (notify && open.value) open.value = false;
