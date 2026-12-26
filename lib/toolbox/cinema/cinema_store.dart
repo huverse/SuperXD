@@ -8,7 +8,7 @@ import 'package:superxd/toolbox/cinema/cinema_rule.dart';
 
 // 电影院自己的本机库 cinema.db（设备级，清除数据时整库删掉）：
 // - package：上次验签通过的规则包载荷（只留一份，拉不到新的就照旧用它）；
-// - consent：用过哪些源与云解析（按规则 id 与接口主机记，换了主机或新加的源要重新同意）；
+// - consent：旧版片源同意记录表（仅保留旧数据，不再读写）；
 // - history：看过的片与看到哪，最多 cinemaHistoryLimit 条、超过 cinemaHistoryLifetime 没再看的删掉（写入与读取时都清）；
 // - source_stat（第 2 版起）：各片源最近一次播成、没播成的时刻与播成那次的首帧用时（选集页排片源与标注用，人工决策见 cinema_service.dart 的 recordPlayback），
 //   每个源一行（行数不超过规则包里的源数），超过 cinemaSourceStatLifetime 没再播的删掉。

@@ -169,7 +169,7 @@ class ToolboxRuntime with WidgetsBindingObserver {
   final Future<int> Function()? versionCode;
   // 积分时长券（人工决策见 domain/pass.dart）：要用积分换时长的工具（电影院）按它拦；为空（没配中转、测试）都不拦。
   final PassAccess? passes;
-  // 功能开关（domain/feature_flags.dart 登记）：工具里灰度中的一部分（如电影院的解析）按它问；为空（没配中转、测试）当都关。
+  // 功能开关（domain/feature_flags.dart 登记）：工具里受灰度开关控制的部分（如电影院动漫模式）按它问；为空（没配中转、测试）按各开关 fallback 判定。
   final FeatureGate? features;
   final ToolboxCatalog catalog;
   // 顶层工具；子模块挂在各自的 children 下（规则见 ToolboxModule）。

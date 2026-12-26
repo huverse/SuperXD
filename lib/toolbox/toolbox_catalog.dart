@@ -9,7 +9,6 @@ import 'package:superxd/toolbox/chaoxing/chaoxing_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_shared_list_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_shell_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_shell.dart';
-import 'package:superxd/toolbox/cinema/cinema_parse_section.dart';
 import 'package:superxd/toolbox/cinema/cinema_search_section.dart';
 import 'package:superxd/toolbox/cinema/cinema_service.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_service.dart';
@@ -92,7 +91,7 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
       relay: runtime.relayUrl,
     ),
     clearedData: '片源规则与看过的记录',
-    // [人工决策-2026-12-23 19:05:06] D1 动漫模式直达由电影院登记，不占用找片与解析的分段。
+    // [人工决策-2026-12-23 19:05:06] D1 动漫模式直达由电影院登记，不占用找片分段。
     shortcuts: [
       ToolboxShortcut(
         id: 'anime',
@@ -105,7 +104,6 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
     // 首页里的几段（子模块，人工决策见 cinema_page.dart 的 _sections）：共用电影院的服务与数据，不各自登记服务与快捷入口。
     children: [
       ToolboxModule(id: CinemaSearchSection.sectionId, name: '找片', icon: CampusIcons.search, builder: (context) => const CinemaSearchSection()),
-      ToolboxModule(id: CinemaParseSection.sectionId, name: '解析', icon: CampusIcons.parse, builder: (context) => const CinemaParseSection(), flag: cinemaParseFlag),
     ],
   ),
   ToolboxModule(

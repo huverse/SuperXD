@@ -9,7 +9,7 @@ import 'content_signing.dart';
 // 电影院的片源规则包（人工决策见 lib/toolbox/cinema/cinema_service.dart 文件头：中转下发、不进公开仓库）：维护者电脑上的私有文件
 // （默认 ~/.local/share/superxd-cinema/rules.json）签成中转用的 cinema.json（{"version": 1, "envelope": 信封}，载荷是规则包的确切字节），
 // 由 tool/cinema_publish.sh 调用后传到中转，客户端打开电影院时拉取（两次至少隔一小时），不用发版。
-// 规则包写法见 lib/toolbox/cinema/cinema_rule.dart（Kazumi 的 API 模式规则加 id、海报年份备注路径与 parsers），version 每次发布加一（客户端只升不降）。
+// 规则包写法见 lib/toolbox/cinema/cinema_rule.dart（Kazumi 的 API 模式规则加 id 与海报年份备注路径），version 每次发布加一（客户端只升不降）。
 // 签名：--signing-key 可以给多把，每把都必须是源码里能签 cinema 的受信公钥（信件那把钥或离线备用钥）。
 // 运行：dart run tool/cinema_rules.dart [--in <文件>]                                         只检查格式
 //       dart run tool/cinema_rules.dart [--in <文件>] --out <cinema.json> --signing-key <私钥.pem>   生成签好的一份
@@ -40,7 +40,7 @@ Future<void> main(List<String> args) async {
   try {
     final (:package, :payload) = await readCinemaRules(File(source));
     if (out == null) {
-      stdout.writeln('[CinemaRules] action=check version=${package.version} rules=${package.rules.length} parsers=${package.parsers.length} bytes=${payload.length}');
+      stdout.writeln('[CinemaRules] action=check version=${package.version} rules=${package.rules.length} bytes=${payload.length}');
       return;
     }
     final signers = [for (final path in signingKeys) await SigningKey.fromPemFile(path, SignedContent.cinema)];

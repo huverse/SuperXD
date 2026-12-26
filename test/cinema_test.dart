@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show MethodChannel;
@@ -34,12 +33,10 @@ import 'package:superxd/toolbox/cinema/cinema_catalog.dart';
 import 'package:superxd/toolbox/cinema/cinema_detail_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 import 'package:superxd/toolbox/cinema/cinema_episodes.dart';
-import 'package:superxd/toolbox/cinema/cinema_cloud_parse.dart';
 import 'package:superxd/toolbox/cinema/cinema_http.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/cinema_models.dart';
 import 'package:superxd/toolbox/cinema/cinema_page.dart';
-import 'package:superxd/toolbox/cinema/cinema_parse_section.dart';
 import 'package:superxd/toolbox/cinema/cinema_playback_truth.dart';
 import 'package:superxd/toolbox/cinema/cinema_player_controls.dart';
 import 'package:superxd/toolbox/cinema/cinema_player_page.dart';
@@ -63,7 +60,7 @@ import 'text_fit_support.dart';
 import 'toolbox_test_support.dart';
 
 // 电影院（人工决策见 lib/toolbox/cinema/cinema_service.dart 文件头）：规则包的校验、规则引擎（搜索与苹果 CMS 选集）、播放清单改写、
-// 云解析的判定与解密、本机库的保留、服务的规则拉取与搜索聚合、本机代理、灰度开关藏起入口。全部用合成数据与假的站点，不连真实片源。
+// 本机库的保留、服务的规则拉取与搜索聚合、本机代理、灰度开关藏起入口。全部用合成数据与假的站点，不连真实片源。
 
 // 一条合成的苹果 CMS 规则（同维护者规则包的写法，地址是假的）。
 Map<String, Object?> macCmsRule(String id, String api, {String name = '合成资源'}) => {
@@ -95,20 +92,6 @@ Map<String, Object?> macCmsRule(String id, String api, {String name = '合成资
   },
 };
 
-final testCipher = (key: 'ABCDEFGHIJKLMNOP', iv: 'abcdefghijklmnop');
-
-Map<String, Object?> parserRule() => {
-  'id': 'cloud',
-  'name': '合成云解析',
-  'request': {'method': 'POST', 'url': 'https://parse.example.com/api.php', 'bodyType': 'form', 'body': {'url': '@url'}},
-  'codePath': r'$.code',
-  'okCode': '200',
-  'titlePath': r'$.title',
-  'urlPath': r'$.url',
-  'typePath': r'$.type',
-  'cipher': {'algorithm': 'aes-128-cbc', 'key': testCipher.key, 'iv': testCipher.iv},
-};
-
 List<int> packageBytes({int version = 1, int minClient = 0, List<Map<String, Object?>>? rules, List<Map<String, Object?>> catalogRules = const [], String? forward}) => utf8.encode(jsonEncode({
   'format': 1,
   'version': version,
@@ -116,7 +99,6 @@ List<int> packageBytes({int version = 1, int minClient = 0, List<Map<String, Obj
   'forward': ?forward,
   'rules': rules ?? [macCmsRule('alpha', 'https://alpha.example.com/api.php/provide/vod/'), macCmsRule('beta', 'https://beta.example.com/api.php/provide/vod', name: '另一资源')],
   'catalogRules': catalogRules,
-  'parsers': [parserRule()],
 }));
 
 // 片名目录型的源（同 wsy）：搜索请求按 @ids 取详情；目录在中转上，update 是给中转抓片名的请求（@hours、@page）。
@@ -137,11 +119,6 @@ Map<String, Object?> catalogRule(String id, String api, {String name = '目录�
       },
     },
   };
-}
-
-Future<String> encryptForTest(String plain) async {
-  final box = await AesCbc.with128bits(macAlgorithm: MacAlgorithm.empty).encrypt(utf8.encode(plain), secretKey: SecretKey(utf8.encode(testCipher.key)), nonce: utf8.encode(testCipher.iv));
-  return base64.encode(box.cipherText);
 }
 
 // 替身回复一律按 UTF-8 字节给（http.Response 的字符串构造默认按 Latin-1 编码，中文会报错）。
@@ -243,10 +220,35 @@ void main() {
       expect(package.version, 3);
       expect([for (final rule in package.rules) rule.id], ['alpha', 'beta']);
       expect(package.rules.first.host, 'alpha.example.com');
-      expect(package.parsers.single.cipher?.key, hasLength(16));
     });
 
-    test('不合格整包拒收：XPath 模式、重复 id、过滤表达式、搜索不用 @keyword、写法版本不对、密钥长度不对、太大', () {
+    test('兼容旧版与已下发规则包：顶层含空或非空 parsers 时静默忽略并正常解码', () {
+      final rules = [macCmsRule('alpha', 'https://alpha.example.com/api.php/provide/vod/')];
+      final emptyParsers = utf8.encode(jsonEncode({'format': 1, 'version': 10, 'minClient': 0, 'rules': rules, 'parsers': <Object?>[]}));
+      final legacyParsers = utf8.encode(jsonEncode({
+        'format': 1,
+        'version': 3,
+        'minClient': 0,
+        'rules': rules,
+        'parsers': [
+          {
+            'id': 'legacy',
+            'name': '旧解析',
+            'request': {'method': 'POST', 'url': 'https://parse.example.com/api.php', 'bodyType': 'form', 'body': {'url': '@url'}},
+            'codePath': r'$.code',
+            'okCode': '200',
+            'urlPath': r'$.url',
+            'cipher': {'algorithm': 'aes-128-cbc', 'key': 'short', 'iv': 'short'},
+          },
+        ],
+      }));
+      final v10 = decodeCinemaPackage(emptyParsers);
+      expect((v10.version, v10.rules.single.id), (10, 'alpha'));
+      final v3 = decodeCinemaPackage(legacyParsers);
+      expect((v3.version, v3.rules.single.id), (3, 'alpha'));
+    });
+
+    test('不合格整包拒收：XPath 模式、重复 id、过滤表达式、搜索不用 @keyword、写法版本不对、太大', () {
       void rejects(Object? Function(Map<String, Object?> rule) edit, {Map<String, Object?>? package}) {
         final rule = macCmsRule('alpha', 'https://alpha.example.com/api.php');
         final changed = edit(rule);
@@ -259,7 +261,6 @@ void main() {
       rejects((rule) => rule..['searchApiConfig'] = {...(rule['searchApiConfig'] as Map), 'listPath': r'$.list[?(@.x)]'});
       rejects((rule) => rule..['searchApiConfig'] = {...(rule['searchApiConfig'] as Map), 'request': {'method': 'GET', 'url': 'https://a.example.com/'}});
       rejects((rule) => null, package: {'format': 2, 'version': 1, 'rules': [macCmsRule('alpha', 'https://a.example.com/')]});
-      rejects((rule) => null, package: {'format': 1, 'version': 1, 'rules': [macCmsRule('alpha', 'https://a.example.com/')], 'parsers': [parserRule()..['cipher'] = {'algorithm': 'aes-128-cbc', 'key': 'short', 'iv': testCipher.iv}]});
       expect(() => decodeCinemaPackage(List.filled(cinemaPackageMaxBytes + 1, 32)), throwsA(isA<CinemaRuleException>()));
     });
 
@@ -298,11 +299,16 @@ void main() {
       final request = prepareCinemaRequest(rule.search.request, {'keyword': '合成 片名&'});
       expect(request.uri.host, 'alpha.example.com');
       expect(request.uri.queryParameters, {'ac': 'detail', 'wd': '合成 片名&'});
-      final parser = decodeCinemaPackage(packageBytes()).parsers.single;
-      final post = prepareCinemaRequest(parser.request, {'url': 'https://v.example.com/x?a=1'});
+      const formRequest = CinemaRequest(
+        method: 'POST',
+        url: 'https://alpha.example.com/api.php',
+        bodyType: 'form',
+        body: {'wd': '@keyword', 'page': '1'},
+      );
+      final post = prepareCinemaRequest(formRequest, {'keyword': '合成 片名&'});
       expect(post.method, 'POST');
       expect(post.headers['content-type'], 'application/x-www-form-urlencoded');
-      expect(post.body, 'url=${Uri.encodeQueryComponent('https://v.example.com/x?a=1')}');
+      expect(post.body, 'wd=${Uri.encodeQueryComponent('合成 片名&')}&page=1');
       expect(() => prepareCinemaRequest(rule.search.request, const {}), throwsA(isA<CinemaRuleException>()));
     });
 
@@ -514,47 +520,6 @@ void main() {
     });
   });
 
-  group('云解析', () {
-    final parser = decodeCinemaPackage(packageBytes()).parsers.single;
-
-    test('code 不论数字还是字符串的 200 都算成功，地址按 AES-128-CBC 解开；3 分钟内同一地址走缓存，重新解析跳过缓存', () async {
-      var calls = 0;
-      final cipher = await encryptForTest('https://media.example.com/a.m3u8');
-      final client = MockClient((request) async {
-        calls++;
-        expect(request.body, 'url=${Uri.encodeQueryComponent('https://v.example.com/x')}');
-        return reply(jsonEncode({'code': calls.isOdd ? 200 : '200', 'msg': '解析成功', 'title': '合成_01', 'url': cipher, 'type': 'm3u8'}), 200, headers: {'content-type': 'text/html'});
-      });
-      var now = DateTime.utc(2026, 11, 20);
-      final cloud = CinemaCloudParse(CinemaHttp(client: client), now: () => now);
-      final first = await cloud.parse(parser, 'https://v.example.com/x');
-      expect((first.title, first.type, first.url, first.direct), ('合成_01', 'm3u8', 'https://media.example.com/a.m3u8', false));
-      await cloud.parse(parser, 'https://v.example.com/x');
-      expect(calls, 1);
-      await cloud.parse(parser, 'https://v.example.com/x', fresh: true);
-      expect(calls, 2);
-      now = now.add(CinemaCloudParse.cacheLifetime);
-      await cloud.parse(parser, 'https://v.example.com/x');
-      expect(calls, 3);
-    });
-
-    test('业务码不是 200、没有地址、解不开都报原因；输入本身是媒体直链时不发请求', () async {
-      final replies = [
-        {'code': 404, 'msg': '解析失败'},
-        {'code': '200', 'title': 'x'},
-        {'code': 200, 'url': 'bm90LWFlcw=='},
-      ];
-      var calls = 0;
-      final cloud = CinemaCloudParse(CinemaHttp(client: MockClient((request) async => reply(jsonEncode(replies[calls++]), 200))));
-      for (var index = 0; index < replies.length; index++) {
-        await expectLater(cloud.parse(parser, 'https://v.example.com/$index'), throwsA(isA<CinemaParseException>()));
-      }
-      final direct = await cloud.parse(parser, 'https://cdn.example.com/a.mp4');
-      expect(direct.direct, isTrue);
-      expect(calls, replies.length);
-    });
-  });
-
   group('本机库与服务', () {
     late ToolboxFixture fixture;
     setUp(() async {
@@ -604,7 +569,7 @@ void main() {
       return service;
     }
 
-    // 11-22 Codex 复核 P1：选集与解析结果都不签名，里面的地址可能指向手机所在的内网。
+    // 11-22 Codex 复核 P1：选集结果不签名，里面的地址可能指向手机所在的内网。
     test('交给播放器的地址只认公网：本机、内网的直链与清单报「地址不对」，不去取', () async {
       var requests = 0;
       final service = await open(() async => packageBytes(), client: MockClient((request) async {
@@ -1756,38 +1721,6 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('首次云解析直接请求，回显 HTTP 状态且不展示响应内容', (tester) async {
-      final requests = <http.Request>[];
-      final (_, service) = await openCinemaForPage(tester, client: MockClient((request) async {
-        requests.add(request);
-        return reply('合成私密内容', 503);
-      }));
-      await tester.runAsync(service.rules);
-      await tester.pumpWidget(MaterialApp(
-        theme: campusTheme(),
-        home: Scaffold(
-          body: CinemaScope(
-            service: service,
-            history: const [],
-            busy: (_, _) {},
-            child: const CustomScrollView(slivers: [CinemaParseSection()]),
-          ),
-        ),
-      ));
-      const url = 'https://film.example.com/watch/123';
-      await tester.enterText(find.byType(TextField), url);
-      await tester.pump();
-      await tester.tap(find.text('解析并播放'));
-      await tester.pumpAndSettle();
-      expect(find.text('使用云解析'), findsNothing);
-      expect(requests.single.url.host, 'parse.example.com');
-      expect(requests.single.bodyFields['url'], url);
-      expect(find.textContaining('HTTP 503'), findsOneWidget);
-      expect(find.textContaining('合成私密内容'), findsNothing);
-      expect(await tester.runAsync(service.store.consents), isEmpty);
-      await tester.pumpWidget(const SizedBox());
-    });
-
     for (final edit in ['清空', '改词', '改词再复原']) {
       testWidgets('片源规则尚未就绪时$edit，规则就绪后不再搜索旧词', (tester) async {
         final service = _PendingRules();
@@ -1825,10 +1758,10 @@ void main() {
       });
     }
 
-    Future<_PendingSearch> showPendingSearch(WidgetTester tester, {_CinemaPass? passes}) async {
+    Future<_PendingSearch> showPendingSearch(WidgetTester tester, {_CinemaPass? passes, VoidCallback? onSwitchToAnime}) async {
       final service = _PendingSearch();
       final runtime = _SearchRuntime(service, passes);
-      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: CinemaPage(runtime: runtime)));
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: CinemaPage(runtime: runtime, onSwitchToAnime: onSwitchToAnime)));
       await tester.pump();
       await tester.enterText(find.byType(TextField), '甲片');
       await tester.tap(find.text('搜索'));
@@ -1874,24 +1807,22 @@ void main() {
       });
     }
 
-    testWidgets('搜索挂起时被时长券锁定，解锁后可立即切换分段', (tester) async {
+    testWidgets('搜索挂起时被时长券锁定，解锁后忙碌状态清零并恢复管理操作', (tester) async {
       final passes = _CinemaPass();
       addTearDown(passes.events.close);
-      final service = await showPendingSearch(tester, passes: passes);
-      await tester.tap(find.text('解析'));
-      await tester.pump();
-      expect(find.text('视频页面地址'), findsNothing);
+      final service = await showPendingSearch(tester, passes: passes, onSwitchToAnime: () {});
+      CinemaModeTitle title() => tester.widget<CinemaModeTitle>(find.byType(CinemaModeTitle));
+      expect(title().onSwitch, isNull);
       passes.setLocked(true);
       await tester.pump();
       expect(find.byType(CinemaSearchSection, skipOffstage: false), findsNothing);
       expect(find.text('用积分换时长'), findsOneWidget);
       expect(service.cancelled, isTrue);
+      expect(title().onSwitch, isNotNull);
       passes.setLocked(false);
       await tester.pump();
       expect(find.text('片名'), findsOneWidget);
-      await tester.tap(find.text('解析'));
-      await tester.pump();
-      expect(find.text('视频页面地址'), findsOneWidget);
+      expect(title().onSwitch, isNotNull);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -3146,45 +3077,59 @@ void main() {
       expect(toolboxVisible(plain), isTrue);
     });
 
-    testWidgets('解析在开关 toolbox.cinema.parse 后面（默认开，保留远程急停）：默认与开着显示切换，关着只有找片、页面开着时被关掉就回到找片', (tester) async {
-      expect(featureFlags, contains(cinemaParseFlag));
-      expect((cinemaParseFlag.id, cinemaParseFlag.fallback), ('toolbox.cinema.parse', true));
+    testWidgets('正式注册表下电影院仅留找片（不显示分段切换），多段子模块开关关闭时退回首段并清零忙碌态', (tester) async {
       final (fixture, service) = await openCinemaForPage(tester);
-      Future<void> show(FeatureGate? features) async {
-        final runtime = ToolboxRuntime.testing(catalog: toolboxCatalog, store: fixture.store, downloads: fixture.manager, services: {CinemaService.serviceId: service}, features: features);
+      Future<void> show(ToolboxCatalog catalog, FeatureGate? features) async {
+        final runtime = ToolboxRuntime.testing(catalog: catalog, store: fixture.store, downloads: fixture.manager, services: {CinemaService.serviceId: service}, features: features);
         await tester.pumpWidget(const SizedBox());
         await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: CinemaPage(runtime: runtime)));
         await settleUntil(tester, () => find.text('片名').evaluate().isNotEmpty);
       }
 
-      await show(null);
+      await show(toolboxCatalog, null);
       expect(find.text('片名'), findsOneWidget);
-      expect(find.text('找片'), findsOneWidget);
-      expect(find.text('解析'), findsOneWidget);
-
-      await show(_Gate({}));
-      expect(find.text('片名'), findsOneWidget);
-      expect(find.text('解析'), findsNothing);
       expect(find.text('找片'), findsNothing);
+      expect(find.text('解析'), findsNothing);
 
-      final gate = _Gate({cinemaParseFlag.id});
-      await show(gate);
-      await tester.tap(find.text('解析'));
+      List<ToolboxModule> twoSections(ToolboxRuntime runtime) => [
+        ToolboxModule(
+          id: CinemaService.serviceId,
+          name: '电影院',
+          icon: Icons.movie,
+          builder: (context) => CinemaPage(runtime: runtime),
+          children: [
+            ToolboxModule(id: CinemaSearchSection.sectionId, name: '找片', icon: Icons.search, builder: (context) => const CinemaSearchSection()),
+            ToolboxModule(
+              id: 'cinema.extra',
+              name: '附加段',
+              icon: Icons.extension,
+              builder: (context) => const SliverToBoxAdapter(key: ValueKey('extra-section'), child: Text('附加内容')),
+              flag: flagOn,
+            ),
+          ],
+        ),
+      ];
+
+      final gate = _Gate({flagOn.id});
+      await show(twoSections, gate);
+      expect(find.text('找片'), findsOneWidget);
+      expect(find.text('附加段'), findsOneWidget);
+      await tester.tap(find.text('附加段'));
       await tester.pump();
-      expect(find.text('视频页面地址'), findsOneWidget);
-      CinemaScope.of(tester.element(find.byType(CinemaParseSection))).busy(CinemaParseSection.sectionId, true);
+      expect(find.text('附加内容'), findsOneWidget);
+      CinemaScope.of(tester.element(find.byKey(const ValueKey('extra-section')))).busy('cinema.extra', true);
       await tester.pump();
       await tester.tap(find.text('找片'));
       await tester.pump();
-      expect(find.text('视频页面地址'), findsOneWidget);
-      gate.turn(cinemaParseFlag.id, enabled: false);
+      expect(find.text('附加内容'), findsOneWidget);
+      gate.turn(flagOn.id, enabled: false);
       await tester.pump();
-      expect(find.text('解析'), findsNothing);
-      expect(find.text('视频页面地址'), findsNothing);
+      expect(find.text('附加段'), findsNothing);
+      expect(find.text('附加内容'), findsNothing);
       expect(find.text('片名'), findsOneWidget);
-      gate.turn(cinemaParseFlag.id, enabled: true);
+      gate.turn(flagOn.id, enabled: true);
       await tester.pump();
-      expect(find.text('视频页面地址'), findsOneWidget);
+      expect(find.text('附加内容'), findsOneWidget);
       await tester.tap(find.text('找片'));
       await tester.pump();
       expect(find.text('片名'), findsOneWidget);

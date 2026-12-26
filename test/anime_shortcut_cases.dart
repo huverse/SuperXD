@@ -37,7 +37,6 @@ class AnimeTestGate implements FeatureGate {
 
   final _updates = StreamController<void>.broadcast(sync: true);
   bool _enabled;
-  bool _parseEnabled = cinemaParseFlag.fallback;
 
   @override
   Stream<void> get changes => _updates.stream;
@@ -45,17 +44,11 @@ class AnimeTestGate implements FeatureGate {
   @override
   bool isOn(FeatureFlag flag) => switch (flag) {
     animeFlag => _enabled,
-    cinemaParseFlag => _parseEnabled,
     _ => flag.fallback,
   };
 
   void enable(bool value) {
     _enabled = value;
-    _updates.add(null);
-  }
-
-  void enableParse(bool value) {
-    _parseEnabled = value;
     _updates.add(null);
   }
 

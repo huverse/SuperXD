@@ -367,22 +367,19 @@ void main() {
     });
   });
 
-  testWidgets('普通影院保留找片与解析，往返动漫页不重开工作区或丢失片名', (tester) async {
+  testWidgets('普通影院仅保留找片，往返动漫页不重开工作区或丢失片名', (tester) async {
     await _withApp(tester, (app) async {
       await app.show(CinemaMode.normal);
       await tester.see(find.text('片名'));
       expect(app.handles, isEmpty);
-      await tester.tapWhenReady(find.text('解析'));
-      await tester.see(find.text('视频页面地址'));
-      await tester.tapWhenReady(find.text('找片'));
-      await tester.see(find.text('片名'));
+      expect(find.text('解析'), findsNothing);
       await tester.enterText(find.byType(TextField), '合成电影');
       for (var i = 0; i < 2; i++) {
         await tester.tapWhenReady(find.byTooltip('切换模式'));
         await tester.tapWhenReady(find.text('动漫模式（番剧追更与弹幕）'));
         await tester.see(find.text('合成新番'));
         await tester.tapWhenReady(find.byTooltip('切换模式'));
-        await tester.tapWhenReady(find.text('普通模式（影视找片与解析）'));
+        await tester.tapWhenReady(find.text('普通模式（影视找片）'));
         await tester.see(find.text('合成电影'));
       }
       expect(app.bindings, 1);

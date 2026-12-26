@@ -172,7 +172,7 @@ export class FlagConfigResponseDto extends FlagConfigDto {
   @ApiProperty({ description: '自动暂停的分批更新开关名（app_update.<渠道>.<版本号>），不签名', type: [String] }) paused: string[];
 }
 
-// 电影院的片源规则包（人工决策见客户端 lib/toolbox/cinema/cinema_service.dart 文件头）：只有签名信封，载荷（片源规则与云解析）只由客户端验签后解码；
+// 电影院的片源规则包（人工决策见客户端 lib/toolbox/cinema/cinema_service.dart 文件头）：只有签名信封，载荷（片源规则）只由客户端验签后解码；
 // 还没放文件时信封为空，客户端照旧用本机缓存的。
 export class CinemaRulesDto {
   @ApiProperty({ description: '文件写法版本，固定 1' }) @IsIn([1]) version: 1;

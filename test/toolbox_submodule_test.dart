@@ -10,7 +10,6 @@ import 'package:superxd/domain/unlock.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_symbols.dart';
 import 'package:superxd/theme/campus_theme.dart';
-import 'package:superxd/toolbox/cinema/cinema_parse_section.dart';
 import 'package:superxd/toolbox/cinema/cinema_search_section.dart';
 import 'package:superxd/toolbox/cinema/cinema_service.dart';
 import 'package:superxd/toolbox/toolbox_catalog.dart';
@@ -140,11 +139,11 @@ void main() {
       expect(toolboxRedirect(roots, '/toolbox/manga', features: gate), isNull);
     });
 
-    test('电影院的找片与解析是登记的两段，解析默认开启并保留开关 toolbox.cinema.parse；电影院与生活不经开关（11-27 删掉），生活与实验室由框架列出子模块', () {
+    test('电影院仅登记找片一段且不包含云解析开关；电影院与生活不经开关（11-27 删掉），生活与实验室由框架列出子模块', () {
       final roots = toolboxCatalog(fixture.runtime);
       final cinema = roots.singleWhere((module) => module.id == CinemaService.serviceId);
       expect((cinema.flag, toolboxVisible(cinema)), (null, true));
-      expect([for (final section in cinema.children) (section.id, section.name, section.flag)], [(CinemaSearchSection.sectionId, '找片', null), (CinemaParseSection.sectionId, '解析', cinemaParseFlag)]);
+      expect([for (final section in cinema.children) (section.id, section.name, section.flag)], [(CinemaSearchSection.sectionId, '找片', null)]);
       final life = roots.singleWhere((module) => module.id == 'life');
       expect((life.name, life.flag, life.builder), ('生活', null, null));
       expect(toolboxVisible(life), isTrue);
@@ -165,7 +164,7 @@ void main() {
       expect(toolboxRedirect(roots, '/toolbox/lab', features: panacheOn), isNull);
       expect(toolboxRedirect(roots, '/toolbox/lab/panache', features: panacheOn), isNull);
       expect(featureFlags.map((flag) => flag.id), contains(panacheFlag.id));
-      expect(featureFlags.map((flag) => flag.id), isNot(anyOf(contains('toolbox.cinema'), contains('toolbox.life'), contains('toolbox.life.zhuli'), contains('toolbox.lab'))));
+      expect(featureFlags.map((flag) => flag.id), isNot(anyOf(contains('toolbox.cinema'), contains('toolbox.cinema.parse'), contains('toolbox.life'), contains('toolbox.life.zhuli'), contains('toolbox.lab'))));
     });
 
     test('路径按 id 的点分层；有自己路由的只有顶层工具与框架列出的子模块；清除数据的内容按子模块写', () {
