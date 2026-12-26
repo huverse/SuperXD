@@ -15,6 +15,7 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
@@ -25,6 +26,23 @@ import 'manga_ui_support.dart';
 import 'toolbox_test_support.dart';
 
 Finder _navigation(String label) => find.descendant(of: find.byType(CampusNavigationBar), matching: find.text(label));
+
+Future<void> _selectNavigation(WidgetTester tester, String label) async {
+  final nativeBars = find.byType(NativeTabBar).evaluate();
+  if (nativeBars.isNotEmpty) {
+    final bar = nativeBars.first.widget as NativeTabBar;
+    final index = bar.items.indexWhere((item) => item.title == label);
+    expect(index, greaterThanOrEqualTo(0), reason: 'NativeTabBar 应包含 $label');
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      'superxd/tab_bar',
+      const StandardMethodCodec().encodeMethodCall(MethodCall('select', index)),
+      (_) {},
+    );
+    await tester.pumpAndSettle();
+    return;
+  }
+  await tester.tapWhenReady(_navigation(label));
+}
 
 final _tabs = find.byWidgetPredicate((widget) => widget is MangaTabs && widget.equal);
 
@@ -260,7 +278,7 @@ void main() {
 
   testWidgets('iOS 在浏览正文右滑优先翻页，图源边界不误退，离开正文仍可侧滑返回', (tester) async {
     await _withEmptyLibrary(tester, () async {
-      await tester.tapWhenReady(_navigation('浏览'));
+      await _selectNavigation(tester, '浏览');
       await tester.tapWhenReady(_tab('扩展'));
       await tester.see(find.text('一键添加 SuperXD 插件中心').hitTestable());
       Future<void> swipe(double y) async {
@@ -296,7 +314,7 @@ void main() {
     }
 
     await _withEmptyLibrary(tester, () async {
-      await tester.tapWhenReady(_navigation('浏览'));
+      await _selectNavigation(tester, '浏览');
       await tester.tapWhenReady(_tab('扩展'));
       final title = find.text(MangaTestFeedPlugin.pluginName);
       await tester.see(title.hitTestable());

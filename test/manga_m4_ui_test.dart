@@ -32,6 +32,7 @@ import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/manga/manga_backup_page.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
 import 'package:superxd/toolbox/manga/manga_categories_page.dart';
@@ -1023,6 +1024,22 @@ void main() {
 
   Future<void> tap(WidgetTester tester, String label, {bool tooltip = false}) async {
     final target = tooltip ? find.byTooltip(label) : find.text(label);
+    if (!tooltip && target.evaluate().isEmpty) {
+      final nativeBars = find.byType(NativeTabBar).evaluate();
+      if (nativeBars.isNotEmpty) {
+        final bar = nativeBars.first.widget as NativeTabBar;
+        final index = bar.items.indexWhere((item) => item.title == label);
+        if (index >= 0) {
+          await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+            'superxd/tab_bar',
+            const StandardMethodCodec().encodeMethodCall(MethodCall('select', index)),
+            (_) {},
+          );
+          await tester.pumpAndSettle();
+          return;
+        }
+      }
+    }
     if (target.hitTestable().evaluate().isEmpty) {
       await tester.ensureVisible(target);
       await tester.pumpAndSettle();
