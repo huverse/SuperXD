@@ -397,7 +397,14 @@ void _integration() {
       await _see(tester, find.text('已选 1 本'));
       await swipe();
       expect(find.byTooltip('书架操作'), findsOneWidget);
-      await _tap(tester, find.text('历史'));
+      expect(find.byType(NativeTabBar), findsOneWidget);
+      expect(find.bySemanticsLabel('历史'), findsOneWidget);
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        'superxd/tab_bar',
+        const StandardMethodCodec().encodeMethodCall(const MethodCall('select', 2)),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
       await _tap(tester, find.byTooltip('搜索历史'));
       await _see(tester, find.byType(TextField));
       await swipe();

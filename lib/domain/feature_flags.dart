@@ -15,7 +15,7 @@ abstract interface class FeatureGate {
 
 // [人工决策-2026-11-23 22:09:09] 电影院、生活与住理生活全量（用户要求「解禁所有灰度测试功能」，选「配置放到 100%」，没选「代码里删掉开关」）：
 // 灰度配置里这三个开关写 100%，代码与 fallback 不动，开关留作远程急停（住理碰真钱与私有接口，出事改配置一小时内关掉）；
-// 稳定一两个版本后照上面的规矩删掉这三项、代码里的判断与配置里的同名开关。电影院的解析不在内（用户选「继续关着」，见 cinemaParseFlag）。
+// 稳定一两个版本后照上面的规矩删掉这三项、代码里的判断与配置里的同名开关。电影院的解析不在内（用户当时选「继续关着」，后于 2026-12-26 彻底移除）。
 // [人工决策-2026-11-27 13:14:15] 照上一条删掉 toolbox.cinema、toolbox.life、toolbox.life.zhuli（用户选「现在删代码」，没选「再等几天数据」：
 // 41–44 四个版本全量下没用到急停，用户量小、再等也攒不出能说明问题的数据）。电影院、生活与住理生活从此不经开关、一直显示。
 // 私有灰度配置里的三项先留着：44 及以前的版本 fallback 是关，配置里没了就会藏起这三个工具，等它们都低于最低可用版本再删。
@@ -26,7 +26,8 @@ abstract interface class FeatureGate {
 
 // [人工决策-2026-11-20 22:39:37] 电影院的「解析」（播放页地址交给云解析）原默认关（规则包第 4 版拿掉云解析源，直链照样能播）；
 // 2026-12-21 起改为默认开启（保留开关作为远程急停）。
-const cinemaParseFlag = FeatureFlag('toolbox.cinema.parse', fallback: true);
+// [人工决策-2026-12-26 19:55:00] 维护者决定彻底移除电影院云解析功能与开关 toolbox.cinema.parse（删除云解析代码及解析分段，
+// 电影院普通模式仅保留找片）；私有远程灰度配置可继续保留同名条目，兼容仍在查询 toolbox.cinema.parse 的旧版客户端。
 
 // [人工决策-2026-12-23 19:05:06] D11 动漫模式和快捷入口共用开关，开发期默认关闭。
 // [人工决策-2026-12-24 12:35:32] 动漫模式默认开启，保留远程急停开关。首次进入电影院仍显示普通模式。
@@ -59,4 +60,4 @@ const panacheFlag = FeatureFlag('toolbox.lab.panache', fallback: true);
 // [人工决策-2026-12-18 17:20:23] 1A 漫画是百宝箱的设备级独立工具，免教务登录；2026-12-21 起改为默认开启（保留开关作为远程急停）。
 const mangaFlag = FeatureFlag('toolbox.manga', fallback: true);
 
-const featureFlags = <FeatureFlag>[cinemaParseFlag, pangguaiFlag, panacheFlag, mangaFlag, animeFlag];
+const featureFlags = <FeatureFlag>[pangguaiFlag, panacheFlag, mangaFlag, animeFlag];

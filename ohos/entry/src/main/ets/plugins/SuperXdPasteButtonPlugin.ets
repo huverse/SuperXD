@@ -9,6 +9,7 @@ import {
   MethodResult,
 } from '@ohos/flutter_ohos';
 import { nativeErrorCode } from './NativeError';
+import { SuperXdHostState } from './SuperXdHostState';
 
 const TAG = 'SuperXdPasteButton';
 const CHANNEL_NAME = 'superxd/paste_button';
@@ -83,6 +84,8 @@ export class SuperXdPasteButtonCoordinator {
   private static instance: SuperXdPasteButtonCoordinator | null = null;
   private observer: SuperXdPasteButtonObserver | null = null;
   private resultCallback: SuperXdPasteResultCallback | null = null;
+  private foreground: boolean = true;
+  private generation: number = 0;
 
   private state: SuperXdPasteButtonSnapshot = {
     id: '',
@@ -132,6 +135,16 @@ export class SuperXdPasteButtonCoordinator {
     this.resultCallback = callback;
   }
 
+  setForeground(active: boolean): void {
+    if (this.foreground === active) {
+      return;
+    }
+    this.foreground = active;
+    if (!active) {
+      this.applyHide(null);
+    }
+  }
+
   applySync(
     id: string,
     visible: boolean,
@@ -144,15 +157,23 @@ export class SuperXdPasteButtonCoordinator {
     fontColorHex: string,
     bgColorHex: string
   ): void {
+    if (!this.foreground) {
+      this.applyHide(null);
+      return;
+    }
+    const nextMounted = id.length > 0 && visible && width >= 48 && height >= 32;
+    if (this.state.id !== id || this.state.mounted !== nextMounted) {
+      this.generation++;
+    }
     this.state = {
-      id,
-      mounted: id.length > 0 && visible && width >= 48 && height >= 32,
-      visible: id.length > 0 && visible && width >= 48 && height >= 32,
+      id: nextMounted ? id : '',
+      mounted: nextMounted,
+      visible: nextMounted,
       x,
       y,
       width,
       height,
-      fontSize: clamp(fontSize, 12, 20),
+      fontSize: clamp(fontSize, 12, 24),
       iconSize: clamp(iconSize, 14, 22),
       fontColorHex,
       bgColorHex,
@@ -164,13 +185,28 @@ export class SuperXdPasteButtonCoordinator {
     if (id !== null && id.length > 0 && this.state.id !== id) {
       return;
     }
+    if (this.state.id.length > 0 || this.state.mounted || this.state.visible) {
+      this.generation++;
+    }
     this.state.id = '';
     this.state.mounted = false;
     this.state.visible = false;
     this.emit();
   }
 
+  private isClickStillValid(id: string, clickGeneration: number): boolean {
+    return this.foreground &&
+      this.generation === clickGeneration &&
+      this.state.mounted &&
+      this.state.visible &&
+      this.state.id === id;
+  }
+
   async handlePasteClick(id: string, authorized: boolean, authErrorCode?: number): Promise<void> {
+    const clickGeneration = this.generation;
+    if (!this.isClickStillValid(id, clickGeneration)) {
+      return;
+    }
     if (!authorized) {
       hilog.warn(0x0000, TAG, 'paste auth rejected code=%{public}d', authErrorCode ?? -1);
       this.resultCallback?.(id, null, 'AUTH_FAILED');
@@ -180,8 +216,14 @@ export class SuperXdPasteButtonCoordinator {
       const board = pasteboard.getSystemPasteboard();
       const pasteData = await board.getData();
       const text = await extractPasteText(pasteData);
+      if (!this.isClickStillValid(id, clickGeneration)) {
+        return;
+      }
       this.resultCallback?.(id, text, null);
     } catch (err) {
+      if (!this.isClickStillValid(id, clickGeneration)) {
+        return;
+      }
       const error = err as BusinessError;
       hilog.warn(0x0000, TAG, 'pasteboard.getData failed code=%{public}d', nativeErrorCode(error));
       this.resultCallback?.(id, null, 'READ_FAILED');
@@ -195,6 +237,12 @@ export class SuperXdPasteButtonCoordinator {
 
 export class SuperXdPasteButtonPlugin implements FlutterPlugin, MethodCallHandler {
   private channel: MethodChannel | null = null;
+  private readonly onForegroundCallback = (): void => {
+    SuperXdPasteButtonCoordinator.getInstance().setForeground(true);
+  };
+  private readonly onBackgroundCallback = (): void => {
+    SuperXdPasteButtonCoordinator.getInstance().setForeground(false);
+  };
 
   getUniqueClassName(): string {
     return TAG;
@@ -203,7 +251,12 @@ export class SuperXdPasteButtonPlugin implements FlutterPlugin, MethodCallHandle
   onAttachedToEngine(binding: FlutterPluginBinding): void {
     this.channel = new MethodChannel(binding.getBinaryMessenger(), CHANNEL_NAME);
     this.channel.setMethodCallHandler(this);
-    SuperXdPasteButtonCoordinator.getInstance().setResultCallback(
+    const hostState = SuperXdHostState.getInstance();
+    const coordinator = SuperXdPasteButtonCoordinator.getInstance();
+    coordinator.setForeground(hostState.isForeground());
+    hostState.addForegroundListener(this.onForegroundCallback);
+    hostState.addBackgroundListener(this.onBackgroundCallback);
+    coordinator.setResultCallback(
       (id: string, text: string | null, errorCode: string | null) => {
         const payload = new Map<string, Object>();
         payload.set('id', id);
@@ -219,6 +272,9 @@ export class SuperXdPasteButtonPlugin implements FlutterPlugin, MethodCallHandle
   }
 
   onDetachedFromEngine(_binding: FlutterPluginBinding): void {
+    const hostState = SuperXdHostState.getInstance();
+    hostState.removeForegroundListener(this.onForegroundCallback);
+    hostState.removeBackgroundListener(this.onBackgroundCallback);
     SuperXdPasteButtonCoordinator.getInstance().setResultCallback(null);
     SuperXdPasteButtonCoordinator.getInstance().applyHide(null);
     this.channel?.setMethodCallHandler(null);

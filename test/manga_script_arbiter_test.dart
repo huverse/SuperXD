@@ -10,9 +10,10 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/network_policy.dart';
-import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
 import 'package:superxd/gateway/manga/manga_script_arbiter.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
+
+import 'manga_test_plugin_support.dart';
 
 const _spin = '''
 defineMangaSource({
@@ -106,7 +107,8 @@ void main() {
   });
 
   final decrypt = MangaImageDecryptSpec.fromJson({'algorithm': 'aes-cbc', 'key': '合成测试', 'ivPrefixBytes': 16});
-  final manifest = bundledMangaPlugin.manifest;
+  final package = MangaTestFeedPlugin.buildPackage();
+  final manifest = package.manifest;
   final target = manifest.network.singleWhere((rule) => rule.purpose == 'image').origin.resolve('/page');
 
   Future<Uint8List> read(http.Response response, {bool declared = true}) async {
@@ -121,7 +123,7 @@ void main() {
     try {
       return await executor.image(
         mangaLocalRequest(MangaPurpose.read),
-        bundledMangaPlugin,
+        package,
         manifest.sources.single,
         target,
         decrypt: declared ? decrypt : null,

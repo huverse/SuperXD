@@ -768,7 +768,13 @@ class MangaLibraryBatch extends ChangeNotifier {
   }
 
   // 无需覆盖分类的书由调用方一次入架，只有补分类的子集单独提交。
-  Future<bool> _addUngrouped(BuildContext context, MangaService service, bool Function() current) async {
+  Future<bool> _addUngrouped(
+    BuildContext context,
+    MangaService service,
+    bool Function() current,
+    bool Function() ownsBatch,
+    VoidCallback refreshLock,
+  ) async {
     final ungrouped = Map.fromEntries(_selected.entries.where((item) => item.value.isEmpty));
     if (ungrouped.isEmpty) return true;
     final workspace = service.workspace;
@@ -782,9 +788,12 @@ class MangaLibraryBatch extends ChangeNotifier {
     if (target != null && editable.any((group) => group.id == target)) {
       await workspace.setFavorite(ungrouped.keys.toSet(), true, categoryIds: {target});
     } else if (!await pickMangaCategories(
-      context, service, ungrouped, addToLibrary: true, isCurrent: () => _owns(context, service),
+      context, service, ungrouped, addToLibrary: true, isCurrent: ownsBatch,
     )) {
       return false;
+    } else if (context.mounted && ownsBatch() && (!service.mangaPinEnabled || service.mangaUnlocked)) {
+      // 用户在分类弹层解锁后主动点击「加入书架」重试成功时，刷新本轮锁定代次以便继续其余已分类书目。
+      refreshLock();
     }
     // 混合批次第二步失败也不能重发已成功的分类覆盖。
     for (final id in ungrouped.keys) {
@@ -796,9 +805,11 @@ class MangaLibraryBatch extends ChangeNotifier {
   Future<void> _run(BuildContext context, MangaService service, _Batch action) async {
     if (!active || _selected.isEmpty || _busy) return;
     final restore = service.restoreRevision;
+    var lock = service.lockRevision;
     final count = _selected.length;
     bool ownsBatch() => _owns(context, service);
-    bool current() => ownsBatch() && mangaCanAct(context, service, restore);
+    bool ownsLock() => ownsBatch() && service.lockRevision == lock;
+    bool current() => ownsBatch() && mangaCanAct(context, service, restore, lockRevision: lock);
     if (!current()) return;
     _action = action;
     notifyListeners();
@@ -806,7 +817,7 @@ class MangaLibraryBatch extends ChangeNotifier {
       if (action == _Batch.categories) {
         if (!await pickMangaCategories(context, service, _selected, isCurrent: ownsBatch)) return;
       } else if (action == _Batch.download) {
-        if (!await downloadUnreadManga(context, service, _selected.keys, isCurrent: ownsBatch)) return;
+        if (!await downloadUnreadManga(context, service, _selected.keys, isCurrent: ownsLock)) return;
       } else {
         final favorite = action == _Batch.add || action == _Batch.remove;
         final confirmed = await showCampusConfirm(
@@ -823,7 +834,9 @@ class MangaLibraryBatch extends ChangeNotifier {
         if (!context.mounted || !confirmed || !current()) return;
         if (favorite) {
           final add = action == _Batch.add;
-          if (add && !await _addUngrouped(context, service, current)) return;
+          if (add && !await _addUngrouped(context, service, current, ownsBatch, () => lock = service.lockRevision)) {
+            return;
+          }
           if (_selected.isNotEmpty) {
             if (!current()) return;
             await service.workspace.setFavorite(_selected.keys.toSet(), add);

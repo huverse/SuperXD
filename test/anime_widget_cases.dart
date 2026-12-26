@@ -3,7 +3,6 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/anime_models.dart';
@@ -16,18 +15,16 @@ import 'package:superxd/local/cinema_mode_store.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
-import 'package:superxd/theme/campus_paste_button.dart';
 import 'package:superxd/theme/campus_theme.dart';
-import 'package:superxd/theme/native_glass.dart' show debugCampusOhosOverride;
 import 'package:superxd/toolbox/cinema/anime/anime_follow_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_history_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_more_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_timeline_view.dart';
 import 'package:superxd/toolbox/cinema/cinema_models.dart';
 import 'package:superxd/toolbox/cinema/cinema_page.dart';
-import 'package:superxd/toolbox/cinema/cinema_parse_section.dart';
 import 'package:superxd/toolbox/cinema/cinema_player_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_rule.dart';
+import 'package:superxd/toolbox/cinema/cinema_search_section.dart';
 import 'package:superxd/toolbox/cinema/cinema_service.dart';
 import 'package:superxd/toolbox/cinema/cinema_shell.dart';
 import 'package:superxd/toolbox/cinema/cinema_store.dart';
@@ -187,7 +184,7 @@ class _Cinema {
 
   Future<void> selectMode(CinemaMode mode) async {
     await tester.tapWhenReady(find.byTooltip('切换模式'));
-    await tester.tapWhenReady(find.text(mode == CinemaMode.normal ? '普通模式（影视找片与解析）' : '动漫模式（番剧追更与弹幕）'));
+    await tester.tapWhenReady(find.text(mode == CinemaMode.normal ? '普通模式（影视找片）' : '动漫模式（番剧追更与弹幕）'));
   }
 
   Future<void> tab(String label, int index) async {
@@ -274,7 +271,7 @@ void animeWidgetTests() {
       // 不能用 tapWhenReady，等待按钮的过程中切栏动画就播完了。
       await tester.tap(find.byTooltip('切换模式').last);
       await tester.pump();
-      await tester.tapWhenReady(find.text('普通模式（影视找片与解析）'));
+      await tester.tapWhenReady(find.text('普通模式（影视找片）'));
       await tester.pumpAndSettle();
       expect(find.text('片名'), findsOneWidget);
       expect(campusInteractionActive.value, isFalse);
@@ -316,7 +313,7 @@ void animeWidgetTests() {
     });
   });
 
-  testWidgets('灰度关闭优先于快捷入口与偏好，保留普通影院两段且不开动漫库', (tester) async {
+  testWidgets('灰度关闭优先于快捷入口与偏好，保留普通影院找片且不开动漫库', (tester) async {
     await _withCinema(tester, (cinema) async {
       await tester.resolve(cinema.prefs.saveStartupMode(CinemaStartupMode.anime));
       cinema.gate.enable(false);
@@ -326,11 +323,8 @@ void animeWidgetTests() {
       expect(find.byTooltip('切换模式'), findsNothing);
       expect(find.byTooltip('普通模式管理'), findsNothing);
       expect(find.byType(CampusNavigationBar), findsNothing);
+      expect(find.text('解析'), findsNothing);
       expect(cinema.opened, isEmpty);
-      await tester.tapWhenReady(find.text('解析'));
-      await tester.see(find.text('视频页面地址'));
-      await tester.tapWhenReady(find.text('找片'));
-      await tester.see(find.text('片名'));
       expect(await tester.resolve(cinema.prefs.loadStartupMode()), CinemaStartupMode.anime);
       await tester.enterText(find.byType(TextField), '保留搜索词');
       cinema.gate.enable(true);
@@ -343,19 +337,17 @@ void animeWidgetTests() {
     });
   });
 
-  testWidgets('解析忙碌时远程收回分段，顶栏立即恢复模式切换', (tester) async {
+  testWidgets('找片忙碌时顶栏暂停模式切换，忙完后恢复切换', (tester) async {
     await _withCinema(tester, (cinema) async {
       await cinema.show();
       await tester.see(find.text('片名'));
-      await tester.tapWhenReady(find.text('解析'));
-      await tester.see(find.text('视频页面地址'));
-      CinemaScope.of(tester.element(find.byType(CinemaParseSection))).busy(CinemaParseSection.sectionId, true);
+      final scope = CinemaScope.of(tester.element(find.byType(CinemaSearchSection)));
+      scope.busy(CinemaSearchSection.sectionId, true);
       await tester.pump();
       CinemaModeTitle title() => tester.widget<CinemaModeTitle>(find.byType(CinemaModeTitle));
       expect(title().onSwitch, isNull);
-      cinema.gate.enableParse(false);
+      scope.busy(CinemaSearchSection.sectionId, false);
       await tester.pump();
-      expect(find.text('视频页面地址'), findsNothing);
       expect(title().onSwitch, isNotNull);
       await cinema.selectMode(CinemaMode.anime);
       await tester.see(find.text('当前版本尚未接入番剧库'));
@@ -439,38 +431,6 @@ void animeWidgetTests() {
       await cinema.selectMode(CinemaMode.normal);
       await tester.see(find.text('连不上服务器，拿不到片源规则'));
       expect(cinema.requests, 1);
-    });
-  });
-
-  testWidgets('鸿蒙解析粘贴控件随模式隐藏和恢复，保留原输入', (tester) async {
-    const channel = MethodChannel('superxd/paste_button');
-    final messenger = tester.binding.defaultBinaryMessenger;
-    final calls = <String>[];
-    debugCampusOhosOverride = true;
-    messenger.setMockMethodCallHandler(channel, (call) async {
-      calls.add(call.method);
-      return null;
-    });
-    addTearDown(() {
-      messenger.setMockMethodCallHandler(channel, null);
-      debugCampusOhosOverride = null;
-    });
-    await _withCinema(tester, (cinema) async {
-      await cinema.show();
-      await tester.see(find.text('片名'));
-      await tester.tapWhenReady(find.text('解析'));
-      await tester.see(find.text('视频页面地址'));
-      await tester.enterText(find.byType(TextField), '合成播放页');
-      expect(calls.last, 'sync');
-      await cinema.selectMode(CinemaMode.anime);
-      await tester.see(find.text('当前版本尚未接入番剧库'));
-      expect(calls.last, 'hide');
-      final paste = find.byType(CampusPasteButton, skipOffstage: false);
-      expect(tester.widget<CampusPasteButton>(paste).enabled, isFalse);
-      await cinema.selectMode(CinemaMode.normal);
-      await tester.see(find.text('合成播放页'));
-      expect(tester.widget<CampusPasteButton>(paste).enabled, isTrue);
-      expect(calls.last, 'sync');
     });
   });
 

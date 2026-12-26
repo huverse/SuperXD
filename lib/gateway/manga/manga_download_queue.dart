@@ -292,6 +292,30 @@ final class MangaDownloadQueue {
     cancel: true,
   );
 
+  /// 即使队列尚未启动（例如后台维护首次开库），也按数据库持久取消该实例全部未完成任务并清理暂存目录，
+  /// 严格保留已发布的离线章节记录与文件。
+  Future<void> cancelServerPersisted(String instanceId) async {
+    await cancelServer(instanceId);
+    await _serial.synchronized(() async {
+      final persisted = await _gate(_db.downloads);
+      final changes = <MangaDownloadTask>[];
+      for (final task in persisted) {
+        if (task.instanceId != instanceId || _finished(task)) continue;
+        await _store.clearStaging(task.chapterId);
+        changes.add(_stoppedTask(task, true));
+      }
+      if (changes.isEmpty) return;
+      await _gate(() => _db.saveDownloadTasks(changes));
+      if (_startup != null) {
+        for (final task in changes) {
+          _tasks[task.chapterId] = task;
+          _automatic.remove(task.chapterId);
+        }
+        _notify();
+      }
+    });
+  }
+
   Future<void> _stop(bool Function(MangaDownloadTask) matches, {bool cancel = false}) async {
     final active = <Future<void>>[];
     try {

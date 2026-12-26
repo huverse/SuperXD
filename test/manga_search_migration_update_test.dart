@@ -16,13 +16,15 @@ import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
+import 'package:superxd/domain/manga_text_normalize.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
-import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
+
+import 'manga_test_plugin_support.dart';
 
 class _Policy implements NetworkPolicy {
   NetworkMode mode = NetworkMode.online;
@@ -32,8 +34,6 @@ class _Policy implements NetworkPolicy {
   bool allows(NetworkService service) => service != denied && networkModeAllows(mode, service);
 }
 
-final _plugin = bundledMangaPlugin.manifest;
-final _js = _plugin.sources.single.instanceId;
 const _host = 'raw.githubusercontent.com';
 const _path = 'example/fixture/main';
 final _png = File('test/fixtures/manga_native/page.png').absolute;
@@ -42,9 +42,13 @@ http.Response _json(Object value) =>
     http.Response.bytes(utf8.encode(jsonEncode(value)), 200, headers: {'content-type': 'application/json'});
 
 void main() {
-  setUpAll(() {
+  late MangaTestFeedPlugin feed;
+  late String jsId;
+  setUpAll(() async {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
+    feed = await MangaTestFeedPlugin.create();
+    jsId = feed.sourceId;
   });
 
   late Directory root;
@@ -61,6 +65,7 @@ void main() {
   final retryAt = campusMoment(campusToday(), 0).add(const Duration(days: 2, seconds: 37));
 
   Future<http.Response> send(http.Request request) async {
+    if (feed.handle(request) case final response?) return response;
     final url = request.url;
     calls.add(url);
     await onRequest?.call(url);
@@ -100,23 +105,31 @@ void main() {
     if (url.host == _host) {
       if (code != 200) return http.Response('', code);
       if (url.path == '/$_path/catalog.json') {
+        final query = url.queryParameters['q'];
+        final matches = query == null ||
+            query.isEmpty ||
+            mangaSearchIndexText([
+              metadata['title'] as String,
+              metadata['author'] as String? ?? '',
+            ]).contains(normalizeMangaSearchText(query));
         return _json({
           'items': [
-            {
-              'key': 'book',
-              ...metadata,
-              'status': status,
-              'chapters': [
-                for (var i = 1; i <= count; i++)
-                  {
-                    'key': 'ch$i',
-                    'title': '第$i话',
-                    'number': '$i.0',
-                    'uploadDate': predicted.subtract(Duration(days: 7 * (3 - i))).millisecondsSinceEpoch,
-                    'pages': [for (var j = 1; j <= 2; j++) 'https://$_host/$_path/$j.png'],
-                  },
-              ],
-            },
+            if (matches)
+              {
+                'key': 'book',
+                ...metadata,
+                'status': status,
+                'chapters': [
+                  for (var i = 1; i <= count; i++)
+                    {
+                      'key': 'ch$i',
+                      'title': '第$i话',
+                      'number': '$i.0',
+                      'uploadDate': predicted.subtract(Duration(days: 7 * (3 - i))).millisecondsSinceEpoch,
+                      'pages': [for (var j = 1; j <= 2; j++) 'https://$_host/$_path/$j.png'],
+                    },
+                ],
+              },
           ],
         });
       }
@@ -132,6 +145,7 @@ void main() {
       root,
       network: policy,
       vault: MemoryMangaRemoteVault(),
+      envelopeVerifier: feed.verifier,
       client: MockClient(send),
     );
     addTearDown(workspace.close);
@@ -151,8 +165,8 @@ void main() {
     predicted = campusMoment(campusToday(), 0).add(const Duration(days: 1));
     await open();
     expect((await workspace.allSources()).single.kind, MangaRuntimeKind.local);
-    await workspace.saveSourcePreferences(_js, {'basePath': _path});
-    await workspace.setPluginEnabled(_plugin.id, true);
+    expect(await workspace.installedPlugins(), isEmpty);
+    await feed.installInto(workspace, basePath: _path);
     expect(calls, isEmpty);
   });
 
@@ -176,24 +190,24 @@ void main() {
   }
 
   Future<int> addBook() async {
-    final item = (await workspace.browseSource(_js)).items.single;
-    return workspace.syncSourceManga(_js, item);
+    final item = (await workspace.browseSource(jsId)).items.single;
+    return workspace.syncSourceManga(jsId, item);
   }
 
   final blocked = throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.restricted));
 
-  test('本地和 JS 共用简繁、首字母与全角检索，HTTPS 失败独立回报，分级收紧撤销在用连接器', () async {
+  test('本地检索支持简繁、首字母与全角，JS 图源按搜索词检索，HTTPS 失败独立回报，分级收紧撤销在用连接器', () async {
     final chapter = await local();
     await komga('books');
     await komga('broken', host: 'broken.example.org');
     final events = <MangaAggregateSearchHit>[];
     expect((await workspace.allSources()).first.pinned, isFalse);
     await workspace.setSourcePinned('local', true);
-    await workspace.touchSource(_js);
-    expect((await workspace.overview()).recentSourceIds, [_js]);
+    await workspace.touchSource(jsId);
+    expect((await workspace.overview()).recentSourceIds, [jsId]);
     final hits = await workspace.aggregateSearch('ＬＺ', onResult: events.add);
     expect(events, unorderedEquals(hits));
-    expect(hits.map((hit) => hit.source.instanceId), ['local', 'books', 'broken', _js]);
+    expect(hits.map((hit) => hit.source.instanceId), ['local', 'books', 'broken', jsId]);
     expect(hits.first.source.pinned, isTrue);
     expect(hits.first.items.single.title, '龍珠');
     expect(hits[1].items.single.title, '极地星图');
@@ -201,13 +215,13 @@ void main() {
     expect(hits.last.items.single.title, '龙珠');
     expect(await workspace.syncSourceManga('local', hits.first.items.single, favorite: false), chapter.mangaId);
     expect((await workspace.manga(chapter.mangaId))!.favorite, isTrue);
-    expect((await workspace.aggregateSearch('龍珠', instanceIds: {_js})).single.items.single.id, 'book');
-    expect((await workspace.browseSource(_js, filters: {'status': 'completed'})).items, isEmpty);
-    await expectLater(workspace.browseSource(_js, filters: {'invalid': 'x'}), throwsA(isA<MangaRemoteException>()));
+    expect((await workspace.aggregateSearch('龍珠', instanceIds: {jsId})).single.items.single.id, 'book');
+    expect((await workspace.browseSource(jsId, filters: {'status': 'completed'})).items, isEmpty);
+    await expectLater(workspace.browseSource(jsId, filters: {'invalid': 'x'}), throwsA(isA<MangaRemoteException>()));
     final seen = calls.length;
     await workspace.saveUpdatePreferences(const MangaUpdatePreferences(maxContentRating: ContentRating.everyone));
-    expect((await workspace.aggregateSearch('龙珠', instanceIds: {_js})), isEmpty);
-    await expectLater(workspace.browseSource(_js), blocked);
+    expect((await workspace.aggregateSearch('龙珠', instanceIds: {jsId})), isEmpty);
+    await expectLater(workspace.browseSource(jsId), blocked);
     expect(calls, hasLength(seen));
   });
 
@@ -371,10 +385,10 @@ void main() {
     await expectLater(workspace.findMigrationCandidates(id, instanceId: 'broken'), failed);
     expect(calls.map((uri) => uri.host), ['broken.example.org']);
     final candidates = await workspace.findMigrationCandidates(id);
-    expect(candidates.single.source.instanceId, _js);
+    expect(candidates.single.source.instanceId, jsId);
 
     metadata = {'title': '极地星图'};
-    expect(await workspace.findMigrationCandidates(id, instanceId: _js), isEmpty);
+    expect(await workspace.findMigrationCandidates(id, instanceId: jsId), isEmpty);
     await expectLater(workspace.findMigrationCandidates(id), failed);
   });
 
@@ -566,7 +580,7 @@ void main() {
     }
     expect((await workspace.downloads()).single.status, MangaDownloadStatus.cancelled);
     expect(await workspace.offlineChapterIds(id), isEmpty);
-    await expectLater(workspace.browseSource(_js), blocked);
+    await expectLater(workspace.browseSource(jsId), blocked);
   });
 
   test('脚本章节在线解码、CBZ 发布，停用图源并重开后只读离线章', () async {
@@ -598,7 +612,7 @@ void main() {
         .timeout(const Duration(seconds: 10));
     expect(tasks.single.status, MangaDownloadStatus.published, reason: tasks.single.error);
     expect(await File(p.join(root.path, 'offline', '$chapter.cbz')).exists(), isTrue);
-    await workspace.setPluginEnabled(_plugin.id, false);
+    await workspace.setPluginEnabled(feed.manifest.id, false);
     await workspace.close();
     calls.clear();
     await open();

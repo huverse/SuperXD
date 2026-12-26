@@ -308,6 +308,8 @@ class TodayCompassController {
   bool _holdMovedOut = false;
   bool _holdOnDial = false;
   bool _overlayCounted = false;
+  VoidCallback? _releaseMounted;
+  final Set<VoidCallback> _closingEntries = {};
   VoidCallback? _interactionHold;
   ValueChanged<int>? _onCommitWeek;
   ValueChanged<TodayViewMode>? _onCommitMode;
@@ -420,6 +422,14 @@ class TodayCompassController {
       _overlayCounted = true;
       shiftCampusOverlayDepth(1);
     }
+    shiftCampusOverlayMountedDepth(1);
+    var mountedReleased = false;
+    void releaseMounted() {
+      if (mountedReleased) return;
+      mountedReleased = true;
+      shiftCampusOverlayMountedDepth(-1);
+    }
+    _releaseMounted = releaseMounted;
     _interactionHold ??= campusInteractionActive.acquire();
     final entry = OverlayEntry(
       builder: (_) => _TodayCompassOverlay(
@@ -607,13 +617,25 @@ class TodayCompassController {
     } else {
       final entry = _entry;
       final state = _state;
+      final releaseMounted = _releaseMounted;
       _entry = null;
       _state = null;
       _viewKey = null;
+      _releaseMounted = null;
       if (notify && open.value) open.value = false;
-      view.close().whenComplete(() {
+      late final VoidCallback finalize;
+      var finalized = false;
+      finalize = () {
+        if (finalized) return;
+        finalized = true;
+        _closingEntries.remove(finalize);
         entry?.remove();
+        releaseMounted?.call();
         state?.dispose();
+      };
+      _closingEntries.add(finalize);
+      view.close().whenComplete(() {
+        if (_closingEntries.contains(finalize)) finalize();
       });
     }
   }
@@ -632,10 +654,13 @@ class TodayCompassController {
   void _removeEntry({bool notify = true}) {
     final entry = _entry;
     final state = _state;
+    final releaseMounted = _releaseMounted;
     _entry = null;
     _state = null;
     _viewKey = null;
+    _releaseMounted = null;
     entry?.remove();
+    releaseMounted?.call();
     state?.dispose();
     if (notify && open.value) open.value = false;
   }
@@ -643,6 +668,9 @@ class TodayCompassController {
   void dispose() {
     _releaseOverlayFlags();
     _removeEntry(notify: false);
+    for (final finalize in _closingEntries.toList()) {
+      finalize();
+    }
     open.dispose();
   }
 }

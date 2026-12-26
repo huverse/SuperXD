@@ -25,7 +25,7 @@
 - manga_share_sheet.dart 通过工作区生成公开书单，预览、蓝牙、好友和鸿蒙分享使用同一卡片。数量和字节上限见 domain 的 share_card.dart。manga_shared_list_page.dart 只显示公开文字，点搜源时经 MangaAccessGuard 解锁并应用防截屏策略。
 - manga_stats_page.dart 绘制按校园日历分组的阅读热力图，按月标注，触摸与读屏共用逐日选区，无活跃日显示空态。日统计见 lib/local/CLAUDE.md。
 - manga_maintenance_page.dart 管维护开关、间隔、保留份数、立即运行与停止、私有备份预检和删除。标出待登记项与归属未确认的外部副本，解除提醒不动文件。恢复确认复用 manga_backup_page.dart。
-- manga_extensions_page.dart 供浏览、更多与设置共用。仓库详情可复制指纹、刷新和确认移除，保留已安装扩展。提供一键添加 SuperXD 插件中心、手动检查和批量更新。首次引导与内置源并存。吊销状态优先于待审更新，不兼容版本禁用安装与升级。
+- manga_extensions_page.dart 供浏览、更多与设置共用。仓库详情可复制指纹、刷新和确认移除，保留已安装扩展。提供一键添加 SuperXD 插件中心、手动检查和批量更新。未安装扩展且无可安装扩展时展示首次引导。吊销状态优先于待审更新，不兼容版本禁用安装与升级。
 - 扩展按名称、编号、图源名和语言筛选，切换筛选清空选择。全部更新、全部启停与多选启停仅处理匹配项，直接执行。人工决策见 manga_extensions_page.dart。
 - 扩展工具行常态只占一行，批量操作收进右侧菜单，见 _toolRows。批次进度只读，不用 mangaAction 的忙碌按钮。列表把名称末尾的全角括号拆成副说明，搜索、读屏与详情仍用原名。
 - 浏览与迁移推入的独立扩展管理共用 manga_extensions_page.dart 的 selectionBar。清空选择保留顶栏，返回先退出多选。仅有待审更新时仍提供批量菜单，吊销和损坏项不可选。
@@ -93,7 +93,7 @@
 - manga_route_sheet_test.dart 核对换线保留目录并禁用旧操作，远端目录本页排序、筛选和重置保留入架标记与本机封面。
 - manga_ui_test.dart 覆盖门禁、五栏入口矩阵、单分类零占位、书架、详情、历史、分类、归档与目录导入、单页系统分享、临时副本回收、备份与清除数据。manga_navigation_test.dart 守护五栏滚动、拖动与读屏、浏览子栏切换与回顶、头图对比度。
 - manga_ui_support.dart 提供漫画测试运行环境，协调本机文件操作和组件时钟。
-- manga_browse_geometry_test.dart 检查四边命中、折叠最新、迟到菜单、重复体检行高、会话回读、无痕多选计数、参考源原名、待审多选与批次读屏进度。
+- manga_browse_geometry_test.dart 检查四边命中、折叠最新、迟到菜单、重复体检行高、会话回读、无痕多选计数、括注副标题原名、待审多选与批次读屏进度。
 - manga_plugin_icon_test.dart 用合成 PNG 检查主体边界、发丝线、缩放、去重、排队、淘汰、热缓存文件失效回退、换图与解码释放，另查原品牌边框。
 - manga_more_view_test.dart 覆盖概览读屏与字号、长分类、公开书单和预计日历。manga_stats_ui_test.dart 核对热力图空态、月名、触区与逐日读屏。
 - manga_migration_view_test.dart 守护回读与撤销、目标失败和正常空结果、长标题与字号。

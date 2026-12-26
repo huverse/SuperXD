@@ -240,7 +240,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     },
     versionCode: () async => int.tryParse((await PackageInfo.fromPlatform()).buildNumber) ?? 0,
     passes: widget.services.passes,
-    // 工具里灰度中的一部分（电影院的解析）问的功能开关，同百宝箱首页与路由用的那份。
+    // 工具里受灰度开关控制的部分（如电影院动漫模式）问的功能开关，同百宝箱首页与路由用的那份。
     features: widget.services.features,
   );
   late final AppShortcuts? _shortcuts = switch (widget.services.shortcuts) {

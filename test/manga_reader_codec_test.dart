@@ -16,7 +16,6 @@ import 'package:superxd/domain/manga_reader_geometry.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
-import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_local_source.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
@@ -26,6 +25,7 @@ import 'package:superxd/local/manga_workspace.dart';
 import 'package:superxd_manga_native/superxd_manga_native.dart';
 
 import 'manga_native_image_support.dart';
+import 'manga_test_plugin_support.dart';
 
 const _native = MangaNativeBridge();
 const _pixel = MangaReaderTileSpec(source: (x: 1, y: 1, width: 1, height: 1));
@@ -220,8 +220,8 @@ void main() {
   for (final cbz in [true, false]) {
     test('脚本重组声明经在线、缓存和离线${cbz ? ' CBZ' : '目录'}，长图采样逐像素一致且无原始授权信息', () async {
       final base = Directory('${temp.path}/remote');
-      final manifest = bundledMangaPlugin.manifest;
-      final source = manifest.sources.single.instanceId;
+      final feed = await MangaTestFeedPlugin.create();
+      final source = feed.sourceId;
       final png = mangaStrip(19, 16385);
       var images = 0;
       var disconnected = false;
@@ -231,8 +231,10 @@ void main() {
       Future<MangaWorkspacePort> open() async {
         final remote = await openMangaGatewayWorkspace(
           base, network: null, vault: MemoryMangaRemoteVault(),
+          envelopeVerifier: feed.verifier,
           client: MockClient((request) async {
             if (disconnected) fail('离线章节触发网络请求');
+            if (feed.handle(request) case final response?) return response;
             if (request.url.path.endsWith('.png')) {
               images++;
               return http.Response.bytes(png, 200, headers: {'content-type': 'image/png'});
@@ -263,8 +265,7 @@ void main() {
       }
 
       var remote = await open();
-      await remote.saveSourcePreferences(source, {'basePath': 'example/sample/main'});
-      await remote.setPluginEnabled(manifest.id, true);
+      await feed.installInto(remote, basePath: 'example/sample/main');
       final id = await remote.syncSourceManga(source, (await remote.browseSource(source)).items.single);
       final chapter = (await remote.chapters(id)).single.id;
       await expectLater(remote.openChapter(chapter),

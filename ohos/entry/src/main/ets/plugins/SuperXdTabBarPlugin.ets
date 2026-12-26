@@ -13,6 +13,7 @@ import {
 const TAG = 'SuperXdTabBar';
 const CHANNEL_NAME = 'superxd/tab_bar';
 const DEFAULT_TINT_HEX = '#4C8DF6';
+const DEFAULT_DOT_COLOR_HEX = '#E53935';
 
 export interface SuperXdTabItemSpec {
   title: string;
@@ -20,6 +21,7 @@ export interface SuperXdTabItemSpec {
   selectedSymbol: string;
   badge: number;
   dot: boolean;
+  dotColorHex: string;
 }
 
 export interface SuperXdTabBarSnapshot {
@@ -43,6 +45,36 @@ function argbToHex(argb: number): string {
   return `#${rgb.toString(16).padStart(6, '0').toUpperCase()}`;
 }
 
+export function resolveSelectedSymbolName(symbol: string, selectedSymbol: string): string {
+  if (selectedSymbol !== symbol) {
+    return selectedSymbol;
+  }
+  switch (symbol) {
+    case 'calendar':
+      return 'calendar.fill';
+    case 'square.grid.2x2':
+      return 'square.grid.2x2.fill';
+    case 'message':
+      return 'message.fill';
+    case 'person':
+      return 'person.fill';
+    case 'books.vertical':
+      return 'books.vertical.fill';
+    case 'bell':
+      return 'bell.fill';
+    case 'clock.arrow.circlepath':
+      return 'clock.arrow.circlepath.fill';
+    case 'safari':
+      return 'safari.fill';
+    case 'heart':
+      return 'heart.fill';
+    case 'ellipsis':
+      return 'ellipsis.fill';
+    default:
+      return selectedSymbol;
+  }
+}
+
 export function resolveTabSymbol(symbolName: string): Resource {
   switch (symbolName) {
     case 'calendar':
@@ -61,6 +93,30 @@ export function resolveTabSymbol(symbolName: string): Resource {
       return $r('sys.symbol.person');
     case 'person.fill':
       return $r('sys.symbol.person_fill');
+    case 'books.vertical':
+      return $r('sys.symbol.bookshelf');
+    case 'books.vertical.fill':
+      return $r('sys.symbol.books_vertical_fill');
+    case 'bell':
+      return $r('sys.symbol.bell');
+    case 'bell.fill':
+      return $r('sys.symbol.bell_fill');
+    case 'clock.arrow.circlepath':
+      return $r('sys.symbol.arrow_counterclockwise_clock');
+    case 'clock.arrow.circlepath.fill':
+      return $r('sys.symbol.arrow_counterclockwise_clock_fill');
+    case 'safari':
+      return $r('sys.symbol.discover');
+    case 'safari.fill':
+      return $r('sys.symbol.discover_fill');
+    case 'heart':
+      return $r('sys.symbol.heart');
+    case 'heart.fill':
+      return $r('sys.symbol.heart_fill');
+    case 'ellipsis':
+      return $r('sys.symbol.more');
+    case 'ellipsis.fill':
+      return $r('sys.symbol.more_fill');
     default:
       return $r('sys.symbol.calendar');
   }
@@ -129,7 +185,14 @@ export class SuperXdTabBarCoordinator {
     this.heightCallback = onHeight;
   }
 
+  private itemsSignature(items: Array<SuperXdTabItemSpec>): string {
+    return items.map((item: SuperXdTabItemSpec) => `${item.title ?? ''}:${item.symbol ?? ''}`).join('|');
+  }
+
   applyShow(items: Array<SuperXdTabItemSpec>, selected: number, tintHex: string | null): void {
+    if (this.itemsSignature(this.state.items) !== this.itemsSignature(items)) {
+      this.lastReportedHeight = 0;
+    }
     this.state.mounted = items.length > 0;
     this.state.items = items;
     this.state.selected = selected;
@@ -243,12 +306,14 @@ export class SuperXdTabBarPlugin implements FlutterPlugin, MethodCallHandler {
             const entry = rawItems[i];
             const sym = (entry.get('symbol') as string | undefined) ?? 'calendar';
             const selSym = (entry.get('selectedSymbol') as string | undefined) ?? sym;
+            const dotColor = entry.get('dotColor') as number | undefined;
             items.push({
               title: (entry.get('title') as string | undefined) ?? '',
               symbol: sym,
-              selectedSymbol: selSym === 'calendar' ? 'calendar.fill' : selSym,
+              selectedSymbol: resolveSelectedSymbolName(sym, selSym),
               badge: (entry.get('badge') as number | undefined) ?? 0,
               dot: entry.get('dot') === true,
+              dotColorHex: typeof dotColor === 'number' ? argbToHex(dotColor) : DEFAULT_DOT_COLOR_HEX,
             });
           }
         }

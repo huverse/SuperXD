@@ -20,7 +20,6 @@ const cinemaDefaultUserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleW
 const cinemaApiMaxBytes = 2 * 1024 * 1024;
 const cinemaPlaylistMaxBytes = 8 * 1024 * 1024;
 const cinemaApiTimeout = Duration(seconds: 15);
-const cinemaParseTimeout = Duration(seconds: 30);
 const cinemaPlaylistTimeout = Duration(seconds: 25);
 // 本机代理自己跟跳转（要拿到最终地址补全清单里的相对路径），最多跳这么多次；各跳共用一个总时限（timeout 管整串，不是每跳重新计）。
 const cinemaRedirectLimit = 5;

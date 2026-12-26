@@ -1,13 +1,12 @@
 import 'dart:convert';
 
 // 电影院的规则包（人工决策见 cinema_service.dart 文件头）：写法沿用 Kazumi 的规则（github.com/Predidit/Kazumi，GPL-3.0，见 assets/third_party_notices.txt），
-// 第一版只实现它的 API 模式（JSONPath 取值、选集可以是苹果 CMS 那种 $$$、#、$ 分隔的字符串），外加三处扩展：规则自己的 id、搜索结果的海报年份备注路径、云解析 parsers。
+// 第一版只实现它的 API 模式（JSONPath 取值、选集可以是苹果 CMS 那种 $$$、#、$ 分隔的字符串），外加两处扩展：规则自己的 id、搜索结果的海报年份备注路径（旧版规则包里的 parsers 已废弃，解码时静默忽略）。
 // 11-20 起另有片名目录型的源 catalogRules（采集站接口不给搜索的，如 wsy，见 CinemaCatalogConfig；片名目录在中转上）：放在单独的顶层字段，1.0.0-alpha.34 不认这个字段、直接忽略，不会整包拒收。
 // 规则包由维护者本机签名后经中转下发（不进公开仓库），这里是验签之后的外部输入边界：逐项校验，不合格整包不用。
 
-// 一包最多几条规则、几个云解析，载荷多大；tool/cinema_rules.dart 与中转按同一上限。
+// 一包最多几条规则，载荷多大；tool/cinema_rules.dart 与中转按同一上限。
 const cinemaRuleLimit = 64;
-const cinemaParserLimit = 8;
 const cinemaPackageMaxBytes = 256 * 1024;
 // 规则包写法的版本：客户端只认这一版，以后改写法加一。
 const cinemaPackageFormat = 1;
@@ -238,73 +237,13 @@ class CinemaRule {
   }
 }
 
-// 云解析：把视频网站的播放页地址交给第三方解析接口，换成可以直接播的地址（请求里用 @url）。
-// 回复里 codePath 取到的值按字符串比（交接实测：同一接口有时给数字 200、有时给字符串 "200"），urlPath 取到的可以是密文（cipher）。
-class CinemaParser {
-  const CinemaParser({required this.id, required this.name, required this.request, required this.codePath, required this.okCode, required this.urlPath, this.titlePath = '', this.typePath = '', this.cipher});
-  final String id;
-  final String name;
-  final CinemaRequest request;
-  final String codePath;
-  final String okCode;
-  final String urlPath;
-  final String titlePath;
-  final String typePath;
-  final CinemaCipher? cipher;
-
-  String get host => Uri.parse(request.url).host;
-
-  static CinemaParser decode(Object? raw, int index) {
-    final where = 'parsers[$index]';
-    final map = _map(raw, where);
-    final id = _string(map['id'], '$where.id');
-    if (!cinemaRuleIdPattern.hasMatch(id)) throw CinemaRuleException('$where.id 写法不对');
-    final request = CinemaRequest.decode(map['request'], '$where.request');
-    if (!'${request.url}${jsonEncode(request.query)}${jsonEncode(request.body)}'.contains('@url')) throw CinemaRuleException('$where 的请求没用到 @url');
-    String path(String key, {bool optional = false}) {
-      final value = _string(map[key], '$where.$key', fallback: optional ? '' : null);
-      if (value.isNotEmpty) validateCinemaJsonPath(value);
-      return value;
-    }
-
-    return CinemaParser(
-      id: id,
-      name: _string(map['name'], '$where.name'),
-      request: request,
-      codePath: path('codePath'),
-      okCode: _string(map['okCode'], '$where.okCode'),
-      urlPath: path('urlPath'),
-      titlePath: path('titlePath', optional: true),
-      typePath: path('typePath', optional: true),
-      cipher: map['cipher'] == null ? null : CinemaCipher.decode(map['cipher'], '$where.cipher'),
-    );
-  }
-}
-
-// 回复里地址的加密：现在只有 AES-128-CBC 加 PKCS7（key、iv 是 16 个字符的原文，不是口令派生），密文是 base64。
-class CinemaCipher {
-  const CinemaCipher({required this.key, required this.iv});
-  final List<int> key;
-  final List<int> iv;
-
-  static CinemaCipher decode(Object? raw, String where) {
-    final map = _map(raw, where);
-    if (_string(map['algorithm'], '$where.algorithm') != 'aes-128-cbc') throw CinemaRuleException('$where.algorithm 只支持 aes-128-cbc');
-    final key = utf8.encode(_string(map['key'], '$where.key'));
-    final iv = utf8.encode(_string(map['iv'], '$where.iv'));
-    if (key.length != 16 || iv.length != 16) throw CinemaRuleException('$where 的 key、iv 要各 16 字节');
-    return CinemaCipher(key: key, iv: iv);
-  }
-}
-
 class CinemaPackage {
-  const CinemaPackage({required this.version, required this.minClient, required this.rules, required this.parsers});
+  const CinemaPackage({required this.version, required this.minClient, required this.rules});
   // 规则包的版本，只升不降（本机缓存的比拉到的新就不换，挡回放旧包）。
   final int version;
   // 这包至少要哪个构建号的客户端（规则用到新写法时设）；低于它的客户端照旧用本机缓存的旧包。
   final int minClient;
   final List<CinemaRule> rules;
-  final List<CinemaParser> parsers;
 }
 
 // 验签后的载荷字节 → 规则包；任何一项不合格都抛 CinemaRuleException，整包不用。
@@ -323,19 +262,16 @@ CinemaPackage decodeCinemaPackage(List<int> payload) {
   if (version is! int || version < 1 || minClient is! int || minClient < 0) throw const CinemaRuleException('规则包的 version、minClient 要是整数');
   final rawRules = map['rules'];
   final rawCatalogs = map['catalogRules'] ?? const <Object?>[];
-  final rawParsers = map['parsers'] ?? const <Object?>[];
+  // 规则包顶层的 parsers（旧版云解析）不再读：中转已下发的规则包（如 v10 含 "parsers": []）与本机缓存旧包（含非空 parsers）静默忽略，同 adBlocker。
   if (rawRules is! List || rawCatalogs is! List || rawRules.isEmpty || rawRules.length + rawCatalogs.length > cinemaRuleLimit) throw const CinemaRuleException('rules 要有 1 条起，连同 catalogRules 最多 $cinemaRuleLimit 条');
-  if (rawParsers is! List || rawParsers.length > cinemaParserLimit) throw const CinemaRuleException('parsers 最多 $cinemaParserLimit 个');
   final forward = _forwardUrl(map['forward']);
   // 片名目录型的接在普通源后面（规则包里的先后就是聚合与列失败的先后）。
   final rules = [
     for (var index = 0; index < rawRules.length; index++) CinemaRule.decode(rawRules[index], index, forward: forward),
     for (var index = 0; index < rawCatalogs.length; index++) CinemaRule.decode(rawCatalogs[index], index, catalog: true, forward: forward),
   ];
-  final parsers = [for (var index = 0; index < rawParsers.length; index++) CinemaParser.decode(rawParsers[index], index)];
   if (rules.map((rule) => rule.id).toSet().length != rules.length) throw const CinemaRuleException('rules 的 id 重复');
-  if (parsers.map((parser) => parser.id).toSet().length != parsers.length) throw const CinemaRuleException('parsers 的 id 重复');
-  return CinemaPackage(version: version, minClient: minClient, rules: rules, parsers: parsers);
+  return CinemaPackage(version: version, minClient: minClient, rules: rules);
 }
 
 // 境外转发的地址（可空，人工决策见 CinemaRule.forward）：只认 https、不带端口与查询串（原地址由请求放进查询串 u）；旧版本不认这个字段、照旧直连。

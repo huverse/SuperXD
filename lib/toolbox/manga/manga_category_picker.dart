@@ -20,7 +20,8 @@ class _CategoryAccess {
   final int _restore;
   final bool Function() _isCurrent;
 
-  bool allowed(BuildContext context) => _isCurrent() && mangaCanAct(context, service, _restore);
+  bool allowed(BuildContext context, {int? lockRevision}) =>
+      _isCurrent() && mangaCanAct(context, service, _restore, lockRevision: lockRevision);
 
   void failed(BuildContext? context, Object error, StackTrace stack, {String message = '操作失败，请重试'}) {
     if (context != null && allowed(context)) {
@@ -182,9 +183,10 @@ class _CategoryPickerState extends State<_CategoryPicker> {
 
   Future<void> _save() async {
     final access = widget.access;
-    if (_saving || !access.allowed(context)) return;
-    setState(() => _saving = true);
     final service = access.service;
+    final lock = service.lockRevision;
+    if (_saving || !access.allowed(context, lockRevision: lock)) return;
+    setState(() => _saving = true);
     try {
       if (widget.addToLibrary) {
         await service.workspace.setFavorite(widget.mangaIds, true, categoryIds: {
@@ -200,7 +202,9 @@ class _CategoryPickerState extends State<_CategoryPicker> {
       }
       service.refresh();
       if (!mounted) return;
-      if (access.allowed(context)) showCampusToast(context, widget.addToLibrary ? '已加入书架' : '分类已保存');
+      if (access.allowed(context, lockRevision: lock)) {
+        showCampusToast(context, widget.addToLibrary ? '已加入书架' : '分类已保存');
+      }
       // 已生效的分类不能重复提交。若又打开其他页面，只收起本次分类弹层。
       final route = ModalRoute.of<bool>(context);
       if (route != null && route.isCurrent) {

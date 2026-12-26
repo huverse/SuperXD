@@ -32,6 +32,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_category_picker.dart';
 import 'package:superxd/toolbox/manga/manga_chapter_download.dart';
@@ -767,72 +768,72 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       iconColor: Colors.white,
       side: BorderSide(color: Colors.white.withValues(alpha: .24)),
     );
-    final action = await showGeneralDialog<_BookAction>(
-      context: context,
-      useRootNavigator: false,
-      barrierColor: Colors.black.withValues(alpha: .95),
-      barrierDismissible: true,
-      barrierLabel: '关闭封面大图',
-      transitionDuration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 200),
-      transitionBuilder: (context, animation, secondary, child) {
-        final eased = animation.drive(CurveTween(curve: Curves.easeOutCubic));
-        return FadeTransition(
-          opacity: eased,
-          child: ScaleTransition(scale: eased.drive(Tween(begin: .94, end: 1.0)), child: child),
-        );
-      },
-      pageBuilder: (context, animation, secondary) => Material(
-        type: MaterialType.transparency,
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          excludeFromSemantics: true,
-          onTap: () => Navigator.pop(context),
-          child: SafeArea(
-            minimum: const EdgeInsets.all(CampusGap.small),
-            child: Column(
-              children: [
-                Align(
-                  alignment: AlignmentDirectional.centerEnd,
-                  child: IconButton(
-                    tooltip: '关闭封面大图',
-                    style: ButtonStyle(backgroundColor: WidgetStatePropertyAll(Colors.white.withValues(alpha: .14))),
-                    icon: const CampusIcon(CampusIcons.close, color: Colors.white),
-                    onPressed: () => Navigator.pop(context),
-                  ),
-                ),
-                Expanded(
-                  child: InteractiveViewer(
-                    minScale: 1,
-                    maxScale: 4,
-                    child: MangaCover(path: book.coverPath, fit: BoxFit.contain),
-                  ),
-                ),
-                if (widget.runtime.pickImage != null || book.customCover)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: CampusGap.medium),
-                    child: Wrap(
-                      alignment: WrapAlignment.center,
-                      spacing: CampusGap.small,
-                      runSpacing: CampusGap.small,
-                      children: [
-                        if (widget.runtime.pickImage != null)
-                          FilledButton.tonalIcon(
-                            style: actionStyle,
-                            onPressed: () => Navigator.pop(context, _BookAction.cover),
-                            icon: const CampusIcon(CampusIcons.image),
-                            label: const Text('自定义封面'),
-                          ),
-                        if (book.customCover)
-                          FilledButton.tonalIcon(
-                            style: actionStyle,
-                            onPressed: () => Navigator.pop(context, _BookAction.resetCover),
-                            icon: const CampusIcon(CampusIcons.restore),
-                            label: const Text('重置封面'),
-                          ),
-                      ],
+    final action = await Navigator.of(context, rootNavigator: false).push<_BookAction>(
+      _MangaCoverPreviewRoute<_BookAction>(
+        barrierColor: Colors.black.withValues(alpha: .95),
+        barrierDismissible: true,
+        barrierLabel: '关闭封面大图',
+        transitionDuration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 200),
+        transitionBuilder: (context, animation, secondary, child) {
+          final eased = animation.drive(CurveTween(curve: Curves.easeOutCubic));
+          return FadeTransition(
+            opacity: eased,
+            child: ScaleTransition(scale: eased.drive(Tween(begin: .94, end: 1.0)), child: child),
+          );
+        },
+        pageBuilder: (context, animation, secondary) => Material(
+          type: MaterialType.transparency,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            excludeFromSemantics: true,
+            onTap: () => Navigator.pop(context),
+            child: SafeArea(
+              minimum: const EdgeInsets.all(CampusGap.small),
+              child: Column(
+                children: [
+                  Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    child: IconButton(
+                      tooltip: '关闭封面大图',
+                      style: ButtonStyle(backgroundColor: WidgetStatePropertyAll(Colors.white.withValues(alpha: .14))),
+                      icon: const CampusIcon(CampusIcons.close, color: Colors.white),
+                      onPressed: () => Navigator.pop(context),
                     ),
                   ),
-              ],
+                  Expanded(
+                    child: InteractiveViewer(
+                      minScale: 1,
+                      maxScale: 4,
+                      child: MangaCover(path: book.coverPath, fit: BoxFit.contain),
+                    ),
+                  ),
+                  if (widget.runtime.pickImage != null || book.customCover)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: CampusGap.medium),
+                      child: Wrap(
+                        alignment: WrapAlignment.center,
+                        spacing: CampusGap.small,
+                        runSpacing: CampusGap.small,
+                        children: [
+                          if (widget.runtime.pickImage != null)
+                            FilledButton.tonalIcon(
+                              style: actionStyle,
+                              onPressed: () => Navigator.pop(context, _BookAction.cover),
+                              icon: const CampusIcon(CampusIcons.image),
+                              label: const Text('自定义封面'),
+                            ),
+                          if (book.customCover)
+                            FilledButton.tonalIcon(
+                              style: actionStyle,
+                              onPressed: () => Navigator.pop(context, _BookAction.resetCover),
+                              icon: const CampusIcon(CampusIcons.restore),
+                              label: const Text('重置封面'),
+                            ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
         ),
@@ -2493,4 +2494,15 @@ class _ChapterFilterSheetState extends State<_ChapterFilterSheet> {
     ),
     child: _tab == 0 ? _filters() : _sorting(),
   );
+}
+
+class _MangaCoverPreviewRoute<T> extends RawDialogRoute<T> with CampusOverlayDepthRoute<T> {
+  _MangaCoverPreviewRoute({
+    required super.pageBuilder,
+    required super.barrierDismissible,
+    required super.barrierLabel,
+    required super.barrierColor,
+    required super.transitionDuration,
+    required super.transitionBuilder,
+  });
 }

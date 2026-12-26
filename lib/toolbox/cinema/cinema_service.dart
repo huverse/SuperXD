@@ -11,7 +11,6 @@ import 'package:quiver/collection.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/toolbox/cinema/cinema_catalog.dart';
-import 'package:superxd/toolbox/cinema/cinema_cloud_parse.dart';
 import 'package:superxd/toolbox/cinema/cinema_http.dart';
 import 'package:superxd/toolbox/cinema/cinema_models.dart';
 import 'package:superxd/toolbox/cinema/cinema_proxy.dart';
@@ -27,7 +26,7 @@ import 'package:superxd/toolbox/toolbox_module.dart';
 // - 积分授权预接好、不启用：以后按「有效期」卖（花积分买 N 天，到期时刻记在服务器、续买往后叠加），规则见服务端 src/modules/unlock/unlock_rules.ts；
 // - 片源规则不进公开仓库：维护者本机签名后经中转下发（/v1/app/cinema，签名内容类型 cinema），应用不内置，第一次打开时拉取并缓存；
 // - 播放器用 media_kit（libmpv，Kazumi 同款）。11-21 用户改：安卓默认系统播放器 ExoPlayer、可以自己换回 mpv（人工决策见 cinema_engine.dart 文件头）。
-// 服务器负担（用户要求尽量不在服务端处理）：搜索、选集、云解析、取流全在手机上直连片源，中转只发几 KB 的签名规则包；
+// 服务器负担（用户要求尽量不在服务端处理）：搜索、选集、取流全在手机上直连片源，中转只发几 KB 的签名规则包；
 // 交接原设计把视频字节经服务端转发（一个 1080p 观众约 3–8 Mbps），这里改成手机上的本机代理只改写 m3u8 文本、播放器直连 CDN。
 // [人工决策-2026-11-21 15:30:18] 改上面「搜索、选集全在手机上直连」一句（用户选「境外转发，直连不通的源才走它」，并在说明了绕过封锁的法律风险后确认照做）：
 // 国内连不上的源（11-21 从国内出口实测 6 个源的接口域名被封，它们的播放列表与分片在国内照样连得上），规则里标 forward，
@@ -58,7 +57,6 @@ class CinemaService implements ToolboxService {
     : _http = http ?? CinemaHttp(),
       _now = now ?? DateTime.now {
     _proxy = CinemaProxy(_http);
-    cloud = CinemaCloudParse(_http, now: _now);
     catalog = CinemaCatalog(_http, relay: relay);
   }
 
@@ -100,7 +98,6 @@ class CinemaService implements ToolboxService {
   final CinemaHttp _http;
   final DateTime Function() _now;
   late final CinemaProxy _proxy;
-  late final CinemaCloudParse cloud;
   late final CinemaCatalog catalog;
   CinemaPackage? _package;
   DateTime? _fetchedAt;
@@ -194,7 +191,7 @@ class CinemaService implements ToolboxService {
       await store.savePackage(fetched.version, payload, fetchedAt);
       _fetchedAt = fetchedAt;
       _retryAt = null;
-      campusLog('[Cinema] action=rules version=${fetched.version} rules=${fetched.rules.length} parsers=${fetched.parsers.length}');
+      campusLog('[Cinema] action=rules version=${fetched.version} rules=${fetched.rules.length}');
       return _package = fetched;
     } on CinemaRuleException catch (error) {
       campusLog('[Cinema] action=rules errorType=CinemaRuleException message=${error.message}');
@@ -531,18 +528,18 @@ class CinemaService implements ToolboxService {
     return roads;
   }
 
-  // 交给播放器的地址：m3u8 经本机代理改写清单（不删分片，人工决策见 cinema_playlist.dart 文件头），其余直接播；rule 为空（云解析的结果）时用默认 UA、不带 Referer。
+  // 交给播放器的地址：m3u8 经本机代理改写清单（不删分片，人工决策见 cinema_playlist.dart 文件头），其余直接播；rule 为空时用默认 UA、不带 Referer。
   // m3u8 先等本机代理把清单、密钥与探测备好再交出去（播放器 5 秒读不到就放弃，人工决策见 cinema_proxy.dart 文件头）；cancel 完成时不再等。
   // 换集、换源、离开播放页时交回 release，本机代理里这一路还没回来的请求随之中断。fresh（「重新载入」）时预取不用缓存、探测重新做。
-  // 地址是本机或内网的（选集与解析结果都不签名）不交出去，抛 CinemaHttpException（见 cinema_http.dart 的 cinemaPublicUrl）。
-  Future<CinemaPlayable> playable(String url, {CinemaRule? rule, bool playlist = false, bool fresh = false, Future<void>? cancel}) async {
+  // 地址是本机或内网的（选集结果都不签名）不交出去，抛 CinemaHttpException（见 cinema_http.dart 的 cinemaPublicUrl）。
+  Future<CinemaPlayable> playable(String url, {CinemaRule? rule, bool fresh = false, Future<void>? cancel}) async {
     final headers = cinemaHeaders(rule?.userAgent ?? '', rule?.referer ?? '');
     final uri = Uri.parse(url);
     if (!cinemaPublicUrl(uri)) {
       campusLog('[Cinema] action=playable blocked=private');
       throw const CinemaHttpException('地址不对');
     }
-    if (!playlist && !cinemaPlaylistUrl(url)) return CinemaPlayable(uri: uri, headers: headers);
+    if (!cinemaPlaylistUrl(url)) return CinemaPlayable(uri: uri, headers: headers);
     final stream = CinemaStream(headers: headers);
     await _proxy.warm(uri, stream, cancel: cancel, fresh: fresh);
     return CinemaPlayable(uri: await _proxy.open(uri, stream), headers: headers, playlist: true);

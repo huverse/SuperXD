@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -180,6 +181,51 @@ final class MangaPluginStore {
   Future<Uint8List?> readCatalog(String repoId) => read(repoId, slot: 'catalog');
   Future<void> writeCatalog(String repoId, Uint8List bytes) => write(repoId, bytes, slot: 'catalog');
   Future<void> removeCatalog(String repoId) => remove(repoId, slot: 'catalog');
+
+  File _markerFile(String name) {
+    if (!RegExp(r'^\.[a-z0-9_.-]{1,64}$').hasMatch(name)) {
+      throw const FormatException('漫画扩展标记无效');
+    }
+    return File(p.join(_directory.path, name));
+  }
+
+  Future<String?> readMarker(String name) => _lock.synchronized(() async {
+    final file = _markerFile(name);
+    if (await localType(_directory.path) != FileSystemEntityType.directory) return null;
+    if (await localType(file.path) != FileSystemEntityType.file) return null;
+    return file.readAsString();
+  });
+
+  Future<void> writeMarker(String name, String value) => _lock.synchronized(() async {
+    await _prepare();
+    final file = _markerFile(name);
+    final temp = File(p.join(_directory.path, '.writing-marker'));
+    try {
+      await _stage(temp, Uint8List.fromList(utf8.encode(value)));
+      await temp.rename(file.path);
+    } finally {
+      if (await temp.exists()) await temp.delete();
+    }
+  });
+
+  Future<void> removeMarker(String name) => _lock.synchronized(() async {
+    final file = _markerFile(name);
+    if (await localType(file.path) == FileSystemEntityType.file) {
+      await file.delete();
+    }
+  });
+
+  Future<bool> hasAnyPackageFile(String id) => _lock.synchronized(() async {
+    if (await localType(_directory.path) != FileSystemEntityType.directory) return false;
+    for (final slot in _slots) {
+      if (await localType(_file(id, slot).path) != FileSystemEntityType.notFound) return true;
+    }
+    await for (final item in _directory.list(followLinks: false)) {
+      final match = _iconName.firstMatch(p.basename(item.path));
+      if (match != null && match[1] == id) return true;
+    }
+    return false;
+  });
 
   Future<void> deleteAll() => _lock.synchronized(() async {
     await _prepare();

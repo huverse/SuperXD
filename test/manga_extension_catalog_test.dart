@@ -9,6 +9,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:superxd/device/manga_signed_verifier.dart';
 import 'package:superxd/device/signed_content.dart';
@@ -21,6 +22,7 @@ import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
+import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_plugin_package.dart';
 import 'package:superxd/local/manga_plugin_store.dart';
@@ -495,7 +497,7 @@ void main() {
 
     test('禁用扩展联网和未同意均零请求，签名不可跨域，过期拒绝，重开后仍防回退', () async {
       expect(SignedContent.mangaPlugin.domain, 'SXD1-mangaplugin\n');
-      expect((await workspace.installedPlugins()).single.enabled, isFalse);
+      expect(await workspace.installedPlugins(), isEmpty);
       await expectLater(workspace.addExtensionRepo(_repo, consent: false), throwsA(isA<MangaRemoteException>()));
       policy.denied = NetworkService.mangaExtensions;
       await expectLater(add(), throwsA(isA<MangaRemoteException>()));
@@ -946,7 +948,7 @@ defineMangaSource({
       await publish(2, '1.1.0', overrides: {'minAppBuild': 999999});
       await workspace.refreshExtensionRepo(id);
       await expectLater(workspace.installPlugin(id, _id), throwsA(isA<MangaRemoteException>()));
-      expect(await workspace.installedPlugins(), hasLength(1));
+      expect(await workspace.installedPlugins(), isEmpty);
     });
 
     test('停用落库后首个会话删除失败，仍清理同包其他图源并传回原错误', () async {
@@ -1106,6 +1108,442 @@ defineMangaSource({
       await workspace.clearData();
       expect(await vault.read(source), isEmpty);
       expect(await Directory('${root.path}/plugins').exists(), isFalse);
+    });
+
+    for (final enabled in [true, false]) {
+      test('旧库升级清理已退役内置参考源（enabled=$enabled），零损坏隔离且保留书架书目与章节', () async {
+        const retiredId = 'superxd.builtin.json_catalog';
+        final sourceId = MihonSourceId.computeDefaultId('superxd.js.$retiredId.feed', 'all', 1);
+        final instanceId = 'js_${sourceId.decimal}';
+        await workspace.close();
+
+        // 模拟旧版 v2.0.0-spring.2 遗留记录：DB 含 manga_plugin_source / 偏好 / 图源状态 / 书架书目，磁盘无合法 .sxdmanga。
+        final db = MangaDatabase(p.join(root.path, 'manga.db'), baseDirectory: root.path);
+        await db.open();
+        final bookId = await db.raw.transaction((tx) async {
+          await tx.insert('source', {
+            'id': sourceId.decimal,
+            'name': '公开漫画目录（JSON Feed 参考源）',
+            'search_name': '公开漫画目录',
+            'language': 'all',
+          });
+          await tx.insert('manga_plugin_source', {
+            'instance_id': instanceId,
+            'source_id': sourceId.decimal,
+            'plugin_id': retiredId,
+            'repo_id': '',
+            'enabled': enabled ? 1 : 0,
+            'revoked': 0,
+            'sha256': '0' * 64,
+          });
+          await tx.insert('manga_plugin_pref', {
+            'instance_id': instanceId,
+            'prefs': jsonEncode({'basePath': 'owner/repo/main', 'language': 'zh'}),
+          });
+          await tx.insert('manga_source_state', {
+            'instance_id': instanceId,
+            'pinned': 1,
+            'last_used': 1700000000000,
+          });
+          final id = await tx.insert('manga', {
+            'source_id': sourceId.decimal,
+            'remote_url': 'legacy-book',
+            'title': '遗留书架漫画',
+            'favorite': 1,
+            'initialized': 1,
+          });
+          await tx.insert('chapter', {
+            'manga_id': id,
+            'remote_url': 'legacy-ch-1',
+            'name': '第1话',
+            'chapter_number': 1.0,
+          });
+          await MangaDatabase.recompute(tx, id);
+          return id;
+        });
+        await db.close();
+
+        await vault.save(instanceId, {'secret': 'legacy-token'});
+        await vault.saveSession(
+          instanceId,
+          MangaChallengeSession.sanitize(
+            rawCookies: {'raw.githubusercontent.com': 'sid=legacy'},
+            allowedHosts: {'raw.githubusercontent.com'},
+          )!,
+        );
+        await MangaPluginStore(root).write(retiredId, Uint8List.fromList([1, 2, 3]));
+
+        await open();
+        expect(await workspace.installedPlugins(), isEmpty);
+        expect((await workspace.allSources()).single.kind, MangaRuntimeKind.local);
+        final overview = await workspace.overview();
+        expect(overview.pinnedSourceIds, isEmpty);
+        expect(overview.recentSourceIds, isEmpty);
+        expect(await vault.read(instanceId), isEmpty);
+        expect(await vault.hasSession(instanceId), isFalse);
+        expect(await MangaPluginStore(root).read(retiredId), isNull);
+
+        // 书架书目与章节必须保留，原图源标记为「已移除图源」。
+        final books = await workspace.library();
+        expect(books.single.id, bookId);
+        expect(books.single.title, '遗留书架漫画');
+        final detail = (await workspace.manga(bookId))!;
+        expect(detail.sourceName, '已移除图源');
+        expect((await workspace.chapters(bookId)).single.name, '第1话');
+
+        await workspace.close();
+        final verifyDb = MangaDatabase(p.join(root.path, 'manga.db'), baseDirectory: root.path);
+        await verifyDb.open();
+        try {
+          expect(await verifyDb.raw.query('manga_plugin_source', where: 'plugin_id=?', whereArgs: [retiredId]), isEmpty);
+          expect(await verifyDb.raw.query('manga_plugin_pref', where: 'instance_id=?', whereArgs: [instanceId]), isEmpty);
+          expect(await verifyDb.raw.query('manga_source_state', where: 'instance_id=?', whereArgs: [instanceId]), isEmpty);
+        } finally {
+          await verifyDb.close();
+        }
+
+        // 幂等性：再次打开与读取仍为空且不报错。
+        await open();
+        expect(await workspace.installedPlugins(), isEmpty);
+      });
+    }
+
+    test('仅遗留旧内置参考源偏好行（无插件源行）也能幂等清理，并保留 superxd.builtin. 保留前缀防线', () async {
+      const retiredId = 'superxd.builtin.json_catalog';
+      final sourceId = MihonSourceId.computeDefaultId('superxd.js.$retiredId.feed', 'all', 1);
+      final instanceId = 'js_${sourceId.decimal}';
+      await workspace.close();
+
+      final db = MangaDatabase(p.join(root.path, 'manga.db'), baseDirectory: root.path);
+      await db.open();
+      await db.raw.insert('manga_plugin_pref', {
+        'instance_id': instanceId,
+        'prefs': jsonEncode({'basePath': 'owner/repo/main'}),
+      });
+      await db.close();
+      await vault.save(instanceId, {'secret': 'orphan'});
+
+      await open();
+      expect(await workspace.installedPlugins(), isEmpty);
+      expect(await vault.read(instanceId), isEmpty);
+
+      // 纵深防御：installPlugin 与 MangaExtensionCatalog.decode 均拒绝 superxd.builtin.* 保留前缀。
+      final repo = await add();
+      calls.clear();
+      await expectLater(workspace.installPlugin(repo, retiredId), restricted);
+      await expectLater(workspace.installPlugin(repo, 'superxd.builtin.other'), restricted);
+      expect(calls, isEmpty);
+      expect(
+        () => MangaExtensionCatalog.decode({
+          'format': 1,
+          'version': 1,
+          'publishedAt': '2026-01-01T00:00:00Z',
+          'plugins': [
+            {
+              'id': 'superxd.builtin.other',
+              'version': '1.0.0',
+              'url': 'https://repo.example.org/p.sxdmanga',
+              'sha256': '0' * 64,
+              'size': 10,
+            },
+          ],
+        }),
+        throwsFormatException,
+      );
+    });
+
+    for (final fault in ['pref', 'session', 'package']) {
+      test('R1-X2 退役内置源清理遇到 $fault 失败时不毒化网关：其他扩展与离线章节继续可用，故障恢复后自动续清且保留书架数据', () async {
+        const retiredId = 'superxd.builtin.json_catalog';
+        final retiredSourceId = MihonSourceId.computeDefaultId('superxd.js.$retiredId.feed', 'all', 1);
+        final retiredInstanceId = 'js_${retiredSourceId.decimal}';
+
+        // 1) 安装另一个正常签名扩展，并真实下载发布一话离线章节，验证故障期间其他扩展和离线阅读完全可用。
+        const cdn = 'https://a.cdn.example.com';
+        final png = await File('test/fixtures/manga_native/page.png').readAsBytes();
+        await publish(2, '1.1.0', script: '''
+const done = value => ({type:'Done', value})
+defineMangaSource({
+  popular: () => done({items:[{key:'normal-k', title:'正常扩展漫画'}]}),
+  details: () => done({key:'normal-k', title:'正常扩展漫画'}),
+  chapters: () => done([{key:'normal-c1', title:'正常第一话'}]),
+  pages: () => done([{url:'$cdn/p/1'}]),
+})
+''', overrides: {
+          'pacing': {'requests': 30, 'windowMs': 10000},
+          'network': [
+            {'origin': cdn, 'methods': ['GET'], 'purpose': 'image', 'pathPrefix': '/p'},
+          ],
+          'sources': [
+            {'stableId': 'main', 'name': _name, 'language': 'zh', 'rating': 'teen',
+              'capabilities': ['popular', 'details', 'chapters', 'pages']},
+          ],
+        });
+        image = (_) => http.Response.bytes(png, 200, headers: {'content-type': 'image/png'});
+        final repo = await add();
+        await workspace.installPlugin(repo, _id);
+        final normalSource = (await state()).manifest.sources.single.instanceId;
+        final normalBookId = await workspace.syncSourceManga(
+          normalSource,
+          const MangaRemoteMangaItem(id: 'normal-k', title: '正常扩展漫画'),
+        );
+        final normalChapterId = (await workspace.chapters(normalBookId)).single.id;
+        final publishedNormal = workspace.watchDownloads().firstWhere(
+          (tasks) => tasks.any((task) => task.chapterId == normalChapterId && !task.running),
+        );
+        await workspace.enqueueDownloads([normalChapterId]);
+        expect((await publishedNormal.timeout(const Duration(seconds: 10))).single.status, MangaDownloadStatus.published);
+        await workspace.close();
+
+        // 2) 注入旧版内置源遗留记录（含书架、章节、阅读进度、已发布离线章节记录与文件、偏好/会话及磁盘包文件）。
+        final db = MangaDatabase(p.join(root.path, 'manga.db'), baseDirectory: root.path);
+        await db.open();
+        final (legacyBookId, legacyChapterId) = await db.raw.transaction((tx) async {
+          await tx.insert('source', {
+            'id': retiredSourceId.decimal,
+            'name': '公开漫画目录（JSON Feed 参考源）',
+            'search_name': '公开漫画目录',
+            'language': 'all',
+          });
+          await tx.insert('manga_plugin_source', {
+            'instance_id': retiredInstanceId,
+            'source_id': retiredSourceId.decimal,
+            'plugin_id': retiredId,
+            'repo_id': '',
+            'enabled': 1,
+            'revoked': 0,
+            'sha256': '0' * 64,
+          });
+          await tx.insert('manga_plugin_pref', {
+            'instance_id': retiredInstanceId,
+            'prefs': jsonEncode({'basePath': 'owner/repo/main'}),
+          });
+          await tx.insert('manga_source_state', {
+            'instance_id': retiredInstanceId,
+            'pinned': 1,
+            'last_used': 1700000000000,
+          });
+          final bId = await tx.insert('manga', {
+            'source_id': retiredSourceId.decimal,
+            'remote_url': 'legacy-book-fault',
+            'title': '遗留书架漫画',
+            'favorite': 1,
+            'initialized': 1,
+          });
+          final cId = await tx.insert('chapter', {
+            'manga_id': bId,
+            'remote_url': 'legacy-ch-fault',
+            'name': '第1话',
+            'chapter_number': 1.0,
+            'last_page_read': 5,
+          });
+          await tx.insert('offline_chapter', {
+            'chapter_id': cId,
+            'manga_id': bId,
+            'page_count': 1,
+            'bytes': 22,
+            'as_cbz': 1,
+            'pinned': 0,
+            'revision': 'legacy-rev-1',
+            'published_at': DateTime.now().toUtc().toIso8601String(),
+          });
+          await MangaDatabase.recompute(tx, bId);
+          return (bId, cId);
+        });
+        await db.close();
+
+        final storage = _SessionStorage();
+        vault = MemoryMangaSourceVault(storage);
+        await vault.save(retiredInstanceId, {'secret': 'legacy-secret'});
+        await vault.saveSession(
+          retiredInstanceId,
+          MangaChallengeSession.sanitize(
+            rawCookies: {'raw.githubusercontent.com': 'sid=legacy'},
+            allowedHosts: {'raw.githubusercontent.com'},
+          )!,
+        );
+        final legacyCbz = File(p.join(root.path, 'offline', '$legacyChapterId.cbz'));
+        await legacyCbz.parent.create(recursive: true);
+        await legacyCbz.writeAsBytes(Uint8List.fromList([80, 75, 5, 6, ...List.filled(18, 0)]));
+        await MangaPluginStore(root).write(retiredId, Uint8List.fromList([1, 2, 3]));
+
+        final pluginsDir = Directory(p.join(root.path, 'plugins'));
+        if (fault == 'pref') {
+          storage.blocked = 'prefs.$retiredInstanceId';
+        } else if (fault == 'session') {
+          storage.blocked = 'session.$retiredInstanceId';
+        } else {
+          await Process.run('chmod', ['0500', pluginsDir.path]);
+        }
+
+        try {
+          // 3) 故障存在时开库必须成功且零毒化：旧源不可见不可运行，其他扩展与真实离线章节继续正常使用！
+          await open();
+          expect((await workspace.installedPlugins()).map((item) => item.id), [_id]);
+          expect((await workspace.allSources()).any((s) => s.instanceId == retiredInstanceId), isFalse);
+          await expectLater(
+            workspace.browseSource(retiredInstanceId),
+            throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.sourceMissing)),
+          );
+
+          // 其他扩展仍可浏览，其真实已下载离线章节仍可打开并解码页面。
+          expect((await workspace.browseSource(normalSource)).items.single.title, '正常扩展漫画');
+          final session = await workspace.openChapter(normalChapterId, requireDownload: true);
+          try {
+            final req = mangaLocalRequest(MangaPurpose.read);
+            final page = await workspace.openReaderPage(normalChapterId, 0, req);
+            try {
+              const corner = MangaReaderTileSpec(source: (x: 0, y: 0, width: 1, height: 1));
+              expect((await page.decodeTile(corner, req)).pixels, hasLength(4));
+            } finally {
+              await page.close();
+            }
+          } finally {
+            await session.onClose!();
+          }
+
+          // 书架书目、章节、阅读进度及离线文件完全保留。
+          expect((await workspace.manga(legacyBookId))?.title, '遗留书架漫画');
+          expect((await workspace.chapters(legacyBookId)).single.data.lastPageRead, 5);
+          expect(await legacyCbz.exists(), isTrue);
+
+          // 4) 解除故障后重开：待办清理自动补完，再次打开保持幂等。
+          await workspace.close();
+          storage.blocked = null;
+          if (fault == 'package') {
+            await Process.run('chmod', ['0700', pluginsDir.path]);
+          }
+          await open();
+          expect(await vault.read(retiredInstanceId), isEmpty);
+          expect(await vault.hasSession(retiredInstanceId), isFalse);
+          expect(await MangaPluginStore(root).read(retiredId), isNull);
+          expect(await MangaPluginStore(root).readMarker('.retire_builtin_pending'), isNull);
+
+          // 再次重开保持幂等且其他扩展与遗留书架不受影响。
+          await workspace.close();
+          await open();
+          expect((await workspace.installedPlugins()).map((item) => item.id), [_id]);
+          expect((await workspace.manga(legacyBookId))?.title, '遗留书架漫画');
+          expect((await workspace.chapters(legacyBookId)).single.data.lastPageRead, 5);
+          expect(await legacyCbz.exists(), isTrue);
+        } finally {
+          if (fault == 'package') {
+            await Process.run('chmod', ['0700', pluginsDir.path]);
+          }
+        }
+      });
+    }
+
+    test('R1-X9 后台维护首次开库（未启动队列）仍持久化取消旧内置源未完成任务并清理暂存，同时保留已发布离线章节', () async {
+      const retiredId = 'superxd.builtin.json_catalog';
+      final retiredSourceId = MihonSourceId.computeDefaultId('superxd.js.$retiredId.feed', 'all', 1);
+      final retiredInstanceId = 'js_${retiredSourceId.decimal}';
+      await workspace.close();
+
+      final db = MangaDatabase(p.join(root.path, 'manga.db'), baseDirectory: root.path);
+      await db.open();
+      final (pausedChapterId, publishedChapterId) = await db.raw.transaction((tx) async {
+        await tx.insert('source', {
+          'id': retiredSourceId.decimal,
+          'name': '公开漫画目录（JSON Feed 参考源）',
+          'search_name': '公开漫画目录',
+          'language': 'all',
+        });
+        await tx.insert('manga_plugin_source', {
+          'instance_id': retiredInstanceId,
+          'source_id': retiredSourceId.decimal,
+          'plugin_id': retiredId,
+          'repo_id': '',
+          'enabled': 1,
+          'revoked': 0,
+          'sha256': '0' * 64,
+        });
+        final bookId = await tx.insert('manga', {
+          'source_id': retiredSourceId.decimal,
+          'remote_url': 'legacy-dl-book',
+          'title': '遗留下载漫画',
+          'favorite': 1,
+          'initialized': 1,
+        });
+        final pausedCh = await tx.insert('chapter', {
+          'manga_id': bookId,
+          'remote_url': 'ch-paused',
+          'name': '第1话',
+          'chapter_number': 1.0,
+        });
+        final publishedCh = await tx.insert('chapter', {
+          'manga_id': bookId,
+          'remote_url': 'ch-published',
+          'name': '第2话',
+          'chapter_number': 2.0,
+        });
+        final nowIso = DateTime.now().toUtc().toIso8601String();
+        await tx.insert('download_task', {
+          'chapter_id': pausedCh,
+          'instance_id': retiredInstanceId,
+          'status': MangaDownloadStatus.paused.name,
+          'position': 0,
+          'completed_pages': 1,
+          'total_pages': 10,
+          'bytes': 4096,
+          'updated_at': nowIso,
+        });
+        await tx.insert('download_task', {
+          'chapter_id': publishedCh,
+          'instance_id': retiredInstanceId,
+          'status': MangaDownloadStatus.published.name,
+          'position': 1,
+          'completed_pages': 1,
+          'total_pages': 1,
+          'bytes': 22,
+          'updated_at': nowIso,
+        });
+        await tx.insert('offline_chapter', {
+          'chapter_id': publishedCh,
+          'manga_id': bookId,
+          'page_count': 1,
+          'bytes': 22,
+          'as_cbz': 1,
+          'pinned': 0,
+          'revision': 'rev-1',
+          'published_at': nowIso,
+        });
+        await MangaDatabase.recompute(tx, bookId);
+        return (pausedCh, publishedCh);
+      });
+      await db.close();
+
+      final stagingDir = Directory(p.join(root.path, 'staging', '$pausedChapterId'));
+      await stagingDir.create(recursive: true);
+      await File(p.join(stagingDir.path, '0001.jpg.part')).writeAsBytes(List.filled(4096, 7));
+      final publishedCbz = File(p.join(root.path, 'offline', '$publishedChapterId.cbz'));
+      await publishedCbz.parent.create(recursive: true);
+      await publishedCbz.writeAsBytes(Uint8List.fromList([80, 75, 5, 6, ...List.filled(18, 0)]));
+
+      // 模拟后台维护模式开库（background: true，不调用 _queue.start()）。
+      final bgWorkspace = await openMangaGatewayWorkspace(
+        root,
+        network: policy,
+        vault: MemoryMangaRemoteVault(),
+        sourceVault: vault,
+        envelopeVerifier: DeviceMangaSignedVerifier(keys: keys.keys),
+        background: true,
+      );
+      await bgWorkspace.close();
+
+      // 未完成暂存目录已被删除，已发布 CBZ 完好保留。
+      expect(await stagingDir.exists(), isFalse);
+      expect(await publishedCbz.exists(), isTrue);
+
+      // 前台正常开库后，暂停任务已为 cancelled、暂存配额为 0，已发布章节仍在离线索引中。
+      await open();
+      final tasks = await workspace.downloads();
+      final pausedTask = tasks.singleWhere((t) => t.chapterId == pausedChapterId);
+      final publishedTask = tasks.singleWhere((t) => t.chapterId == publishedChapterId);
+      expect(pausedTask.status, MangaDownloadStatus.cancelled);
+      expect(publishedTask.status, MangaDownloadStatus.published);
+      expect((await workspace.downloadQuota()).stagingBytes, 0);
+      expect(await publishedCbz.exists(), isTrue);
     });
   });
 }

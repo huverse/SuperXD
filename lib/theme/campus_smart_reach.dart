@@ -3,11 +3,14 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart' show SpringSimulation;
+import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/native_glass.dart';
 
 // 鸿蒙智感握姿（@kit.MultimodalAwarenessKit）：左右手握持状态与官方弹簧曲线（出场 200/17、屏外切边 170/17）。
@@ -207,6 +210,20 @@ class _CampusPrivacyGuardState extends State<CampusPrivacyGuard> {
   StreamSubscription<Object?>? _sub;
   bool _peeping = false;
   bool _pushed = false;
+  bool _maskCounted = false;
+
+  void _setPeeping(bool next, {bool notify = true}) {
+    if (next == _peeping) return;
+    _peeping = next;
+    if (next && !_maskCounted) {
+      _maskCounted = true;
+      shiftCampusPrivacyMaskDepth(1);
+    } else if (!next && _maskCounted) {
+      _maskCounted = false;
+      shiftCampusPrivacyMaskDepth(-1);
+    }
+    if (notify && mounted) setState(() {});
+  }
 
   @override
   void initState() {
@@ -227,7 +244,7 @@ class _CampusPrivacyGuardState extends State<CampusPrivacyGuard> {
 
   @override
   void dispose() {
-    _deactivate();
+    _deactivate(notify: false);
     super.dispose();
   }
 
@@ -238,20 +255,19 @@ class _CampusPrivacyGuardState extends State<CampusPrivacyGuard> {
     _sub = CampusPrivacyGuard._events.receiveBroadcastStream().listen(
       (event) {
         if (!mounted) return;
-        final hide = event == 'hide';
-        if (hide != _peeping) setState(() => _peeping = hide);
+        _setPeeping(event == 'hide');
       },
       onError: (_) {},
     );
   }
 
-  void _deactivate() {
+  void _deactivate({bool notify = true}) {
     if (!_pushed) return;
     _pushed = false;
     unawaited(_sub?.cancel());
     _sub = null;
     unawaited(CampusPrivacyGuard._method.invokeMethod<bool>('popPrivacy').catchError((Object _) => false));
-    _peeping = false;
+    _setPeeping(false, notify: notify);
   }
 
   Future<void> _dismissMask() async {
@@ -259,7 +275,7 @@ class _CampusPrivacyGuardState extends State<CampusPrivacyGuard> {
       await CampusPrivacyGuard._method.invokeMethod<bool>('passAntiPeep');
     } catch (_) {
     }
-    if (mounted) setState(() => _peeping = false);
+    if (mounted) _setPeeping(false);
   }
 
   @override
@@ -419,39 +435,108 @@ class _CampusKnockShareScopeState extends State<CampusKnockShareScope> {
   // 保留未就绪页面的原始顺序，避免父页异步完成时抢走子页的载荷。
   static final _owners = <_CampusKnockShareScopeState>[];
   static _CampusKnockShareScopeState? _active;
+  static bool _persistentBound = false;
+  ModalRoute<Object?>? _route;
   bool _visible = false;
   bool _changed = false;
 
-  // 一帧内路由可见性、数据和子树挂卸可能同时改变，只提交最终的栈顶。
+  static void _ensurePersistentCallback() {
+    if (_persistentBound) return;
+    _persistentBound = true;
+    SchedulerBinding.instance.addPersistentFrameCallback((_) {
+      if (_owners.isEmpty) return;
+      _reconcile();
+    });
+  }
+
+  // 一帧内路由可见性、离屏状态、数据和子树挂卸可能同时改变，只提交最终的栈顶。
   static bool _pending = false;
   static void _schedule() {
     if (_pending) return;
     _pending = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _pending = false;
-      final next = _owners.reversed.where((s) => s.mounted && s._visible && s.widget.enabled).firstOrNull;
-      if (next == _active && next?._changed != true) return;
-      _active = next;
-      if (next == null) {
-        unawaited(CampusOhosShare.clearKnock());
-      } else {
-        next._changed = false;
-        unawaited(next.widget.onActivate());
-      }
+      if (!_pending) return;
+      _reconcile();
     });
+  }
+
+  static void _reconcile() {
+    _pending = false;
+    final next = _owners.reversed
+        .where((s) => s.mounted && s._visible && s.widget.enabled && !s._isOffstage())
+        .firstOrNull;
+    if (next == _active && next?._changed != true) return;
+    _active = next;
+    if (next == null) {
+      unawaited(CampusOhosShare.clearKnock());
+    } else {
+      next._changed = false;
+      unawaited(next.widget.onActivate());
+    }
+  }
+
+  bool _isOffstage() {
+    // 忽略新路由第 0 帧预布局期间 ModalRoute 自带的瞬态 route.offstage，避免切页瞬间闪发一次 clearKnockPayload。
+    final ignoreRoutePreLayout = _route?.offstage ?? false;
+    var hidden = false;
+    context.visitAncestorElements((element) {
+      final ancestor = element.widget;
+      if (ancestor is SliverOffstage && ancestor.offstage) {
+        hidden = true;
+        return false;
+      }
+      if (!ignoreRoutePreLayout && ancestor is Offstage && ancestor.offstage) {
+        hidden = true;
+        return false;
+      }
+      final ro = element.renderObject;
+      if (ro is RenderSliverOffstage && ro.offstage) {
+        hidden = true;
+        return false;
+      }
+      if (!ignoreRoutePreLayout && ro is RenderOffstage && ro.offstage) {
+        hidden = true;
+        return false;
+      }
+      return true;
+    });
+    if (hidden) return true;
+    var node = context.findRenderObject();
+    while (node != null) {
+      if (node is RenderSliverOffstage && node.offstage) return true;
+      if (!ignoreRoutePreLayout && node is RenderOffstage && node.offstage) return true;
+      final parent = node.parent;
+      if (parent is RenderIndexedStack) {
+        final idx = parent.index;
+        if (idx == null) return true;
+        var child = parent.firstChild;
+        var i = 0;
+        while (child != null && !identical(child, node)) {
+          child = parent.childAfter(child);
+          i++;
+        }
+        if (child == null || idx != i) return true;
+      }
+      node = parent;
+    }
+    return false;
   }
 
   @override
   void initState() {
     super.initState();
-    if (campusOhos) _owners.add(this);
+    if (campusOhos) {
+      _owners.add(this);
+      _ensurePersistentCallback();
+    }
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (!campusOhos) return;
-    _visible = ModalRoute.isCurrentOf(context) ?? true;
+    _route = ModalRoute.of(context);
+    _visible = (ModalRoute.isCurrentOf(context) ?? true) && TickerMode.valuesOf(context).enabled;
     _schedule();
   }
 

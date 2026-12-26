@@ -194,7 +194,7 @@ void shellTests() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
       await tester.pump();
-      await tester.tap(find.text('普通模式（影视找片与解析）'));
+      await tester.tap(find.text('普通模式（影视找片）'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
       await tester.pump();
@@ -365,6 +365,9 @@ void shellTests() {
     expect(find.byType(TextField), findsNothing);
     expect(find.byType(AnimeHistoryView), findsOneWidget);
     await _back(tester);
+    expect(find.byType(AnimeDiscoverView), findsOneWidget);
+    expect(tester.widget<CampusNavigationBar>(_bar).selected, 0);
+    await _back(tester);
     expect(find.byType(AnimeShellPage), findsNothing);
   });
 
@@ -395,7 +398,7 @@ void shellTests() {
     }
     await tester.tap(find.byType(CinemaModeTitle));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('普通模式（影视找片与解析）'));
+    await tester.tap(find.text('普通模式（影视找片）'));
     await tester.pumpAndSettle();
     expect(switched, isTrue);
     expect(service.onlyDownloaded, isFalse);

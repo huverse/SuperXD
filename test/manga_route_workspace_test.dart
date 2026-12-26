@@ -18,7 +18,6 @@ import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_route_probe.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
-import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/local/manga_source_vault.dart';
@@ -28,7 +27,19 @@ import 'content_signing_support.dart';
 const _lines = ['primary', 'backup', 'spare'];
 final _repo = Uri.https('repo.example.org', '/catalog.json');
 final _package = _repo.resolve('routes.sxdmanga');
+final _plainPackage = _repo.resolve('plain.sxdmanga');
 final _server = Uri.https('shelf.example.org', '/opds/feed');
+final _plainManifest = MangaPluginManifest.decode({
+  'id': 'org.example.plain', 'name': '无线路扩展', 'version': '1.0.0', 'apiVersion': 1, 'license': 'MIT',
+  'pacing': {'requests': 30, 'windowMs': 1000},
+  'network': [
+    {'origin': 'https://plain.example.org', 'pathPrefix': '/feed', 'methods': ['GET'], 'purpose': 'metadata'},
+  ],
+  'sources': [
+    {'stableId': 'feed', 'name': '无线路图源', 'language': 'zh', 'rating': 'teen', 'capabilities': ['popular']},
+  ],
+});
+const _plainScript = 'defineMangaSource({popular:()=>({type:"Done",value:{items:[]}})});';
 final _manifest = MangaPluginManifest.decode({
   'id': 'org.example.routes', 'name': '合成线路', 'version': '1.0.0', 'apiVersion': 1, 'license': 'MIT',
   'pacing': {'requests': 30, 'windowMs': 1000},
@@ -90,6 +101,7 @@ Matcher _error(MangaErrorCode code) => throwsA(isA<MangaRemoteException>().havin
 void main() {
   late TestSigning keys;
   late List<int> package;
+  late List<int> plainPackage;
   late List<int> catalog;
   setUpAll(() async {
     sqfliteFfiInit();
@@ -99,12 +111,20 @@ void main() {
       ..add(ArchiveFile.string('manifest.json', jsonEncode(_manifest.toJson())))
       ..add(ArchiveFile.string('index.js', _script))
       ..add(ArchiveFile.string('LICENSE', _manifest.license)));
+    plainPackage = ZipEncoder().encode(Archive()
+      ..add(ArchiveFile.string('manifest.json', jsonEncode(_plainManifest.toJson())))
+      ..add(ArchiveFile.string('index.js', _plainScript))
+      ..add(ArchiveFile.string('LICENSE', _plainManifest.license)));
     catalog = utf8.encode(jsonEncode(await keys.seal({
       'format': 1, 'version': 1, 'publishedAt': '2025-01-01T00:00:00Z',
       'plugins': [
         {
           'id': _manifest.id, 'version': _manifest.version.toString(), 'url': _package.toString(),
           'sha256': sha256.convert(package).toString(), 'size': package.length,
+        },
+        {
+          'id': _plainManifest.id, 'version': _plainManifest.version.toString(), 'url': _plainPackage.toString(),
+          'sha256': sha256.convert(plainPackage).toString(), 'size': plainPackage.length,
         },
       ],
     }, SignedContent.mangaPlugin, [keys.offline])));
@@ -127,6 +147,7 @@ void main() {
       client: MockClient((request) async {
         if (request.url == _repo) return http.Response.bytes(catalog, 200);
         if (request.url == _package) return http.Response.bytes(package, 200);
+        if (request.url == _plainPackage) return http.Response.bytes(plainPackage, 200);
         probes.add(request);
         await onRequest?.call(request.url);
         if (request.url == _server) return http.Response('', 200);
@@ -267,13 +288,13 @@ void main() {
   });
 
   test('体检采用已保存的线路，无线路的扩展仅探测允许的目录前缀', () async {
-    final bundled = bundledMangaPlugin.manifest;
-    await workspace.setPluginEnabled(bundled.id, true);
+    final repo = (await workspace.extensionRepos()).single.id;
+    await workspace.installPlugin(repo, _plainManifest.id);
     await workspace.saveSourcePreferences(_id, {'api': 'backup'});
     final results = await workspace.probeEnabledSources().toList();
-    expect(results.map((s) => s.instanceId), unorderedEquals([_id, bundled.sources.single.instanceId]));
+    expect(results.map((s) => s.instanceId), unorderedEquals([_id, _plainManifest.sources.single.instanceId]));
     expect(results.singleWhere((s) => s.instanceId == _id).health, MangaRouteHealth.available);
-    final rule = bundled.network.firstWhere((r) => r.purpose == 'metadata' && r.methods.contains('GET'));
+    final rule = _plainManifest.network.firstWhere((r) => r.purpose == 'metadata' && r.methods.contains('GET'));
     expect(probes.map((r) => r.url), unorderedEquals([
       Uri.https('backup.example.org', '/api/ping'), rule.origin.replace(path: rule.pathPrefix),
     ]));

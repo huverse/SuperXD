@@ -27,7 +27,7 @@ import 'package:superxd/toolbox/toolbox_module.dart';
 import 'package:superxd/toolbox/toolbox_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
-// 电影院各段共用的接线：段落经它取服务，开始忙（搜索中、解析中）与忙完时报上来，忙着时不能切到别的段（同改成子模块之前）。
+// 电影院各段共用的接线：段落经它取服务，开始忙（搜索中）与忙完时报上来，忙着时不能切到别的段（同改成子模块之前）。
 // 段落在页面里一直挂着（切走只是不显示），输入的字、搜到的结果切回来都还在。
 class CinemaScope extends InheritedWidget {
   const CinemaScope({super.key, required this.service, this.displayOrientation, required this.history, required this.busy, this.modeEpoch, required super.child});
@@ -46,7 +46,7 @@ class CinemaScope extends InheritedWidget {
 }
 
 // 电影院首页：准备规则包与时长券，再摆注册表里登记的段（子模块，人工决策见 toolbox_module.dart 与下面的 _sections）：
-// 现在是找片（cinema_search_section.dart）与解析（cinema_parse_section.dart，在功能开关 cinemaParseFlag 后面，关着时只有找片、不显示切换）。
+// 当前只登记找片一段（cinema_search_section.dart），一段时不显示分段切换。
 class CinemaPage extends StatefulWidget {
   const CinemaPage({super.key, required this.runtime, this.titleWidget, this.onSwitchToAnime, this.onClearData});
   final ToolboxRuntime runtime;
@@ -69,8 +69,8 @@ class _CinemaPageState extends State<CinemaPage> {
   var _clearing = false;
   final _modeEpoch = ValueNotifier(0);
 
-  // [人工决策-2026-11-22 18:46:09] 找片、解析改成电影院登记的两个子模块（用户选「框架统一子模块」，行为不变）：段落只在 toolbox_catalog.dart 的
-  // 电影院 children 里登记，这里按登记的先后摆、两段以上才出分段切换；灰度中的段（解析）开关没开不显示，页面开着时被关掉就回到第一段。
+  // [人工决策-2026-11-22 18:46:09] 首页段落改成电影院登记的子模块（用户选「框架统一子模块」，行为不变）：段落只在 toolbox_catalog.dart 的
+  // 电影院 children 里登记，这里按登记的先后摆、两段以上才出分段切换；灰度中的段开关没开不显示，页面开着时被关掉就回到第一段（2026-12-26 起移除原「解析」段，当前仅留找片）。
   List<ToolboxModule> get _sections => [
     for (final section in widget.runtime.module(CinemaService.serviceId)?.children ?? const <ToolboxModule>[])
       if (toolboxVisible(section, features: widget.runtime.features)) section,
@@ -226,7 +226,7 @@ class _CinemaPageState extends State<CinemaPage> {
             }
             final passes = widget.runtime.passes;
             if (passes != null && passes.locked(CinemaService.passId)) {
-              // 门禁会卸载所有分段，已卸载的搜索与解析不会再回报忙完。
+              // 门禁会卸载所有分段，已卸载的分段不会再回报忙完。
               _busy.clear();
               return _passCard(context, passes);
             }
@@ -338,7 +338,7 @@ class CinemaModeTitle extends StatelessWidget {
       context,
       selected: mode,
       items: const [
-        CampusMenuItem(value: CinemaMode.normal, label: '普通模式（影视找片与解析）', icon: CampusIcons.video),
+        CampusMenuItem(value: CinemaMode.normal, label: '普通模式（影视找片）', icon: CampusIcons.video),
         CampusMenuItem(value: CinemaMode.anime, label: '动漫模式（番剧追更与弹幕）', icon: CampusIcons.favorite),
       ],
     );

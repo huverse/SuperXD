@@ -68,6 +68,34 @@ test('外观同步覆盖与跟随系统，滚轮和按钮使用最新颜色，�
   assert.equal(dialogs.length, 2);
 });
 
+test('日期选择器防并发叠弹且异常消失（onDidDisappear）绝不挂起 Future', () => {
+  const { dialogs, call } = setup();
+  const first = call('date', dates);
+  assert.equal(dialogs.length, 1);
+  // 正在打开时并发再次调用直接返回 null，不再叠弹第二个滚轮
+  const concurrent = call('date', dates);
+  assert.deepEqual(concurrent, [null]);
+  assert.equal(dialogs.length, 1);
+
+  // 未触发 onCancel/onDateAccept 时的异常消失由 onDidDisappear 兜底收尾
+  dialogs[0].onDidDisappear();
+  assert.deepEqual(first, [null]);
+
+  // 正常确认后重新打开新选择器，前一次迟到的 onDidDisappear 不得误解当前活动锁
+  const second = call('date', dates);
+  assert.equal(dialogs.length, 2);
+  dialogs[1].onDateAccept(dialogs[1].selected);
+  assert.deepEqual(second, ['2028-02-29']);
+
+  const third = call('date', dates);
+  assert.equal(dialogs.length, 3);
+  dialogs[1].onDidDisappear(); // 上一个对话框的迟到回调
+  assert.deepEqual(third, []); // 第三个仍在屏
+  assert.deepEqual(call('date', dates), [null]); // 活动锁未被上一个误清
+  dialogs[2].onCancel();
+  assert.deepEqual(third, [null]);
+});
+
 test('按系统 API 返回材质能力，菜单和确认不再由原生处理', () => {
   for (const api of [23, 25, 26]) {
     const { call } = setup(api);

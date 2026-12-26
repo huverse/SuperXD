@@ -16,12 +16,13 @@ import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 /// 调用方另核对所属栏目、服务实例和书目。弹层操作传弹层自己的路由。
-bool mangaCanAct(BuildContext context, MangaService service, int revision) {
+bool mangaCanAct(BuildContext context, MangaService service, int revision, {int? lockRevision}) {
   final binding = WidgetsBinding.instance;
   final state = binding.lifecycleState;
   // 无宿主的组件测试可能从未收到生命周期事件。正式包只接受明确的前台状态。
   final foreground = state == AppLifecycleState.resumed || (kDebugMode && state == null && binding.framesEnabled);
   return foreground && context.mounted && service.restoreRevision == revision &&
+      (lockRevision == null || service.lockRevision == lockRevision) &&
       (!service.mangaPinEnabled || service.mangaUnlocked) && ModalRoute.isCurrentOf(context) == true;
 }
 
@@ -41,7 +42,8 @@ Future<bool> downloadUnreadManga(
   required bool Function() isCurrent,
 }) async {
   final revision = service.restoreRevision;
-  bool canAct() => isCurrent() && mangaCanAct(context, service, revision);
+  final lockRevision = service.lockRevision;
+  bool canAct() => isCurrent() && mangaCanAct(context, service, revision, lockRevision: lockRevision);
   if (!canAct()) return false;
   try {
     final workspace = service.workspace;

@@ -169,9 +169,3 @@ List<CinemaRoad> parseCinemaRoads(Object? document, CinemaChapterConfig config, 
   }
   return roads;
 }
-
-// 云解析的回复：codePath 按字符串比 okCode，地址按 cipher 解密在 cinema_cloud_parse.dart，这里只取原值。
-({String code, String title, String url, String type}) parseCinemaParserReply(String raw, CinemaParser parser) {
-  final document = decodeCinemaJson(raw);
-  return (code: _first(document, parser.codePath), title: _first(document, parser.titlePath), url: _first(document, parser.urlPath), type: _first(document, parser.typePath));
-}

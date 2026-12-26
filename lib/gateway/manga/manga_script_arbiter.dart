@@ -19,7 +19,6 @@ import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_script_crypto.dart';
 import 'package:superxd/domain/network_policy.dart';
-import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
 import 'package:superxd/gateway/manga/manga_remote_connector.dart';
 import 'package:superxd/gateway/manga/manga_remote_http.dart';
 import 'package:superxd/local/manga_local_files.dart' show mangaLocalEntries;
@@ -759,10 +758,7 @@ final class MangaScriptExecutor {
           }
           throw interaction(handle);
         case Done(:final value):
-          final data = decodeMangaRemoteJson(value);
-          return identical(package, bundledMangaPlugin) && entrypoint == 'search'
-              ? searchBundledFeed(data, input['query'] as String? ?? '')
-              : data;
+          return decodeMangaRemoteJson(value);
         case NeedHttp(:final plan):
           continuation = result.continuation;
           if (plan.method == 'POST') request.markPost();

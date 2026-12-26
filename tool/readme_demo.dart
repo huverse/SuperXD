@@ -76,7 +76,7 @@ import '../test/fake_relay.dart';
 
 // README 截图入口（手动，不进 CI）：内存 SQLite 里的合成课表与作息，假登录，不连教务、不读写本机账号库。
 // 私信是内存中转上的两台设备（好友「小红」发来一份课表），快递是内存会话加假拼多多，住理生活是登好的合成账号加假住理，都不联网。
-// 功能开关按全量开着（电影院的解析照线上关着），侧栏的常用与最近只在内存里。
+// 功能开关按全量开着，侧栏的常用与最近只在内存里。
 // 课程、教师、教室、快递、取件码与洗浴设备均为虚构。运行：flutter run --profile -t tool/readme_demo.dart
 Future<void> main() async {
   campusLog = debugPrint;
@@ -238,7 +238,7 @@ Future<CinemaService> _demoCinema(ToolboxServiceContext context) async {
       },
     };
   }
-  final package = Uint8List.fromList(utf8.encode(jsonEncode({'format': 1, 'version': 1, 'minClient': 0, 'rules': [rule('demo-a', '合成资源甲'), rule('demo-b', '合成资源乙')], 'catalogRules': <Object>[], 'parsers': <Object>[]})));
+  final package = Uint8List.fromList(utf8.encode(jsonEncode({'format': 1, 'version': 1, 'minClient': 0, 'rules': [rule('demo-a', '合成资源甲'), rule('demo-b', '合成资源乙')], 'catalogRules': <Object>[]})));
   final titles = [
     ('1', '雾中钟楼', '2026', '剧情', '正片', 'misty_sunrise'),
     ('2', '河畔的树', '2025', '剧集', '更新至12集', 'riverside_tree'),
@@ -261,10 +261,10 @@ Future<CinemaService> _demoCinema(ToolboxServiceContext context) async {
   return service;
 }
 
-// 功能开关按线上现状：灰度中的功能都开着，电影院的解析关着。
+// 功能开关按全量开着。
 class _DemoFeatures implements FeatureGate {
   @override
-  bool isOn(FeatureFlag flag) => flag != cinemaParseFlag;
+  bool isOn(FeatureFlag flag) => true;
   @override
   Stream<void> get changes => const Stream.empty();
 }

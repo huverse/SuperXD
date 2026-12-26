@@ -555,7 +555,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
     final selected = _selecting && operable && _selected.contains(plugin.id);
     return _row(
       plugin.corrupted ? plugin.id : plugin.manifest.name,
-      plugin.corrupted ? '' : '${plugin.bundled ? "内置 " : ""}$version',
+      plugin.corrupted ? '' : '$version',
       state,
       _selecting
           ? (operable && !busy ? () => _toggleSelected(plugin.id) : null)
@@ -779,10 +779,10 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
   }
 
   Widget _content(_Catalog data) {
-    // [人工决策-2026-12-22 17:36:37] 首次引导与随应用提供的参考源并存，内置扩展仍参与筛选和批操作。
+    // [人工决策-2026-12-26 19:55:00] 已移除内置参考源（替代 2026-12-22 17:36:37 决定）；无已安装、待审及可安装扩展时展示首次引导。
     final firstUse = widget.onSources != null && data.repos.every((repo) => repo.official) &&
         !data.available.any((row) => row.item.compatible) &&
-        data.installed.every((row) => row.item.bundled) && data.pending.every((row) => row.item.bundled);
+        data.installed.isEmpty && data.pending.isEmpty;
     final searchable = widget.onSources != null &&
         (data.installed.isNotEmpty || data.pending.isNotEmpty || data.available.isNotEmpty);
     final pending = _matching(data, data.pending);
@@ -1461,7 +1461,7 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
       if (plugin.corrupted)
         const Text('扩展损坏，请卸载后重装')
       else ...[
-        Text('${plugin.bundled ? "内置 " : ""}${manifest.version}  ${manifest.license}'),
+        Text('${manifest.version}  ${manifest.license}'),
         if (plugin.revoked)
           const Text('已吊销，无法启用')
         else ...[
@@ -1494,16 +1494,15 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
         if (plugin.previousVersion case final previous?)
           mangaAction('回退至 $previous', CampusIcons.restore, () => _rollback(plugin), busy: _busy == 'rollback'),
       ],
-      if (!plugin.bundled)
-        TextButton.icon(
-          style: TextButton.styleFrom(
-            foregroundColor: CampusPalette.of(context).danger,
-            iconColor: CampusPalette.of(context).danger,
-          ),
-          onPressed: () => _uninstall(plugin),
-          icon: _busy == 'uninstall' ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.delete),
-          label: const Text('卸载扩展'),
+      TextButton.icon(
+        style: TextButton.styleFrom(
+          foregroundColor: CampusPalette.of(context).danger,
+          iconColor: CampusPalette.of(context).danger,
         ),
+        onPressed: () => _uninstall(plugin),
+        icon: _busy == 'uninstall' ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.delete),
+        label: const Text('卸载扩展'),
+      ),
     ];
   }
 

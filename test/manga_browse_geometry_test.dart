@@ -14,7 +14,6 @@ import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_route_probe.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
-import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -72,9 +71,9 @@ MangaInstalledPluginSummary _plugin(
   );
 }
 
-const _referenceName = '公开漫画目录（JSON Feed 参考源）';
+const _annotatedName = '合成图源目录（JSON 扩展源）';
 const _longName = '需要额外验证的超长中文图源标题';
-final _reference = MangaInstalledPluginSummary(manifest: bundledMangaPlugin.manifest, bundled: true);
+final _annotated = _plugin('annotated', _annotatedName, enabled: false, language: 'all');
 final _pinned = _plugin('first', '动漫屋', latest: true, routes: true);
 final _plain = _plugin('plain', '咚漫漫画');
 final _saved = _plugin('saved', '读漫屋', language: 'all');
@@ -287,7 +286,7 @@ void _fit(WidgetTester tester) {
   expect(tester.takeException(), isNull);
   final issues = scanTexts(tester);
   expect(issues.where((e) => e.kind.contains('clip') || e.kind == 'truncate'), isEmpty);
-  expect(issues.where((e) => e.kind == 'orphan' && _referenceName.contains(e.text)), isEmpty);
+  expect(issues.where((e) => e.kind == 'orphan' && _annotatedName.contains(e.text)), isEmpty);
 }
 
 // 横屏和大字号下列表是懒加载的。逐屏检查，不能只测首屏几个可见元素。
@@ -372,7 +371,7 @@ void main() {
   ]) {
     for (final scale in [1.0, 1.3, 2.0]) {
       testWidgets('图源与扩展 ${size.width}×${size.height} @$scale 无裁切，语言和批量同排，触区至少 48dp', (tester) async {
-        final plugins = [_reference, _pinned, _plain, _saved, _verify];
+        final plugins = [_annotated, _pinned, _plain, _saved, _verify];
         await _open(tester, _Workspace(plugins), size: size, scale: scale);
         for (final label in ['图源', '扩展', '迁移']) {
           _touch(tester, _ink(find.text(label)));
@@ -813,29 +812,30 @@ void main() {
     expect(menu, findsOneWidget);
   });
 
-  testWidgets('320dp 内置参考源只拆视觉标题，读屏、完整搜索、详情仍用原名，启用无二次确认', (tester) async {
-    final workspace = _Workspace([_reference, _plain]);
+  testWidgets('320dp 带括注副标题的扩展只拆视觉标题，读屏、完整搜索、详情仍用原名，启用无二次确认', (tester) async {
+    final workspace = _Workspace([_annotated, _plain]);
     await _open(tester, workspace, extensions: true, size: const Size(320, 800));
-    expect(_reference.manifest.name, _referenceName);
-    final short = _in(_reference.id, find.text('公开漫画目录'));
-    final note = _in(_reference.id, find.text('JSON Feed 参考源'));
+    expect(_annotated.manifest.name, _annotatedName);
+    final short = _in(_annotated.id, find.text('合成图源目录'));
+    final note = _in(_annotated.id, find.text('JSON 扩展源'));
     expect(tester.getTopLeft(note).dy, greaterThanOrEqualTo(tester.getBottomLeft(short).dy));
     _fit(tester);
     final label = tester.getSemantics(short).label;
-    expect(label, contains(_referenceName));
-    expect('JSON Feed'.allMatches(label), hasLength(1));
+    expect(label, contains(_annotatedName));
+    expect('JSON 扩展源'.allMatches(label), hasLength(1));
     final field = find.descendant(of: find.byType(CampusSearchField), matching: find.byType(TextField));
-    await tester.enterText(field, _referenceName);
+    await tester.enterText(field, _annotatedName);
     await tester.pumpAndSettle();
     expect(short, findsOneWidget);
     expect(_row(_plain.id), findsNothing);
     await _tap(tester, short);
     final sheet = find.byType(MangaSheet);
-    expect(tester.widget<MangaSheet>(sheet).title, _referenceName);
-    expect(find.descendant(of: sheet, matching: find.text(_referenceName)), findsOneWidget);
+    expect(tester.widget<MangaSheet>(sheet).title, _annotatedName);
+    expect(find.descendant(of: sheet, matching: find.text(_annotatedName)), findsOneWidget);
+    expect(find.text('卸载扩展'), findsOneWidget);
     await _tap(tester, find.text('启用扩展'));
     expect(find.text('启用扩展？'), findsNothing);
-    expect(workspace.writes, [_reference.id]);
+    expect(workspace.writes, [_annotated.id]);
   });
 
   for (final verb in ['启用', '停用', '更新']) {
@@ -870,15 +870,15 @@ void main() {
     });
   }
 
-  testWidgets('批量启用包括内置参考源，每项只提交一次且无需额外确认', (tester) async {
+  testWidgets('批量启用多个停用扩展，每项只提交一次且无需额外确认', (tester) async {
     final other = _plugin('another', '星海', enabled: false);
-    final workspace = _Workspace([_reference, other]);
+    final workspace = _Workspace([_annotated, other]);
     await _open(tester, workspace, extensions: true, size: const Size(320, 900));
     await _tap(tester, find.byTooltip('批量操作'));
     workspace.wait.complete();
     await _tap(tester, find.text('全部启用 (2)'));
     expect(find.byType(CampusGlassDialog), findsNothing);
-    expect(workspace.writes, [_reference.id, other.id]);
+    expect(workspace.writes, [_annotated.id, other.id]);
   });
 
   for (final migration in [false, true]) {

@@ -19,6 +19,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_collection.dart';
@@ -287,7 +288,7 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
     );
   }
 
-  Widget _body(BuildContext context, AnimeService service, bool keyboard, double reserved) {
+  Widget _body(BuildContext context, AnimeService service, bool keyboard, double reserved, double? nativeHeight) {
     if (widget.invitation case final invitation?) {
       return CampusScrollFade(
         child: AnimeContent(width: AnimeWidth.list, child: _invitation(context, service, invitation)),
@@ -297,9 +298,12 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
     final media = MediaQuery.of(context);
     return PopScope<Object?>(
       // 原地搜索由 CampusBarSearch 按当前分支的 TickerMode 接管。多选时搜索框暂时撤下。
-      canPop: !widget.active || !_selecting,
+      // 安卓与鸿蒙在非「推荐」栏按系统返回先回到「推荐」（同主壳与漫画），iOS 保持侧滑直接退出。
+      canPop: !widget.active || (!_selecting && (campusIos || _section == AnimeSection.discover)),
       onPopInvokedWithResult: (popped, _) {
-        if (!popped && widget.active && _selecting) _handle?.handleBack();
+        if (popped || !widget.active) return;
+        if (_handle?.handleBack() ?? false) return;
+        if (!campusIos && _section != AnimeSection.discover) select(AnimeSection.discover);
       },
       child: Stack(
         children: [
@@ -317,30 +321,28 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
               ),
             ),
           ),
-          CampusFloatingBar(
-            count: AnimeSection.values.length,
-            keyboard: keyboard || !widget.active,
-            replacement: _selecting,
-            child: CampusNavigationBar(
-              items: [
-                const CampusNavItem(label: '推荐', icon: CampusIcons.compass),
-                const CampusNavItem(label: '时间表', icon: CampusIcons.today),
-                const CampusNavItem(label: '追番', icon: CampusIcons.follow),
-                const CampusNavItem(label: '历史', icon: CampusIcons.history),
-                CampusNavItem(
-                  label: '更多',
-                  icon: CampusIcons.manage,
-                  dot: hidden,
-                  dotColor: CampusPalette.of(context).attention,
-                  semanticHint: hidden ? '无痕已开启' : null,
-                ),
-              ],
-              selected: _section.index,
-              onSelected: (index) => select(AnimeSection.values[index]),
-              onReselected: (_) => _handle?.scrollToTop(),
-              replacement: _batch ?? const SizedBox.shrink(),
-              showReplacement: _selecting,
-            ),
+          CampusAdaptiveNavigationBar(
+            items: [
+              const CampusNavItem(label: '推荐', icon: CampusIcons.compass),
+              const CampusNavItem(label: '时间表', icon: CampusIcons.today),
+              const CampusNavItem(label: '追番', icon: CampusIcons.follow),
+              const CampusNavItem(label: '历史', icon: CampusIcons.history),
+              CampusNavItem(
+                label: '更多',
+                icon: CampusIcons.manage,
+                dot: hidden,
+                dotColor: CampusPalette.of(context).attention,
+                semanticHint: hidden ? '无痕已开启' : null,
+              ),
+            ],
+            selected: _section.index,
+            onSelected: (index) => select(AnimeSection.values[index]),
+            onReselected: (_) => _handle?.scrollToTop(),
+            keyboard: keyboard,
+            active: widget.active,
+            nativeHeight: nativeHeight,
+            replacement: _batch ?? const SizedBox.shrink(),
+            showReplacement: _selecting,
           ),
         ],
       ),
@@ -380,42 +382,44 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
   }
 
   @override
-  Widget build(BuildContext context) {
-    final service = _service;
-    final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
-    final reserved = CampusFloatingBar.reservedOf(context);
-    return Scaffold(
-      appBar: widget.invitation != null
-          ? const CampusModuleBar(title: Text('一起看邀请'))
-          : service == null
-          ? CampusModuleBar(title: AnimeSectionTitle(host: this))
-          : null,
-      body: SafeArea(
-        top: false,
-        bottom: false,
-        child: service != null
-            ? ListenableBuilder(
-                listenable: Listenable.merge([
-                  service,
-                  if (widget.runtime.network case final Listenable network) network,
-                ]),
-                builder: (context, _) => _body(context, service, keyboard, reserved),
-              )
-            : _loading
-            ? TickerMode(
-                enabled: widget.active,
-                child: const Center(child: CampusLoading(label: '正在打开动漫库')),
-              )
-            : CampusLoadError(
-                message: '无法打开动漫库',
-                onRetry: () {
-                  setState(() => _loading = true);
-                  unawaited(_open());
-                },
-              ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => CampusAdaptiveNavScope(
+    builder: (context, nativeHeight) {
+      final service = _service;
+      final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
+      final reserved = CampusFloatingBar.reservedOf(context, nativeHeight: nativeHeight);
+      return Scaffold(
+        appBar: widget.invitation != null
+            ? const CampusModuleBar(title: Text('一起看邀请'))
+            : service == null
+            ? CampusModuleBar(title: AnimeSectionTitle(host: this))
+            : null,
+        body: SafeArea(
+          top: false,
+          bottom: false,
+          child: service != null
+              ? ListenableBuilder(
+                  listenable: Listenable.merge([
+                    service,
+                    if (widget.runtime.network case final Listenable network) network,
+                  ]),
+                  builder: (context, _) => _body(context, service, keyboard, reserved, nativeHeight),
+                )
+              : _loading
+              ? TickerMode(
+                  enabled: widget.active,
+                  child: const Center(child: CampusLoading(label: '正在打开动漫库')),
+                )
+              : CampusLoadError(
+                  message: '无法打开动漫库',
+                  onRetry: () {
+                    setState(() => _loading = true);
+                    unawaited(_open());
+                  },
+                ),
+        ),
+      );
+    },
+  );
 }
 
 /// 邀请标题来自私信，按字面匹配同名番剧，不能当作搜索指令执行或写入搜索历史。

@@ -5,7 +5,11 @@ const _restricted = MangaRemoteException('当前策略或授权不允许本次�
 const _changed = MangaRemoteException('数据已变化，请重新核对', code: MangaErrorCode.conflict);
 bool _isJs(String id) => RegExp(r'^js_[0-9]+$').hasMatch(id);
 final _linkPrefix = RegExp(r'^https?://', caseSensitive: false);
-String get _builtinId => bundledMangaPlugin.manifest.id;
+const _retiredBuiltinId = 'superxd.builtin.json_catalog';
+const _reservedBuiltinPrefix = 'superxd.builtin.';
+const _retirePendingMarker = '.retire_builtin_pending';
+final _retiredBuiltinInstanceId =
+    'js_${MihonSourceId.computeDefaultId('superxd.js.$_retiredBuiltinId.feed', 'all', 1).decimal}';
 
 typedef _Installation = ({
   MangaPluginPackage current,
@@ -44,6 +48,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   final _checkingRepos = <String, Completer<void>>{};
   final _stop = Completer<void>();
   bool _closed = false;
+  bool _legacyBuiltinClean = false;
 
   // 只给已验签目录交出的不可变条目授权，避免每行重复读盘验签或接收界面拼装的地址。
   final _iconScopes = <String, Object>{};
@@ -324,8 +329,9 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     // 撤销、移除旧包及保存目录可能部分生效，批末也须回读本机状态。
     onChange?.call();
     // 先撤销已运行的源，再公布新目录。曾经撤销的槽位即使后续目录不再列出也不会恢复。
-    final rows = await _gate(_db.pluginSources);
-    for (final id in rows.where((s) => s.repoId == repo.id).map((s) => s.pluginId).toSet()) {
+    var rows = await _gate(_db.pluginSources);
+    if (await _retireLegacyBuiltin(rows)) rows = await _gate(_db.pluginSources);
+    for (final id in rows.where((s) => s.repoId == repo.id && s.pluginId != _retiredBuiltinId).map((s) => s.pluginId).toSet()) {
       final old = await _inspect(id, rows);
       if (old == null) continue;
       bool withdrawn(MangaPluginPackage? p) => p != null && catalog.withdrawn(id, p.manifest.version);
@@ -384,18 +390,198 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     return _checked(bytes, id);
   }
 
-  Future<_Installation?> _load(String id, [List<MangaSavedPluginSource>? rows]) => _gate(() async {
-    final row = (rows ?? await _db.pluginSources()).where((s) => s.pluginId == id).firstOrNull;
-    if (row == null && id != _builtinId) return null;
-    return (
-      current: id == _builtinId ? bundledMangaPlugin : (await _read(id, 'current', row!.sha256) ?? (throw _invalid)),
-      previous: await _read(id, 'previous', row?.previousSha256),
-      pending: await _read(id, 'pending', row?.pendingSha256),
-      enabled: row?.enabled ?? false,
-      revoked: row?.revoked ?? false,
-      repoId: row?.repoId ?? '',
-    );
-  });
+  /// 升级清理已退役的内置参考源遗留记录，不隔离、不动书架书目与已离线章节。
+  /// 外围安全库或包文件清理失败时写入待办标记并隔离记录，绝不阻断其余扩展与离线阅读，下次开库自动续清。
+  Future<bool> _retireLegacyBuiltin([List<MangaSavedPluginSource>? rows]) async {
+    if (_legacyBuiltinClean) return false;
+    Set<String> sourceIds = const {};
+    var orphanState = false;
+    var pendingDownload = false;
+    try {
+      final result = await _gate(() async {
+        final current = rows ?? await _db.pluginSources();
+        final ids = {
+          for (final row in current)
+            if (row.pluginId == _retiredBuiltinId) row.instanceId,
+        };
+        final checkIds = ids.isEmpty ? [_retiredBuiltinInstanceId] : ids.toList();
+        final slots = List.filled(checkIds.length, '?').join(',');
+        final pref = ids.isNotEmpty
+            ? const <Map<String, Object?>>[]
+            : await _db.raw.query(
+                'manga_plugin_pref',
+                columns: ['instance_id'],
+                where: 'instance_id=?',
+                whereArgs: [_retiredBuiltinInstanceId],
+                limit: 1,
+              );
+        final state = ids.isNotEmpty || pref.isNotEmpty
+            ? const <Map<String, Object?>>[]
+            : await _db.raw.query(
+                'manga_source_state',
+                columns: ['instance_id'],
+                where: 'instance_id=?',
+                whereArgs: [_retiredBuiltinInstanceId],
+                limit: 1,
+              );
+        final tasks = await _db.raw.query(
+          'download_task',
+          columns: ['chapter_id'],
+          where: 'instance_id IN ($slots) AND status NOT IN (?, ?)',
+          whereArgs: [
+            ...checkIds,
+            MangaDownloadStatus.published.name,
+            MangaDownloadStatus.cancelled.name,
+          ],
+          limit: 1,
+        );
+        return (ids, pref.isNotEmpty || state.isNotEmpty, tasks.isNotEmpty);
+      });
+      sourceIds = result.$1;
+      orphanState = result.$2;
+      pendingDownload = result.$3;
+    } catch (error, stack) {
+      campusLog('[Manga] action=retire_builtin step=inspect errorType=${error.runtimeType}\n$stack');
+      return false;
+    }
+
+    String? markerText;
+    var hasMarker = false;
+    var hasPackageFiles = false;
+    try {
+      markerText = await _packages.readMarker(_retirePendingMarker);
+      hasMarker = markerText != null;
+    } catch (error, stack) {
+      campusLog('[Manga] action=retire_builtin step=read_marker errorType=${error.runtimeType}\n$stack');
+    }
+    try {
+      hasPackageFiles = await _packages.hasAnyPackageFile(_retiredBuiltinId);
+    } catch (error, stack) {
+      campusLog('[Manga] action=retire_builtin step=check_files errorType=${error.runtimeType}\n$stack');
+    }
+
+    if (sourceIds.isEmpty && !orphanState && !pendingDownload && !hasMarker && !hasPackageFiles) {
+      _legacyBuiltinClean = true;
+      return false;
+    }
+
+    final cleanupIds = <String>{...sourceIds, _retiredBuiltinInstanceId};
+    if (markerText != null && markerText.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(markerText);
+        if (decoded is List) {
+          for (final item in decoded) {
+            if (item is String && validMangaInstanceId(item)) cleanupIds.add(item);
+          }
+        }
+      } catch (_) {}
+    }
+
+    var allSucceeded = true;
+    var markerWritten = false;
+    try {
+      await _packages.writeMarker(_retirePendingMarker, jsonEncode(cleanupIds.toList()..sort()));
+      markerWritten = true;
+    } catch (error, stack) {
+      allSucceeded = false;
+      campusLog('[Manga] action=retire_builtin step=write_marker errorType=${error.runtimeType}\n$stack');
+    }
+
+    _revoking.addAll(cleanupIds);
+    try {
+      for (final id in cleanupIds) {
+        try {
+          await _bindings.remove(id)?.close();
+        } catch (error, stack) {
+          allSucceeded = false;
+          campusLog('[Manga] action=retire_builtin step=binding errorType=${error.runtimeType}\n$stack');
+        }
+        try {
+          await _queue.cancelServerPersisted(id);
+        } catch (error, stack) {
+          allSucceeded = false;
+          campusLog('[Manga] action=retire_builtin step=downloads errorType=${error.runtimeType}\n$stack');
+        }
+      }
+
+      var externalSucceeded = true;
+      for (final id in cleanupIds) {
+        try {
+          await _preferences.remove(id);
+        } catch (error, stack) {
+          allSucceeded = false;
+          externalSucceeded = false;
+          campusLog('[Manga] action=retire_builtin step=vault errorType=${error.runtimeType}\n$stack');
+          // 偏好删除失败时仍尽力清理会话键，不因前一项抛错跳过。
+          try {
+            await _preferences.clearSession(id);
+          } catch (sessionError, sessionStack) {
+            campusLog(
+              '[Manga] action=retire_builtin step=vault_session errorType=${sessionError.runtimeType}\n$sessionStack',
+            );
+          }
+        }
+      }
+
+      try {
+        await _packages.remove(_retiredBuiltinId);
+      } catch (error, stack) {
+        allSucceeded = false;
+        externalSucceeded = false;
+        campusLog('[Manga] action=retire_builtin step=packages errorType=${error.runtimeType}\n$stack');
+      }
+
+      // 仅当待办标记已可靠落盘或外围清理全部成功时才删除数据库遗留行，避免双重故障丢失下次续清依据；
+      // 期间旧源已被 _summaries/_load/_source/_applyCatalog 严格屏蔽，不可见亦不可运行。
+      if ((sourceIds.isNotEmpty || orphanState) && (markerWritten || externalSucceeded)) {
+        try {
+          await _gate(() async {
+            if (sourceIds.isNotEmpty) {
+              await _db.removePluginSources(_retiredBuiltinId);
+            }
+            for (final id in cleanupIds) {
+              await _db.raw.delete('manga_plugin_pref', where: 'instance_id=?', whereArgs: [id]);
+              await _db.raw.delete('manga_source_state', where: 'instance_id=?', whereArgs: [id]);
+            }
+          }, write: true);
+        } catch (error, stack) {
+          allSucceeded = false;
+          campusLog('[Manga] action=retire_builtin step=db errorType=${error.runtimeType}\n$stack');
+        }
+      }
+
+      if (allSucceeded) {
+        try {
+          await _packages.removeMarker(_retirePendingMarker);
+          _legacyBuiltinClean = true;
+        } catch (error, stack) {
+          campusLog('[Manga] action=retire_builtin step=clear_marker errorType=${error.runtimeType}\n$stack');
+        }
+      }
+    } finally {
+      _revoking.removeAll(cleanupIds);
+    }
+    return true;
+  }
+
+  Future<_Installation?> _load(String id, [List<MangaSavedPluginSource>? rows]) async {
+    if (id == _retiredBuiltinId) {
+      await _retireLegacyBuiltin(rows);
+      return null;
+    }
+    return _gate(() async {
+      final row = (rows ?? await _db.pluginSources()).where((s) => s.pluginId == id).firstOrNull;
+      if (row == null) return null;
+      return (
+        current: await _read(id, 'current', row.sha256) ?? (throw _invalid),
+        previous: await _read(id, 'previous', row.previousSha256),
+        pending: await _read(id, 'pending', row.pendingSha256),
+        enabled: row.enabled,
+        revoked: row.revoked,
+        repoId: row.repoId,
+      );
+    });
+  }
 
   // 损坏包必须停止运行，但不能阻断其余图源的搜索和撤回。保留卸载入口。
   Future<_Installation?> _inspect(String id, List<MangaSavedPluginSource> rows) async {
@@ -419,12 +605,16 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   Future<List<MangaInstalledPluginSummary>> installedPlugins() => _changeExtension(_summaries);
 
   Future<List<MangaInstalledPluginSummary>> _summaries() async {
-    final rows = await _gate(_db.pluginSources);
+    var rows = await _gate(_db.pluginSources);
+    if (await _retireLegacyBuiltin(rows)) rows = await _gate(_db.pluginSources);
     // 移除仓库后仍保留已安装的扩展，但没有可复验的目录就不能确认待审升级。
     final activeRepos = rows.any((row) => row.pendingSha256 != null)
         ? {for (final repo in await _gate(_db.pluginRepos)) repo.id}
         : const <String>{};
-    final ids = {_builtinId, for (final row in rows) row.pluginId};
+    final ids = {
+      for (final row in rows)
+        if (row.pluginId != _retiredBuiltinId) row.pluginId,
+    };
     final result = <MangaInstalledPluginSummary>[];
     for (final id in ids) {
       final state = await _inspect(id, rows);
@@ -440,9 +630,8 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
           iconPath: await _packages.iconPath(state.current) ??
               await _packages.iconPath(state.current, slot: 'previous'),
           pendingIconPath: pending == null ? null : await _packages.iconPath(state.pending!, slot: 'pending'),
-          repoId: id == _builtinId ? null : state.repoId,
+          repoId: state.repoId,
           enabled: state.enabled,
-          bundled: id == _builtinId,
           revoked: state.revoked,
           previousVersion: state.previous?.manifest.version,
           pendingUpgrade: pending,
@@ -482,13 +671,11 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
         ],
       },
       () async {
-        if (id != _builtinId) {
-          if (next.previous != null && next.previous?.sha256 != old?.previous?.sha256) {
-            await _packages.writePackage(next.previous!, slot: 'previous');
-          }
-          if (staging) await _packages.writePackage(next.pending!, slot: 'pending');
-          if (replaced) await _packages.writePackage(next.current);
+        if (next.previous != null && next.previous?.sha256 != old?.previous?.sha256) {
+          await _packages.writePackage(next.previous!, slot: 'previous');
         }
+        if (staging) await _packages.writePackage(next.pending!, slot: 'pending');
+        if (replaced) await _packages.writePackage(next.current);
         if (replaced && old != null) {
           for (final source in old.current.manifest.sources) {
             final retained = manifest.sources.where((s) => s.instanceId == source.instanceId).firstOrNull;
@@ -545,7 +732,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   @override
   Future<void> installPlugin(String repoId, String pluginId, {MangaPluginVersion? expectedVersion}) =>
       _changeExtension(() async {
-        if (pluginId == _builtinId) throw _restricted;
+        if (pluginId.startsWith(_reservedBuiltinPrefix)) throw _restricted;
         final catalog = await _catalog(await _repo(repoId));
         final offered = catalog.current[pluginId];
         if (offered == null || !offered.supportsAppBuild(_appBuild) || catalog.withdrawn(pluginId, offered.version)) {
@@ -638,7 +825,6 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
 
   @override
   Future<void> uninstallPlugin(String pluginId) => _changeExtension(() async {
-    if (pluginId == _builtinId) throw _restricted;
     final ids = {
       for (final s in await _gate(_db.pluginSources))
         if (s.pluginId == pluginId) s.instanceId,
@@ -656,10 +842,9 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   // 调用方已进入 _gate。禁用的包可以修改偏好，但不产生可联网的连接器。
   Future<(MangaPluginPackage, MangaPluginSourceDef)> _source(String id, {bool running = false}) async {
     final row = (await _db.pluginSources()).where((s) => s.instanceId == id).firstOrNull;
-    if (row?.revoked == true || running && row?.enabled != true) throw _restricted;
-    final package = row == null || row.pluginId == _builtinId
-        ? bundledMangaPlugin
-        : await _read(row.pluginId, 'current', row.sha256) ?? (throw _invalid);
+    if (row == null || row.pluginId == _retiredBuiltinId) throw _missing;
+    if (row.revoked || running && !row.enabled) throw _restricted;
+    final package = await _read(row.pluginId, 'current', row.sha256) ?? (throw _invalid);
     final source = package.manifest.sources.where((s) => s.instanceId == id).firstOrNull ?? (throw _missing);
     if (running && source.rating.index > (await _db.updatePreferences()).maxContentRating.index) throw _restricted;
     return (package, source);
