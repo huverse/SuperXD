@@ -168,7 +168,7 @@ class _MediaResultPageState extends State<MediaResultPage> {
                 ),
               TextButton.icon(
                 onPressed: () => _copy(media.url),
-                icon: const CampusIcon(CampusIcons.paste),
+                icon: const CampusIcon(CampusIcons.copy),
                 label: const Text('复制链接'),
               ),
             ],
@@ -466,7 +466,7 @@ class _MediaResultPageState extends State<MediaResultPage> {
                               children: [
                                 TextButton.icon(
                                   onPressed: () => _copy(result.sourceUrl),
-                                  icon: const CampusIcon(CampusIcons.paste),
+                                  icon: const CampusIcon(CampusIcons.copy),
                                   label: const Text('复制作品链接'),
                                 ),
                                 TextButton.icon(
@@ -580,7 +580,7 @@ class _MediaResultPageState extends State<MediaResultPage> {
                                     tooltip: '复制图片链接',
                                     onPressed: () => _copy(image.url),
                                     icon: const CampusIcon(
-                                      CampusIcons.paste,
+                                      CampusIcons.copy,
                                     ),
                                   ),
                                 ],

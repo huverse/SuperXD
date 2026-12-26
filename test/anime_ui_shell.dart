@@ -365,6 +365,9 @@ void shellTests() {
     expect(find.byType(TextField), findsNothing);
     expect(find.byType(AnimeHistoryView), findsOneWidget);
     await _back(tester);
+    expect(find.byType(AnimeDiscoverView), findsOneWidget);
+    expect(tester.widget<CampusNavigationBar>(_bar).selected, 0);
+    await _back(tester);
     expect(find.byType(AnimeShellPage), findsNothing);
   });
 

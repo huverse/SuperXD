@@ -7,6 +7,8 @@ import 'package:superxd/theme/campus_icons.dart';
 final Map<IconData, String> _symbols = {
   CampusIcons.today: 'calendar',
   CampusIcons.todaySelected: 'calendar',
+  CampusIcons.dailySchedule: 'list.bullet',
+  CampusIcons.weekGrid: 'tablecells',
   CampusIcons.services: 'square.grid.2x2', // 与 gridView 共用。
   CampusIcons.servicesSelected: 'square.grid.2x2.fill',
   CampusIcons.messages: 'message',
@@ -23,6 +25,7 @@ final Map<IconData, String> _symbols = {
   CampusIcons.expand: 'chevron.down',
   CampusIcons.collapse: 'chevron.up',
   CampusIcons.arrowUp: 'arrow.up',
+  CampusIcons.arrowDown: 'arrow.down',
   CampusIcons.close: 'xmark',
   CampusIcons.eye: 'eye',
   CampusIcons.eyeClosed: 'eye.slash',
@@ -35,11 +38,15 @@ final Map<IconData, String> _symbols = {
   CampusIcons.add: 'plus',
   CampusIcons.deviceNumber: 'keyboard',
   CampusIcons.building: 'building.2',
-  CampusIcons.lock: 'lock',
+  CampusIcons.swapDevice: 'arrow.left.arrow.right',
+  CampusIcons.lock: 'lock', // 与 locked 共用。
+  CampusIcons.unlock: 'lock.open',
   CampusIcons.switchAccount: 'person.2',
   CampusIcons.download: 'arrow.down.circle',
   CampusIcons.toolbox: 'shippingbox',
   CampusIcons.video: 'video',
+  CampusIcons.cinema: 'film',
+  CampusIcons.episodes: 'list.bullet.rectangle',
   CampusIcons.manga: 'books.vertical',
   CampusIcons.bookmark: 'bookmark',
   CampusIcons.follow: 'heart',
@@ -50,12 +57,36 @@ final Map<IconData, String> _symbols = {
       'arrow.left.and.right.righttriangle.left.righttriangle.right',
   CampusIcons.route: 'point.topleft.down.curvedto.point.bottomright.up',
   CampusIcons.fastForward: 'forward.fill',
+  CampusIcons.speed: 'gauge.with.needle',
+  CampusIcons.aspectRatio: 'aspectratio',
+  CampusIcons.brightness: 'sun.max',
+  CampusIcons.volume: 'speaker.wave.2',
+  CampusIcons.mute: 'speaker.slash',
+  CampusIcons.skipNext: 'forward.end.fill',
+  CampusIcons.exitFullscreen: 'arrow.down.right.and.arrow.up.left',
+  CampusIcons.skipIntro: 'forward.end',
   CampusIcons.library: 'books.vertical',
   CampusIcons.compass: 'safari',
   CampusIcons.folder: 'folder',
   CampusIcons.cloudOff: 'icloud.slash',
   CampusIcons.hatGlasses: 'eyeglasses',
   CampusIcons.shieldAlert: 'exclamationmark.shield',
+  CampusIcons.life: 'house',
+  CampusIcons.coupon: 'ticket',
+  CampusIcons.orders: 'doc.plaintext',
+  CampusIcons.bath: 'shower',
+  CampusIcons.washer: 'washer',
+  CampusIcons.dryer: 'wind',
+  CampusIcons.water: 'drop',
+  CampusIcons.store: 'storefront',
+  CampusIcons.wallet: 'wallet.pass',
+  CampusIcons.shop: 'bag',
+  CampusIcons.lab: 'flask',
+  CampusIcons.handwriting: 'pencil.and.outline',
+  CampusIcons.academic: 'graduationcap',
+  CampusIcons.pendingSync: 'calendar.badge.clock',
+  CampusIcons.installFile: 'doc.badge.arrow.up',
+  CampusIcons.web: 'globe',
   CampusIcons.image: 'photo',
   CampusIcons.images: 'photo.on.rectangle',
   CampusIcons.camera: 'camera',
@@ -96,11 +127,12 @@ final Map<IconData, String> _symbols = {
   CampusIcons.scanFace: 'faceid',
   CampusIcons.scan: 'qrcode.viewfinder',
   CampusIcons.addFriend: 'person.badge.plus',
+  CampusIcons.nearby: 'dot.radiowaves.left.and.right',
   CampusIcons.removeFriend: 'person.badge.minus',
   CampusIcons.palette: 'paintpalette',
   CampusIcons.commonFree: 'calendar.badge.checkmark',
   CampusIcons.importSchedule: 'square.and.arrow.down',
-  CampusIcons.replaceSchedule: 'arrow.triangle.2.circlepath',
+  CampusIcons.replaceSchedule: 'arrow.triangle.2.circlepath', // 与 invertSelection 共用。
   CampusIcons.mergeSchedule: 'arrow.triangle.merge',
   CampusIcons.scanImage: 'photo.badge.arrow.down',
   CampusIcons.flashlight: 'flashlight.on.fill',
@@ -108,6 +140,8 @@ final Map<IconData, String> _symbols = {
   CampusIcons.privacy: 'checkmark.shield',
   CampusIcons.sourceCode: 'chevron.left.forwardslash.chevron.right',
   CampusIcons.feedback: 'exclamationmark.bubble',
+  CampusIcons.thumbsUp: 'hand.thumbsup',
+  CampusIcons.thumbsDown: 'hand.thumbsdown',
   CampusIcons.pin: 'pin',
   CampusIcons.unpin: 'pin.slash',
   CampusIcons.favorite: 'star',
@@ -140,6 +174,7 @@ final Map<IconData, String> _symbols = {
   CampusIcons.knight: 'shield',
   CampusIcons.knave: 'theatermasks',
   CampusIcons.river: 'sailboat',
+  CampusIcons.torch: 'flame',
   CampusIcons.twentyfour: 'plus.forwardslash.minus',
   CampusIcons.flash: 'brain',
   CampusIcons.balance: 'scalemass',
@@ -151,6 +186,34 @@ final Map<IconData, String> _symbols = {
   CampusIcons.backspace: 'delete.left',
   CampusIcons.schulte: 'timer',
   CampusIcons.pour: 'pencil.line',
+  CampusIcons.erase: 'eraser',
+  CampusIcons.challenge: 'target',
+  CampusIcons.key: 'key',
+  CampusIcons.points: 'star.circle',
+  CampusIcons.timer: 'hourglass',
+  CampusIcons.failed: 'xmark.circle',
+};
+
+// 底栏未显式提供 selectedIcon 时，自动推导对应的 SF Symbols 实心变体；
+// calendar / clock.arrow.circlepath / ellipsis 在 SF Symbols 中无 .fill，鸿蒙原生侧会自动补齐对应的鸿蒙实心符号。
+const Map<String, String> _selectedSymbols = {
+  'square.grid.2x2': 'square.grid.2x2.fill',
+  'message': 'message.fill',
+  'person': 'person.fill',
+  'books.vertical': 'books.vertical.fill',
+  'bell': 'bell.fill',
+  'safari': 'safari.fill',
+  'heart': 'heart.fill',
 };
 
 String? campusSymbol(IconData? icon) => icon == null ? null : _symbols[icon];
+
+String? campusSelectedSymbol(IconData? icon, {IconData? selectedIcon}) {
+  if (selectedIcon != null) {
+    final explicit = campusSymbol(selectedIcon);
+    if (explicit != null) return explicit;
+  }
+  final base = campusSymbol(icon);
+  if (base == null) return null;
+  return _selectedSymbols[base] ?? base;
+}

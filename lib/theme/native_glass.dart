@@ -3,13 +3,16 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart' show ThemeMode;
+import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_symbols.dart';
+import 'package:superxd/theme/glass_panel.dart';
 
 // [人工决策-2026-10-26 21:47:04] iOS 上的液态玻璃全部换成苹果官方组件（用户选定「换成系统组件」，原生侧见 ios/Runner/NativeDialogs.swift 与 NativeGlassViews.swift）：
 // 底栏是系统 UITabBar，⋯ 菜单是系统 UIMenu，确认与提示是系统弹窗；玻璃的清透或着色、降低透明度等都跟随系统设置，应用里不再有玻璃档位。
@@ -248,28 +251,52 @@ Future<void> watchNativeLowPower() async {
   }
 }
 
+// [人工决策-2026-12-26 19:55:00] 漫画（MangaPage）与动漫（AnimeShellPage）五栏底栏与主壳（ShellPage）共用同一套 NativeTabBar
+// （鸿蒙 API 23+ 原生 HdsTabs 悬浮沉浸光感，iOS 26+ 原生 Liquid Glass UITabBar），进入多选操作条、键盘弹出、
+// 浮层遮罩（含今天页罗盘与漫画 PIN 锁）或动漫切回普通影院时自动隐藏并无缝切换 Flutter 玻璃操作条；
+// 推入与退出路由按平台曲线（鸿蒙全宽 campusSpringCurve、iOS CupertinoPageTransition）同步滑移，退栈后自动交还主壳接管。
 // 系统底栏的一项。
 class NativeTabItem {
-  const NativeTabItem({required this.title, required this.icon, required this.selectedIcon, this.badge = 0, this.dot = false, this.accessibilityValue});
+  const NativeTabItem({
+    required this.title,
+    required this.icon,
+    this.selectedIcon,
+    this.badge = 0,
+    this.dot = false,
+    this.dotColor,
+    this.accessibilityValue,
+  });
   final String title;
   final IconData icon;
-  final IconData selectedIcon;
+  final IconData? selectedIcon;
   final int badge;
   final bool dot;
+  final Color? dotColor;
   final String? accessibilityValue;
 }
 
-// 系统底栏（[人工决策] 见文件头）：原生 UITabBar 直接挂在 Flutter 视图之上（ios/Runner/NativeGlassViews.swift），不是平台视图。
+// 系统底栏（[人工决策] 见文件头）：原生 UITabBar / HdsTabs 直接挂在 Flutter 视图之上（ios/Runner/NativeGlassViews.swift 与 ohos Index.ets），不是平台视图。
 // 它总在 Flutter 内容之上，所以本组件逐帧把底栏该在的样子交给原生：
-// - 壳页被推入的页面盖住时，按 iOS 推入的同一条曲线跟着左移三分之一，只露出新页面左边缘以左的部分（同系统推入时新页面盖住底栏）；
-// - 壳页上面开着弹窗、弹层这类浮层，或开屏还没走完（revealed）时淡出；只有完全露出时才接点按。
+// - 推入与返回壳页时按对应平台曲线同步滑入/滑出；被上层页面盖住时，iOS 跟着左移三分之一、鸿蒙整屏随 campusSpringCurve 左移并精确裁剪交界；
+// - 壳页上面开着弹窗、弹层、罗盘、PIN 锁等浮层（campusOverlayDepth / campusOverlayMountedDepth），或 active 为假 / 开屏未完时撤下；只有完全露出时才接点按。
 // 本组件放在底栏壳的底部、高度同系统底栏：不画东西，只给读屏一排同样的按钮（系统底栏对读屏隐藏，免得读两遍）。
 // 选中由 Dart 决定（点了先回 onSelected，切分支后 selected 跟着变）；onHeight 报系统排好的底栏总高（含底部安全区）。
 class NativeTabBar extends StatefulWidget {
   // 鸿蒙首帧按 Index.ets 的 HdsTabs 栏高和下边距占位，不再叠加手势区。
   static const double hdsHeight = 56 + 22;
 
-  const NativeTabBar({super.key, required this.items, required this.selected, required this.onSelected, required this.onHeight, this.tint, this.revealed, this.reveal, this.shift});
+  const NativeTabBar({
+    super.key,
+    required this.items,
+    required this.selected,
+    required this.onSelected,
+    required this.onHeight,
+    this.tint,
+    this.revealed,
+    this.reveal,
+    this.shift,
+    this.active = true,
+  });
   final List<NativeTabItem> items;
   final int selected;
   final ValueChanged<int> onSelected;
@@ -280,11 +307,15 @@ class NativeTabBar extends StatefulWidget {
   final ValueListenable<double>? reveal;
   // 壳页被侧栏往右推了多少（theme 的 CampusSideDrawer.shift）：底栏跟着走，推开时不接点按。
   final ValueListenable<double>? shift;
+  // 是否参与原生底栏接管：多选操作条、键盘弹出或电影院切回普通模式时置假，自动收起或交还下层壳。
+  final bool active;
 
   // 推入页面时新页面与旧页面的曲线，同 Flutter 的 CupertinoPageTransition（campus_transitions.dart 的 iOS 转场也用这两个）；
   // 用 CampusRouteCurve 识别 ProxyAnimation / TrainHoppingAnimation 切轨，避免旧路由返回尾段立即推入新页时被锁死在 reverseCurve。
   static CampusRouteCurve enterCurve(Animation<double> parent) => CampusRouteCurve(parent: parent, curve: Curves.fastEaseInToSlowEaseOut, reverseCurve: Curves.fastEaseInToSlowEaseOut.flipped);
   static CampusRouteCurve leaveCurve(Animation<double> parent) => CampusRouteCurve(parent: parent, curve: Curves.linearToEaseOut, reverseCurve: Curves.easeInToLinear);
+  // 鸿蒙页面并排平移曲线（同 campus_transitions.dart 的 _CampusPageSlide）。
+  static CampusRouteCurve ohosCurve(Animation<double> parent) => CampusRouteCurve(parent: parent, curve: campusSpringCurve, reverseCurve: campusSpringCurve.flipped);
 
   @override
   State<NativeTabBar> createState() => _NativeTabBarState();
@@ -292,21 +323,117 @@ class NativeTabBar extends StatefulWidget {
 
 class _NativeTabBarState extends State<NativeTabBar> {
   static const _channel = MethodChannel('superxd/tab_bar');
-  // 同一时刻栈顶底栏壳拥有原生底栏：切换账号时新壳先建、旧壳后拆不误收起；推入嵌套对比页退出后前壳自动恢复接管。
+  // 按挂载栈顺序记录所有 NativeTabBar，实际接管者由 _reconcileOwners 按路由存活、active 与在屏可见性动态仲裁：
+  // 离屏或停用的栏不会抢占所有权，推入的五栏子壳退场完成后自动交还下层主壳。
   static final List<_NativeTabBarState> _owners = [];
-  static _NativeTabBarState? get _owner => _owners.isEmpty ? null : _owners.last;
+  static _NativeTabBarState? _activeOwner;
+  static bool _persistentBound = false;
+
   ModalRoute<Object?>? _route;
   ValueListenable<bool>? _gesture;
-  CampusRouteCurve? _enter, _leave;
+  CampusRouteCurve? _ownEnter;
+  CampusRouteCurve? _secEnter, _secLeave;
   bool _current = true;
+  bool _tickerEnabled = true;
   double _width = 0;
   String? _sentLook;
   double? _sentShift, _sentCover, _sentOpacity;
   bool? _sentVisible, _sentInteractive;
 
+  static void _ensurePersistentCallback() {
+    if (_persistentBound) return;
+    _persistentBound = true;
+    SchedulerBinding.instance.addPersistentFrameCallback((_) {
+      if (_owners.isEmpty) return;
+      _reconcileOwners();
+    });
+  }
+
+  static void _reconcileOwners() {
+    _NativeTabBarState? next;
+    for (var i = _owners.length - 1; i >= 0; i--) {
+      final candidate = _owners[i];
+      if (candidate._isEligible) {
+        next = candidate;
+        break;
+      }
+    }
+    final prev = _activeOwner;
+    if (identical(prev, next)) {
+      if (next != null) {
+        next._show();
+        next._sync();
+      }
+      return;
+    }
+    _activeOwner = next;
+    if (next == null) {
+      _channel.setMethodCallHandler(null);
+      prev?._invoke('hide');
+      return;
+    }
+    next._restoreOwnership();
+  }
+
+  bool get _routeEligible {
+    final route = _route;
+    if (route == null) return true;
+    if (route.isActive) return true;
+    final anim = route.animation;
+    return anim != null && !anim.isDismissed;
+  }
+
+  bool get _isOffstage {
+    var hidden = false;
+    context.visitAncestorElements((element) {
+      final ancestor = element.widget;
+      if ((ancestor is Offstage && ancestor.offstage) ||
+          (ancestor is SliverOffstage && ancestor.offstage)) {
+        hidden = true;
+        return false;
+      }
+      final ro = element.renderObject;
+      if ((ro is RenderOffstage && ro.offstage) ||
+          (ro is RenderSliverOffstage && ro.offstage)) {
+        hidden = true;
+        return false;
+      }
+      return true;
+    });
+    if (hidden) return true;
+    var node = context.findRenderObject();
+    while (node != null) {
+      if ((node is RenderOffstage && node.offstage) ||
+          (node is RenderSliverOffstage && node.offstage)) {
+        return true;
+      }
+      final parent = node.parent;
+      if (parent is RenderIndexedStack) {
+        final idx = parent.index;
+        if (idx == null) return true;
+        var child = parent.firstChild;
+        var i = 0;
+        while (child != null && !identical(child, node)) {
+          child = parent.childAfter(child);
+          i++;
+        }
+        if (child == null || idx != i) return true;
+      }
+      node = parent;
+    }
+    return false;
+  }
+
+  bool get _isEligible =>
+      mounted &&
+      widget.active &&
+      _tickerEnabled &&
+      _routeEligible &&
+      !_isOffstage;
+
   void _bindChannel() {
     _channel.setMethodCallHandler((call) async {
-      if (!mounted || _owner != this) return;
+      if (!mounted || !identical(_activeOwner, this)) return;
       if (call.method == 'select') widget.onSelected(call.arguments as int);
       if (call.method == 'height') widget.onHeight((call.arguments as num).toDouble());
     });
@@ -328,10 +455,12 @@ class _NativeTabBarState extends State<NativeTabBar> {
   void initState() {
     super.initState();
     _owners.add(this);
-    _bindChannel();
-    widget.revealed?.addListener(_sync);
-    widget.reveal?.addListener(_sync);
-    widget.shift?.addListener(_sync);
+    _ensurePersistentCallback();
+    widget.revealed?.addListener(_onSignal);
+    widget.reveal?.addListener(_onSignal);
+    widget.shift?.addListener(_onSignal);
+    campusOverlayDepth.addListener(_onSignal);
+    campusOverlayMountedDepth.addListener(_onSignal);
   }
 
   @override
@@ -339,64 +468,82 @@ class _NativeTabBarState extends State<NativeTabBar> {
     super.didChangeDependencies();
     _width = MediaQuery.sizeOf(context).width;
     _current = ModalRoute.isCurrentOf(context) ?? true;
+    _tickerEnabled = TickerMode.valuesOf(context).enabled;
     final route = ModalRoute.of(context);
     if (route != _route) {
       _unbind();
       _route = route;
+      final own = route?.animation;
+      if (own != null) {
+        own.addListener(_onSignal);
+        own.addStatusListener(_status);
+        _ownEnter = campusIos ? NativeTabBar.enterCurve(own) : NativeTabBar.ohosCurve(own);
+      }
       final secondary = route?.secondaryAnimation;
       if (secondary != null) {
-        secondary.addListener(_sync);
+        secondary.addListener(_onSignal);
         secondary.addStatusListener(_status);
-        _enter = NativeTabBar.enterCurve(secondary);
-        _leave = NativeTabBar.leaveCurve(secondary);
+        _secEnter = campusIos ? NativeTabBar.enterCurve(secondary) : NativeTabBar.ohosCurve(secondary);
+        _secLeave = campusIos ? NativeTabBar.leaveCurve(secondary) : NativeTabBar.ohosCurve(secondary);
       }
       _gesture = route?.navigator?.userGestureInProgressNotifier;
-      _gesture?.addListener(_sync);
+      _gesture?.addListener(_onSignal);
     }
-    _show();
-    _sync();
+    _reconcileOwners();
   }
 
   @override
   void didUpdateWidget(NativeTabBar oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.revealed != widget.revealed) {
-      oldWidget.revealed?.removeListener(_sync);
-      widget.revealed?.addListener(_sync);
+      oldWidget.revealed?.removeListener(_onSignal);
+      widget.revealed?.addListener(_onSignal);
     }
     if (oldWidget.reveal != widget.reveal) {
-      oldWidget.reveal?.removeListener(_sync);
-      widget.reveal?.addListener(_sync);
+      oldWidget.reveal?.removeListener(_onSignal);
+      widget.reveal?.addListener(_onSignal);
     }
     if (oldWidget.shift != widget.shift) {
-      oldWidget.shift?.removeListener(_sync);
-      widget.shift?.addListener(_sync);
+      oldWidget.shift?.removeListener(_onSignal);
+      widget.shift?.addListener(_onSignal);
     }
-    _show();
-    _sync();
+    _reconcileOwners();
   }
 
   void _unbind() {
-    _route?.secondaryAnimation?.removeListener(_sync);
+    _route?.animation?.removeListener(_onSignal);
+    _route?.animation?.removeStatusListener(_status);
+    _route?.secondaryAnimation?.removeListener(_onSignal);
     _route?.secondaryAnimation?.removeStatusListener(_status);
-    _gesture?.removeListener(_sync);
-    _enter?.dispose();
-    _leave?.dispose();
-    _enter = _leave = null;
+    _gesture?.removeListener(_onSignal);
+    _ownEnter?.dispose();
+    _secEnter?.dispose();
+    _secLeave?.dispose();
+    _ownEnter = _secEnter = _secLeave = null;
   }
 
   @override
   void dispose() {
     _unbind();
-    widget.revealed?.removeListener(_sync);
-    widget.reveal?.removeListener(_sync);
-    widget.shift?.removeListener(_sync);
-    final wasTop = _owner == this;
+    widget.revealed?.removeListener(_onSignal);
+    widget.reveal?.removeListener(_onSignal);
+    widget.shift?.removeListener(_onSignal);
+    campusOverlayDepth.removeListener(_onSignal);
+    campusOverlayMountedDepth.removeListener(_onSignal);
+    final wasActive = identical(_activeOwner, this);
     _owners.remove(this);
-    if (wasTop) {
-      final prev = _owner;
-      if (prev != null && prev.mounted) {
-        prev._restoreOwnership();
+    if (wasActive) {
+      _activeOwner = null;
+      _NativeTabBarState? next;
+      for (var i = _owners.length - 1; i >= 0; i--) {
+        if (_owners[i]._isEligible) {
+          next = _owners[i];
+          break;
+        }
+      }
+      if (next != null) {
+        _activeOwner = next;
+        next._restoreOwnership();
       } else {
         _channel.setMethodCallHandler(null);
         _invoke('hide');
@@ -405,19 +552,35 @@ class _NativeTabBarState extends State<NativeTabBar> {
     super.dispose();
   }
 
-  void _status(AnimationStatus _) => _sync();
+  void _onSignal() {
+    if (!mounted) return;
+    _reconcileOwners();
+  }
+
+  void _status(AnimationStatus _) {
+    if (!mounted) return;
+    _reconcileOwners();
+  }
 
   void _invoke(String method, [Object? arguments]) => _channel.invokeMethod<void>(method, arguments).catchError((Object error, StackTrace stack) {
     campusLog('[NativeTabBar] action=$method errorType=${error.runtimeType}\n$stack');
   });
 
   void _show() {
-    if (_owner != this) return;
+    if (!identical(_activeOwner, this)) return;
     final look = {
       'selected': widget.selected,
       'tint': widget.tint?.toARGB32(),
       'items': [
-        for (final item in widget.items) {'title': item.title, 'symbol': campusSymbol(item.icon), 'selectedSymbol': campusSymbol(item.selectedIcon), 'badge': item.badge, 'dot': item.dot},
+        for (final item in widget.items)
+          {
+            'title': item.title,
+            'symbol': campusSymbol(item.icon),
+            'selectedSymbol': campusSelectedSymbol(item.icon, selectedIcon: item.selectedIcon),
+            'badge': item.badge,
+            'dot': item.dot,
+            if (item.dotColor != null) 'dotColor': item.dotColor!.toARGB32(),
+          },
       ],
     };
     final encoded = jsonEncode(look);
@@ -426,22 +589,52 @@ class _NativeTabBarState extends State<NativeTabBar> {
     _invoke('show', look);
   }
 
-  // 被推入的页面盖住时按推入的进度算位置（跟手返回时同页面一样按进度线性跟手）；盖在上面的不是页面（弹窗、弹层、浮层）时淡出。
+  // 推入本页时随本路由动画从右滑入/退栈滑出；被上层页面盖住时按平台曲线（iOS 移 1/3、鸿蒙整屏随 campusSpringCurve）退让并裁剪交界；
+  // 上层盖有弹窗、弹层、罗盘、PIN 锁或开屏未完时撤下不接点按。
   void _sync() {
-    if (!mounted || _owner != this) return;
+    if (!mounted || !identical(_activeOwner, this)) return;
+    final ownAnim = _route?.animation;
     final secondary = _route?.secondaryAnimation;
-    final pushed = secondary != null && !secondary.isDismissed;
     final following = _gesture?.value ?? false;
-    final enter = !pushed ? 0.0 : following ? secondary.value : _enter!.value;
-    final leave = !pushed ? 0.0 : following ? secondary.value : _leave!.value;
+
+    final ownMoving = ownAnim != null && !ownAnim.isCompleted;
+    final ownEnter = !ownMoving
+        ? 1.0
+        : following
+            ? ownAnim.value.clamp(0.0, 1.0)
+            : (_ownEnter?.value ?? ownAnim.value).clamp(0.0, 1.0);
+
+    final pushed = secondary != null && !secondary.isDismissed;
+    final secEnter = !pushed
+        ? 0.0
+        : following
+            ? secondary.value.clamp(0.0, 1.0)
+            : (_secEnter?.value ?? secondary.value).clamp(0.0, 1.0);
+    final secLeave = !pushed
+        ? 0.0
+        : following
+            ? secondary.value.clamp(0.0, 1.0)
+            : (_secLeave?.value ?? secondary.value).clamp(0.0, 1.0);
+
+    final overlayCovered = campusOverlayDepth.value > 0 || campusOverlayMountedDepth.value > 0;
     final reveal = (widget.reveal?.value ?? ((widget.revealed?.value ?? true) ? 1.0 : 0.0)).clamp(0.0, 1.0);
-    final routeVisible = _current || pushed;
-    final visible = reveal > 0.0 && routeVisible;
-    final opacity = routeVisible ? reveal : 0.0;
-    final drawer = widget.shift?.value ?? 0;
-    final shift = drawer - _width * leave / 3;
-    final cover = _width * (1 - enter);
-    final interactive = !pushed && _current && drawer == 0;
+    final ownAnimating = ownAnim != null && !ownAnim.isCompleted && !ownAnim.isDismissed;
+    final routeVisible = _current || pushed || ownAnimating;
+    final visible = !overlayCovered && reveal > 0.0 && routeVisible;
+    final opacity = visible ? reveal : 0.0;
+    final drawer = widget.shift?.value ?? 0.0;
+
+    final double shift;
+    final double cover;
+    if (campusIos) {
+      shift = drawer + _width * (1 - ownEnter) - _width * secLeave / 3;
+      cover = _width * (1 - secEnter);
+    } else {
+      shift = drawer + _width * (1 - ownEnter) - _width * secLeave;
+      cover = _width * (1 - secLeave);
+    }
+
+    final interactive = !overlayCovered && !pushed && !ownMoving && _current && drawer == 0;
     if (shift == _sentShift && cover == _sentCover && visible == _sentVisible && interactive == _sentInteractive && opacity == _sentOpacity) return;
     _sentShift = shift;
     _sentCover = cover;

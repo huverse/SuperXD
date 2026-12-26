@@ -4,9 +4,11 @@ import { stripTypeScriptTypes } from 'node:module';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 
-const plugins = new URL('../../ohos/entry/src/main/ets/plugins/', import.meta.url);
+const etsRoot = new URL('../../ohos/entry/src/main/ets/', import.meta.url);
+const plugins = new URL('plugins/', etsRoot);
+const indexPage = readFileSync(new URL('pages/Index.ets', etsRoot), 'utf8');
 const script = stripTypeScriptTypes(
-  ['NativeError', 'SuperXdPasteButtonPlugin']
+  ['NativeError', 'SuperXdHostState', 'SuperXdPasteButtonPlugin']
     .map(name => readFileSync(new URL(name + '.ets', plugins), 'utf8'))
     .join('\n')
     .replace(/^import [^;]+;/gm, '')
@@ -50,7 +52,7 @@ function setup(pasteDataOrFactory) {
   };
 
   const exportsObj = runInNewContext(
-    script + '\n({ SuperXdPasteButtonCoordinator, SuperXdPasteButtonPlugin })',
+    script + '\n({ SuperXdHostState, SuperXdPasteButtonCoordinator, SuperXdPasteButtonPlugin })',
     {
       MethodChannel: MockMethodChannel,
       pasteboard,
@@ -58,6 +60,7 @@ function setup(pasteDataOrFactory) {
     }
   );
 
+  const hostState = exportsObj.SuperXdHostState.getInstance();
   const coordinator = exportsObj.SuperXdPasteButtonCoordinator.getInstance();
   coordinator.setObserver(snapshot => snapshots.push(snapshot));
 
@@ -78,6 +81,7 @@ function setup(pasteDataOrFactory) {
   }
 
   return {
+    hostState,
     coordinator,
     plugin,
     call,
@@ -89,7 +93,13 @@ function setup(pasteDataOrFactory) {
   };
 }
 
-test('sync 裁剪字号与图标尺寸并转为不透明色值，尺寸过小或隐藏时卸载控件', () => {
+test('Index.ets PasteButton 使用 vp 单位对齐 Flutter 缩放字号与图标尺寸', () => {
+  assert.match(indexPage, /\.fontSize\(`\$\{this\.pasteBtnFontSize\}vp`\)/);
+  assert.match(indexPage, /\.iconSize\(`\$\{this\.pasteBtnIconSize\}vp`\)/);
+  assert.match(indexPage, /\.padding\(\{\s*left:\s*8,\s*right:\s*8,\s*top:\s*4,\s*bottom:\s*4\s*\}\)/);
+});
+
+test('sync 裁剪字号与图标尺寸并转为不透明色值，支持 1.3x 缩放，尺寸过小或隐藏时卸载控件', () => {
   const f = setup();
   assert.deepEqual(
     f.call('sync', {
@@ -112,10 +122,23 @@ test('sync 裁剪字号与图标尺寸并转为不透明色值，尺寸过小或
   assert.equal(active.visible, true);
   assert.equal(active.x, 16.5);
   assert.equal(active.y, 240);
-  assert.equal(active.fontSize, 20);
+  assert.equal(active.fontSize, 24);
   assert.equal(active.iconSize, 14);
   assert.equal(active.fontColorHex, '#FF112233');
   assert.equal(active.bgColorHex, '#FFABCDEF');
+
+  // 1.3x 缩放（15 * 1.3 = 19.5vp）原样透传不被压低到 20 以下截断
+  f.call('sync', {
+    id: 'paste_1',
+    visible: true,
+    x: 16.5,
+    y: 240,
+    width: 96,
+    height: 44,
+    fontSize: 19.5,
+    iconSize: 16,
+  });
+  assert.equal(f.coordinator.getSnapshot().fontSize, 19.5);
 
   // 不匹配的 id 不得误隐藏当前激活的按钮
   f.call('hide', { id: 'paste_old' });
@@ -131,6 +154,23 @@ test('sync 裁剪字号与图标尺寸并转为不透明色值，尺寸过小或
   f.call('sync', { id: 'paste_2', visible: true, x: 0, y: 0, width: 30, height: 38 });
   assert.equal(f.coordinator.getSnapshot().mounted, false);
   assert.deepEqual(f.call('unknown'), [{ notImplemented: true }]);
+});
+
+test('应用切后台时经 SuperXdHostState 立即撤下 PasteButton，引擎分离后注销监听', () => {
+  const f = setup();
+  f.call('sync', { id: 'paste_bg', visible: true, x: 20, y: 180, width: 88, height: 38, fontSize: 15, iconSize: 16 });
+  assert.equal(f.coordinator.getSnapshot().mounted, true);
+
+  f.hostState.setForeground(false);
+  assert.equal(f.coordinator.getSnapshot().mounted, false);
+  assert.equal(f.coordinator.getSnapshot().visible, false);
+  assert.equal(f.coordinator.getSnapshot().id, '');
+
+  // 分离引擎后不再响应后台回调，且当前状态已清空
+  f.plugin.onDetachedFromEngine({});
+  f.coordinator.applySync('paste_after', true, 20, 180, 88, 38, 15, 16, '#FF112233', '#FFE3E8EE');
+  f.hostState.setForeground(false);
+  assert.equal(f.coordinator.getSnapshot().mounted, true);
 });
 
 test('授权成功时走异步 getData 读取 API 14+ 记录且日志绝不泄露剪贴板原文', async () => {

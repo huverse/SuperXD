@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_paste_button.dart';
+import 'package:superxd/theme/campus_side_drawer.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -440,5 +441,373 @@ void main() {
     await tester.pump();
     expect(find.byType(OhosPasteGlyph), findsNothing);
     expect(find.byType(CampusIcon), findsOneWidget);
+  });
+
+  testWidgets('鸿蒙 Offstage / SliverOffstage / Opacity / IndexedStack / TickerMode 离屏绝不残留幽灵按钮', (tester) async {
+    debugCampusOhosOverride = true;
+    var sliverHidden = true;
+    var offstageHidden = false;
+    var opacity = 1.0;
+    var stackIndex = 0;
+    var tickerOn = true;
+    late StateSetter setHostState;
+    // 故意复用缓存子树，验证父级仅切换 SliverOffstage/Offstage 而不重建 CampusPasteButton 时也能 0 帧延迟撤下与恢复。
+    final cachedSliverButton = Padding(
+      padding: const EdgeInsets.fromLTRB(20, 80, 20, 0),
+      child: CampusPasteButton(onPasted: (_) {}),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          appBar: AppBar(title: const Text('电影院')),
+          body: StatefulBuilder(
+            builder: (context, setState) {
+              setHostState = setState;
+              return CustomScrollView(
+                slivers: [
+                  SliverOffstage(
+                    offstage: sliverHidden,
+                    sliver: SliverToBoxAdapter(
+                      child: Offstage(
+                        offstage: offstageHidden,
+                        child: Opacity(
+                          opacity: opacity,
+                          child: TickerMode(
+                            enabled: tickerOn,
+                            child: IndexedStack(
+                              index: stackIndex,
+                              children: [
+                                cachedSliverButton,
+                                const SizedBox(height: 80),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    // 初始 SliverOffstage(offstage: true) 绝不触发 sync（复现真机影院找片页幽灵 PasteButton）。
+    expect(pasteCalls.where((c) => c.method == 'sync'), isEmpty);
+
+    // 切到解析段：立即 sync
+    setHostState(() => sliverHidden = false);
+    await tester.pump();
+    expect(pasteCalls.where((c) => c.method == 'sync'), hasLength(1));
+
+    // 切回找片段（仅 SliverOffstage 变 true，按钮自身未重建）：立即 hide
+    pasteCalls.clear();
+    setHostState(() => sliverHidden = true);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['hide']);
+
+    // 恢复可见后测试 Offstage、Opacity、IndexedStack、TickerMode
+    pasteCalls.clear();
+    setHostState(() => sliverHidden = false);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['sync']);
+
+    pasteCalls.clear();
+    setHostState(() => offstageHidden = true);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['hide']);
+
+    pasteCalls.clear();
+    setHostState(() => offstageHidden = false);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['sync']);
+
+    pasteCalls.clear();
+    setHostState(() => opacity = 0.5);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['hide']);
+
+    pasteCalls.clear();
+    setHostState(() => opacity = 1.0);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['sync']);
+
+    pasteCalls.clear();
+    setHostState(() => stackIndex = 1);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['hide']);
+
+    pasteCalls.clear();
+    setHostState(() => stackIndex = 0);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['sync']);
+
+    pasteCalls.clear();
+    setHostState(() => tickerOn = false);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['hide']);
+
+    pasteCalls.clear();
+    setHostState(() => tickerOn = true);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['sync']);
+  });
+
+  testWidgets('鸿蒙嵌套 Scrollable（外层横滑 PageView + 内层竖滑 ListView）不浮盖顶部标签栏且横滑即撤下', (tester) async {
+    debugCampusOhosOverride = true;
+    final pageController = PageController(initialPage: 1);
+    final listController = ScrollController();
+    addTearDown(() {
+      pageController.dispose();
+      listController.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          appBar: AppBar(title: const Text('扩展管理')),
+          body: Column(
+            children: [
+              // 模拟顶部 48dp CampusTabs 栏
+              const SizedBox(height: 48, child: Center(child: Text('规则标签栏'))),
+              Expanded(
+                child: PageView(
+                  controller: pageController,
+                  children: [
+                    const Center(child: Text('已安装')),
+                    ListView(
+                      controller: listController,
+                      children: [
+                        const SizedBox(height: 40),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: Padding(
+                            padding: const EdgeInsets.only(left: 20),
+                            child: CampusPasteButton(onPasted: (_) {}),
+                          ),
+                        ),
+                        const SizedBox(height: 1200),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(pasteCalls.where((c) => c.method == 'sync'), hasLength(1));
+
+    // 竖向上滚 50dp：按钮尚未出 AppBar，但已越过 ListView 视口顶沿（贴近/进入 48dp 标签栏区域），必须立即撤下！
+    pasteCalls.clear();
+    listController.jumpTo(50);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['hide']);
+
+    // 滚回列表视口内后恢复
+    pasteCalls.clear();
+    listController.jumpTo(0);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['sync']);
+
+    // 外层 PageView 横向拖滑期间立即隐藏，拖过半屏（测试视口宽 800dp）落到相邻页（第 0 页）后继续保持隐藏
+    pasteCalls.clear();
+    final gesture = await tester.startGesture(const Offset(100, 320));
+    await gesture.moveBy(const Offset(120, 0));
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), contains('hide'));
+
+    pasteCalls.clear();
+    await gesture.moveBy(const Offset(420, 0));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(pageController.page, closeTo(0, 0.01));
+    expect(pasteCalls.where((c) => c.method == 'sync'), isEmpty);
+
+    // 切回第 1 页并停稳后自动恢复 sync
+    pasteCalls.clear();
+    pageController.jumpToPage(1);
+    await tester.pumpAndSettle();
+    expect(pasteCalls.where((c) => c.method == 'sync'), hasLength(1));
+  });
+
+  testWidgets('鸿蒙动态布局位移 0 帧延迟跟位不重影，且空闲时零帧调度', (tester) async {
+    debugCampusOhosOverride = true;
+    var extraBannerHeight = 0.0;
+    late StateSetter setHostState;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          appBar: AppBar(title: const Text('解析')),
+          body: StatefulBuilder(
+            builder: (context, setState) {
+              setHostState = setState;
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(20, 24, 20, 0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(height: extraBannerHeight),
+                    CampusPasteButton(onPasted: (_) {}),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.binding.hasScheduledFrame, isFalse, reason: '空闲态绝不能持续调度帧');
+    final y0 = ((pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map)['y']! as num).toDouble();
+
+    // 上方横幅突然增高 64dp（模拟多行输入框撑开或提示条出现）：单帧即同步新 y，无须手触或滚动
+    pasteCalls.clear();
+    setHostState(() => extraBannerHeight = 64.0);
+    await tester.pump();
+    final y1 = ((pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map)['y']! as num).toDouble();
+    expect(y1 - y0, closeTo(64.0, 0.5));
+    expect(tester.binding.hasScheduledFrame, isFalse, reason: '同步完新坐标后应立即回到零帧空闲');
+  });
+
+  testWidgets('鸿蒙智能所有权仲裁：离屏或禁用按钮不得抢占在屏按钮，切换后平滑交接', (tester) async {
+    debugCampusOhosOverride = true;
+    final pastedA = <String>[];
+    final pastedB = <String>[];
+    var bOffstage = true;
+    var bEnabled = true;
+    late StateSetter setHostState;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          appBar: AppBar(title: const Text('仲裁测试')),
+          body: StatefulBuilder(
+            builder: (context, setState) {
+              setHostState = setState;
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(20, 40, 20, 0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    CampusPasteButton(onPasted: pastedA.add),
+                    const SizedBox(height: 16),
+                    Offstage(
+                      offstage: bOffstage,
+                      child: CampusPasteButton(enabled: bEnabled, onPasted: pastedB.add),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final idA = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map)['id']! as String;
+    await dispatchNativePaste({'id': idA, 'text': 'hello-A'});
+    expect(pastedA, ['hello-A']);
+
+    // 即使 B 在屏但被禁用，依然不得抢走 A 的所有权
+    pasteCalls.clear();
+    setHostState(() {
+      bOffstage = false;
+      bEnabled = false;
+    });
+    await tester.pump();
+    expect(pasteCalls, isEmpty);
+
+    // B 启用后接管所有权（先撤 A 再 sync B）
+    pasteCalls.clear();
+    setHostState(() => bEnabled = true);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['hide', 'sync']);
+    expect((pasteCalls.first.arguments as Map)['id'], idA);
+    final idB = (pasteCalls.last.arguments as Map)['id']! as String;
+    expect(idB, isNot(idA));
+
+    // B 回到离屏后，A 自动收回所有权
+    pasteCalls.clear();
+    setHostState(() => bOffstage = true);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['hide', 'sync']);
+    expect((pasteCalls.first.arguments as Map)['id'], idB);
+    expect((pasteCalls.last.arguments as Map)['id'], idA);
+  });
+
+  testWidgets('鸿蒙退后台立即同步撤下、切回前台恢复，侧栏滑出隐藏，并按 1.3x 封顶传递缩放字号', (tester) async {
+    debugCampusOhosOverride = true;
+    final drawerKey = GlobalKey<CampusSideDrawerState>();
+    var scale = 1.2;
+    late StateSetter setHostState;
+
+    await tester.pumpWidget(
+      StatefulBuilder(
+        builder: (context, setState) {
+          setHostState = setState;
+          return MaterialApp(
+            theme: campusTheme(),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
+              child: child!,
+            ),
+            home: CampusSideDrawer(
+              key: drawerKey,
+              drawer: const SizedBox(width: 240),
+              child: Scaffold(
+                appBar: AppBar(title: const Text('测试')),
+                body: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 40, 20, 0),
+                  child: CampusPasteButton(onPasted: (_) {}),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    // CampusFontSize.body = 16，1.2x = 19.2 → 半像素舍入 19.0vp
+    expect((pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map)['fontSize'], closeTo(19.0, 0.01));
+
+    // 2.0x 超大字号封顶 1.3x（16 * 1.3 = 20.8 → 半像素舍入 21.0vp），与占位按钮 MediaQuery.withClampedTextScaling 一致
+    pasteCalls.clear();
+    setHostState(() => scale = 2.0);
+    await tester.pump();
+    expect((pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map)['fontSize'], closeTo(21.0, 0.01));
+
+    // 侧栏展开时自动隐藏，合拢后恢复
+    pasteCalls.clear();
+    drawerKey.currentState!.open();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(pasteCalls.map((c) => c.method), contains('hide'));
+    await tester.pumpAndSettle();
+
+    pasteCalls.clear();
+    drawerKey.currentState!.close();
+    await tester.pumpAndSettle();
+    expect(pasteCalls.map((c) => c.method), ['sync']);
+
+    // 应用切后台不等待下一帧即同步撤下，回前台恢复
+    pasteCalls.clear();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    expect(pasteCalls.map((c) => c.method), ['hide']);
+
+    pasteCalls.clear();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['sync']);
   });
 }

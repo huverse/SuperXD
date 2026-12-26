@@ -9,6 +9,7 @@ import {
   MethodResult,
 } from '@ohos/flutter_ohos';
 import { nativeErrorCode } from './NativeError';
+import { SuperXdHostState } from './SuperXdHostState';
 
 const TAG = 'SuperXdPasteButton';
 const CHANNEL_NAME = 'superxd/paste_button';
@@ -152,7 +153,7 @@ export class SuperXdPasteButtonCoordinator {
       y,
       width,
       height,
-      fontSize: clamp(fontSize, 12, 20),
+      fontSize: clamp(fontSize, 12, 24),
       iconSize: clamp(iconSize, 14, 22),
       fontColorHex,
       bgColorHex,
@@ -195,6 +196,9 @@ export class SuperXdPasteButtonCoordinator {
 
 export class SuperXdPasteButtonPlugin implements FlutterPlugin, MethodCallHandler {
   private channel: MethodChannel | null = null;
+  private readonly onBackgroundCallback = (): void => {
+    SuperXdPasteButtonCoordinator.getInstance().applyHide(null);
+  };
 
   getUniqueClassName(): string {
     return TAG;
@@ -203,6 +207,7 @@ export class SuperXdPasteButtonPlugin implements FlutterPlugin, MethodCallHandle
   onAttachedToEngine(binding: FlutterPluginBinding): void {
     this.channel = new MethodChannel(binding.getBinaryMessenger(), CHANNEL_NAME);
     this.channel.setMethodCallHandler(this);
+    SuperXdHostState.getInstance().addBackgroundListener(this.onBackgroundCallback);
     SuperXdPasteButtonCoordinator.getInstance().setResultCallback(
       (id: string, text: string | null, errorCode: string | null) => {
         const payload = new Map<string, Object>();
@@ -219,6 +224,7 @@ export class SuperXdPasteButtonPlugin implements FlutterPlugin, MethodCallHandle
   }
 
   onDetachedFromEngine(_binding: FlutterPluginBinding): void {
+    SuperXdHostState.getInstance().removeBackgroundListener(this.onBackgroundCallback);
     SuperXdPasteButtonCoordinator.getInstance().setResultCallback(null);
     SuperXdPasteButtonCoordinator.getInstance().applyHide(null);
     this.channel?.setMethodCallHandler(null);

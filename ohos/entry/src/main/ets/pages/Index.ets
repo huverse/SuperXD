@@ -28,6 +28,7 @@ const FLOATING_BAR_HOST_HEIGHT = 104;
 struct Index {
   private context = getContext(this) as common.UIAbilityContext;
   private tabsController?: HdsTabsController;
+  private opacityAnimSeq: number = 0;
   @LocalStorageLink('viewId') viewId: string = '';
 
   @State tabMounted: boolean = false;
@@ -56,6 +57,8 @@ struct Index {
 
   aboutToAppear(): void {
     SuperXdTabBarCoordinator.getInstance().setObserver((snapshot: SuperXdTabBarSnapshot) => {
+      const prevItemCount = this.tabItems ? this.tabItems.length : 0;
+      const itemCountChanged = prevItemCount !== snapshot.items.length;
       const selectedChanged = snapshot.selected !== this.tabSelected;
       const prevOpacity = this.tabOpacity;
       const targetOpacity = snapshot.opacity;
@@ -71,9 +74,12 @@ struct Index {
       this.tabInteractive = snapshot.interactive;
       this.supportsFloatingHds = snapshot.supportsFloatingHds;
       if (!snapshot.mounted) {
+        this.opacityAnimSeq = (this.opacityAnimSeq || 0) + 1;
         this.tabOpacity = 0;
         this.tabShown = false;
       } else if (isDiscreteToggle) {
+        const seq = (this.opacityAnimSeq || 0) + 1;
+        this.opacityAnimSeq = seq;
         if (targetOpacity > 0) {
           this.tabShown = true;
         }
@@ -82,7 +88,7 @@ struct Index {
             duration: 160,
             curve: Curve.EaseOut,
             onFinish: () => {
-              if (this.tabOpacity <= 0) {
+              if (seq === this.opacityAnimSeq && this.tabOpacity <= 0) {
                 this.tabShown = false;
               }
             },
@@ -94,13 +100,14 @@ struct Index {
           this.tabShown = targetOpacity > 0;
         }
       } else {
+        this.opacityAnimSeq = (this.opacityAnimSeq || 0) + 1;
         this.tabOpacity = targetOpacity;
         this.tabShown = targetOpacity > 0;
       }
       if (snapshot.mounted && snapshot.supportsFloatingHds) {
-        if (!this.tabsController) {
+        if (!this.tabsController || itemCountChanged) {
           this.tabsController = new HdsTabsController();
-        } else if (selectedChanged) {
+        } else if (selectedChanged && snapshot.selected >= 0 && snapshot.selected < snapshot.items.length) {
           try {
             this.tabsController.changeIndex(snapshot.selected);
           } catch (_) {
@@ -169,7 +176,7 @@ struct Index {
           position: BadgePosition.RightTop,
           style: {
             badgeSize: 7,
-            badgeColor: '#E53935',
+            badgeColor: this.tabItems[index].dotColorHex || '#E53935',
           },
         }) {
           SymbolGlyph(
@@ -218,6 +225,48 @@ struct Index {
     .alignItems(HorizontalAlign.Center)
   }
 
+  @Builder
+  floatingHdsTabs(isFiveOrMore: boolean) {
+    HdsTabs({ index: this.tabSelected, controller: this.tabsController }) {
+      ForEach(this.tabItems, (tabItem: SuperXdTabItemSpec, index: number) => {
+        TabContent() {
+          Column()
+        }
+        .tabBar(this.tabBarItemBuilder(index))
+      }, (item: SuperXdTabItemSpec, index: number) => `${index}:${item.symbol}`)
+    }
+    .vertical(false)
+    .barPosition(BarPosition.End)
+    .barOverlap(true)
+    .barHeight(FLOATING_BAR_HEIGHT)
+    .scrollable(false)
+    .animationDuration(0)
+    .barFloatingStyle({
+      barWidth: isFiveOrMore
+        ? { smallWidth: 344, mediumWidth: 368, largeWidth: 396 }
+        : { smallWidth: 320, mediumWidth: 344, largeWidth: 376 },
+      barBottomMargin: FLOATING_BAR_BOTTOM_MARGIN,
+      gradientMask: { maskHeight: 92 },
+      adaptToHandedness: true,
+      thermoCtrl: true,
+      systemMaterialEffect: {
+        materialType: hdsMaterial.MaterialType.ADAPTIVE,
+        materialLevel: hdsMaterial.MaterialLevel.ADAPTIVE,
+      },
+    })
+    .onTabBarClick((index: number) => {
+      if (!this.tabVisible || this.tabOpacity < 0.5 || !this.tabInteractive) {
+        return;
+      }
+      this.tabSelected = index;
+      SuperXdTabBarCoordinator.getInstance().dispatchSelect(index);
+    })
+    .width('100%')
+    .height('100%')
+    .translate({ x: this.tabShift })
+    .enabled(this.tabVisible && this.tabOpacity >= 0.5 && this.tabInteractive)
+  }
+
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
       FlutterPage({ viewId: this.viewId })
@@ -229,43 +278,14 @@ struct Index {
         // `HdsTabs` so push/pop transitions clip purely on the GPU via `clipShape`
         // without re-measuring or squeezing tab items, and omit implicit `.animation`
         // so geometry tracks Flutter's PageRoute spring 1:1 with zero secondary lag.
+        // Separate 4-tab vs 5-tab branches so ArkUI cleanly instantiates `HdsTabs`
+        // with a fresh `HdsTabsController`, exact `index`, and exact `barWidth`.
         Column() {
-          HdsTabs({ index: this.tabSelected, controller: this.tabsController }) {
-            ForEach(this.tabItems, (tabItem: SuperXdTabItemSpec, index: number) => {
-              TabContent() {
-                Column()
-              }
-              .tabBar(this.tabBarItemBuilder(index))
-            }, (item: SuperXdTabItemSpec, index: number) => `${index}:${item.symbol}`)
+          if (this.tabItems.length >= 5) {
+            this.floatingHdsTabs(true)
+          } else {
+            this.floatingHdsTabs(false)
           }
-          .vertical(false)
-          .barPosition(BarPosition.End)
-          .barOverlap(true)
-          .barHeight(FLOATING_BAR_HEIGHT)
-          .scrollable(false)
-          .animationDuration(0)
-          .barFloatingStyle({
-            barWidth: { smallWidth: 320, mediumWidth: 344, largeWidth: 376 },
-            barBottomMargin: FLOATING_BAR_BOTTOM_MARGIN,
-            gradientMask: { maskHeight: 92 },
-            adaptToHandedness: true,
-            thermoCtrl: true,
-            systemMaterialEffect: {
-              materialType: hdsMaterial.MaterialType.ADAPTIVE,
-              materialLevel: hdsMaterial.MaterialLevel.ADAPTIVE,
-            },
-          })
-          .onTabBarClick((index: number) => {
-            if (!this.tabVisible || this.tabOpacity < 0.5 || !this.tabInteractive) {
-              return;
-            }
-            this.tabSelected = index;
-            SuperXdTabBarCoordinator.getInstance().dispatchSelect(index);
-          })
-          .width('100%')
-          .height('100%')
-          .translate({ x: this.tabShift })
-          .enabled(this.tabVisible && this.tabOpacity >= 0.5 && this.tabInteractive)
         }
         .width('100%')
         .height(FLOATING_BAR_HOST_HEIGHT)
@@ -290,9 +310,9 @@ struct Index {
           .position({ x: this.pasteBtnX, y: this.pasteBtnY })
           .width(this.pasteBtnWidth)
           .height(this.pasteBtnHeight)
-          .fontSize(this.pasteBtnFontSize)
+          .fontSize(`${this.pasteBtnFontSize}vp`)
           .fontWeight(FontWeight.Medium)
-          .iconSize(this.pasteBtnIconSize)
+          .iconSize(`${this.pasteBtnIconSize}vp`)
           .textIconSpace(6)
           .fontColor(this.pasteBtnFontColor)
           .iconColor(this.pasteBtnFontColor)

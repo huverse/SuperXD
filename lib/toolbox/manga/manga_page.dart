@@ -20,6 +20,7 @@ import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
@@ -287,6 +288,7 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
   bool _failed = false;
   MangaModuleSettings? _settings;
   OverlayEntry? _cover;
+  bool _coverCounted = false;
   DateTime? _hiddenAt;
   Timer? _grace;
 
@@ -344,7 +346,7 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
       };
       await _privacyLock.synchronized(() async {
         if (!mounted || revision != _revision || protect == _protected) return;
-        if (_display == null && campusIsAndroid) throw StateError('缺少窗口保护');
+        if (_display == null && (campusIsAndroid || campusIsOhos)) throw StateError('缺少窗口保护');
         await _display?.setPrivacyCaptureSuppressed(_owner, protect);
         _protected = protect;
       });
@@ -418,6 +420,11 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
       ),
     );
     overlay.insert(_cover!);
+    if (!_coverCounted) {
+      _coverCounted = true;
+      shiftCampusOverlayDepth(1);
+      shiftCampusOverlayMountedDepth(1);
+    }
   }
 
   void _resume() {
@@ -434,6 +441,11 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
     _grace?.cancel();
     _grace = null;
     _hiddenAt = null;
+    if (_coverCounted) {
+      _coverCounted = false;
+      shiftCampusOverlayDepth(-1);
+      shiftCampusOverlayMountedDepth(-1);
+    }
     if (_cover == null) return;
     if (!leaving) widget.service.reportAccess(_owner, unlocked: true);
     _cover!.remove();
@@ -856,76 +868,77 @@ class _MangaHomeState extends State<_MangaHome> {
     };
   }
 
-  Widget _navigation(BuildContext context) => CampusNavigationBar(
-    items: [
-      const CampusNavItem(label: '书架', icon: CampusIcons.library),
-      CampusNavItem(
-        label: '更新',
-        icon: CampusIcons.reminder,
-        badge: _overview.unreadUpdates,
-        semanticHint: _overview.unreadUpdates > 0 ? '${_overview.unreadUpdates} 章未读' : null,
-      ),
-      const CampusNavItem(label: '历史', icon: CampusIcons.history),
-      const CampusNavItem(label: '浏览', icon: CampusIcons.compass),
-      CampusNavItem(
-        label: '更多',
-        icon: CampusIcons.manage,
-        dot: _incognito,
-        dotColor: CampusPalette.of(context).attentionText,
-        semanticHint: _incognito ? '无痕模式已开启' : null,
-      ),
-    ],
-    selected: _section.index,
-    onSelected: (index) => _select(_Section.values[index]),
-    onReselected: _reselect,
-    replacement: MangaBatchBar(batch: _batch, service: widget.service),
-    showReplacement: _batch.active,
-  );
+  List<CampusNavItem> _navItems(BuildContext context) => [
+    const CampusNavItem(label: '书架', icon: CampusIcons.library),
+    CampusNavItem(
+      label: '更新',
+      icon: CampusIcons.reminder,
+      badge: _overview.unreadUpdates,
+      semanticHint: _overview.unreadUpdates > 0 ? '${_overview.unreadUpdates} 章未读' : null,
+    ),
+    const CampusNavItem(label: '历史', icon: CampusIcons.history),
+    const CampusNavItem(label: '浏览', icon: CampusIcons.compass),
+    CampusNavItem(
+      label: '更多',
+      icon: CampusIcons.manage,
+      dot: _incognito,
+      dotColor: CampusPalette.of(context).attentionText,
+      semanticHint: _incognito ? '无痕模式已开启' : null,
+    ),
+  ];
 
   @override
-  Widget build(BuildContext context) {
-    final media = MediaQuery.of(context);
-    final keyboard = media.viewInsets.bottom > 0;
-    final reserved = CampusFloatingBar.reservedOf(context);
-    final body = media.copyWith(
-      padding: media.padding.copyWith(bottom: reserved),
-      viewPadding: media.viewPadding.copyWith(bottom: reserved),
-    );
-    return PopScope(
-      canPop: !_clearing && !_editing && (campusIos || _section == _Section.library),
-      onPopInvokedWithResult: (popped, _) {
-        if (popped || _clearing) return;
-        if (_editing) {
-          _back();
-        } else {
-          _select(_Section.library);
-        }
-      },
-      child: IgnorePointer(
-        ignoring: _clearing,
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: MediaQuery(
-                data: keyboard ? media : body,
-                child: MangaEditingSwipe(
-                  onBack: _editing && !_clearing ? _back : null,
-                  child: AnimatedBranches(
-                    index: _section.index,
-                    children: [for (final section in _Section.values) _panel(section)],
+  Widget build(BuildContext context) => CampusAdaptiveNavScope(
+    builder: (context, nativeHeight) {
+      final media = MediaQuery.of(context);
+      final keyboard = media.viewInsets.bottom > 0;
+      final reserved = CampusFloatingBar.reservedOf(context, nativeHeight: nativeHeight);
+      final body = media.copyWith(
+        padding: media.padding.copyWith(bottom: reserved),
+        viewPadding: media.viewPadding.copyWith(bottom: reserved),
+      );
+      return PopScope(
+        canPop: !_clearing && !_editing && (campusIos || _section == _Section.library),
+        onPopInvokedWithResult: (popped, _) {
+          if (popped || _clearing) return;
+          if (_editing) {
+            _back();
+          } else {
+            _select(_Section.library);
+          }
+        },
+        child: IgnorePointer(
+          ignoring: _clearing,
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: MediaQuery(
+                  data: keyboard ? media : body,
+                  child: MangaEditingSwipe(
+                    onBack: _editing && !_clearing ? _back : null,
+                    child: AnimatedBranches(
+                      index: _section.index,
+                      children: [for (final section in _Section.values) _panel(section)],
+                    ),
                   ),
                 ),
               ),
-            ),
-            CampusFloatingBar(
-              count: _Section.values.length,
-              keyboard: keyboard,
-              replacement: _batch.active,
-              child: Material(type: MaterialType.transparency, child: _navigation(context)),
-            ),
-          ],
+              CampusAdaptiveNavigationBar(
+                items: _navItems(context),
+                selected: _section.index,
+                onSelected: (index) => _select(_Section.values[index]),
+                onReselected: _reselect,
+                keyboard: keyboard,
+                active: !_clearing,
+                nativeHeight: nativeHeight,
+                replacement: MangaBatchBar(batch: _batch, service: widget.service),
+                showReplacement: _batch.active,
+                wrapFlutterMaterial: true,
+              ),
+            ],
+          ),
         ),
-      ),
-    );
-  }
+      );
+    },
+  );
 }

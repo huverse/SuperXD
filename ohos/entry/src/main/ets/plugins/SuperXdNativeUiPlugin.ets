@@ -77,6 +77,7 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
   private isDark: boolean = false;
   private appliedMode: ConfigurationConstant.ColorMode | null = null;
   private accentHex: string = DEFAULT_ACCENT_HEX;
+  private activeDatePicker: boolean = false;
   private readonly onForegroundCallback = (): void => {
     this.channel?.invokeMethod('lowPower', isPowerSaveMode());
   };
@@ -96,6 +97,7 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
   onDetachedFromEngine(_binding: FlutterPluginBinding): void {
     SuperXdHostState.getInstance().removeForegroundListener(this.onForegroundCallback);
     this.unsubscribePowerMode();
+    this.activeDatePicker = false;
     this.channel?.setMethodCallHandler(null);
     this.channel = null;
     this.appContext = null;
@@ -198,6 +200,10 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
   }
 
   private showDatePicker(call: MethodCall, result: MethodResult): void {
+    if (this.activeDatePicker) {
+      result.success(null);
+      return;
+    }
     const win = SuperXdHostState.getInstance().getMainWindow();
     const initialStr = call.argument('initial') as string | null;
     const firstStr = call.argument('first') as string | null;
@@ -213,12 +219,14 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
       result.error('BAD_ARGUMENTS', '日期格式无效', null);
       return;
     }
+    this.activeDatePicker = true;
     let answered = false;
     const finish = (iso: string | null): void => {
       if (answered) {
         return;
       }
       answered = true;
+      this.activeDatePicker = false;
       result.success(iso);
     };
     try {
@@ -236,6 +244,9 @@ export class SuperXdNativeUiPlugin implements FlutterPlugin, MethodCallHandler {
           finish(formatIsoDay(picked));
         },
         onCancel: () => {
+          finish(null);
+        },
+        onDidDisappear: () => {
           finish(null);
         },
       });

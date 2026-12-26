@@ -66,10 +66,15 @@ final class NativeTabBar: NSObject, UITabBarDelegate {
     for (index, item) in items.enumerated() {
       guard let tabItem = bar.items?[safe: index] else { continue }
       let badge = item["badge"] as? Int ?? 0
-      tabItem.badgeValue = badge > 0 ? (badge > 99 ? "99+" : String(badge)) : item["dot"] as? Bool == true ? "" : nil
+      let dot = item["dot"] as? Bool == true
+      tabItem.badgeValue = badge > 0 ? (badge > 99 ? "99+" : String(badge)) : dot ? "" : nil
+      tabItem.badgeColor = badge == 0 && dot ? (item["dotColor"] as? Int).map(UIColor.init(argb:)) : nil
     }
     if let tint = (arguments["tint"] as? Int).map(UIColor.init(argb:)) { bar.tintColor = tint }
     if let item = bar.items?[safe: arguments["selected"] as? Int ?? 0], bar.selectedItem !== item { bar.selectedItem = item }
+    if reportedHeight > 0 {
+      channel?.invokeMethod("height", arguments: Double(reportedHeight))
+    }
     host.setNeedsLayout()
   }
 

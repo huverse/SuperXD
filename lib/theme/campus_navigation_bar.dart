@@ -17,6 +17,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/glass_panel.dart';
+import 'package:superxd/theme/native_glass.dart';
 
 @immutable
 class CampusNavItem {
@@ -44,10 +45,184 @@ class CampusNavItem {
   (String, IconData, IconData?, int, bool, Color?, String?) get _content =>
       (label, icon, selectedIcon, badge, dot, dotColor, semanticHint);
 
+  String? get _accessibilityValue =>
+      semanticHint ?? (badge > 0 ? '$badge 条未读' : dot ? '有新的' : null);
+
   String get _semanticLabel {
-    final hint = semanticHint ?? (badge > 0 ? '$badge 条未读' : dot ? '有新的' : null);
+    final hint = _accessibilityValue;
     return hint == null ? label : '$label，$hint';
   }
+}
+
+// 为漫画、动漫等多栏子壳统一订阅鸿蒙 API 校准与原生底栏实测高度；
+// 安卓、iOS 16–18 与强制自绘场景不额外套 ListenableBuilder，保持原有子树与截图零差异。
+class CampusAdaptiveNavScope extends StatelessWidget {
+  const CampusAdaptiveNavScope({
+    super.key,
+    this.forceFlutter = false,
+    required this.builder,
+  });
+
+  final bool forceFlutter;
+  final Widget Function(BuildContext context, double? nativeHeight) builder;
+
+  static final ValueNotifier<double?> _reportedHeight = ValueNotifier<double?>(null);
+
+  @visibleForTesting
+  static void resetReportedHeightForTest() => _reportedHeight.value = null;
+
+  static double? resolveNativeHeight(BuildContext context, {bool forceFlutter = false}) {
+    if (forceFlutter || !campusSystemTabBar) return null;
+    return _reportedHeight.value ??
+        (campusOhos ? NativeTabBar.hdsHeight : 49 + MediaQuery.paddingOf(context).bottom);
+  }
+
+  static void reportNativeHeight(double height) => _reportedHeight.value = height;
+
+  @override
+  Widget build(BuildContext context) {
+    if (forceFlutter || (!campusOhos && !campusSystemTabBar)) {
+      return builder(context, null);
+    }
+    return ListenableBuilder(
+      listenable: campusOhos
+          ? Listenable.merge([campusOhosApiChanges, _reportedHeight])
+          : _reportedHeight,
+      builder: (context, _) => builder(
+        context,
+        resolveNativeHeight(context, forceFlutter: forceFlutter),
+      ),
+    );
+  }
+}
+
+// 统一适配系统底栏（iOS 26+ UITabBar / 鸿蒙 API 23+ HdsTabs）与自绘悬浮玻璃底栏：
+// 启用系统底栏时挂载 NativeTabBar，进入多选操作条自动收起原生底栏并原地切出 Flutter 玻璃操作条；
+// 其余平台直接回退既有 CampusFloatingBar + CampusNavigationBar。
+class CampusAdaptiveNavigationBar extends StatelessWidget {
+  const CampusAdaptiveNavigationBar({
+    super.key,
+    required this.items,
+    required this.selected,
+    required this.onSelected,
+    this.onReselected,
+    required this.keyboard,
+    this.active = true,
+    this.nativeHeight,
+    this.replacement,
+    this.showReplacement = false,
+    this.wrapFlutterMaterial = false,
+    this.onNativeHeight,
+  }) : assert(!showReplacement || replacement != null);
+
+  final List<CampusNavItem> items;
+  final int selected;
+  final ValueChanged<int> onSelected;
+  final ValueChanged<int>? onReselected;
+  final bool keyboard;
+  final bool active;
+  final double? nativeHeight;
+  final Widget? replacement;
+  final bool showReplacement;
+  final bool wrapFlutterMaterial;
+  final ValueChanged<double>? onNativeHeight;
+
+  @override
+  Widget build(BuildContext context) {
+    final height = nativeHeight;
+    if (height == null) {
+      final nav = CampusNavigationBar(
+        items: items,
+        selected: selected,
+        onSelected: onSelected,
+        onReselected: onReselected,
+        replacement: replacement,
+        showReplacement: showReplacement,
+      );
+      return CampusFloatingBar(
+        count: items.length,
+        keyboard: keyboard || !active,
+        replacement: showReplacement,
+        child: wrapFlutterMaterial ? Material(type: MaterialType.transparency, child: nav) : nav,
+      );
+    }
+
+    final showNative = active && !keyboard && !showReplacement;
+    final nativeBar = Positioned(
+      left: 0,
+      right: 0,
+      bottom: 0,
+      height: height,
+      child: CampusToastAnchor(
+        enabled: showNative,
+        child: NativeTabBar(
+          active: showNative,
+          selected: selected,
+          tint: CampusPalette.of(context).primary,
+          items: [
+            for (final item in items)
+              NativeTabItem(
+                title: item.label,
+                icon: item.icon,
+                selectedIcon: item.selectedIcon,
+                badge: item.badge,
+                dot: item.dot,
+                dotColor: item.dotColor,
+                accessibilityValue: item._accessibilityValue,
+              ),
+          ],
+          onSelected: (index) {
+            if (index == selected) {
+              onReselected?.call(index);
+            } else {
+              onSelected(index);
+            }
+          },
+          onHeight: onNativeHeight ?? CampusAdaptiveNavScope.reportNativeHeight,
+        ),
+      ),
+    );
+
+    return Positioned.fill(
+      child: Stack(
+        children: [
+          nativeBar,
+          if (showReplacement && replacement != null)
+            CampusFloatingBar(
+              count: items.length,
+              keyboard: keyboard || !active,
+              replacement: true,
+              child: _CampusReplacementBar(
+                child: wrapFlutterMaterial
+                    ? Material(type: MaterialType.transparency, child: replacement!)
+                    : replacement!,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CampusReplacementBar extends StatelessWidget {
+  const _CampusReplacementBar({required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    height: CampusNavigationBar.heightOf(context),
+    child: GlassPanel(
+      edge: GlassEdge.top,
+      floating: true,
+      child: Padding(
+        padding: CampusNavigationBar._insets,
+        child: MediaQuery.withClampedTextScaling(
+          maxScaleFactor: CampusNavigationBar.labelMaxScale,
+          child: child,
+        ),
+      ),
+    ),
+  );
 }
 
 // 主壳、漫画和鸿蒙对比页都按实际内容区宽度居中。键盘弹出时保留栏的状态，撤下提示条锚点。

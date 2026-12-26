@@ -14,6 +14,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/download/channel_file_publisher.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
@@ -98,9 +99,9 @@ class _ShareState extends State<MangaShareListSheet> {
               if (widget.mangaId == null)
                 action('预览', CampusIcons.open, () => showCampusSheet<void>(context: context, builder: (_) => _preview(card!))),
               if (runtime.shareCard case final share?) action('面对面蓝牙 / 好友分享', CampusIcons.send, () => share(context, card!)),
-              if (campusIsOhos)
-                action('碰一碰 / 系统分享', CampusIcons.share, () async {
-                  final ok = await CampusOhosShare.shareText(title: card!.listTitle, text: text);
+              if (campusIsOhos || campusIsAndroid || campusIsIos)
+                action(campusIsOhos ? '碰一碰 / 系统分享' : '系统分享', CampusIcons.share, () async {
+                  final ok = await ChannelFilePublisher.shareText(title: card!.listTitle, text: text);
                   if (!ok && mounted) showCampusToast(context, '系统分享未完成');
                 }),
               action('复制书单', CampusIcons.copy, () async {
