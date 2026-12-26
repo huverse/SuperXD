@@ -28,6 +28,7 @@ import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -677,13 +678,6 @@ class _Extensions extends _Workspace {
     );
   }
 
-  void addBundled() {
-    installed['sample.builtin'] = MangaInstalledPluginSummary(
-      bundled: true,
-      manifest: _manifest(1, id: 'sample.builtin', name: '内置示例'),
-    );
-  }
-
   @override
   Future<List<MangaInstalledPluginSummary>> installedPlugins() async => installed.values.toList();
 
@@ -759,7 +753,6 @@ class _Extensions extends _Workspace {
       pendingUpgrade: current.pendingUpgrade,
       pendingExpandedScope: current.pendingExpandedScope,
       previousVersion: current.previousVersion,
-      bundled: current.bundled,
       revoked: current.revoked,
       corrupted: current.corrupted,
     );
@@ -2275,20 +2268,18 @@ void main() {
     expect(find.widgetWithText(FilledButton, '更新'), findsNothing);
   });
 
-  testWidgets('仅有停用的内置扩展时保留管理入口，首次引导可回图源和添加仓库', (tester) async {
+  testWidgets('空扩展态展示首次引导且不展示内置源、搜索栏与批量操作，可回图源和添加仓库', (tester) async {
     final plugins = await extensions(tester, narrow: true, setup: (plugins) {
       plugins.useSampleRepo = false;
       plugins.installed.clear();
-      plugins.addBundled();
     });
-    expect(find.text('已安装'), findsOneWidget);
-    expect(find.text('内置示例'), findsOneWidget);
+    expect(find.text('已安装'), findsNothing);
+    expect(find.text('公开漫画目录'), findsNothing);
+    expect(find.byType(CampusSearchField), findsNothing);
+    expect(find.byTooltip('批量操作'), findsNothing);
+    expect(find.text('一键添加 SuperXD 插件中心'), findsOneWidget);
     expect(find.text('安装签名扩展'), findsOneWidget);
     expect(find.text('添加自托管服务'), findsOneWidget);
-    await tap(tester, '内置示例');
-    expect(find.text('启用扩展'), findsOneWidget);
-    expect(find.text('卸载扩展'), findsNothing);
-    await tap(tester, '关闭', tooltip: true);
     await tap(tester, '添加自托管服务');
     expect(find.text('本地图源'), findsOneWidget);
     await tap(tester, '扩展');
@@ -2299,45 +2290,47 @@ void main() {
     expect(plugins.repos, [Uri.parse(address)]);
     expect(find.text('安装签名扩展'), findsNothing);
     expect(find.text('添加自托管服务'), findsNothing);
-    expect(find.text('内置示例'), findsOneWidget);
     expect(plugins.toggleCalls, isEmpty);
     expect(plugins.calls, isEmpty);
   });
 
   for (final official in [true, false]) {
-    testWidgets('仅内置扩展与空的${official ? "官方" : "第三方"}仓库时按仓库类型显示首次引导，保留仓库管理', (tester) async {
+    testWidgets('无已安装扩展且仅有空的${official ? "官方" : "第三方"}仓库时按仓库类型显示首次引导，保留仓库管理', (tester) async {
       await extensions(tester, setup: (plugins) {
         plugins.useSampleRepo = false;
         plugins.installed.clear();
-        plugins.addBundled();
         plugins.repos.add(Uri.parse(address));
         plugins.cached = false;
         plugins.official = official;
         if (!official) plugins.pinnedKey = plugins.signer;
       });
       expect(find.text('安装签名扩展'), official ? findsOneWidget : findsNothing);
-      expect(find.text('内置示例'), findsOneWidget);
+      expect(find.text('已安装'), findsNothing);
       expect(find.byTooltip('刷新仓库'), findsOneWidget);
       await tap(tester, official ? 'repo.example.com' : '合成仓库');
       expect(find.text('移除仓库'), findsOneWidget);
     });
   }
 
-  testWidgets('移除仓库后仍有外部扩展时不显示首次引导，内置和外部扩展可一起启用', (tester) async {
+  testWidgets('移除仓库后仍有已安装扩展时不显示首次引导，多个已停用扩展可一起启用且均支持卸载', (tester) async {
     final plugins = await extensions(tester, setup: (plugins) {
       plugins.useSampleRepo = false;
       final books = plugins.installed['sample.books']!;
+      final library = plugins.installed['sample.library']!;
       plugins.installed.clear();
-      plugins.addBundled();
       plugins.installed[books.id] = MangaInstalledPluginSummary(repoId: books.repoId, manifest: books.manifest);
+      plugins.installed[library.id] = MangaInstalledPluginSummary(repoId: library.repoId, manifest: library.manifest);
     });
     expect(find.text('安装签名扩展'), findsNothing);
     expect(find.text('添加自托管服务'), findsNothing);
+    await tap(tester, '星图');
+    expect(find.text('卸载扩展'), findsOneWidget);
+    await tap(tester, '关闭', tooltip: true);
     await openBatchMenu(tester);
     await tap(tester, '全部启用 (2)');
     expect(find.text('同意启用'), findsNothing);
     expect(plugins.toggleCalls.map((call) => (call.$1, call.$2)), unorderedEquals([
-      ('sample.builtin', true), ('sample.books', true),
+      ('sample.books', true), ('sample.library', true),
     ]));
     await openBatchMenu(tester);
     expect(find.text('全部停用 (2)'), findsOneWidget);

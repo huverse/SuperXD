@@ -172,7 +172,6 @@ final class MangaInstalledPluginSummary {
     this.iconPath,
     this.pendingIconPath,
     this.enabled = false,
-    this.bundled = false,
     this.revoked = false,
     this.corrupted = false,
     this.pendingUpgrade,
@@ -201,7 +200,6 @@ final class MangaInstalledPluginSummary {
   final String? iconPath;
   final String? pendingIconPath;
   final bool enabled;
-  final bool bundled;
   final bool revoked;
   final bool corrupted;
   final MangaPluginManifest? pendingUpgrade;

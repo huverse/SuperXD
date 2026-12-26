@@ -1,20 +1,28 @@
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
+import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
+import 'package:superxd/toolbox/manga/manga_service.dart';
 
+import 'manga_test_plugin_support.dart';
 import 'manga_ui_support.dart';
+import 'toolbox_test_support.dart';
 
 Finder _navigation(String label) => find.descendant(of: find.byType(CampusNavigationBar), matching: find.text(label));
 
@@ -22,11 +30,16 @@ final _tabs = find.byWidgetPredicate((widget) => widget is MangaTabs && widget.e
 
 Finder _tab(String label) => find.descendant(of: _tabs, matching: find.text(label));
 
-Future<void> _withEmptyLibrary(WidgetTester tester, Future<void> Function() verify, {bool pushRoute = false}) async {
+Future<void> _withEmptyLibrary(
+  WidgetTester tester,
+  Future<void> Function() verify, {
+  bool pushRoute = false,
+  Future<MangaTestRuntime> Function(WidgetTester)? openRuntime,
+}) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(411, 870);
   addTearDown(tester.view.reset);
-  final runtime = await openMangaTestRuntime(tester);
+  final runtime = await (openRuntime ?? openMangaTestRuntime)(tester);
   try {
     final page = MangaPage(runtime: runtime);
     await tester.pumpWidget(MaterialApp(
@@ -60,7 +73,7 @@ void main() {
         ('更新', _navigation('更新'), '最近没有更新'),
         ('历史', _navigation('历史'), '还没有阅读历史'),
         ('浏览 · 图源', _navigation('浏览'), '本地图源'),
-        ('浏览 · 扩展', _tab('扩展'), '已安装'),
+        ('浏览 · 扩展', _tab('扩展'), '一键添加 SuperXD 插件中心'),
         ('浏览 · 迁移', _tab('迁移'), '还没有可迁移的漫画'),
         ('更多', _navigation('更多'), '设置'),
       ]) {
@@ -72,6 +85,14 @@ void main() {
         // 「更多」等即使有足够多的设置项，内容缩至一屏内也应接受下拉。
         final short = position.copyWith(minScrollExtent: 0, maxScrollExtent: 0, pixels: 0);
         expect(position.physics.shouldAcceptUserOffset(short), isTrue, reason: section);
+        if (section == '浏览 · 扩展') {
+          expect(find.text('安装签名扩展'), findsOneWidget);
+          expect(find.text('添加自托管服务'), findsOneWidget);
+          expect(find.text('公开漫画目录'), findsNothing);
+          expect(find.text('已安装'), findsNothing);
+          expect(find.byType(CampusSearchField), findsNothing);
+          expect(find.byTooltip('批量操作'), findsNothing);
+        }
       }
     });
   });
@@ -79,7 +100,7 @@ void main() {
   testWidgets('浏览主区域左右滑、分栏条横拖与点按切换同一页', (tester) async {
     await _withEmptyLibrary(tester, () async {
       await tester.tapWhenReady(_navigation('浏览'));
-      const markers = ['本地图源', '已安装', '还没有可迁移的漫画'];
+      const markers = ['本地图源', '一键添加 SuperXD 插件中心', '还没有可迁移的漫画'];
       final pages = find.byType(PageView);
       final indicator = find.descendant(of: _tabs, matching: find.byKey(const ValueKey('manga-tabs-indicator')));
       Future<void> check(int index) async {
@@ -210,7 +231,7 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
         if (!saved.containsKey(label)) {
-          final marker = const {'图源': '本地图源', '扩展': '已安装', '迁移': '还没有可迁移的漫画'}[label]!;
+          final marker = const {'图源': '本地图源', '扩展': '一键添加 SuperXD 插件中心', '迁移': '还没有可迁移的漫画'}[label]!;
           await tester.see(find.text(marker));
         }
         await tester.until(() => vertical.evaluate().length == 1 && current().maxScrollExtent > 0, '等待 $label 列表');
@@ -241,7 +262,7 @@ void main() {
     await _withEmptyLibrary(tester, () async {
       await tester.tapWhenReady(_navigation('浏览'));
       await tester.tapWhenReady(_tab('扩展'));
-      await tester.see(find.text('已安装').hitTestable());
+      await tester.see(find.text('一键添加 SuperXD 插件中心').hitTestable());
       Future<void> swipe(double y) async {
         await tester.timedDragFrom(Offset(24, y), const Offset(320, 0), const Duration(milliseconds: 450));
         await tester.pumpAndSettle();
@@ -258,10 +279,26 @@ void main() {
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   testWidgets('扩展反选至零仍锁住分栏，iOS 侧滑只收起多选顶栏', (tester) async {
+    Future<MangaTestRuntime> openWithExtension(WidgetTester tester) async {
+      final feed = await tester.resolve(MangaTestFeedPlugin.create());
+      final root = Directory.systemTemp.createTempSync('manga-nav-ext-');
+      addTearDown(() => root.delete(recursive: true));
+      final workspace = await tester.resolve(openMangaGatewayWorkspace(
+        Directory('${root.path}/manga'),
+        cacheDirectory: Directory('${root.path}/cache'),
+        vault: MemoryMangaRemoteVault(),
+        network: null,
+        envelopeVerifier: feed.verifier,
+        client: MockClient((request) async => feed.handle(request) ?? (throw StateError('unexpected'))),
+      ));
+      await tester.resolve(feed.installInto(workspace));
+      return MangaTestRuntime(MangaService(workspace: workspace, publisher: FakePublisher()));
+    }
+
     await _withEmptyLibrary(tester, () async {
       await tester.tapWhenReady(_navigation('浏览'));
       await tester.tapWhenReady(_tab('扩展'));
-      final title = find.text('公开漫画目录');
+      final title = find.text(MangaTestFeedPlugin.pluginName);
       await tester.see(title.hitTestable());
       await tester.longPress(title);
       await tester.pumpAndSettle();
@@ -281,7 +318,7 @@ void main() {
       expect(inBar(find.text('浏览')), findsOneWidget);
       expect(tester.widget<MangaTabs>(_tabs).selected, 1);
       expect(title.hitTestable(), findsOneWidget);
-    }, pushRoute: true);
+    }, pushRoute: true, openRuntime: openWithExtension);
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   testWidgets('书架分类条横拖只滚动，点击才切换分类', (tester) async {

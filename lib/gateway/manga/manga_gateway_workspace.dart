@@ -37,7 +37,6 @@ import 'package:superxd/domain/manga_widget.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/maintenance_network.dart';
-import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
 import 'package:superxd/gateway/manga/manga_download_queue.dart';
 import 'package:superxd/gateway/manga/manga_remote_connectors.dart';
 import 'package:superxd/gateway/manga/manga_remote_http.dart';
@@ -161,6 +160,7 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
           await gateway._queue.start(deferExternalCleanup: externalStorage != null);
           if (policy case final Listenable changes) changes.addListener(gateway._networkChanged);
         }
+        await gateway._changeExtension(gateway._retireLegacyBuiltin);
         return gateway;
       } catch (_) {
         await gateway.close();

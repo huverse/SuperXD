@@ -21,7 +21,6 @@ import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
-import 'package:superxd/gateway/manga/manga_bundled_plugins.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/gateway/manga/manga_remote_http.dart';
 import 'package:superxd/gateway/manga/manga_script_arbiter.dart';
@@ -30,6 +29,7 @@ import 'package:superxd/local/manga_remote_vault.dart';
 
 import 'content_signing_support.dart';
 import 'edu_script_runtime_test.dart' as edu show run, source;
+import 'manga_test_plugin_support.dart';
 
 MangaSourceKey _key([int id = 0]) => MangaSourceKey(
   runtimeKind: MangaRuntimeKind.javascript,
@@ -754,7 +754,7 @@ defineMangaSource({
     }
   });
 
-  test('内置参考源真实分步，未配置不联网，每次网络等待期间教务可直接取槽', () async {
+  test('JSON 目录脚本真实分步，未配置不联网，每次网络等待期间教务可直接取槽', () async {
     var calls = 0;
     final exec = MangaScriptExecutor(
       network: _Local(),
@@ -764,25 +764,25 @@ defineMangaSource({
         lease.release();
         calls++;
         expect(request.url.path, '/sample/catalog/main/catalog.json');
+        final query = request.url.queryParameters['q'];
+        final item = {
+          'key': 'k',
+          'title': '龍珠',
+          'status': 'ongoing',
+          'chapters': [
+            {
+              'key': 'one',
+              'title': '章节',
+              'number': '1',
+              'scanlator': '官方汉化',
+              'pages': ['https://raw.githubusercontent.com/sample/catalog/main/p.png'],
+            },
+          ],
+        };
         return http.Response.bytes(
           utf8.encode(
             jsonEncode({
-              'items': [
-                {
-                  'key': 'k',
-                  'title': '龍珠',
-                  'status': 'ongoing',
-                  'chapters': [
-                    {
-                      'key': 'one',
-                      'title': '章节',
-                      'number': '1',
-                      'scanlator': '官方汉化',
-                      'pages': ['https://raw.githubusercontent.com/sample/catalog/main/p.png'],
-                    },
-                  ],
-                },
-              ],
+              'items': [if (query == null || query.isEmpty || (item['title'] as String).contains(query)) item],
             }),
           ),
           200,
@@ -790,9 +790,9 @@ defineMangaSource({
       }),
     );
     addTearDown(exec.close);
-    final pkg = bundledMangaPlugin;
+    final pkg = MangaTestFeedPlugin.buildPackage();
     final source = pkg.manifest.sources.single;
-    Future<Object?> read(String method, {String path = 'sample/catalog/main', String query = 'lz'}) =>
+    Future<Object?> read(String method, {String path = 'sample/catalog/main', String query = '龍珠'}) =>
         exec.execute(mangaLocalRequest(MangaPurpose.browse), pkg, source, method, {
           'preferences': {'basePath': path},
           'mangaKey': 'k',
