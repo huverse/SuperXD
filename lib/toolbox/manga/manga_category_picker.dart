@@ -14,17 +14,14 @@ import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 // 发起页负责核对书目或批次。弹层接管当前路由后，仍沿用打开前的工作区代次。
 class _CategoryAccess {
-  _CategoryAccess(this.service, this._isCurrent)
-    : _restore = service.restoreRevision,
-      _lock = service.lockRevision;
+  _CategoryAccess(this.service, this._isCurrent) : _restore = service.restoreRevision;
 
   final MangaService service;
   final int _restore;
-  final int _lock;
   final bool Function() _isCurrent;
 
-  bool allowed(BuildContext context) =>
-      _isCurrent() && mangaCanAct(context, service, _restore, lockRevision: _lock);
+  bool allowed(BuildContext context, {int? lockRevision}) =>
+      _isCurrent() && mangaCanAct(context, service, _restore, lockRevision: lockRevision);
 
   void failed(BuildContext? context, Object error, StackTrace stack, {String message = '操作失败，请重试'}) {
     if (context != null && allowed(context)) {
@@ -186,9 +183,10 @@ class _CategoryPickerState extends State<_CategoryPicker> {
 
   Future<void> _save() async {
     final access = widget.access;
-    if (_saving || !access.allowed(context)) return;
-    setState(() => _saving = true);
     final service = access.service;
+    final lock = service.lockRevision;
+    if (_saving || !access.allowed(context, lockRevision: lock)) return;
+    setState(() => _saving = true);
     try {
       if (widget.addToLibrary) {
         await service.workspace.setFavorite(widget.mangaIds, true, categoryIds: {
@@ -204,7 +202,9 @@ class _CategoryPickerState extends State<_CategoryPicker> {
       }
       service.refresh();
       if (!mounted) return;
-      if (access.allowed(context)) showCampusToast(context, widget.addToLibrary ? '已加入书架' : '分类已保存');
+      if (access.allowed(context, lockRevision: lock)) {
+        showCampusToast(context, widget.addToLibrary ? '已加入书架' : '分类已保存');
+      }
       // 已生效的分类不能重复提交。若又打开其他页面，只收起本次分类弹层。
       final route = ModalRoute.of<bool>(context);
       if (route != null && route.isCurrent) {

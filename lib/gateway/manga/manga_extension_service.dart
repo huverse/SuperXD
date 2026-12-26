@@ -48,6 +48,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   final _checkingRepos = <String, Completer<void>>{};
   final _stop = Completer<void>();
   bool _closed = false;
+  bool _legacyBuiltinClean = false;
 
   // 只给已验签目录交出的不可变条目授权，避免每行重复读盘验签或接收界面拼装的地址。
   final _iconScopes = <String, Object>{};
@@ -392,6 +393,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   /// 升级清理已退役的内置参考源遗留记录，不隔离、不动书架书目与已离线章节。
   /// 外围安全库或包文件清理失败时写入待办标记并隔离记录，绝不阻断其余扩展与离线阅读，下次开库自动续清。
   Future<bool> _retireLegacyBuiltin([List<MangaSavedPluginSource>? rows]) async {
+    if (_legacyBuiltinClean) return false;
     Set<String> sourceIds = const {};
     var orphanState = false;
     var pendingDownload = false;
@@ -459,6 +461,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     }
 
     if (sourceIds.isEmpty && !orphanState && !pendingDownload && !hasMarker && !hasPackageFiles) {
+      _legacyBuiltinClean = true;
       return false;
     }
 
@@ -550,6 +553,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
       if (allSucceeded) {
         try {
           await _packages.removeMarker(_retirePendingMarker);
+          _legacyBuiltinClean = true;
         } catch (error, stack) {
           campusLog('[Manga] action=retire_builtin step=clear_marker errorType=${error.runtimeType}\n$stack');
         }
