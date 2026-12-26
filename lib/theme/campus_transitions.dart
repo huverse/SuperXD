@@ -124,6 +124,17 @@ class _PreviousTransitionTracker extends ChangeNotifier {
   }
 }
 
+// 供 NativeTabBar 在鸿蒙快速退栈并立刻推入新页时共享多路由最大退让进度，与 _CampusPageSlide 保持逐帧对齐。
+Listenable? campusRouteLeaveTracker(ModalRoute<Object?> route) =>
+    route is PageRoute<dynamic> ? _PreviousTransitionTracker._ensure(route) : null;
+
+double? campusRouteMultiLeaveProgress(ModalRoute<Object?> route, {required bool following}) {
+  if (route is! PageRoute<dynamic>) return null;
+  final tracker = _PreviousTransitionTracker._of(route);
+  if (tracker == null || !tracker.hasMultipleRoutes) return null;
+  return tracker.leaveProgress(following: following);
+}
+
 // 页面推在弹窗、弹层之上（如协议更新提示里点开政策）：页面透明，下面的弹窗不跟着退场，进出转场时会透过新页露出来、叠成两层，
 // 停稳后才被路由摘掉。这时转场期间给页面垫一份同相位的背景副本，像原生打开新页面那样整页盖住弹窗；停稳即撤，背景仍只画一份。
 mixin _CampusCoverRoute<T> on PageRoute<T> {

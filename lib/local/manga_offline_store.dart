@@ -286,8 +286,10 @@ final class MangaOfflineStore {
   }
 
   Future<void> clearStaging(int chapterId) async {
-    await checkLocalDirectory(_staging);
-    await _delete(_stage(chapterId).path);
+    if (await localType(_staging.path) != FileSystemEntityType.notFound) {
+      await checkLocalDirectory(_staging);
+      await _delete(_stage(chapterId).path);
+    }
     _setStaged(chapterId, 0);
     releaseStaging(chapterId);
   }

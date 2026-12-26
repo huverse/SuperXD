@@ -12,6 +12,7 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_symbols.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/glass_panel.dart';
 
 // [人工决策-2026-10-26 21:47:04] iOS 上的液态玻璃全部换成苹果官方组件（用户选定「换成系统组件」，原生侧见 ios/Runner/NativeDialogs.swift 与 NativeGlassViews.swift）：
@@ -327,10 +328,12 @@ class _NativeTabBarState extends State<NativeTabBar> {
   // 离屏或停用的栏不会抢占所有权，推入的五栏子壳退场完成后自动交还下层主壳。
   static final List<_NativeTabBarState> _owners = [];
   static _NativeTabBarState? _activeOwner;
+  static int _ownerGeneration = 0;
   static bool _persistentBound = false;
 
   ModalRoute<Object?>? _route;
   ValueListenable<bool>? _gesture;
+  Listenable? _leaveTracker;
   CampusRouteCurve? _ownEnter;
   CampusRouteCurve? _secEnter, _secLeave;
   bool _current = true;
@@ -353,12 +356,18 @@ class _NativeTabBarState extends State<NativeTabBar> {
     _NativeTabBarState? next;
     for (var i = _owners.length - 1; i >= 0; i--) {
       final candidate = _owners[i];
-      if (candidate._isEligible) {
+      if (candidate._canClaimOwnership) {
         next = candidate;
         break;
       }
     }
     final prev = _activeOwner;
+    // 普通不透明整页盖在壳页之上停稳时，Overlay 会关闭下层 TickerMode；
+    // 若当前所有权本来就在该壳页，则保持挂载并用 cover=0 裁掉，避免返回时重新 show 触发 0→1 淡入；
+    // 若所有权不在该壳页（例如上层五栏页进入多选或切回普通模式），下层壳页不得抢占接管。
+    if (next == null && prev != null && prev._canHoldOwnership) {
+      next = prev;
+    }
     if (identical(prev, next)) {
       if (next != null) {
         next._show();
@@ -366,6 +375,7 @@ class _NativeTabBarState extends State<NativeTabBar> {
       }
       return;
     }
+    _ownerGeneration++;
     _activeOwner = next;
     if (next == null) {
       _channel.setMethodCallHandler(null);
@@ -381,6 +391,13 @@ class _NativeTabBarState extends State<NativeTabBar> {
     if (route.isActive) return true;
     final anim = route.animation;
     return anim != null && !anim.isDismissed;
+  }
+
+  bool get _coveredByPushedRoute {
+    final route = _route;
+    if (route == null || !route.isActive) return false;
+    final secondary = route.secondaryAnimation;
+    return secondary != null && !secondary.isDismissed;
   }
 
   bool get _isOffstage {
@@ -424,18 +441,33 @@ class _NativeTabBarState extends State<NativeTabBar> {
     return false;
   }
 
-  bool get _isEligible =>
+  bool get _canClaimOwnership =>
       mounted &&
       widget.active &&
       _tickerEnabled &&
       _routeEligible &&
       !_isOffstage;
 
+  bool get _canHoldOwnership =>
+      mounted &&
+      widget.active &&
+      _routeEligible &&
+      !_isOffstage &&
+      (_tickerEnabled || _coveredByPushedRoute);
+
   void _bindChannel() {
+    final generation = _ownerGeneration;
     _channel.setMethodCallHandler((call) async {
-      if (!mounted || !identical(_activeOwner, this)) return;
-      if (call.method == 'select') widget.onSelected(call.arguments as int);
-      if (call.method == 'height') widget.onHeight((call.arguments as num).toDouble());
+      if (!mounted || !identical(_activeOwner, this) || _ownerGeneration != generation) return;
+      if (call.method == 'select') {
+        final raw = call.arguments;
+        if (raw is! int || !widget.active || _sentInteractive != true) return;
+        if (raw < 0 || raw >= widget.items.length) return;
+        widget.onSelected(raw);
+      } else if (call.method == 'height') {
+        final raw = call.arguments;
+        if (raw is num) widget.onHeight(raw.toDouble());
+      }
     });
   }
 
@@ -461,6 +493,7 @@ class _NativeTabBarState extends State<NativeTabBar> {
     widget.shift?.addListener(_onSignal);
     campusOverlayDepth.addListener(_onSignal);
     campusOverlayMountedDepth.addListener(_onSignal);
+    campusPrivacyMaskDepth.addListener(_onSignal);
   }
 
   @override
@@ -485,6 +518,10 @@ class _NativeTabBarState extends State<NativeTabBar> {
         secondary.addStatusListener(_status);
         _secEnter = campusIos ? NativeTabBar.enterCurve(secondary) : NativeTabBar.ohosCurve(secondary);
         _secLeave = campusIos ? NativeTabBar.leaveCurve(secondary) : NativeTabBar.ohosCurve(secondary);
+      }
+      if (!campusIos && route != null) {
+        _leaveTracker = campusRouteLeaveTracker(route);
+        _leaveTracker?.addListener(_onSignal);
       }
       _gesture = route?.navigator?.userGestureInProgressNotifier;
       _gesture?.addListener(_onSignal);
@@ -515,6 +552,8 @@ class _NativeTabBarState extends State<NativeTabBar> {
     _route?.animation?.removeStatusListener(_status);
     _route?.secondaryAnimation?.removeListener(_onSignal);
     _route?.secondaryAnimation?.removeStatusListener(_status);
+    _leaveTracker?.removeListener(_onSignal);
+    _leaveTracker = null;
     _gesture?.removeListener(_onSignal);
     _ownEnter?.dispose();
     _secEnter?.dispose();
@@ -530,13 +569,15 @@ class _NativeTabBarState extends State<NativeTabBar> {
     widget.shift?.removeListener(_onSignal);
     campusOverlayDepth.removeListener(_onSignal);
     campusOverlayMountedDepth.removeListener(_onSignal);
+    campusPrivacyMaskDepth.removeListener(_onSignal);
     final wasActive = identical(_activeOwner, this);
     _owners.remove(this);
     if (wasActive) {
+      _ownerGeneration++;
       _activeOwner = null;
       _NativeTabBarState? next;
       for (var i = _owners.length - 1; i >= 0; i--) {
-        if (_owners[i]._isEligible) {
+        if (_owners[i]._canClaimOwnership) {
           next = _owners[i];
           break;
         }
@@ -604,19 +645,27 @@ class _NativeTabBarState extends State<NativeTabBar> {
             ? ownAnim.value.clamp(0.0, 1.0)
             : (_ownEnter?.value ?? ownAnim.value).clamp(0.0, 1.0);
 
-    final pushed = secondary != null && !secondary.isDismissed;
+    final multiLeave = !campusIos && _route != null
+        ? campusRouteMultiLeaveProgress(_route!, following: following)
+        : null;
+    final pushed = (secondary != null && !secondary.isDismissed) || (multiLeave != null && multiLeave > 0);
     final secEnter = !pushed
         ? 0.0
         : following
-            ? secondary.value.clamp(0.0, 1.0)
-            : (_secEnter?.value ?? secondary.value).clamp(0.0, 1.0);
-    final secLeave = !pushed
-        ? 0.0
-        : following
-            ? secondary.value.clamp(0.0, 1.0)
-            : (_secLeave?.value ?? secondary.value).clamp(0.0, 1.0);
+            ? (secondary?.value ?? 0.0).clamp(0.0, 1.0)
+            : (_secEnter?.value ?? secondary?.value ?? 0.0).clamp(0.0, 1.0);
+    final secLeave = multiLeave != null
+        ? multiLeave.clamp(0.0, 1.0)
+        : !pushed
+            ? 0.0
+            : following
+                ? (secondary?.value ?? 0.0).clamp(0.0, 1.0)
+                : (_secLeave?.value ?? secondary?.value ?? 0.0).clamp(0.0, 1.0);
 
-    final overlayCovered = campusOverlayDepth.value > 0 || campusOverlayMountedDepth.value > 0;
+    final overlayCovered =
+        campusOverlayDepth.value > 0 ||
+        campusOverlayMountedDepth.value > 0 ||
+        campusPrivacyMaskDepth.value > 0;
     final reveal = (widget.reveal?.value ?? ((widget.revealed?.value ?? true) ? 1.0 : 0.0)).clamp(0.0, 1.0);
     final ownAnimating = ownAnim != null && !ownAnim.isCompleted && !ownAnim.isDismissed;
     final routeVisible = _current || pushed || ownAnimating;
@@ -651,19 +700,22 @@ class _NativeTabBarState extends State<NativeTabBar> {
   }
 
   @override
-  Widget build(BuildContext context) => Row(children: [
-    for (final (index, item) in widget.items.indexed)
-      Expanded(
-        child: Semantics(
-          button: true,
-          selected: index == widget.selected,
-          label: item.title,
-          value: item.accessibilityValue,
-          onTap: () => widget.onSelected(index),
-          child: const SizedBox.expand(),
+  Widget build(BuildContext context) => ExcludeSemantics(
+    excluding: !widget.active,
+    child: Row(children: [
+      for (final (index, item) in widget.items.indexed)
+        Expanded(
+          child: Semantics(
+            button: true,
+            selected: index == widget.selected,
+            label: item.title,
+            value: item.accessibilityValue,
+            onTap: () => widget.onSelected(index),
+            child: const SizedBox.expand(),
+          ),
         ),
-      ),
-  ]);
+    ]),
+  );
 }
 
 // 感知路由代理切轨的双向曲线包装：同一条底层路由动画中途折返（如推入半途立刻 pop）保持原曲线防位置突变；

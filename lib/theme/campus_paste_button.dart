@@ -45,7 +45,7 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
   static bool _reconcilePending = false;
   static int _nextId = 0;
 
-  late final String _id = 'paste_${++_nextId}';
+  String _id = 'paste_${++_nextId}';
   final _pillKey = GlobalKey();
   ModalRoute<Object?>? _route;
   ValueListenable<bool>? _gesture;
@@ -106,8 +106,10 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
     final prev = _activeOwner;
     if (prev == null) return;
     _activeOwner = null;
+    final hiddenId = prev._id;
     prev._sentSignature = '0';
-    prev._invoke('hide', <String, Object>{'id': prev._id});
+    prev._id = 'paste_${++_nextId}';
+    prev._invoke('hide', <String, Object>{'id': hiddenId});
   }
 
   static void _reconcileAll() {
@@ -129,16 +131,20 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
     if (winner == null) {
       if (prev != null) {
         _activeOwner = null;
+        final hiddenId = prev._id;
         prev._sentSignature = '0';
-        prev._invoke('hide', <String, Object>{'id': prev._id});
+        prev._id = 'paste_${++_nextId}';
+        prev._invoke('hide', <String, Object>{'id': hiddenId});
       }
       return;
     }
 
     if (!identical(prev, winner)) {
       if (prev != null) {
+        final hiddenId = prev._id;
         prev._sentSignature = '0';
-        prev._invoke('hide', <String, Object>{'id': prev._id});
+        prev._id = 'paste_${++_nextId}';
+        prev._invoke('hide', <String, Object>{'id': hiddenId});
       }
       _activeOwner = winner;
       winner._sentSignature = null;
@@ -151,7 +157,9 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
   }
 
   void _handleNativePaste(String? text, String? errorCode) {
-    if (!mounted || !widget.enabled) return;
+    if (!mounted || !widget.enabled || !identical(_activeOwner, this)) return;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) return;
     if (errorCode != null) {
       showCampusToast(context, '无法读取剪贴板，请长按输入框或使用输入法粘贴');
       return;
@@ -205,6 +213,7 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
       WidgetsBinding.instance.addObserver(this);
       campusOverlayDepth.addListener(_scheduleReconcile);
       campusOverlayMountedDepth.addListener(_scheduleReconcile);
+      campusPrivacyMaskDepth.addListener(_scheduleReconcile);
       _instances.add(this);
       _bindChannel();
       _ensurePersistentCallback();
@@ -264,6 +273,23 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
     }
   }
 
+  void _refreshAncestorScrollables() {
+    var index = 0;
+    var changed = false;
+    context.visitAncestorElements((element) {
+      if (element is StatefulElement && element.state is ScrollableState) {
+        final pos = (element.state as ScrollableState).position;
+        if (index >= _scrollPositions.length || !identical(_scrollPositions[index], pos)) {
+          changed = true;
+        }
+        index++;
+      }
+      return true;
+    });
+    if (!changed && index == _scrollPositions.length) return;
+    _bindAncestorScrollables();
+  }
+
   void _unbindScrollables() {
     for (final position in _scrollPositions) {
       position.removeListener(_scheduleReconcile);
@@ -308,6 +334,7 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
 
   _PasteSyncPayload? _computeSync() {
     if (!_nativeActive || !mounted || !widget.enabled || !_tickerEnabled) return null;
+    _refreshAncestorScrollables();
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     if (lifecycle != null && lifecycle != AppLifecycleState.resumed) return null;
 
@@ -324,8 +351,12 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
       if (position.isScrollingNotifier.value) return null;
     }
     // 弹层/弹窗/菜单在退场动画结束（dispose）前暗色遮罩仍在屏，须以 campusOverlayMountedDepth 保持撤下，
-    // 防止 didPop 第 0 帧提前在暗色遮罩最顶层闪白穿模；同时兼容直接修改 campusOverlayDepth 的浮层与单测。
-    if (campusOverlayDepth.value > 0 || campusOverlayMountedDepth.value > 0) return null;
+    // 防止 didPop 第 0 帧提前在暗色遮罩最顶层闪白穿模；同时兼容直接修改 campusOverlayDepth 的浮层与防窥遮罩。
+    if (campusOverlayDepth.value > 0 ||
+        campusOverlayMountedDepth.value > 0 ||
+        campusPrivacyMaskDepth.value > 0) {
+      return null;
+    }
 
     final box = _pillKey.currentContext?.findRenderObject();
     if (box is! RenderBox || !box.hasSize || !box.attached) return null;
@@ -427,6 +458,7 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
       WidgetsBinding.instance.removeObserver(this);
       campusOverlayDepth.removeListener(_scheduleReconcile);
       campusOverlayMountedDepth.removeListener(_scheduleReconcile);
+      campusPrivacyMaskDepth.removeListener(_scheduleReconcile);
       _drawerShift?.removeListener(_scheduleReconcile);
       _drawerShift = null;
       _unbindScrollables();

@@ -160,7 +160,11 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
           await gateway._queue.start(deferExternalCleanup: externalStorage != null);
           if (policy case final Listenable changes) changes.addListener(gateway._networkChanged);
         }
-        await gateway._changeExtension(gateway._retireLegacyBuiltin);
+        try {
+          await gateway._changeExtension(gateway._retireLegacyBuiltin);
+        } catch (error, stack) {
+          campusLog('[Manga] action=retire_builtin errorType=${error.runtimeType}\n$stack');
+        }
         return gateway;
       } catch (_) {
         await gateway.close();

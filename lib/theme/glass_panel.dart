@@ -23,6 +23,9 @@ final campusOverlayDepth = ValueNotifier(0);
 // 供鸿蒙顶层原生控件（如 CampusPasteButton）判断暗色遮罩是否完全退出，避免 didPop 第 0 帧提前闪白穿模。
 final campusOverlayMountedDepth = ValueNotifier(0);
 
+// 鸿蒙防窥遮罩深度（CampusPrivacyGuard）：旁人注视遮罩覆盖页面时原生底栏与粘贴按钮一并隐藏，解除或销毁时归零。
+final campusPrivacyMaskDepth = ValueNotifier(0);
+
 // 路由增删可能发生在构建期，此时延到帧末再通知，避免构建中触发重建；其余时刻立即生效。
 void shiftCampusOverlayDepth(int delta) {
   final binding = SchedulerBinding.instance;
@@ -39,6 +42,15 @@ void shiftCampusOverlayMountedDepth(int delta) {
     binding.addPostFrameCallback((_) => campusOverlayMountedDepth.value += delta);
   } else {
     campusOverlayMountedDepth.value += delta;
+  }
+}
+
+void shiftCampusPrivacyMaskDepth(int delta) {
+  final binding = SchedulerBinding.instance;
+  if (binding.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+    binding.addPostFrameCallback((_) => campusPrivacyMaskDepth.value += delta);
+  } else {
+    campusPrivacyMaskDepth.value += delta;
   }
 }
 

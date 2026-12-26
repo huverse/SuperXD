@@ -228,10 +228,11 @@ void main() {
     await gesture.up();
     await tester.pumpAndSettle();
     final settledSync = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map).cast<String, Object?>();
-    expect(settledSync['id'], firstId);
+    final settledId = settledSync['id']! as String;
+    expect(settledId, isNot(firstId));
     expect((settledSync['y']! as num).toDouble(), lessThan(firstY));
 
-    // 推入新页面（含第二个 CampusPasteButton）时交接所有权，返回后归还给首页
+    // 推入新页面（含第二个 CampusPasteButton）时交接所有权，返回后归还给首页并轮换新令牌
     pasteCalls.clear();
     navigatorKey.currentState!.push<void>(
       MaterialPageRoute<void>(
@@ -246,18 +247,20 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(
-      pasteCalls.any((c) => c.method == 'hide' && ((c.arguments as Map)['id'] == firstId)),
+      pasteCalls.any((c) => c.method == 'hide' && ((c.arguments as Map)['id'] == settledId)),
       isTrue,
       reason: '次页接管所有权时须立即撤下首页旧粘贴按钮',
     );
     final secondSync = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map).cast<String, Object?>();
-    expect(secondSync['id'], isNot(firstId));
+    final secondId = secondSync['id']! as String;
+    expect(secondId, isNot(settledId));
 
     pasteCalls.clear();
     navigatorKey.currentState!.pop();
     await tester.pumpAndSettle();
     final restoredSync = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map).cast<String, Object?>();
-    expect(restoredSync['id'], firstId);
+    expect(restoredSync['id'], isNot(secondId));
+    expect(restoredSync['id'], isNot(settledId));
   });
 
   testWidgets('鸿蒙弹层、弹窗与菜单关闭动画期间保持撤下不提前闪白，彻底退场后才恢复原生叠加', (tester) async {
@@ -737,13 +740,23 @@ void main() {
     final idB = (pasteCalls.last.arguments as Map)['id']! as String;
     expect(idB, isNot(idA));
 
-    // B 回到离屏后，A 自动收回所有权
+    // B 回到离屏后，A 收回所有权并轮换新令牌，避免 A→B→A 期间在途旧回传误投递
     pasteCalls.clear();
     setHostState(() => bOffstage = true);
     await tester.pump();
     expect(pasteCalls.map((c) => c.method), ['hide', 'sync']);
     expect((pasteCalls.first.arguments as Map)['id'], idB);
-    expect((pasteCalls.last.arguments as Map)['id'], idA);
+    final idA2 = (pasteCalls.last.arguments as Map)['id']! as String;
+    expect(idA2, isNot(idB));
+    expect(idA2, isNot(idA));
+
+    await dispatchNativePaste({'id': idA, 'text': 'stale-A'});
+    await dispatchNativePaste({'id': idB, 'text': 'stale-B'});
+    expect(pastedA, ['hello-A']);
+    expect(pastedB, isEmpty);
+
+    await dispatchNativePaste({'id': idA2, 'text': 'fresh-A'});
+    expect(pastedA, ['hello-A', 'fresh-A']);
   });
 
   testWidgets('鸿蒙退后台立即同步撤下、切回前台恢复，侧栏滑出隐藏，并按 1.3x 封顶传递缩放字号', (tester) async {
@@ -800,13 +813,88 @@ void main() {
     await tester.pumpAndSettle();
     expect(pasteCalls.map((c) => c.method), ['sync']);
 
-    // 应用切后台不等待下一帧即同步撤下，回前台恢复
+    // 应用切后台不等待下一帧即同步撤下，后台迟到粘贴事件被拒绝；回前台后轮换新令牌恢复正常
+    final beforeBgId = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map)['id']! as String;
     pasteCalls.clear();
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     expect(pasteCalls.map((c) => c.method), ['hide']);
+    await dispatchNativePaste({'id': beforeBgId, 'text': 'bg-stale'});
 
     pasteCalls.clear();
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['sync']);
+    final afterBgId = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map)['id']! as String;
+    expect(afterBgId, isNot(beforeBgId));
+  });
+
+  testWidgets('鸿蒙 PageView 切换 physics 替换 ScrollPosition 后仍监听横滑隐藏，且防窥遮罩隐藏粘贴按钮', (tester) async {
+    debugCampusOhosOverride = true;
+    final pasted = <String>[];
+    final controller = PageController(initialPage: 1);
+    var locked = true;
+    late StateSetter setHostState;
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: campusTheme(),
+        home: Scaffold(
+          appBar: AppBar(title: const Text('扩展')),
+          body: StatefulBuilder(
+            builder: (context, setState) {
+              setHostState = setState;
+              return PageView(
+                controller: controller,
+                physics: locked ? const NeverScrollableScrollPhysics() : const PageScrollPhysics(),
+                children: [
+                  const Center(child: Text('规则')),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 40, 20, 0),
+                    child: Align(
+                      alignment: Alignment.topLeft,
+                      child: CampusPasteButton(onPasted: pasted.add),
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final firstId = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map)['id']! as String;
+
+    // 切换 physics（模拟 AnimeExtensionsPage 刷新结束后解锁横滑），Flutter 替换 ScrollPosition。
+    setHostState(() => locked = false);
+    await tester.pump();
+
+    // 紧接着横滑 PageView：必须立即识别新 ScrollPosition 的滚动并撤下原生按钮。
+    pasteCalls.clear();
+    final drag = await tester.startGesture(const Offset(100, 320));
+    await drag.moveBy(const Offset(120, 0));
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), contains('hide'));
+    await drag.moveBy(const Offset(-120, 0));
+    await drag.up();
+    await tester.pumpAndSettle();
+
+    // A→隐藏→A 后轮换令牌，旧令牌在途回调丢弃、新令牌生效。
+    final secondId = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map)['id']! as String;
+    expect(secondId, isNot(firstId));
+    await dispatchNativePaste({'id': firstId, 'text': 'stale-after-scroll'});
+    expect(pasted, isEmpty);
+    await dispatchNativePaste({'id': secondId, 'text': 'fresh-after-scroll'});
+    expect(pasted, ['fresh-after-scroll']);
+
+    // 防窥遮罩开启时立即撤下，关闭后恢复。
+    pasteCalls.clear();
+    campusPrivacyMaskDepth.value = 1;
+    await tester.pump();
+    expect(pasteCalls.map((c) => c.method), ['hide']);
+    pasteCalls.clear();
+    campusPrivacyMaskDepth.value = 0;
     await tester.pump();
     expect(pasteCalls.map((c) => c.method), ['sync']);
   });

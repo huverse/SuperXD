@@ -532,14 +532,14 @@ class CinemaService implements ToolboxService {
   // m3u8 先等本机代理把清单、密钥与探测备好再交出去（播放器 5 秒读不到就放弃，人工决策见 cinema_proxy.dart 文件头）；cancel 完成时不再等。
   // 换集、换源、离开播放页时交回 release，本机代理里这一路还没回来的请求随之中断。fresh（「重新载入」）时预取不用缓存、探测重新做。
   // 地址是本机或内网的（选集结果都不签名）不交出去，抛 CinemaHttpException（见 cinema_http.dart 的 cinemaPublicUrl）。
-  Future<CinemaPlayable> playable(String url, {CinemaRule? rule, bool playlist = false, bool fresh = false, Future<void>? cancel}) async {
+  Future<CinemaPlayable> playable(String url, {CinemaRule? rule, bool fresh = false, Future<void>? cancel}) async {
     final headers = cinemaHeaders(rule?.userAgent ?? '', rule?.referer ?? '');
     final uri = Uri.parse(url);
     if (!cinemaPublicUrl(uri)) {
       campusLog('[Cinema] action=playable blocked=private');
       throw const CinemaHttpException('地址不对');
     }
-    if (!playlist && !cinemaPlaylistUrl(url)) return CinemaPlayable(uri: uri, headers: headers);
+    if (!cinemaPlaylistUrl(url)) return CinemaPlayable(uri: uri, headers: headers);
     final stream = CinemaStream(headers: headers);
     await _proxy.warm(uri, stream, cancel: cancel, fresh: fresh);
     return CinemaPlayable(uri: await _proxy.open(uri, stream), headers: headers, playlist: true);

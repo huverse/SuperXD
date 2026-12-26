@@ -141,7 +141,7 @@ class CampusAdaptiveNavigationBar extends StatelessWidget {
       );
       return CampusFloatingBar(
         count: items.length,
-        keyboard: keyboard || !active,
+        keyboard: keyboard,
         replacement: showReplacement,
         child: wrapFlutterMaterial ? Material(type: MaterialType.transparency, child: nav) : nav,
       );
@@ -208,19 +208,29 @@ class _CampusReplacementBar extends StatelessWidget {
   const _CampusReplacementBar({required this.child});
   final Widget child;
 
+  // 沿用 CampusNavigationBar 的背景/前景分离结构：GlassPanel 仅承载空背景，
+  // 防止打开批量操作弹窗或弹层后 campusOverlayDepth 变化导致 GlassPanel 切容器时卸载操作条上下文。
   @override
   Widget build(BuildContext context) => SizedBox(
     height: CampusNavigationBar.heightOf(context),
-    child: GlassPanel(
-      edge: GlassEdge.top,
-      floating: true,
-      child: Padding(
-        padding: CampusNavigationBar._insets,
-        child: MediaQuery.withClampedTextScaling(
-          maxScaleFactor: CampusNavigationBar.labelMaxScale,
-          child: child,
+    child: Stack(
+      fit: StackFit.expand,
+      children: [
+        const Positioned.fill(
+          child: GlassPanel(
+            edge: GlassEdge.top,
+            floating: true,
+            child: SizedBox.expand(),
+          ),
         ),
-      ),
+        Padding(
+          padding: CampusNavigationBar._insets,
+          child: MediaQuery.withClampedTextScaling(
+            maxScaleFactor: CampusNavigationBar.labelMaxScale,
+            child: child,
+          ),
+        ),
+      ],
     ),
   );
 }

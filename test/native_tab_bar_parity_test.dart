@@ -19,6 +19,7 @@ import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/share_card.dart';
+import 'package:superxd/page/today_compass.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
@@ -31,6 +32,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_discover_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_history_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_shell_page.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
+import 'package:superxd/toolbox/manga/manga_library_view.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_share_sheet.dart';
@@ -68,13 +70,26 @@ class _MangaWorkspace extends Fake implements MangaWorkspacePort {
     this.secureMode = MangaSecureScreenMode.off,
     this.unreadUpdates = 0,
     this.coverPath,
-  });
+    List<MangaCategory>? categories,
+    List<int>? unreadDownloadIds,
+  }) : _categories = categories ?? [const MangaCategory(id: 0, name: '默认', order: 0)],
+       _unreadDownloadIds = unreadDownloadIds ?? const [];
 
   final bool pin;
   final bool incognito;
   final MangaSecureScreenMode secureMode;
   final int unreadUpdates;
   final String? coverPath;
+  final List<MangaCategory> _categories;
+  final List<int> _unreadDownloadIds;
+  bool favorite = true;
+  bool allRead = false;
+  Set<int> bookCategories = <int>{};
+  int assignCategoriesCalls = 0;
+  int markAllReadCalls = 0;
+  int setFavoriteCalls = 0;
+  int enqueueDownloadsCalls = 0;
+  List<int> lastEnqueued = const [];
 
   @override
   Stream<List<MangaDownloadTask>> watchDownloads() => const Stream.empty();
@@ -104,7 +119,7 @@ class _MangaWorkspace extends Fake implements MangaWorkspacePort {
       const MangaLibraryPreferences();
 
   @override
-  Future<List<MangaCategory>> categories() async => const [];
+  Future<List<MangaCategory>> categories() async => _categories;
 
   @override
   Future<List<MangaLibraryEntry>> library({
@@ -116,9 +131,49 @@ class _MangaWorkspace extends Fake implements MangaWorkspacePort {
     int? categoryId,
     int offset = 0,
     int limit = 100,
-  }) async => [
-    const MangaLibraryEntry(id: 1, title: '合成星图'),
-  ];
+  }) async {
+    if (favorite != this.favorite) return const [];
+    return [
+      MangaLibraryEntry(
+        id: 1,
+        title: '合成星图',
+        categoryIds: Set.unmodifiable(bookCategories),
+        unreadCount: allRead ? 0 : 2,
+      ),
+    ];
+  }
+
+  @override
+  Future<void> assignCategories(Set<int> mangaIds, {Set<int> add = const {}, Set<int> remove = const {}}) async {
+    assignCategoriesCalls++;
+    bookCategories = {...bookCategories, ...add}..removeAll(remove);
+  }
+
+  @override
+  Future<void> markAllRead(Set<int> mangaIds, bool read) async {
+    markAllReadCalls++;
+    allRead = read;
+  }
+
+  @override
+  Future<void> setFavorite(Set<int> mangaIds, bool favorite, {Set<int>? categoryIds}) async {
+    setFavoriteCalls++;
+    this.favorite = favorite;
+    if (categoryIds != null) bookCategories = {...categoryIds};
+  }
+
+  @override
+  Future<({List<int> ids, bool limited})> unreadDownloads(Set<int> mangaIds) async =>
+      (ids: _unreadDownloadIds, limited: false);
+
+  @override
+  Future<void> enqueueDownloads(Iterable<int> chapterIds) async {
+    enqueueDownloadsCalls++;
+    lastEnqueued = chapterIds.toList();
+  }
+
+  @override
+  Future<void> savePreferences(MangaLibraryPreferences preferences) async {}
 
   @override
   Future<void> close() async {}
@@ -188,6 +243,8 @@ void main() {
     fileCalls.clear();
     campusOverlayDepth.value = 0;
     campusOverlayMountedDepth.value = 0;
+    campusPrivacyMaskDepth.value = 0;
+    campusGlassReady.value = false;
     CampusAdaptiveNavScope.resetReportedHeightForTest();
     messenger.setMockMethodCallHandler(_tabChannel, (call) async {
       tabCalls.add(call);
@@ -213,6 +270,8 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
     campusOverlayDepth.value = 0;
     campusOverlayMountedDepth.value = 0;
+    campusPrivacyMaskDepth.value = 0;
+    campusGlassReady.value = false;
     CampusAdaptiveNavScope.resetReportedHeightForTest();
     messenger.setMockMethodCallHandler(_tabChannel, null);
     messenger.setMockMethodCallHandler(_shareKitChannel, null);
@@ -867,5 +926,587 @@ void main() {
     expect(shareCalls.map((c) => c.method), ['clearKnockPayload']);
 
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('R1-C1 鸿蒙 API 26：推入普通整页停稳再返回，主壳 4 栏与漫画 5 栏全程零 hide、不重发 show、无淡入', (tester) async {
+    debugCampusOhosOverride = true;
+    debugCampusOhosApiVersion = 26;
+    final nav = GlobalKey<NavigatorState>();
+    const fourItems = [
+      NativeTabItem(title: '今天', icon: CampusIcons.today, selectedIcon: CampusIcons.todaySelected),
+      NativeTabItem(title: '服务', icon: CampusIcons.services, selectedIcon: CampusIcons.servicesSelected),
+      NativeTabItem(title: '消息', icon: CampusIcons.messages, selectedIcon: CampusIcons.messagesSelected),
+      NativeTabItem(title: '我的', icon: CampusIcons.account, selectedIcon: CampusIcons.accountSelected),
+    ];
+    const fiveItems = [
+      NativeTabItem(title: '书架', icon: CampusIcons.library),
+      NativeTabItem(title: '更新', icon: CampusIcons.reminder),
+      NativeTabItem(title: '历史', icon: CampusIcons.history),
+      NativeTabItem(title: '浏览', icon: CampusIcons.compass),
+      NativeTabItem(title: '更多', icon: CampusIcons.manage),
+    ];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: nav,
+        theme: campusTheme(),
+        home: Scaffold(
+          body: Align(
+            alignment: Alignment.bottomCenter,
+            child: SizedBox(
+              height: NativeTabBar.hdsHeight,
+              child: NativeTabBar(items: fourItems, selected: 0, onSelected: (_) {}, onHeight: (_) {}),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final width = tester.getSize(find.byType(MaterialApp)).width;
+
+    // 1) 主壳 4 栏推入普通整页 → 停稳 → 返回：全程 0 hide、0 重发 show
+    tabCalls.clear();
+    nav.currentState!.push<void>(CampusPageRoute<void>(builder: (_) => const Scaffold(body: Text('课表页'))));
+    await tester.pumpAndSettle();
+    expect(tabCalls.where((c) => c.method == 'hide'), isEmpty);
+    expect(tabCalls.where((c) => c.method == 'show'), isEmpty);
+    expect(lastGeometry(), {'shift': -width, 'cover': 0.0, 'visible': true, 'interactive': false});
+
+    nav.currentState!.pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    final popMid4 = lastGeometry();
+    expect(tabCalls.where((c) => c.method == 'hide'), isEmpty);
+    expect(tabCalls.where((c) => c.method == 'show'), isEmpty);
+    expect(popMid4.containsKey('opacity'), isFalse);
+    expect(popMid4['shift']! as double, inExclusiveRange(-width, 0));
+    expect(popMid4['cover']! as double, closeTo(width + (popMid4['shift']! as double), 1e-6));
+    await tester.pumpAndSettle();
+    expect(tabCalls.where((c) => c.method == 'hide'), isEmpty);
+    expect(tabCalls.where((c) => c.method == 'show'), isEmpty);
+    expect(lastGeometry(), {'shift': 0.0, 'cover': width, 'visible': true, 'interactive': true});
+
+    // 2) 推入 5 栏子壳后再推入详情页 → 停稳 → 返回：同样 0 hide、0 重发 show；且 5 栏切 active=false 时下层 4 栏不得抢占
+    var fiveActive = true;
+    late StateSetter setFiveState;
+    nav.currentState!.push<void>(
+      CampusPageRoute<void>(
+        builder: (_) => StatefulBuilder(
+          builder: (context, setState) {
+            setFiveState = setState;
+            return Scaffold(
+              body: Align(
+                alignment: Alignment.bottomCenter,
+                child: SizedBox(
+                  height: NativeTabBar.hdsHeight,
+                  child: NativeTabBar(
+                    active: fiveActive,
+                    items: fiveItems,
+                    selected: 0,
+                    onSelected: (_) {},
+                    onHeight: (_) {},
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect((lastShow()['items'] as List), hasLength(5));
+
+    tabCalls.clear();
+    nav.currentState!.push<void>(CampusPageRoute<void>(builder: (_) => const Scaffold(body: Text('漫画详情'))));
+    await tester.pumpAndSettle();
+    expect(tabCalls.where((c) => c.method == 'hide'), isEmpty);
+    expect(tabCalls.where((c) => c.method == 'show'), isEmpty);
+    expect(lastGeometry(), {'shift': -width, 'cover': 0.0, 'visible': true, 'interactive': false});
+
+    nav.currentState!.pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    final popMid5 = lastGeometry();
+    expect(tabCalls.where((c) => c.method == 'hide'), isEmpty);
+    expect(tabCalls.where((c) => c.method == 'show'), isEmpty);
+    expect(popMid5.containsKey('opacity'), isFalse);
+    expect(popMid5['cover']! as double, closeTo(width + (popMid5['shift']! as double), 1e-6));
+    await tester.pumpAndSettle();
+    expect(lastGeometry(), {'shift': 0.0, 'cover': width, 'visible': true, 'interactive': true});
+
+    // 5 栏进入多选/切回普通模式（active=false）：必须发 hide，下层被盖住的主壳 4 栏不得抢回
+    tabCalls.clear();
+    setFiveState(() => fiveActive = false);
+    await tester.pump();
+    expect(tabCalls.map((c) => c.method), ['hide']);
+    expect(tabCalls.where((c) => c.method == 'show'), isEmpty);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('R1-C1 iOS 26：推入普通整页停稳再返回，主壳 4 栏与漫画 5 栏全程零 hide、不重发 show、无淡入', (tester) async {
+    debugCampusIosVersion = 26;
+    final nav = GlobalKey<NavigatorState>();
+    const fourItems = [
+      NativeTabItem(title: '今天', icon: CampusIcons.today, selectedIcon: CampusIcons.todaySelected),
+      NativeTabItem(title: '服务', icon: CampusIcons.services, selectedIcon: CampusIcons.servicesSelected),
+      NativeTabItem(title: '消息', icon: CampusIcons.messages, selectedIcon: CampusIcons.messagesSelected),
+      NativeTabItem(title: '我的', icon: CampusIcons.account, selectedIcon: CampusIcons.accountSelected),
+    ];
+    const fiveItems = [
+      NativeTabItem(title: '书架', icon: CampusIcons.library),
+      NativeTabItem(title: '更新', icon: CampusIcons.reminder),
+      NativeTabItem(title: '历史', icon: CampusIcons.history),
+      NativeTabItem(title: '浏览', icon: CampusIcons.compass),
+      NativeTabItem(title: '更多', icon: CampusIcons.manage),
+    ];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: nav,
+        theme: campusTheme(),
+        home: Scaffold(
+          body: Align(
+            alignment: Alignment.bottomCenter,
+            child: SizedBox(
+              height: 83,
+              child: NativeTabBar(items: fourItems, selected: 0, onSelected: (_) {}, onHeight: (_) {}),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final width = tester.getSize(find.byType(MaterialApp)).width;
+
+    // 1) 主壳 4 栏推入普通整页 → 停稳 → 返回
+    tabCalls.clear();
+    nav.currentState!.push<void>(CampusPageRoute<void>(builder: (_) => const Scaffold(body: Text('课表页'))));
+    await tester.pumpAndSettle();
+    expect(tabCalls.where((c) => c.method == 'hide'), isEmpty);
+    expect(tabCalls.where((c) => c.method == 'show'), isEmpty);
+    expect(lastGeometry()['cover'], 0.0);
+    expect(lastGeometry()['shift']! as double, closeTo(-width / 3, 1e-6));
+    expect(lastGeometry()['visible'], isTrue);
+    expect(lastGeometry()['interactive'], isFalse);
+
+    nav.currentState!.pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+    final popMid4 = lastGeometry();
+    expect(tabCalls.where((c) => c.method == 'hide'), isEmpty);
+    expect(tabCalls.where((c) => c.method == 'show'), isEmpty);
+    expect(popMid4.containsKey('opacity'), isFalse);
+    expect(popMid4['shift']! as double, inExclusiveRange(-width / 3, 0));
+    expect(popMid4['cover']! as double, inExclusiveRange(0, width));
+    await tester.pumpAndSettle();
+    expect(tabCalls.where((c) => c.method == 'hide'), isEmpty);
+    expect(tabCalls.where((c) => c.method == 'show'), isEmpty);
+    expect(lastGeometry(), {'shift': 0.0, 'cover': width, 'visible': true, 'interactive': true});
+
+    // 2) 漫画 5 栏推入详情页 → 停稳 → 返回
+    nav.currentState!.push<void>(
+      CampusPageRoute<void>(
+        builder: (_) => Scaffold(
+          body: Align(
+            alignment: Alignment.bottomCenter,
+            child: SizedBox(
+              height: 83,
+              child: NativeTabBar(items: fiveItems, selected: 0, onSelected: (_) {}, onHeight: (_) {}),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect((lastShow()['items'] as List), hasLength(5));
+
+    tabCalls.clear();
+    nav.currentState!.push<void>(CampusPageRoute<void>(builder: (_) => const Scaffold(body: Text('漫画详情'))));
+    await tester.pumpAndSettle();
+    expect(tabCalls.where((c) => c.method == 'hide'), isEmpty);
+    expect(tabCalls.where((c) => c.method == 'show'), isEmpty);
+    expect(lastGeometry()['cover'], 0.0);
+    expect(lastGeometry()['interactive'], isFalse);
+
+    nav.currentState!.pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+    final popMid5 = lastGeometry();
+    expect(tabCalls.where((c) => c.method == 'hide'), isEmpty);
+    expect(tabCalls.where((c) => c.method == 'show'), isEmpty);
+    expect(popMid5.containsKey('opacity'), isFalse);
+    expect(popMid5['cover']! as double, inExclusiveRange(0, width));
+    await tester.pumpAndSettle();
+    expect(lastGeometry(), {'shift': 0.0, 'cover': width, 'visible': true, 'interactive': true});
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('R1-X1 鸿蒙 API 26 默认玻璃模式下真实 MangaPage 批量操作完整提交、取消保留选区且受代次/锁屏保护', (tester) async {
+    debugCampusOhosOverride = true;
+    debugCampusOhosApiVersion = 26;
+    debugCampusOsOverride = CampusOs.ohos;
+    // 打开玻璃就绪，真实触发 GlassPanel 在弹层/弹窗打开 240ms 后的容器切换。
+    campusGlassReady.value = true;
+    final fixture = ToolboxFixture();
+    await tester.runAsync(fixture.initialize);
+    final workspace = _MangaWorkspace(
+      categories: const [
+        MangaCategory(id: 0, name: '默认', order: 0),
+        MangaCategory(id: 10, name: '追更', order: 1),
+      ],
+      unreadDownloadIds: const [101, 102],
+    );
+    final service = MangaService(
+      workspace: workspace,
+      publisher: _Publisher(),
+      filePicker: const DeviceMangaFilePicker(),
+    );
+    final runtime = ToolboxRuntime.testing(
+      catalog: toolboxCatalog,
+      store: fixture.store,
+      downloads: fixture.manager,
+      services: {MangaService.serviceId: service},
+      displayOrientation: _Display(),
+    );
+    try {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: MangaPage(runtime: runtime),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(NativeTabBar), findsOneWidget);
+
+      // 1) 批量分类：长按 → 分类 → 等待 >300ms 过玻璃切换 → 勾选「追更」→ 保存（写库一次，退出多选并恢复原生底栏）
+      await tester.longPress(find.text('合成星图'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('分类'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.text('追更'));
+      await tester.pump();
+      tabCalls.clear();
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(workspace.assignCategoriesCalls, 1);
+      expect(workspace.bookCategories, {10});
+      expect(find.byType(MangaBatchBar), findsNothing);
+      expect(tabCalls.any((c) => c.method == 'show'), isTrue);
+
+      // 2) 批量已读：先取消保留选区，再重试确认成功写入
+      await tester.longPress(find.text('合成星图'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('已读'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(workspace.markAllReadCalls, 0);
+      expect(find.byType(MangaBatchBar), findsOneWidget);
+
+      await tester.tap(find.text('已读'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.text('标记已读'));
+      await tester.pumpAndSettle();
+      expect(workspace.markAllReadCalls, 1);
+      expect(workspace.allRead, isTrue);
+      expect(find.byType(MangaBatchBar), findsNothing);
+
+      // 3) 批量未读
+      await tester.longPress(find.text('合成星图'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('未读'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.text('标记未读'));
+      await tester.pumpAndSettle();
+      expect(workspace.markAllReadCalls, 2);
+      expect(workspace.allRead, isFalse);
+
+      // 4) 批量下载未读
+      await tester.longPress(find.text('合成星图'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('下载未读'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.text('下载').last);
+      await tester.pumpAndSettle();
+      expect(workspace.enqueueDownloadsCalls, 1);
+      expect(workspace.lastEnqueued, [101, 102]);
+
+      // 5) 批量移出书架 → 切到「未收藏」再批量加入书架
+      await tester.longPress(find.text('合成星图'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('移出'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.text('移出书架'));
+      await tester.pumpAndSettle();
+      expect(workspace.favorite, isFalse);
+      expect(workspace.setFavoriteCalls, 1);
+
+      await tester.tap(find.byTooltip('筛选与排序'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('未收藏'));
+      await tester.pumpAndSettle();
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+      expect(find.text('合成星图'), findsOneWidget);
+
+      await tester.longPress(find.text('合成星图'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('加入'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.text('加入书架'));
+      await tester.pumpAndSettle();
+      expect(workspace.favorite, isTrue);
+      expect(workspace.setFavoriteCalls, 2);
+
+      // 6) 切回「书架」并验证恢复代次变更后旧弹窗确认不得提交
+      await tester.tap(find.byTooltip('筛选与排序'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('书架').last);
+      await tester.pumpAndSettle();
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      await tester.longPress(find.text('合成星图'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('已读'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 350));
+      service.refresh(restored: true);
+      await tester.tap(find.text('标记已读'));
+      await tester.pumpAndSettle();
+      expect(workspace.markAllReadCalls, 2, reason: '恢复代次变更后旧弹窗不得继续写库');
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      service.dispose();
+      await tester.runAsync(fixture.close);
+    }
+  });
+
+  testWidgets('R1-X1 iOS 26 原生底栏模式下真实 MangaPage 批量分类等待弹层展开后仅写库一次并恢复原生底栏', (tester) async {
+    debugCampusIosVersion = 26;
+    campusGlassReady.value = true;
+    final fixture = ToolboxFixture();
+    await tester.runAsync(fixture.initialize);
+    final workspace = _MangaWorkspace(
+      categories: const [
+        MangaCategory(id: 0, name: '默认', order: 0),
+        MangaCategory(id: 20, name: '科幻', order: 1),
+      ],
+    );
+    final service = MangaService(
+      workspace: workspace,
+      publisher: _Publisher(),
+      filePicker: const DeviceMangaFilePicker(),
+    );
+    final runtime = ToolboxRuntime.testing(
+      catalog: toolboxCatalog,
+      store: fixture.store,
+      downloads: fixture.manager,
+      services: {MangaService.serviceId: service},
+      displayOrientation: _Display(),
+    );
+    try {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: MangaPage(runtime: runtime),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(NativeTabBar), findsOneWidget);
+
+      await tester.longPress(find.text('合成星图'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('分类'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.text('科幻'));
+      await tester.pump();
+      tabCalls.clear();
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(workspace.assignCategoriesCalls, 1);
+      expect(workspace.bookCategories, {20});
+      expect(find.byType(MangaBatchBar), findsNothing);
+      expect(tabCalls.any((c) => c.method == 'show'), isTrue);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      service.dispose();
+      await tester.runAsync(fixture.close);
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('R1-X3 / R1-X6 / R1-X7 / R1-X8 与安卓清除回退：多路由追踪、罗盘退场深度、失活读屏与防窥同步', (tester) async {
+    debugCampusOhosOverride = true;
+    debugCampusOhosApiVersion = 26;
+    final nav = GlobalKey<NavigatorState>();
+    final compass = TodayCompassController();
+    addTearDown(compass.dispose);
+    var selectedTab = 0;
+    final selectedEvents = <int>[];
+    var barActive = true;
+    late StateSetter setHostState;
+    late BuildContext hostContext;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: nav,
+        theme: campusTheme(),
+        home: StatefulBuilder(
+          builder: (context, setState) {
+            setHostState = setState;
+            hostContext = context;
+            return CampusPrivacyGuard(
+              child: Scaffold(
+                body: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: SizedBox(
+                    height: NativeTabBar.hdsHeight,
+                    child: NativeTabBar(
+                      active: barActive,
+                      items: const [
+                        NativeTabItem(title: '今天', icon: CampusIcons.today, selectedIcon: CampusIcons.todaySelected),
+                        NativeTabItem(title: '服务', icon: CampusIcons.services, selectedIcon: CampusIcons.servicesSelected),
+                        NativeTabItem(title: '消息', icon: CampusIcons.messages, selectedIcon: CampusIcons.messagesSelected),
+                        NativeTabItem(title: '我的', icon: CampusIcons.account, selectedIcon: CampusIcons.accountSelected),
+                      ],
+                      selected: selectedTab,
+                      onSelected: (index) {
+                        selectedTab = index;
+                        selectedEvents.add(index);
+                      },
+                      onHeight: (_) {},
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final width = tester.getSize(find.byType(MaterialApp)).width;
+
+    // R1-X7: 越界索引（如 5 栏残余的 4 或 -1）被忽略；有效索引正常触发
+    await sendNativeTab('select', 4);
+    await sendNativeTab('select', -1);
+    expect(selectedEvents, isEmpty);
+    await sendNativeTab('select', 2);
+    expect(selectedEvents, [2]);
+
+    // R1-X7: 失活时读屏排除栏目语义且不接受 select 回调
+    final semantics = tester.ensureSemantics();
+    setHostState(() => barActive = false);
+    await tester.pump();
+    expect(find.semantics.byLabel('今天'), findsNothing);
+    await sendNativeTab('select', 1);
+    expect(selectedEvents, [2]);
+    setHostState(() => barActive = true);
+    await tester.pump();
+    expect(find.semantics.byLabel('今天'), findsOneWidget);
+    semantics.dispose();
+
+    // R1-X8: 防窥事件 hide → 隐藏原生底栏；继续查看(pass) → 恢复
+    await messenger.handlePlatformMessage(
+      _antiPeepEventsChannel.name,
+      _codec.encodeSuccessEnvelope('hide'),
+      (_) {},
+    );
+    await tester.pump();
+    expect(campusPrivacyMaskDepth.value, 1);
+    expect(lastGeometry()['visible'], isFalse);
+    expect(lastGeometry()['interactive'], isFalse);
+    await sendNativeTab('select', 3);
+    expect(selectedEvents, [2]);
+    await tester.tap(find.text('继续查看'));
+    await tester.pump();
+    expect(campusPrivacyMaskDepth.value, 0);
+    expect(lastGeometry()['visible'], isTrue);
+
+    // R1-X6: TodayCompass 打开时 depth=1 & mountedDepth=1；关闭动画中 depth=0 但 mountedDepth=1 保持隐藏；退场完恢复
+    compass.openInteractive(
+      context: hostContext,
+      anchorRect: const Rect.fromLTWH(20, 40, 120, 44),
+      currentWeek: 5,
+      todayWeek: 5,
+      weekCount: 20,
+      termStartDate: '2026-09-01',
+      currentMode: TodayViewMode.week,
+      onCommitWeek: (_) {},
+      onCommitMode: (_) {},
+    );
+    await tester.pumpAndSettle();
+    expect(campusOverlayDepth.value, 1);
+    expect(campusOverlayMountedDepth.value, 1);
+    expect(lastGeometry()['visible'], isFalse);
+
+    compass.dismiss();
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(campusOverlayDepth.value, 0);
+    expect(campusOverlayMountedDepth.value, 1);
+    expect(lastGeometry()['visible'], isFalse, reason: '罗盘 160ms 退场期间原生底栏不得提前恢复');
+    await tester.pumpAndSettle();
+    expect(campusOverlayMountedDepth.value, 0);
+    expect(lastGeometry()['visible'], isTrue);
+
+    // R1-X3: 鸿蒙快速退栈 180ms 后立即推入新页，再过 64ms，底栏裁剪边与多路由最大进度严格对齐
+    nav.currentState!.push<void>(CampusPageRoute<void>(builder: (_) => const Scaffold(body: Text('页 A'))));
+    await tester.pumpAndSettle();
+    nav.currentState!.pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+    nav.currentState!.push<void>(CampusPageRoute<void>(builder: (_) => const Scaffold(body: Text('页 B'))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 64));
+    final multiGeo = lastGeometry();
+    final multiLeave = campusRouteMultiLeaveProgress(ModalRoute.of(hostContext)!, following: false);
+    expect(multiLeave, isNotNull);
+    expect(multiGeo['cover']! as double, closeTo(width * (1 - multiLeave!), 1e-3));
+    expect(multiGeo['shift']! as double, closeTo(-width * multiLeave, 1e-3));
+    await tester.pumpAndSettle();
+    nav.currentState!.pop();
+    await tester.pumpAndSettle();
+
+    // P2-1: 安卓/自绘回退分支 active=false（如清除漫画数据）不隐藏 CampusFloatingBar，仅键盘弹出时隐藏
+    debugCampusOhosOverride = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        key: UniqueKey(),
+        theme: campusTheme(),
+        home: Scaffold(
+          body: Stack(
+            children: [
+              CampusAdaptiveNavigationBar(
+                items: const [
+                  CampusNavItem(label: '书架', icon: CampusIcons.library),
+                  CampusNavItem(label: '更多', icon: CampusIcons.manage),
+                ],
+                selected: 0,
+                onSelected: (_) {},
+                keyboard: false,
+                active: false,
+                nativeHeight: null,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final offstage = tester.widget<Offstage>(find.descendant(of: find.byType(CampusFloatingBar), matching: find.byType(Offstage)));
+    expect(offstage.offstage, isFalse);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(campusPrivacyMaskDepth.value, 0);
   });
 }

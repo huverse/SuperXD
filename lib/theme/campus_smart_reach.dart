@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/native_glass.dart';
 
 // 鸿蒙智感握姿（@kit.MultimodalAwarenessKit）：左右手握持状态与官方弹簧曲线（出场 200/17、屏外切边 170/17）。
@@ -209,6 +210,20 @@ class _CampusPrivacyGuardState extends State<CampusPrivacyGuard> {
   StreamSubscription<Object?>? _sub;
   bool _peeping = false;
   bool _pushed = false;
+  bool _maskCounted = false;
+
+  void _setPeeping(bool next, {bool notify = true}) {
+    if (next == _peeping) return;
+    _peeping = next;
+    if (next && !_maskCounted) {
+      _maskCounted = true;
+      shiftCampusPrivacyMaskDepth(1);
+    } else if (!next && _maskCounted) {
+      _maskCounted = false;
+      shiftCampusPrivacyMaskDepth(-1);
+    }
+    if (notify && mounted) setState(() {});
+  }
 
   @override
   void initState() {
@@ -229,7 +244,7 @@ class _CampusPrivacyGuardState extends State<CampusPrivacyGuard> {
 
   @override
   void dispose() {
-    _deactivate();
+    _deactivate(notify: false);
     super.dispose();
   }
 
@@ -240,20 +255,19 @@ class _CampusPrivacyGuardState extends State<CampusPrivacyGuard> {
     _sub = CampusPrivacyGuard._events.receiveBroadcastStream().listen(
       (event) {
         if (!mounted) return;
-        final hide = event == 'hide';
-        if (hide != _peeping) setState(() => _peeping = hide);
+        _setPeeping(event == 'hide');
       },
       onError: (_) {},
     );
   }
 
-  void _deactivate() {
+  void _deactivate({bool notify = true}) {
     if (!_pushed) return;
     _pushed = false;
     unawaited(_sub?.cancel());
     _sub = null;
     unawaited(CampusPrivacyGuard._method.invokeMethod<bool>('popPrivacy').catchError((Object _) => false));
-    _peeping = false;
+    _setPeeping(false, notify: notify);
   }
 
   Future<void> _dismissMask() async {
@@ -261,7 +275,7 @@ class _CampusPrivacyGuardState extends State<CampusPrivacyGuard> {
       await CampusPrivacyGuard._method.invokeMethod<bool>('passAntiPeep');
     } catch (_) {
     }
-    if (mounted) setState(() => _peeping = false);
+    if (mounted) _setPeeping(false);
   }
 
   @override

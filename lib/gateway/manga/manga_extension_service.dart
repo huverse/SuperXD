@@ -7,6 +7,7 @@ bool _isJs(String id) => RegExp(r'^js_[0-9]+$').hasMatch(id);
 final _linkPrefix = RegExp(r'^https?://', caseSensitive: false);
 const _retiredBuiltinId = 'superxd.builtin.json_catalog';
 const _reservedBuiltinPrefix = 'superxd.builtin.';
+const _retirePendingMarker = '.retire_builtin_pending';
 final _retiredBuiltinInstanceId =
     'js_${MihonSourceId.computeDefaultId('superxd.js.$_retiredBuiltinId.feed', 'all', 1).decimal}';
 
@@ -329,7 +330,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     // 先撤销已运行的源，再公布新目录。曾经撤销的槽位即使后续目录不再列出也不会恢复。
     var rows = await _gate(_db.pluginSources);
     if (await _retireLegacyBuiltin(rows)) rows = await _gate(_db.pluginSources);
-    for (final id in rows.where((s) => s.repoId == repo.id).map((s) => s.pluginId).toSet()) {
+    for (final id in rows.where((s) => s.repoId == repo.id && s.pluginId != _retiredBuiltinId).map((s) => s.pluginId).toSet()) {
       final old = await _inspect(id, rows);
       if (old == null) continue;
       bool withdrawn(MangaPluginPackage? p) => p != null && catalog.withdrawn(id, p.manifest.version);
@@ -389,46 +390,166 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   }
 
   /// 升级清理已退役的内置参考源遗留记录，不隔离、不动书架书目与已离线章节。
+  /// 外围安全库或包文件清理失败时写入待办标记并隔离记录，绝不阻断其余扩展与离线阅读，下次开库自动续清。
   Future<bool> _retireLegacyBuiltin([List<MangaSavedPluginSource>? rows]) async {
-    final (ids, orphanState) = await _gate(() async {
-      final current = rows ?? await _db.pluginSources();
-      final ids = {
-        for (final row in current)
-          if (row.pluginId == _retiredBuiltinId) row.instanceId,
-      };
-      if (ids.isNotEmpty) return (ids, false);
-      final pref = await _db.raw.query(
-        'manga_plugin_pref',
-        columns: ['instance_id'],
-        where: 'instance_id=?',
-        whereArgs: [_retiredBuiltinInstanceId],
-        limit: 1,
-      );
-      final state = pref.isNotEmpty
-          ? const <Map<String, Object?>>[]
-          : await _db.raw.query(
-              'manga_source_state',
-              columns: ['instance_id'],
-              where: 'instance_id=?',
-              whereArgs: [_retiredBuiltinInstanceId],
-              limit: 1,
-            );
-      return (ids, pref.isNotEmpty || state.isNotEmpty);
-    });
-    if (ids.isEmpty && !orphanState) return false;
-    final cleanupIds = ids.isEmpty ? {_retiredBuiltinInstanceId} : ids;
-    await _invalidate(cleanupIds, () async {
+    Set<String> sourceIds = const {};
+    var orphanState = false;
+    var pendingDownload = false;
+    try {
+      final result = await _gate(() async {
+        final current = rows ?? await _db.pluginSources();
+        final ids = {
+          for (final row in current)
+            if (row.pluginId == _retiredBuiltinId) row.instanceId,
+        };
+        final checkIds = ids.isEmpty ? [_retiredBuiltinInstanceId] : ids.toList();
+        final slots = List.filled(checkIds.length, '?').join(',');
+        final pref = ids.isNotEmpty
+            ? const <Map<String, Object?>>[]
+            : await _db.raw.query(
+                'manga_plugin_pref',
+                columns: ['instance_id'],
+                where: 'instance_id=?',
+                whereArgs: [_retiredBuiltinInstanceId],
+                limit: 1,
+              );
+        final state = ids.isNotEmpty || pref.isNotEmpty
+            ? const <Map<String, Object?>>[]
+            : await _db.raw.query(
+                'manga_source_state',
+                columns: ['instance_id'],
+                where: 'instance_id=?',
+                whereArgs: [_retiredBuiltinInstanceId],
+                limit: 1,
+              );
+        final tasks = await _db.raw.query(
+          'download_task',
+          columns: ['chapter_id'],
+          where: 'instance_id IN ($slots) AND status NOT IN (?, ?)',
+          whereArgs: [
+            ...checkIds,
+            MangaDownloadStatus.published.name,
+            MangaDownloadStatus.cancelled.name,
+          ],
+          limit: 1,
+        );
+        return (ids, pref.isNotEmpty || state.isNotEmpty, tasks.isNotEmpty);
+      });
+      sourceIds = result.$1;
+      orphanState = result.$2;
+      pendingDownload = result.$3;
+    } catch (error, stack) {
+      campusLog('[Manga] action=retire_builtin step=inspect errorType=${error.runtimeType}\n$stack');
+      return false;
+    }
+
+    String? markerText;
+    var hasMarker = false;
+    var hasPackageFiles = false;
+    try {
+      markerText = await _packages.readMarker(_retirePendingMarker);
+      hasMarker = markerText != null;
+    } catch (error, stack) {
+      campusLog('[Manga] action=retire_builtin step=read_marker errorType=${error.runtimeType}\n$stack');
+    }
+    try {
+      hasPackageFiles = await _packages.hasAnyPackageFile(_retiredBuiltinId);
+    } catch (error, stack) {
+      campusLog('[Manga] action=retire_builtin step=check_files errorType=${error.runtimeType}\n$stack');
+    }
+
+    if (sourceIds.isEmpty && !orphanState && !pendingDownload && !hasMarker && !hasPackageFiles) {
+      return false;
+    }
+
+    final cleanupIds = <String>{...sourceIds, _retiredBuiltinInstanceId};
+    if (markerText != null && markerText.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(markerText);
+        if (decoded is List) {
+          for (final item in decoded) {
+            if (item is String && validMangaInstanceId(item)) cleanupIds.add(item);
+          }
+        }
+      } catch (_) {}
+    }
+
+    var allSucceeded = true;
+    try {
+      await _packages.writeMarker(_retirePendingMarker, jsonEncode(cleanupIds.toList()..sort()));
+    } catch (error, stack) {
+      allSucceeded = false;
+      campusLog('[Manga] action=retire_builtin step=write_marker errorType=${error.runtimeType}\n$stack');
+    }
+
+    _revoking.addAll(cleanupIds);
+    try {
       for (final id in cleanupIds) {
-        await _preferences.remove(id);
+        try {
+          await _bindings.remove(id)?.close();
+        } catch (error, stack) {
+          allSucceeded = false;
+          campusLog('[Manga] action=retire_builtin step=binding errorType=${error.runtimeType}\n$stack');
+        }
+        try {
+          await _queue.cancelServerPersisted(id);
+        } catch (error, stack) {
+          allSucceeded = false;
+          campusLog('[Manga] action=retire_builtin step=downloads errorType=${error.runtimeType}\n$stack');
+        }
       }
-      if (ids.isNotEmpty) {
-        await _db.removePluginSources(_retiredBuiltinId);
-      } else {
-        await _db.raw.delete('manga_plugin_pref', where: 'instance_id=?', whereArgs: [_retiredBuiltinInstanceId]);
-        await _db.raw.delete('manga_source_state', where: 'instance_id=?', whereArgs: [_retiredBuiltinInstanceId]);
+
+      if (sourceIds.isNotEmpty || orphanState) {
+        try {
+          await _gate(() async {
+            if (sourceIds.isNotEmpty) {
+              await _db.removePluginSources(_retiredBuiltinId);
+            }
+            for (final id in cleanupIds) {
+              await _db.raw.delete('manga_plugin_pref', where: 'instance_id=?', whereArgs: [id]);
+              await _db.raw.delete('manga_source_state', where: 'instance_id=?', whereArgs: [id]);
+            }
+          }, write: true);
+        } catch (error, stack) {
+          allSucceeded = false;
+          campusLog('[Manga] action=retire_builtin step=db errorType=${error.runtimeType}\n$stack');
+        }
       }
-      await _packages.remove(_retiredBuiltinId);
-    });
+
+      for (final id in cleanupIds) {
+        try {
+          await _preferences.remove(id);
+        } catch (error, stack) {
+          allSucceeded = false;
+          campusLog('[Manga] action=retire_builtin step=vault errorType=${error.runtimeType}\n$stack');
+          // 偏好删除失败时仍尽力清理会话键，不因前一项抛错跳过。
+          try {
+            await _preferences.clearSession(id);
+          } catch (sessionError, sessionStack) {
+            campusLog(
+              '[Manga] action=retire_builtin step=vault_session errorType=${sessionError.runtimeType}\n$sessionStack',
+            );
+          }
+        }
+      }
+
+      try {
+        await _packages.remove(_retiredBuiltinId);
+      } catch (error, stack) {
+        allSucceeded = false;
+        campusLog('[Manga] action=retire_builtin step=packages errorType=${error.runtimeType}\n$stack');
+      }
+
+      if (allSucceeded) {
+        try {
+          await _packages.removeMarker(_retirePendingMarker);
+        } catch (error, stack) {
+          campusLog('[Manga] action=retire_builtin step=clear_marker errorType=${error.runtimeType}\n$stack');
+        }
+      }
+    } finally {
+      _revoking.removeAll(cleanupIds);
+    }
     return true;
   }
 
@@ -479,7 +600,10 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     final activeRepos = rows.any((row) => row.pendingSha256 != null)
         ? {for (final repo in await _gate(_db.pluginRepos)) repo.id}
         : const <String>{};
-    final ids = {for (final row in rows) row.pluginId};
+    final ids = {
+      for (final row in rows)
+        if (row.pluginId != _retiredBuiltinId) row.pluginId,
+    };
     final result = <MangaInstalledPluginSummary>[];
     for (final id in ids) {
       final state = await _inspect(id, rows);
