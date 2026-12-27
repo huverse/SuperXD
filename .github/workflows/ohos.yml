@@ -2,7 +2,9 @@ name: HarmonyOS
 
 on:
   workflow_dispatch:
+  # [人工决策-2026-12-27 20:48:42] 推送只在 main 触发（用户选定）：原先不限分支，功能分支上同一个提交会按推送和 PR 各跑一遍。
   push:
+    branches: [main]
     paths:
       - 'lib/**'
       - 'pubspec.yaml'
