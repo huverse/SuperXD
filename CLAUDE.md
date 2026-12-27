@@ -25,7 +25,7 @@
 - flutter run 默认 production 开发包，和 Spring 发行版并装且数据独立。按需用 --dart-define 注入 SUPERXD_RELAY、SUPERXD_AMAP_WEB_KEY、SUPERXD_AMAP_WEB_SECRET、SUPERXD_SVPARSE_KEY、SUPERXD_PANACHE_URL 和 SUPERXD_PANACHE_TOKEN。发版走 release 环境机密，不写进源码，构建与签名见 CONTRIBUTING.md。
 - 服务端在 server 运行 docker compose -f docker-compose.test.yml up -d --wait，再运行 npm test 和 npm run typecheck，覆盖境外转发。部署见 server/edge/deploy.sh。改 server/sql 跑 scripts/schema_drift_check.sh，线上升级只用 scripts/migrate_db.sh 和表结构台账。
 - 每轮一条 PR，按主题分提交。只有维护者明确要求发版才在最后一次提交升版本。合并前核对发版及其他自动生效路径的副作用。带新版本号合并到 main 会由 .github/workflows/release.yml 自动构建并发布安卓各架构和 iOS 未签名包，配置 OHOS_CLT_SHA256 时另发鸿蒙未签名 HAP。
-- 本机跑全项目分析、所涉模块和两项全局测试，全量由 CI 运行。明确获准跳过 CI 合并前本机跑全量。必需检查、条件触发及合并流程见 CONTRIBUTING.md。
+- 开发中跑全项目分析、所涉模块和两项全局测试。推送前在集成分支本机跑一次全量 flutter test -j 8，纯文档改动除外（[人工决策-2026-12-27 20:48:42]）。必需检查、条件触发及合并流程见 CONTRIBUTING.md。
 - .github/dependabot.yml 管依赖更新，QuickJS-NG 文档目录的例外见其中的人工决策。JitPack、华为和荣耀依赖升级后重生成校验文件，范围见 android/build.gradle.kts。iOS 锁文件、来源证明和供应链检查见 CONTRIBUTING.md。
 
 # 分层与依赖方向
@@ -45,7 +45,7 @@
 
 # 组合根与路由门禁
 
-- app_shell.dart 经 ToolboxRuntime 注入独立的电影院模式偏好与 openAnimeGatewayWorkspace。动漫快捷入口、侧栏和搜索共用 animeFlag，默认开放，远程关闭时直达回普通影院。鸿蒙静态长按菜单不打包灰度入口。见 lib/toolbox/cinema/CLAUDE.md。
+- app_shell.dart 经 ToolboxRuntime 注入独立的电影院模式偏好与 openAnimeGatewayWorkspace。动漫快捷入口、侧栏和搜索共用 animeFlag，默认隐藏，经远程灰度或点名开启，未开启时直达回普通影院。鸿蒙静态长按菜单不打包灰度入口。见 lib/toolbox/cinema/CLAUDE.md。
 - app_shell.dart 向动漫工作区注入联网策略、DeviceAnimeMediaResolver 与 DeviceAnimeSignedVerifier。三端隔离观察桥见 lib/device/CLAUDE.md。协议、扩展、独立下载与同步见 lib/gateway/CLAUDE.md。组合根回归见 anime_integration_wiring_test.dart。
 - app_anime_binding.dart 用 bindAnimeGatewayUi 把当前工作区接到五栏界面。工具层只持有端口，见 lib/toolbox/cinema/CLAUDE.md。
 - app_anime_player.dart 绑定搜源、取流、独立下载、弹幕与一起看。openAnimePlayer 复用当前句柄，保存本机完播进度后异步回写 Bangumi。
@@ -64,8 +64,8 @@
 - app_shell.dart 向百宝箱注入 openMangaGatewayWorkspace，传入设备联网策略、外部授权浏览器、续读卡发布、排程回调和 DeviceMangaSignedVerifier。与 app_background_sync.dart 共用 DeviceMangaExternalStorage 目录端口，授权与缓存见 lib/device/CLAUDE.md。三端文件选择器、漫画深链与隔离验证窗口经 ToolboxRuntime 注入，见 lib/device/CLAUDE.md。漫画脚本按计算步骤借用 QuickJS，教务优先，等待网络前归还。漫画只经独立队列下载章节，不接入 ToolboxDownloadManager。
 - app_session.dart 把 AccountAccess 变化交给路由，expire 只作用于发起代次。app_shell.dart 按 session.generation 重建 SuperXdApp 下的账号应用，切换时丢弃旧路由和页面状态。
 - router.dart 恢复前停在 /boot。未登录只放行 /login、/legal、/toolbox、/playground 和已注册的公开入口，应用账号可独立登录。锁定游戏和隐藏工具退回各自首页，见 unlock_rules.ts。登录后 /login 回 /today。底栏四分支包 LegacyImportGate，侧栏、搜索与最近入口同门禁，见 side_drawer.dart。
-- app_diagnostics.dart：鸿蒙开发者模式额外记录系统卡顿计数，独立于异常退出。鸿蒙 Profile 构建记录无页面内容的转场起止标记，供 device_walk.py 对齐上屏时间。开发者模式的接线（[人工决策] 在文件头）：运行环境 appEnvironment（开发者模式第一次开着时才读）、按设置切换 campusDiagnostics 与卡顿内存统计（每 10 秒汇总、有慢帧才记）、前后台与页面切换记录（watchDeveloperMode 返回清理句柄供启动失败回滚撤回监听与生命周期观察者；watchRoutes 只记 go_router 的路径；命令式推入的页面由 theme 的 CampusPageRoute 按页面类名记推入与返回），切到后台时把日志写盘；recordExitReasons 每次启动记系统给的上次退出原因（异常的平时也进错误记录，异常的时刻另交给健康回报）；TextSizeWatch 在开发者模式下记字号状态（屏宽、像素密度、系统与应用字号、粗体、字体、推荐上限与会改排处），开着记一条、变了停 1 秒再记，当前这组进诊断摘要（[人工决策] 在类上，为优化字号推荐）。悬浮开发者工具由 app_shell.dart 的账号应用外壳套上（page/developer_page.dart 的 DeveloperOverlay）。开发者模式只多记日志、多给调试工具，不改任何业务行为。
-- app_shortcuts.dart：鸿蒙桌面卡与小艺经 nav.* 白名单直达课表、成绩、视频解析、漫画续读和学习通签到，纯跳转不返回业务数据。app_shell.dart 在协议同意后提示拖入内容。常用功能快捷入口的接线（人工决策在 toolbox/express/express_page.dart 的 _openIdentity）：把百宝箱注册表里登记的入口（ToolboxShortcut）画成自适应图标，经 device/app_shortcuts.dart 交给系统（长按应用图标的菜单、添加到桌面）；点了入口要去的页面记在 pending，账号应用等会话恢复好、回首页（今天或登录页）并推入（不在首页时两步在同一帧里做，只走一次转场，11-23），返回就回到首页。入口 id 是「工具 id.入口 id」、页面是 /toolbox/工具 id/入口 id，已发布的 id 不要改（桌面上的快捷方式按它找回页面）。测试在 app_shortcuts_test.dart（发布、后台点入口、添加到桌面、回首页与推入一帧做完）与 account_lifecycle_test.dart（冷启动直达与门禁）；原生 AppShortcuts.kt 只有设备实测。
+- app_diagnostics.dart：开发者模式与上次退出原因的接线，鸿蒙另记系统卡顿计数和 Profile 转场起止标记，供 device_walk.py 对齐上屏。只多记日志、多给调试工具，不改业务行为。记录范围见文件头与 TextSizeWatch 上的人工决策，悬浮工具由 app_shell.dart 套上。
+- app_shortcuts.dart：长按图标菜单、桌面快捷方式，以及鸿蒙桌面卡与小艺 nav.* 白名单的入口接线，纯跳转不返回业务数据。入口 id 是「工具 id.入口 id」，已发布的不要改，桌面快捷方式按它找回页面。app_shell.dart 在协议同意后提示拖入内容。人工决策在 toolbox/express/express_page.dart 的 _openIdentity，测试见 app_shortcuts_test.dart 与 account_lifecycle_test.dart，原生 AppShortcuts.kt 只有设备实测。
 - app_background_sync.dart 合并教务、漫画和动漫的系统周期需求。经 main.dart 注入 BackgroundTaskScheduler，关闭教务只撤教务需求。前台登记后先完成 HeadlessClaim 交接再开库，鸿蒙同时等原生锁并在后台先问 ready。未确认释放时不运行漫画或动漫维护。
 - app_services.dart 的 MangaMaintenanceBinding 让前台维护借用百宝箱工作区。启动和唤醒先读 maintenance_schedule.json，关闭时不开漫画库。仅本机仍按偏好执行维护，见 manga_background_sync_test.dart。
 - 教务先跑，未登录或本机会话恢复失败不影响后续消费者。系统停止、前台索回或超预算时中断请求并收回本轮资源，系统任务仍报成功。自动重登与重放见 domain/auto_sync.dart，交接、预算与竞争测试见 app_background_sync_test.dart。
@@ -127,9 +127,9 @@
 # 研发与审查
 
 - 按完整用户场景纵向拆分任务，明确基线、文件归属、共享契约与验收证据；并行修改使用独立工作树，共享文件与集成接线由唯一负责人收敛，避免横切空壳与越界写入。
-- 按整条 PR 的最终新增与删除行数、源码文件数和风险决定审查范围；视觉与高风险条件可同时命中，全部适用审查通过后才允许合入。
+- [人工决策-2026-12-27 20:38:55] 按风险决定审查范围，行数只决定是否先按切片审；视觉与高风险条件可同时命中，全部适用审查通过后才允许合入。集成完即开 PR，CI 与初审并行。
 - 高风险改动由独立审查者先核需求与不变量再查实现；审查未完成、必要证据缺失或存在未闭环 P0/P1 时不得放行。
-- 自动审查最多一轮初审加一轮增量复审；复审继承既有问题与验收标准，只查修复、补丁回归与本轮显性漏检，触及上限、连修熔断或争议时交维护者仲裁。
+- 自动审查最多一轮初审加一轮增量复审；复审继承既有问题与验收标准，只查修复、补丁回归与本轮显性漏检。复审后仍有可复现的阻断时，可定向修复一次并由提出者复核（[人工决策-2026-12-27 20:48:42]）。复核未过、连修熔断、存在争议或涉及取舍时交维护者仲裁。
 - 界面、原生、外网与服务端按实际影响补充验收，已合并版本发现新缺陷开启新一轮修复；细节见 CONTRIBUTING.md。
 
 # 改动前检查清单
@@ -146,7 +146,7 @@
 - 每次跑 project_structure_test.dart 和 code_conventions_test.dart。前者检查分层、索引、日志与请求，后者检查路由、文案、无障碍和组件用法。改发版工具或版本节跑 release_changelog_test.dart。release_cleanup_test.dart 用 bash、rsync 验证发布清理。
 - golden_test.dart 在 Linux 按 goldenTolerance 比较深浅色。先审阅 test/failures 或 CI 的 golden-failures 差异图，确认有意变化后由集成负责人执行 flutter test --update-goldens test/golden_test.dart 并重跑；基准图不能替代实际交互和转场验收。
 - 测试入口 flutter_test_config.dart。合成网关、页面、百宝箱和排版支撑见 fixture_campus_gateway.dart、page_fixture_support.dart、toolbox_test_support.dart、form_layout_support.dart、text_fit_support.dart。更新、签名、中转和学习通替身见 app_update_fakes.dart、content_signing_support.dart、fake_relay.dart、chaoxing_fake_server.dart、chaoxing_fake_hub.dart。
-- CI 按文件分片，tool/coverage_check.dart 查合并覆盖率。服务端 npm run coverage 只出报告。tool/ci_native_retry.sh 只在 sqlite3、wxscan 的 TFLite、libmpv 或漫画源码包下载与校验报错时整条重跑，最多三次。tool/apk_size_check.dart 查 arm64 profile 体积，有意增长在同一 PR 调预算并说明理由。
+- CI 按文件分片，tool/coverage_check.dart 查合并覆盖率。服务端 npm run coverage 只出报告。tool/ci_native_retry.sh 只在 sqlite3、wxscan 的 TFLite、libmpv、漫画源码包或 CocoaPods 下载与校验报错时整条重跑，最多三次。tool/apk_size_check.dart 查 arm64 profile 体积，有意增长在同一 PR 调预算并说明理由。
 
 # 平台与工具入口
 
