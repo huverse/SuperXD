@@ -21,7 +21,29 @@ import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 
-enum EvaluationDetailResult { submitted, tempSaved, needsRefresh, rateLimited, tempSavedAndRateLimited }
+enum EvaluationDetailCourseStatus { unchanged, submitted, uncertain, terminalClosed }
+
+// 详情页结构化返回契约（L1 P1 + R1-01/R1-13）：独立携带课程结果、暂存状态、刷新需求与共享限流截止时间，
+// 避免未确认态或已评核对遇 406 限流时被互斥枚举覆盖丢失保护或触发父页立即刷新。
+class EvaluationDetailResult {
+  const EvaluationDetailResult({
+    this.courseStatus = EvaluationDetailCourseStatus.unchanged,
+    this.tempSaved = false,
+    this.needsRefresh = false,
+    this.rateLimitedUntil,
+  });
+
+  final EvaluationDetailCourseStatus courseStatus;
+  final bool tempSaved;
+  final bool needsRefresh;
+  final DateTime? rateLimitedUntil;
+
+  bool get isEmpty =>
+      courseStatus == EvaluationDetailCourseStatus.unchanged &&
+      !tempSaved &&
+      !needsRefresh &&
+      rateLimitedUntil == null;
+}
 
 class EvaluationDetailPage extends StatefulWidget {
   const EvaluationDetailPage({
@@ -32,6 +54,7 @@ class EvaluationDetailPage extends StatefulWidget {
     this.isAccountCurrent,
     this.onSessionExpired,
     this.now,
+    this.initialRateLimitedUntil,
   });
 
   final CampusGateway gateway;
@@ -40,6 +63,7 @@ class EvaluationDetailPage extends StatefulWidget {
   final bool Function()? isAccountCurrent;
   final Future<void> Function()? onSessionExpired;
   final DateTime Function()? now;
+  final DateTime? initialRateLimitedUntil;
 
   @override
   State<EvaluationDetailPage> createState() => _EvaluationDetailPageState();
@@ -47,6 +71,7 @@ class EvaluationDetailPage extends StatefulWidget {
 
 class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
   EduCancelToken? _activeCancel;
+  Timer? _rateLimitTimer;
   int _loadEpoch = 0;
 
   late EvaluationCourse _course = widget.course;
@@ -61,10 +86,11 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
   bool _submitting = false;
   bool _uncertainLocked = false;
   bool _terminalLocked = false;
+  bool _terminalClosed = false;
   bool _tempSavedOnce = false;
   bool _verifiedSubmitted = false;
   bool _verifiedNeedsRefresh = false;
-  bool _rateLimited = false;
+  DateTime? _rateLimitedUntil;
   String? _error;
   Map<String, String> _issues = const {};
 
@@ -75,20 +101,65 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
 
   bool get _active => mounted && (widget.isAccountCurrent?.call() ?? true);
   DateTime get _now => (widget.now ?? DateTime.now)();
+  bool get _isRateLimited => _rateLimitedUntil != null && _now.isBefore(_rateLimitedUntil!);
   bool get _busy => _savingTemp || _submitting;
   bool get _readOnly => _form == null || !_form!.canSubmit || _course.evaluated || _terminalLocked;
   bool get _dirty => !_readOnly && !_uncertainLocked && !_draft.matches(_initialDraft);
+  bool get _hasOverLimitText {
+    final form = _form;
+    if (form == null) return false;
+    for (final q in form.questions) {
+      if (q.type != EvaluationQuestionType.text || q.maxLength <= 0) continue;
+      if ((_draft.questionTexts[q.index]?.length ?? 0) > q.maxLength) return true;
+    }
+    return false;
+  }
   bool get _hasPendingReturn =>
-      _uncertainLocked || _tempSavedOnce || _verifiedSubmitted || _verifiedNeedsRefresh || _rateLimited;
+      _uncertainLocked || _terminalClosed || _tempSavedOnce || _verifiedSubmitted || _verifiedNeedsRefresh || _isRateLimited;
+
+  void _markRateLimited({DateTime? until}) {
+    final target = until ?? _now.add(const Duration(seconds: 60));
+    if (_rateLimitedUntil == null || target.isAfter(_rateLimitedUntil!)) {
+      _rateLimitedUntil = target;
+    }
+    _scheduleRateLimitReset();
+  }
+
+  void _clearRateLimited() {
+    _rateLimitTimer?.cancel();
+    _rateLimitTimer = null;
+    _rateLimitedUntil = null;
+  }
+
+  void _scheduleRateLimitReset() {
+    _rateLimitTimer?.cancel();
+    final until = _rateLimitedUntil;
+    if (until == null) return;
+    final remaining = until.difference(_now);
+    if (remaining <= Duration.zero) {
+      _rateLimitedUntil = null;
+      return;
+    }
+    _rateLimitTimer = Timer(remaining + const Duration(milliseconds: 50), () {
+      if (!mounted) return;
+      setState(() {
+        if (!_isRateLimited) _rateLimitedUntil = null;
+      });
+    });
+  }
 
   @override
   void initState() {
     super.initState();
+    if (widget.initialRateLimitedUntil != null && _now.isBefore(widget.initialRateLimitedUntil!)) {
+      _markRateLimited(until: widget.initialRateLimitedUntil);
+    }
     unawaited(_loadForm());
   }
 
   @override
   void dispose() {
+    _rateLimitTimer?.cancel();
     _activeCancel?.cancel();
     for (final c in _scoreControllers.values) {
       c.dispose();
@@ -141,7 +212,7 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
   }
 
   Future<void> _loadForm({bool verifyingUncertain = false}) async {
-    if (verifyingUncertain && (_verifyingUncertain || _rateLimited)) return;
+    if (verifyingUncertain && (_verifyingUncertain || _isRateLimited)) return;
     final epoch = ++_loadEpoch;
     _activeCancel?.cancel();
     final cancel = _activeCancel = EduCancelToken();
@@ -150,14 +221,15 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
         _verifyingUncertain = true;
       } else {
         _loading = true;
-        _rateLimited = false;
+        _clearRateLimited();
         _error = null;
         _issues = const {};
       }
     });
     try {
       var targetCourse = _course;
-      // L1 R2-1：未确认态刷新核对时，必须先重读课程列表同步最新 evaluated 状态，防止已提交成功却仍持旧对象误标「暂不能评价」或误解锁。
+      // L1 R2-1 + L1 P2 #1：未确认态刷新核对时，必须先重读课程列表同步最新 evaluated 与 statusKnown 状态，
+      // 找不到或状态冲突时保持锁定，绝不误解锁或误标「暂不能评价」。
       if (verifyingUncertain) {
         final coursesRes = await widget.gateway.listEvaluationCourses(widget.round, cancel: cancel);
         if (!mounted || !_active || epoch != _loadEpoch) return;
@@ -167,15 +239,15 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
           final isLimited = coursesRes.error?.code == GatewayCode.rateLimited;
           setState(() {
             _verifyingUncertain = false;
-            if (isLimited) _rateLimited = true;
+            if (isLimited) _markRateLimited();
           });
           showCampusToast(context, coursesRes.error?.message ?? '核对失败，请重试');
           return;
         }
         final matched = coursesRes.data!.where((c) => c.key == _course.key).firstOrNull;
-        if (matched == null) {
+        if (matched == null || !matched.statusKnown) {
           setState(() => _verifyingUncertain = false);
-          showCampusToast(context, '未找到该课程状态，请返回列表刷新');
+          showCampusToast(context, '未核对到明确状态，请返回列表刷新');
           return;
         }
         targetCourse = matched;
@@ -189,25 +261,26 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
         final isLimited = result.error?.code == GatewayCode.rateLimited;
         if (verifyingUncertain) {
           if (targetCourse.evaluated) {
-            // 列表已确认教务登记完成，即使只读表拉取失败也直接带 submitted 返回父页归入「已评」。
+            // 列表已确认教务登记完成：同步保留限流截止时间（若读表 406，父页收到后记已提交且禁自动刷新）。
             setState(() {
               _course = targetCourse;
               _verifiedSubmitted = true;
               _uncertainLocked = false;
               _verifyingUncertain = false;
+              if (isLimited) _markRateLimited();
             });
-            Navigator.pop(context, EvaluationDetailResult.submitted);
+            Navigator.pop(context, _buildReturnResult());
             return;
           }
           setState(() {
             _verifyingUncertain = false;
-            if (isLimited) _rateLimited = true;
+            if (isLimited) _markRateLimited();
           });
           showCampusToast(context, result.error?.message ?? '核对失败，请重试');
         } else {
           setState(() {
             _loading = false;
-            _rateLimited = isLimited;
+            if (isLimited) _markRateLimited();
             _error = result.error?.message ?? '读取评价表失败';
           });
         }
@@ -231,7 +304,7 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
         }
         _uncertainLocked = false;
         _verifyingUncertain = false;
-        _rateLimited = false;
+        _clearRateLimited();
         _loading = false;
         _error = null;
       });
@@ -269,10 +342,19 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
     final filled = quickFillEvaluationDraft(form, _draft, preset);
     if (filled == null) return;
     _syncControllersFromDraft(form, filled.draft);
+    // 保留已有文字题超限报错（R1-05），避免快捷填分清掉字数提示。
+    final preservedTextIssues = <String, String>{};
+    for (final q in form.questions) {
+      if (q.type != EvaluationQuestionType.text || q.maxLength <= 0) continue;
+      final text = filled.draft.questionTexts[q.index] ?? '';
+      if (text.length > q.maxLength) {
+        preservedTextIssues['wj:${q.index}'] = '不能超过 ${q.maxLength} 个字';
+      }
+    }
     setState(() {
       _draft = filled.draft;
       _quickPreset = preset;
-      _issues = const {};
+      _issues = preservedTextIssues;
     });
     showCampusToast(
       context,
@@ -397,7 +479,7 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
 
   Future<void> _saveTemp() async {
     final form = _form;
-    if (form == null || _readOnly || _busy || _uncertainLocked) return;
+    if (form == null || _readOnly || _busy || _uncertainLocked || _isRateLimited || _hasOverLimitText) return;
     FocusScope.of(context).unfocus();
     final check = validateEvaluationDraft(form, _draft, tempSave: true);
     if (!check.valid) {
@@ -417,7 +499,7 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
         if (await _handleGatewayError(result.error)) return;
         if (!mounted || !_active) return;
         if (result.error?.code == GatewayCode.rateLimited) {
-          setState(() => _rateLimited = true);
+          setState(_markRateLimited);
         }
         showCampusToast(context, result.error?.message ?? '暂存失败，请重试');
         return;
@@ -435,16 +517,7 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
           setState(() => _uncertainLocked = true);
           showCampusToast(context, outcome.message.isEmpty ? '暂存结果未确认，请刷新核对' : outcome.message);
         case EvaluationWriteStatus.rejected:
-          if (outcome.terminal) {
-            setState(() {
-              _terminalLocked = true;
-              _verifiedNeedsRefresh = true;
-              if (outcome.message.contains('已完成评价')) {
-                _course = _course.copyWith(evaluated: true);
-                _verifiedSubmitted = true;
-              }
-            });
-          }
+          _applyTerminalOutcome(outcome.terminalReason);
           showCampusToast(context, outcome.message.isEmpty ? '暂存未生效，请重试' : outcome.message);
         case EvaluationWriteStatus.notRun:
           showCampusToast(context, outcome.message.isEmpty ? '暂存未生效，请重试' : outcome.message);
@@ -458,9 +531,23 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
     }
   }
 
+  void _applyTerminalOutcome(EvaluationTerminalReason? reason) {
+    if (reason == null) return;
+    setState(() {
+      _terminalLocked = true;
+      _verifiedNeedsRefresh = true;
+      if (reason == EvaluationTerminalReason.alreadyEvaluated) {
+        _course = _course.copyWith(evaluated: true);
+        _verifiedSubmitted = true;
+      } else if (reason == EvaluationTerminalReason.roundClosed) {
+        _terminalClosed = true;
+      }
+    });
+  }
+
   Future<void> _submit() async {
     final form = _form;
-    if (form == null || _readOnly || _busy || _uncertainLocked) return;
+    if (form == null || _readOnly || _busy || _uncertainLocked || _isRateLimited || _hasOverLimitText) return;
     FocusScope.of(context).unfocus();
     final check = validateEvaluationDraft(form, _draft, tempSave: false);
     if (!check.valid) {
@@ -492,7 +579,7 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
         if (await _handleGatewayError(result.error)) return;
         if (!mounted || !_active) return;
         if (result.error?.code == GatewayCode.rateLimited) {
-          setState(() => _rateLimited = true);
+          setState(_markRateLimited);
         }
         showCampusToast(context, result.error?.message ?? '提交失败，请重试');
         return;
@@ -501,21 +588,12 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
       switch (outcome.status) {
         case EvaluationWriteStatus.confirmed:
           unawaited(HapticFeedback.mediumImpact());
-          Navigator.pop(context, EvaluationDetailResult.submitted);
+          Navigator.pop(context, const EvaluationDetailResult(courseStatus: EvaluationDetailCourseStatus.submitted));
         case EvaluationWriteStatus.uncertain:
           setState(() => _uncertainLocked = true);
           showCampusToast(context, outcome.message.isEmpty ? '提交结果未确认，请刷新核对' : outcome.message);
         case EvaluationWriteStatus.rejected:
-          if (outcome.terminal) {
-            setState(() {
-              _terminalLocked = true;
-              _verifiedNeedsRefresh = true;
-              if (outcome.message.contains('已完成评价')) {
-                _course = _course.copyWith(evaluated: true);
-                _verifiedSubmitted = true;
-              }
-            });
-          }
+          _applyTerminalOutcome(outcome.terminalReason);
           showCampusToast(context, outcome.message.isEmpty ? '提交未生效，请重试' : outcome.message);
         case EvaluationWriteStatus.notRun:
           showCampusToast(context, outcome.message.isEmpty ? '提交未生效，请重试' : outcome.message);
@@ -529,6 +607,23 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
     }
   }
 
+  EvaluationDetailResult? _buildReturnResult() {
+    final status = _verifiedSubmitted
+        ? EvaluationDetailCourseStatus.submitted
+        : _terminalClosed
+            ? EvaluationDetailCourseStatus.terminalClosed
+            : _uncertainLocked
+                ? EvaluationDetailCourseStatus.uncertain
+                : EvaluationDetailCourseStatus.unchanged;
+    final res = EvaluationDetailResult(
+      courseStatus: status,
+      tempSaved: _tempSavedOnce,
+      needsRefresh: _verifiedNeedsRefresh,
+      rateLimitedUntil: _isRateLimited ? _rateLimitedUntil : null,
+    );
+    return res.isEmpty ? null : res;
+  }
+
   Future<void> _handleBack() async {
     if (_busy || _verifyingUncertain) return;
     if (_dirty) {
@@ -536,21 +631,7 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
       if (!discard || !mounted) return;
     }
     if (!mounted) return;
-    final EvaluationDetailResult? result;
-    if (_verifiedSubmitted) {
-      result = EvaluationDetailResult.submitted;
-    } else if (_rateLimited) {
-      result = _tempSavedOnce ? EvaluationDetailResult.tempSavedAndRateLimited : EvaluationDetailResult.rateLimited;
-    } else if (_uncertainLocked) {
-      result = EvaluationDetailResult.needsRefresh;
-    } else if (_tempSavedOnce) {
-      result = EvaluationDetailResult.tempSaved;
-    } else if (_verifiedNeedsRefresh) {
-      result = EvaluationDetailResult.needsRefresh;
-    } else {
-      result = null;
-    }
-    Navigator.pop(context, result);
+    Navigator.pop(context, _buildReturnResult());
   }
 
   Future<bool> _confirmDiscard() => showCampusConfirm(
@@ -1008,7 +1089,7 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
   Widget? _buildBottomBar(bool keyboardOpen) {
     final form = _form;
     if (form == null || _readOnly || keyboardOpen) return null;
-    if (_rateLimited) {
+    if (_isRateLimited) {
       return CampusToastAnchor(
         child: SafeArea(
           top: false,
@@ -1046,6 +1127,7 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
         ),
       );
     }
+    final disabledWrite = _busy || _hasOverLimitText;
     return CampusToastAnchor(
       child: SafeArea(
         top: false,
@@ -1053,7 +1135,7 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
           padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.small, CampusGap.large, CampusGap.large),
           child: LayoutBuilder(builder: (context, constraints) {
             final tempBtn = OutlinedButton(
-              onPressed: _busy ? null : _saveTemp,
+              onPressed: disabledWrite ? null : _saveTemp,
               child: CampusBusyContent(
                 busy: _savingTemp,
                 label: '暂存',
@@ -1063,7 +1145,7 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
             );
             final submitBtn = FilledButton(
               style: campusProminent,
-              onPressed: _busy ? null : _submit,
+              onPressed: disabledWrite ? null : _submit,
               child: CampusBusyContent(
                 busy: _submitting,
                 label: '提交',
@@ -1112,7 +1194,7 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
     if (_loading && form == null) {
       body = const CampusLoading(label: '正在读取评价表', network: true);
     } else if (_error != null && form == null) {
-      body = _rateLimited
+      body = _isRateLimited
           ? Center(
               child: Padding(
                 padding: const EdgeInsets.all(CampusGap.section),

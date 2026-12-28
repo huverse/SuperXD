@@ -67,6 +67,7 @@ class _BatchConfig {
 class _EvaluationPageState extends State<EvaluationPage> {
   late final _runner = CampusEvaluationRunner(widget.gateway);
   EduCancelToken? _loadCancel;
+  Timer? _rateLimitTimer;
   int _loadEpoch = 0;
 
   List<EvaluationRound>? _rounds;
@@ -98,8 +99,35 @@ class _EvaluationPageState extends State<EvaluationPage> {
   DateTime get _now => (widget.now ?? DateTime.now)();
   bool get _isRateLimited => _rateLimitedUntil != null && _now.isBefore(_rateLimitedUntil!);
 
-  void _markRateLimited() {
-    _rateLimitedUntil = _now.add(const Duration(seconds: 60));
+  void _markRateLimited({DateTime? until}) {
+    final target = until ?? _now.add(const Duration(seconds: 60));
+    if (_rateLimitedUntil == null || target.isAfter(_rateLimitedUntil!)) {
+      _rateLimitedUntil = target;
+    }
+    _scheduleRateLimitReset();
+  }
+
+  void _clearRateLimited() {
+    _rateLimitTimer?.cancel();
+    _rateLimitTimer = null;
+    _rateLimitedUntil = null;
+  }
+
+  void _scheduleRateLimitReset() {
+    _rateLimitTimer?.cancel();
+    final until = _rateLimitedUntil;
+    if (until == null) return;
+    final remaining = until.difference(_now);
+    if (remaining <= Duration.zero) {
+      _rateLimitedUntil = null;
+      return;
+    }
+    _rateLimitTimer = Timer(remaining + const Duration(milliseconds: 50), () {
+      if (!mounted) return;
+      setState(() {
+        if (!_isRateLimited) _rateLimitedUntil = null;
+      });
+    });
   }
 
   List<EvaluationCourse> get _pendingCourses =>
@@ -108,12 +136,20 @@ class _EvaluationPageState extends State<EvaluationPage> {
       [for (final c in _courses ?? const <EvaluationCourse>[]) if (c.evaluated) c];
 
   bool _isEffectivelyTempSaved(EvaluationCourse c) =>
-      !c.evaluated && !_locallySubmitted.contains(c.key) && (c.tempSaved || _locallyTempSaved.contains(c.key));
+      !c.evaluated &&
+      !_locallySubmitted.contains(c.key) &&
+      !_locallyTerminalClosed.contains(c.key) &&
+      !_isEffectivelyUncertain(c) &&
+      (c.tempSaved || _locallyTempSaved.contains(c.key));
 
   bool _isEffectivelyUncertain(EvaluationCourse c) =>
       _locallyUncertain.contains(c.key) || _batchProgress?.items[c.key]?.status == EvaluationBatchItemStatus.uncertain;
 
-  bool get _hasAnyUncertain => _locallyUncertain.isNotEmpty || (_batchOutcome?.uncertainCount ?? 0) > 0;
+  bool get _hasAnyUncertain {
+    final roundCode = _selectedRound?.roundCode;
+    final hasRoundUncertain = roundCode != null && _locallyUncertain.any((k) => k.startsWith('$roundCode|'));
+    return hasRoundUncertain || (_batchOutcome?.uncertainCount ?? 0) > 0;
+  }
 
   List<EvaluationCourse> get _eligiblePendingCourses => [
     if (!_roundStale)
@@ -122,19 +158,25 @@ class _EvaluationPageState extends State<EvaluationPage> {
           c.copyWith(tempSaved: _isEffectivelyTempSaved(c)),
   ];
 
-  // 对账刷新结果：清除已暂存/未确认/关闭终态标记，但同轮次已确认/已评终态键在服务端滞后返回未评时继续保留保护（R1-06）。
+  // 对账刷新结果（R1-01/R1-06）：仅清理本轮已暂存与未确认态；
+  // 已确认与截止终态键按完整 course.key（含 roundCode）在页面生命周期内持久保留，防止切轮次或服务端抖动回显待评导致重复提交。
   void _reconcileAfterFreshCourses(String? roundCode, List<EvaluationCourse> freshCourses) {
-    _locallyTerminalClosed.clear();
-    _locallyTempSaved.clear();
-    _locallyUncertain.clear();
-    final evaluatedKeys = {for (final c in freshCourses) if (c.evaluated) c.key};
-    _locallySubmitted.removeWhere((key) => evaluatedKeys.contains(key) || (roundCode != null && !key.startsWith('$roundCode|')));
+    if (roundCode == null) {
+      _locallyTempSaved.clear();
+      _locallyUncertain.clear();
+    } else {
+      _locallyTempSaved.removeWhere((key) => key.startsWith('$roundCode|'));
+      _locallyUncertain.removeWhere((key) => key.startsWith('$roundCode|'));
+    }
   }
 
-  void _clearTransientCourseStates() {
-    _locallyTerminalClosed.clear();
-    _locallyTempSaved.clear();
-    _locallyUncertain.clear();
+  void _clearTransientCourseStates(String? roundCode) {
+    if (roundCode == null) {
+      _locallyTempSaved.clear();
+      _locallyUncertain.clear();
+    } else {
+      _locallyTempSaved.removeWhere((key) => key.startsWith('$roundCode|'));
+    }
   }
 
   void _recordBatchItemStates(Map<String, EvaluationBatchItemResult> items) {
@@ -146,8 +188,9 @@ class _EvaluationPageState extends State<EvaluationPage> {
           _locallyTempSaved.remove(entry.key);
           _locallyUncertain.remove(entry.key);
         case EvaluationBatchItemStatus.rejected when entry.value.terminal:
-          if (entry.value.message.contains('已完成评价')) {
+          if (entry.value.terminalReason == EvaluationTerminalReason.alreadyEvaluated) {
             _locallySubmitted.add(entry.key);
+            _locallyTerminalClosed.remove(entry.key);
           } else {
             _locallyTerminalClosed.add(entry.key);
           }
@@ -173,6 +216,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
 
   @override
   void dispose() {
+    _rateLimitTimer?.cancel();
     _loadCancel?.cancel();
     _runner.abortImmediately();
     super.dispose();
@@ -194,12 +238,12 @@ class _EvaluationPageState extends State<EvaluationPage> {
     setState(() {
       _loadingRounds = true;
       _roundStale = false;
-      _rateLimitedUntil = null;
+      _clearRateLimited();
       _roundError = null;
       _courseError = null;
       _batchProgress = null;
       _batchOutcome = null;
-      _clearTransientCourseStates();
+      _clearTransientCourseStates(null);
     });
     try {
       final result = await widget.gateway.listEvaluationRounds(cancel: cancel);
@@ -221,7 +265,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
         _courses = preferred == null ? const [] : null;
         _loadingRounds = false;
         _roundStale = false;
-        _rateLimitedUntil = null;
+        _clearRateLimited();
       });
       if (preferred != null) {
         await _loadCourses(preferred, epoch: epoch, cancel: cancel);
@@ -260,7 +304,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
       _courses = null;
       _batchProgress = null;
       _batchOutcome = null;
-      _clearTransientCourseStates();
+      _clearTransientCourseStates(round.roundCode);
     });
     try {
       final result = await widget.gateway.listEvaluationCourses(round, cancel: cancel);
@@ -279,7 +323,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
         _courses = result.data!;
         _loadingCourses = false;
         _roundStale = false;
-        _rateLimitedUntil = null;
+        _clearRateLimited();
         _courseError = null;
         _batchProgress = null;
         _batchOutcome = null;
@@ -320,8 +364,13 @@ class _EvaluationPageState extends State<EvaluationPage> {
       }
       final rounds = roundsRes.data!;
       final nextRound = _pickDefaultRound(rounds);
-      final currentCode = _selectedRound?.roundCode;
-      final currentStillValid = currentCode != null && rounds.any((r) => r.roundCode == currentCode && r.open == _selectedRound!.open);
+      final currentRound = _selectedRound;
+      final currentStillValid = currentRound != null &&
+          rounds.any((r) =>
+              r.roundCode == currentRound.roundCode &&
+              r.xn == currentRound.xn &&
+              r.xq == currentRound.xq &&
+              r.open == currentRound.open);
       if (nextRound == null) {
         setState(() {
           _rounds = rounds;
@@ -329,7 +378,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
           _courses = const [];
           _loadingCourses = false;
           _roundStale = false;
-          _rateLimitedUntil = null;
+          _clearRateLimited();
           _courseError = null;
           _batchProgress = null;
           _batchOutcome = null;
@@ -368,7 +417,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
         _courses = coursesRes.data!;
         _loadingCourses = false;
         _roundStale = false;
-        _rateLimitedUntil = null;
+        _clearRateLimited();
         _courseError = null;
         _batchProgress = null;
         _batchOutcome = null;
@@ -387,7 +436,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
 
   Future<void> _selectRound(String roundCode) async {
     final rounds = _rounds;
-    if (rounds == null || _runningBatch || _refreshing || _isRateLimited) return;
+    if (rounds == null || _runningBatch || _refreshing || _roundStale || _isRateLimited) return;
     final target = rounds.where((r) => r.roundCode == roundCode).firstOrNull;
     if (target == null || target.roundCode == _selectedRound?.roundCode) return;
     final epoch = ++_loadEpoch;
@@ -397,10 +446,9 @@ class _EvaluationPageState extends State<EvaluationPage> {
       _selectedRound = target;
       _courses = null;
       _courseError = null;
-      _roundStale = false;
       _batchProgress = null;
       _batchOutcome = null;
-      _clearTransientCourseStates();
+      _clearTransientCourseStates(target.roundCode);
     });
     try {
       await _loadCourses(target, epoch: epoch, cancel: cancel);
@@ -432,31 +480,41 @@ class _EvaluationPageState extends State<EvaluationPage> {
           isAccountCurrent: widget.isAccountCurrent,
           onSessionExpired: widget.onSessionExpired,
           now: widget.now,
+          initialRateLimitedUntil: _isRateLimited ? _rateLimitedUntil : null,
         ),
       ),
     );
-    if (!mounted || !_active) return;
-    if (result == EvaluationDetailResult.submitted) {
-      setState(() {
-        _locallySubmitted.add(course.key);
-        _locallyTempSaved.remove(course.key);
-        _locallyUncertain.remove(course.key);
-      });
+    if (!mounted || !_active || result == null) return;
+    var showSubmittedToast = false;
+    setState(() {
+      if (result.rateLimitedUntil != null) {
+        _markRateLimited(until: result.rateLimitedUntil);
+      }
+      switch (result.courseStatus) {
+        case EvaluationDetailCourseStatus.submitted:
+          _locallySubmitted.add(course.key);
+          _locallyTerminalClosed.remove(course.key);
+          _locallyTempSaved.remove(course.key);
+          _locallyUncertain.remove(course.key);
+          showSubmittedToast = true;
+        case EvaluationDetailCourseStatus.terminalClosed:
+          _locallyTerminalClosed.add(course.key);
+          _locallyTempSaved.remove(course.key);
+          _locallyUncertain.remove(course.key);
+        case EvaluationDetailCourseStatus.uncertain:
+          // 未确认优先级高于暂存与限流，无论是否同时遇 406 或曾暂存均持久锁定（L1 P1 + R1-13）。
+          _locallyUncertain.add(course.key);
+          _locallyTempSaved.remove(course.key);
+        case EvaluationDetailCourseStatus.unchanged:
+          if (result.tempSaved) _locallyTempSaved.add(course.key);
+      }
+    });
+    if (showSubmittedToast) {
       showCampusToast(context, '已提交');
+    }
+    final shouldRefresh = result.courseStatus != EvaluationDetailCourseStatus.unchanged || result.tempSaved || result.needsRefresh;
+    if (shouldRefresh && !_isRateLimited && result.rateLimitedUntil == null) {
       await _refresh();
-    } else if (result == EvaluationDetailResult.tempSaved) {
-      setState(() => _locallyTempSaved.add(course.key));
-      await _refresh();
-    } else if (result == EvaluationDetailResult.needsRefresh) {
-      setState(() => _locallyUncertain.add(course.key));
-      await _refresh();
-    } else if (result == EvaluationDetailResult.rateLimited) {
-      setState(_markRateLimited);
-    } else if (result == EvaluationDetailResult.tempSavedAndRateLimited) {
-      setState(() {
-        _locallyTempSaved.add(course.key);
-        _markRateLimited();
-      });
     }
   }
 
@@ -665,7 +723,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
     } else if (_batchOutcome case final outcome?) {
       final retryable = [
         for (final c in outcome.retryableCourses)
-          if (!_locallySubmitted.contains(c.key) && !_isEffectivelyUncertain(c)) c,
+          if (!_locallySubmitted.contains(c.key) && !_locallyTerminalClosed.contains(c.key) && !_isEffectivelyUncertain(c)) c,
       ];
       if (outcome.rateLimited) {
         button = null;
@@ -793,9 +851,12 @@ class _EvaluationPageState extends State<EvaluationPage> {
             _roundHeading(round.displayTitle, titleStyle),
             const SizedBox(height: CampusGap.tight),
             DotSeparatedText(_batchOutcomeSummary(outcome), style: secondary),
-            if (outcome.rateLimited) ...[
+            if (outcome.rateLimited || _isRateLimited) ...[
               const SizedBox(height: CampusGap.small),
-              Text('教务限流，已停止', style: TextStyle(fontSize: CampusFontSize.secondary, color: palette.danger)),
+              Text(
+                outcome.rateLimited ? '教务限流，已停止' : '教务提示请求太过频繁，请稍后再试',
+                style: TextStyle(fontSize: CampusFontSize.secondary, color: palette.danger),
+              ),
             ],
           ],
         ),
@@ -1154,7 +1215,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
                       for (final r in rounds)
                         CampusMenuItem(value: r.roundCode, label: r.displayTitle),
                     ],
-                    onChanged: _runningBatch || _refreshing || _isRateLimited ? null : _selectRound,
+                    onChanged: _runningBatch || _refreshing || _roundStale || _isRateLimited ? null : _selectRound,
                   ),
                 ),
               ),
@@ -1251,7 +1312,7 @@ class _BatchConfigSheetState extends State<_BatchConfigSheet> {
   Future<void> _confirmSubmit() async {
     final preset = _preset;
     final picked = [for (final c in widget.courses) if (_selected.contains(c.key)) c];
-    if (preset == null || picked.isEmpty || _comment.text.trim().length > 500) return;
+    if (preset == null || picked.isEmpty || _comment.text.length > 500) return;
     final overwriteKeys = {for (final c in picked) if (c.tempSaved) c.key};
     final message = overwriteKeys.isEmpty
         ? '按「${_presetSummaryLabel(preset, _customRatio)}」评分，提交后不能修改。'
@@ -1270,7 +1331,7 @@ class _BatchConfigSheetState extends State<_BatchConfigSheet> {
       _BatchConfig(
         preset: preset,
         customRatio: _customRatio,
-        commentText: _comment.text.trim(),
+        commentText: _comment.text,
         courses: picked,
         overwriteDraftKeys: overwriteKeys,
       ),
@@ -1283,7 +1344,7 @@ class _BatchConfigSheetState extends State<_BatchConfigSheet> {
     final secondary = TextStyle(fontSize: CampusFontSize.secondary, color: palette.onSurfaceVariant);
     final allSelected = _selected.length == widget.courses.length;
     final count = _selected.length;
-    final commentLength = _comment.text.trim().length;
+    final commentLength = _comment.text.length;
     final commentOverLimit = commentLength > 500;
     final canSubmit = _preset != null && count > 0 && !commentOverLimit;
     final submitLabel = commentOverLimit

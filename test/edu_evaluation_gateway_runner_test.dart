@@ -110,9 +110,11 @@ EvaluationForm _form(EvaluationCourse course, {bool forbidAllTop = false}) => Ev
 class _FakeEvalAdapter implements EduAdapter, EduEvaluationAdapter {
   bool supports = true;
   int loginCalls = 0;
+  int termsCalls = 0;
   int roundCalls = 0;
   int submitCalls = 0;
   int cancelCalls = 0;
+  bool expireNextTerms = false;
   bool expireNextRead = false;
   bool expireNextSubmit = false;
   String session = '{"cookie":"v1"}';
@@ -164,7 +166,14 @@ class _FakeEvalAdapter implements EduAdapter, EduEvaluationAdapter {
   @override
   Future<EduProfile> fetchProfile() async => EduProfile(loginId: 'A', current: term(_term));
   @override
-  Future<EduTerms> listTerms() async => EduTerms(terms: [term(_term)], current: term(_term));
+  Future<EduTerms> listTerms() async {
+    termsCalls++;
+    if (expireNextTerms) {
+      expireNextTerms = false;
+      throw const EduAdapterException(EduFailure.sessionExpired, '已失效');
+    }
+    return EduTerms(terms: [term(_term)], current: term(_term));
+  }
   @override
   Future<EduSchedule> fetchSchedule(EduTerm term) async => const EduSchedule(courses: [], empty: true);
   @override
@@ -214,6 +223,7 @@ class _FakeEvalAdapter implements EduAdapter, EduEvaluationAdapter {
 class _MemoryCredentials implements CredentialStore {
   final Map<String, RememberedCredential> _items = {};
   Completer<void>? deleteGate;
+  bool failNextDelete = false;
   @override
   Future<RememberedCredential?> read(String key) async => _items[key];
   @override
@@ -224,6 +234,10 @@ class _MemoryCredentials implements CredentialStore {
     if (gate != null) {
       deleteGate = null;
       await gate.future;
+    }
+    if (failNextDelete) {
+      failNextDelete = false;
+      throw StateError('模拟删除凭据失败');
     }
     _items.remove(key);
   }
@@ -463,8 +477,9 @@ void main() {
         () async => jsonUtf8('{"status":"999","message":"未知"}'),
         () async => http.Response.bytes(List<int>.filled(KingoClient.pageLimit + 512, 0x20), 200),
         () async => jsonUtf8('{"status":"500","message":"已保存，返回结果超时"}'),
-        () async => jsonUtf8('{"status":"500","message":"事务结果未知"}'),
+        () async => jsonUtf8('{"status":"500","message":"评价已入库，返回参数异常"}'),
         () async => jsonUtf8('{"status":"500","message":{"state":"unknown"}}'),
+        () async => jsonUtf8('{"status":"200","message":null}'),
         () async => jsonUtf8('{"status":"500","message":"已评过"}'),
         () async => jsonUtf8('{"status":"400","message":"参数异常"}', extraHeaders: {'set-cookie': 'JSESSIONID=rotated-reject; Path=/'}),
       ];
@@ -504,18 +519,38 @@ void main() {
       final c6 = _course('E6');
       final c7 = _course('E7');
       final c8 = _course('E8');
+      final c9 = _course('E9');
       final cEcho = _course('ECHO', tempSaved: false);
       final out = await runner.run(
         round: _round(),
-        courses: [c1, c2, c3, c4, c5, c6, c7, c8, cEcho],
+        courses: [c1, c2, c3, c4, c5, c6, c7, c8, c9, cEcho],
         preset: EvaluationPreset.full,
       );
-      // E1..E6 -> uncertain；E7(已评过) -> rejected(terminal, non-retryable)；E8(400 参数异常) -> rejected(retryable)；ECHO -> skipped。
-      expect(out.uncertainCount, 6);
+      // 逐门断言 E1..E9 + ECHO：杜绝汇总计数掩盖单门状态。
+      final byCode = {for (final item in out.items) item.course.courseCode: item};
+      for (final code in ['E1', 'E2', 'E3', 'E4', 'E5', 'E6', 'E7']) {
+        expect(
+          (byCode[code]!.status, byCode[code]!.terminal, byCode[code]!.retryable),
+          (EvaluationBatchItemStatus.uncertain, false, false),
+          reason: code,
+        );
+      }
+      expect(
+        (byCode['E8']!.status, byCode['E8']!.terminal, byCode['E8']!.terminalReason, byCode['E8']!.retryable),
+        (EvaluationBatchItemStatus.rejected, true, EvaluationTerminalReason.alreadyEvaluated, false),
+      );
+      expect(
+        (byCode['E9']!.status, byCode['E9']!.terminal, byCode['E9']!.retryable),
+        (EvaluationBatchItemStatus.rejected, false, true),
+      );
+      expect(
+        (byCode['ECHO']!.status, byCode['ECHO']!.terminal, byCode['ECHO']!.retryable),
+        (EvaluationBatchItemStatus.skipped, false, false),
+      );
+      expect(out.uncertainCount, 7);
       expect(out.rejectedCount, 2);
       expect(out.skippedCount, 1);
-      expect(out.items.firstWhere((e) => e.course.courseCode == 'E7').terminal, isTrue);
-      expect(out.retryableCourses.map((c) => c.courseCode), ['E8']);
+      expect(out.retryableCourses.map((c) => c.courseCode), ['E9']);
       // R1-11：uncertain({}) 与 rejected(400) 回执中轮换的 Set-Cookie 均持久化，下一次取表使用新 Cookie。
       expect(seenCookiesOnFormGet[1], contains('JSESSIONID=rotated-uncertain'));
       expect(seenCookiesOnFormGet.last, contains('JSESSIONID=rotated-reject'));
@@ -1151,6 +1186,89 @@ void main() {
       }
       expect(weakResponses.where((w) => w.target != null).length, 0);
       expect(weakTokens.where((w) => w.target != null).length, 0);
+
+      // 5) R1-02 重叠退出回滚：logout #1 阻塞于删凭据并抛错回滚，同时 logout #2 已排队暂停 -> 旧账号仍维持暂停，暂存/提交均零 POST。
+      final dirOverlap = await Directory.systemTemp.createTemp('eval-overlap-r102-');
+      addTearDown(() => dirOverlap.delete(recursive: true));
+      final storeOverlap = await AccountStore.open(directory: dirOverlap.path);
+      final credsOverlap = _MemoryCredentials();
+      final overlapAdapters = <_FakeEvalAdapter>[];
+      final accOverlap = AccountGateway(
+        store: storeOverlap,
+        credentials: credsOverlap,
+        adapters: _FakeAdapters(() {
+          final a = _FakeEvalAdapter();
+          overlapAdapters.add(a);
+          return a;
+        }),
+      );
+      addTearDown(accOverlap.close);
+      expect((await accOverlap.loginRemembered('A', 'p1', remember: true, schoolId: _school.id)).ok, isTrue);
+      final formOverlap = (await accOverlap.fetchEvaluationForm(_round(), _course('OV1'))).data!;
+      final draftOverlap = buildEvaluationDraft(formOverlap, EvaluationPreset.full).draft!;
+      final delGate1 = Completer<void>();
+      credsOverlap.deleteGate = delGate1;
+      credsOverlap.failNextDelete = true;
+      final logout1 = accOverlap.logout();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      // 排队 forgetCredential 继续占锁，再发 logout #2 拿到独立暂停令牌。
+      final delGate2 = Completer<void>();
+      final forgetQueued = accOverlap.forgetCredential();
+      final logout2 = accOverlap.logout();
+      // 放行 logout #1 让其抛错回滚；随后 forgetCredential 占锁阻塞在 delGate2。
+      credsOverlap.deleteGate = delGate2;
+      delGate1.complete();
+      await expectLater(logout1, throwsStateError);
+      // 此时 logout #2 仍在等待切换锁，旧账号绝不能被 logout #1 的回滚重新开放！
+      final tempWhilePaused = await accOverlap.submitEvaluation(formOverlap, draftOverlap, tempSave: true);
+      final submitWhilePaused = await accOverlap.submitEvaluation(formOverlap, draftOverlap, tempSave: false);
+      expect(tempWhilePaused.error?.code, GatewayCode.accountChanged);
+      expect(submitWhilePaused.error?.code, GatewayCode.accountChanged);
+      expect(overlapAdapters.first.submitCalls, 0);
+      delGate2.complete();
+      await forgetQueued;
+      await logout2;
+
+      // 6) R1-12 共享重登隔离：后台 syncTerms 先触发 _recover，评教共享同一重登，随后系统叫停 cancelSyncRequests ->
+      // 共享重登完成后，被叫停的 syncTerms 不得重放，评教读正常成功。
+      final dirShare = await Directory.systemTemp.createTemp('eval-share-r112-');
+      addTearDown(() => dirShare.delete(recursive: true));
+      final storeShare = await AccountStore.open(directory: dirShare.path);
+      final credsShare = _MemoryCredentials();
+      final shareLoginStarted = Completer<void>();
+      final shareLoginHold = Completer<void>();
+      final shareAdapters = <_FakeEvalAdapter>[];
+      final accShare = AccountGateway(
+        store: storeShare,
+        credentials: credsShare,
+        adapters: _FakeAdapters(() {
+          final a = _FakeEvalAdapter();
+          if (shareAdapters.length == 1) {
+            a.loginStarted = shareLoginStarted;
+            a.loginGate = shareLoginHold;
+          }
+          shareAdapters.add(a);
+          return a;
+        }),
+      );
+      addTearDown(accShare.close);
+      expect((await accShare.loginRemembered('A', 'p1', remember: true, schoolId: _school.id)).ok, isTrue);
+      shareAdapters.first.expireNextTerms = true;
+      final syncTermsFuture = accShare.syncTerms();
+      await shareLoginStarted.future;
+      final evalSharedFuture = accShare.listEvaluationRounds();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      // 后台同步被叫停：递增 _syncCancelEpoch 且不取消共享重登。
+      accShare.cancelSyncRequests();
+      shareLoginHold.complete();
+      final syncTermsRes = await syncTermsFuture;
+      final evalSharedRes = await evalSharedFuture;
+      expect(syncTermsRes.ok, isFalse);
+      expect(syncTermsRes.error?.code, GatewayCode.networkFailed);
+      // 新 adapter 上 syncTerms 零重放！
+      expect(shareAdapters.last.termsCalls, 0);
+      expect(evalSharedRes.ok, isTrue);
+      expect(evalSharedRes.data, hasLength(1));
     });
   });
 }

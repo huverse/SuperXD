@@ -309,12 +309,13 @@ enum EvaluationControlSlotKind { hidden, indicator, question }
 class EvaluationControlSlot {
   const EvaluationControlSlot.hidden(this.name, this.value)
       : kind = EvaluationControlSlotKind.hidden,
-        index = -1;
-  const EvaluationControlSlot.indicator(this.index)
+        index = -1,
+        optionValue = '';
+  const EvaluationControlSlot.indicator(this.index, {this.optionValue = ''})
       : kind = EvaluationControlSlotKind.indicator,
         name = '',
         value = '';
-  const EvaluationControlSlot.question(this.index)
+  const EvaluationControlSlot.question(this.index, {this.optionValue = ''})
       : kind = EvaluationControlSlotKind.question,
         name = '',
         value = '';
@@ -323,6 +324,7 @@ class EvaluationControlSlot {
   final String name;
   final String value;
   final int index;
+  final String optionValue;
 }
 
 // 单门评价表完整结构（含绑定账号代次、会话修订与对象完整性标志，防跨会话/跨账号/错对象提交）。
@@ -751,7 +753,6 @@ EvaluationDraftBuildResult buildEvaluationDraft(
       entry.key: Set<String>.from(entry.value),
   };
   final qTxt = Map<int, String>.from(baseDraft?.questionTexts ?? const {});
-  final trimmedComment = commentText.trim();
 
   if (fillScoredQuestions) {
     for (var i = 0; i < form.questions.length; i++) {
@@ -770,16 +771,16 @@ EvaluationDraftBuildResult buildEvaluationDraft(
             return const EvaluationDraftBuildResult(skipReason: '含必填多选题，需单独评价');
           }
         case EvaluationQuestionType.text:
-          // 批量评语严格只写入必填文字题，绝不覆写或污染选填文字题，也不静默截短。
+          // 批量评语严格只写入必填文字题，按原文校验长度与写入（不静默截短或裁剪尾空白），绝不覆写选填文字题（R1-05）。
           if (!q.required) break;
-          if (trimmedComment.isEmpty) {
+          if (commentText.trim().isEmpty) {
             if (qTxt[q.index]?.trim().isEmpty ?? true) {
               return const EvaluationDraftBuildResult(skipReason: '含必填文字题，请填评语或单独评价');
             }
-          } else if (trimmedComment.length > q.maxLength) {
+          } else if (commentText.length > q.maxLength) {
             return EvaluationDraftBuildResult(skipReason: '评语超出本题 ${q.maxLength} 字上限，需单独评价');
           } else {
-            qTxt[q.index] = trimmedComment;
+            qTxt[q.index] = commentText;
           }
       }
     }
@@ -1002,6 +1003,11 @@ enum EvaluationWriteStatus {
   notRun,
 }
 
+enum EvaluationTerminalReason {
+  alreadyEvaluated,
+  roundClosed,
+}
+
 class EvaluationWriteOutcome {
   const EvaluationWriteOutcome({
     required this.status,
@@ -1009,7 +1015,7 @@ class EvaluationWriteOutcome {
     this.gatewayCode,
     this.tempSave = false,
     this.retryable = false,
-    this.terminal = false,
+    this.terminalReason,
   });
 
   final EvaluationWriteStatus status;
@@ -1018,9 +1024,10 @@ class EvaluationWriteOutcome {
   final bool tempSave;
   // 仅当 status == rejected 且远端明确未生效且非终态时为 true。
   final bool retryable;
-  // 远端明确告知该课程已评或已截止等不可再写终态，列表须持久保护防止重复送入批量（R1-01）。
-  final bool terminal;
+  // 远端明确告知该课程已评或已截止等结构化终态原因，避免 UI 靠展示文案子串判定业务状态（R1-01）。
+  final EvaluationTerminalReason? terminalReason;
 
+  bool get terminal => terminalReason != null;
   bool get confirmed => status == EvaluationWriteStatus.confirmed;
   bool get uncertain => status == EvaluationWriteStatus.uncertain;
   bool get canRetry => status == EvaluationWriteStatus.rejected && retryable && !terminal;

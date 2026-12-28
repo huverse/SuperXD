@@ -304,9 +304,11 @@ void main() {
       expect((courses[4].courseName, courses[4].teacherName), ('合成A', '教师'));
 
       expect(parseEvaluationCourses('<table><tr><td>没有检索到记录</td></tr></table>', _round()), isEmpty);
-      // R1-08：仅表头、维护/无权页、残缺课程行、HTML 标签分隔分页总数、子串 tableId 均必须抛 FormatException。
+      // R1-08：仅表头、维护/无权页、残缺课程行、HTML 标签分隔分页总数、子串与字母后缀 tableId 及空态非零冲突均必须抛 FormatException。
       expect(() => parseEvaluationCourses('<table><tr><th>课程</th></tr></table>', _round()), throwsFormatException);
       expect(() => parseEvaluationCourses('<div>暂时维护中，暂无权限</div>', _round()), throwsFormatException);
+      expect(() => parseEvaluationCourses('<div>暂无评教权限</div>', _round()), throwsFormatException);
+      expect(() => parseEvaluationCourses('<div>暂无评教记录，共 12 条</div>', _round()), throwsFormatException);
       expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink({...row2, 'kcdm': ''}, '0', '评价')}</td></tr></table>', _round()), throwsFormatException);
       expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink(row2, '0', '评价')}</td></tr></table><span>共 <b>12</b> 条</span>', _round()), throwsFormatException);
       expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink(row2, '0', '评价')}</td></tr></table><span>第 1 / 2 页</span>', _round()), throwsFormatException);
@@ -320,10 +322,13 @@ void main() {
       final escapedRow2 = jsonEncode(row2).replaceAll(r'\', r'\\').replaceAll('"', r'\"');
       expect(parseEvaluationCourses('''<table><tr><td><a onclick='parent.jxpj("$escapedRow2")'>评价</a></td></tr></table>''', _round()).single.canEvaluate, isFalse);
       expect(parseEvaluationCourses('<table><tr><td>${jxpjLink(row2, '0', '评价')} ${jxpjLink({...row2, 'ypflag': '1'}, '2', '查看')}</td></tr></table>', _round()).single.canEvaluate, isFalse);
-      // R1-08：缺失 SetRootPath 配置、未知 tableId 或子串 tableId=500589 均抛 FormatException。
+      // R1-08：缺失 SetRootPath 配置、未知 tableId、数字/字母/小数后缀及前缀污染 tableId 均抛 FormatException。
       expect(() => resolveEvaluationTableId(_entryHtml, ''), throwsFormatException);
       expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; tableId=99999</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
       expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; tableId=500589&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
+      expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; tableId=50058abc&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
+      expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; tableId=50058.0&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
+      expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; other_tableId=50058&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
     });
 
     test('parseEvaluationForm 解析三种指标、问卷题型、暂存回显、只读与不支持必填项', () {
@@ -430,7 +435,30 @@ void main() {
       );
       expect((underReportedWj.formIntegrityValid, underReportedWj.canSubmit), (false, false));
 
-      // R1-09：上游表单若带冲突 tmpsave=1 隐藏字段或动态评分控件占用保留名，均标冲突禁提交，且序列化按当前动作唯一输出。
+      // R1-03 追加：重复 id="td1" 掩盖第三道必填文件题、追加同名 zbmb=OLD、动态评分框占用 pjlc / totalcj 均阻断。
+      final dupTdId = parseEvaluationForm(
+        base.replaceFirst('</tbody></table>\n\n  <input type="button" id="butSave"', '<tr id="tr2"><td>3. 附件</td></tr><tr><td id="td1" type="file"><input type="file" btflag="1"></td></tr></tbody></table>\n\n  <input type="button" id="butSave"'),
+        _round(),
+        _course(),
+        formReferer: '/pj',
+      );
+      expect((dupTdId.formIntegrityValid, dupTdId.canSubmit), (false, false));
+
+      final dupTemplateConflict = parseEvaluationForm(
+        base.replaceFirst('<input type="hidden" id="zbmb" name="zbmb" value="001">', '<input type="hidden" id="zbmb" name="zbmb" value="001"><input type="hidden" name="zbmb" value="OLD">'),
+        _round(),
+        _course(),
+        formReferer: '/pj',
+      );
+      expect((dupTemplateConflict.formIntegrityValid, dupTemplateConflict.canSubmit), (false, false));
+
+      final scoreAsPjlc = parseEvaluationForm(base.replaceFirst('name="sel_scorecj0"', 'name="pjlc"'), _round(), _course(), formReferer: '/pj');
+      expect((scoreAsPjlc.formIntegrityValid, scoreAsPjlc.canSubmit), (false, false));
+
+      final scoreAsTotal = parseEvaluationForm(base.replaceFirst('name="sel_scorecj0"', 'name="totalcj"'), _round(), _course(), formReferer: '/pj');
+      expect((scoreAsTotal.formIntegrityValid, scoreAsTotal.canSubmit), (false, false));
+
+      // R1-09：上游表单若带冲突 tmpsave=1 隐藏字段或动态评分控件占用保留名，均标冲突禁提交，且序列化边界直接拒绝保留名。
       final conflictHtml = base.replaceFirst(
         '<input type="hidden" name="xn" value="2026">',
         '<input type="hidden" name="xn" value="2026"><input type="hidden" name="wspjZbpjWjdcForm.tmpsave" value="1">',
@@ -445,17 +473,18 @@ void main() {
       final injectedControlHtml = base.replaceFirst('name="sel_scorecj0"', 'name="wspjZbpjWjdcForm.tmpsave"');
       final injectedForm = parseEvaluationForm(injectedControlHtml, _round(), _course(), formReferer: '/pj');
       expect((injectedForm.hasConflictingTempSaveField, injectedForm.canSubmit), (true, false));
-      expect(buildEvaluationSubmitFields(injectedForm, draft, tempSave: false).where((e) => e.key.contains('tmpsave')), isEmpty);
-      expect(buildEvaluationSubmitFields(injectedForm, draft, tempSave: true).where((e) => e.key == 'wspjZbpjWjdcForm.tmpsave'), hasLength(1));
+      expect(() => buildEvaluationSubmitFields(injectedForm, draft, tempSave: false), throwsFormatException);
+      expect(() => buildEvaluationSubmitFields(scoreAsPjlc, draft, tempSave: false), throwsFormatException);
+      expect(() => buildEvaluationSubmitFields(scoreAsTotal, draft, tempSave: false), throwsFormatException);
     });
 
-    test('buildEvaluationSubmitFields 独立固定字节向量核对控件原顺序、题内隐藏字段与特殊字符（R1-09）', () {
+    test('buildEvaluationSubmitFields 独立固定字节向量核对控件原顺序、选项间隐藏字段与特殊字符（R1-09）', () {
       const interleavedHtml = '''
       <form id="ActionForm">
         <input type="hidden" name="a" value="1">
         <input type="hidden" id="zbSize" name="zbSize" value="1">
         <input type="hidden" id="zbmb" name="zbmb" value="001">
-        <input type="hidden" id="wjSize" name="wjSize" value="1">
+        <input type="hidden" id="wjSize" name="wjSize" value="3">
         <input type="hidden" id="wjmb" name="wjmb" value="003">
         <table><tbody>
           <tr><td>1. 教学态度</td></tr>
@@ -465,10 +494,21 @@ void main() {
           </td></tr>
         </tbody></table>
         <input type="hidden" name="mid" value="x">
-        <input type="hidden" name="mid" value="y">
         <table><tbody>
-          <tr id="tr0"><td>1. 评语</td></tr>
-          <tr><td id="td0" type="area"><textarea id="area0" name="area0" tmbh="0012" btflag="0" maxlength="200"></textarea></td></tr>
+          <tr id="tr0"><td>1. 单选</td></tr>
+          <tr><td id="td0" type="radio">
+            <input type="radio" id="r0_0" name="radio0" value="001" tmbh="0011" btflag="1"><label for="r0_0">甲</label>
+            <input type="hidden" name="radio0" value="mid">
+            <input type="radio" id="r0_1" name="radio0" value="002" tmbh="0011" btflag="1"><label for="r0_1">乙</label>
+          </td></tr>
+          <tr id="tr1"><td>2. 多选</td></tr>
+          <tr><td id="td1" type="cbox">
+            <input type="checkbox" id="c1_0" name="cbox1" value="01" tmbh="0013" btflag="0"><label for="c1_0">一</label>
+            <input type="hidden" name="cbox1" value="between">
+            <input type="checkbox" id="c1_1" name="cbox1" value="02" tmbh="0013" btflag="0"><label for="c1_1">二</label>
+          </td></tr>
+          <tr id="tr2"><td>3. 评语</td></tr>
+          <tr><td id="td2" type="area"><textarea id="area2" name="area2" tmbh="0012" btflag="0" maxlength="200"></textarea></td></tr>
         </tbody></table>
         <input type="hidden" name="tail" value="z">
         <input type="button" id="butSave" value="提交">
@@ -477,56 +517,55 @@ void main() {
       final form = parseEvaluationForm(interleavedHtml, _round(), _course(), formReferer: '/pj');
       const draft = EvaluationDraft(
         indicatorScores: {0: 4.5},
-        questionTexts: {0: '好\nA@#@B;C'},
+        questionSelections: {0: {'002'}, 1: {'01', '02'}},
+        questionTexts: {2: 'A@#@B;C'},
       );
-      final encodedSubmit = encodeOrderedForm(buildEvaluationSubmitFields(form, draft, tempSave: false));
-      final encodedText = Uri.encodeComponent('好\nA@#@B;C');
-      final expectedBase = [
-        'a=1',
-        'zbSize=1',
-        'zbmb=001',
-        'wjSize=1',
-        'wjmb=003',
-        'mid=inCell',
-        'sel_scorecj0=4.5',
-        'mid=x',
-        'mid=y',
-        'area0=${Uri.encodeQueryComponent('好\nA@#@B;C')}',
-        'tail=z',
-        'wspjZbpjWjdcForm.commitZB=${Uri.encodeQueryComponent('4.5@0001@ ;')}',
-        'wspjZbpjWjdcForm.commitWJSelect=',
-        'wspjZbpjWjdcForm.commitWJText=${Uri.encodeQueryComponent('0012@#@$encodedText;')}',
-        'wspjZbpjWjdcForm.zbmb_m=001',
-        'wspjZbpjWjdcForm.wjmb_m=003',
-        'totalcj=4.5',
-      ].join('&');
-      expect(encodedSubmit, expectedBase);
-      final encodedTemp = encodeOrderedForm(buildEvaluationSubmitFields(form, draft, tempSave: true));
-      expect(encodedTemp, '$expectedBase&wspjZbpjWjdcForm.tmpsave=1');
+      // 100% 静态固定编码字节向量（零动态拼接编码），核对选项间隐藏字段原位顺序：radio0=mid&radio0=002 与 cbox1=01&cbox1=between&cbox1=02。
+      const expectedSubmit =
+          'a=1&zbSize=1&zbmb=001&wjSize=3&wjmb=003'
+          '&mid=inCell&sel_scorecj0=4.5&mid=x'
+          '&radio0=mid&radio0=002'
+          '&cbox1=01&cbox1=between&cbox1=02'
+          '&area2=A%40%23%40B%3BC&tail=z'
+          '&wspjZbpjWjdcForm.commitZB=4.5%400001%40+%3B'
+          '&wspjZbpjWjdcForm.commitWJSelect=0011%40%23%40002%3B0013%40%23%4001%3B0013%40%23%4002%3B'
+          '&wspjZbpjWjdcForm.commitWJText=0012%40%23%40A%2540%2523%2540B%253BC%3B'
+          '&wspjZbpjWjdcForm.zbmb_m=001&wspjZbpjWjdcForm.wjmb_m=003&totalcj=4.5';
+      expect(encodeOrderedForm(buildEvaluationSubmitFields(form, draft, tempSave: false)), expectedSubmit);
+      expect(
+        encodeOrderedForm(buildEvaluationSubmitFields(form, draft, tempSave: true)),
+        '$expectedSubmit&wspjZbpjWjdcForm.tmpsave=1',
+      );
     });
 
     test('parseEvaluationSaveResponse 严格白名单与可重试判定（R1-01 + P2-04）', () {
       final ok = parseEvaluationSaveResponse('{"status":"200","message":"操作成功!"}', tempSave: false);
-      expect((ok.status, ok.canRetry, ok.terminal), (EvaluationWriteStatus.confirmed, false, false));
+      expect((ok.status, ok.canRetry, ok.terminal, ok.terminalReason), (EvaluationWriteStatus.confirmed, false, false, null));
 
       final alreadyDone = parseEvaluationSaveResponse('{"status":"500","message":"该课程已评过"}', tempSave: false);
-      expect((alreadyDone.status, alreadyDone.canRetry, alreadyDone.terminal), (EvaluationWriteStatus.rejected, false, true));
+      expect((alreadyDone.status, alreadyDone.canRetry, alreadyDone.terminal, alreadyDone.terminalReason), (EvaluationWriteStatus.rejected, false, true, EvaluationTerminalReason.alreadyEvaluated));
 
       final closed = parseEvaluationSaveResponse('{"status":"403","message":"评价已截止"}', tempSave: false);
-      expect((closed.status, closed.canRetry, closed.terminal), (EvaluationWriteStatus.rejected, false, true));
+      expect((closed.status, closed.canRetry, closed.terminal, closed.terminalReason), (EvaluationWriteStatus.rejected, false, true, EvaluationTerminalReason.roundClosed));
 
-      final retryableReject = parseEvaluationSaveResponse('{"status":"400","message":"内部敏感学号20260001参数校验失败"}', tempSave: false);
+      final outOfRange = parseEvaluationSaveResponse('{"status":"500","message":"评分不在允许范围内"}', tempSave: false);
+      expect((outOfRange.status, outOfRange.canRetry, outOfRange.terminal), (EvaluationWriteStatus.rejected, true, false));
+
+      final retryableReject = parseEvaluationSaveResponse('{"status":"400","message":"学号20260001参数不能为空"}', tempSave: false);
       expect((retryableReject.status, retryableReject.canRetry), (EvaluationWriteStatus.rejected, true));
       expect(retryableReject.message, isNot(contains('20260001')));
 
       for (final ambiguous in [
         '{}',
+        '{"status":"200","message":null}',
         '{"message":"无状态码"}',
         '{"status":"999","message":"未知状态"}',
         '{"status":"500","message":""}',
         '{"status":"500","message":"提交成功但回调失败"}',
         '{"status":"500","message":"已保存，返回结果超时"}',
         '{"status":"500","message":"事务结果未知"}',
+        '{"status":"500","message":"评价已入库，返回参数异常"}',
+        '{"status":"500","message":"写入完成，响应格式错误"}',
         '{"status":"500","message":{"state":"unknown"}}',
         '<html>截断响应',
         '',
@@ -592,12 +631,23 @@ void main() {
       final missingDjdmForm = parseEvaluationForm(missingDjdmHtml, _round(), _course(), formReferer: '/pj');
       expect((missingDjdmForm.formIntegrityValid, missingDjdmForm.canSubmit), (false, false));
 
+      // R1-04 严格三段等级值：残缺编码与缺失分值均阻断，绝不回退标签文本（5分）掩盖。
+      for (final brokenValue in ['5@OLD', '5@@01', '5@0002@', '@0002@01']) {
+        final brokenForm = parseEvaluationForm(
+          _sampleFormHtml().replaceFirst('value="5@0002@01"', 'value="$brokenValue"'),
+          _round(),
+          _course(),
+          formReferer: '/pj',
+        );
+        expect((brokenForm.formIntegrityValid, brokenForm.canSubmit), (false, false), reason: brokenValue);
+      }
+
       // R1-05：列表未标暂存但校端表单已有暂存回显时，未经授权覆盖必须跳过。
       final echoForm = parseEvaluationForm(_sampleFormHtml(tempSavedEcho: true), _round(), _course(tempSaved: false), formReferer: '/pj');
       expect(buildEvaluationDraft(echoForm, EvaluationPreset.full, allowOverwriteDraft: false).ok, isFalse);
       expect(buildEvaluationDraft(echoForm, EvaluationPreset.full, allowOverwriteDraft: true).ok, isTrue);
 
-      // R1-05 & L1-5：同时含必填和选填文字题时，评语仅填必填题、不写选填题、超长拒收不截断。
+      // R1-05 & L1-5：同时含必填和选填文字题时，评语仅填必填题、不写选填题、按原文拒收超长（含尾空格不裁剪）。
       final mixedTextHtml = _sampleFormHtml(includeRequiredText: false).replaceFirst(
         '</tbody></table>\n\n  <input type="button" id="butSave"',
         '''
@@ -612,6 +662,8 @@ void main() {
       expect(builtWithComment.draft!.questionTexts[1], isNull);
       final overLong = buildEvaluationDraft(mixedForm, EvaluationPreset.full, commentText: '这是一段超过十个字限制的评语');
       expect(overLong.ok, isFalse);
+      final overLongWithTrailingSpace = buildEvaluationDraft(mixedForm, EvaluationPreset.full, commentText: '${'赞' * 10} ');
+      expect(overLongWithTrailingSpace.ok, isFalse);
 
       // P2-02：剩余 24 小时 30 分钟按分钟向上取整显示 2 天。
       final roundWithTime = _round();
@@ -664,24 +716,31 @@ void main() {
       final hugeRes = await hugeClient.submitEvaluation(form, draft, tempSave: false);
       expect((hugeRes.status, hugeRes.canRetry), (EvaluationWriteStatus.uncertain, false));
 
-      // R1-10：合法评价表单的暂存评语含「请重新登录」不得误判会话失效；真正登录失效页仍抛 SESSION_EXPIRED。
+      // R1-10：合法评价表单暂存评语含「请重新登录」以及两段合法脚本之间的普通正文含「如遇异常请重新登录」均不得误判会话失效；
+      // 真正登录失效页（含 location.replace / location.assign / 无引号登录 action）仍抛 SESSION_EXPIRED。
       final echoLoginWordHtml = _sampleFormHtml(tempSavedEcho: true).replaceFirst('示例意见', '如果系统提示请重新登录请刷新');
-      final echoClient = KingoClient(
-        school: _school,
-        client: MockClient((_) async => http.Response.bytes(
-          utf8.encode(echoLoginWordHtml),
-          200,
-          headers: {'content-type': 'text/html; charset=utf-8'},
-        )),
-      );
-      addTearDown(echoClient.dispose);
-      final parsedForm = await echoClient.fetchEvaluationForm(_round(), _course());
-      expect(parsedForm.questions[1].initialText, contains('请重新登录'));
+      final crossScriptBenignHtml = '<script>var a=1;</script><p>如遇异常请重新登录</p>${_sampleFormHtml()}<script>var b=2;</script>';
+      for (final benign in [echoLoginWordHtml, crossScriptBenignHtml]) {
+        final benignClient = KingoClient(
+          school: _school,
+          client: MockClient((_) async => http.Response.bytes(
+            utf8.encode(benign),
+            200,
+            headers: {'content-type': 'text/html; charset=utf-8'},
+          )),
+        );
+        addTearDown(benignClient.dispose);
+        final parsed = await benignClient.fetchEvaluationForm(_round(), _course());
+        expect(parsed.indicators, hasLength(3));
+      }
 
       for (final expiredHtml in [
         "<html><script>alert('请重新登录');location.href='/cas/login';</script></html>",
         "<html><script>alert('请重新登录');location.href='/cas/login';</script><form id='ActionForm'></form></html>",
+        "<html><script>location.replace('/cas/login');</script><form id='ActionForm'></form></html>",
+        "<html><script>location.assign('/cas/logon');</script><form id='ActionForm'></form></html>",
         "<html><form id='ActionForm' action='/cas/logon.action'></form></html>",
+        "<html><form action=/cas/logon.action></form><form id='ActionForm'></form></html>",
       ]) {
         final expiredClient = KingoClient(
           school: _school,

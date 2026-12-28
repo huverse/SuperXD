@@ -23,26 +23,28 @@ class EvaluationBatchItemResult {
     required this.status,
     this.message = '',
     this.retryable = false,
-    this.terminal = false,
+    this.terminalReason,
   });
 
   final EvaluationCourse course;
   final EvaluationBatchItemStatus status;
   final String message;
   final bool retryable;
-  final bool terminal;
+  final EvaluationTerminalReason? terminalReason;
+
+  bool get terminal => terminalReason != null;
 
   EvaluationBatchItemResult copyWith({
     EvaluationBatchItemStatus? status,
     String? message,
     bool? retryable,
-    bool? terminal,
+    EvaluationTerminalReason? terminalReason,
   }) => EvaluationBatchItemResult(
     course: course,
     status: status ?? this.status,
     message: message ?? this.message,
     retryable: retryable ?? this.retryable,
-    terminal: terminal ?? this.terminal,
+    terminalReason: terminalReason ?? this.terminalReason,
   );
 }
 
@@ -359,7 +361,7 @@ class CampusEvaluationRunner {
               status: EvaluationBatchItemStatus.rejected,
               message: outcome.message,
               retryable: outcome.canRetry,
-              terminal: outcome.terminal,
+              terminalReason: outcome.terminalReason,
             );
             rejected++;
             processed++;

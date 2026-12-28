@@ -9,6 +9,7 @@ import 'package:superxd/domain/gateway_code.dart';
 import 'package:superxd/page/academic_page.dart';
 import 'package:superxd/page/evaluation_detail_page.dart';
 import 'package:superxd/page/evaluation_page.dart';
+import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
 
@@ -316,7 +317,7 @@ void main() {
     await tester.enterText(scoreField, '');
     await tester.pumpAndSettle();
 
-    // R1-05：单门文字题粘贴超长文本不得静默截断，且阻断提交（零 POST）。
+    // R1-05：单门文字题粘贴超长文本不得静默截断，保留原文且直接禁用暂存/提交按钮（零保存请求），快捷填分亦不清除超限提示。
     final textField = find.byType(TextField).last;
     await tester.ensureVisible(textField);
     await tester.pumpAndSettle();
@@ -325,6 +326,25 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<TextField>(textField).controller!.text.length, 201);
     expect(find.text('不能超过 200 个字'), findsOneWidget);
+    final tempBtnOver = tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '暂存'));
+    final submitBtnOver = tester.widget<FilledButton>(find.widgetWithText(FilledButton, '提交'));
+    expect(tempBtnOver.onPressed, isNull);
+    expect(submitBtnOver.onPressed, isNull);
+    await tester.tap(find.text('暂存'), warnIfMissed: false);
+    await tester.tap(find.text('提交'), warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(gw.tempSaveCount, 0);
+    expect(gw.submitCount, 0);
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, 600));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('满分'));
+    await tester.pumpAndSettle();
+    // 快捷填分后文字题超限仍阻止暂存与提交；先撤销快捷填分再清空超限文本回到空表状态。
+    expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, '提交')).onPressed, isNull);
+    await tester.tap(find.text('撤销'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(textField);
+    await tester.pumpAndSettle();
     await tester.enterText(textField, '');
     await tester.pumpAndSettle();
     await tester.drag(find.byType(CustomScrollView), const Offset(0, 600));
@@ -361,7 +381,7 @@ void main() {
     await tester.tap(find.text('确认提交'));
     await tester.pumpAndSettle();
     expect(gw.submitCount, 1);
-    expect(popResult, EvaluationDetailResult.submitted);
+    expect(popResult?.courseStatus, EvaluationDetailCourseStatus.submitted);
 
     // 已评只读态：无快捷填分、无底栏按钮、直接显示文字结果与「已评」。
     final done = _sampleCourse('C2', '编译原理', teacher: '合成教师丁', evaluated: true);
@@ -546,6 +566,40 @@ void main() {
     expect(find.text('未确认'), findsOneWidget);
     expect(find.text('刷新核对'), findsOneWidget);
 
+    // L1 P2 #1：核对列表返回 statusKnown=false 时保持锁定，绝不误解锁或误标暂不能评价。
+    gw.onListCourses = (_) async => GatewayResult(
+      ok: true,
+      source: 'edu',
+      fetchedAt: '2026-12-28T00:00:00Z',
+      data: [
+        const EvaluationCourse(
+          roundCode: '2026001',
+          xn: '2026',
+          xq: '0',
+          courseCode: 'C1',
+          displayCode: 'C1',
+          courseName: '离散数学',
+          teacherId: 'T-C1',
+          teacherWorkNo: 'T-C1',
+          teacherName: '合成教师甲',
+          classCode: 'CLS-C1',
+          credit: '2.0',
+          categoryCode: '01',
+          categoryName: '理论',
+          isLeadTeacher: '1',
+          subjectCode: '20',
+          templateCode: '001',
+          evaluated: false,
+          tempSaved: false,
+          statusKnown: false,
+        ),
+      ],
+    );
+    await tester.tap(find.text('刷新核对'));
+    await tester.pumpAndSettle();
+    expect(find.text('未确认'), findsOneWidget);
+    expect(find.text('刷新核对'), findsOneWidget);
+
     // 核对结果 1：教务已登记 evaluated=true -> 摘要变「已评」（绝不写「暂不能评价」），返回 submitted。
     gw.onListCourses = (_) async => GatewayResult(
       ok: true,
@@ -560,7 +614,7 @@ void main() {
     expect(find.text('未确认'), findsNothing);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
-    expect(verifiedPopResult, EvaluationDetailResult.submitted);
+    expect(verifiedPopResult?.courseStatus, EvaluationDetailCourseStatus.submitted);
 
     // 核对结果 2：教务尚未登记 evaluated=false -> 解锁可编辑，返回 needsRefresh。
     verifiedPopResult = null;
@@ -584,7 +638,8 @@ void main() {
     expect(find.text('提交'), findsOneWidget);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
-    expect(verifiedPopResult, EvaluationDetailResult.needsRefresh);
+    expect(verifiedPopResult?.courseStatus, EvaluationDetailCourseStatus.unchanged);
+    expect(verifiedPopResult?.needsRefresh, isTrue);
     gw.onListCourses = null;
 
     // L1-3：截止未评写「已截止」，开放但只读保存禁用写「暂不能评价」，均不得写「已评」。
@@ -608,12 +663,13 @@ void main() {
     expect(find.textContaining('已评'), findsNothing);
     gw.formBuilder = null;
 
-    // R1-07：刷新时轮次 A 消失、轮次 B 开放但 B 取课失败，页面不得把 B 轮标题与 A 轮课程混配。
+    // R1-07：刷新时轮次 [A, C] 变为 [B] 且 B 取课失败，不仅冻结轮次甲写入口，而且轮次下拉被禁用、不可靠切到丙解除冻结。
     final roundA = _openRound(code: 'A', label: '2026-2027学年第一学期轮次甲');
+    final roundC = _openRound(code: 'C', label: '2026-2027学年第一学期轮次丙');
     final roundB = _openRound(code: 'B', label: '2026-2027学年第一学期轮次乙');
     final courseA = _sampleCourse('CA', '轮次甲课程');
     gw
-      ..rounds = [roundA]
+      ..rounds = [roundA, roundC]
       ..courses = [courseA]
       ..onListRounds = null
       ..onListCourses = null;
@@ -631,24 +687,30 @@ void main() {
     );
     await tester.tap(find.byTooltip('刷新'));
     await tester.pumpAndSettle();
-    // 仍保持原一致快照（轮次甲 + 轮次甲课程），且冻结轮次甲写入口（不再显示一键评教，点击课程不发请求）。
+    // 仍保持原一致快照（轮次甲 + 轮次甲课程），且冻结轮次甲写入口与轮次下拉（点击轮次下拉无弹出项，点击课程不发请求）。
     expect(find.textContaining('第一学期轮次乙'), findsNothing);
-    expect(find.textContaining('第一学期轮次甲'), findsOneWidget);
+    expect(find.textContaining('第一学期轮次甲'), findsWidgets);
     expect(find.text('轮次甲课程'), findsOneWidget);
     expect(find.text('一键评教'), findsNothing);
     expect(find.text('重新刷新'), findsOneWidget);
+    final staleMenu = find.byType(CampusMenuField<String>);
+    expect(tester.widget<CampusMenuField<String>>(staleMenu).onChanged, isNull);
+    await tester.tap(staleMenu);
+    await tester.pumpAndSettle();
+    expect(find.text('2026-2027学年第一学期轮次丙'), findsNothing);
     final fetchBeforeStaleTap = gw.fetchFormCount;
     await tester.tap(find.text('轮次甲课程'));
     await tester.pumpAndSettle();
     expect(gw.fetchFormCount, fetchBeforeStaleTap);
 
-    // R1-05：批量评语粘贴 501 字不静默截断，显示超限并禁用提交。
+    // R1-05：批量评语粘贴 500 字 + 1 尾空格（501 字）不静默截断或 trim，显示超限并禁用提交（零保存）。
     gw
       ..rounds = [openRound]
       ..courses = [pending]
       ..onListRounds = null
       ..onListCourses = null
-      ..onSubmit = null;
+      ..onSubmit = null
+      ..submitCount = 0;
     await tester.pumpWidget(const SizedBox());
     await tester.pumpWidget(_app(EvaluationPage(gateway: gw, now: () => DateTime(2026, 12, 28))));
     await tester.pumpAndSettle();
@@ -657,15 +719,56 @@ void main() {
     await tester.tap(find.text('满分'));
     await tester.pumpAndSettle();
     final batchCommentField = find.byType(TextField).last;
-    await tester.enterText(batchCommentField, '赞' * 501);
+    await tester.enterText(batchCommentField, '${'赞' * 500} ');
     await tester.pumpAndSettle();
     expect(tester.widget<TextField>(batchCommentField).controller!.text.length, 501);
     expect(find.text('评语超出字数上限'), findsOneWidget);
+    final batchSubmitBtn = tester.widget<FilledButton>(find.widgetWithText(FilledButton, '评语超出字数上限'));
+    expect(batchSubmitBtn.onPressed, isNull);
+    await tester.tap(find.text('评语超出字数上限'), warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(gw.submitCount, 0);
     await tester.tap(find.byTooltip('关闭'));
     await tester.pumpAndSettle();
 
-    // R1-06：单门提交后即使校端刷新返回滞后列表（仍报 evaluated=false），该门仍保持已提交保护，不进批量。
-    gw.submitCount = 0;
+    // R1-06：单门提交后即使切换轮次再切回、或服务端先返回已评后抖动返回待评，该门仍保持已提交保护，不进批量。
+    final roundOther = _openRound(code: '2026002', label: '2026-2027学年实践评教');
+    final otherCourse = EvaluationCourse(
+      roundCode: '2026002',
+      xn: '2026',
+      xq: '0',
+      courseCode: 'P2',
+      displayCode: 'P2',
+      courseName: '实践课',
+      teacherId: 'T-P2',
+      teacherWorkNo: 'T-P2',
+      teacherName: '合成教师乙',
+      classCode: 'CLS-P2',
+      credit: '1.0',
+      categoryCode: '01',
+      categoryName: '实践',
+      isLeadTeacher: '1',
+      subjectCode: '20',
+      templateCode: '001',
+      evaluated: false,
+      tempSaved: false,
+    );
+    var openRoundEvaluatedEcho = false;
+    gw
+      ..rounds = [openRound, roundOther]
+      ..courses = [pending]
+      ..onListCourses = ((r) async => GatewayResult(
+        ok: true,
+        source: 'edu',
+        fetchedAt: '2026-12-28T00:00:00Z',
+        data: r.roundCode == openRound.roundCode
+            ? [pending.copyWith(evaluated: openRoundEvaluatedEcho)]
+            : [otherCourse],
+      ))
+      ..submitCount = 0;
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(_app(EvaluationPage(gateway: gw, now: () => DateTime(2026, 12, 28))));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('离散数学'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('满分'));
@@ -674,12 +777,28 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('确认提交'));
     await tester.pumpAndSettle();
-    // 等待 4 秒底部提示消失后，课程行仍持久显示「已提交」，且不再开放一键评教。
     await tester.pump(const Duration(seconds: 5));
     await tester.pumpAndSettle();
     expect(gw.submitCount, 1);
     expect(find.text('已提交'), findsOneWidget);
     expect(find.text('一键评教'), findsNothing);
+    // 先刷新收到已评，再切换至其他轮次，再切回并收到服务端抖动待评 -> 仍保持已提交保护！
+    openRoundEvaluatedEcho = true;
+    await tester.tap(find.byTooltip('刷新'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(CampusMenuField<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('2026-2027学年实践评教').last);
+    await tester.pumpAndSettle();
+    expect(find.text('实践课'), findsOneWidget);
+    openRoundEvaluatedEcho = false;
+    await tester.tap(find.byType(CampusMenuField<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(openRound.displayTitle).last);
+    await tester.pumpAndSettle();
+    expect(find.text('已提交'), findsOneWidget);
+    expect(find.text('一键评教'), findsNothing);
+    gw.onListCourses = null;
 
     // R1-13：单门暂存后提交遇 406 返回父页不触发自动刷新，且课程行、轮次切换与刷新均停止立即重试。
     var roundRefreshCalls = 0;
@@ -750,6 +869,178 @@ void main() {
     expect(find.text('暂存'), findsNothing);
     expect(find.text('提交'), findsNothing);
     expect(find.text('教务提示请求太过频繁，请稍后再试'), findsWidgets);
+
+    // L1 P1 + L2 P0/P1（R1-13 + R1-01 截止终态）：
+    // 1) 提交未确认与暂存未确认 -> 点击刷新核对遇 406 -> 系统返回父页：
+    //    保留「未确认」且零新增请求；推进 61 秒冷却到期后自动恢复底栏「刷新核对」，该行仍锁且不进批量；刷新成功后才恢复。
+    for (final viaTempSave in [false, true]) {
+      var fakeClock = DateTime(2026, 12, 28, 12, 0, 0);
+      var roundsCount = 0;
+      var verifyHit406 = true;
+      final cUnc = _sampleCourse(viaTempSave ? 'UT1' : 'US1', viaTempSave ? '暂存未确认课' : '提交未确认课');
+      gw
+        ..rounds = [openRound]
+        ..courses = [cUnc]
+        ..onListRounds = () async {
+          roundsCount++;
+          return GatewayResult(ok: true, source: 'edu', fetchedAt: '2026-12-28T00:00:00Z', data: gw.rounds);
+        }
+        ..onListCourses = ((_) async => verifyHit406
+            ? const GatewayResult(ok: false, source: 'edu', fetchedAt: '2026-12-28T00:00:00Z', error: GatewayError(code: GatewayCode.rateLimited, message: '教务提示请求太过频繁，请稍后再试'))
+            : GatewayResult(ok: true, source: 'edu', fetchedAt: '2026-12-28T00:00:00Z', data: [cUnc]))
+        ..onSubmit = ((_, _, _) async => GatewayResult(
+          ok: true,
+          source: 'edu',
+          fetchedAt: '2026-12-28T00:00:00Z',
+          data: EvaluationWriteOutcome(status: EvaluationWriteStatus.uncertain, message: '结果未确认', tempSave: viaTempSave),
+        ));
+      // 首次拉课允许成功，进入详情后再切为 406。
+      verifyHit406 = false;
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(_app(EvaluationPage(gateway: gw, now: () => fakeClock)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(cUnc.courseName));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('满分'));
+      await tester.pumpAndSettle();
+      if (viaTempSave) {
+        await tester.tap(find.text('暂存'));
+        await tester.pumpAndSettle();
+      } else {
+        await tester.tap(find.text('提交'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('确认提交'));
+        await tester.pumpAndSettle();
+      }
+      verifyHit406 = true;
+      await tester.tap(find.text('刷新核对'));
+      await tester.pumpAndSettle();
+      final roundsBeforePop = roundsCount;
+      final formsBeforePop = gw.fetchFormCount;
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      // 返回列表立刻保留「未确认」且零新增请求。
+      expect(roundsCount, roundsBeforePop);
+      expect(find.text('未确认'), findsOneWidget);
+      expect(find.text('一键评教'), findsNothing);
+      // 推进假时钟 61 秒并触发冷却到期定时器：底栏自动恢复为「刷新核对」，该行仍不可进、不进批量。
+      fakeClock = fakeClock.add(const Duration(seconds: 61));
+      await tester.pump(const Duration(seconds: 61));
+      await tester.pumpAndSettle();
+      expect(find.text('未确认'), findsOneWidget);
+      expect(find.text('刷新核对'), findsOneWidget);
+      expect(find.text('一键评教'), findsNothing);
+      await tester.tap(find.text(cUnc.courseName));
+      await tester.pumpAndSettle();
+      expect(gw.fetchFormCount, formsBeforePop);
+      // 刷新成功后恢复为正常待评。
+      verifyHit406 = false;
+      await tester.tap(find.text('刷新核对'));
+      await tester.pumpAndSettle();
+      expect(find.text('未确认'), findsNothing);
+      expect(find.text('一键评教'), findsOneWidget);
+    }
+
+    // 2) R1-13：核对列表已返回 evaluated=true，但随后拉只读表遇 406 -> 保留已提交且禁止父页立即刷新。
+    var clock2 = DateTime(2026, 12, 28, 13, 0, 0);
+    var rounds2 = 0;
+    final cEval406 = _sampleCourse('E406', '核对已评限流课');
+    var formHit406 = false;
+    var courseEvaluatedNow = false;
+    gw
+      ..rounds = [openRound]
+      ..courses = [cEval406]
+      ..onListRounds = () async {
+        rounds2++;
+        return GatewayResult(ok: true, source: 'edu', fetchedAt: '2026-12-28T00:00:00Z', data: gw.rounds);
+      }
+      ..onListCourses = ((_) async => GatewayResult(
+        ok: true,
+        source: 'edu',
+        fetchedAt: '2026-12-28T00:00:00Z',
+        data: [cEval406.copyWith(evaluated: courseEvaluatedNow)],
+      ))
+      ..onFetchForm = ((r, c) async => formHit406
+          ? const GatewayResult(ok: false, source: 'edu', fetchedAt: '2026-12-28T00:00:00Z', error: GatewayError(code: GatewayCode.rateLimited, message: '教务提示请求太过频繁，请稍后再试'))
+          : GatewayResult(ok: true, source: 'edu', fetchedAt: '2026-12-28T00:00:00Z', data: _sampleForm(r, c)))
+      ..onSubmit = ((_, _, _) async => const GatewayResult(
+        ok: true,
+        source: 'edu',
+        fetchedAt: '2026-12-28T00:00:00Z',
+        data: EvaluationWriteOutcome(status: EvaluationWriteStatus.uncertain, message: '结果未确认'),
+      ));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(_app(EvaluationPage(gateway: gw, now: () => clock2)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('核对已评限流课'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('满分'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('提交'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认提交'));
+    await tester.pumpAndSettle();
+    courseEvaluatedNow = true;
+    formHit406 = true;
+    final roundsBeforeEval406 = rounds2;
+    await tester.tap(find.text('刷新核对'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    // 直接弹出回父页、记为已提交、且因限流绝不发起父页自动刷新！
+    expect(rounds2, roundsBeforeEval406);
+    expect(find.text('已提交'), findsOneWidget);
+    expect(find.text('一键评教'), findsNothing);
+    // 清理冷却定时器。
+    clock2 = clock2.add(const Duration(seconds: 61));
+    await tester.pump(const Duration(seconds: 61));
+    gw.onFetchForm = null;
+
+    // 3) R1-01：详情提交或暂存收到「评价已截止」终态 -> 返回列表持久锁定「暂不能评」，滞后刷新亦不重新开放批量。
+    for (final viaTemp in [false, true]) {
+      final cClosed = _sampleCourse(viaTemp ? 'CL_T' : 'CL_S', viaTemp ? '暂存截止课' : '提交截止课');
+      gw
+        ..rounds = [openRound]
+        ..courses = [cClosed]
+        ..onListRounds = null
+        ..onListCourses = null
+        ..onSubmit = (_, _, tempSave) async => GatewayResult(
+          ok: true,
+          source: 'edu',
+          fetchedAt: '2026-12-28T00:00:00Z',
+          data: EvaluationWriteOutcome(
+            status: EvaluationWriteStatus.rejected,
+            message: '当前不在评价时间内',
+            tempSave: tempSave,
+            retryable: false,
+            terminalReason: EvaluationTerminalReason.roundClosed,
+          ),
+        );
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(_app(EvaluationPage(gateway: gw, now: () => DateTime(2026, 12, 28))));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(cClosed.courseName));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('满分'));
+      await tester.pumpAndSettle();
+      if (viaTemp) {
+        await tester.tap(find.text('暂存'));
+        await tester.pumpAndSettle();
+      } else {
+        await tester.tap(find.text('提交'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('确认提交'));
+        await tester.pumpAndSettle();
+      }
+      // 详情立即锁定为只读，无底栏写入按钮。
+      expect(find.text('提交'), findsNothing);
+      expect(find.text('暂存'), findsNothing);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      // 即使父页刷新返回滞后开放列表，仍持久显示「暂不能评」且不开放一键评教。
+      expect(find.text('暂不能评'), findsOneWidget);
+      expect(find.text('一键评教'), findsNothing);
+    }
   });
 
   testWidgets('多屏宽 × 两档字号 × 深浅色与 360dp 分数框左右排布局校验（P2-1/P2-10）', (tester) async {

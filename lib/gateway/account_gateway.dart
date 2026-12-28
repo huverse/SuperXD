@@ -86,6 +86,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
   _PendingLogin? _pending;
   int _generation = 0;
   int _attemptEpoch = 0;
+  int _syncCancelEpoch = 0;
   bool _changing = false;
   bool _closed = false;
 
@@ -112,6 +113,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
 
   // 仅中断非隔离的常规教务同步请求（用于后台自动同步转交前台时收到系统叫停/超时），不误伤同账号独立运行的前台评教操作及其触发的会话恢复（R1-12）。
   void cancelSyncRequests() {
+    _syncCancelEpoch++;
     final adapter = _active?.gateway.adapter;
     if (adapter is KingoAdapter) {
       adapter.cancelSyncRequests();
@@ -449,7 +451,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
         _isPending(pending)
         ? _active
         : null;
-    prePaused?.pauseEvaluation();
+    final prePauseToken = prePaused?.pauseEvaluation();
     return _transition.synchronized(() async {
       var switched = false;
       try {
@@ -500,7 +502,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
         }
       } finally {
         if (!switched && prePaused != null && identical(_active, prePaused)) {
-          prePaused.resume();
+          prePaused.resume(prePauseToken);
         }
       }
     });
@@ -524,6 +526,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
       if (!_isPending(pending)) throw const _CancelledAccountSwitch();
     }
     _changing = true;
+    final activatePauseToken = old?.pauseEvaluation();
     try {
       // 所有旧任务固定绑定旧库；同账号也要 drain，避免旧失效响应清除新会话。
       await _pause(old);
@@ -619,7 +622,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
           }
         }
         if (database != null && !sameAccount) await database.close();
-        old?.resume();
+        old?.resume(activatePauseToken);
       }
       return error is _CancelledAccountSwitch ? _changed() : _fail(GatewayCode.localStorageFailed, '账号切换未完成，请重试');
     } finally {
@@ -660,14 +663,16 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
   Future<void> expireSession() { _cancelRecovery(); return _logout(forget: false); }
 
   Future<void> _logout({required bool forget}) {
-    // 进入切换锁队列前同步撤销当前账号的评教派发资格，消除锁等待窗口内的旧账号发包（R1-02）。
-    if (!_closed) _active?.pauseEvaluation();
+    // 进入切换锁队列前同步获取独立暂停令牌撤销当前账号评教派发资格，消除锁等待窗口及重叠退出回滚误恢复（R1-02）。
+    final prePaused = _closed ? null : _active;
+    final prePauseToken = prePaused?.pauseEvaluation();
     return _transition.synchronized(() async {
       if (_closed) return;
       _cancelPending();
       _discardChange();
       _changing = true;
       final old = _active;
+      final lockPauseToken = identical(old, prePaused) ? null : old?.pauseEvaluation();
       try {
         await _pause(old);
         if (forget && old != null) await credentials?.delete(store.keyOf(old.identity));
@@ -681,7 +686,8 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
         }
       } finally {
         _changing = false;
-        if (identical(_active, old)) old?.resume();
+        if (prePaused != null && identical(_active, prePaused)) prePaused.resume(prePauseToken);
+        if (lockPauseToken != null && old != null && identical(_active, old)) old.resume(lockPauseToken);
         if (_active == null) notifyListeners();
       }
     });
@@ -710,6 +716,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
       _discardChange();
       var imported = false;
       _changing = true;
+      final importPauseToken = context.pauseEvaluation();
       try {
         await _pause(context);
         final report = await store.importLegacy(context.identity, context.gateway.database);
@@ -725,7 +732,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
         campusLog('[AccountGateway] action=import_legacy errorType=${error.runtimeType}\n$stack');
         return _fail(GatewayCode.legacyImportFailed, '旧数据导入未完成，可重试；已有数据未被覆盖');
       } finally {
-        if (!imported) context.resume();
+        if (!imported) context.resume(importPauseToken);
         _changing = false;
         if (imported) notifyListeners();
       }
@@ -864,7 +871,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
         return _ok(true);
       }
       var swapped = false;
-      context.accepting = false;
+      final refreshPauseToken = context.pauseEvaluation();
       try {
         final database = context.gateway.database;
         final saved = await database.readSession();
@@ -893,7 +900,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
         swapped = true;
         return _ok(true);
       } finally {
-        context.accepting = true;
+        context.resume(refreshPauseToken);
         if (swapped) notifyListeners();
       }
     }),
@@ -902,10 +909,13 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
   Future<GatewayResult<T>> _dispatch<T>(
     Future<GatewayResult<T>> Function(EduCampusGateway gateway) operation, {
     bool recover = false,
+    bool isEvaluation = false,
     GatewayResult<T>? Function(GatewayResult<T> result)? onAccountChanged,
   }) async {
     final context = _active;
     final expectedGeneration = generation;
+    final syncEpoch = _syncCancelEpoch;
+    bool syncCancelled() => !isEvaluation && _syncCancelEpoch != syncEpoch;
     if (Zone.current[_leaseZone] case (final _AccountContext owner, final GatewayError? error)) {
       if (!identical(owner, context)) return _changed();
       if (recover && error != null) return _fail(error.code, error.message);
@@ -918,8 +928,10 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
     }
     if (recover && context.recovery != null) {
       final restored = await context.recovery!;
+      if (syncCancelled()) return _fail(GatewayCode.networkFailed, '同步已取消');
       if (!restored.ok) return _fail(restored.error!.code, restored.error!.message);
     }
+    if (syncCancelled()) return _fail(GatewayCode.networkFailed, '同步已取消');
     if (!identical(context, _active) || expectedGeneration != generation || !context.accepting) return _changed();
     final revision = context.sessionRevision;
     context.inflight++;
@@ -930,7 +942,9 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
       return onAccountChanged?.call(result) ?? _changed();
     }
     if (!recover || result.error?.code != GatewayCode.sessionExpired || credentials == null) return result;
+    if (syncCancelled()) return _fail(GatewayCode.networkFailed, '同步已取消');
     final restored = revision != context.sessionRevision ? _ok(true) : await _recover(context);
+    if (syncCancelled()) return _fail(GatewayCode.networkFailed, '同步已取消');
     if (!restored.ok) return _fail(restored.error!.code, restored.error!.message);
     if (!identical(context, _active) || expectedGeneration != generation || !context.accepting) return _changed();
     context.inflight++;
@@ -1109,6 +1123,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
       return await _dispatch(
         (gateway) => operation(gateway, effectiveCancel),
         recover: recover,
+        isEvaluation: true,
         onAccountChanged: onAccountChanged,
       );
     } finally {
@@ -1282,14 +1297,20 @@ class _AccountContext {
   int evaluationInflight = 0;
   bool accepting = true;
   EduCancelToken contextCancel = EduCancelToken();
+  final Set<Object> _pauseTokens = {};
   Completer<void>? _drained;
 
-  void pauseEvaluation() {
+  Object pauseEvaluation() {
+    final token = Object();
+    _pauseTokens.add(token);
     accepting = false;
     contextCancel.cancel();
+    return token;
   }
 
-  void resume() {
+  void resume([Object? token]) {
+    if (token != null) _pauseTokens.remove(token);
+    if (_pauseTokens.isNotEmpty) return;
     accepting = true;
     contextCancel = EduCancelToken();
   }
