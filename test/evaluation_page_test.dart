@@ -834,9 +834,13 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('确认提交'));
     await tester.pumpAndSettle();
-    // 回到父页触发刷新核对：首次刷新教务报已评 -> 升级为持久保护；二次刷新教务抖回待评 -> 仍显示已提交且不开放一键评教。
-    flapEvaluated = true;
+    // 回到父页触发刷新核对：即使中途轮次列表短暂清空，再刷新教务报已评仍升级为持久保护，抖回待评后仍显示已提交且不开放一键评教。
+    gw.rounds = const [];
     await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    gw.rounds = [openRound];
+    flapEvaluated = true;
+    await tester.tap(find.byTooltip('刷新'));
     await tester.pumpAndSettle();
     expect(find.text('95'), findsOneWidget);
     flapEvaluated = false;

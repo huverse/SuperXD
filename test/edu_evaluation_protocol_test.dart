@@ -312,6 +312,8 @@ void main() {
       expect(() => parseEvaluationCourses('<div>暂无评教记录，共 012 条</div>', _round()), throwsFormatException);
       expect(() => parseEvaluationCourses('<div>暂无评教记录，共计 12 条</div>', _round()), throwsFormatException);
       expect(() => parseEvaluationCourses('<div>暂无评教记录，第 1/2 页</div>', _round()), throwsFormatException);
+      expect(() => parseEvaluationCourses('<div>共计 0 条，页次：1/2</div>', _round()), throwsFormatException);
+      expect(() => parseEvaluationCourses('<div>暂无评教记录，页次：1/2</div>', _round()), throwsFormatException);
       expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink({...row2, 'kcdm': ''}, '0', '评价')}</td></tr></table>', _round()), throwsFormatException);
       expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink(row2, '0', '评价')}</td></tr></table><span>共 <b>12</b> 条</span>', _round()), throwsFormatException);
       expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink(row2, '0', '评价')}</td></tr></table><span>第 1 / 2 页</span>', _round()), throwsFormatException);
@@ -333,6 +335,8 @@ void main() {
       expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; tableId=50058.0&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
       expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; tableId=50058-x&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
       expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; tableId=50058%31&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
+      expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; ?tableId=50058,1&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
+      expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; ?x=tableId=50058&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
       expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; other_tableId=50058&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
     });
 
@@ -494,6 +498,17 @@ void main() {
 
       final dupQuestionCode = parseEvaluationForm(base.replaceFirst('tmbh="0012"', 'tmbh="0011"'), _round(), _course(), formReferer: '/pj');
       expect((dupQuestionCode.formIntegrityValid, dupQuestionCode.canSubmit), (false, false));
+
+      final conflictingOptionCode = parseEvaluationForm(
+        base.replaceFirst('id="wjr0_1" name="radio0" tmbh="0011"', 'id="wjr0_1" name="radio0" tmbh="0012"'),
+        _round(),
+        _course(),
+        formReferer: '/pj',
+      );
+      expect((conflictingOptionCode.formIntegrityValid, conflictingOptionCode.canSubmit), (false, false));
+
+      final scoreAsMode = parseEvaluationForm(base.replaceFirst('name="sel_scorecj0"', 'name="mode"'), _round(), _course(), formReferer: '/pj');
+      expect((scoreAsMode.formIntegrityValid, scoreAsMode.canSubmit), (false, false));
 
       final scoreAsPjlc = parseEvaluationForm(base.replaceFirst('name="sel_scorecj0"', 'name="pjlc"'), _round(), _course(), formReferer: '/pj');
       expect((scoreAsPjlc.formIntegrityValid, scoreAsPjlc.canSubmit), (false, false));
@@ -723,8 +738,8 @@ void main() {
       final missingDjdmForm = parseEvaluationForm(missingDjdmHtml, _round(), _course(), formReferer: '/pj');
       expect((missingDjdmForm.formIntegrityValid, missingDjdmForm.canSubmit), (false, false));
 
-      // R1-04 严格三段等级值：残缺编码、缺失分值、超精度小数与溢出巨值均阻断，绝不回退标签文本（5分）或触发十分位溢出。
-      for (final brokenValue in ['5@OLD', '5@@01', '5@0002@', '@0002@01', '5.00000001@0002@01', '10000000000000000000@0002@01']) {
+      // R1-04 严格三段等级值：残缺编码、缺失分值、尾随空格、超精度小数与溢出巨值均阻断，绝不回退标签文本（5分）或触发十分位溢出。
+      for (final brokenValue in ['5@OLD', '5@@01', '5@0002@', '@0002@01', '5.0 @0002@01', '5.00000001@0002@01', '10000000000000000000@0002@01']) {
         final brokenForm = parseEvaluationForm(
           _sampleFormHtml().replaceFirst('value="5@0002@01"', 'value="$brokenValue"'),
           _round(),
@@ -812,7 +827,8 @@ void main() {
       // 真正登录失效页（含 location.replace / location.assign / 无引号登录 action）仍抛 SESSION_EXPIRED。
       final echoLoginWordHtml = _sampleFormHtml(tempSavedEcho: true).replaceFirst('示例意见', '如果系统提示请重新登录请刷新');
       final crossScriptBenignHtml = '<script>var a=1;</script><p>如遇异常请重新登录</p>${_sampleFormHtml()}<script>var b=2;</script>';
-      for (final benign in [echoLoginWordHtml, crossScriptBenignHtml]) {
+      final benignOnloadAlertHtml = _sampleFormHtml().replaceFirst('<body>', '<body onload="alert(\'如遇异常请重新登录\')">');
+      for (final benign in [echoLoginWordHtml, crossScriptBenignHtml, benignOnloadAlertHtml]) {
         final benignClient = KingoClient(
           school: _school,
           client: MockClient((_) async => http.Response.bytes(

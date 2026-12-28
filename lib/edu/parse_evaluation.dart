@@ -38,6 +38,7 @@ const _reservedDynamicControlNames = {
   'wspjZbpjWjdcForm.pjzt_m',
   'wspjZbpjWjdcForm.ypflag',
   'wspjZbpjWjdcForm.yptwflag',
+  'wspjZbpjWjdcForm.mode',
   'pjlc',
   'xn',
   'xq',
@@ -50,6 +51,7 @@ const _reservedDynamicControlNames = {
   'ypflag',
   'yptwflag',
   'sfyp',
+  'mode',
   'zbmb',
   'wjmb',
   'zbmbdm',
@@ -89,7 +91,7 @@ String resolveEvaluationTableId(String entryHtml, String rootPathJs) {
     target = '50058';
   }
   final exactTableId = RegExp(
-    r'''(?:^|[?&\s'"=])tableId=''' + RegExp.escape(target) + r'''(?:$|[&'"\s;<>,)])''',
+    r'''(?:^|[?&\s'"])tableId=''' + RegExp.escape(target) + r'''(?:$|[&'"\s;<>])''',
   ).hasMatch(entryHtml);
   if (!_verifiedTableIds.contains(target) || !exactTableId) {
     throw FormatException('未识别的评教表格配置（$target）');
@@ -152,7 +154,7 @@ List<EvaluationCourse> parseEvaluationCourses(String body, EvaluationRound round
     // 统一先执行总数与分页冲突检查，避免「共 012 条」「共计 12 条」「第 1/2 页」被空态分支提前放行（R1-08）。
     final hasNonZeroTotal = RegExp(r'(?:总共|共计|共)\s*0*[1-9][0-9]*\s*(?:条|门)').hasMatch(domText);
     final hasMultiPage = RegExp(
-      r'第\s*[0-9]+\s*/\s*0*(?:[2-9][0-9]*|1[0-9]+)\s*页|(?:总共|共计|共)\s*0*(?:[2-9][0-9]*|1[0-9]+)\s*页',
+      r'(?:第\s*[0-9]+\s*/\s*|页次[:：]\s*[0-9]+\s*/\s*)0*(?:[2-9][0-9]*|1[0-9]+)(?:\s*页)?|(?:总共|共计|共)\s*0*(?:[2-9][0-9]*|1[0-9]+)\s*页',
     ).hasMatch(domText);
     final hasExplicitEmpty = !looksLikeError &&
         !hasNonZeroTotal &&
@@ -542,7 +544,7 @@ EvaluationForm parseEvaluationForm(
         if (valueParts.length != 3) {
           failIntegrity('评价指标选项格式异常，已阻止提交');
         } else {
-          final rawScore = valueParts[0].trim();
+          final rawScore = valueParts[0];
           final embeddedCode = valueParts[1].trim();
           final embeddedGrade = valueParts[2].trim();
           final parsedScore = _strictScoreToken.hasMatch(rawScore) ? double.tryParse(rawScore) : null;
@@ -677,7 +679,14 @@ EvaluationForm parseEvaluationForm(
           failIntegrity('问卷必填标记异常，已阻止提交');
         }
         if (btRaw == '1') required = true;
-        if (code.isEmpty) code = (inp.attributes['tmbh'] ?? '').trim();
+        final inpCode = (inp.attributes['tmbh'] ?? '').trim();
+        if (inpCode.isNotEmpty) {
+          if (code.isEmpty) {
+            code = inpCode;
+          } else if (inpCode != code) {
+            failIntegrity('问卷题目选项题号不一致，已阻止提交');
+          }
+        }
         if (inp.attributes.containsKey('checked')) selected.add(value);
         options.add(EvaluationOption(
           value: value,

@@ -163,8 +163,8 @@ class _EvaluationPageState extends State<EvaluationPage> {
   // - 刷新列表缺失该课或状态冲突时维持 _locallyUncertain 锁定；仅明确状态且未评时解除未确认。
   void _reconcileAfterFreshCourses(String? roundCode, List<EvaluationCourse> freshCourses) {
     if (roundCode == null) {
+      // 轮次列表短暂清空时仅清理临时暂存，保留本地未确认保护直至同键课程状态明确（R1-06）。
       _locallyTempSaved.clear();
-      _locallyUncertain.clear();
       return;
     }
     _locallyTempSaved.removeWhere((key) => key.startsWith('$roundCode|'));
@@ -1044,6 +1044,8 @@ class _EvaluationPageState extends State<EvaluationPage> {
       statusColor = palette.primary;
     } else if (_locallyTerminalClosed.contains(course.key)) {
       statusText = '暂不能评';
+    } else if (_locallyTempSaved.contains(course.key)) {
+      statusText = '已暂存';
     } else if (batchItem != null) {
       switch (batchItem.status) {
         case EvaluationBatchItemStatus.waiting:

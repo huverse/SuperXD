@@ -220,10 +220,10 @@ extension KingoClientEvaluation on KingoClient {
         return true;
       }
     }
-    // 同样按 DOM 检查自动执行的 onload 登录跳转与 meta refresh（R1-10），避免跨脚本或用户回显误判。
+    // 同样按 DOM 检查自动执行的 onload 登录跳转与 meta refresh（R1-10），不因无跳转 onload 提示文本误判。
     for (final el in doc.querySelectorAll('[onload]')) {
       final handler = el.attributes['onload'] ?? '';
-      if (_scriptRedirectPattern.hasMatch(handler) || _scriptExpiredPattern.hasMatch(handler)) {
+      if (_scriptRedirectPattern.hasMatch(handler)) {
         return true;
       }
     }
