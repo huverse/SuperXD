@@ -8,28 +8,67 @@ const evaluationMaxIndicators = 200;
 const evaluationMaxQuestions = 200;
 const evaluationMaxOptionsPerItem = 50;
 
-// 轻量单次操作取消信号：隔离单次评教/批量任务取消，不误伤同一账号的其他教务操作。
+// 轻量单次操作取消信号：同步传播取消状态（消除微任务竞态 R1-02），支持可解除监听与 dispose() 解绑（消除 R2-01 内存滞留）。
 class EduCancelToken {
-  final Completer<void> _completer = Completer<void>();
+  bool _cancelled = false;
+  Completer<void>? _completer;
+  final Set<void Function()> _listeners = {};
+  final List<void Function()> _unlinks = [];
 
-  bool get isCancelled => _completer.isCompleted;
-  Future<void> get future => _completer.future;
+  bool get isCancelled => _cancelled;
 
-  void cancel() {
-    if (!_completer.isCompleted) _completer.complete();
+  Future<void> get future {
+    if (_cancelled) return Future<void>.value();
+    return (_completer ??= Completer<void>()).future;
   }
 
-  // 合并两个取消信号（例如调用方取消 + 账号上下文失效取消），任一触发即同步取消返回令牌。
+  void Function() addListener(void Function() listener) {
+    if (_cancelled) {
+      listener();
+      return _noop;
+    }
+    _listeners.add(listener);
+    return () => _listeners.remove(listener);
+  }
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    final listeners = _listeners.toList(growable: false);
+    _listeners.clear();
+    for (final listener in listeners) {
+      listener();
+    }
+    final completer = _completer;
+    if (completer != null && !completer.isCompleted) completer.complete();
+    dispose();
+  }
+
+  // 操作结束时在 finally 调用，解除与父令牌的监听关联，让已完成请求与答案字节立即可被 GC 回收。
+  void dispose() {
+    final unlinks = _unlinks.toList(growable: false);
+    _unlinks.clear();
+    for (final unlink in unlinks) {
+      unlink();
+    }
+  }
+
+  // 合并两个取消信号：任一父令牌取消即同步置位，不依赖微任务调度；调用方在 finally 中调用 dispose() 解绑。
   static EduCancelToken link(EduCancelToken a, EduCancelToken? b) {
     final combined = EduCancelToken();
     if (a.isCancelled || (b?.isCancelled ?? false)) {
       combined.cancel();
       return combined;
     }
-    a.future.then((_) => combined.cancel());
-    b?.future.then((_) => combined.cancel());
+    void propagate() => combined.cancel();
+    combined._unlinks.add(a.addListener(propagate));
+    if (b != null) {
+      combined._unlinks.add(b.addListener(propagate));
+    }
     return combined;
   }
+
+  static void _noop() {}
 }
 
 // 评价轮次（如「2026-2027学年第一学期学生评教」）。
@@ -486,25 +525,25 @@ class EvaluationDraft {
   double? totalScore(EvaluationForm form) {
     if (form.indicators.isEmpty) return null;
     var hasAny = false;
-    var sum = 0.0;
+    var sumTenths = 0;
     for (final item in form.indicators) {
       if (item.type == EvaluationIndicatorType.radio) {
         final selected = indicatorOptions[item.index];
         if (selected == null || selected.isEmpty) continue;
         final match = item.options.where((o) => o.value == selected).firstOrNull;
-        if (match?.numericScore case final score?) {
-          sum += score;
+        if (match?.numericScore case final score? when isValidEvaluationScoreNumber(score)) {
+          sumTenths += (score * 10).round();
           hasAny = true;
         }
       } else {
         final score = indicatorScores[item.index];
-        if (score != null && score.isFinite) {
-          sum += score;
+        if (score != null && isValidEvaluationScoreNumber(score)) {
+          sumTenths += (score * 10).round();
           hasAny = true;
         }
       }
     }
-    return hasAny ? (sum * 100).round() / 100 : null;
+    return hasAny ? sumTenths / 10.0 : null;
   }
 
   bool matches(EvaluationDraft other) {
@@ -593,7 +632,20 @@ EvaluationOption? _pickScoredOption(List<EvaluationOption> options, double ratio
   return best;
 }
 
-// 批量与单门快捷填分共用指标填分算法：仅明确选择「高分微调」时主动调整末项，绝不静默降分违背用户选择。
+bool _matchesRangeStep(double value, double minScore, double step) {
+  if (step <= 0 || !step.isFinite) return true;
+  final offset = (value - minScore) / step;
+  return (offset - offset.roundToDouble()).abs() <= 1e-4;
+}
+
+String _radioValueGradeCode(String value) {
+  final parts = value.split('@');
+  return parts.length >= 3 ? parts[2].trim() : '';
+}
+
+// 批量与单门快捷填分共用指标填分算法：
+// - 满分/自定义 100% 必须精确匹配 item.maxScore，无法按协议精度或滑块步长表示时明确拒绝（绝不静默降分，R1-04）；
+// - 仅明确选择「高分微调」时主动调低末项。
 ({Map<int, double> scores, Map<int, String> options, int filledCount, String? error}) _fillIndicatorsForPreset(
   EvaluationForm form,
   EvaluationPreset preset, {
@@ -619,15 +671,34 @@ EvaluationOption? _pickScoredOption(List<EvaluationOption> options, double ratio
       if (picked == null) {
         return (scores: scores, options: indOpts, filledCount: filled, error: '指标选项无法识别分值顺序，需单独评价');
       }
+      if (picked.numericScore != null && !isValidEvaluationScoreNumber(picked.numericScore!)) {
+        return (scores: scores, options: indOpts, filledCount: filled, error: '指标选项分值精度异常，需单独评价');
+      }
       indOpts[item.index] = picked.value;
+      filled++;
+    } else if (ratio >= 0.999 && !isLastVaried) {
+      // 满分或自定义 100% 必须精确给出最高分；若上限本身超精度或滑块步长不可达，跳过而非静默降分（R1-04）。
+      if (!isValidEvaluationScoreNumber(item.maxScore)) {
+        return (scores: scores, options: indOpts, filledCount: filled, error: '满分分值无法按一位小数表示，需单独评价');
+      }
+      if (item.type == EvaluationIndicatorType.range && !_matchesRangeStep(item.maxScore, item.minScore, item.step)) {
+        return (scores: scores, options: indOpts, filledCount: filled, error: '滑块步长无法精确取到满分，需单独评价');
+      }
+      scores[item.index] = (item.maxScore * 10).round() / 10;
       filled++;
     } else {
       final raw = ratio >= 0.999 ? item.maxScore : item.minScore + (item.maxScore - item.minScore) * ratio;
       var value = _quantizeScore(raw, item.minScore, item.maxScore, item.step);
       if (isLastVaried && item.maxScore > item.minScore) {
-        final step = item.step > 0 ? item.step : 1.0;
-        final lower = _quantizeScore(value - step, item.minScore, item.maxScore, step);
-        value = lower < value ? lower : _quantizeScore(value + step, item.minScore, item.maxScore, step);
+        final step = item.step > 0 && item.step.isFinite ? item.step : 1.0;
+        final lower = _quantizeScore(item.maxScore - step, item.minScore, item.maxScore, step);
+        value = lower < item.maxScore ? lower : _quantizeScore(value - 0.5, item.minScore, item.maxScore, 0.5);
+      }
+      if (!isValidEvaluationScoreNumber(value)) {
+        return (scores: scores, options: indOpts, filledCount: filled, error: '自动算分精度异常，需单独评价');
+      }
+      if (item.type == EvaluationIndicatorType.range && !_matchesRangeStep(value, item.minScore, item.step)) {
+        return (scores: scores, options: indOpts, filledCount: filled, error: '滑块步长不匹配，需单独评价');
       }
       scores[item.index] = value;
       filled++;
@@ -833,11 +904,20 @@ EvaluationValidationResult validateEvaluationDraft(
         issues[key] = '选项无效';
         continue;
       }
-      if (!opt.isTopGrade && opt.gradeCode != '01') allTop = false;
+      if (opt.numericScore != null && !isValidEvaluationScoreNumber(opt.numericScore!)) {
+        issues[key] = '选项分值格式异常';
+        continue;
+      }
+      final embeddedGrade = _radioValueGradeCode(opt.value);
+      final isOptTop = opt.isTopGrade ||
+          opt.gradeCode == '01' ||
+          embeddedGrade == '01' ||
+          (opt.numericScore != null && item.maxScore > item.minScore && (opt.numericScore! - item.maxScore).abs() <= 1e-6);
+      if (!isOptTop) allTop = false;
       // 混合数值与等级题统一优先按分值比对，避免数值 5 与等级 5分被判成不同值漏检防全同。
       final cmp = opt.numericScore != null
           ? 'score:${formatEvaluationScore(opt.numericScore!)}'
-          : 'grade:${opt.gradeCode.isNotEmpty ? opt.gradeCode : opt.value}';
+          : 'grade:${opt.gradeCode.isNotEmpty ? opt.gradeCode : (embeddedGrade.isNotEmpty ? embeddedGrade : opt.value)}';
       firstSameKey ??= cmp;
       if (firstSameKey != cmp) allSame = false;
     } else {
@@ -929,16 +1009,19 @@ class EvaluationWriteOutcome {
     this.gatewayCode,
     this.tempSave = false,
     this.retryable = false,
+    this.terminal = false,
   });
 
   final EvaluationWriteStatus status;
   final String message;
   final String? gatewayCode;
   final bool tempSave;
-  // 仅当 status == rejected 且远端明确未生效且非终态（如非已评/非截止）时为 true。
+  // 仅当 status == rejected 且远端明确未生效且非终态时为 true。
   final bool retryable;
+  // 远端明确告知该课程已评或已截止等不可再写终态，列表须持久保护防止重复送入批量（R1-01）。
+  final bool terminal;
 
   bool get confirmed => status == EvaluationWriteStatus.confirmed;
   bool get uncertain => status == EvaluationWriteStatus.uncertain;
-  bool get canRetry => status == EvaluationWriteStatus.rejected && retryable;
+  bool get canRetry => status == EvaluationWriteStatus.rejected && retryable && !terminal;
 }

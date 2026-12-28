@@ -745,8 +745,9 @@ class EduCampusGateway implements CampusGateway, WarmCampusGateway, EvaluationPo
       if (outcome.status == EvaluationWriteStatus.rejected && outcome.gatewayCode == GatewayCode.rateLimited) {
         return _fail(GatewayCode.rateLimited, outcome.message.isEmpty ? '教务提示请求太过频繁，请稍后再试' : outcome.message);
       }
-      if (outcome.confirmed) {
-        // 远端已经确认成功时，本机快照更新失败或并发会话变化不得把该门改判为可重试失败（Stage 01 P0-3 + R1-11）。
+      if (outcome.status != EvaluationWriteStatus.notRun) {
+        // 只要收到可信服务端回执（含 confirmed、业务 rejected、uncertain），同步条件持久化可能轮换的会话 Cookie，
+        // 避免后续核对拉表恢复旧 Cookie；快照冲突或写盘失败绝不覆盖原写入结果（Stage 01 P0-3 + R1-11）。
         try {
           final updated = await _saveSnapshot(saved);
           if (!updated) {

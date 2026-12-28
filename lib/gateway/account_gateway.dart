@@ -110,7 +110,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
     _recoveryClient?.cancelRequests();
   }
 
-  // 仅中断非隔离的常规教务同步请求（用于后台自动同步转交前台时收到系统叫停/超时），不误伤同账号独立运行的前台评教操作（R1-12）。
+  // 仅中断非隔离的常规教务同步请求（用于后台自动同步转交前台时收到系统叫停/超时），不误伤同账号独立运行的前台评教操作及其触发的会话恢复（R1-12）。
   void cancelSyncRequests() {
     final adapter = _active?.gateway.adapter;
     if (adapter is KingoAdapter) {
@@ -121,10 +121,12 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
     _pending?.auth.adapter.cancelRequests();
     _passwordChange?.adapter.cancelRequests();
     final recovery = _recoveryClient;
-    if (recovery is KingoAdapter) {
-      recovery.cancelSyncRequests();
-    } else {
-      recovery?.cancelRequests();
+    if (recovery != null && (_active?.evaluationInflight ?? 0) == 0) {
+      if (recovery is KingoAdapter) {
+        recovery.cancelSyncRequests();
+      } else {
+        recovery.cancelRequests();
+      }
     }
   }
 
@@ -438,47 +440,71 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
 
   bool _isPending(_PendingLogin pending) => !_closed && identical(_pending, pending) && pending.epoch == _attemptEpoch;
 
-  Future<GatewayResult<LoginView>> _finishLogin(_PendingLogin pending, GatewayResult<LoginView> result) => _transition.synchronized(() async {
-    if (!_isPending(pending)) return _changed();
-    if (result.needsInput != null || result.error?.code == GatewayCode.loginBusy) return result;
-    final authenticated = pending.auth.session;
-    if (!result.ok || authenticated == null) {
-      _cancelPending();
-      return result;
-    }
-    final identity = AccountIdentity(source: pending.auth.adapter.school.origin, loginId: authenticated.loginId);
-    if (pending.expected != null && store.keyOf(identity) != store.keyOf(pending.expected!)) { _cancelPending(); return _fail(GatewayCode.accountMismatch, '自动登录身份不一致，已停止'); }
-    if (pending.verifyOnly) {
+  Future<GatewayResult<LoginView>> _finishLogin(_PendingLogin pending, GatewayResult<LoginView> result) {
+    // 认证成功且即将切换账号/重登前，在进入切换锁队列前先同步撤销旧账号评教派发资格（R1-02）；若后续取消或回滚在 finally 恢复。
+    final prePaused = result.ok &&
+        result.needsInput == null &&
+        !pending.verifyOnly &&
+        pending.auth.session != null &&
+        _isPending(pending)
+        ? _active
+        : null;
+    prePaused?.pauseEvaluation();
+    return _transition.synchronized(() async {
+      var switched = false;
       try {
-        final active = _active;
-        if (active == null || store.keyOf(active.identity) != store.keyOf(identity)) return _changed();
-        await credentials!.write(store.keyOf(identity), pending.credential!);
-        active.remembered = true;
-        active.passwordRequired = false;
-        active.recoveryBlocked = false;
-        return result;
-      } catch (error, stack) {
-        campusLog('[AccountGateway] action=remember_verified errorType=${error.runtimeType}\n$stack');
-        return _fail(GatewayCode.localStorageFailed, '记住账号未能保存，不会降级为明文保存');
+        if (!_isPending(pending)) return _changed();
+        if (result.needsInput != null || result.error?.code == GatewayCode.loginBusy) return result;
+        final authenticated = pending.auth.session;
+        if (!result.ok || authenticated == null) {
+          _cancelPending();
+          return result;
+        }
+        final identity = AccountIdentity(source: pending.auth.adapter.school.origin, loginId: authenticated.loginId);
+        if (pending.expected != null && store.keyOf(identity) != store.keyOf(pending.expected!)) { _cancelPending(); return _fail(GatewayCode.accountMismatch, '自动登录身份不一致，已停止'); }
+        if (pending.verifyOnly) {
+          try {
+            final active = _active;
+            if (active == null || store.keyOf(active.identity) != store.keyOf(identity)) return _changed();
+            await credentials!.write(store.keyOf(identity), pending.credential!);
+            active.remembered = true;
+            active.passwordRequired = false;
+            active.recoveryBlocked = false;
+            return result;
+          } catch (error, stack) {
+            campusLog('[AccountGateway] action=remember_verified errorType=${error.runtimeType}\n$stack');
+            return _fail(GatewayCode.localStorageFailed, '记住账号未能保存，不会降级为明文保存');
+          } finally {
+            _cancelPending();
+          }
+        }
+        final guard = schoolBindingGuard;
+        if (guard == null) {
+          final activated = await _activateLogin(pending, result, identity);
+          switched = activated.ok;
+          return activated;
+        }
+        try {
+          return await guard(pending.auth.adapter.school, () async {
+            // 等学校锁时取消了登录，既不写入也不让旧结果清掉新的尝试。
+            if (!_isPending(pending)) return _changed<LoginView>();
+            final activated = await _activateLogin(pending, result, identity);
+            switched = activated.ok;
+            return activated;
+          });
+        } on EduAdapterException catch (error, stack) {
+          campusLog('[AccountGateway] action=bind_school errorType=${error.runtimeType}\n$stack');
+          if (!_isPending(pending)) return _changed();
+          _cancelPending();
+          return _fail(GatewayCode.adapterUnavailable, error.message);
+        }
       } finally {
-        _cancelPending();
+        if (!switched && prePaused != null && identical(_active, prePaused)) {
+          prePaused.resume();
+        }
       }
-    }
-    final guard = schoolBindingGuard;
-    if (guard == null) return _activateLogin(pending, result, identity);
-    try {
-      return await guard(pending.auth.adapter.school, () async {
-        // 等学校锁时取消了登录，既不写入也不让旧结果清掉新的尝试。
-        if (!_isPending(pending)) return _changed<LoginView>();
-        return _activateLogin(pending, result, identity);
-      });
-    } on EduAdapterException catch (error, stack) {
-      campusLog('[AccountGateway] action=bind_school errorType=${error.runtimeType}\n$stack');
-      if (!_isPending(pending)) return _changed();
-      _cancelPending();
-      return _fail(GatewayCode.adapterUnavailable, error.message);
-    }
-  });
+    });
+  }
 
   // 调用方已持有账号切换锁；有学校注册表时，同时持有学校变更锁直至提交或回滚完成。
   Future<GatewayResult<LoginView>> _activateLogin(_PendingLogin pending, GatewayResult<LoginView> result, AccountIdentity identity) async {
@@ -633,29 +659,33 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
   @override
   Future<void> expireSession() { _cancelRecovery(); return _logout(forget: false); }
 
-  Future<void> _logout({required bool forget}) => _transition.synchronized(() async {
-    if (_closed) return;
-    _cancelPending();
-    _discardChange();
-    _changing = true;
-    final old = _active;
-    try {
-      await _pause(old);
-      if (forget && old != null) await credentials?.delete(store.keyOf(old.identity));
-      await old?.gateway.database.clearSession();
-      await store.clearCurrent();
-      _active = null;
-      _generation++;
-      if (old != null) {
-        old.gateway.adapter.dispose();
-        await old.gateway.database.close();
+  Future<void> _logout({required bool forget}) {
+    // 进入切换锁队列前同步撤销当前账号的评教派发资格，消除锁等待窗口内的旧账号发包（R1-02）。
+    if (!_closed) _active?.pauseEvaluation();
+    return _transition.synchronized(() async {
+      if (_closed) return;
+      _cancelPending();
+      _discardChange();
+      _changing = true;
+      final old = _active;
+      try {
+        await _pause(old);
+        if (forget && old != null) await credentials?.delete(store.keyOf(old.identity));
+        await old?.gateway.database.clearSession();
+        await store.clearCurrent();
+        _active = null;
+        _generation++;
+        if (old != null) {
+          old.gateway.adapter.dispose();
+          await old.gateway.database.close();
+        }
+      } finally {
+        _changing = false;
+        if (identical(_active, old)) old?.resume();
+        if (_active == null) notifyListeners();
       }
-    } finally {
-      _changing = false;
-      if (identical(_active, old)) old?.resume();
-      if (_active == null) notifyListeners();
-    }
-  });
+    });
+  }
 
   @override
   Future<LegacyImportState> legacyImportState() => _transition.synchronized(() async {
@@ -703,22 +733,25 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
   }
 
   @override
-  Future<void> close() => _transition.synchronized(() async {
-    if (_closed) return;
-    _closed = true;
-    _cancelRecovery();
-    _cancelPending();
-    _discardChange();
-    final old = _active;
-    await _pause(old);
-    _active = null;
-    if (old != null) {
-      old.gateway.adapter.dispose();
-      await old.gateway.database.close();
-    }
-    await store.close();
-    super.dispose();
-  });
+  Future<void> close() {
+    _active?.pauseEvaluation();
+    return _transition.synchronized(() async {
+      if (_closed) return;
+      _closed = true;
+      _cancelRecovery();
+      _cancelPending();
+      _discardChange();
+      final old = _active;
+      await _pause(old);
+      _active = null;
+      if (old != null) {
+        old.gateway.adapter.dispose();
+        await old.gateway.database.close();
+      }
+      await store.close();
+      super.dispose();
+    });
+  }
 
   final _scheduleChanges = _Pulse();
   @override
@@ -1056,23 +1089,32 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
   bool get canEvaluate => _active?.gateway.canEvaluate ?? false;
 
   @override
-  bool get evaluationBusy => _active?.gateway.evaluationBusy ?? false;
+  bool get evaluationBusy {
+    final active = _active;
+    return active != null && (active.evaluationInflight > 0 || active.gateway.evaluationBusy);
+  }
 
   Future<GatewayResult<T>> _dispatchEvaluation<T>(
     Future<GatewayResult<T>> Function(EduCampusGateway gateway, EduCancelToken effectiveCancel) operation, {
     required bool recover,
     EduCancelToken? cancel,
     GatewayResult<T>? Function(GatewayResult<T> result)? onAccountChanged,
-  }) {
+  }) async {
     final active = _active;
-    if (_closed || active == null) return Future.value(_loginRequired());
-    if (_changing || !active.accepting) return Future.value(_changed());
+    if (_closed || active == null) return _loginRequired();
+    if (_changing || !active.accepting) return _changed();
     final effectiveCancel = EduCancelToken.link(active.contextCancel, cancel);
-    return _dispatch(
-      (gateway) => operation(gateway, effectiveCancel),
-      recover: recover,
-      onAccountChanged: onAccountChanged,
-    );
+    active.evaluationInflight++;
+    try {
+      return await _dispatch(
+        (gateway) => operation(gateway, effectiveCancel),
+        recover: recover,
+        onAccountChanged: onAccountChanged,
+      );
+    } finally {
+      active.evaluationInflight--;
+      effectiveCancel.dispose();
+    }
   }
 
   @override
@@ -1237,9 +1279,15 @@ class _AccountContext {
   bool passwordRequired = false;
   int sessionRevision = 0;
   int inflight = 0;
+  int evaluationInflight = 0;
   bool accepting = true;
   EduCancelToken contextCancel = EduCancelToken();
   Completer<void>? _drained;
+
+  void pauseEvaluation() {
+    accepting = false;
+    contextCancel.cancel();
+  }
 
   void resume() {
     accepting = true;

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -11,7 +12,7 @@ import 'package:superxd/application/auto_sync.dart';
 import 'package:superxd/application/campus_evaluation.dart';
 import 'package:superxd/domain/account.dart';
 import 'package:superxd/domain/auto_sync.dart';
-import 'package:superxd/domain/campus_gateway.dart' show CaptchaView;
+import 'package:superxd/domain/campus_gateway.dart' show CaptchaView, GatewayResult, GradesView;
 import 'package:superxd/domain/edu_adapter.dart';
 import 'package:superxd/domain/evaluation.dart';
 import 'package:superxd/domain/gateway_code.dart';
@@ -111,9 +112,12 @@ class _FakeEvalAdapter implements EduAdapter, EduEvaluationAdapter {
   int loginCalls = 0;
   int roundCalls = 0;
   int submitCalls = 0;
+  int cancelCalls = 0;
   bool expireNextRead = false;
   bool expireNextSubmit = false;
   String session = '{"cookie":"v1"}';
+  Completer<void>? loginStarted;
+  Completer<void>? loginGate;
   Completer<List<EvaluationRound>>? roundsGate;
   Completer<EduGrades>? gradesGate;
   Completer<EvaluationWriteOutcome>? submitGate;
@@ -138,13 +142,19 @@ class _FakeEvalAdapter implements EduAdapter, EduEvaluationAdapter {
   @override
   void clearSession() => session = '';
   @override
-  void cancelRequests() {}
+  void cancelRequests() => cancelCalls++;
   @override
   void dispose() {}
 
   @override
   Future<EduLogin> login(String account, String password, {String captcha = ''}) async {
     loginCalls++;
+    final cancelsAtStart = cancelCalls;
+    if (loginStarted != null && !loginStarted!.isCompleted) loginStarted!.complete();
+    if (loginGate != null) {
+      await loginGate!.future;
+      if (cancelCalls > cancelsAtStart) throw http.RequestAbortedException(Uri.parse(_school.origin));
+    }
     session = '{"cookie":"recovered-$loginCalls"}';
     return EduLogin(loginId: account, terms: [term(_term)], current: term(_term));
   }
@@ -203,12 +213,20 @@ class _FakeEvalAdapter implements EduAdapter, EduEvaluationAdapter {
 
 class _MemoryCredentials implements CredentialStore {
   final Map<String, RememberedCredential> _items = {};
+  Completer<void>? deleteGate;
   @override
   Future<RememberedCredential?> read(String key) async => _items[key];
   @override
   Future<void> write(String key, RememberedCredential credential) async => _items[key] = credential;
   @override
-  Future<void> delete(String key) async => _items.remove(key);
+  Future<void> delete(String key) async {
+    final gate = deleteGate;
+    if (gate != null) {
+      deleteGate = null;
+      await gate.future;
+    }
+    _items.remove(key);
+  }
 }
 
 class _FakeAdapters extends EduAdapters {
@@ -433,28 +451,41 @@ void main() {
         </form>
       ''';
 
-      // R1-01 端到端真实 KingoClient -> KingoAdapter -> EduCampusGateway -> Runner。
+      // R1-01 端到端真实 KingoClient -> KingoAdapter -> EduCampusGateway -> Runner（全部严格 UTF-8 字节响应，杜绝 Latin1 假阳性）。
       var saveIndex = 0;
+      http.Response jsonUtf8(String body, {Map<String, String>? extraHeaders}) => http.Response.bytes(
+        utf8.encode(body),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8', ...?extraHeaders},
+      );
       final responses = <Future<http.Response> Function()>[
-        () async => http.Response('{}', 200),
-        () async => http.Response('{"status":"999","message":"未知"}', 200),
+        () async => jsonUtf8('{}', extraHeaders: {'set-cookie': 'JSESSIONID=rotated-uncertain; Path=/'}),
+        () async => jsonUtf8('{"status":"999","message":"未知"}'),
         () async => http.Response.bytes(List<int>.filled(KingoClient.pageLimit + 512, 0x20), 200),
-        () async => http.Response.bytes(utf8.encode('{"status":"500","message":"已评过"}'), 200, headers: {'content-type': 'application/json; charset=utf-8'}),
-        () async => http.Response.bytes(utf8.encode('{"status":"400","message":"参数异常"}'), 200, headers: {'content-type': 'application/json; charset=utf-8'}),
+        () async => jsonUtf8('{"status":"500","message":"已保存，返回结果超时"}'),
+        () async => jsonUtf8('{"status":"500","message":"事务结果未知"}'),
+        () async => jsonUtf8('{"status":"500","message":{"state":"unknown"}}'),
+        () async => jsonUtf8('{"status":"500","message":"已评过"}'),
+        () async => jsonUtf8('{"status":"400","message":"参数异常"}', extraHeaders: {'set-cookie': 'JSESSIONID=rotated-reject; Path=/'}),
       ];
       final db = await AppDatabase.openMemory();
       await db.writeSession(const SavedSession(loginId: 'A', displayName: '林同学', className: '', cookieJson: '{"cookies":{"JSESSIONID":"s1"},"pageSession":"","userCode":"u1"}', savedAt: '2026-12-28T00:00:00Z'));
+      final seenCookiesOnFormGet = <String>[];
+      var simNow = Duration.zero;
       final client = KingoClient(
         school: _school,
+        elapsed: () => simNow,
+        waitForPacing: (d) async => simNow += d,
         client: MockClient((req) async {
           if (req.url.path.contains('wspj_tjzbpj_wjdcb_pj.jsp')) {
+            seenCookiesOnFormGet.add(req.headers['Cookie'] ?? '');
             final isEcho = req.url.queryParameters['kcdm'] == 'ECHO';
             return http.Response.bytes(utf8.encode(formHtml(tempEcho: isEcho)), 200, headers: {'content-type': 'text/html; charset=utf-8'});
           }
           if (req.url.path.contains('save.action')) {
             return responses[saveIndex++]();
           }
-          return http.Response('{}', 200);
+          return jsonUtf8('{}');
         }),
       );
       final adapter = KingoAdapter(school: _school, client: client);
@@ -470,20 +501,27 @@ void main() {
       final c3 = _course('E3');
       final c4 = _course('E4');
       final c5 = _course('E5');
+      final c6 = _course('E6');
+      final c7 = _course('E7');
+      final c8 = _course('E8');
       final cEcho = _course('ECHO', tempSaved: false);
       final out = await runner.run(
         round: _round(),
-        courses: [c1, c2, c3, c4, c5, cEcho],
+        courses: [c1, c2, c3, c4, c5, c6, c7, c8, cEcho],
         preset: EvaluationPreset.full,
       );
-      // E1/E2/E3 -> uncertain；E4(已评过) -> rejected(non-retryable)；E5(400) -> rejected(retryable)；ECHO -> skipped(校端草稿保护)。
-      expect(out.uncertainCount, 3);
+      // E1..E6 -> uncertain；E7(已评过) -> rejected(terminal, non-retryable)；E8(400 参数异常) -> rejected(retryable)；ECHO -> skipped。
+      expect(out.uncertainCount, 6);
       expect(out.rejectedCount, 2);
       expect(out.skippedCount, 1);
-      expect(out.retryableCourses.map((c) => c.courseCode), ['E5']);
+      expect(out.items.firstWhere((e) => e.course.courseCode == 'E7').terminal, isTrue);
+      expect(out.retryableCourses.map((c) => c.courseCode), ['E8']);
+      // R1-11：uncertain({}) 与 rejected(400) 回执中轮换的 Set-Cookie 均持久化，下一次取表使用新 Cookie。
+      expect(seenCookiesOnFormGet[1], contains('JSESSIONID=rotated-uncertain'));
+      expect(seenCookiesOnFormGet.last, contains('JSESSIONID=rotated-reject'));
 
       // 显式授权 overwriteDraftKeys 后允许覆盖 ECHO 校端草稿。
-      responses.add(() async => http.Response('{"status":"200","message":"ok"}', 200));
+      responses.add(() async => jsonUtf8('{"status":"200","message":"ok"}'));
       final overwriteOut = await runner.run(
         round: _round(),
         courses: [cEcho],
@@ -818,6 +856,301 @@ void main() {
       expect(echoRes.ok, isTrue);
       expect(echoRes.data!.questions.first.initialText, '请重新登录核对一下');
       expect(await db3.readSession(), isNotNull);
+
+      // 4) R1-02 同步取消传播 + R2-01 可解除监听（无微任务竞态，释放后父令牌不滞留引用）。
+      final parent = EduCancelToken();
+      final child = EduCancelToken();
+      final linked = EduCancelToken.link(parent, child);
+      expect(linked.isCancelled, isFalse);
+      linked.dispose();
+      parent.cancel();
+      // 已 dispose 的 linked 不再被父令牌引用或触发。
+      expect(linked.isCancelled, isFalse);
+
+      final parent2 = EduCancelToken();
+      final linked2 = EduCancelToken.link(parent2, null);
+      parent2.cancel();
+      // 同一调用栈同步立即可见，无微任务竞态。
+      expect(linked2.isCancelled, isTrue);
+
+      // 5) R1-12 反向竞争：AutoSync 先进入并等待本地读成绩，期间评教进入并在记账前结束 -> 零失败记录、不推进 lastAttemptAt。
+      final readGradesGate = Completer<void>();
+      final db4 = await AppDatabase.openMemory();
+      final fake4 = _FakeEvalAdapter();
+      await db4.writeSession(const SavedSession(loginId: 'A', displayName: '林同学', className: '', cookieJson: '{"cookie":"v1"}', savedAt: '2026-12-28T00:00:00Z'));
+      await db4.saveTerms([_term], currentXn: '2026', currentXq: '0');
+      await db4.saveAutoSyncSetting(const AutoSyncSetting(enabled: true, interval: Duration(hours: 6), contents: {SyncContent.grades}), now: '2026-12-28T00:00:00Z');
+      final gw4 = _DelayedGradesGateway(readGradesGate, database: db4, adapter: fake4);
+      addTearDown(() async {
+        fake4.dispose();
+        await db4.close();
+      });
+      final autoSync4 = AutoSync(gateway: gw4, clock: () => DateTime.utc(2026, 12, 28, 12));
+      addTearDown(autoSync4.dispose);
+      final autoFuture = autoSync4.runIfDue(foreground: true);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      // 在 AutoSync 等待本地读成绩时启动评教写入并挂起。
+      final evalHold = Completer<EvaluationWriteOutcome>();
+      fake4.submitGate = evalHold;
+      final evalWrite = gw4.submitEvaluation(_form(_course('REV1')), buildEvaluationDraft(_form(_course('REV1')), EvaluationPreset.full).draft!, tempSave: false);
+      await Future<void>.delayed(Duration.zero);
+      // 放行本地读成绩，AutoSync 检查到 evaluationBusy 后立即让路；随即评教完成（早于 AutoSync 记账）。
+      readGradesGate.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      evalHold.complete(const EvaluationWriteOutcome(status: EvaluationWriteStatus.confirmed, message: 'ok'));
+      await evalWrite;
+      await autoFuture;
+      final autoView4 = (await db4.readAutoSync()).status;
+      expect(autoView4.lastAttemptAt, isNull);
+      expect(autoView4.state, isNull);
+      expect(await db4.syncRecords(), isEmpty);
+    });
+
+    test('R1-02/12/R2-01：同栈与锁竞争退出零发包、评教重登抗 cancelSyncRequests 与 WeakReference 回收验证', () async {
+      // 1) R1-02 时序2：先放行读库，在同一调用栈立即取消父令牌 -> 合并令牌同步生效，零发包（无微任务竞态）。
+      final sameStackGate = Completer<void>();
+      final dbSameStack = await AppDatabase.openMemory();
+      await dbSameStack.writeSession(const SavedSession(loginId: 'A', displayName: '林同学', className: '', cookieJson: '{"cookie":"v1"}', savedAt: '2026-12-28T00:00:00Z'));
+      final fakeSameStack = _FakeEvalAdapter();
+      final gwSameStack = EduCampusGateway(database: _DelayedReadDatabase(dbSameStack, sameStackGate), adapter: fakeSameStack);
+      addTearDown(() async {
+        fakeSameStack.dispose();
+        await dbSameStack.close();
+      });
+      final parentSameStack = EduCancelToken();
+      final linkedSameStack = EduCancelToken.link(parentSameStack, null);
+      final formSame = _form(_course('SS1'));
+      final draftSame = buildEvaluationDraft(formSame, EvaluationPreset.full).draft!;
+      final pendingSame = gwSameStack.submitEvaluation(formSame, draftSame, tempSave: false, cancel: linkedSameStack);
+      await Future<void>.delayed(Duration.zero);
+      // 先放行读库、同调用栈立刻取消父令牌，不能靠微任务才看见取消。
+      sameStackGate.complete();
+      parentSameStack.cancel();
+      final sameRes = await pendingSame;
+      linkedSameStack.dispose();
+      expect(sameRes.ok, isTrue);
+      expect(sameRes.data?.status, EvaluationWriteStatus.notRun);
+      expect(fakeSameStack.submitCalls, 0);
+
+      // 2) R1-02 时序3：_transition 切换锁被占用时调用 logout()，仍须同步撤销评教派发资格并保证零 POST。
+      final dirLock = await Directory.systemTemp.createTemp('eval-lock-r102-');
+      addTearDown(() => dirLock.delete(recursive: true));
+      final storeLock = await AccountStore.open(directory: dirLock.path);
+      final credsLock = _MemoryCredentials();
+      var simNowLock = Duration.zero;
+      Completer<void>? lockPacingHold;
+      var lockPostHits = 0;
+      KingoClient makeLockClient() => KingoClient(
+        school: _school,
+        elapsed: () => simNowLock,
+        waitForPacing: (d) async {
+          if (lockPacingHold != null) {
+            final g = lockPacingHold!;
+            lockPacingHold = null;
+            return g.future;
+          }
+          simNowLock += d;
+        },
+        client: MockClient((req) async {
+          if (req.url.path.contains('save.action')) {
+            lockPostHits++;
+            return http.Response('{"status":"200","message":"ok"}', 200);
+          }
+          return http.Response.bytes(
+            utf8.encode('''
+              <form id="ActionForm">
+                <input type="hidden" name="xn" value="2026">
+                <input type="hidden" name="xq" value="0">
+                <input type="hidden" name="pjlc" value="2026001">
+                <input type="hidden" id="zbSize" name="zbSize" value="1">
+                <input type="hidden" id="zbmb" name="zbmb" value="001">
+                <input type="hidden" id="wjSize" name="wjSize" value="0">
+                <input type="hidden" id="wjmb" name="wjmb" value="">
+                <table><tbody>
+                  <tr><td>1. 教学态度</td></tr>
+                  <tr><td id="pjxx0"><input type="text" id="sel_scorecj0" name="sel_scorecj0" pjfs="01" zbdm="0001" djdm=" " mf="5" value=""></td></tr>
+                </tbody></table>
+                <input type="button" id="butSave" value="提交">
+              </form>
+            '''),
+            200,
+            headers: {'content-type': 'text/html; charset=utf-8'},
+          );
+        }),
+      );
+      final accLock = AccountGateway(store: storeLock, credentials: credsLock, clientFactory: makeLockClient);
+      addTearDown(accLock.close);
+      final idLock = AccountIdentity(source: _school.origin, loginId: '20260009');
+      final dbLock = await storeLock.openAccount(idLock);
+      await dbLock.writeSession(const SavedSession(
+        loginId: '20260009',
+        displayName: '林同学',
+        className: '',
+        cookieJson: '{"cookies":{"JSESSIONID":"s1"},"pageSession":"","userCode":"u1"}',
+        savedAt: '2026-12-28T00:00:00Z',
+      ));
+      await storeLock.activate(idLock, displayName: '林同学', binding: const AccountAdapterBinding(schoolId: 'synthetic.eval', adapterId: 'builtin.kingo', adapterVersion: '1'));
+      await dbLock.close();
+      expect((await accLock.restoreSession()).ok, isTrue);
+      // 填满 6 次配额让后续提交进入限流等待窗口。
+      late EvaluationForm lockForm;
+      for (var i = 0; i < 6; i++) {
+        lockForm = (await accLock.fetchEvaluationForm(_round(), _course('LC$i'))).data!;
+        simNowLock += const Duration(milliseconds: 200);
+      }
+      // 占用 _transition 锁（通过 forgetCredential 阻塞在 credentials.delete）。
+      final deleteHold = Completer<void>();
+      credsLock.deleteGate = deleteHold;
+      final forgetFuture = accLock.forgetCredential();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      lockPacingHold = Completer<void>();
+      final queuedWhileLocked = accLock.submitEvaluation(lockForm, buildEvaluationDraft(lockForm, EvaluationPreset.full).draft!, tempSave: false);
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      // 此时 _transition 仍被占用，但 logout() 同步调用 pauseEvaluation() 立即撤销旧账号资格。
+      final logoutWhileLocked = accLock.logout();
+      final queuedLockedRes = await queuedWhileLocked;
+      expect(lockPostHits, 0);
+      expect(queuedLockedRes.ok, isFalse);
+      expect(queuedLockedRes.error?.code, GatewayCode.accountChanged);
+      deleteHold.complete();
+      await forgetFuture;
+      await logoutWhileLocked;
+
+      // 3) R1-12：评教读取触发自动重登（_recover）期间，evaluationBusy 保持为真，且 cancelSyncRequests() 不得中断评教重登。
+      final dirRec = await Directory.systemTemp.createTemp('eval-recover-r112-');
+      addTearDown(() => dirRec.delete(recursive: true));
+      final storeRec = await AccountStore.open(directory: dirRec.path);
+      final credsRec = _MemoryCredentials();
+      final loginStarted = Completer<void>();
+      final loginHold = Completer<void>();
+      final createdAdapters = <_FakeEvalAdapter>[];
+      final accRec = AccountGateway(
+        store: storeRec,
+        credentials: credsRec,
+        adapters: _FakeAdapters(() {
+          final a = _FakeEvalAdapter();
+          // 第 2 个 adapter 用于 _recover 期间的重登客户端，挂起在 loginHold。
+          if (createdAdapters.length == 1) {
+            a.loginStarted = loginStarted;
+            a.loginGate = loginHold;
+          }
+          createdAdapters.add(a);
+          return a;
+        }),
+      );
+      addTearDown(accRec.close);
+      expect((await accRec.loginRemembered('A', 'p1', remember: true, schoolId: _school.id)).ok, isTrue);
+      createdAdapters.first.expireNextRead = true;
+      final evalRecoverRead = accRec.listEvaluationRounds();
+      await loginStarted.future;
+      expect(createdAdapters.length, 2);
+      expect(accRec.evaluationBusy, isTrue);
+      // 后台同步被系统叫停触发 cancelSyncRequests：不得误伤正在进行的评教会话恢复！
+      final cancelsBefore = createdAdapters.last.cancelCalls;
+      accRec.cancelSyncRequests();
+      expect(createdAdapters.last.cancelCalls, cancelsBefore);
+      loginHold.complete();
+      final recoveredRounds = await evalRecoverRead;
+      expect(recoveredRounds.ok, isTrue);
+      expect(recoveredRounds.data, hasLength(1));
+      expect(accRec.evaluationBusy, isFalse);
+
+      // 4) R2-01：15 门完整批次 + 拒收/未知/取消/复跑后不登出账号，WeakReference 观测请求与响应字节可被 GC 回收。
+      final dirGc = await Directory.systemTemp.createTemp('eval-gc-r201-');
+      addTearDown(() => dirGc.delete(recursive: true));
+      final storeGc = await AccountStore.open(directory: dirGc.path);
+      var simNowGc = Duration.zero;
+      final weakResponses = <WeakReference<Uint8List>>[];
+      final weakTokens = <WeakReference<EduCancelToken>>[];
+      var saveCounter = 0;
+
+      KingoClient makeGcClient() => KingoClient(
+        school: _school,
+        elapsed: () => simNowGc,
+        waitForPacing: (d) async => simNowGc += d,
+        client: MockClient((req) async {
+          if (req.url.path.contains('wspj_tjzbpj_wjdcb_pj.jsp')) {
+            final bytes = Uint8List.fromList(utf8.encode('''
+              <form id="ActionForm">
+                <input type="hidden" name="xn" value="2026">
+                <input type="hidden" name="xq" value="0">
+                <input type="hidden" name="pjlc" value="2026001">
+                <input type="hidden" id="zbSize" name="zbSize" value="1">
+                <input type="hidden" id="zbmb" name="zbmb" value="001">
+                <input type="hidden" id="wjSize" name="wjSize" value="0">
+                <input type="hidden" id="wjmb" name="wjmb" value="">
+                <table><tbody>
+                  <tr><td>1. 教学态度</td></tr>
+                  <tr><td id="pjxx0"><input type="text" id="sel_scorecj0" name="sel_scorecj0" pjfs="01" zbdm="0001" djdm=" " mf="5" value=""></td></tr>
+                </tbody></table>
+                <input type="button" id="butSave" value="提交">
+              </form>
+            '''));
+            weakResponses.add(WeakReference(bytes));
+            return http.Response.bytes(bytes, 200, headers: {'content-type': 'text/html; charset=utf-8'});
+          }
+          saveCounter++;
+          final payload = saveCounter == 13
+              ? '{"status":"400","message":"参数异常"}'
+              : saveCounter == 14
+                  ? '{}'
+                  : '{"status":"200","message":"ok"}';
+          final bytes = Uint8List.fromList(utf8.encode(payload));
+          weakResponses.add(WeakReference(bytes));
+          return http.Response.bytes(bytes, 200, headers: {'content-type': 'application/json; charset=utf-8'});
+        }),
+      );
+
+      final accGc = AccountGateway(store: storeGc, clientFactory: makeGcClient);
+      addTearDown(accGc.close);
+      final idGc = AccountIdentity(source: _school.origin, loginId: '20260015');
+      final dbGc = await storeGc.openAccount(idGc);
+      await dbGc.writeSession(const SavedSession(
+        loginId: '20260015',
+        displayName: '林同学',
+        className: '',
+        cookieJson: '{"cookies":{"JSESSIONID":"gc1"},"pageSession":"","userCode":"u1"}',
+        savedAt: '2026-12-28T00:00:00Z',
+      ));
+      await storeGc.activate(idGc, displayName: '林同学', binding: const AccountAdapterBinding(schoolId: 'synthetic.eval', adapterId: 'builtin.kingo', adapterVersion: '1'));
+      await dbGc.close();
+      expect((await accGc.restoreSession()).ok, isTrue);
+
+      Future<void> runTransientWork() async {
+        // 15 门批次（覆盖 confirmed、rejected、uncertain）+ 重复进入 + 预取消令牌。
+        final runner1 = CampusEvaluationRunner(accGc);
+        final out1 = await runner1.run(
+          round: _round(),
+          courses: [for (var i = 0; i < 15; i++) _course('GC$i')],
+          preset: EvaluationPreset.full,
+        );
+        expect(out1.confirmedCount, 13);
+        expect(out1.rejectedCount, 1);
+        expect(out1.uncertainCount, 1);
+
+        for (var i = 0; i < 4; i++) {
+          final tok = EduCancelToken();
+          weakTokens.add(WeakReference(tok));
+          if (i == 3) tok.cancel();
+          await accGc.fetchEvaluationForm(_round(), _course('RE$i'), cancel: tok);
+        }
+      }
+
+      await runTransientWork();
+      expect(weakResponses.length, greaterThanOrEqualTo(30));
+      expect(weakTokens.length, 4);
+
+      // 不登出当前账号，施加内存分配压力触发 GC；若长生命周期 contextCancel 未滞留监听，响应字节与单次令牌均归零。
+      for (var round = 0; round < 30; round++) {
+        final aliveResp = weakResponses.where((w) => w.target != null).length;
+        final aliveTok = weakTokens.where((w) => w.target != null).length;
+        if (aliveResp == 0 && aliveTok == 0) break;
+        final pressure = List<Uint8List>.generate(1024, (_) => Uint8List(8192));
+        expect(pressure.length, 1024);
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(weakResponses.where((w) => w.target != null).length, 0);
+      expect(weakTokens.where((w) => w.target != null).length, 0);
     });
   });
 }
@@ -835,4 +1168,15 @@ class _DelayedReadDatabase implements AppDatabase {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => _inner.noSuchMethod(invocation);
+}
+
+class _DelayedGradesGateway extends EduCampusGateway {
+  _DelayedGradesGateway(this._gate, {required super.database, required super.adapter});
+  final Completer<void> _gate;
+
+  @override
+  Future<GatewayResult<GradesView>> readGrades(TermRef term) async {
+    await _gate.future;
+    return super.readGrades(term);
+  }
 }

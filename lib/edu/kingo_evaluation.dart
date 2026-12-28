@@ -183,8 +183,8 @@ extension KingoClientEvaluation on KingoClient {
     }
   }
 
-  // 结构化失效判定（R1-10）：先识别合法评教业务结构（表单/轮次/数据表），并剥离用户输入回显区（textarea / input value），
-  // 杜绝暂存评语或课程名中出现「请重新登录」字样时误清本地会话与退出登录。
+  // 结构化失效判定（R1-10）：先剥离用户回显（textarea / input value），再优先检出明确登录表单 action 与失效跳转脚本
+  // （防止含失效脚本拼接在 ActionForm 前或登录表单复用 id="ActionForm" 时漏判），最后才放行合法评教业务表单。
   void _throwIfEvaluationExpired(String html) {
     if (_looksLikeSessionExpiredHtml(html)) {
       throw KingoCallException(const LoginFailure(code: GatewayCode.sessionExpired, message: '教务登录已失效，需要重新登录'));
@@ -194,18 +194,29 @@ extension KingoClientEvaluation on KingoClient {
   static bool _looksLikeSessionExpiredHtml(String body) {
     final trimmed = body.trimLeft();
     if (trimmed.startsWith('{')) return false;
-    // 若已明确包含评教主表单、评教数据表或轮次下拉选项，排除用户回显内容干扰，不视作登录失效页。
-    final hasEvaluationPayload = RegExp(r'''<form\b[^>]*(?:id|name)\s*=\s*['"]ActionForm['"]''', caseSensitive: false).hasMatch(trimmed) ||
-        RegExp(r'''<option\b[^>]*value\s*=\s*['"]\s*\{''', caseSensitive: false).hasMatch(trimmed) ||
-        trimmed.contains('parent.jxpj(');
-    if (hasEvaluationPayload) return false;
     final stripped = trimmed
         .replaceAll(RegExp(r'<textarea\b[^>]*>[\s\S]*?</textarea>', caseSensitive: false), '')
         .replaceAll(RegExp(r'''\bvalue\s*=\s*(?:"[^"]*"|'[^']*')''', caseSensitive: false), '');
+    final hasExplicitLoginAction = RegExp(
+      r'''<form\b[^>]*\baction\s*=\s*['"][^'"]*(?:/cas/logon|/cas/login|Logon\.do)''',
+      caseSensitive: false,
+    ).hasMatch(stripped);
+    final hasExplicitRedirect = RegExp(
+      r'''location(?:\.href)?\s*=\s*['"][^'"]*(?:cas/login|cas/logon|Logon\.do)''',
+      caseSensitive: false,
+    ).hasMatch(stripped);
+    final hasExpiredScript = RegExp(
+      r'<script\b[^>]*>[\s\S]*?(?:请重新登录|登录超时|会话已失效)[\s\S]*?</script>',
+      caseSensitive: false,
+    ).hasMatch(stripped);
+    if (hasExplicitLoginAction || hasExplicitRedirect || hasExpiredScript) return true;
+
+    final hasEvaluationPayload = RegExp(r'''<form\b[^>]*(?:id|name)\s*=\s*['"]ActionForm['"]''', caseSensitive: false).hasMatch(stripped) ||
+        RegExp(r'''<option\b[^>]*value\s*=\s*['"]\s*\{''', caseSensitive: false).hasMatch(trimmed) ||
+        stripped.contains('parent.jxpj(');
+    if (hasEvaluationPayload) return false;
     final failure = explainPage(stripped);
     if (failure?.code == GatewayCode.sessionExpired) return true;
-    return stripped.contains('/cas/logon.action') ||
-        RegExp(r'''location(?:\.href)?\s*=\s*['"][^'"]*cas/login''').hasMatch(stripped) ||
-        RegExp(r'<script\b[^>]*>[\s\S]*?(?:请重新登录|登录超时|会话已失效)[\s\S]*?</script>', caseSensitive: false).hasMatch(stripped);
+    return stripped.contains('/cas/logon.action');
   }
 }

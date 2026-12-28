@@ -304,13 +304,26 @@ void main() {
       expect((courses[4].courseName, courses[4].teacherName), ('合成A', '教师'));
 
       expect(parseEvaluationCourses('<table><tr><td>没有检索到记录</td></tr></table>', _round()), isEmpty);
-      // R1-08：仅表头无明确空语义不得当空列表；未加载分页必须抛 FormatException。
+      // R1-08：仅表头、维护/无权页、残缺课程行、HTML 标签分隔分页总数、子串 tableId 均必须抛 FormatException。
       expect(() => parseEvaluationCourses('<table><tr><th>课程</th></tr></table>', _round()), throwsFormatException);
-      expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink(row2, '0', '评价')}</td></tr></table><span>共 12 条</span>', _round()), throwsFormatException);
+      expect(() => parseEvaluationCourses('<div>暂时维护中，暂无权限</div>', _round()), throwsFormatException);
+      expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink({...row2, 'kcdm': ''}, '0', '评价')}</td></tr></table>', _round()), throwsFormatException);
+      expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink(row2, '0', '评价')}</td></tr></table><span>共 <b>12</b> 条</span>', _round()), throwsFormatException);
       expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink(row2, '0', '评价')}</td></tr></table><span>第 1 / 2 页</span>', _round()), throwsFormatException);
-      // R1-08：缺失 SetRootPath 配置或未知 tableId 均抛 FormatException。
+      // R1-07：课程行归属其他轮次与跨轮次构造 GET 均抛 FormatException。
+      expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink({...row2, 'pjlc': 'OTHER_ROUND'}, '0', '评价')}</td></tr></table>', _round()), throwsFormatException);
+      expect(() => buildEvaluationFormQuery(_round(), _course()), returnsNormally);
+      expect(() => buildEvaluationFormQuery(const EvaluationRound(xn: '2026', xq: '0', roundCode: 'OTHER', shortName: '', fullName: '', label: '', startTime: '', endTime: '', open: true, hasIndicator: true, hasQuestionnaire: false), _course()), throwsFormatException);
+      // R1-03：缺失 yptwflag、缺失 mode 参数、同课冲突链接（未评+已评）均标记 statusKnown=false 禁止评价。
+      final missingTempKey = Map<String, Object?>.from(row2)..remove('yptwflag');
+      expect(parseEvaluationCourses('<table><tr><td>${jxpjLink(missingTempKey, '0', '评价')}</td></tr></table>', _round()).single.canEvaluate, isFalse);
+      final escapedRow2 = jsonEncode(row2).replaceAll(r'\', r'\\').replaceAll('"', r'\"');
+      expect(parseEvaluationCourses('''<table><tr><td><a onclick='parent.jxpj("$escapedRow2")'>评价</a></td></tr></table>''', _round()).single.canEvaluate, isFalse);
+      expect(parseEvaluationCourses('<table><tr><td>${jxpjLink(row2, '0', '评价')} ${jxpjLink({...row2, 'ypflag': '1'}, '2', '查看')}</td></tr></table>', _round()).single.canEvaluate, isFalse);
+      // R1-08：缺失 SetRootPath 配置、未知 tableId 或子串 tableId=500589 均抛 FormatException。
       expect(() => resolveEvaluationTableId(_entryHtml, ''), throwsFormatException);
       expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; tableId=99999</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
+      expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; tableId=500589&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
     });
 
     test('parseEvaluationForm 解析三种指标、问卷题型、暂存回显、只读与不支持必填项', () {
@@ -394,7 +407,30 @@ void main() {
       final missingQuestion = parseEvaluationForm(base.replaceFirst('id="td1"', 'id="removed_td1"'), _round(), _course(), formReferer: '/pj');
       expect((missingQuestion.formIntegrityValid, missingQuestion.canSubmit), (false, false));
 
-      // R1-09：上游表单若带冲突 tmpsave=1 隐藏字段，标冲突禁提交，且序列化按当前动作唯一输出。
+      // R1-03 深化：追加冲突 pjlc、删除 #zbmb、非法 btflag="9"、低报 wjSize 隐匿第 3 题均必须阻断。
+      final dupRoundConflict = parseEvaluationForm(
+        base.replaceFirst('<input type="hidden" name="pjlc" value="2026001">', '<input type="hidden" name="pjlc" value="2026001"><input type="hidden" name="pjlc" value="OLD">'),
+        _round(),
+        _course(),
+        formReferer: '/pj',
+      );
+      expect((dupRoundConflict.formIntegrityValid, dupRoundConflict.canSubmit), (false, false));
+
+      final missingZbmb = parseEvaluationForm(base.replaceFirst('<input type="hidden" id="zbmb" name="zbmb" value="001">', ''), _round(), _course(), formReferer: '/pj');
+      expect((missingZbmb.formIntegrityValid, missingZbmb.canSubmit), (false, false));
+
+      final invalidBtflag = parseEvaluationForm(base.replaceFirst('btflag="0" maxlength="200"', 'btflag="9" maxlength="200"'), _round(), _course(), formReferer: '/pj');
+      expect((invalidBtflag.formIntegrityValid, invalidBtflag.canSubmit), (false, false));
+
+      final underReportedWj = parseEvaluationForm(
+        base.replaceFirst('</tbody></table>\n\n  <input type="button" id="butSave"', '<tr id="tr2"><td>3. 附件</td></tr><tr><td id="td2" type="file"><input type="file" btflag="1"></td></tr></tbody></table>\n\n  <input type="button" id="butSave"'),
+        _round(),
+        _course(),
+        formReferer: '/pj',
+      );
+      expect((underReportedWj.formIntegrityValid, underReportedWj.canSubmit), (false, false));
+
+      // R1-09：上游表单若带冲突 tmpsave=1 隐藏字段或动态评分控件占用保留名，均标冲突禁提交，且序列化按当前动作唯一输出。
       final conflictHtml = base.replaceFirst(
         '<input type="hidden" name="xn" value="2026">',
         '<input type="hidden" name="xn" value="2026"><input type="hidden" name="wspjZbpjWjdcForm.tmpsave" value="1">',
@@ -405,9 +441,15 @@ void main() {
       expect(validateEvaluationDraft(conflictForm, draft, tempSave: false).valid, isFalse);
       expect(buildEvaluationSubmitFields(conflictForm, draft, tempSave: false).where((e) => e.key.contains('tmpsave')), isEmpty);
       expect(buildEvaluationSubmitFields(conflictForm, draft, tempSave: true).where((e) => e.key == 'wspjZbpjWjdcForm.tmpsave'), hasLength(1));
+
+      final injectedControlHtml = base.replaceFirst('name="sel_scorecj0"', 'name="wspjZbpjWjdcForm.tmpsave"');
+      final injectedForm = parseEvaluationForm(injectedControlHtml, _round(), _course(), formReferer: '/pj');
+      expect((injectedForm.hasConflictingTempSaveField, injectedForm.canSubmit), (true, false));
+      expect(buildEvaluationSubmitFields(injectedForm, draft, tempSave: false).where((e) => e.key.contains('tmpsave')), isEmpty);
+      expect(buildEvaluationSubmitFields(injectedForm, draft, tempSave: true).where((e) => e.key == 'wspjZbpjWjdcForm.tmpsave'), hasLength(1));
     });
 
-    test('buildEvaluationSubmitFields 独立固定字节向量核对控件原顺序、交错隐藏字段与特殊字符（R1-09）', () {
+    test('buildEvaluationSubmitFields 独立固定字节向量核对控件原顺序、题内隐藏字段与特殊字符（R1-09）', () {
       const interleavedHtml = '''
       <form id="ActionForm">
         <input type="hidden" name="a" value="1">
@@ -417,7 +459,10 @@ void main() {
         <input type="hidden" id="wjmb" name="wjmb" value="003">
         <table><tbody>
           <tr><td>1. 教学态度</td></tr>
-          <tr><td id="pjxx0"><input type="text" id="sel_scorecj0" name="sel_scorecj0" pjfs="01" zbdm="0001" djdm=" " mf="5" value=""></td></tr>
+          <tr><td id="pjxx0">
+            <input type="hidden" name="mid" value="inCell">
+            <input type="text" id="sel_scorecj0" name="sel_scorecj0" pjfs="01" zbdm="0001" djdm=" " mf="5" value="">
+          </td></tr>
         </tbody></table>
         <input type="hidden" name="mid" value="x">
         <input type="hidden" name="mid" value="y">
@@ -442,6 +487,7 @@ void main() {
         'zbmb=001',
         'wjSize=1',
         'wjmb=003',
+        'mid=inCell',
         'sel_scorecj0=4.5',
         'mid=x',
         'mid=y',
@@ -461,15 +507,15 @@ void main() {
 
     test('parseEvaluationSaveResponse 严格白名单与可重试判定（R1-01 + P2-04）', () {
       final ok = parseEvaluationSaveResponse('{"status":"200","message":"操作成功!"}', tempSave: false);
-      expect((ok.status, ok.canRetry), (EvaluationWriteStatus.confirmed, false));
+      expect((ok.status, ok.canRetry, ok.terminal), (EvaluationWriteStatus.confirmed, false, false));
 
       final alreadyDone = parseEvaluationSaveResponse('{"status":"500","message":"该课程已评过"}', tempSave: false);
-      expect((alreadyDone.status, alreadyDone.canRetry), (EvaluationWriteStatus.rejected, false));
+      expect((alreadyDone.status, alreadyDone.canRetry, alreadyDone.terminal), (EvaluationWriteStatus.rejected, false, true));
 
       final closed = parseEvaluationSaveResponse('{"status":"403","message":"评价已截止"}', tempSave: false);
-      expect((closed.status, closed.canRetry), (EvaluationWriteStatus.rejected, false));
+      expect((closed.status, closed.canRetry, closed.terminal), (EvaluationWriteStatus.rejected, false, true));
 
-      final retryableReject = parseEvaluationSaveResponse('{"status":"400","message":"内部敏感学号20260001校验失败"}', tempSave: false);
+      final retryableReject = parseEvaluationSaveResponse('{"status":"400","message":"内部敏感学号20260001参数校验失败"}', tempSave: false);
       expect((retryableReject.status, retryableReject.canRetry), (EvaluationWriteStatus.rejected, true));
       expect(retryableReject.message, isNot(contains('20260001')));
 
@@ -479,6 +525,9 @@ void main() {
         '{"status":"999","message":"未知状态"}',
         '{"status":"500","message":""}',
         '{"status":"500","message":"提交成功但回调失败"}',
+        '{"status":"500","message":"已保存，返回结果超时"}',
+        '{"status":"500","message":"事务结果未知"}',
+        '{"status":"500","message":{"state":"unknown"}}',
         '<html>截断响应',
         '',
       ]) {
@@ -522,6 +571,26 @@ void main() {
       expect(varied.ok, isTrue);
       expect(varied.draft!.indicatorScores[2], 4.5);
       expect(varied.draft!.totalScore(forbidTop), 14.5);
+
+      // R1-04 深化：非整数上限 5.4（步长 1）精确满分 5.4；滑块上限 5 步长 0.7 不可达满分跳过；
+      // 等级选项 4.99@0002@01 精度异常或缺失 djdm="01" 编码不一致均阻断提交。
+      final fracMaxHtml = _sampleFormHtml().replaceFirst('onblur="Blur_me(5,1,0)"', 'onblur="Blur_me(5.4,1,0)"');
+      final fracMaxForm = parseEvaluationForm(fracMaxHtml, _round(), _course(), formReferer: '/pj');
+      final fracDraft = buildEvaluationDraft(fracMaxForm, EvaluationPreset.full);
+      expect(fracDraft.ok, isTrue);
+      expect(fracDraft.draft!.indicatorScores[0], 5.4);
+      expect(fracDraft.draft!.totalScore(fracMaxForm), 15.4);
+
+      final oddStepHtml = _sampleFormHtml().replaceFirst('step="0.5"', 'step="0.7"');
+      final oddStepForm = parseEvaluationForm(oddStepHtml, _round(), _course(), formReferer: '/pj');
+      expect(buildEvaluationDraft(oddStepForm, EvaluationPreset.full).ok, isFalse);
+
+      final badRadioScore = parseEvaluationForm(_sampleFormHtml().replaceFirst('value="5@0002@01"', 'value="4.99@0002@01"'), _round(), _course(), formReferer: '/pj');
+      expect((badRadioScore.formIntegrityValid, badRadioScore.canSubmit), (false, false));
+
+      final missingDjdmHtml = _sampleFormHtml(forbidAllTop: true).replaceFirst('djdm="01" value="5@0002@01"', 'djdm="" value="5@0002@01"');
+      final missingDjdmForm = parseEvaluationForm(missingDjdmHtml, _round(), _course(), formReferer: '/pj');
+      expect((missingDjdmForm.formIntegrityValid, missingDjdmForm.canSubmit), (false, false));
 
       // R1-05：列表未标暂存但校端表单已有暂存回显时，未经授权覆盖必须跳过。
       final echoForm = parseEvaluationForm(_sampleFormHtml(tempSavedEcho: true), _round(), _course(tempSaved: false), formReferer: '/pj');
@@ -609,19 +678,26 @@ void main() {
       final parsedForm = await echoClient.fetchEvaluationForm(_round(), _course());
       expect(parsedForm.questions[1].initialText, contains('请重新登录'));
 
-      final expiredClient = KingoClient(
-        school: _school,
-        client: MockClient((_) async => http.Response.bytes(
-          utf8.encode("<html><script>alert('请重新登录');location.href='/cas/login';</script></html>"),
-          200,
-          headers: {'content-type': 'text/html; charset=utf-8'},
-        )),
-      );
-      addTearDown(expiredClient.dispose);
-      await expectLater(
-        () => expiredClient.fetchEvaluationForm(_round(), _course()),
-        throwsA(isA<KingoCallException>().having((e) => e.failure.code, 'code', GatewayCode.sessionExpired)),
-      );
+      for (final expiredHtml in [
+        "<html><script>alert('请重新登录');location.href='/cas/login';</script></html>",
+        "<html><script>alert('请重新登录');location.href='/cas/login';</script><form id='ActionForm'></form></html>",
+        "<html><form id='ActionForm' action='/cas/logon.action'></form></html>",
+      ]) {
+        final expiredClient = KingoClient(
+          school: _school,
+          client: MockClient((_) async => http.Response.bytes(
+            utf8.encode(expiredHtml),
+            200,
+            headers: {'content-type': 'text/html; charset=utf-8'},
+          )),
+        );
+        addTearDown(expiredClient.dispose);
+        await expectLater(
+          () => expiredClient.fetchEvaluationForm(_round(), _course()),
+          throwsA(isA<KingoCallException>().having((e) => e.failure.code, 'code', GatewayCode.sessionExpired)),
+          reason: expiredHtml,
+        );
+      }
 
       // P2-03：排队中被取消的请求必须回收预约槽，不让第三次请求多等一个窗口。
       var now = Duration.zero;

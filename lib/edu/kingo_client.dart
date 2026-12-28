@@ -397,7 +397,11 @@ class KingoClient {
     final syncEpoch = _syncEpoch;
     final entry = (abort: Completer<void>(), isolated: isolated);
     _requests.add(entry);
-    final stopFuture = cancel == null ? entry.abort.future : Future.any<void>([entry.abort.future, cancel.future]);
+    // 用可解除监听将 cancel 桥接到本请求独立的 entry.abort，在 finally 彻底解绑，防止长生命周期令牌滞留已结束请求与答案字节（R2-01）。
+    final unlinkCancel = cancel?.addListener(() {
+      if (!entry.abort.isCompleted) entry.abort.complete();
+    });
+    final stopFuture = entry.abort.future;
     bool aborted() =>
         _disposed ||
         epoch != _requestEpoch ||
@@ -450,6 +454,7 @@ class KingoClient {
     } on TimeoutException catch (_, stack) {
       Error.throwWithStackTrace(TimeoutException('教务请求超时', requestTimeout), stack);
     } finally {
+      unlinkCancel?.call();
       if (!dispatched && reservedSlot != null) _dataSlots.remove(reservedSlot);
       _requests.remove(entry);
     }

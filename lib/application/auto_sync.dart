@@ -121,12 +121,20 @@ class AutoSync extends ChangeNotifier {
     syncing = true;
     notifyListeners();
     // 登录过期时不打断：不丢本机会话（见 keepSessionDuring），只记暂停。
+    var yieldedToEvaluation = false;
+    bool syncActive() {
+      if (_evaluationActive()) {
+        yieldedToEvaluation = true;
+        return false;
+      }
+      return CampusSync.activeRuns == 1 && sameAccount() && keepGoing();
+    }
     final report = await gateway.keepSessionDuring(() => _sync.run(
       contents: current.setting.contents,
       years: years,
       // 有人手动同步或开始评教就让路（下一个检查点停下），不抢同一个教务会话；换了账号或组合根叫停也停。
       yields: true,
-      isActive: () => CampusSync.activeRuns == 1 && !_evaluationActive() && sameAccount() && keepGoing(),
+      isActive: syncActive,
       // 冲突时不覆盖：教务这份和上次同步的一样（只是你自己改过）就悄悄保留本地、以后也不问；教务确有新改动才留到打扰时机问。
       resolveSchedule: (term, plan, courses) async => KeepLocal(remember: plan.base != null && fingerprint(plan.base!) == fingerprint(courses)),
       // 采用别的学期的作息必须本人确认，自动同步不改作息来源。
@@ -137,11 +145,11 @@ class AutoSync extends ChangeNotifier {
       campusLog('[AutoSync] action=finish skipped=account_changed');
       return;
     }
-    // 若在刚启动窗口被评教抢占（未完成任何有效同步且仅遇到 SYNC_BUSY 或立即让路），还原上次尝试时间，不白白消耗一个同步周期。
-    final yieldedToEvaluation = report.cancelled &&
-        _evaluationActive() &&
-        report.items.every((item) => item.code == GatewayCode.syncBusy);
-    final status = yieldedToEvaluation ? previous : _statusOf(report, now, previous);
+    // 只要本轮因评教让路且未完成任何有效项（即使评教在记账瞬间已结束），还原上次尝试状态，不消耗同步周期、不写失败记录（R1-12）。
+    final noEffectiveWork = report.items.every((item) => item.code == GatewayCode.syncBusy);
+    final status = (report.cancelled && (yieldedToEvaluation || _evaluationActive()) && noEffectiveWork)
+        ? previous
+        : _statusOf(report, now, previous);
     campusLog('[AutoSync] action=finish state=${status.state?.name} cancelled=${report.cancelled} items=${report.items.length} unfinished=${report.unfinished.length}');
     await _record(status, current, generation);
     await _reloadHeld(generation);

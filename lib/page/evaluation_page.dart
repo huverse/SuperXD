@@ -76,7 +76,8 @@ class _EvaluationPageState extends State<EvaluationPage> {
   bool _loadingRounds = true;
   bool _loadingCourses = false;
   bool _refreshing = false;
-  bool _rateLimited = false;
+  bool _roundStale = false;
+  DateTime? _rateLimitedUntil;
   String? _roundError;
   String? _courseError;
 
@@ -85,13 +86,21 @@ class _EvaluationPageState extends State<EvaluationPage> {
   EvaluationBatchOutcome? _batchOutcome;
   _BatchConfig? _lastBatchConfig;
 
-  // 按稳定课程键持久化本页已提交、已暂存、结果未确认状态，仅在刷新拉回最新课程列表成功后清除（L1-1 + R1-06）。
+  // 按稳定课程键持久化已确认/终态、已暂存与结果未确认状态：
+  // - _locallySubmitted 含已确认成功及远端明确返回终态（已评/截止），刷新若收到滞后列表仍持久保护（R1-01/R1-06）；
+  // - _locallyTempSaved 与 _locallyUncertain 仅在成功拉回最新列表后清除（L1-1）。
   final Set<String> _locallySubmitted = {};
+  final Set<String> _locallyTerminalClosed = {};
   final Set<String> _locallyTempSaved = {};
   final Set<String> _locallyUncertain = {};
 
   bool get _active => mounted && (widget.isAccountCurrent?.call() ?? true);
   DateTime get _now => (widget.now ?? DateTime.now)();
+  bool get _isRateLimited => _rateLimitedUntil != null && _now.isBefore(_rateLimitedUntil!);
+
+  void _markRateLimited() {
+    _rateLimitedUntil = _now.add(const Duration(seconds: 60));
+  }
 
   List<EvaluationCourse> get _pendingCourses =>
       [for (final c in _courses ?? const <EvaluationCourse>[]) if (!c.evaluated) c];
@@ -107,13 +116,23 @@ class _EvaluationPageState extends State<EvaluationPage> {
   bool get _hasAnyUncertain => _locallyUncertain.isNotEmpty || (_batchOutcome?.uncertainCount ?? 0) > 0;
 
   List<EvaluationCourse> get _eligiblePendingCourses => [
-    for (final c in _pendingCourses)
-      if (c.canEvaluate && !_locallySubmitted.contains(c.key) && !_isEffectivelyUncertain(c))
-        c.copyWith(tempSaved: _isEffectivelyTempSaved(c)),
+    if (!_roundStale)
+      for (final c in _pendingCourses)
+        if (c.canEvaluate && !_locallySubmitted.contains(c.key) && !_locallyTerminalClosed.contains(c.key) && !_isEffectivelyUncertain(c))
+          c.copyWith(tempSaved: _isEffectivelyTempSaved(c)),
   ];
 
-  void _clearLocalCourseStates() {
-    _locallySubmitted.clear();
+  // 对账刷新结果：清除已暂存/未确认/关闭终态标记，但同轮次已确认/已评终态键在服务端滞后返回未评时继续保留保护（R1-06）。
+  void _reconcileAfterFreshCourses(String? roundCode, List<EvaluationCourse> freshCourses) {
+    _locallyTerminalClosed.clear();
+    _locallyTempSaved.clear();
+    _locallyUncertain.clear();
+    final evaluatedKeys = {for (final c in freshCourses) if (c.evaluated) c.key};
+    _locallySubmitted.removeWhere((key) => evaluatedKeys.contains(key) || (roundCode != null && !key.startsWith('$roundCode|')));
+  }
+
+  void _clearTransientCourseStates() {
+    _locallyTerminalClosed.clear();
     _locallyTempSaved.clear();
     _locallyUncertain.clear();
   }
@@ -123,6 +142,15 @@ class _EvaluationPageState extends State<EvaluationPage> {
       switch (entry.value.status) {
         case EvaluationBatchItemStatus.confirmed:
           _locallySubmitted.add(entry.key);
+          _locallyTerminalClosed.remove(entry.key);
+          _locallyTempSaved.remove(entry.key);
+          _locallyUncertain.remove(entry.key);
+        case EvaluationBatchItemStatus.rejected when entry.value.terminal:
+          if (entry.value.message.contains('已完成评价')) {
+            _locallySubmitted.add(entry.key);
+          } else {
+            _locallyTerminalClosed.add(entry.key);
+          }
           _locallyTempSaved.remove(entry.key);
           _locallyUncertain.remove(entry.key);
         case EvaluationBatchItemStatus.uncertain:
@@ -165,12 +193,13 @@ class _EvaluationPageState extends State<EvaluationPage> {
     final cancel = _loadCancel = EduCancelToken();
     setState(() {
       _loadingRounds = true;
-      _rateLimited = false;
+      _roundStale = false;
+      _rateLimitedUntil = null;
       _roundError = null;
       _courseError = null;
       _batchProgress = null;
       _batchOutcome = null;
-      _clearLocalCourseStates();
+      _clearTransientCourseStates();
     });
     try {
       final result = await widget.gateway.listEvaluationRounds(cancel: cancel);
@@ -179,7 +208,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
         if (await _handleGatewayError(result.error)) return;
         setState(() {
           _loadingRounds = false;
-          _rateLimited = result.error?.code == GatewayCode.rateLimited;
+          if (result.error?.code == GatewayCode.rateLimited) _markRateLimited();
           _roundError = result.error?.message ?? '读取评教轮次失败';
         });
         return;
@@ -191,7 +220,8 @@ class _EvaluationPageState extends State<EvaluationPage> {
         _selectedRound = preferred;
         _courses = preferred == null ? const [] : null;
         _loadingRounds = false;
-        _rateLimited = false;
+        _roundStale = false;
+        _rateLimitedUntil = null;
       });
       if (preferred != null) {
         await _loadCourses(preferred, epoch: epoch, cancel: cancel);
@@ -204,6 +234,8 @@ class _EvaluationPageState extends State<EvaluationPage> {
           _roundError = '读取评教失败，请重试';
         });
       }
+    } finally {
+      if (identical(_loadCancel, cancel)) _loadCancel = null;
     }
   }
 
@@ -224,12 +256,11 @@ class _EvaluationPageState extends State<EvaluationPage> {
   }) async {
     setState(() {
       _loadingCourses = true;
-      _rateLimited = false;
       _courseError = null;
       _courses = null;
       _batchProgress = null;
       _batchOutcome = null;
-      _clearLocalCourseStates();
+      _clearTransientCourseStates();
     });
     try {
       final result = await widget.gateway.listEvaluationCourses(round, cancel: cancel);
@@ -239,7 +270,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
         if (!mounted || !_active || epoch != _loadEpoch) return;
         setState(() {
           _loadingCourses = false;
-          _rateLimited = result.error?.code == GatewayCode.rateLimited;
+          if (result.error?.code == GatewayCode.rateLimited) _markRateLimited();
           _courseError = result.error?.message ?? '读取评教课程失败';
         });
         return;
@@ -247,11 +278,12 @@ class _EvaluationPageState extends State<EvaluationPage> {
       setState(() {
         _courses = result.data!;
         _loadingCourses = false;
-        _rateLimited = false;
+        _roundStale = false;
+        _rateLimitedUntil = null;
         _courseError = null;
         _batchProgress = null;
         _batchOutcome = null;
-        _clearLocalCourseStates();
+        _reconcileAfterFreshCourses(round.roundCode, result.data!);
       });
     } catch (error, stack) {
       campusLog('[EvaluationPage] action=loadCourses errorType=${error.runtimeType}\n$stack');
@@ -264,9 +296,10 @@ class _EvaluationPageState extends State<EvaluationPage> {
     }
   }
 
-  // 原子替换轮次与课程快照（R1-07）：拉完新轮次与对应课程后再一次性替换，绝不把新轮次与旧轮次课程混配。
+  // 原子替换轮次与课程快照（R1-07）：拉完新轮次与对应课程后再一次性替换；若已知旧轮次已消失但新轮次拉课失败，
+  // 冻结旧轮次全部读写入口防止继续向已失效轮次发包。
   Future<void> _refresh() async {
-    if (_runningBatch || _loadingRounds || _refreshing) return;
+    if (_runningBatch || _loadingRounds || _refreshing || _isRateLimited) return;
     if (_rounds == null) return _loadInitial();
     final epoch = ++_loadEpoch;
     _loadCancel?.cancel();
@@ -279,7 +312,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
         if (await _handleGatewayError(roundsRes.error)) return;
         if (mounted && _active && epoch == _loadEpoch) {
           if (roundsRes.error?.code == GatewayCode.rateLimited) {
-            setState(() => _rateLimited = true);
+            setState(_markRateLimited);
           }
           showCampusToast(context, roundsRes.error?.message ?? '刷新失败，请重试');
         }
@@ -287,17 +320,20 @@ class _EvaluationPageState extends State<EvaluationPage> {
       }
       final rounds = roundsRes.data!;
       final nextRound = _pickDefaultRound(rounds);
+      final currentCode = _selectedRound?.roundCode;
+      final currentStillValid = currentCode != null && rounds.any((r) => r.roundCode == currentCode && r.open == _selectedRound!.open);
       if (nextRound == null) {
         setState(() {
           _rounds = rounds;
           _selectedRound = null;
           _courses = const [];
           _loadingCourses = false;
-          _rateLimited = false;
+          _roundStale = false;
+          _rateLimitedUntil = null;
           _courseError = null;
           _batchProgress = null;
           _batchOutcome = null;
-          _clearLocalCourseStates();
+          _reconcileAfterFreshCourses(null, const []);
         });
         return;
       }
@@ -312,11 +348,15 @@ class _EvaluationPageState extends State<EvaluationPage> {
               _rounds = rounds;
               _selectedRound = nextRound;
               _loadingCourses = false;
-              _rateLimited = isLimited;
+              _roundStale = false;
+              if (isLimited) _markRateLimited();
               _courseError = coursesRes.error?.message ?? '读取评教课程失败';
             });
           } else {
-            if (isLimited) setState(() => _rateLimited = true);
+            setState(() {
+              if (isLimited) _markRateLimited();
+              if (!currentStillValid) _roundStale = true;
+            });
             showCampusToast(context, coursesRes.error?.message ?? '刷新失败，请重试');
           }
         }
@@ -327,11 +367,12 @@ class _EvaluationPageState extends State<EvaluationPage> {
         _selectedRound = nextRound;
         _courses = coursesRes.data!;
         _loadingCourses = false;
-        _rateLimited = false;
+        _roundStale = false;
+        _rateLimitedUntil = null;
         _courseError = null;
         _batchProgress = null;
         _batchOutcome = null;
-        _clearLocalCourseStates();
+        _reconcileAfterFreshCourses(nextRound.roundCode, coursesRes.data!);
       });
     } catch (error, stack) {
       campusLog('[EvaluationPage] action=refresh errorType=${error.runtimeType}\n$stack');
@@ -339,13 +380,14 @@ class _EvaluationPageState extends State<EvaluationPage> {
         showCampusToast(context, '刷新失败，请重试');
       }
     } finally {
+      if (identical(_loadCancel, cancel)) _loadCancel = null;
       if (mounted && epoch == _loadEpoch) setState(() => _refreshing = false);
     }
   }
 
   Future<void> _selectRound(String roundCode) async {
     final rounds = _rounds;
-    if (rounds == null || _runningBatch || _refreshing) return;
+    if (rounds == null || _runningBatch || _refreshing || _isRateLimited) return;
     final target = rounds.where((r) => r.roundCode == roundCode).firstOrNull;
     if (target == null || target.roundCode == _selectedRound?.roundCode) return;
     final epoch = ++_loadEpoch;
@@ -355,22 +397,30 @@ class _EvaluationPageState extends State<EvaluationPage> {
       _selectedRound = target;
       _courses = null;
       _courseError = null;
-      _rateLimited = false;
+      _roundStale = false;
       _batchProgress = null;
       _batchOutcome = null;
-      _clearLocalCourseStates();
+      _clearTransientCourseStates();
     });
-    await _loadCourses(target, epoch: epoch, cancel: cancel);
+    try {
+      await _loadCourses(target, epoch: epoch, cancel: cancel);
+    } finally {
+      if (identical(_loadCancel, cancel)) _loadCancel = null;
+    }
   }
 
   Future<void> _openCourse(EvaluationCourse course) async {
     final round = _selectedRound;
-    if (round == null || _runningBatch || _refreshing) return;
+    if (round == null || _runningBatch || _refreshing || _isRateLimited) return;
+    if (_roundStale) {
+      showCampusToast(context, '原评教轮次已变化，请先刷新');
+      return;
+    }
     if (_isEffectivelyUncertain(course)) {
       showCampusToast(context, '该课程结果未确认，请先刷新核对');
       return;
     }
-    if (_locallySubmitted.contains(course.key)) return;
+    if (_locallySubmitted.contains(course.key) || _locallyTerminalClosed.contains(course.key)) return;
     final effectiveCourse = course.copyWith(tempSaved: _isEffectivelyTempSaved(course));
     final result = await Navigator.of(context).push<EvaluationDetailResult>(
       CampusPageRoute<EvaluationDetailResult>(
@@ -400,13 +450,20 @@ class _EvaluationPageState extends State<EvaluationPage> {
     } else if (result == EvaluationDetailResult.needsRefresh) {
       setState(() => _locallyUncertain.add(course.key));
       await _refresh();
+    } else if (result == EvaluationDetailResult.rateLimited) {
+      setState(_markRateLimited);
+    } else if (result == EvaluationDetailResult.tempSavedAndRateLimited) {
+      setState(() {
+        _locallyTempSaved.add(course.key);
+        _markRateLimited();
+      });
     }
   }
 
   Future<void> _openBatchSheet() async {
     final round = _selectedRound;
     final eligible = _eligiblePendingCourses;
-    if (round == null || !round.open || eligible.isEmpty || _runningBatch || _refreshing || _loadingCourses || _rateLimited) {
+    if (round == null || !round.open || _roundStale || eligible.isEmpty || _runningBatch || _refreshing || _loadingCourses || _isRateLimited) {
       return;
     }
     final epoch = _loadEpoch;
@@ -415,7 +472,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
       context: context,
       builder: (context) => _BatchConfigSheet(courses: eligible),
     );
-    if (!_active || config == null || epoch != _loadEpoch || _selectedRound?.roundCode != roundCode || _refreshing || _runningBatch) {
+    if (!_active || config == null || epoch != _loadEpoch || _selectedRound?.roundCode != roundCode || _refreshing || _runningBatch || _roundStale || _isRateLimited) {
       return;
     }
     await _runBatch(round, config);
@@ -425,10 +482,10 @@ class _EvaluationPageState extends State<EvaluationPage> {
     final round = _selectedRound;
     final outcome = _batchOutcome;
     final last = _lastBatchConfig;
-    if (round == null || outcome == null || last == null || _runningBatch || _refreshing || _rateLimited) return;
+    if (round == null || outcome == null || last == null || _roundStale || _runningBatch || _refreshing || _isRateLimited) return;
     final retryable = [
       for (final c in outcome.retryableCourses)
-        if (!_locallySubmitted.contains(c.key) && !_isEffectivelyUncertain(c)) c,
+        if (!_locallySubmitted.contains(c.key) && !_locallyTerminalClosed.contains(c.key) && !_isEffectivelyUncertain(c)) c,
     ];
     if (retryable.isEmpty) return;
     final epoch = _loadEpoch;
@@ -446,7 +503,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
       cancel: '取消',
       destructive: true,
     );
-    if (!_active || !confirmed || epoch != _loadEpoch || _selectedRound?.roundCode != roundCode || _refreshing || _runningBatch) {
+    if (!_active || !confirmed || epoch != _loadEpoch || _selectedRound?.roundCode != roundCode || _refreshing || _runningBatch || _roundStale || _isRateLimited) {
       return;
     }
     await _runBatch(
@@ -492,7 +549,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
       setState(() {
         _runningBatch = false;
         _batchOutcome = outcome;
-        if (outcome.rateLimited) _rateLimited = true;
+        if (outcome.rateLimited) _markRateLimited();
         _recordBatchItemStates({for (final item in outcome.items) item.course.key: item});
       });
       if (outcome.needsLogin) {
@@ -583,8 +640,18 @@ class _EvaluationPageState extends State<EvaluationPage> {
           label: Text(_runner.stopping ? '正在停止' : '停止'),
         ),
       );
-    } else if (_rateLimited) {
+    } else if (_isRateLimited) {
       button = null;
+    } else if (_roundStale) {
+      button = SizedBox(
+        width: double.infinity,
+        child: FilledButton.icon(
+          style: campusProminent,
+          onPressed: _refreshing ? null : _refresh,
+          icon: const CampusIcon(CampusIcons.sync, size: 20),
+          label: const Text('重新刷新'),
+        ),
+      );
     } else if (_hasAnyUncertain) {
       button = SizedBox(
         width: double.infinity,
@@ -748,6 +815,13 @@ class _EvaluationPageState extends State<EvaluationPage> {
             const SizedBox(height: CampusGap.tight),
             DotSeparatedText(dateText, style: secondary),
           ],
+          if (_isRateLimited) ...[
+            const SizedBox(height: CampusGap.small),
+            Text('教务提示请求太过频繁，请稍后再试', style: TextStyle(fontSize: CampusFontSize.secondary, color: palette.danger)),
+          ] else if (_roundStale) ...[
+            const SizedBox(height: CampusGap.small),
+            Text('评教轮次已变化，请刷新后再操作', style: TextStyle(fontSize: CampusFontSize.secondary, color: palette.attentionText)),
+          ],
           const SizedBox(height: CampusGap.large),
           if (pendingCount == 0 && courses.isNotEmpty)
             Text('已全部评完', style: TextStyle(fontSize: CampusFontSize.body, fontWeight: FontWeight.w600, color: palette.primary))
@@ -882,6 +956,8 @@ class _EvaluationPageState extends State<EvaluationPage> {
       leadingStatusIcon = CampusIcon(CampusIcons.success, size: 20, color: palette.primary);
       statusText = '已提交';
       statusColor = palette.primary;
+    } else if (_locallyTerminalClosed.contains(course.key)) {
+      statusText = '暂不能评';
     } else if (course.evaluated) {
       if (course.scoreText.isNotEmpty) statusText = course.scoreText;
     } else if (!course.statusKnown) {
@@ -894,7 +970,11 @@ class _EvaluationPageState extends State<EvaluationPage> {
 
     final lockedRow = _isEffectivelyUncertain(course) ||
         _locallySubmitted.contains(course.key) ||
-        batchItem?.status == EvaluationBatchItemStatus.confirmed;
+        _locallyTerminalClosed.contains(course.key) ||
+        batchItem?.status == EvaluationBatchItemStatus.confirmed ||
+        (batchItem?.status == EvaluationBatchItemStatus.rejected && batchItem!.terminal) ||
+        _roundStale ||
+        _isRateLimited;
     final clickable = !_runningBatch && !_refreshing && !lockedRow;
     final showChevron = clickable;
     final statusStyle = TextStyle(fontSize: CampusFontSize.secondary, color: statusColor);
@@ -1000,7 +1080,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
       return const CampusLoading(label: '正在读取评教', network: true);
     }
     if (_roundError != null && _rounds == null) {
-      if (_rateLimited) return _buildRateLimitedNotice(_roundError!);
+      if (_isRateLimited) return _buildRateLimitedNotice(_roundError!);
       return CampusLoadError(message: _roundError!, onRetry: _loadInitial);
     }
     final rounds = _rounds ?? const <EvaluationRound>[];
@@ -1019,7 +1099,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
     } else if (_courseError != null && _courses == null) {
       content = SliverFillRemaining(
         hasScrollBody: false,
-        child: _rateLimited
+        child: _isRateLimited
             ? _buildRateLimitedNotice(_courseError!)
             : CampusLoadError(
                 message: _courseError!,
@@ -1074,7 +1154,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
                       for (final r in rounds)
                         CampusMenuItem(value: r.roundCode, label: r.displayTitle),
                     ],
-                    onChanged: _runningBatch || _refreshing ? null : _selectRound,
+                    onChanged: _runningBatch || _refreshing || _isRateLimited ? null : _selectRound,
                   ),
                 ),
               ),
@@ -1107,7 +1187,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
               child: CampusRefreshButton(
                 label: '刷新',
                 busy: _refreshing,
-                onPressed: _runningBatch || _loadingRounds || _rateLimited ? null : _refresh,
+                onPressed: _runningBatch || _loadingRounds || _isRateLimited ? null : _refresh,
               ),
             ),
           ],
@@ -1171,7 +1251,7 @@ class _BatchConfigSheetState extends State<_BatchConfigSheet> {
   Future<void> _confirmSubmit() async {
     final preset = _preset;
     final picked = [for (final c in widget.courses) if (_selected.contains(c.key)) c];
-    if (preset == null || picked.isEmpty) return;
+    if (preset == null || picked.isEmpty || _comment.text.trim().length > 500) return;
     final overwriteKeys = {for (final c in picked) if (c.tempSaved) c.key};
     final message = overwriteKeys.isEmpty
         ? '按「${_presetSummaryLabel(preset, _customRatio)}」评分，提交后不能修改。'
@@ -1203,8 +1283,12 @@ class _BatchConfigSheetState extends State<_BatchConfigSheet> {
     final secondary = TextStyle(fontSize: CampusFontSize.secondary, color: palette.onSurfaceVariant);
     final allSelected = _selected.length == widget.courses.length;
     final count = _selected.length;
-    final canSubmit = _preset != null && count > 0;
-    final submitLabel = _preset == null
+    final commentLength = _comment.text.trim().length;
+    final commentOverLimit = commentLength > 500;
+    final canSubmit = _preset != null && count > 0 && !commentOverLimit;
+    final submitLabel = commentOverLimit
+        ? '评语超出字数上限'
+        : _preset == null
         ? '先选评分方式'
         : count == 0
         ? '先选课程'
@@ -1287,11 +1371,20 @@ class _BatchConfigSheetState extends State<_BatchConfigSheet> {
                     minLines: 1,
                     maxLines: 3,
                     maxLength: 500,
+                    maxLengthEnforcement: MaxLengthEnforcement.none,
+                    onChanged: (_) => setState(() {}),
                     decoration: const InputDecoration(
                       hintText: '用于必填的文字题',
                       counterText: '',
                     ),
                   ),
+                  if (commentOverLimit) ...[
+                    const SizedBox(height: CampusGap.tight),
+                    Text(
+                      '评语不能超过 500 字（当前 $commentLength 字）',
+                      style: TextStyle(fontSize: CampusFontSize.secondary, color: palette.danger),
+                    ),
+                  ],
                   const SizedBox(height: CampusGap.large),
                   Row(
                     children: [

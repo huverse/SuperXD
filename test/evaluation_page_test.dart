@@ -305,7 +305,7 @@ void main() {
     expect(find.text('0'), findsNothing);
     expect(find.text('—'), findsNWidgets(2));
 
-    // P2-7：输入两位小数 4.55 自动限制为一位小数 4.5。
+    // P2-7：非法两位小数整次输入被格式器拒绝，合法一位小数正常写入。
     final scoreField = find.byType(TextField).first;
     await tester.enterText(scoreField, '4.55');
     await tester.pumpAndSettle();
@@ -314,6 +314,20 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<TextField>(scoreField).controller!.text, '4.5');
     await tester.enterText(scoreField, '');
+    await tester.pumpAndSettle();
+
+    // R1-05：单门文字题粘贴超长文本不得静默截断，且阻断提交（零 POST）。
+    final textField = find.byType(TextField).last;
+    await tester.ensureVisible(textField);
+    await tester.pumpAndSettle();
+    final over201 = '好' * 201;
+    await tester.enterText(textField, over201);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(textField).controller!.text.length, 201);
+    expect(find.text('不能超过 200 个字'), findsOneWidget);
+    await tester.enterText(textField, '');
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, 600));
     await tester.pumpAndSettle();
 
     // 未填直接点提交 -> 阻断提交并滚动到首错。
@@ -472,14 +486,31 @@ void main() {
     final openRound = _openRound();
     final pending = _sampleCourse('C1', '离散数学', teacher: '合成教师甲');
 
-    // L1-2：单门未确认锁定 -> 摘要常驻「未确认」、慢响应显示「核对中」且防连点、失败提示保持锁定、成功解锁。
+    // L1-2 + L1 R2-1：单门未确认锁定 -> 摘要常驻「未确认」、慢响应显示「核对中」防连点、失败提示保持锁定；
+    // 核对先拉课程列表：若已评 -> 切换「已评」（绝不显示「暂不能评价」），返回 submitted；若未评 -> 解锁继续提交。
+    gw.courses = [pending];
     gw.onSubmit = (_, _, _) async => const GatewayResult(
       ok: true,
       source: 'edu',
       fetchedAt: '2026-12-28T00:00:00Z',
       data: EvaluationWriteOutcome(status: EvaluationWriteStatus.uncertain, message: '提交超时'),
     );
-    await tester.pumpWidget(_app(EvaluationDetailPage(gateway: gw, round: openRound, course: pending)));
+    EvaluationDetailResult? verifiedPopResult;
+    await tester.pumpWidget(_app(
+      Builder(
+        builder: (context) => Scaffold(
+          body: FilledButton(
+            onPressed: () async {
+              verifiedPopResult = await Navigator.of(context).push<EvaluationDetailResult>(
+                MaterialPageRoute(builder: (_) => EvaluationDetailPage(gateway: gw, round: openRound, course: pending)),
+              );
+            },
+            child: const Text('进入详情'),
+          ),
+        ),
+      ),
+    ));
+    await tester.tap(find.text('进入详情'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('满分'));
     await tester.pumpAndSettle();
@@ -489,17 +520,22 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('未确认'), findsOneWidget);
     expect(find.text('刷新核对'), findsOneWidget);
+    // P2-8：锁定时等级题以清晰只读文字呈现所选项「优秀（5分）」。
+    expect(find.text('优秀（5分）'), findsOneWidget);
 
-    final verifyGate = Completer<GatewayResult<EvaluationForm>>();
-    gw.onFetchForm = (_, _) => verifyGate.future;
-    final beforeVerifyCount = gw.fetchFormCount;
+    final verifyListGate = Completer<GatewayResult<List<EvaluationCourse>>>();
+    var listCalls = 0;
+    gw.onListCourses = (_) {
+      listCalls++;
+      return verifyListGate.future;
+    };
     await tester.tap(find.text('刷新核对'));
     await tester.pump();
     expect(find.text('核对中'), findsOneWidget);
     await tester.tap(find.text('核对中'));
     await tester.pump();
-    expect(gw.fetchFormCount, beforeVerifyCount + 1);
-    verifyGate.complete(const GatewayResult(
+    expect(listCalls, 1);
+    verifyListGate.complete(const GatewayResult(
       ok: false,
       source: 'edu',
       fetchedAt: '2026-12-28T00:00:00Z',
@@ -510,11 +546,46 @@ void main() {
     expect(find.text('未确认'), findsOneWidget);
     expect(find.text('刷新核对'), findsOneWidget);
 
-    gw.onFetchForm = null;
+    // 核对结果 1：教务已登记 evaluated=true -> 摘要变「已评」（绝不写「暂不能评价」），返回 submitted。
+    gw.onListCourses = (_) async => GatewayResult(
+      ok: true,
+      source: 'edu',
+      fetchedAt: '2026-12-28T00:00:00Z',
+      data: [pending.copyWith(evaluated: true)],
+    );
+    await tester.tap(find.text('刷新核对'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已评'), findsOneWidget);
+    expect(find.textContaining('暂不能评价'), findsNothing);
+    expect(find.text('未确认'), findsNothing);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(verifiedPopResult, EvaluationDetailResult.submitted);
+
+    // 核对结果 2：教务尚未登记 evaluated=false -> 解锁可编辑，返回 needsRefresh。
+    verifiedPopResult = null;
+    gw.onListCourses = (_) async => GatewayResult(
+      ok: true,
+      source: 'edu',
+      fetchedAt: '2026-12-28T00:00:00Z',
+      data: [pending],
+    );
+    await tester.tap(find.text('进入详情'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('满分'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('提交'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认提交'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('刷新核对'));
     await tester.pumpAndSettle();
     expect(find.text('未确认'), findsNothing);
     expect(find.text('提交'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(verifiedPopResult, EvaluationDetailResult.needsRefresh);
+    gw.onListCourses = null;
 
     // L1-3：截止未评写「已截止」，开放但只读保存禁用写「暂不能评价」，均不得写「已评」。
     final endedRound = _openRound(open: false, start: '2026-12-01 00:00', end: '2026-12-20 20:00');
@@ -560,10 +631,92 @@ void main() {
     );
     await tester.tap(find.byTooltip('刷新'));
     await tester.pumpAndSettle();
-    // 仍保持原一致快照（轮次甲 + 轮次甲课程），未混配轮次乙标题。
+    // 仍保持原一致快照（轮次甲 + 轮次甲课程），且冻结轮次甲写入口（不再显示一键评教，点击课程不发请求）。
     expect(find.textContaining('第一学期轮次乙'), findsNothing);
     expect(find.textContaining('第一学期轮次甲'), findsOneWidget);
     expect(find.text('轮次甲课程'), findsOneWidget);
+    expect(find.text('一键评教'), findsNothing);
+    expect(find.text('重新刷新'), findsOneWidget);
+    final fetchBeforeStaleTap = gw.fetchFormCount;
+    await tester.tap(find.text('轮次甲课程'));
+    await tester.pumpAndSettle();
+    expect(gw.fetchFormCount, fetchBeforeStaleTap);
+
+    // R1-05：批量评语粘贴 501 字不静默截断，显示超限并禁用提交。
+    gw
+      ..rounds = [openRound]
+      ..courses = [pending]
+      ..onListRounds = null
+      ..onListCourses = null
+      ..onSubmit = null;
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(_app(EvaluationPage(gateway: gw, now: () => DateTime(2026, 12, 28))));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('一键评教'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('满分'));
+    await tester.pumpAndSettle();
+    final batchCommentField = find.byType(TextField).last;
+    await tester.enterText(batchCommentField, '赞' * 501);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(batchCommentField).controller!.text.length, 501);
+    expect(find.text('评语超出字数上限'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+
+    // R1-06：单门提交后即使校端刷新返回滞后列表（仍报 evaluated=false），该门仍保持已提交保护，不进批量。
+    gw.submitCount = 0;
+    await tester.tap(find.text('离散数学'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('满分'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('提交'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认提交'));
+    await tester.pumpAndSettle();
+    // 等待 4 秒底部提示消失后，课程行仍持久显示「已提交」，且不再开放一键评教。
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(gw.submitCount, 1);
+    expect(find.text('已提交'), findsOneWidget);
+    expect(find.text('一键评教'), findsNothing);
+
+    // R1-13：单门暂存后提交遇 406 返回父页不触发自动刷新，且课程行、轮次切换与刷新均停止立即重试。
+    var roundRefreshCalls = 0;
+    gw
+      ..rounds = [openRound, _openRound(code: '2026002', label: '2026-2027学年实践评教')]
+      ..courses = [_sampleCourse('RL1', '编译原理实验')]
+      ..onListRounds = () async {
+        roundRefreshCalls++;
+        return GatewayResult(ok: true, source: 'edu', fetchedAt: '2026-12-28T00:00:00Z', data: gw.rounds);
+      }
+      ..onSubmit = (_, _, tempSave) async => tempSave
+          ? const GatewayResult(ok: true, source: 'edu', fetchedAt: '2026-12-28T00:00:00Z', data: EvaluationWriteOutcome(status: EvaluationWriteStatus.confirmed, message: '已暂存', tempSave: true))
+          : const GatewayResult(ok: false, source: 'edu', fetchedAt: '2026-12-28T00:00:00Z', error: GatewayError(code: GatewayCode.rateLimited, message: '教务提示请求太过频繁，请稍后再试'));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(_app(EvaluationPage(gateway: gw, now: () => DateTime(2026, 12, 28))));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('编译原理实验'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('满分'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('暂存'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('提交'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认提交'));
+    await tester.pumpAndSettle();
+    final roundsBeforeBack = roundRefreshCalls;
+    final formsBeforeBack = gw.fetchFormCount;
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    // 返回父页未自动刷新，保留已暂存标记，且点击课程不再发起拉表。
+    expect(roundRefreshCalls, roundsBeforeBack);
+    expect(find.text('已暂存'), findsOneWidget);
+    expect(find.text('一键评教'), findsNothing);
+    await tester.tap(find.text('编译原理实验'));
+    await tester.pumpAndSettle();
+    expect(gw.fetchFormCount, formsBeforeBack);
 
     // R1-13：406 限流在列表首屏读取与单门写入后均不显示立即重试入口。
     gw.onListRounds = () async => const GatewayResult(
@@ -609,14 +762,43 @@ void main() {
         _sampleCourse('C3', '操作系统原理', teacher: '合成教师丁', evaluated: true, scoreText: '96'),
       ];
 
-    // P2-1：360dp 1.0× 真实字体下，第 1 题标题与分数输入框应左右排（竖直中心接近）。
+    // L1 R2-2 & P2-1：满分 5 / 10 / 100 分别填 4.5 / 9.5 / 99.5，在 1.0× 与 1.3× 下无裁切，且 360dp 1.0× 10 分题保持左右排。
+    final multiMaxCourse = _sampleCourse('M1', '数值分析');
+    gw.formBuilder = (c) => EvaluationForm(
+      round: gw.rounds.first,
+      course: c,
+      zbTemplateCode: '001',
+      wjTemplateCode: '',
+      indicators: const [
+        EvaluationIndicator(index: 0, code: '0001', gradeCode: ' ', pjfs: '01', title: '教学态度认真，讲解清晰', inputName: 'sel_scorecj0', type: EvaluationIndicatorType.score, minScore: 0, maxScore: 5, initialScore: 4.5),
+        EvaluationIndicator(index: 1, code: '0002', gradeCode: ' ', pjfs: '01', title: '注重课堂互动与启发', inputName: 'sel_scorecj1', type: EvaluationIndicatorType.score, minScore: 0, maxScore: 10, initialScore: 9.5),
+        EvaluationIndicator(index: 2, code: '0003', gradeCode: ' ', pjfs: '01', title: '课程综合表现评分', inputName: 'sel_scorecj2', type: EvaluationIndicatorType.score, minScore: 0, maxScore: 100, initialScore: 99.5),
+      ],
+      questions: const [],
+      hiddenFields: const [MapEntry('xn', '2026')],
+      formReferer: '/pj',
+    );
     await tester.binding.setSurfaceSize(const Size(360, 800));
-    await tester.pumpWidget(_app(EvaluationDetailPage(gateway: gw, round: gw.rounds.first, course: gw.courses[1])));
-    await tester.pumpAndSettle();
-    final titleRect = tester.getRect(find.textContaining('教学态度认真'));
-    final fieldRect = tester.getRect(find.byType(TextField).first);
-    expect(fieldRect.left, greaterThan(titleRect.right - 2));
-    expect((fieldRect.center.dy - titleRect.center.dy).abs(), lessThan(24));
+    for (final scale in [1.0, 1.3]) {
+      await tester.pumpWidget(_app(EvaluationDetailPage(gateway: gw, round: gw.rounds.first, course: multiMaxCourse), scale: scale));
+      await tester.pumpAndSettle();
+      final fields = find.byType(TextField);
+      expect(fields, findsNWidgets(3));
+      final editableRects = [for (var i = 0; i < 3; i++) tester.getRect(find.descendant(of: fields.at(i), matching: find.byType(EditableText)))];
+      final samples = ['4.5', '9.5', '99.5'];
+      for (var i = 0; i < 3; i++) {
+        final editable = tester.widget<EditableText>(find.descendant(of: fields.at(i), matching: find.byType(EditableText)));
+        final tp = TextPainter(text: TextSpan(text: samples[i], style: editable.style), textDirection: TextDirection.ltr, textScaler: TextScaler.linear(scale))..layout();
+        expect(editableRects[i].width, greaterThanOrEqualTo(tp.width), reason: 'scale=$scale sample=${samples[i]}');
+      }
+      if (scale == 1.0) {
+        final titleRect10 = tester.getRect(find.textContaining('注重课堂互动与启发'));
+        final fieldRect10 = tester.getRect(fields.at(1));
+        expect(fieldRect10.left, greaterThan(titleRect10.right - 2));
+        expect((fieldRect10.center.dy - titleRect10.center.dy).abs(), lessThan(24));
+      }
+    }
+    gw.formBuilder = null;
 
     for (final width in [320.0, 360.0, 392.0, 840.0]) {
       for (final scale in [1.0, 1.3]) {
