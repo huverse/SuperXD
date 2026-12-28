@@ -29,6 +29,9 @@ class CampusPasteButton extends StatefulWidget {
   final bool enabled;
   final VoidCallback? onEmpty;
 
+  @visibleForTesting
+  static void debugResetOhosLabel() => _CampusPasteButtonState._ohosLabel = _CampusPasteButtonState._defaultLabel;
+
   @override
   State<CampusPasteButton> createState() => _CampusPasteButtonState();
 }
@@ -38,6 +41,8 @@ typedef _PasteSyncPayload = ({String signature, Map<String, Object> payload});
 class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindingObserver {
   static const _channel = MethodChannel('superxd/paste_button');
   static const _maxTextScale = 1.3;
+  static const _defaultLabel = '粘贴';
+  static String _ohosLabel = _defaultLabel;
   static final List<_CampusPasteButtonState> _instances = [];
   static _CampusPasteButtonState? _activeOwner;
   static bool _persistentBound = false;
@@ -152,8 +157,25 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
 
     if (winnerSync!.signature != winner._sentSignature) {
       winner._sentSignature = winnerSync.signature;
-      winner._invoke('sync', winnerSync.payload);
+      winner._invokeSync(winnerSync.payload);
     }
+  }
+
+  static void _applyOhosLabel(String next) {
+    final trimmed = next.trim();
+    if (trimmed.isEmpty || trimmed == _ohosLabel) return;
+    _ohosLabel = trimmed;
+    for (final instance in List<_CampusPasteButtonState>.of(_instances)) {
+      if (!instance.mounted) continue;
+      instance._sentSignature = null;
+      instance._markLabelChanged();
+    }
+    _scheduleReconcile();
+  }
+
+  void _markLabelChanged() {
+    if (!mounted) return;
+    setState(() {});
   }
 
   void _handleNativePaste(String? text, String? errorCode) {
@@ -202,6 +224,17 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
   void _invoke(String method, Map<String, Object?> arguments) {
     _channel.invokeMethod<void>(method, arguments).catchError((Object error, StackTrace stack) {
       campusLog('[PasteButton] action=$method errorType=${error.runtimeType}\n$stack');
+    });
+  }
+
+  void _invokeSync(Map<String, Object> arguments) {
+    _channel.invokeMethod<Object?>('sync', arguments).then((result) {
+      if (!mounted || !_nativeActive || !campusOhos) return;
+      if (result is String) {
+        _applyOhosLabel(result);
+      }
+    }).catchError((Object error, StackTrace stack) {
+      campusLog('[PasteButton] action=sync errorType=${error.runtimeType}\n$stack');
     });
   }
 
@@ -311,6 +344,13 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
   }
 
   @override
+  void didChangeLocales(List<Locale>? locales) {
+    if (!_nativeActive) return;
+    _sentSignature = null;
+    _scheduleReconcile();
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (!_nativeActive) return;
     if (state != AppLifecycleState.resumed) {
@@ -331,6 +371,12 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
     _route = null;
     _gesture = null;
   }
+
+  static String _ohosFontKey(String? fontFamily) => switch (fontFamily) {
+    'Maple Mono NF CN' => 'maple',
+    'Noto Serif SC' => 'serif',
+    _ => 'system',
+  };
 
   _PasteSyncPayload? _computeSync() {
     if (!_nativeActive || !mounted || !widget.enabled || !_tickerEnabled) return null;
@@ -428,13 +474,16 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
     final palette = CampusPalette.of(context);
     final opaqueBg = _ohosCapsuleFill(palette).toARGB32();
     final fontColor = palette.primary.toARGB32();
+    final themeFont = Theme.of(context).textTheme.bodyLarge?.fontFamily;
+    final fontFamily = _ohosFontKey(themeFont);
     final scaledFontSize = media.textScaler.clamp(maxScaleFactor: _maxTextScale).scale(CampusFontSize.body);
-    final fontSize = (scaledFontSize * 2).round() / 2;
-    final x = (buttonRect.left * 2).round() / 2;
-    final y = (buttonRect.top * 2).round() / 2;
-    final w = (size.width * 2).round() / 2;
-    final h = (size.height * 2).round() / 2;
-    final sig = '1:$x:$y:$w:$h:$fontSize:$fontColor:$opaqueBg';
+    final fontSize = (scaledFontSize * 10).round() / 10;
+    final x = (buttonRect.left * 10).round() / 10;
+    final y = (buttonRect.top * 10).round() / 10;
+    final w = (size.width * 10).round() / 10;
+    final h = (size.height * 10).round() / 10;
+    final label = _ohosLabel;
+    final sig = '1:$x:$y:$w:$h:$fontSize:$fontColor:$opaqueBg:$fontFamily:$label';
     return (
       signature: sig,
       payload: <String, Object>{
@@ -448,6 +497,8 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
         'iconSize': 16.0,
         'fontColor': fontColor,
         'bgColor': opaqueBg,
+        'fontFamily': fontFamily,
+        'label': label,
       },
     );
   }
@@ -502,6 +553,15 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
     );
     final disabledFill = Color.alphaBlend(palette.onSurface.withValues(alpha: .05), palette.surface);
     final foreground = widget.enabled ? palette.primary : palette.onSurfaceVariant;
+    final fontFamily = Theme.of(context).textTheme.bodyLarge?.fontFamily;
+    // 清除 outlinedButtonTheme 的 height: 1.25（比例行距会把 Maple 等字体视觉上移约 1px），
+    // 按字体自然度量垂直居中，与顶层 ArkUI PasteButton 内部 Text 对齐。
+    final labelStyle = TextStyle(
+      fontFamily: fontFamily,
+      fontSize: CampusFontSize.body,
+      fontWeight: FontWeight.w500,
+      color: foreground,
+    );
     final button = MediaQuery.withClampedTextScaling(
       maxScaleFactor: _maxTextScale,
       child: OutlinedButton(
@@ -510,6 +570,7 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
           padding: const WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 12, vertical: 7)),
           minimumSize: const WidgetStatePropertyAll(Size(40, 38)),
+          textStyle: WidgetStatePropertyAll(labelStyle),
           backgroundBuilder: (context, states, child) {
             final disabled = states.contains(WidgetState.disabled);
             final pressed = states.contains(WidgetState.pressed) && !disabled;
@@ -530,7 +591,15 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
           children: [
             OhosPasteGlyph(size: 16, color: foreground),
             const SizedBox(width: 6),
-            Text('粘贴', style: TextStyle(fontSize: CampusFontSize.body, fontWeight: FontWeight.w500, color: foreground)),
+            Flexible(
+              child: Text(
+                _ohosLabel,
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.fade,
+                style: labelStyle,
+              ),
+            ),
           ],
         ),
       ),
@@ -542,8 +611,9 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
   }
 }
 
-// 鸿蒙 PasteButton（PasteIconStyle.LINES）同构线性粘贴框图标（原创几何绘制），
-// 仅用于鸿蒙原生叠加撤下时的 Flutter 占位按钮，避免与顶层安全控件切换时发生图标变脸。
+// 鸿蒙 PasteButton（PasteIconStyle.LINES）同构线性粘贴框图标（对齐 OpenHarmony Apache-2.0
+// ohos_paste_button_line.svg 24×24 几何路径），仅用于鸿蒙原生叠加撤下时的 Flutter 占位按钮，
+// 避免与顶层安全控件切换时发生图标变脸与横移。
 @visibleForTesting
 class OhosPasteGlyph extends StatelessWidget {
   const OhosPasteGlyph({super.key, required this.size, required this.color});
@@ -563,67 +633,137 @@ class _OhosPasteGlyphPainter extends CustomPainter {
 
   final Color color;
 
+  static final Path _unitPath = _buildUnitPath();
+
+  static Path _buildUnitPath() {
+    final path = Path()..fillType = PathFillType.nonZero;
+    // 基于 24×24 坐标与 (2, 2) 平移，与鸿蒙系统 PasteIconStyle.LINES 逐像素对齐。
+    const dx = 2.0;
+    const dy = 2.0;
+
+    // 1) 前景虚线圆角方框：左下角
+    path
+      ..moveTo(1.5 + dx, 16.397 + dy)
+      ..lineTo(1.5 + dx, 16.750453 + dy)
+      ..cubicTo(1.5 + dx, 17.6599717 + dy, 2.1940361 + dx, 18.4074121 + dy, 3.08146332 + dx, 18.4921992 + dy)
+      ..lineTo(3.25 + dx, 18.5002091 + dy)
+      ..lineTo(4.117 + dx, 18.5 + dy)
+      ..lineTo(4.117 + dx, 20.0 + dy)
+      ..lineTo(3.25 + dx, 20.0 + dy)
+      ..cubicTo(1.45507456 + dx, 20.0 + dy, 0.0 + dx, 18.5451283 + dy, 0.0 + dx, 16.750453 + dy)
+      ..lineTo(0.0 + dx, 16.397 + dy)
+      ..close();
+
+    // 2) 下边中段短线
+    path.addRect(const Rect.fromLTRB(6.176 + dx, 18.5 + dy, 11.323 + dx, 20.0 + dy));
+
+    // 3) 右下角
+    path
+      ..moveTo(17.5 + dx, 16.397 + dy)
+      ..lineTo(17.5 + dx, 16.750453 + dy)
+      ..cubicTo(17.5 + dx, 18.5451283 + dy, 16.0449254 + dx, 20.0 + dy, 14.25 + dx, 20.0 + dy)
+      ..lineTo(13.382 + dx, 20.0 + dy)
+      ..lineTo(13.382 + dx, 18.5 + dy)
+      ..lineTo(14.25 + dx, 18.5002091 + dy)
+      ..cubicTo(15.1596455 + dx, 18.5002091 + dy, 15.9071901 + dx, 17.8062697 + dy, 15.991989 + dx, 16.9189662 + dy)
+      ..lineTo(16.0 + dx, 16.750453 + dy)
+      ..lineTo(16.0 + dx, 16.397 + dy)
+      ..close();
+
+    // 4) 左右中段短线
+    path
+      ..addRect(const Rect.fromLTRB(0.0 + dx, 8.161 + dy, 1.5 + dx, 14.338 + dy))
+      ..addRect(const Rect.fromLTRB(16.0 + dx, 8.161 + dy, 17.5 + dx, 14.338 + dy));
+
+    // 5) 左上角
+    path
+      ..moveTo(4.117 + dx, 2.5 + dy)
+      ..lineTo(4.117 + dx, 3.999 + dy)
+      ..lineTo(3.25 + dx, 3.99979092 + dy)
+      ..cubicTo(2.34035453 + dx, 3.99979092 + dy, 1.59280988 + dx, 4.69373028 + dy, 1.50801101 + dx, 5.58103381 + dy)
+      ..lineTo(1.5 + dx, 5.749547 + dy)
+      ..lineTo(1.5 + dx, 6.102 + dy)
+      ..lineTo(0.0 + dx, 6.102 + dy)
+      ..lineTo(0.0 + dx, 5.749547 + dy)
+      ..cubicTo(0.0 + dx, 3.95487175 + dy, 1.45507456 + dx, 2.5 + dy, 3.25 + dx, 2.5 + dy)
+      ..close();
+
+    // 6) 右上角
+    path
+      ..moveTo(14.25 + dx, 2.5 + dy)
+      ..cubicTo(16.0449254 + dx, 2.5 + dy, 17.5 + dx, 3.95487175 + dy, 17.5 + dx, 5.749547 + dy)
+      ..lineTo(17.5 + dx, 6.102 + dy)
+      ..lineTo(16.0 + dx, 6.102 + dy)
+      ..lineTo(16.0 + dx, 5.749547 + dy)
+      ..cubicTo(16.0 + dx, 4.84002832 + dy, 15.3059639 + dx, 4.09258786 + dy, 14.4185367 + dx, 4.00780081 + dy)
+      ..lineTo(14.25 + dx, 3.99979092 + dy)
+      ..lineTo(13.382 + dx, 3.999 + dy)
+      ..lineTo(13.382 + dx, 2.5 + dy)
+      ..close();
+
+    // 7) 上边中段短线
+    path.addRect(const Rect.fromLTRB(6.176 + dx, 2.5 + dy, 11.323 + dx, 3.999 + dy));
+
+    // 8) 右上叠层背板 L 形轮廓
+    path
+      ..moveTo(13.590287 + dx, 0.0 + dy)
+      ..cubicTo(15.8190838 + dx, 0.0 + dy, 16.6272994 + dx, 0.23206403 + dy, 17.4421143 + dx, 0.66783176 + dy)
+      ..cubicTo(18.2569291 + dx, 1.10359949 + dy, 18.8964005 + dx, 1.74307093 + dy, 19.3321682 + dx, 2.55788574 + dy)
+      ..cubicTo(19.767936 + dx, 3.37270056 + dy, 20.0 + dx, 4.18091615 + dy, 20.0 + dx, 6.409713 + dy)
+      ..lineTo(20.0 + dx, 12.3722296 + dy)
+      ..cubicTo(20.0 + dx, 14.1552671 + dy, 19.8143488 + dx, 14.8018396 + dy, 19.4657346 + dx, 15.4536914 + dy)
+      ..cubicTo(19.2202776 + dx, 15.9126561 + dy, 18.8940321 + dx, 16.3020799 + dy, 18.4949174 + dx, 16.6140435 + dy)
+      ..cubicTo(18.4981214 + dx, 16.4695118 + dy, 18.5 + dx, 16.316606 + dy, 18.5 + dx, 16.1541722 + dy)
+      ..lineTo(18.5 + dx, 6.3458278 + dy)
+      ..cubicTo(18.5 + dx, 4.97563815 + dy, 18.3663256 + dx, 4.28341544 + dy, 17.9811141 + dx, 3.56313259 + dy)
+      ..cubicTo(17.6264537 + dx, 2.89997522 + dy, 17.1000248 + dx, 2.3735463 + dy, 16.4368674 + dx, 2.01888586 + dy)
+      ..cubicTo(15.7646034 + dx, 1.65935514 + dy, 15.1167829 + dx, 1.51894119 + dy, 13.9193798 + dx, 1.50181725 + dy)
+      ..lineTo(3.8458278 + dx, 1.5 + dy)
+      ..cubicTo(3.68310622 + dx, 1.5 + dy, 3.5299464 + dx, 1.50188529 + dy, 3.38516578 + dx, 1.50585327 + dy)
+      ..cubicTo(3.69792007 + dx, 1.10596794 + dy, 4.0873439 + dx, 0.77972241 + dy, 4.54630859 + dx, 0.53426541 + dy)
+      ..cubicTo(5.19816044 + dx, 0.18565122 + dy, 5.84473292 + dx, 0.0 + dy, 7.6277704 + dx, 0.0 + dy)
+      ..close();
+
+    // 9) 居中加号（竖臂 + 左臂）与右臂断开切口
+    path
+      ..moveTo(8.75 + dx, 6.25 + dy)
+      ..cubicTo(9.1642136 + dx, 6.25 + dy, 9.5 + dx, 6.58578644 + dy, 9.5 + dx, 7.0 + dy)
+      ..lineTo(9.5 + dx, 15.5 + dy)
+      ..cubicTo(9.5 + dx, 15.9142136 + dy, 9.1642136 + dx, 16.25 + dy, 8.75 + dx, 16.25 + dy)
+      ..cubicTo(8.3357864 + dx, 16.25 + dy, 8.0 + dx, 15.9142136 + dy, 8.0 + dx, 15.5 + dy)
+      ..lineTo(8.0 + dx, 12.0 + dy)
+      ..lineTo(4.5 + dx, 12.0 + dy)
+      ..cubicTo(4.08578644 + dx, 12.0 + dy, 3.75 + dx, 11.6642136 + dy, 3.75 + dx, 11.25 + dy)
+      ..cubicTo(3.75 + dx, 10.8357864 + dy, 4.08578644 + dx, 10.5 + dy, 4.5 + dx, 10.5 + dy)
+      ..lineTo(8.0 + dx, 10.5 + dy)
+      ..lineTo(8.0 + dx, 7.0 + dy)
+      ..cubicTo(8.0 + dx, 6.58578644 + dy, 8.3357864 + dx, 6.25 + dy, 8.75 + dx, 6.25 + dy)
+      ..close();
+
+    path
+      ..moveTo(13.0 + dx, 10.5 + dy)
+      ..cubicTo(13.4142136 + dx, 10.5 + dy, 13.75 + dx, 10.8357864 + dy, 13.75 + dx, 11.25 + dy)
+      ..cubicTo(13.75 + dx, 11.6642136 + dy, 13.4142136 + dx, 12.0 + dy, 13.0 + dx, 12.0 + dy)
+      ..lineTo(10.5 + dx, 12.0 + dy)
+      ..lineTo(10.5 + dx, 10.5 + dy)
+      ..close();
+
+    return path;
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
-    final s = size.width / 24;
-    final stroke = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.65 * s
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round;
-
-    // 1) 右上角叠层轮廓（L 形圆角背板，呼应系统粘贴框右上双层线框）
-    final back = Path()
-      ..moveTo(6.6 * s, 2.7 * s)
-      ..lineTo(16.8 * s, 2.7 * s)
-      ..quadraticBezierTo(21.1 * s, 2.7 * s, 21.1 * s, 7.0 * s)
-      ..lineTo(21.1 * s, 16.4 * s);
-    canvas.drawPath(back, stroke);
-
-    // 2) 前景虚线圆角方框（四角短弧 + 四边居中短线）
-    const left = 2.8;
-    const top = 5.4;
-    const right = 18.6;
-    const bottom = 21.2;
-    const r = 2.6;
-    const arm = 1.1;
-    final corners = Path()
-      // 左上角
-      ..moveTo((left + r + arm) * s, top * s)
-      ..lineTo((left + r) * s, top * s)
-      ..quadraticBezierTo(left * s, top * s, left * s, (top + r) * s)
-      ..lineTo(left * s, (top + r + arm) * s)
-      // 右上角
-      ..moveTo((right - r - arm) * s, top * s)
-      ..lineTo((right - r) * s, top * s)
-      ..quadraticBezierTo(right * s, top * s, right * s, (top + r) * s)
-      ..lineTo(right * s, (top + r + arm) * s)
-      // 右下角
-      ..moveTo(right * s, (bottom - r - arm) * s)
-      ..lineTo(right * s, (bottom - r) * s)
-      ..quadraticBezierTo(right * s, bottom * s, (right - r) * s, bottom * s)
-      ..lineTo((right - r - arm) * s, bottom * s)
-      // 左下角
-      ..moveTo((left + r + arm) * s, bottom * s)
-      ..lineTo((left + r) * s, bottom * s)
-      ..quadraticBezierTo(left * s, bottom * s, left * s, (bottom - r) * s)
-      ..lineTo(left * s, (bottom - r - arm) * s);
-    canvas.drawPath(corners, stroke);
-
-    // 四边中段短线
     canvas
-      ..drawLine(Offset(8.7 * s, top * s), Offset(12.7 * s, top * s), stroke)
-      ..drawLine(Offset(8.7 * s, bottom * s), Offset(12.7 * s, bottom * s), stroke)
-      ..drawLine(Offset(left * s, 11.3 * s), Offset(left * s, 15.3 * s), stroke)
-      ..drawLine(Offset(right * s, 11.3 * s), Offset(right * s, 15.3 * s), stroke);
-
-    // 3) 居中加号
-    const cx = (left + right) / 2;
-    const cy = (top + bottom) / 2;
-    canvas
-      ..drawLine(Offset(cx * s, (cy - 3.4) * s), Offset(cx * s, (cy + 3.4) * s), stroke)
-      ..drawLine(Offset((cx - 3.4) * s, cy * s), Offset((cx + 3.4) * s, cy * s), stroke);
+      ..save()
+      ..scale(size.width / 24, size.height / 24)
+      ..drawPath(
+        _unitPath,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.fill
+          ..isAntiAlias = true,
+      )
+      ..restore();
   }
 
   @override
