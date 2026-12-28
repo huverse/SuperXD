@@ -54,7 +54,6 @@ class EvaluationDetailPage extends StatefulWidget {
     this.isAccountCurrent,
     this.onSessionExpired,
     this.now,
-    this.initialRateLimitedUntil,
   });
 
   final CampusGateway gateway;
@@ -63,7 +62,6 @@ class EvaluationDetailPage extends StatefulWidget {
   final bool Function()? isAccountCurrent;
   final Future<void> Function()? onSessionExpired;
   final DateTime Function()? now;
-  final DateTime? initialRateLimitedUntil;
 
   @override
   State<EvaluationDetailPage> createState() => _EvaluationDetailPageState();
@@ -151,9 +149,6 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
   @override
   void initState() {
     super.initState();
-    if (widget.initialRateLimitedUntil != null && _now.isBefore(widget.initialRateLimitedUntil!)) {
-      _markRateLimited(until: widget.initialRateLimitedUntil);
-    }
     unawaited(_loadForm());
   }
 
@@ -665,6 +660,8 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
       statusColor = palette.attentionText;
     } else if (_course.evaluated) {
       statusLabel = '已评';
+    } else if (_terminalClosed) {
+      statusLabel = '已截止';
     } else if (!form.round.open) {
       if (form.round.isEnded(_now)) {
         statusLabel = '已截止';

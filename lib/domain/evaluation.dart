@@ -310,12 +310,12 @@ class EvaluationControlSlot {
   const EvaluationControlSlot.hidden(this.name, this.value)
       : kind = EvaluationControlSlotKind.hidden,
         index = -1,
-        optionValue = '';
-  const EvaluationControlSlot.indicator(this.index, {this.optionValue = ''})
+        optionValue = null;
+  const EvaluationControlSlot.indicator(this.index, {this.optionValue})
       : kind = EvaluationControlSlotKind.indicator,
         name = '',
         value = '';
-  const EvaluationControlSlot.question(this.index, {this.optionValue = ''})
+  const EvaluationControlSlot.question(this.index, {this.optionValue})
       : kind = EvaluationControlSlotKind.question,
         name = '',
         value = '';
@@ -324,7 +324,8 @@ class EvaluationControlSlot {
   final String name;
   final String value;
   final int index;
-  final String optionValue;
+  // 非空表示单个 radio/checkbox DOM 节点（含空值选项 value=""）；null 表示合成表单整组回退槽（R1-09）。
+  final String? optionValue;
 }
 
 // 单门评价表完整结构（含绑定账号代次、会话修订与对象完整性标志，防跨会话/跨账号/错对象提交）。
@@ -581,11 +582,11 @@ class EvaluationDraftBuildResult {
   bool get ok => draft != null && skipReason == null;
 }
 
-// 严格校验分值有限性与小数精度（至多一位小数），防止 4.99 在格式化时被四舍五入成 5 绕过防全优校规。
+// 严格校验分值有限性、合法范围（0–1000）与小数精度（至多一位小数），防止 4.99/5.00000001 绕过校规与十分位整数溢出（R1-04）。
 bool isValidEvaluationScoreNumber(double value) {
-  if (!value.isFinite || value.isNaN) return false;
+  if (!value.isFinite || value.isNaN || value < 0 || value > 1000) return false;
   final scaled = value * 10;
-  return (scaled - scaled.roundToDouble()).abs() < 1e-6;
+  return (scaled - scaled.roundToDouble()).abs() < 1e-9;
 }
 
 // 格式化青果指标分值：整数去小数点（5.0 -> "5"），最多保留 1 位小数（4.5 -> "4.5"）。

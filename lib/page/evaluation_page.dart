@@ -158,15 +158,26 @@ class _EvaluationPageState extends State<EvaluationPage> {
           c.copyWith(tempSaved: _isEffectivelyTempSaved(c)),
   ];
 
-  // 对账刷新结果（R1-01/R1-06）：仅清理本轮已暂存与未确认态；
-  // 已确认与截止终态键按完整 course.key（含 roundCode）在页面生命周期内持久保留，防止切轮次或服务端抖动回显待评导致重复提交。
+  // 对账刷新结果（R1-01/R1-06）：
+  // - 将核对确认为已评（evaluated && statusKnown）的本地未确认课程升级为页面周期内持久 _locallySubmitted，防后续服务端抖动回待评导致二次提交；
+  // - 刷新列表缺失该课或状态冲突时维持 _locallyUncertain 锁定；仅明确状态且未评时解除未确认。
   void _reconcileAfterFreshCourses(String? roundCode, List<EvaluationCourse> freshCourses) {
     if (roundCode == null) {
       _locallyTempSaved.clear();
       _locallyUncertain.clear();
-    } else {
-      _locallyTempSaved.removeWhere((key) => key.startsWith('$roundCode|'));
-      _locallyUncertain.removeWhere((key) => key.startsWith('$roundCode|'));
+      return;
+    }
+    _locallyTempSaved.removeWhere((key) => key.startsWith('$roundCode|'));
+    final freshByKey = {for (final c in freshCourses) c.key: c};
+    final roundUncertain = [for (final key in _locallyUncertain) if (key.startsWith('$roundCode|')) key];
+    for (final key in roundUncertain) {
+      final matched = freshByKey[key];
+      if (matched == null || !matched.statusKnown) continue;
+      if (matched.evaluated) {
+        _locallySubmitted.add(key);
+        _locallyTerminalClosed.remove(key);
+      }
+      _locallyUncertain.remove(key);
     }
   }
 
@@ -371,6 +382,17 @@ class _EvaluationPageState extends State<EvaluationPage> {
               r.xn == currentRound.xn &&
               r.xq == currentRound.xq &&
               r.open == currentRound.open);
+      bool allRoundsUnchanged() {
+        final prev = _rounds;
+        if (prev == null || prev.length != rounds.length) return false;
+        final nextByCode = {for (final r in rounds) r.roundCode: r};
+        for (final r in prev) {
+          final m = nextByCode[r.roundCode];
+          if (m == null || m.xn != r.xn || m.xq != r.xq || m.open != r.open) return false;
+        }
+        return true;
+      }
+      final roundsSnapshotValid = currentStillValid && allRoundsUnchanged();
       if (nextRound == null) {
         setState(() {
           _rounds = rounds;
@@ -404,7 +426,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
           } else {
             setState(() {
               if (isLimited) _markRateLimited();
-              if (!currentStillValid) _roundStale = true;
+              if (!roundsSnapshotValid) _roundStale = true;
             });
             showCampusToast(context, coursesRes.error?.message ?? '刷新失败，请重试');
           }
@@ -468,7 +490,8 @@ class _EvaluationPageState extends State<EvaluationPage> {
       showCampusToast(context, '该课程结果未确认，请先刷新核对');
       return;
     }
-    if (_locallySubmitted.contains(course.key) || _locallyTerminalClosed.contains(course.key)) return;
+    // 仅在服务端未确认为已评时用本地已提交/截止保护拦截打开；已确认 evaluated=true 时允许进入只读查看（L1 P2 #1 + R1-06）。
+    if (!course.evaluated && (_locallySubmitted.contains(course.key) || _locallyTerminalClosed.contains(course.key))) return;
     final effectiveCourse = course.copyWith(tempSaved: _isEffectivelyTempSaved(course));
     final result = await Navigator.of(context).push<EvaluationDetailResult>(
       CampusPageRoute<EvaluationDetailResult>(
@@ -480,7 +503,6 @@ class _EvaluationPageState extends State<EvaluationPage> {
           isAccountCurrent: widget.isAccountCurrent,
           onSessionExpired: widget.onSessionExpired,
           now: widget.now,
-          initialRateLimitedUntil: _isRateLimited ? _rateLimitedUntil : null,
         ),
       ),
     );
@@ -983,7 +1005,8 @@ class _EvaluationPageState extends State<EvaluationPage> {
     Color statusColor = palette.onSurfaceVariant;
     Widget? leadingStatusIcon;
 
-    if (batchItem != null) {
+    // 展示优先级：运行中批次态 > 本地未确认态 > 服务端明确已评（展示分数且可只读查看） > 本地已提交/截止保护 > 历史批次结果。
+    if (batchItem != null && _runningBatch) {
       switch (batchItem.status) {
         case EvaluationBatchItemStatus.waiting:
           statusText = '等待';
@@ -1013,14 +1036,40 @@ class _EvaluationPageState extends State<EvaluationPage> {
       statusText = '未确认';
       statusColor = palette.attentionText;
       subtitle = '请刷新核对';
+    } else if (course.evaluated) {
+      if (course.scoreText.isNotEmpty) statusText = course.scoreText;
     } else if (_locallySubmitted.contains(course.key)) {
       leadingStatusIcon = CampusIcon(CampusIcons.success, size: 20, color: palette.primary);
       statusText = '已提交';
       statusColor = palette.primary;
     } else if (_locallyTerminalClosed.contains(course.key)) {
       statusText = '暂不能评';
-    } else if (course.evaluated) {
-      if (course.scoreText.isNotEmpty) statusText = course.scoreText;
+    } else if (batchItem != null) {
+      switch (batchItem.status) {
+        case EvaluationBatchItemStatus.waiting:
+          statusText = '等待';
+        case EvaluationBatchItemStatus.running:
+          leadingStatusIcon = const CampusProgressRing(size: 20, child: SizedBox.shrink());
+          statusText = '提交中';
+          statusColor = palette.primary;
+        case EvaluationBatchItemStatus.confirmed:
+          leadingStatusIcon = CampusIcon(CampusIcons.success, size: 20, color: palette.primary);
+          statusText = '已提交';
+          statusColor = palette.primary;
+        case EvaluationBatchItemStatus.rejected:
+          statusText = '失败';
+          statusColor = palette.danger;
+          if (batchItem.message.isNotEmpty) subtitle = batchItem.message;
+        case EvaluationBatchItemStatus.uncertain:
+          statusText = '未确认';
+          statusColor = palette.attentionText;
+          subtitle = '请刷新核对';
+        case EvaluationBatchItemStatus.skipped:
+          statusText = '需单独评价';
+          if (batchItem.message.isNotEmpty) subtitle = batchItem.message;
+        case EvaluationBatchItemStatus.notRun:
+          statusText = '未处理';
+      }
     } else if (!course.statusKnown) {
       statusText = '状态异常';
       statusColor = palette.attentionText;
@@ -1030,10 +1079,11 @@ class _EvaluationPageState extends State<EvaluationPage> {
     }
 
     final lockedRow = _isEffectivelyUncertain(course) ||
-        _locallySubmitted.contains(course.key) ||
-        _locallyTerminalClosed.contains(course.key) ||
-        batchItem?.status == EvaluationBatchItemStatus.confirmed ||
-        (batchItem?.status == EvaluationBatchItemStatus.rejected && batchItem!.terminal) ||
+        (!course.evaluated &&
+            (_locallySubmitted.contains(course.key) ||
+                _locallyTerminalClosed.contains(course.key) ||
+                batchItem?.status == EvaluationBatchItemStatus.confirmed ||
+                (batchItem?.status == EvaluationBatchItemStatus.rejected && batchItem!.terminal))) ||
         _roundStale ||
         _isRateLimited;
     final clickable = !_runningBatch && !_refreshing && !lockedRow;

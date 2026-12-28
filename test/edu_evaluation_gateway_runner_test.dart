@@ -1269,6 +1269,39 @@ void main() {
       expect(shareAdapters.last.termsCalls, 0);
       expect(evalSharedRes.ok, isTrue);
       expect(evalSharedRes.data, hasLength(1));
+
+      // 7) R1-02 回归验证：切换登录乙时写入新会话与回滚旧会话连续失败（只读 SQLite 库），finally 仍须归还 activatePauseToken，旧账号甲恢复可用。
+      final dirDbl = await Directory.systemTemp.createTemp('eval-dblfail-r102-');
+      final readonlyFiles = <File>[];
+      addTearDown(() async {
+        for (final f in readonlyFiles) {
+          if (f.existsSync()) await Process.run('chmod', ['0644', f.path]);
+        }
+        if (dirDbl.existsSync()) await dirDbl.delete(recursive: true);
+      });
+      final storeDbl = await AccountStore.open(directory: dirDbl.path);
+      final accDbl = AccountGateway(
+        store: storeDbl,
+        credentials: _MemoryCredentials(),
+        adapters: _FakeAdapters(_FakeEvalAdapter.new),
+      );
+      addTearDown(accDbl.close);
+      expect((await accDbl.loginRemembered('B', 'p2', remember: false, schoolId: _school.id)).ok, isTrue);
+      final bKey = storeDbl.keyOf(AccountIdentity(source: _school.origin, loginId: 'B'));
+      expect((await accDbl.loginRemembered('A', 'p1', remember: false, schoolId: _school.id)).ok, isTrue);
+      // 把已关闭的账号乙库文件设为只读，使 _activateLogin 的 persistSession 与 catch 内回滚写会话连续抛错。
+      for (final entity in dirDbl.listSync(recursive: true)) {
+        if (entity is File && entity.path.contains(bKey)) {
+          readonlyFiles.add(entity);
+          await Process.run('chmod', ['0444', entity.path]);
+        }
+      }
+      expect(readonlyFiles, isNotEmpty);
+      final failedSwitch = await accDbl.loginRemembered('B', 'p2', remember: false, schoolId: _school.id);
+      expect(failedSwitch.ok, isFalse);
+      // 连续补偿失败后，原活动账号甲不得因令牌泄漏而被永久冻结。
+      expect((await accDbl.listTerms()).ok, isTrue);
+      expect((await accDbl.listEvaluationRounds()).ok, isTrue);
     });
   });
 }

@@ -309,6 +309,9 @@ void main() {
       expect(() => parseEvaluationCourses('<div>暂时维护中，暂无权限</div>', _round()), throwsFormatException);
       expect(() => parseEvaluationCourses('<div>暂无评教权限</div>', _round()), throwsFormatException);
       expect(() => parseEvaluationCourses('<div>暂无评教记录，共 12 条</div>', _round()), throwsFormatException);
+      expect(() => parseEvaluationCourses('<div>暂无评教记录，共 012 条</div>', _round()), throwsFormatException);
+      expect(() => parseEvaluationCourses('<div>暂无评教记录，共计 12 条</div>', _round()), throwsFormatException);
+      expect(() => parseEvaluationCourses('<div>暂无评教记录，第 1/2 页</div>', _round()), throwsFormatException);
       expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink({...row2, 'kcdm': ''}, '0', '评价')}</td></tr></table>', _round()), throwsFormatException);
       expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink(row2, '0', '评价')}</td></tr></table><span>共 <b>12</b> 条</span>', _round()), throwsFormatException);
       expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink(row2, '0', '评价')}</td></tr></table><span>第 1 / 2 页</span>', _round()), throwsFormatException);
@@ -328,6 +331,8 @@ void main() {
       expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; tableId=500589&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
       expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; tableId=50058abc&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
       expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; tableId=50058.0&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
+      expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; tableId=50058-x&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
+      expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; tableId=50058%31&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
       expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; other_tableId=50058&fre=1</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
     });
 
@@ -452,6 +457,44 @@ void main() {
       );
       expect((dupTemplateConflict.formIntegrityValid, dupTemplateConflict.canSubmit), (false, false));
 
+      // R1-03 深化：空模板冲突（zbmb=001 + zbmb=""；wjmb="" + wjmb=OLD）、动态控件占 jsgh/ypflag、重复业务题号 zbdm/tmbh 均阻断；
+      // 真实青果初始空 wspjZbpjWjdcForm.zbmb_m="" 允许通过并由 overrides 填值。
+      final emptyZbmbConflict = parseEvaluationForm(
+        base.replaceFirst('<input type="hidden" id="zbmb" name="zbmb" value="001">', '<input type="hidden" id="zbmb" name="zbmb" value="001"><input type="hidden" name="zbmb" value="">'),
+        _round(),
+        _course(),
+        formReferer: '/pj',
+      );
+      expect((emptyZbmbConflict.formIntegrityValid, emptyZbmbConflict.canSubmit), (false, false));
+
+      final emptyWjmbConflict = parseEvaluationForm(
+        base.replaceFirst('<input type="hidden" id="wjmb" name="wjmb" value="003">', '<input type="hidden" id="wjmb" name="wjmb" value=""><input type="hidden" name="wjmb" value="OLD">'),
+        _round(),
+        _course(),
+        formReferer: '/pj',
+      );
+      expect((emptyWjmbConflict.formIntegrityValid, emptyWjmbConflict.canSubmit), (false, false));
+
+      final normalEmptyOverride = parseEvaluationForm(
+        base.replaceFirst('<input type="hidden" id="zbmb" name="zbmb" value="001">', '<input type="hidden" id="zbmb" name="zbmb" value="001"><input type="hidden" name="wspjZbpjWjdcForm.zbmb_m" value="">'),
+        _round(),
+        _course(),
+        formReferer: '/pj',
+      );
+      expect((normalEmptyOverride.formIntegrityValid, normalEmptyOverride.canSubmit), (true, true));
+
+      final scoreAsJsgh = parseEvaluationForm(base.replaceFirst('name="sel_scorecj0"', 'name="jsgh"'), _round(), _course(), formReferer: '/pj');
+      expect((scoreAsJsgh.formIntegrityValid, scoreAsJsgh.canSubmit), (false, false));
+
+      final scoreAsYpflag = parseEvaluationForm(base.replaceFirst('name="sel_scorecj0"', 'name="ypflag"'), _round(), _course(), formReferer: '/pj');
+      expect((scoreAsYpflag.formIntegrityValid, scoreAsYpflag.canSubmit), (false, false));
+
+      final dupIndicatorCode = parseEvaluationForm(base.replaceFirst('zbdm="0003"', 'zbdm="0001"'), _round(), _course(), formReferer: '/pj');
+      expect((dupIndicatorCode.formIntegrityValid, dupIndicatorCode.canSubmit), (false, false));
+
+      final dupQuestionCode = parseEvaluationForm(base.replaceFirst('tmbh="0012"', 'tmbh="0011"'), _round(), _course(), formReferer: '/pj');
+      expect((dupQuestionCode.formIntegrityValid, dupQuestionCode.canSubmit), (false, false));
+
       final scoreAsPjlc = parseEvaluationForm(base.replaceFirst('name="sel_scorecj0"', 'name="pjlc"'), _round(), _course(), formReferer: '/pj');
       expect((scoreAsPjlc.formIntegrityValid, scoreAsPjlc.canSubmit), (false, false));
 
@@ -536,14 +579,60 @@ void main() {
         encodeOrderedForm(buildEvaluationSubmitFields(form, draft, tempSave: true)),
         '$expectedSubmit&wspjZbpjWjdcForm.tmpsave=1',
       );
+
+      // R1-09 回归验证：含空值未选单选/多选节点（value=""）时绝不触发整组回退造成重复字段。
+      const emptyOptionHtml = '''
+      <form id="ActionForm">
+        <input type="hidden" id="zbSize" name="zbSize" value="1">
+        <input type="hidden" id="zbmb" name="zbmb" value="001">
+        <input type="hidden" id="wjSize" name="wjSize" value="2">
+        <input type="hidden" id="wjmb" name="wjmb" value="003">
+        <table><tbody>
+          <tr><td>1. 教学态度</td></tr>
+          <tr><td id="pjxx0"><input type="text" id="sel_scorecj0" name="sel_scorecj0" pjfs="01" zbdm="0001" djdm=" " mf="5" value=""></td></tr>
+        </tbody></table>
+        <table><tbody>
+          <tr id="tr0"><td>1. 单选含空值</td></tr>
+          <tr><td id="td0" type="radio">
+            <input type="radio" id="r0_0" name="radio0" value="001" tmbh="0011" btflag="1"><label for="r0_0">5分</label>
+            <input type="hidden" name="radio0" value="mid">
+            <input type="radio" id="r0_1" name="radio0" value="" tmbh="0011" btflag="1"><label for="r0_1">无</label>
+          </td></tr>
+          <tr id="tr1"><td>2. 多选含空值</td></tr>
+          <tr><td id="td1" type="cbox">
+            <input type="checkbox" id="c1_0" name="cbox1" value="01" tmbh="0013" btflag="0"><label for="c1_0">一</label>
+            <input type="checkbox" id="c1_1" name="cbox1" value="" tmbh="0013" btflag="0"><label for="c1_1">空</label>
+          </td></tr>
+        </tbody></table>
+        <input type="button" id="butSave" value="提交">
+      </form>
+      ''';
+      final emptyOptForm = parseEvaluationForm(emptyOptionHtml, _round(), _course(), formReferer: '/pj');
+      const emptyOptDraft = EvaluationDraft(
+        indicatorScores: {0: 5},
+        questionSelections: {0: {'001'}, 1: {'01'}},
+      );
+      expect(
+        encodeOrderedForm(buildEvaluationSubmitFields(emptyOptForm, emptyOptDraft, tempSave: false)),
+        'zbSize=1&zbmb=001&wjSize=2&wjmb=003&sel_scorecj0=5&radio0=001&radio0=mid&cbox1=01'
+        '&wspjZbpjWjdcForm.commitZB=5%400001%40+%3B'
+        '&wspjZbpjWjdcForm.commitWJSelect=0011%40%23%40001%3B0013%40%23%4001%3B'
+        '&wspjZbpjWjdcForm.commitWJText=&wspjZbpjWjdcForm.zbmb_m=001&wspjZbpjWjdcForm.wjmb_m=003&totalcj=5',
+      );
     });
 
     test('parseEvaluationSaveResponse 严格白名单与可重试判定（R1-01 + P2-04）', () {
       final ok = parseEvaluationSaveResponse('{"status":"200","message":"操作成功!"}', tempSave: false);
       expect((ok.status, ok.canRetry, ok.terminal, ok.terminalReason), (EvaluationWriteStatus.confirmed, false, false, null));
 
-      final alreadyDone = parseEvaluationSaveResponse('{"status":"500","message":"该课程已评过"}', tempSave: false);
-      expect((alreadyDone.status, alreadyDone.canRetry, alreadyDone.terminal, alreadyDone.terminalReason), (EvaluationWriteStatus.rejected, false, true, EvaluationTerminalReason.alreadyEvaluated));
+      for (final doneMsg in ['该课程已评过', '该课程已完成评价', '不能重复评价']) {
+        final alreadyDone = parseEvaluationSaveResponse('{"status":"500","message":"$doneMsg"}', tempSave: false);
+        expect(
+          (alreadyDone.status, alreadyDone.canRetry, alreadyDone.terminal, alreadyDone.terminalReason),
+          (EvaluationWriteStatus.rejected, false, true, EvaluationTerminalReason.alreadyEvaluated),
+          reason: doneMsg,
+        );
+      }
 
       final closed = parseEvaluationSaveResponse('{"status":"403","message":"评价已截止"}', tempSave: false);
       expect((closed.status, closed.canRetry, closed.terminal, closed.terminalReason), (EvaluationWriteStatus.rejected, false, true, EvaluationTerminalReason.roundClosed));
@@ -566,6 +655,9 @@ void main() {
         '{"status":"500","message":"事务结果未知"}',
         '{"status":"500","message":"评价已入库，返回参数异常"}',
         '{"status":"500","message":"写入完成，响应格式错误"}',
+        '{"status":"500","message":"评价已落库：回执编号不能为空"}',
+        '{"status":"500","message":"评价已生效,通知收件人不能为空"}',
+        '{"status":"500","message":"评价结果不确定：评语未填"}',
         '{"status":"500","message":{"state":"unknown"}}',
         '<html>截断响应',
         '',
@@ -631,8 +723,8 @@ void main() {
       final missingDjdmForm = parseEvaluationForm(missingDjdmHtml, _round(), _course(), formReferer: '/pj');
       expect((missingDjdmForm.formIntegrityValid, missingDjdmForm.canSubmit), (false, false));
 
-      // R1-04 严格三段等级值：残缺编码与缺失分值均阻断，绝不回退标签文本（5分）掩盖。
-      for (final brokenValue in ['5@OLD', '5@@01', '5@0002@', '@0002@01']) {
+      // R1-04 严格三段等级值：残缺编码、缺失分值、超精度小数与溢出巨值均阻断，绝不回退标签文本（5分）或触发十分位溢出。
+      for (final brokenValue in ['5@OLD', '5@@01', '5@0002@', '@0002@01', '5.00000001@0002@01', '10000000000000000000@0002@01']) {
         final brokenForm = parseEvaluationForm(
           _sampleFormHtml().replaceFirst('value="5@0002@01"', 'value="$brokenValue"'),
           _round(),
@@ -739,6 +831,8 @@ void main() {
         "<html><script>alert('请重新登录');location.href='/cas/login';</script><form id='ActionForm'></form></html>",
         "<html><script>location.replace('/cas/login');</script><form id='ActionForm'></form></html>",
         "<html><script>location.assign('/cas/logon');</script><form id='ActionForm'></form></html>",
+        "<html><body onload=\"location.href='/cas/login'\"><form id='ActionForm'></form></body></html>",
+        "<html><meta http-equiv='refresh' content='0;url=/cas/login'><form id='ActionForm'></form></html>",
         "<html><form id='ActionForm' action='/cas/logon.action'></form></html>",
         "<html><form action=/cas/logon.action></form><form id='ActionForm'></form></html>",
       ]) {

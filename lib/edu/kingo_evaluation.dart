@@ -220,6 +220,19 @@ extension KingoClientEvaluation on KingoClient {
         return true;
       }
     }
+    // 同样按 DOM 检查自动执行的 onload 登录跳转与 meta refresh（R1-10），避免跨脚本或用户回显误判。
+    for (final el in doc.querySelectorAll('[onload]')) {
+      final handler = el.attributes['onload'] ?? '';
+      if (_scriptRedirectPattern.hasMatch(handler) || _scriptExpiredPattern.hasMatch(handler)) {
+        return true;
+      }
+    }
+    for (final meta in doc.querySelectorAll('meta[http-equiv]')) {
+      if ((meta.attributes['http-equiv'] ?? '').trim().toLowerCase() == 'refresh') {
+        final content = meta.attributes['content'] ?? '';
+        if (_loginActionPattern.hasMatch(content)) return true;
+      }
+    }
     final hasRoundOptions = doc.querySelectorAll('option').any((opt) => (opt.attributes['value'] ?? '').trimLeft().startsWith('{'));
     final stripped = trimmed
         .replaceAll(RegExp(r'<textarea\b[^>]*>[\s\S]*?</textarea>', caseSensitive: false), '')

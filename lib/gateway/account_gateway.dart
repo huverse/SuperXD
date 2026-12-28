@@ -622,10 +622,13 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
           }
         }
         if (database != null && !sameAccount) await database.close();
-        old?.resume(activatePauseToken);
       }
       return error is _CancelledAccountSwitch ? _changed() : _fail(GatewayCode.localStorageFailed, '账号切换未完成，请重试');
     } finally {
+      // 无论回滚过程是否再次抛错，未提交且旧上下文仍活动时必须归还自身暂停令牌，防令牌泄漏永久冻结旧账号（R1-02）。
+      if (!committed && old != null && identical(_active, old)) {
+        old.resume(activatePauseToken);
+      }
       _changing = false;
       if (committed) notifyListeners();
     }
