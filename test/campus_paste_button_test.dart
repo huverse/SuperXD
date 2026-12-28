@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -39,6 +41,7 @@ void main() {
 
   tearDown(() {
     debugCampusOhosOverride = null;
+    CampusPasteButton.debugResetOhosLabel();
     campusOverlayDepth.value = 0;
     campusOverlayMountedDepth.value = 0;
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -951,5 +954,158 @@ void main() {
     final sysSyncs = pasteCalls.where((c) => c.method == 'sync').toList();
     expect(sysSyncs, hasLength(1));
     expect((sysSyncs.last.arguments as Map)['fontFamily'], 'system');
+  });
+
+  testWidgets('鸿蒙按原生本地化文案（中/英/法）与真实字体 1.0×/1.3× 量宽对齐，弹层开合与退栈重入尺寸零漂移', (tester) async {
+    debugCampusOhosOverride = true;
+    final mapleLoader = FontLoader('Maple Mono NF CN')
+      ..addFont(Future.value(ByteData.sublistView(File('assets/fonts/maple_mono_nf_cn_medium.ttf').readAsBytesSync())));
+    final serifLoader = FontLoader('Noto Serif SC')
+      ..addFont(Future.value(ByteData.sublistView(File('font_packs/noto_serif_sc_medium-02c86556249e.ttf').readAsBytesSync())));
+    await mapleLoader.load();
+    await serifLoader.load();
+
+    String nativeLabel = '粘贴';
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(_pasteChannel, (call) async {
+      pasteCalls.add(call);
+      if (call.method == 'sync') return nativeLabel;
+      return null;
+    });
+
+    final cases = <(String label, String? fontFamily, String fontKey, double scale)>[
+      for (final label in ['粘贴', 'Paste', 'Coller'])
+        for (final font in <(String?, String)>[
+          ('Maple Mono NF CN', 'maple'),
+          ('Noto Serif SC', 'serif'),
+          (null, 'system'),
+        ])
+          for (final scale in [1.0, 1.3])
+            (label, font.$1, font.$2, scale),
+    ];
+
+    for (final (label, fontFamily, fontKey, scale) in cases) {
+      CampusPasteButton.debugResetOhosLabel();
+      nativeLabel = label;
+      pasteCalls.clear();
+      final pasted = <String>[];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          key: ValueKey('$label-$fontKey-$scale'),
+          theme: campusTheme(fontFamily: fontFamily),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
+            child: child!,
+          ),
+          home: Scaffold(
+            appBar: AppBar(title: const Text('视频解析')),
+            body: Padding(
+              padding: const EdgeInsets.fromLTRB(20.34, 40.66, 20, 0),
+              child: Wrap(
+                spacing: 8,
+                children: [CampusPasteButton(onPasted: pasted.add)],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Flutter 占位按钮已切换到与原生一致的文案，且按 0.1 精度上报坐标与宽度。
+      expect(find.descendant(of: find.byType(CampusPasteButton), matching: find.text(label)), findsOneWidget);
+      final settled = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map).cast<String, Object?>();
+      expect(settled['label'], label);
+      expect(settled['fontFamily'], fontKey);
+      expect(settled['x'], closeTo(20.3, 0.05));
+      expect(settled['fontSize'], closeTo(((CampusFontSize.body * scale) * 10).round() / 10, 0.05));
+
+      // 用真实字体测量单行文字宽度，确保 ArkUI PasteButton 可用文字区（width - 38vp）留足余量、绝不截断或换行。
+      final painter = TextPainter(
+        text: TextSpan(
+          text: label,
+          style: TextStyle(fontFamily: fontFamily, fontSize: CampusFontSize.body, fontWeight: FontWeight.w500),
+        ),
+        textDirection: TextDirection.ltr,
+        textScaler: TextScaler.linear(scale),
+        maxLines: 1,
+      )..layout();
+      final syncedWidth = (settled['width']! as num).toDouble();
+      final nativeAvailableTextWidth = syncedWidth - 38.0;
+      expect(
+        nativeAvailableTextWidth,
+        greaterThanOrEqualTo(painter.width + 7.5),
+        reason: 'label=$label font=$fontKey scale=$scale syncedWidth=$syncedWidth textWidth=${painter.width}',
+      );
+      painter.dispose();
+
+      // 弹层开合（原生撤下/重挂）前后胶囊位置、尺寸、字号、字体与文案完全不变。
+      pasteCalls.clear();
+      campusOverlayDepth.value = 1;
+      campusOverlayMountedDepth.value = 1;
+      await tester.pump();
+      expect(pasteCalls.map((c) => c.method), ['hide']);
+
+      pasteCalls.clear();
+      campusOverlayDepth.value = 0;
+      campusOverlayMountedDepth.value = 0;
+      await tester.pump();
+      final afterSheet = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map).cast<String, Object?>();
+      for (final field in ['x', 'y', 'width', 'height', 'fontSize', 'fontFamily', 'label']) {
+        expect(afterSheet[field], settled[field], reason: 'sheet toggle drift on $field ($label/$fontKey/$scale)');
+      }
+
+      // 推入/退栈新路由后重新露出，胶囊几何与文案依然完全一致且授权粘贴生效。
+      pasteCalls.clear();
+      final nav = Navigator.of(tester.element(find.byType(CampusPasteButton)));
+      nav.push(MaterialPageRoute<void>(builder: (_) => const Scaffold(body: Text('二级页'))));
+      await tester.pumpAndSettle();
+      expect(pasteCalls.any((c) => c.method == 'hide'), isTrue);
+
+      pasteCalls.clear();
+      nav.pop();
+      await tester.pumpAndSettle();
+      final afterPop = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map).cast<String, Object?>();
+      for (final field in ['x', 'y', 'width', 'height', 'fontSize', 'fontFamily', 'label']) {
+        expect(afterPop[field], settled[field], reason: 'route pop drift on $field ($label/$fontKey/$scale)');
+      }
+      await dispatchNativePaste({'id': afterPop['id']! as String, 'text': 'ok-$label-$fontKey'});
+      expect(pasted, ['ok-$label-$fontKey']);
+    }
+
+    // 运行中系统语言切换（didChangeLocales）：法语 -> 英语立即重测并同步新文案与新宽度。
+    await tester.binding.setLocale('fr', 'FR');
+    addTearDown(() => tester.binding.setLocale('en', 'US'));
+    CampusPasteButton.debugResetOhosLabel();
+    nativeLabel = 'Coller';
+    pasteCalls.clear();
+    await tester.pumpWidget(
+      MaterialApp(
+        key: const ValueKey('locale-switch'),
+        theme: campusTheme(fontFamily: 'Maple Mono NF CN'),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(textScaler: const TextScaler.linear(1.3)),
+          child: child!,
+        ),
+        home: Scaffold(
+          appBar: AppBar(title: const Text('视频解析')),
+          body: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 40, 20, 0),
+            child: Wrap(children: [CampusPasteButton(onPasted: (_) {})]),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final frenchWidth = ((pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map)['width']! as num).toDouble();
+
+    nativeLabel = 'Paste';
+    pasteCalls.clear();
+    await tester.binding.setLocale('en', 'US');
+    await tester.pumpAndSettle();
+    final englishSync = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map).cast<String, Object?>();
+    expect(englishSync['label'], 'Paste');
+    expect((englishSync['width']! as num).toDouble(), lessThan(frenchWidth));
+    expect(find.descendant(of: find.byType(CampusPasteButton), matching: find.text('Paste')), findsOneWidget);
   });
 }

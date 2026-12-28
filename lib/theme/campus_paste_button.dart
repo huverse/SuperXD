@@ -29,6 +29,9 @@ class CampusPasteButton extends StatefulWidget {
   final bool enabled;
   final VoidCallback? onEmpty;
 
+  @visibleForTesting
+  static void debugResetOhosLabel() => _CampusPasteButtonState._ohosLabel = _CampusPasteButtonState._defaultLabel;
+
   @override
   State<CampusPasteButton> createState() => _CampusPasteButtonState();
 }
@@ -38,6 +41,8 @@ typedef _PasteSyncPayload = ({String signature, Map<String, Object> payload});
 class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindingObserver {
   static const _channel = MethodChannel('superxd/paste_button');
   static const _maxTextScale = 1.3;
+  static const _defaultLabel = '粘贴';
+  static String _ohosLabel = _defaultLabel;
   static final List<_CampusPasteButtonState> _instances = [];
   static _CampusPasteButtonState? _activeOwner;
   static bool _persistentBound = false;
@@ -152,8 +157,25 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
 
     if (winnerSync!.signature != winner._sentSignature) {
       winner._sentSignature = winnerSync.signature;
-      winner._invoke('sync', winnerSync.payload);
+      winner._invokeSync(winnerSync.payload);
     }
+  }
+
+  static void _applyOhosLabel(String next) {
+    final trimmed = next.trim();
+    if (trimmed.isEmpty || trimmed == _ohosLabel) return;
+    _ohosLabel = trimmed;
+    for (final instance in List<_CampusPasteButtonState>.of(_instances)) {
+      if (!instance.mounted) continue;
+      instance._sentSignature = null;
+      instance._markLabelChanged();
+    }
+    _scheduleReconcile();
+  }
+
+  void _markLabelChanged() {
+    if (!mounted) return;
+    setState(() {});
   }
 
   void _handleNativePaste(String? text, String? errorCode) {
@@ -202,6 +224,17 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
   void _invoke(String method, Map<String, Object?> arguments) {
     _channel.invokeMethod<void>(method, arguments).catchError((Object error, StackTrace stack) {
       campusLog('[PasteButton] action=$method errorType=${error.runtimeType}\n$stack');
+    });
+  }
+
+  void _invokeSync(Map<String, Object> arguments) {
+    _channel.invokeMethod<Object?>('sync', arguments).then((result) {
+      if (!mounted || !_nativeActive || !campusOhos) return;
+      if (result is String) {
+        _applyOhosLabel(result);
+      }
+    }).catchError((Object error, StackTrace stack) {
+      campusLog('[PasteButton] action=sync errorType=${error.runtimeType}\n$stack');
     });
   }
 
@@ -308,6 +341,13 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
   @override
   void didChangeMetrics() {
     if (_nativeActive) _scheduleReconcile();
+  }
+
+  @override
+  void didChangeLocales(List<Locale>? locales) {
+    if (!_nativeActive) return;
+    _sentSignature = null;
+    _scheduleReconcile();
   }
 
   @override
@@ -442,7 +482,8 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
     final y = (buttonRect.top * 10).round() / 10;
     final w = (size.width * 10).round() / 10;
     final h = (size.height * 10).round() / 10;
-    final sig = '1:$x:$y:$w:$h:$fontSize:$fontColor:$opaqueBg:$fontFamily';
+    final label = _ohosLabel;
+    final sig = '1:$x:$y:$w:$h:$fontSize:$fontColor:$opaqueBg:$fontFamily:$label';
     return (
       signature: sig,
       payload: <String, Object>{
@@ -457,6 +498,7 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
         'fontColor': fontColor,
         'bgColor': opaqueBg,
         'fontFamily': fontFamily,
+        'label': label,
       },
     );
   }
@@ -549,7 +591,15 @@ class _CampusPasteButtonState extends State<CampusPasteButton> with WidgetsBindi
           children: [
             OhosPasteGlyph(size: 16, color: foreground),
             const SizedBox(width: 6),
-            Text('粘贴', style: labelStyle),
+            Flexible(
+              child: Text(
+                _ohosLabel,
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.fade,
+                style: labelStyle,
+              ),
+            ),
           ],
         ),
       ),

@@ -22,6 +22,7 @@ function setup(pasteDataOrFactory, options = {}) {
   const loadedFonts = [];
   let getBoardCalls = 0;
   let getDataSyncCalled = false;
+  let accessCalls = 0;
   const sdkApiVersion = options.sdkApiVersion ?? 26;
   const bundleName = options.bundleName ?? 'com.superxd.superxd';
   const moduleName = options.moduleName ?? 'entry';
@@ -29,6 +30,10 @@ function setup(pasteDataOrFactory, options = {}) {
   const virtualDirs = options.virtualDirs ?? new Map();
   const virtualFiles = options.virtualFiles ?? new Set();
   const loadError = options.loadError ?? null;
+  let currentAbilityLabel = options.abilityLabel !== undefined ? options.abilityLabel : '粘贴';
+  let currentAppLabel = options.appLabel !== undefined ? options.appLabel : null;
+  let currentSysLabel = options.sysLabel !== undefined ? options.sysLabel : null;
+  const labelByNameOnly = options.labelByNameOnly === true;
 
   class MockMethodChannel {
     constructor(_messenger, name) {
@@ -78,6 +83,7 @@ function setup(pasteDataOrFactory, options = {}) {
 
   const fileIo = {
     accessSync(target) {
+      accessCalls++;
       return virtualDirs.has(target) || virtualFiles.has(target);
     },
     listFileSync(dir) {
@@ -90,6 +96,26 @@ function setup(pasteDataOrFactory, options = {}) {
     },
   };
 
+  function makeResourceManager(getter) {
+    return {
+      getStringSync(resId) {
+        if (labelByNameOnly) throw new Error('use name');
+        const val = getter();
+        if (val === null || val === undefined || resId !== 125830156) {
+          throw new Error('res not found');
+        }
+        return val;
+      },
+      getStringByNameSync(resName) {
+        const val = getter();
+        if (val === null || val === undefined || resName !== 'ohos_id_text_paste_button_description_paste') {
+          throw new Error('res name not found');
+        }
+        return val;
+      },
+    };
+  }
+
   const exportsObj = runInNewContext(
     script + '\n({ SuperXdHostState, SuperXdPasteButtonCoordinator, SuperXdPasteButtonPlugin })',
     {
@@ -98,6 +124,9 @@ function setup(pasteDataOrFactory, options = {}) {
       deviceInfo: { sdkApiVersion },
       text: { FontCollection: { getGlobalInstance: () => fontCollection } },
       fileIo,
+      resourceManager: {
+        getSysResourceManager: () => makeResourceManager(() => currentSysLabel),
+      },
       hilog: { warn: (...args) => warnings.push(args), error() {} },
     }
   );
@@ -107,16 +136,18 @@ function setup(pasteDataOrFactory, options = {}) {
     applicationInfo: { name: bundleName },
     abilityInfo: { moduleName },
     filesDir,
+    resourceManager: makeResourceManager(() => currentAbilityLabel),
   });
   const coordinator = exportsObj.SuperXdPasteButtonCoordinator.getInstance();
   coordinator.setObserver(snapshot => snapshots.push(snapshot));
 
-  const plugin = new exportsObj.SuperXdPasteButtonPlugin(options.fontRegistry);
+  const plugin = new exportsObj.SuperXdPasteButtonPlugin(options.fontRegistry, options.labelProvider);
   plugin.onAttachedToEngine({
     getBinaryMessenger: () => ({}),
     getApplicationContext: () => ({
       applicationInfo: { name: bundleName },
       filesDir,
+      resourceManager: makeResourceManager(() => currentAppLabel),
       getApplicationContext: () => ({ applicationInfo: { name: bundleName }, filesDir }),
     }),
   });
@@ -147,6 +178,13 @@ function setup(pasteDataOrFactory, options = {}) {
     virtualFiles,
     getBoardCalls: () => getBoardCalls,
     getDataSyncCalled: () => getDataSyncCalled,
+    getAccessCalls: () => accessCalls,
+    resetAccessCalls: () => {
+      accessCalls = 0;
+    },
+    setAbilityLabel: value => {
+      currentAbilityLabel = value;
+    },
   };
 }
 
@@ -396,12 +434,13 @@ test('sync 按应用字体键同步注册 500 字重字体（maple/serif/system�
   f.call('sync', { id: 'p1', visible: true, x: 16, y: 204, width: 80, height: 38, fontFamily: 'maple' });
   assert.equal(f.loadedFonts.length, 1);
 
-  // 2) serif 尚未下载时平滑回退 HarmonyOS Sans，且不锁死失败缓存
+  // 2) serif 尚未下载时平滑回退 HarmonyOS Sans，且不锁死失败缓存；非权威散落文件名不误加载
+  f.virtualFiles.add(`${fontPacksDir}/noto_serif_sc_medium-deadbeef0000.ttf`);
   f.call('sync', { id: 'p1', visible: true, x: 16, y: 204, width: 80, height: 38, fontFamily: 'serif' });
   assert.equal(f.coordinator.getSnapshot().fontFamily, 'HarmonyOS Sans');
   assert.equal(f.loadedFonts.length, 1);
 
-  // 下载完成后再次 sync serif 立即注册并切换至 SuperXdPasteSerif
+  // 下载完成后再次 sync serif 立即注册权威文件名并切换至 SuperXdPasteSerif
   f.virtualDirs.set(fontPacksDir, ['noto_serif_sc_regular-6749e5e6e30a.ttf', serifFile]);
   f.virtualFiles.add(`${fontPacksDir}/${serifFile}`);
   f.call('sync', { id: 'p1', visible: true, x: 16, y: 204, width: 80, height: 38, fontFamily: 'serif' });
@@ -409,10 +448,15 @@ test('sync 按应用字体键同步注册 500 字重字体（maple/serif/system�
   assert.equal(f.loadedFonts.length, 2);
   assert.equal(f.loadedFonts[1].source, `file://${fontPacksDir}/${serifFile}`);
 
-  // 再次 sync serif 命中缓存不重复加载；若本机字体包被删除则平滑回退 HarmonyOS Sans
+  // 挂载态重复位置 sync 命中热缓存：不重复加载字体、也不重复同步 stat 文件系统
+  f.resetAccessCalls();
   f.call('sync', { id: 'p1', visible: true, x: 16, y: 208, width: 80, height: 38, fontFamily: 'serif' });
   assert.equal(f.coordinator.getSnapshot().fontFamily, 'SuperXdPasteSerif');
   assert.equal(f.loadedFonts.length, 2);
+  assert.equal(f.getAccessCalls(), 0);
+
+  // 退场后字体包被删除，再次挂载时重验并平滑回退 HarmonyOS Sans
+  f.call('hide', { id: 'p1' });
   f.virtualFiles.delete(`${fontPacksDir}/${serifFile}`);
   f.virtualDirs.set(fontPacksDir, []);
   f.call('sync', { id: 'p1', visible: true, x: 16, y: 212, width: 80, height: 38, fontFamily: 'serif' });
@@ -428,7 +472,17 @@ test('sync 按应用字体键同步注册 500 字重字体（maple/serif/system�
   assert.equal(legacy.coordinator.getSnapshot().fontFamily, 'SuperXdPasteMaple');
   assert.equal(legacy.loadedFonts[0].api, 'loadFontSync');
 
-  // 5) 字体加载抛错时记告警并回退 HarmonyOS Sans，不阻断 PasteButton 挂载
+  // 5) 后台迟到的 sync 不得触发字体加载或文件检查
+  const bg = setup(null, { sdkApiVersion: 26 });
+  bg.hostState.setForeground(false);
+  bg.resetAccessCalls();
+  bg.call('sync', { id: 'p_bg', visible: true, x: 16, y: 200, width: 80, height: 38, fontFamily: 'maple' });
+  bg.call('sync', { id: 'p_bg', visible: true, x: 16, y: 200, width: 80, height: 38, fontFamily: 'serif' });
+  assert.equal(bg.coordinator.getSnapshot().mounted, false);
+  assert.equal(bg.loadedFonts.length, 0);
+  assert.equal(bg.getAccessCalls(), 0);
+
+  // 6) 字体加载持续失败时合并重复告警并回退 HarmonyOS Sans，不阻断 PasteButton 挂载
   const broken = setup(null, {
     loadError: () => {
       const err = new Error('corrupt font');
@@ -436,8 +490,111 @@ test('sync 按应用字体键同步注册 500 字重字体（maple/serif/system�
       return err;
     },
   });
-  broken.call('sync', { id: 'p3', visible: true, x: 16, y: 200, width: 80, height: 38, fontFamily: 'maple' });
+  for (let i = 0; i < 10; i++) {
+    broken.call('sync', { id: 'p3', visible: true, x: 16, y: 200 + i, width: 80, height: 38, fontFamily: 'maple' });
+  }
   assert.equal(broken.coordinator.getSnapshot().mounted, true);
   assert.equal(broken.coordinator.getSnapshot().fontFamily, 'HarmonyOS Sans');
-  assert.ok(broken.warnings.length >= 1);
+  assert.equal(broken.warnings.length, 1);
+});
+
+test('非中文系统语言下 sync 校验系统真实粘贴文案：文案未对齐时暂缓挂载并回传真实文案，重排对齐后挂载并可正常授权粘贴', async () => {
+  const f = setup(
+    { getRecordCount: () => 0, getPrimaryText: () => 'https://example.com/fr' },
+    { sdkApiVersion: 26, abilityLabel: 'Coller' }
+  );
+
+  // 1) 法语系统首帧 Flutter 尚按中文「粘贴」量宽（95.9vp）：原生拒绝以过窄宽度挂载、不提前加载字体，直接回传 'Coller'
+  const firstReply = f.call('sync', {
+    id: 'p_fr',
+    visible: true,
+    x: 20,
+    y: 200,
+    width: 95.9,
+    height: 40,
+    fontSize: 20.8,
+    fontFamily: 'maple',
+    label: '粘贴',
+  });
+  assert.deepEqual(firstReply, [{ ok: true, value: 'Coller' }]);
+  assert.equal(f.coordinator.getSnapshot().mounted, false);
+  assert.equal(f.loadedFonts.length, 0);
+
+  // 2) Flutter 按 'Coller' + Maple 130% 重排到 120.9vp 后再次 sync：原生挂载、加载 Maple 并回传 'Coller'
+  const secondReply = f.call('sync', {
+    id: 'p_fr',
+    visible: true,
+    x: 20,
+    y: 200,
+    width: 120.9,
+    height: 40,
+    fontSize: 20.8,
+    fontFamily: 'maple',
+    label: 'Coller',
+  });
+  assert.deepEqual(secondReply, [{ ok: true, value: 'Coller' }]);
+  assert.equal(f.coordinator.getSnapshot().mounted, true);
+  assert.equal(f.coordinator.getSnapshot().width, 120.9);
+  assert.equal(f.coordinator.getSnapshot().fontFamily, 'SuperXdPasteMaple');
+  assert.equal(f.loadedFonts.length, 1);
+
+  await f.coordinator.handlePasteClick('p_fr', true);
+  assert.equal(f.invoked.length, 1);
+  assert.equal(f.invoked[0].args.get('text'), 'https://example.com/fr');
+
+  // 3) 运行中系统切换为英语（'Paste'）：旧文案 sync 立即撤下并回传 'Paste'，新宽度对齐后重新挂载
+  f.setAbilityLabel('Paste');
+  const switchedReply = f.call('sync', {
+    id: 'p_fr',
+    visible: true,
+    x: 20,
+    y: 200,
+    width: 120.9,
+    height: 40,
+    fontSize: 20.8,
+    fontFamily: 'maple',
+    label: 'Coller',
+  });
+  assert.deepEqual(switchedReply, [{ ok: true, value: 'Paste' }]);
+  assert.equal(f.coordinator.getSnapshot().mounted, false);
+
+  const enReply = f.call('sync', {
+    id: 'p_fr',
+    visible: true,
+    x: 20,
+    y: 200,
+    width: 108.4,
+    height: 40,
+    fontSize: 20.8,
+    fontFamily: 'maple',
+    label: 'Paste',
+  });
+  assert.deepEqual(enReply, [{ ok: true, value: 'Paste' }]);
+  assert.equal(f.coordinator.getSnapshot().mounted, true);
+  assert.equal(f.coordinator.getSnapshot().width, 108.4);
+
+  // 4) ResourceManager 降级链：getStringByNameSync / appCtx / getSysResourceManager / 默认回退「粘贴」（重复失败合并告警）
+  const byName = setup(null, { abilityLabel: 'Einfügen', labelByNameOnly: true });
+  assert.deepEqual(
+    byName.call('sync', { id: 'p_de', visible: true, x: 10, y: 100, width: 140, height: 40, label: 'Einfügen' }),
+    [{ ok: true, value: 'Einfügen' }]
+  );
+  assert.equal(byName.coordinator.getSnapshot().mounted, true);
+
+  const fromSys = setup(null, { sdkApiVersion: 20, abilityLabel: null, appLabel: null, sysLabel: 'Paste' });
+  assert.deepEqual(
+    fromSys.call('sync', { id: 'p_sys', visible: true, x: 10, y: 100, width: 108, height: 40, label: 'Paste' }),
+    [{ ok: true, value: 'Paste' }]
+  );
+  assert.equal(fromSys.coordinator.getSnapshot().mounted, true);
+
+  const allFail = setup(null, { sdkApiVersion: 18, abilityLabel: null, appLabel: null, sysLabel: null });
+  for (let i = 0; i < 4; i++) {
+    assert.deepEqual(
+      allFail.call('sync', { id: 'p_fb', visible: true, x: 10, y: 100 + i, width: 88, height: 40, label: '粘贴' }),
+      [{ ok: true, value: '粘贴' }]
+    );
+  }
+  assert.equal(allFail.coordinator.getSnapshot().mounted, true);
+  assert.equal(allFail.warnings.length, 1);
 });

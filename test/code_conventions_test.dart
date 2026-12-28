@@ -274,6 +274,10 @@ void main() {
     for (final file in Directory('assets/fonts').listSync().whereType<File>().where((file) => file.path.endsWith('.ttf'))) {
       expect(notices, contains(sha256.convert(file.readAsBytesSync()).toString()), reason: '开源许可说明要写 ${file.path} 的 SHA-256');
     }
+    final ohosPastePlugin = File('ohos/entry/src/main/ets/plugins/SuperXdPasteButtonPlugin.ets').readAsStringSync();
+    final serifMedium = fontPacks['serif']!.files.singleWhere((entry) => entry.weight == 500).name;
+    expect(ohosPastePlugin, contains("SERIF_MEDIUM_FILE = '$serifMedium'"), reason: '鸿蒙 PasteButton 衬线 500 字重文件名须与 fontPacks 权威登记一致');
+    expect(ohosPastePlugin, contains("MAPLE_MEDIUM_RAWFILE = 'flutter_assets/assets/fonts/maple_mono_nf_cn_medium.ttf'"), reason: '鸿蒙 PasteButton Maple 500 字重路径须与内置字体一致');
   });
   // [人工决策-2026-11-14 23:11:48] 用户第三次提描述性文字太多（口径见 lib/playground/playground_catalog.dart 文件头）：界面上一句话不超过 40 个字
   // （插值不计，相邻字面量连起来算）。授权与同意说明、删除与覆盖确认这类必须写全的，在上面三行内写「// 长文案：原因」才放行。
