@@ -22,16 +22,23 @@ class EvaluationBatchItemResult {
     required this.course,
     required this.status,
     this.message = '',
+    this.retryable = false,
   });
 
   final EvaluationCourse course;
   final EvaluationBatchItemStatus status;
   final String message;
+  final bool retryable;
 
-  EvaluationBatchItemResult copyWith({EvaluationBatchItemStatus? status, String? message}) => EvaluationBatchItemResult(
+  EvaluationBatchItemResult copyWith({
+    EvaluationBatchItemStatus? status,
+    String? message,
+    bool? retryable,
+  }) => EvaluationBatchItemResult(
     course: course,
     status: status ?? this.status,
     message: message ?? this.message,
+    retryable: retryable ?? this.retryable,
   );
 }
 
@@ -84,15 +91,17 @@ class EvaluationBatchOutcome {
   int get skippedCount => items.where((e) => e.status == EvaluationBatchItemStatus.skipped).length;
   int get notRunCount => items.where((e) => e.status == EvaluationBatchItemStatus.notRun).length;
 
-  // 仅包含已确认未生效的明确失败课程；绝不包含结果未确认（uncertain）课程。
+  // 仅包含已确认未生效且明确可重试的失败课程；绝不包含结果未确认（uncertain）或终态（如已评/截止）课程（R1-01）。
   List<EvaluationCourse> get retryableCourses => [
     for (final item in items)
-      if (item.status == EvaluationBatchItemStatus.rejected) item.course,
+      if (item.status == EvaluationBatchItemStatus.rejected && item.retryable) item.course,
   ];
 }
 
 class CampusEvaluationRunner {
   CampusEvaluationRunner(this.gateway);
+
+  static int activeRuns = 0;
 
   final CampusGateway gateway;
   bool _running = false;
@@ -123,12 +132,14 @@ class CampusEvaluationRunner {
     required EvaluationPreset preset,
     double customRatio = 0.9,
     String commentText = '',
+    Set<String> overwriteDraftKeys = const {},
     bool Function()? isActive,
     void Function(EvaluationBatchProgress progress)? onProgress,
   }) async {
     if (_running) return const EvaluationBatchOutcome(items: [], busy: true, haltMessage: '评教进行中，请稍候');
     if (courses.isEmpty) return const EvaluationBatchOutcome(items: []);
     _running = true;
+    activeRuns++;
     _gracefulStop = false;
     _aborted = false;
 
@@ -225,14 +236,14 @@ class CampusEvaluationRunner {
             break;
           }
           if (code == GatewayCode.syncBusy) {
-            results[course.key] = EvaluationBatchItemResult(course: course, status: EvaluationBatchItemStatus.rejected, message: msg);
+            results[course.key] = EvaluationBatchItemResult(course: course, status: EvaluationBatchItemStatus.rejected, message: msg, retryable: true);
             rejected++;
             processed++;
             markRemainingNotRun(i + 1);
             haltMessage = msg;
             break;
           }
-          results[course.key] = EvaluationBatchItemResult(course: course, status: EvaluationBatchItemStatus.rejected, message: msg);
+          results[course.key] = EvaluationBatchItemResult(course: course, status: EvaluationBatchItemStatus.rejected, message: msg, retryable: true);
           rejected++;
           processed++;
           emit(null);
@@ -247,13 +258,14 @@ class CampusEvaluationRunner {
           break;
         }
 
-        // 2) 生成并校验草稿（无法自动处理的必填项标 skipped 跳过，绝不硬交残缺表单）。
+        // 2) 生成并校验草稿（校端已有暂存内容未经授权不覆盖；无法自动处理的必填项标 skipped 跳过）。
         final built = buildEvaluationDraft(
           form,
           preset,
           customRatio: customRatio,
           commentText: commentText,
           fillScoredQuestions: true,
+          allowOverwriteDraft: overwriteDraftKeys.contains(course.key),
         );
         if (!built.ok) {
           results[course.key] = EvaluationBatchItemResult(
@@ -273,7 +285,7 @@ class CampusEvaluationRunner {
 
         if (!writeResult.ok || writeResult.data == null) {
           final code = writeResult.error?.code;
-          final msg = writeResult.error?.message ?? '提交失败';
+          final msg = writeResult.error?.message ?? '提交结果未确认，请刷新核对';
           if (code == GatewayCode.accountChanged) {
             accountChanged = true;
             haltMessage = msg;
@@ -297,8 +309,21 @@ class CampusEvaluationRunner {
             markRemainingNotRun(i + 1);
             break;
           }
-          results[course.key] = EvaluationBatchItemResult(course: course, status: EvaluationBatchItemStatus.rejected, message: msg);
-          rejected++;
+          if (code == GatewayCode.syncBusy) {
+            results[course.key] = EvaluationBatchItemResult(course: course, status: EvaluationBatchItemStatus.rejected, message: msg, retryable: true);
+            rejected++;
+            processed++;
+            haltMessage = msg;
+            markRemainingNotRun(i + 1);
+            break;
+          }
+          // 非幂等写入返回未经分类的网关错误（如 UPSTREAM_FORMAT/超时/断连/操作异常）一律归类 uncertain，禁止重试（R1-01）。
+          results[course.key] = EvaluationBatchItemResult(
+            course: course,
+            status: EvaluationBatchItemStatus.uncertain,
+            message: '提交结果未确认，请刷新核对',
+          );
+          uncertain++;
           processed++;
           emit(null);
           continue;
@@ -310,14 +335,47 @@ class CampusEvaluationRunner {
             results[course.key] = EvaluationBatchItemResult(course: course, status: EvaluationBatchItemStatus.confirmed, message: outcome.message);
             confirmed++;
             processed++;
+            if (outcome.gatewayCode == GatewayCode.accountChanged) {
+              accountChanged = true;
+              haltMessage = '账号已变化，请核对当前账号';
+              markRemainingNotRun(i + 1);
+              emit(null);
+              return EvaluationBatchOutcome(
+                items: [for (final c in courses) results[c.key]!],
+                stopped: true,
+                rateLimited: rateLimited,
+                needsLogin: needsLogin,
+                accountChanged: accountChanged,
+                haltMessage: haltMessage,
+              );
+            }
           case EvaluationWriteStatus.rejected:
-            results[course.key] = EvaluationBatchItemResult(course: course, status: EvaluationBatchItemStatus.rejected, message: outcome.message);
+            results[course.key] = EvaluationBatchItemResult(
+              course: course,
+              status: EvaluationBatchItemStatus.rejected,
+              message: outcome.message,
+              retryable: outcome.canRetry,
+            );
             rejected++;
             processed++;
           case EvaluationWriteStatus.uncertain:
             results[course.key] = EvaluationBatchItemResult(course: course, status: EvaluationBatchItemStatus.uncertain, message: outcome.message);
             uncertain++;
             processed++;
+            if (outcome.gatewayCode == GatewayCode.accountChanged) {
+              accountChanged = true;
+              haltMessage = outcome.message;
+              markRemainingNotRun(i + 1);
+              emit(null);
+              return EvaluationBatchOutcome(
+                items: [for (final c in courses) results[c.key]!],
+                stopped: true,
+                rateLimited: rateLimited,
+                needsLogin: needsLogin,
+                accountChanged: accountChanged,
+                haltMessage: haltMessage,
+              );
+            }
           case EvaluationWriteStatus.notRun:
             results[course.key] = EvaluationBatchItemResult(course: course, status: EvaluationBatchItemStatus.notRun, message: outcome.message);
             markRemainingNotRun(i + 1);
@@ -357,6 +415,7 @@ class CampusEvaluationRunner {
     } finally {
       _activeCancel = null;
       _running = false;
+      activeRuns--;
       _gracefulStop = false;
       _aborted = false;
     }

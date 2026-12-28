@@ -5,24 +5,26 @@ extension KingoClientEvaluation on KingoClient {
   static const _entryPath = '/student/wspj_tjzbpj_wjdcb.jsp?pjzt_m=20';
 
   Future<List<EvaluationRound>> fetchEvaluationRounds({EduCancelToken? cancel}) async {
-    final entry = await _get(_entryPath, referer: '/frame/homes.html', accept: 'text/html,*/*;q=0.8', cancel: cancel);
-    _throwIfExpired(entry.body);
-    final rootPath = await _get('/custom/js/SetRootPath.jsp', referer: _entryPath, accept: '*/*', cancel: cancel);
-    _throwIfExpired(rootPath.body);
+    final token = cancel ?? EduCancelToken();
+    final entry = await _get(_entryPath, referer: '/frame/homes.html', accept: 'text/html,*/*;q=0.8', cancel: token);
+    _throwIfEvaluationExpired(entry.body);
+    final rootPath = await _get('/custom/js/SetRootPath.jsp', referer: _entryPath, accept: '*/*', cancel: token);
+    _throwIfEvaluationExpired(rootPath.body);
     final tableId = resolveEvaluationTableId(entry.body, rootPath.body);
     final roundsResp = await _post(
       '/jw/wspjZbpjWjdc/getPjlcInfo.action',
       'pjzt_m=20',
       referer: _entryPath,
       accept: 'text/plain, */*; q=0.01',
-      cancel: cancel,
+      cancel: token,
     );
-    _throwIfExpired(roundsResp.body);
+    _throwIfEvaluationExpired(roundsResp.body);
     final body = roundsResp.body;
     return KingoClient._offMain(body, (html) => parseEvaluationRounds(html, tableId: tableId));
   }
 
   Future<List<EvaluationCourse>> fetchEvaluationCourses(EvaluationRound round, {EduCancelToken? cancel}) async {
+    final token = cancel ?? EduCancelToken();
     // 复用既有数据查询滑动限流窗口（data: true），避免批量/刷新触发青果 406。
     final formBody = encodeOrderedForm([
       MapEntry('xn', round.xn),
@@ -50,14 +52,15 @@ extension KingoClientEvaluation on KingoClient {
       referer: _entryPath,
       accept: 'text/html,*/*;q=0.8',
       data: true,
-      cancel: cancel,
+      cancel: token,
     );
-    _throwIfExpired(resp.body);
+    _throwIfEvaluationExpired(resp.body);
     final body = resp.body;
     return KingoClient._offMain(body, (html) => parseEvaluationCourses(html, round));
   }
 
   Future<EvaluationForm> fetchEvaluationForm(EvaluationRound round, EvaluationCourse course, {EduCancelToken? cancel}) async {
+    final token = cancel ?? EduCancelToken();
     final query = buildEvaluationFormQuery(round, course);
     final path = '/student/wspj_tjzbpj_wjdcb_pj.jsp?$query';
     final resp = await _get(
@@ -65,20 +68,21 @@ extension KingoClientEvaluation on KingoClient {
       referer: _entryPath,
       accept: 'text/html,*/*;q=0.8',
       data: true,
-      cancel: cancel,
+      cancel: token,
     );
-    _throwIfExpired(resp.body);
+    _throwIfEvaluationExpired(resp.body);
     final body = resp.body;
     return KingoClient._offMain(body, (html) => parseEvaluationForm(html, round, course, formReferer: path));
   }
 
-  // 非幂等写入操作：通过 dispatched 精确区分「发送前取消/拒收（确认未生效）」与「发送后超时/断连/取消/畸形回执（结果未确认）」。
+  // 非幂等写入操作：通过 dispatched 精确区分「发送前取消/拒收（确认未生效）」与「发送后超时/断连/超限/取消/畸形回执（结果未确认）」。
   Future<EvaluationWriteOutcome> submitEvaluation(
     EvaluationForm form,
     EvaluationDraft draft, {
     bool tempSave = false,
     EduCancelToken? cancel,
   }) async {
+    final token = cancel ?? EduCancelToken();
     final fields = buildEvaluationSubmitFields(form, draft, tempSave: tempSave);
     final body = encodeOrderedForm(fields);
     var dispatched = false;
@@ -90,7 +94,7 @@ extension KingoClientEvaluation on KingoClient {
         referer: form.formReferer.isEmpty ? _entryPath : form.formReferer,
         accept: 'application/json, text/plain, */*; q=0.01',
         data: true,
-        cancel: cancel,
+        cancel: token,
         onDispatch: () => dispatched = true,
       );
       if (_looksLikeSessionExpiredHtml(resp.body)) {
@@ -111,7 +115,6 @@ extension KingoClientEvaluation on KingoClient {
           tempSave: tempSave,
         );
       }
-      // 4xx 客户端拒收且未达业务成功视为 rejected；5xx 服务端异常在已发出后视为结果未知。
       final status = error.status;
       if (!dispatched || (status != null && status >= 400 && status < 500)) {
         return EvaluationWriteOutcome(
@@ -119,6 +122,7 @@ extension KingoClientEvaluation on KingoClient {
           message: error.failure.message,
           gatewayCode: error.failure.code,
           tempSave: tempSave,
+          retryable: !dispatched,
         );
       }
       return EvaluationWriteOutcome(
@@ -143,6 +147,18 @@ extension KingoClientEvaluation on KingoClient {
             : '教务请求超时',
         gatewayCode: GatewayCode.networkTimeout,
         tempSave: tempSave,
+        retryable: !dispatched,
+      );
+    } on FormatException {
+      // 响应超限（CampusHttpTooLarge）或非同源/编码错误：若请求已发出，服务端可能已落库，严禁归类可重试（R1-01）。
+      return EvaluationWriteOutcome(
+        status: dispatched ? EvaluationWriteStatus.uncertain : EvaluationWriteStatus.rejected,
+        message: dispatched
+            ? (tempSave ? '暂存响应异常，结果未确认，请刷新核对' : '提交响应异常，结果未确认，请刷新核对')
+            : '教务响应格式异常',
+        gatewayCode: GatewayCode.upstreamFormat,
+        tempSave: tempSave,
+        retryable: false,
       );
     } on IOException {
       return EvaluationWriteOutcome(
@@ -152,6 +168,7 @@ extension KingoClientEvaluation on KingoClient {
             : '无法连接教务系统',
         gatewayCode: GatewayCode.networkFailed,
         tempSave: tempSave,
+        retryable: !dispatched,
       );
     } on http.ClientException {
       return EvaluationWriteOutcome(
@@ -161,18 +178,34 @@ extension KingoClientEvaluation on KingoClient {
             : '无法连接教务系统',
         gatewayCode: GatewayCode.networkFailed,
         tempSave: tempSave,
+        retryable: !dispatched,
       );
     }
   }
 
-  // 仅当响应是 HTML 登录页/脚本提示而非 JSON 时判定会话失效，避免评语文本中的词句误触发。
+  // 结构化失效判定（R1-10）：先识别合法评教业务结构（表单/轮次/数据表），并剥离用户输入回显区（textarea / input value），
+  // 杜绝暂存评语或课程名中出现「请重新登录」字样时误清本地会话与退出登录。
+  void _throwIfEvaluationExpired(String html) {
+    if (_looksLikeSessionExpiredHtml(html)) {
+      throw KingoCallException(const LoginFailure(code: GatewayCode.sessionExpired, message: '教务登录已失效，需要重新登录'));
+    }
+  }
+
   static bool _looksLikeSessionExpiredHtml(String body) {
     final trimmed = body.trimLeft();
     if (trimmed.startsWith('{')) return false;
-    final failure = explainPage(trimmed);
+    // 若已明确包含评教主表单、评教数据表或轮次下拉选项，排除用户回显内容干扰，不视作登录失效页。
+    final hasEvaluationPayload = RegExp(r'''<form\b[^>]*(?:id|name)\s*=\s*['"]ActionForm['"]''', caseSensitive: false).hasMatch(trimmed) ||
+        RegExp(r'''<option\b[^>]*value\s*=\s*['"]\s*\{''', caseSensitive: false).hasMatch(trimmed) ||
+        trimmed.contains('parent.jxpj(');
+    if (hasEvaluationPayload) return false;
+    final stripped = trimmed
+        .replaceAll(RegExp(r'<textarea\b[^>]*>[\s\S]*?</textarea>', caseSensitive: false), '')
+        .replaceAll(RegExp(r'''\bvalue\s*=\s*(?:"[^"]*"|'[^']*')''', caseSensitive: false), '');
+    final failure = explainPage(stripped);
     if (failure?.code == GatewayCode.sessionExpired) return true;
-    return trimmed.contains('/cas/logon.action') ||
-        RegExp(r'''location(?:\.href)?\s*=\s*['"][^'"]*cas/login''').hasMatch(trimmed) ||
-        (trimmed.contains('<script') && trimmed.contains('请重新登录'));
+    return stripped.contains('/cas/logon.action') ||
+        RegExp(r'''location(?:\.href)?\s*=\s*['"][^'"]*cas/login''').hasMatch(stripped) ||
+        RegExp(r'<script\b[^>]*>[\s\S]*?(?:请重新登录|登录超时|会话已失效)[\s\S]*?</script>', caseSensitive: false).hasMatch(stripped);
   }
 }

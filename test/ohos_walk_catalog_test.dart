@@ -41,6 +41,8 @@ class _EvaluationFixtureAccounts extends FixtureAccounts implements EvaluationPo
   @override
   bool get canEvaluate => true;
   @override
+  bool get evaluationBusy => false;
+  @override
   Future<GatewayResult<List<EvaluationRound>>> listEvaluationRounds({EduCancelToken? cancel}) async =>
       const GatewayResult(ok: true, source: 'edu', fetchedAt: 'stamp', data: []);
   @override

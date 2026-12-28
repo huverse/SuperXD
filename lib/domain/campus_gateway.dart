@@ -391,6 +391,7 @@ abstract interface class EduSyncLease {
 // 可选的教学评价能力端口（同 WarmCampusGateway 模式，不改动 CampusGateway 接口签名与旧测试替身）。
 abstract interface class EvaluationPort {
   bool get canEvaluate;
+  bool get evaluationBusy;
   Future<GatewayResult<List<EvaluationRound>>> listEvaluationRounds({EduCancelToken? cancel});
   Future<GatewayResult<List<EvaluationCourse>>> listEvaluationCourses(EvaluationRound round, {EduCancelToken? cancel});
   Future<GatewayResult<EvaluationForm>> fetchEvaluationForm(EvaluationRound round, EvaluationCourse course, {EduCancelToken? cancel});
@@ -400,6 +401,11 @@ abstract interface class EvaluationPort {
 extension CampusGatewayEvaluation on CampusGateway {
   bool get canEvaluate => switch (this) {
     final EvaluationPort port => port.canEvaluate,
+    _ => false,
+  };
+
+  bool get evaluationBusy => switch (this) {
+    final EvaluationPort port => port.evaluationBusy,
     _ => false,
   };
 

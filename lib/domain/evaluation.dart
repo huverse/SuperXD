@@ -4,6 +4,10 @@ import 'dart:math' as math;
 // 评教协议与业务纯领域模型（无 Flutter/IO/HTML 依赖）：
 // 覆盖青果 S902「提交教学评价表」（指标式评价 + 问卷式评价），全部数据仅驻留内存会话态，不入本机 SQLite。
 
+const evaluationMaxIndicators = 200;
+const evaluationMaxQuestions = 200;
+const evaluationMaxOptionsPerItem = 50;
+
 // 轻量单次操作取消信号：隔离单次评教/批量任务取消，不误伤同一账号的其他教务操作。
 class EduCancelToken {
   final Completer<void> _completer = Completer<void>();
@@ -13,6 +17,18 @@ class EduCancelToken {
 
   void cancel() {
     if (!_completer.isCompleted) _completer.complete();
+  }
+
+  // 合并两个取消信号（例如调用方取消 + 账号上下文失效取消），任一触发即同步取消返回令牌。
+  static EduCancelToken link(EduCancelToken a, EduCancelToken? b) {
+    final combined = EduCancelToken();
+    if (a.isCancelled || (b?.isCancelled ?? false)) {
+      combined.cancel();
+      return combined;
+    }
+    a.future.then((_) => combined.cancel());
+    b?.future.then((_) => combined.cancel());
+    return combined;
   }
 }
 
@@ -74,8 +90,8 @@ class EvaluationRound {
   int? remainingDays(DateTime now) {
     final end = endAt;
     if (!open || end == null || !end.isAfter(now)) return null;
-    final hours = end.difference(now).inHours;
-    return math.max(1, (hours / 24).ceil());
+    final minutes = end.difference(now).inMinutes;
+    return math.max(1, (minutes / (24 * 60)).ceil());
   }
 
   static DateTime? _parseKingoDateTime(String raw) {
@@ -115,6 +131,7 @@ class EvaluationCourse {
     required this.tempSaved,
     this.mode = '0',
     this.scoreText = '',
+    this.statusKnown = true,
   });
 
   final String roundCode;
@@ -137,11 +154,13 @@ class EvaluationCourse {
   final bool tempSaved;
   final String mode;
   final String scoreText;
+  // 状态标记与操作模式是否全部落在已核实白名单内（ypflag in 0/1、yptwflag in ''/0/1、mode 有效）。
+  final bool statusKnown;
 
   String get key => '$roundCode|$courseCode|$classCode|$teacherId|$categoryCode';
-  bool get canEvaluate => !evaluated;
+  bool get canEvaluate => statusKnown && !evaluated && mode == '0';
 
-  EvaluationCourse copyWith({bool? evaluated, bool? tempSaved, String? scoreText}) => EvaluationCourse(
+  EvaluationCourse copyWith({bool? evaluated, bool? tempSaved, String? scoreText, String? mode, bool? statusKnown}) => EvaluationCourse(
     roundCode: roundCode,
     xn: xn,
     xq: xq,
@@ -160,8 +179,9 @@ class EvaluationCourse {
     templateCode: templateCode,
     evaluated: evaluated ?? this.evaluated,
     tempSaved: tempSaved ?? this.tempSaved,
-    mode: mode,
+    mode: mode ?? this.mode,
     scoreText: scoreText ?? this.scoreText,
+    statusKnown: statusKnown ?? this.statusKnown,
   );
 }
 
@@ -244,7 +264,29 @@ class EvaluationQuestion {
   final String initialText;
 }
 
-// 单门评价表完整结构（含绑定账号代次与会话修订，防跨会话/跨账号提交旧表单）。
+// 表单原始 DOM 控件顺序槽位：用于按浏览器 serialize() 的真实顺序生成 POST 载荷（保留交错同名隐藏字段与动态控件位置）。
+enum EvaluationControlSlotKind { hidden, indicator, question }
+
+class EvaluationControlSlot {
+  const EvaluationControlSlot.hidden(this.name, this.value)
+      : kind = EvaluationControlSlotKind.hidden,
+        index = -1;
+  const EvaluationControlSlot.indicator(this.index)
+      : kind = EvaluationControlSlotKind.indicator,
+        name = '',
+        value = '';
+  const EvaluationControlSlot.question(this.index)
+      : kind = EvaluationControlSlotKind.question,
+        name = '',
+        value = '';
+
+  final EvaluationControlSlotKind kind;
+  final String name;
+  final String value;
+  final int index;
+}
+
+// 单门评价表完整结构（含绑定账号代次、会话修订与对象完整性标志，防跨会话/跨账号/错对象提交）。
 class EvaluationForm {
   const EvaluationForm({
     required this.round,
@@ -255,10 +297,14 @@ class EvaluationForm {
     required this.questions,
     required this.hiddenFields,
     required this.formReferer,
+    this.controlSlots = const [],
     this.forbidAllTop = false,
     this.forbidAllSame = false,
     this.readOnly = false,
     this.unsupportedRequiredCount = 0,
+    this.formIntegrityValid = true,
+    this.integrityError,
+    this.hasConflictingTempSaveField = false,
     this.accountGeneration,
     this.sessionRevision,
   });
@@ -272,14 +318,24 @@ class EvaluationForm {
   // 按原始 DOM 顺序保留多值隐藏字段，避免单值 Map 吞掉重复字段。
   final List<MapEntry<String, String>> hiddenFields;
   final String formReferer;
+  final List<EvaluationControlSlot> controlSlots;
   final bool forbidAllTop;
   final bool forbidAllSame;
   final bool readOnly;
   final int unsupportedRequiredCount;
+  final bool formIntegrityValid;
+  final String? integrityError;
+  final bool hasConflictingTempSaveField;
   final int? accountGeneration;
   final int? sessionRevision;
 
-  bool get canSubmit => round.open && !readOnly && !course.evaluated && unsupportedRequiredCount == 0;
+  bool get canSubmit =>
+      round.open &&
+      !readOnly &&
+      course.canEvaluate &&
+      formIntegrityValid &&
+      !hasConflictingTempSaveField &&
+      unsupportedRequiredCount == 0;
 
   double get maxTotalScore {
     var sum = 0.0;
@@ -303,10 +359,14 @@ class EvaluationForm {
     questions: questions,
     hiddenFields: hiddenFields,
     formReferer: formReferer,
+    controlSlots: controlSlots,
     forbidAllTop: forbidAllTop,
     forbidAllSame: forbidAllSame,
     readOnly: readOnly,
     unsupportedRequiredCount: unsupportedRequiredCount,
+    formIntegrityValid: formIntegrityValid,
+    integrityError: integrityError,
+    hasConflictingTempSaveField: hasConflictingTempSaveField,
     accountGeneration: accountGeneration,
     sessionRevision: sessionRevision,
   );
@@ -335,9 +395,10 @@ extension EvaluationPresetInfo on EvaluationPreset {
   };
 }
 
-// 检查预设与当前学校规则是否冲突（例如学校禁止全优时禁用「满分」并给明确原因，不静默篡改用户选择）。
-String? evaluationPresetBlockedReason(EvaluationForm form, EvaluationPreset preset) {
-  if (preset == EvaluationPreset.full && form.indicators.length > 1) {
+// 检查预设与当前学校规则是否冲突（例如学校禁止全优时禁用「满分」或自定义 100%，绝不静默篡改用户选择）。
+String? evaluationPresetBlockedReason(EvaluationForm form, EvaluationPreset preset, {double customRatio = 0.9}) {
+  if (form.indicators.length <= 1) return null;
+  if (preset == EvaluationPreset.full || (preset == EvaluationPreset.custom && customRatio >= 0.999)) {
     if (form.forbidAllTop) return '学校不允许全部打满分，请改选「高分微调」';
     if (form.forbidAllSame) return '学校不允许所有指标同分，请改选「高分微调」';
   }
@@ -437,7 +498,7 @@ class EvaluationDraft {
         }
       } else {
         final score = indicatorScores[item.index];
-        if (score != null) {
+        if (score != null && score.isFinite) {
           sum += score;
           hasAny = true;
         }
@@ -479,8 +540,16 @@ class EvaluationDraftBuildResult {
   bool get ok => draft != null && skipReason == null;
 }
 
+// 严格校验分值有限性与小数精度（至多一位小数），防止 4.99 在格式化时被四舍五入成 5 绕过防全优校规。
+bool isValidEvaluationScoreNumber(double value) {
+  if (!value.isFinite || value.isNaN) return false;
+  final scaled = value * 10;
+  return (scaled - scaled.roundToDouble()).abs() < 1e-6;
+}
+
 // 格式化青果指标分值：整数去小数点（5.0 -> "5"），最多保留 1 位小数（4.5 -> "4.5"）。
 String formatEvaluationScore(double value) {
+  if (!value.isFinite) return '';
   final rounded = (value * 10).round() / 10;
   if ((rounded - rounded.roundToDouble()).abs() < 1e-6) {
     return '${rounded.round()}';
@@ -490,14 +559,14 @@ String formatEvaluationScore(double value) {
 
 double _quantizeScore(double raw, double minScore, double maxScore, double step) {
   final clamped = raw.clamp(minScore, maxScore);
-  final safeStep = step > 0 ? step : 1.0;
+  final safeStep = step > 0 && step.isFinite ? step : 1.0;
   final steps = ((clamped - minScore) / safeStep).round();
   final snapped = (minScore + steps * safeStep).clamp(minScore, maxScore);
   return (snapped * 10).round() / 10;
 }
 
 EvaluationOption? _pickScoredOption(List<EvaluationOption> options, double ratio, {bool nudgeDownOne = false}) {
-  final scored = options.where((o) => o.numericScore != null).toList();
+  final scored = options.where((o) => o.numericScore != null && o.numericScore!.isFinite).toList();
   if (scored.length != options.length || scored.isEmpty) return null;
   scored.sort((a, b) => b.numericScore!.compareTo(a.numericScore!));
   if (ratio >= 0.999) {
@@ -524,20 +593,76 @@ EvaluationOption? _pickScoredOption(List<EvaluationOption> options, double ratio
   return best;
 }
 
-// 按预设为单门评价表生成完整草稿（含必填校验，无法可靠自动作答的题目返回 skipReason 而不是胡乱填写）。
+// 批量与单门快捷填分共用指标填分算法：仅明确选择「高分微调」时主动调整末项，绝不静默降分违背用户选择。
+({Map<int, double> scores, Map<int, String> options, int filledCount, String? error}) _fillIndicatorsForPreset(
+  EvaluationForm form,
+  EvaluationPreset preset, {
+  required double customRatio,
+  EvaluationDraft? baseDraft,
+}) {
+  final ratio = switch (preset) {
+    EvaluationPreset.full => 1.0,
+    EvaluationPreset.excellentVaried => 1.0,
+    EvaluationPreset.good => 0.85,
+    EvaluationPreset.custom => customRatio.clamp(0.6, 1.0),
+  };
+  final shouldVaryLast = preset == EvaluationPreset.excellentVaried && form.indicators.length > 1;
+  final scores = Map<int, double>.from(baseDraft?.indicatorScores ?? const {});
+  final indOpts = Map<int, String>.from(baseDraft?.indicatorOptions ?? const {});
+  var filled = 0;
+
+  for (var i = 0; i < form.indicators.length; i++) {
+    final item = form.indicators[i];
+    final isLastVaried = shouldVaryLast && i == form.indicators.length - 1;
+    if (item.type == EvaluationIndicatorType.radio) {
+      final picked = _pickScoredOption(item.options, ratio, nudgeDownOne: isLastVaried);
+      if (picked == null) {
+        return (scores: scores, options: indOpts, filledCount: filled, error: '指标选项无法识别分值顺序，需单独评价');
+      }
+      indOpts[item.index] = picked.value;
+      filled++;
+    } else {
+      final raw = ratio >= 0.999 ? item.maxScore : item.minScore + (item.maxScore - item.minScore) * ratio;
+      var value = _quantizeScore(raw, item.minScore, item.maxScore, item.step);
+      if (isLastVaried && item.maxScore > item.minScore) {
+        final step = item.step > 0 ? item.step : 1.0;
+        final lower = _quantizeScore(value - step, item.minScore, item.maxScore, step);
+        value = lower < value ? lower : _quantizeScore(value + step, item.minScore, item.maxScore, step);
+      }
+      scores[item.index] = value;
+      filled++;
+    }
+  }
+  return (scores: scores, options: indOpts, filledCount: filled, error: null);
+}
+
+// 按预设为单门评价表生成完整草稿：
+// - 以最新单门表单的初始答案为依据保护校端草稿（未授权覆盖时返回跳过，绝不静默清空/覆盖）；
+// - 批量评语仅填入必填文字题且不静默截断，绝不触碰选填文字题；
+// - 仅「高分微调」主动调低末项，其他预设与校规冲突时直接跳过而非静默改分。
 EvaluationDraftBuildResult buildEvaluationDraft(
   EvaluationForm form,
   EvaluationPreset preset, {
   double customRatio = 0.9,
   String commentText = '',
   bool fillScoredQuestions = true,
+  bool allowOverwriteDraft = false,
   EvaluationDraft? baseDraft,
 }) {
   if (!form.round.open) return const EvaluationDraftBuildResult(skipReason: '当前不在评价时间内');
   if (form.readOnly || form.course.evaluated) return const EvaluationDraftBuildResult(skipReason: '该课程已完成评价');
+  if (!form.course.canEvaluate) return const EvaluationDraftBuildResult(skipReason: '课程评价状态异常，需单独核对');
+  if (!form.formIntegrityValid || form.hasConflictingTempSaveField) {
+    return EvaluationDraftBuildResult(skipReason: form.integrityError ?? '评价表结构校验未通过，需单独核对');
+  }
   if (form.unsupportedRequiredCount > 0) return const EvaluationDraftBuildResult(skipReason: '含暂不支持的必填题型');
 
-  final blocked = evaluationPresetBlockedReason(form, preset);
+  final existingServerDraft = EvaluationDraft.fromForm(form);
+  if (!allowOverwriteDraft && !existingServerDraft.isEmpty) {
+    return const EvaluationDraftBuildResult(skipReason: '校端已有暂存内容，需单独评价');
+  }
+
+  final blocked = evaluationPresetBlockedReason(form, preset, customRatio: customRatio);
   if (blocked != null) return EvaluationDraftBuildResult(skipReason: blocked);
 
   final ratio = switch (preset) {
@@ -546,33 +671,9 @@ EvaluationDraftBuildResult buildEvaluationDraft(
     EvaluationPreset.good => 0.85,
     EvaluationPreset.custom => customRatio.clamp(0.6, 1.0),
   };
-  final shouldVaryLast = preset == EvaluationPreset.excellentVaried ||
-      (form.forbidAllSame && form.indicators.length > 1) ||
-      (form.forbidAllTop && ratio >= 0.999 && form.indicators.length > 1);
 
-  final scores = Map<int, double>.from(baseDraft?.indicatorScores ?? const {});
-  final indOpts = Map<int, String>.from(baseDraft?.indicatorOptions ?? const {});
-
-  for (var i = 0; i < form.indicators.length; i++) {
-    final item = form.indicators[i];
-    final isLastVaried = shouldVaryLast && i == form.indicators.length - 1;
-    if (item.type == EvaluationIndicatorType.radio) {
-      final picked = _pickScoredOption(item.options, ratio, nudgeDownOne: isLastVaried);
-      if (picked == null) {
-        return const EvaluationDraftBuildResult(skipReason: '指标选项无法识别分值顺序，需单独评价');
-      }
-      indOpts[item.index] = picked.value;
-    } else {
-      var raw = ratio >= 0.999 ? item.maxScore : item.minScore + (item.maxScore - item.minScore) * ratio;
-      var value = _quantizeScore(raw, item.minScore, item.maxScore, item.step);
-      if (isLastVaried && item.maxScore > item.minScore) {
-        final step = item.step > 0 ? item.step : 1.0;
-        final lower = _quantizeScore(value - step, item.minScore, item.maxScore, step);
-        value = lower < value ? lower : _quantizeScore(value + step, item.minScore, item.maxScore, step);
-      }
-      scores[item.index] = value;
-    }
-  }
+  final indResult = _fillIndicatorsForPreset(form, preset, customRatio: customRatio, baseDraft: baseDraft);
+  if (indResult.error != null) return EvaluationDraftBuildResult(skipReason: indResult.error);
 
   final qSel = <int, Set<String>>{
     for (final entry in (baseDraft?.questionSelections ?? const <int, Set<String>>{}).entries)
@@ -598,18 +699,24 @@ EvaluationDraftBuildResult buildEvaluationDraft(
             return const EvaluationDraftBuildResult(skipReason: '含必填多选题，需单独评价');
           }
         case EvaluationQuestionType.text:
-          if (trimmedComment.isNotEmpty) {
-            qTxt[q.index] = trimmedComment.length > q.maxLength ? trimmedComment.substring(0, q.maxLength) : trimmedComment;
-          } else if (q.required && (qTxt[q.index]?.trim().isEmpty ?? true)) {
-            return const EvaluationDraftBuildResult(skipReason: '含必填文字题，请填评语或单独评价');
+          // 批量评语严格只写入必填文字题，绝不覆写或污染选填文字题，也不静默截短。
+          if (!q.required) break;
+          if (trimmedComment.isEmpty) {
+            if (qTxt[q.index]?.trim().isEmpty ?? true) {
+              return const EvaluationDraftBuildResult(skipReason: '含必填文字题，请填评语或单独评价');
+            }
+          } else if (trimmedComment.length > q.maxLength) {
+            return EvaluationDraftBuildResult(skipReason: '评语超出本题 ${q.maxLength} 字上限，需单独评价');
+          } else {
+            qTxt[q.index] = trimmedComment;
           }
       }
     }
   }
 
   final draft = EvaluationDraft(
-    indicatorScores: scores,
-    indicatorOptions: indOpts,
+    indicatorScores: indResult.scores,
+    indicatorOptions: indResult.options,
     questionSelections: qSel,
     questionTexts: qTxt,
   );
@@ -620,7 +727,7 @@ EvaluationDraftBuildResult buildEvaluationDraft(
   return EvaluationDraftBuildResult(draft: draft);
 }
 
-// 单门评价页的快捷填分：仅填第一部分评分项与带明确分值标签的问卷单选题，保留用户的文字评语、多选与非分值选项。
+// 单门评价页的快捷填分：复用指标填分算法，另填带明确分值标签的问卷单选题，保留用户的文字评语、多选与非分值选项。
 ({EvaluationDraft draft, int filledCount})? quickFillEvaluationDraft(
   EvaluationForm form,
   EvaluationDraft current,
@@ -628,44 +735,19 @@ EvaluationDraftBuildResult buildEvaluationDraft(
 ) {
   if (!form.canSubmit) return null;
   if (evaluationPresetBlockedReason(form, preset) != null) return null;
+  final indResult = _fillIndicatorsForPreset(form, preset, customRatio: 0.9, baseDraft: current);
+  if (indResult.error != null) return null;
+
   final ratio = switch (preset) {
     EvaluationPreset.full => 1.0,
     EvaluationPreset.excellentVaried => 1.0,
     EvaluationPreset.good => 0.85,
     EvaluationPreset.custom => 0.9,
   };
-  final shouldVaryLast = preset == EvaluationPreset.excellentVaried ||
-      (form.forbidAllSame && form.indicators.length > 1) ||
-      (form.forbidAllTop && ratio >= 0.999 && form.indicators.length > 1);
-  final scores = Map<int, double>.from(current.indicatorScores);
-  final indOpts = Map<int, String>.from(current.indicatorOptions);
-  var filled = 0;
-
-  for (var i = 0; i < form.indicators.length; i++) {
-    final item = form.indicators[i];
-    final isLastVaried = shouldVaryLast && i == form.indicators.length - 1;
-    if (item.type == EvaluationIndicatorType.radio) {
-      final picked = _pickScoredOption(item.options, ratio, nudgeDownOne: isLastVaried);
-      if (picked != null) {
-        indOpts[item.index] = picked.value;
-        filled++;
-      }
-    } else {
-      final raw = ratio >= 0.999 ? item.maxScore : item.minScore + (item.maxScore - item.minScore) * ratio;
-      var value = _quantizeScore(raw, item.minScore, item.maxScore, item.step);
-      if (isLastVaried && item.maxScore > item.minScore) {
-        final step = item.step > 0 ? item.step : 1.0;
-        final lower = _quantizeScore(value - step, item.minScore, item.maxScore, step);
-        value = lower < value ? lower : _quantizeScore(value + step, item.minScore, item.maxScore, step);
-      }
-      scores[item.index] = value;
-      filled++;
-    }
-  }
-
   final qSel = <int, Set<String>>{
     for (final entry in current.questionSelections.entries) entry.key: Set<String>.from(entry.value),
   };
+  var filled = indResult.filledCount;
   for (var i = 0; i < form.questions.length; i++) {
     final q = form.questions[i];
     if (q.type != EvaluationQuestionType.radio) continue;
@@ -677,15 +759,13 @@ EvaluationDraftBuildResult buildEvaluationDraft(
     }
   }
 
-  return (
-    draft: EvaluationDraft(
-      indicatorScores: scores,
-      indicatorOptions: indOpts,
-      questionSelections: qSel,
-      questionTexts: Map<int, String>.from(current.questionTexts),
-    ),
-    filledCount: filled,
+  final next = EvaluationDraft(
+    indicatorScores: indResult.scores,
+    indicatorOptions: indResult.options,
+    questionSelections: qSel,
+    questionTexts: Map<int, String>.from(current.questionTexts),
   );
+  return (draft: next, filledCount: filled);
 }
 
 class EvaluationValidationResult {
@@ -714,6 +794,14 @@ EvaluationValidationResult validateEvaluationDraft(
     issues['form'] = '该课程已完成评价，不可重复提交';
     return EvaluationValidationResult(issues: issues);
   }
+  if (!form.course.canEvaluate) {
+    issues['form'] = '课程评价状态异常，请刷新核对';
+    return EvaluationValidationResult(issues: issues);
+  }
+  if (!form.formIntegrityValid || form.hasConflictingTempSaveField) {
+    issues['form'] = form.integrityError ?? '评价表结构校验未通过，请在教务网页核对';
+    return EvaluationValidationResult(issues: issues);
+  }
   if (form.unsupportedRequiredCount > 0) {
     issues['form'] = '此评价表含暂不支持的必填题型，请在教务网页完成';
     return EvaluationValidationResult(issues: issues);
@@ -724,10 +812,14 @@ EvaluationValidationResult validateEvaluationDraft(
 
   var allTop = form.indicators.isNotEmpty;
   var allSame = form.indicators.length > 1;
-  String? firstKeyValue;
+  String? firstSameKey;
 
   for (final item in form.indicators) {
     final key = 'zb:${item.index}';
+    if (item.code.trim().isEmpty) {
+      issues[key] = '评价项编号缺失';
+      continue;
+    }
     if (item.type == EvaluationIndicatorType.radio) {
       final selected = draft.indicatorOptions[item.index] ?? '';
       if (selected.isEmpty) {
@@ -742,9 +834,12 @@ EvaluationValidationResult validateEvaluationDraft(
         continue;
       }
       if (!opt.isTopGrade && opt.gradeCode != '01') allTop = false;
-      final cmp = opt.gradeCode.isNotEmpty ? opt.gradeCode : opt.value;
-      firstKeyValue ??= cmp;
-      if (firstKeyValue != cmp) allSame = false;
+      // 混合数值与等级题统一优先按分值比对，避免数值 5 与等级 5分被判成不同值漏检防全同。
+      final cmp = opt.numericScore != null
+          ? 'score:${formatEvaluationScore(opt.numericScore!)}'
+          : 'grade:${opt.gradeCode.isNotEmpty ? opt.gradeCode : opt.value}';
+      firstSameKey ??= cmp;
+      if (firstSameKey != cmp) allSame = false;
     } else {
       final score = draft.indicatorScores[item.index];
       if (score == null) {
@@ -753,8 +848,7 @@ EvaluationValidationResult validateEvaluationDraft(
         allSame = false;
         continue;
       }
-      final formatted = formatEvaluationScore(score);
-      if (!RegExp(r'^\d{1,9}(?:\.\d)?$').hasMatch(formatted)) {
+      if (!isValidEvaluationScoreNumber(score)) {
         issues[key] = '最多保留一位小数';
         continue;
       }
@@ -762,9 +856,18 @@ EvaluationValidationResult validateEvaluationDraft(
         issues[key] = '请填 ${formatEvaluationScore(item.minScore)} 到 ${formatEvaluationScore(item.maxScore)}';
         continue;
       }
+      if (item.type == EvaluationIndicatorType.range && item.step > 0) {
+        final offset = (score - item.minScore) / item.step;
+        if ((offset - offset.roundToDouble()).abs() > 1e-4) {
+          issues[key] = '请按步长 ${formatEvaluationScore(item.step)} 选择';
+          continue;
+        }
+      }
+      final formatted = formatEvaluationScore(score);
       if ((score - item.maxScore).abs() > 1e-6) allTop = false;
-      firstKeyValue ??= formatted;
-      if (firstKeyValue != formatted) allSame = false;
+      final cmp = 'score:$formatted';
+      firstSameKey ??= cmp;
+      if (firstSameKey != cmp) allSame = false;
     }
   }
 
@@ -778,6 +881,10 @@ EvaluationValidationResult validateEvaluationDraft(
 
   for (final q in form.questions) {
     final key = 'wj:${q.index}';
+    if (q.code.trim().isEmpty) {
+      issues[key] = '问卷题号缺失';
+      continue;
+    }
     switch (q.type) {
       case EvaluationQuestionType.radio:
         final selected = draft.questionSelections[q.index] ?? const <String>{};
@@ -806,8 +913,8 @@ EvaluationValidationResult validateEvaluationDraft(
   return EvaluationValidationResult(issues: issues);
 }
 
-// 写操作四态契约（Stage 01 路线预审 P0-1）：明确区分已确认成功、已确认未生效、结果未知与尚未执行，
-// 防止超时/断连/发送后取消/畸形回执被误归入「可重试失败」。
+// 写操作四态契约（Stage 01 路线预审 P0-1 + R1-01）：明确区分已确认成功、明确未生效（含可否重试）、结果未知与尚未执行，
+// 防止超时/断连/发送后取消/超限/未知回执被误归入「可重试失败」。
 enum EvaluationWriteStatus {
   confirmed,
   rejected,
@@ -821,13 +928,17 @@ class EvaluationWriteOutcome {
     this.message = '',
     this.gatewayCode,
     this.tempSave = false,
+    this.retryable = false,
   });
 
   final EvaluationWriteStatus status;
   final String message;
   final String? gatewayCode;
   final bool tempSave;
+  // 仅当 status == rejected 且远端明确未生效且非终态（如非已评/非截止）时为 true。
+  final bool retryable;
 
   bool get confirmed => status == EvaluationWriteStatus.confirmed;
   bool get uncertain => status == EvaluationWriteStatus.uncertain;
+  bool get canRetry => status == EvaluationWriteStatus.rejected && retryable;
 }

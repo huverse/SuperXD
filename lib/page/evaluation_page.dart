@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -55,12 +54,14 @@ class _BatchConfig {
     required this.customRatio,
     required this.commentText,
     required this.courses,
+    this.overwriteDraftKeys = const {},
   });
 
   final EvaluationPreset preset;
   final double customRatio;
   final String commentText;
   final List<EvaluationCourse> courses;
+  final Set<String> overwriteDraftKeys;
 }
 
 class _EvaluationPageState extends State<EvaluationPage> {
@@ -75,6 +76,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
   bool _loadingRounds = true;
   bool _loadingCourses = false;
   bool _refreshing = false;
+  bool _rateLimited = false;
   String? _roundError;
   String? _courseError;
 
@@ -83,6 +85,11 @@ class _EvaluationPageState extends State<EvaluationPage> {
   EvaluationBatchOutcome? _batchOutcome;
   _BatchConfig? _lastBatchConfig;
 
+  // 按稳定课程键持久化本页已提交、已暂存、结果未确认状态，仅在刷新拉回最新课程列表成功后清除（L1-1 + R1-06）。
+  final Set<String> _locallySubmitted = {};
+  final Set<String> _locallyTempSaved = {};
+  final Set<String> _locallyUncertain = {};
+
   bool get _active => mounted && (widget.isAccountCurrent?.call() ?? true);
   DateTime get _now => (widget.now ?? DateTime.now)();
 
@@ -90,6 +97,45 @@ class _EvaluationPageState extends State<EvaluationPage> {
       [for (final c in _courses ?? const <EvaluationCourse>[]) if (!c.evaluated) c];
   List<EvaluationCourse> get _evaluatedCourses =>
       [for (final c in _courses ?? const <EvaluationCourse>[]) if (c.evaluated) c];
+
+  bool _isEffectivelyTempSaved(EvaluationCourse c) =>
+      !c.evaluated && !_locallySubmitted.contains(c.key) && (c.tempSaved || _locallyTempSaved.contains(c.key));
+
+  bool _isEffectivelyUncertain(EvaluationCourse c) =>
+      _locallyUncertain.contains(c.key) || _batchProgress?.items[c.key]?.status == EvaluationBatchItemStatus.uncertain;
+
+  bool get _hasAnyUncertain => _locallyUncertain.isNotEmpty || (_batchOutcome?.uncertainCount ?? 0) > 0;
+
+  List<EvaluationCourse> get _eligiblePendingCourses => [
+    for (final c in _pendingCourses)
+      if (c.canEvaluate && !_locallySubmitted.contains(c.key) && !_isEffectivelyUncertain(c))
+        c.copyWith(tempSaved: _isEffectivelyTempSaved(c)),
+  ];
+
+  void _clearLocalCourseStates() {
+    _locallySubmitted.clear();
+    _locallyTempSaved.clear();
+    _locallyUncertain.clear();
+  }
+
+  void _recordBatchItemStates(Map<String, EvaluationBatchItemResult> items) {
+    for (final entry in items.entries) {
+      switch (entry.value.status) {
+        case EvaluationBatchItemStatus.confirmed:
+          _locallySubmitted.add(entry.key);
+          _locallyTempSaved.remove(entry.key);
+          _locallyUncertain.remove(entry.key);
+        case EvaluationBatchItemStatus.uncertain:
+          _locallyUncertain.add(entry.key);
+        case EvaluationBatchItemStatus.waiting:
+        case EvaluationBatchItemStatus.running:
+        case EvaluationBatchItemStatus.rejected:
+        case EvaluationBatchItemStatus.skipped:
+        case EvaluationBatchItemStatus.notRun:
+          break;
+      }
+    }
+  }
 
   @override
   void initState() {
@@ -119,10 +165,12 @@ class _EvaluationPageState extends State<EvaluationPage> {
     final cancel = _loadCancel = EduCancelToken();
     setState(() {
       _loadingRounds = true;
+      _rateLimited = false;
       _roundError = null;
       _courseError = null;
       _batchProgress = null;
       _batchOutcome = null;
+      _clearLocalCourseStates();
     });
     try {
       final result = await widget.gateway.listEvaluationRounds(cancel: cancel);
@@ -131,6 +179,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
         if (await _handleGatewayError(result.error)) return;
         setState(() {
           _loadingRounds = false;
+          _rateLimited = result.error?.code == GatewayCode.rateLimited;
           _roundError = result.error?.message ?? '读取评教轮次失败';
         });
         return;
@@ -142,9 +191,10 @@ class _EvaluationPageState extends State<EvaluationPage> {
         _selectedRound = preferred;
         _courses = preferred == null ? const [] : null;
         _loadingRounds = false;
+        _rateLimited = false;
       });
       if (preferred != null) {
-        await _loadCourses(preferred, epoch: epoch, cancel: cancel, keepExisting: false);
+        await _loadCourses(preferred, epoch: epoch, cancel: cancel);
       }
     } catch (error, stack) {
       campusLog('[EvaluationPage] action=loadRounds errorType=${error.runtimeType}\n$stack');
@@ -171,55 +221,50 @@ class _EvaluationPageState extends State<EvaluationPage> {
     EvaluationRound round, {
     required int epoch,
     required EduCancelToken cancel,
-    required bool keepExisting,
   }) async {
-    if (!keepExisting) {
-      setState(() {
-        _loadingCourses = true;
-        _courseError = null;
-        _courses = null;
-        _batchProgress = null;
-        _batchOutcome = null;
-      });
-    }
+    setState(() {
+      _loadingCourses = true;
+      _rateLimited = false;
+      _courseError = null;
+      _courses = null;
+      _batchProgress = null;
+      _batchOutcome = null;
+      _clearLocalCourseStates();
+    });
     try {
       final result = await widget.gateway.listEvaluationCourses(round, cancel: cancel);
       if (!mounted || !_active || epoch != _loadEpoch) return;
       if (!result.ok || result.data == null) {
         if (await _handleGatewayError(result.error)) return;
         if (!mounted || !_active || epoch != _loadEpoch) return;
-        if (keepExisting) {
-          showCampusToast(context, result.error?.message ?? '刷新失败，请重试');
-        } else {
-          setState(() {
-            _loadingCourses = false;
-            _courseError = result.error?.message ?? '读取评教课程失败';
-          });
-        }
+        setState(() {
+          _loadingCourses = false;
+          _rateLimited = result.error?.code == GatewayCode.rateLimited;
+          _courseError = result.error?.message ?? '读取评教课程失败';
+        });
         return;
       }
       setState(() {
         _courses = result.data!;
         _loadingCourses = false;
+        _rateLimited = false;
         _courseError = null;
         _batchProgress = null;
         _batchOutcome = null;
+        _clearLocalCourseStates();
       });
     } catch (error, stack) {
       campusLog('[EvaluationPage] action=loadCourses errorType=${error.runtimeType}\n$stack');
       if (mounted && _active && epoch == _loadEpoch) {
-        if (keepExisting) {
-          showCampusToast(context, '刷新失败，请重试');
-        } else {
-          setState(() {
-            _loadingCourses = false;
-            _courseError = '读取评教课程失败，请重试';
-          });
-        }
+        setState(() {
+          _loadingCourses = false;
+          _courseError = '读取评教课程失败，请重试';
+        });
       }
     }
   }
 
+  // 原子替换轮次与课程快照（R1-07）：拉完新轮次与对应课程后再一次性替换，绝不把新轮次与旧轮次课程混配。
   Future<void> _refresh() async {
     if (_runningBatch || _loadingRounds || _refreshing) return;
     if (_rounds == null) return _loadInitial();
@@ -233,25 +278,61 @@ class _EvaluationPageState extends State<EvaluationPage> {
       if (!roundsRes.ok || roundsRes.data == null) {
         if (await _handleGatewayError(roundsRes.error)) return;
         if (mounted && _active && epoch == _loadEpoch) {
+          if (roundsRes.error?.code == GatewayCode.rateLimited) {
+            setState(() => _rateLimited = true);
+          }
           showCampusToast(context, roundsRes.error?.message ?? '刷新失败，请重试');
         }
         return;
       }
       final rounds = roundsRes.data!;
       final nextRound = _pickDefaultRound(rounds);
-      setState(() {
-        _rounds = rounds;
-        _selectedRound = nextRound;
-      });
       if (nextRound == null) {
         setState(() {
+          _rounds = rounds;
+          _selectedRound = null;
           _courses = const [];
+          _loadingCourses = false;
+          _rateLimited = false;
+          _courseError = null;
           _batchProgress = null;
           _batchOutcome = null;
+          _clearLocalCourseStates();
         });
         return;
       }
-      await _loadCourses(nextRound, epoch: epoch, cancel: cancel, keepExisting: _courses != null);
+      final coursesRes = await widget.gateway.listEvaluationCourses(nextRound, cancel: cancel);
+      if (!mounted || !_active || epoch != _loadEpoch) return;
+      if (!coursesRes.ok || coursesRes.data == null) {
+        if (await _handleGatewayError(coursesRes.error)) return;
+        if (mounted && _active && epoch == _loadEpoch) {
+          final isLimited = coursesRes.error?.code == GatewayCode.rateLimited;
+          if (_courses == null) {
+            setState(() {
+              _rounds = rounds;
+              _selectedRound = nextRound;
+              _loadingCourses = false;
+              _rateLimited = isLimited;
+              _courseError = coursesRes.error?.message ?? '读取评教课程失败';
+            });
+          } else {
+            if (isLimited) setState(() => _rateLimited = true);
+            showCampusToast(context, coursesRes.error?.message ?? '刷新失败，请重试');
+          }
+        }
+        return;
+      }
+      setState(() {
+        _rounds = rounds;
+        _selectedRound = nextRound;
+        _courses = coursesRes.data!;
+        _loadingCourses = false;
+        _rateLimited = false;
+        _courseError = null;
+        _batchProgress = null;
+        _batchOutcome = null;
+        _clearLocalCourseStates();
+      });
     } catch (error, stack) {
       campusLog('[EvaluationPage] action=refresh errorType=${error.runtimeType}\n$stack');
       if (mounted && _active && epoch == _loadEpoch) {
@@ -264,54 +345,79 @@ class _EvaluationPageState extends State<EvaluationPage> {
 
   Future<void> _selectRound(String roundCode) async {
     final rounds = _rounds;
-    if (rounds == null || _runningBatch) return;
+    if (rounds == null || _runningBatch || _refreshing) return;
     final target = rounds.where((r) => r.roundCode == roundCode).firstOrNull;
     if (target == null || target.roundCode == _selectedRound?.roundCode) return;
     final epoch = ++_loadEpoch;
     _loadCancel?.cancel();
     final cancel = _loadCancel = EduCancelToken();
-    setState(() => _selectedRound = target);
-    await _loadCourses(target, epoch: epoch, cancel: cancel, keepExisting: false);
+    setState(() {
+      _selectedRound = target;
+      _courses = null;
+      _courseError = null;
+      _rateLimited = false;
+      _batchProgress = null;
+      _batchOutcome = null;
+      _clearLocalCourseStates();
+    });
+    await _loadCourses(target, epoch: epoch, cancel: cancel);
   }
 
   Future<void> _openCourse(EvaluationCourse course) async {
     final round = _selectedRound;
     if (round == null || _runningBatch || _refreshing) return;
-    final status = _batchProgress?.items[course.key]?.status;
-    if (status == EvaluationBatchItemStatus.uncertain) {
+    if (_isEffectivelyUncertain(course)) {
       showCampusToast(context, '该课程结果未确认，请先刷新核对');
       return;
     }
+    if (_locallySubmitted.contains(course.key)) return;
+    final effectiveCourse = course.copyWith(tempSaved: _isEffectivelyTempSaved(course));
     final result = await Navigator.of(context).push<EvaluationDetailResult>(
       CampusPageRoute<EvaluationDetailResult>(
         name: 'EvaluationDetailPage',
         builder: (_) => EvaluationDetailPage(
           gateway: widget.gateway,
           round: round,
-          course: course,
+          course: effectiveCourse,
           isAccountCurrent: widget.isAccountCurrent,
           onSessionExpired: widget.onSessionExpired,
+          now: widget.now,
         ),
       ),
     );
     if (!mounted || !_active) return;
     if (result == EvaluationDetailResult.submitted) {
+      setState(() {
+        _locallySubmitted.add(course.key);
+        _locallyTempSaved.remove(course.key);
+        _locallyUncertain.remove(course.key);
+      });
       showCampusToast(context, '已提交');
       await _refresh();
-    } else if (result == EvaluationDetailResult.tempSaved || result == EvaluationDetailResult.needsRefresh) {
+    } else if (result == EvaluationDetailResult.tempSaved) {
+      setState(() => _locallyTempSaved.add(course.key));
+      await _refresh();
+    } else if (result == EvaluationDetailResult.needsRefresh) {
+      setState(() => _locallyUncertain.add(course.key));
       await _refresh();
     }
   }
 
   Future<void> _openBatchSheet() async {
     final round = _selectedRound;
-    final pending = _pendingCourses;
-    if (round == null || !round.open || pending.isEmpty || _runningBatch) return;
+    final eligible = _eligiblePendingCourses;
+    if (round == null || !round.open || eligible.isEmpty || _runningBatch || _refreshing || _loadingCourses || _rateLimited) {
+      return;
+    }
+    final epoch = _loadEpoch;
+    final roundCode = round.roundCode;
     final config = await showCampusSheet<_BatchConfig>(
       context: context,
-      builder: (context) => _BatchConfigSheet(courses: pending),
+      builder: (context) => _BatchConfigSheet(courses: eligible),
     );
-    if (!_active || config == null) return;
+    if (!_active || config == null || epoch != _loadEpoch || _selectedRound?.roundCode != roundCode || _refreshing || _runningBatch) {
+      return;
+    }
     await _runBatch(round, config);
   }
 
@@ -319,18 +425,30 @@ class _EvaluationPageState extends State<EvaluationPage> {
     final round = _selectedRound;
     final outcome = _batchOutcome;
     final last = _lastBatchConfig;
-    if (round == null || outcome == null || last == null || _runningBatch) return;
-    final retryable = outcome.retryableCourses;
+    if (round == null || outcome == null || last == null || _runningBatch || _refreshing || _rateLimited) return;
+    final retryable = [
+      for (final c in outcome.retryableCourses)
+        if (!_locallySubmitted.contains(c.key) && !_isEffectivelyUncertain(c)) c,
+    ];
     if (retryable.isEmpty) return;
+    final epoch = _loadEpoch;
+    final roundCode = round.roundCode;
+    final retryKeys = {for (final c in retryable) c.key};
+    final overwriteKeys = last.overwriteDraftKeys.intersection(retryKeys);
+    final message = overwriteKeys.isEmpty
+        ? '按「${_presetSummaryLabel(last.preset, last.customRatio)}」评分，提交后不能修改。'
+        : '按「${_presetSummaryLabel(last.preset, last.customRatio)}」评分，将覆盖 ${overwriteKeys.length} 门已暂存，提交后不能修改。';
     final confirmed = await showCampusConfirm(
       context,
       title: '重试 ${retryable.length} 门评价？',
-      message: '按「${_presetSummaryLabel(last.preset, last.customRatio)}」评分，提交后不能修改。',
+      message: message,
       action: '确认提交',
       cancel: '取消',
       destructive: true,
     );
-    if (!_active || !confirmed) return;
+    if (!_active || !confirmed || epoch != _loadEpoch || _selectedRound?.roundCode != roundCode || _refreshing || _runningBatch) {
+      return;
+    }
     await _runBatch(
       round,
       _BatchConfig(
@@ -338,6 +456,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
         customRatio: last.customRatio,
         commentText: last.commentText,
         courses: retryable,
+        overwriteDraftKeys: overwriteKeys,
       ),
     );
   }
@@ -355,9 +474,15 @@ class _EvaluationPageState extends State<EvaluationPage> {
         preset: config.preset,
         customRatio: config.customRatio,
         commentText: config.commentText,
+        overwriteDraftKeys: config.overwriteDraftKeys,
         isActive: () => _active,
         onProgress: (progress) {
-          if (mounted) setState(() => _batchProgress = progress);
+          if (mounted) {
+            setState(() {
+              _batchProgress = progress;
+              _recordBatchItemStates(progress.items);
+            });
+          }
         },
       );
       if (!mounted || !_active) return;
@@ -367,6 +492,8 @@ class _EvaluationPageState extends State<EvaluationPage> {
       setState(() {
         _runningBatch = false;
         _batchOutcome = outcome;
+        if (outcome.rateLimited) _rateLimited = true;
+        _recordBatchItemStates({for (final item in outcome.items) item.course.key: item});
       });
       if (outcome.needsLogin) {
         await widget.onSessionExpired?.call();
@@ -456,46 +583,52 @@ class _EvaluationPageState extends State<EvaluationPage> {
           label: Text(_runner.stopping ? '正在停止' : '停止'),
         ),
       );
+    } else if (_rateLimited) {
+      button = null;
+    } else if (_hasAnyUncertain) {
+      button = SizedBox(
+        width: double.infinity,
+        child: FilledButton.icon(
+          style: campusProminent,
+          onPressed: _refreshing ? null : _refresh,
+          icon: const CampusIcon(CampusIcons.sync, size: 20),
+          label: const Text('刷新核对'),
+        ),
+      );
     } else if (_batchOutcome case final outcome?) {
-      if (outcome.uncertainCount > 0) {
-        button = SizedBox(
-          width: double.infinity,
-          child: FilledButton.icon(
-            style: campusProminent,
-            onPressed: _refreshing ? null : _refresh,
-            icon: const CampusIcon(CampusIcons.sync, size: 20),
-            label: const Text('刷新核对'),
-          ),
-        );
-      } else if (outcome.rateLimited) {
+      final retryable = [
+        for (final c in outcome.retryableCourses)
+          if (!_locallySubmitted.contains(c.key) && !_isEffectivelyUncertain(c)) c,
+      ];
+      if (outcome.rateLimited) {
         button = null;
-      } else if (outcome.retryableCourses.isNotEmpty) {
+      } else if (retryable.isNotEmpty) {
         button = SizedBox(
           width: double.infinity,
           child: FilledButton.icon(
             style: campusProminent,
-            onPressed: _retryFailed,
+            onPressed: _refreshing ? null : _retryFailed,
             icon: const CampusIcon(CampusIcons.sync, size: 20),
-            label: Text('重试 ${outcome.retryableCourses.length} 门'),
+            label: Text('重试 ${retryable.length} 门'),
           ),
         );
-      } else if (round.open && _remainingActionablePendingCount() > 0) {
+      } else if (round.open && _eligiblePendingCourses.isNotEmpty) {
         button = SizedBox(
           width: double.infinity,
           child: FilledButton.icon(
             style: campusProminent,
-            onPressed: _openBatchSheet,
+            onPressed: _refreshing ? null : _openBatchSheet,
             icon: const CampusIcon(CampusIcons.selectMultiple, size: 20),
             label: const Text('一键评教'),
           ),
         );
       }
-    } else if (round.open && _pendingCourses.isNotEmpty) {
+    } else if (round.open && _eligiblePendingCourses.isNotEmpty) {
       button = SizedBox(
         width: double.infinity,
         child: FilledButton.icon(
           style: campusProminent,
-          onPressed: _openBatchSheet,
+          onPressed: _refreshing ? null : _openBatchSheet,
           icon: const CampusIcon(CampusIcons.selectMultiple, size: 20),
           label: const Text('一键评教'),
         ),
@@ -512,12 +645,6 @@ class _EvaluationPageState extends State<EvaluationPage> {
         ),
       ),
     );
-  }
-
-  int _remainingActionablePendingCount() {
-    final items = _batchProgress?.items;
-    if (items == null) return _pendingCourses.length;
-    return _pendingCourses.where((c) => items[c.key]?.status != EvaluationBatchItemStatus.confirmed).length;
   }
 
   Widget _roundHeading(String title, TextStyle style) {
@@ -720,15 +847,15 @@ class _EvaluationPageState extends State<EvaluationPage> {
     String? statusText;
     Color statusColor = palette.onSurfaceVariant;
     Widget? leadingStatusIcon;
-    var showChevron = !_runningBatch;
 
     if (batchItem != null) {
-      showChevron = !_runningBatch && batchItem.status != EvaluationBatchItemStatus.confirmed && batchItem.status != EvaluationBatchItemStatus.uncertain;
       switch (batchItem.status) {
         case EvaluationBatchItemStatus.waiting:
           statusText = '等待';
         case EvaluationBatchItemStatus.running:
           leadingStatusIcon = const CampusProgressRing(size: 20, child: SizedBox.shrink());
+          statusText = '提交中';
+          statusColor = palette.primary;
         case EvaluationBatchItemStatus.confirmed:
           leadingStatusIcon = CampusIcon(CampusIcons.success, size: 20, color: palette.primary);
           statusText = '已提交';
@@ -747,47 +874,36 @@ class _EvaluationPageState extends State<EvaluationPage> {
         case EvaluationBatchItemStatus.notRun:
           statusText = '未处理';
       }
+    } else if (_locallyUncertain.contains(course.key)) {
+      statusText = '未确认';
+      statusColor = palette.attentionText;
+      subtitle = '请刷新核对';
+    } else if (_locallySubmitted.contains(course.key)) {
+      leadingStatusIcon = CampusIcon(CampusIcons.success, size: 20, color: palette.primary);
+      statusText = '已提交';
+      statusColor = palette.primary;
     } else if (course.evaluated) {
       if (course.scoreText.isNotEmpty) statusText = course.scoreText;
-    } else if (course.tempSaved) {
+    } else if (!course.statusKnown) {
+      statusText = '状态异常';
+      statusColor = palette.attentionText;
+      subtitle = '请刷新核对';
+    } else if (_isEffectivelyTempSaved(course)) {
       statusText = '已暂存';
     }
 
-    final clickable = !_runningBatch && !_refreshing;
+    final lockedRow = _isEffectivelyUncertain(course) ||
+        _locallySubmitted.contains(course.key) ||
+        batchItem?.status == EvaluationBatchItemStatus.confirmed;
+    final clickable = !_runningBatch && !_refreshing && !lockedRow;
+    final showChevron = clickable;
+    final statusStyle = TextStyle(fontSize: CampusFontSize.secondary, color: statusColor);
+
     final semanticsParts = [
       course.courseName,
       if (subtitle.isNotEmpty) subtitle.replaceAll(' · ', '，'),
       if (statusText != null && statusText.isNotEmpty) statusText,
     ];
-
-    Widget? trailing;
-    if (leadingStatusIcon != null || statusText != null || showChevron) {
-      trailing = LayoutBuilder(builder: (context, box) {
-        return ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: math.max(96, MediaQuery.sizeOf(context).width * .38)),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ?leadingStatusIcon,
-              if (leadingStatusIcon != null && statusText != null) const SizedBox(width: CampusGap.tight),
-              if (statusText != null)
-                Flexible(
-                  child: Text(
-                    statusText,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: CampusFontSize.secondary, color: statusColor),
-                  ),
-                ),
-              if (showChevron) ...[
-                const SizedBox(width: CampusGap.tight),
-                CampusIcon(CampusIcons.next, size: 20, color: palette.onSurfaceVariant),
-              ],
-            ],
-          ),
-        );
-      });
-    }
 
     return Semantics(
       button: clickable,
@@ -800,38 +916,91 @@ class _EvaluationPageState extends State<EvaluationPage> {
           constraints: const BoxConstraints(minHeight: 64),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.medium, CampusGap.medium, CampusGap.medium),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      BalancedText(course.courseName, style: bodyStyle),
-                      if (subtitle.isNotEmpty) ...[
-                        const SizedBox(height: CampusGap.hairline),
-                        DotSeparatedText(subtitle, style: secondary),
-                      ],
+            child: LayoutBuilder(builder: (innerContext, constraints) {
+              final statusWidth = statusText == null
+                  ? 0.0
+                  : campusTextWidth(innerContext, statusText, style: statusStyle);
+              final trailingNeeded = (leadingStatusIcon != null ? 20.0 + CampusGap.tight : 0.0) +
+                  statusWidth +
+                  (showChevron ? 20.0 + CampusGap.tight : 0.0);
+              final statusBelow = statusText != null && trailingNeeded > constraints.maxWidth * 0.36;
+
+              Widget? trailing;
+              if (!statusBelow && (leadingStatusIcon != null || statusText != null || showChevron)) {
+                trailing = Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ?leadingStatusIcon,
+                    if (leadingStatusIcon != null && statusText != null) const SizedBox(width: CampusGap.tight),
+                    if (statusText != null) Text(statusText, maxLines: 1, style: statusStyle),
+                    if (showChevron) ...[
+                      const SizedBox(width: CampusGap.tight),
+                      CampusIcon(CampusIcons.next, size: 20, color: palette.onSurfaceVariant),
                     ],
+                  ],
+                );
+              } else if (statusBelow && (leadingStatusIcon != null || showChevron)) {
+                trailing = Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ?leadingStatusIcon,
+                    if (showChevron) ...[
+                      if (leadingStatusIcon != null) const SizedBox(width: CampusGap.tight),
+                      CampusIcon(CampusIcons.next, size: 20, color: palette.onSurfaceVariant),
+                    ],
+                  ],
+                );
+              }
+
+              return Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        BalancedText(course.courseName, style: bodyStyle),
+                        if (subtitle.isNotEmpty) ...[
+                          const SizedBox(height: CampusGap.hairline),
+                          DotSeparatedText(subtitle, style: secondary),
+                        ],
+                        if (statusBelow) ...[
+                          const SizedBox(height: CampusGap.hairline),
+                          Text(statusText, style: statusStyle),
+                        ],
+                      ],
+                    ),
                   ),
-                ),
-                if (trailing != null) ...[
-                  const SizedBox(width: CampusGap.medium),
-                  trailing,
+                  if (trailing != null) ...[
+                    const SizedBox(width: CampusGap.medium),
+                    trailing,
+                  ],
                 ],
-              ],
-            ),
+              );
+            }),
           ),
         ),
       ),
     );
   }
 
+  Widget _buildRateLimitedNotice(String message) => Center(
+    child: Padding(
+      padding: const EdgeInsets.all(CampusGap.section),
+      child: Text(
+        message,
+        textAlign: TextAlign.center,
+        style: TextStyle(fontSize: CampusFontSize.body, color: CampusPalette.of(context).danger),
+      ),
+    ),
+  );
+
   Widget _buildBody(bool hasBottomBar) {
     if (_loadingRounds && _rounds == null) {
       return const CampusLoading(label: '正在读取评教', network: true);
     }
     if (_roundError != null && _rounds == null) {
+      if (_rateLimited) return _buildRateLimitedNotice(_roundError!);
       return CampusLoadError(message: _roundError!, onRetry: _loadInitial);
     }
     final rounds = _rounds ?? const <EvaluationRound>[];
@@ -850,15 +1019,17 @@ class _EvaluationPageState extends State<EvaluationPage> {
     } else if (_courseError != null && _courses == null) {
       content = SliverFillRemaining(
         hasScrollBody: false,
-        child: CampusLoadError(
-          message: _courseError!,
-          onRetry: () {
-            final epoch = ++_loadEpoch;
-            _loadCancel?.cancel();
-            final cancel = _loadCancel = EduCancelToken();
-            unawaited(_loadCourses(round, epoch: epoch, cancel: cancel, keepExisting: false));
-          },
-        ),
+        child: _rateLimited
+            ? _buildRateLimitedNotice(_courseError!)
+            : CampusLoadError(
+                message: _courseError!,
+                onRetry: () {
+                  final epoch = ++_loadEpoch;
+                  _loadCancel?.cancel();
+                  final cancel = _loadCancel = EduCancelToken();
+                  unawaited(_loadCourses(round, epoch: epoch, cancel: cancel));
+                },
+              ),
       );
     } else {
       final courses = _courses ?? const <EvaluationCourse>[];
@@ -936,7 +1107,7 @@ class _EvaluationPageState extends State<EvaluationPage> {
               child: CampusRefreshButton(
                 label: '刷新',
                 busy: _refreshing,
-                onPressed: _runningBatch || _loadingRounds ? null : _refresh,
+                onPressed: _runningBatch || _loadingRounds || _rateLimited ? null : _refresh,
               ),
             ),
           ],
@@ -1001,10 +1172,14 @@ class _BatchConfigSheetState extends State<_BatchConfigSheet> {
     final preset = _preset;
     final picked = [for (final c in widget.courses) if (_selected.contains(c.key)) c];
     if (preset == null || picked.isEmpty) return;
+    final overwriteKeys = {for (final c in picked) if (c.tempSaved) c.key};
+    final message = overwriteKeys.isEmpty
+        ? '按「${_presetSummaryLabel(preset, _customRatio)}」评分，提交后不能修改。'
+        : '按「${_presetSummaryLabel(preset, _customRatio)}」评分，将覆盖 ${overwriteKeys.length} 门已暂存，提交后不能修改。';
     final confirmed = await showCampusConfirm(
       context,
       title: '提交 ${picked.length} 门评价？',
-      message: '按「${_presetSummaryLabel(preset, _customRatio)}」评分，提交后不能修改。',
+      message: message,
       action: '确认提交',
       cancel: '取消',
       destructive: true,
@@ -1017,6 +1192,7 @@ class _BatchConfigSheetState extends State<_BatchConfigSheet> {
         customRatio: _customRatio,
         commentText: _comment.text.trim(),
         courses: picked,
+        overwriteDraftKeys: overwriteKeys,
       ),
     );
   }
@@ -1035,6 +1211,7 @@ class _BatchConfigSheetState extends State<_BatchConfigSheet> {
         : '提交 $count 门评价';
 
     return CampusSheetPanel(
+      initialMaxFraction: 0.78,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,

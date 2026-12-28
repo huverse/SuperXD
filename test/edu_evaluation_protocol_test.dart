@@ -234,7 +234,7 @@ void main() {
       expect(() => parseEvaluationRounds('<html>error</html>', tableId: '50058'), throwsFormatException);
     });
 
-    test('parseEvaluationCourses 识别同课多教师、已暂存与已评并保留模式与分数', () {
+    test('parseEvaluationCourses 识别同课多教师、逆序操作链接、未知状态标记、JS Unicode 转义与分页校验', () {
       String jxpjLink(Map<String, Object?> payload, String mode, String label) {
         final escaped = jsonEncode(payload).replaceAll(r'\', r'\\').replaceAll('"', r'\"');
         return '''<a href="javascript:void(0)" onclick='parent.jxpj("$escaped","$mode")'>$label</a>''';
@@ -274,20 +274,43 @@ void main() {
         'ypflag': '1',
         'yptwflag': '0',
       };
+      final rowUnknown = {
+        ...row1,
+        'kcdm': 'C103',
+        'yhdm': 'C103',
+        'kcmc': '合成未知状态课',
+        'ypflag': '9',
+        'yptwflag': '2',
+      };
+      // R1-03：故意把「删除暂存」(mode=1) 放在「评价」(mode=0) 之前，验证按语义选 mode=0。
+      // R1-08：JS Unicode 转义 \u5408\u6210 必须解码为「合成」而非丢失反斜杠变成 u5408u6210。
+      const unicodeLink = '''<a href="javascript:void(0)" onclick='parent.jxpj("{\\"kcdm\\":\\"C104\\",\\"yhdm\\":\\"C104\\",\\"kcmc\\":\\"\\u5408\\u6210\\x41\\",\\"jsid\\":\\"T04\\",\\"gh\\":\\"T04\\",\\"xm\\":\\"\\u6559\\u5e08\\",\\"skbjdm\\":\\"CLS04\\",\\"xf\\":\\"2\\",\\"pjlb_m\\":\\"01\\",\\"pjlbmc\\":\\"讲解\\",\\"sfzjjs\\":\\"1\\",\\"pjzt_m\\":\\"20\\",\\"zbmb_m\\":\\"001\\",\\"ypflag\\":\\"0\\",\\"yptwflag\\":\\"0\\"}","0")'>评价</a>''';
       final html = '''
       <table>
-        <tr><td>1</td><td>${jxpjLink(row1, '0', '评价')} ${jxpjLink(row1, '1', '删除暂存')}</td></tr>
+        <tr><td>1</td><td>${jxpjLink(row1, '1', '删除暂存')} ${jxpjLink(row1, '0', '评价')}</td></tr>
         <tr><td>2</td><td>${jxpjLink(row2, '0', '评价')}</td></tr>
         <tr><td>3</td><td name="pjdf">98</td><td>${jxpjLink(row3, '2', '查看')}</td></tr>
+        <tr><td>4</td><td>${jxpjLink(rowUnknown, '0', '评价')}</td></tr>
+        <tr><td>5</td><td>$unicodeLink</td></tr>
       </table>
       ''';
       final courses = parseEvaluationCourses(html, _round());
-      expect(courses, hasLength(3));
+      expect(courses, hasLength(5));
       expect(courses[0].key, isNot(courses[1].key));
-      expect((courses[0].tempSaved, courses[0].evaluated), (true, false));
-      expect((courses[1].tempSaved, courses[1].evaluated), (false, false));
+      expect((courses[0].tempSaved, courses[0].evaluated, courses[0].mode, courses[0].canEvaluate), (true, false, '0', true));
+      expect((courses[1].tempSaved, courses[1].evaluated, courses[1].canEvaluate), (false, false, true));
       expect((courses[2].evaluated, courses[2].scoreText, courses[2].mode), (true, '98', '2'));
+      expect((courses[3].statusKnown, courses[3].canEvaluate), (false, false));
+      expect((courses[4].courseName, courses[4].teacherName), ('合成A', '教师'));
+
       expect(parseEvaluationCourses('<table><tr><td>没有检索到记录</td></tr></table>', _round()), isEmpty);
+      // R1-08：仅表头无明确空语义不得当空列表；未加载分页必须抛 FormatException。
+      expect(() => parseEvaluationCourses('<table><tr><th>课程</th></tr></table>', _round()), throwsFormatException);
+      expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink(row2, '0', '评价')}</td></tr></table><span>共 12 条</span>', _round()), throwsFormatException);
+      expect(() => parseEvaluationCourses('<table><tr><td>${jxpjLink(row2, '0', '评价')}</td></tr></table><span>第 1 / 2 页</span>', _round()), throwsFormatException);
+      // R1-08：缺失 SetRootPath 配置或未知 tableId 均抛 FormatException。
+      expect(() => resolveEvaluationTableId(_entryHtml, ''), throwsFormatException);
+      expect(() => resolveEvaluationTableId('<script>getPjlcInfo.action; tableId=99999</script>', "G_SCHOOL_CODE='13322';G_Appraise_Method='false';"), throwsFormatException);
     });
 
     test('parseEvaluationForm 解析三种指标、问卷题型、暂存回显、只读与不支持必填项', () {
@@ -341,21 +364,190 @@ void main() {
       expect(encoded, contains('wspjZbpjWjdcForm.tmpsave=1'));
     });
 
-    test('parseEvaluationSaveResponse 严格区分 confirmed / rejected / uncertain', () {
-      expect(parseEvaluationSaveResponse('{"status":"200","message":"操作成功!"}', tempSave: false).status, EvaluationWriteStatus.confirmed);
-      expect(parseEvaluationSaveResponse('{"status":"500","message":"已评过"}', tempSave: false).status, EvaluationWriteStatus.rejected);
-      expect(parseEvaluationSaveResponse('<html>截断响应', tempSave: false).status, EvaluationWriteStatus.uncertain);
-      expect(parseEvaluationSaveResponse('', tempSave: true).status, EvaluationWriteStatus.uncertain);
+    test('parseEvaluationForm 校验评价对象绑定、模板、残缺题目与冲突 tmpsave 隐藏字段（R1-03/09）', () {
+      final base = _sampleFormHtml();
+      final wrongRound = parseEvaluationForm(base.replaceFirst('value="2026001"', 'value="9999999"'), _round(), _course(), formReferer: '/pj');
+      expect((wrongRound.formIntegrityValid, wrongRound.canSubmit), (false, false));
+
+      final wrongTemplate = parseEvaluationForm(base.replaceFirst('id="zbmb" name="zbmb" value="001"', 'id="zbmb" name="zbmb" value="999"'), _round(), _course(), formReferer: '/pj');
+      expect((wrongTemplate.formIntegrityValid, wrongTemplate.canSubmit), (false, false));
+
+      final wrongTeacher = parseEvaluationForm(
+        base.replaceFirst('<input type="hidden" name="xn" value="2026">', '<input type="hidden" name="xn" value="2026"><input type="hidden" name="jsid" value="T_OTHER">'),
+        _round(),
+        _course(),
+        formReferer: '/pj',
+      );
+      expect((wrongTeacher.formIntegrityValid, wrongTeacher.canSubmit), (false, false));
+
+      final wrongClass = parseEvaluationForm(
+        base.replaceFirst('<input type="hidden" name="xn" value="2026">', '<input type="hidden" name="xn" value="2026"><input type="hidden" name="skbjdm" value="CLS_OTHER">'),
+        _round(),
+        _course(),
+        formReferer: '/pj',
+      );
+      expect((wrongClass.formIntegrityValid, wrongClass.canSubmit), (false, false));
+
+      final missingIndicator = parseEvaluationForm(base.replaceFirst('id="pjxx2"', 'id="removed_pjxx2"'), _round(), _course(), formReferer: '/pj');
+      expect((missingIndicator.formIntegrityValid, missingIndicator.canSubmit), (false, false));
+
+      final missingQuestion = parseEvaluationForm(base.replaceFirst('id="td1"', 'id="removed_td1"'), _round(), _course(), formReferer: '/pj');
+      expect((missingQuestion.formIntegrityValid, missingQuestion.canSubmit), (false, false));
+
+      // R1-09：上游表单若带冲突 tmpsave=1 隐藏字段，标冲突禁提交，且序列化按当前动作唯一输出。
+      final conflictHtml = base.replaceFirst(
+        '<input type="hidden" name="xn" value="2026">',
+        '<input type="hidden" name="xn" value="2026"><input type="hidden" name="wspjZbpjWjdcForm.tmpsave" value="1">',
+      );
+      final conflictForm = parseEvaluationForm(conflictHtml, _round(), _course(), formReferer: '/pj');
+      expect((conflictForm.hasConflictingTempSaveField, conflictForm.canSubmit), (true, false));
+      const draft = EvaluationDraft(indicatorScores: {0: 5, 2: 4.5}, indicatorOptions: {1: '5@0002@01'}, questionSelections: {0: {'001'}});
+      expect(validateEvaluationDraft(conflictForm, draft, tempSave: false).valid, isFalse);
+      expect(buildEvaluationSubmitFields(conflictForm, draft, tempSave: false).where((e) => e.key.contains('tmpsave')), isEmpty);
+      expect(buildEvaluationSubmitFields(conflictForm, draft, tempSave: true).where((e) => e.key == 'wspjZbpjWjdcForm.tmpsave'), hasLength(1));
     });
 
-    test('预设规则：禁止全优时阻断满分，不静默降分；非分值必填问卷与无评语必填文字题均跳过', () {
+    test('buildEvaluationSubmitFields 独立固定字节向量核对控件原顺序、交错隐藏字段与特殊字符（R1-09）', () {
+      const interleavedHtml = '''
+      <form id="ActionForm">
+        <input type="hidden" name="a" value="1">
+        <input type="hidden" id="zbSize" name="zbSize" value="1">
+        <input type="hidden" id="zbmb" name="zbmb" value="001">
+        <input type="hidden" id="wjSize" name="wjSize" value="1">
+        <input type="hidden" id="wjmb" name="wjmb" value="003">
+        <table><tbody>
+          <tr><td>1. 教学态度</td></tr>
+          <tr><td id="pjxx0"><input type="text" id="sel_scorecj0" name="sel_scorecj0" pjfs="01" zbdm="0001" djdm=" " mf="5" value=""></td></tr>
+        </tbody></table>
+        <input type="hidden" name="mid" value="x">
+        <input type="hidden" name="mid" value="y">
+        <table><tbody>
+          <tr id="tr0"><td>1. 评语</td></tr>
+          <tr><td id="td0" type="area"><textarea id="area0" name="area0" tmbh="0012" btflag="0" maxlength="200"></textarea></td></tr>
+        </tbody></table>
+        <input type="hidden" name="tail" value="z">
+        <input type="button" id="butSave" value="提交">
+      </form>
+      ''';
+      final form = parseEvaluationForm(interleavedHtml, _round(), _course(), formReferer: '/pj');
+      const draft = EvaluationDraft(
+        indicatorScores: {0: 4.5},
+        questionTexts: {0: '好\nA@#@B;C'},
+      );
+      final encodedSubmit = encodeOrderedForm(buildEvaluationSubmitFields(form, draft, tempSave: false));
+      final encodedText = Uri.encodeComponent('好\nA@#@B;C');
+      final expectedBase = [
+        'a=1',
+        'zbSize=1',
+        'zbmb=001',
+        'wjSize=1',
+        'wjmb=003',
+        'sel_scorecj0=4.5',
+        'mid=x',
+        'mid=y',
+        'area0=${Uri.encodeQueryComponent('好\nA@#@B;C')}',
+        'tail=z',
+        'wspjZbpjWjdcForm.commitZB=${Uri.encodeQueryComponent('4.5@0001@ ;')}',
+        'wspjZbpjWjdcForm.commitWJSelect=',
+        'wspjZbpjWjdcForm.commitWJText=${Uri.encodeQueryComponent('0012@#@$encodedText;')}',
+        'wspjZbpjWjdcForm.zbmb_m=001',
+        'wspjZbpjWjdcForm.wjmb_m=003',
+        'totalcj=4.5',
+      ].join('&');
+      expect(encodedSubmit, expectedBase);
+      final encodedTemp = encodeOrderedForm(buildEvaluationSubmitFields(form, draft, tempSave: true));
+      expect(encodedTemp, '$expectedBase&wspjZbpjWjdcForm.tmpsave=1');
+    });
+
+    test('parseEvaluationSaveResponse 严格白名单与可重试判定（R1-01 + P2-04）', () {
+      final ok = parseEvaluationSaveResponse('{"status":"200","message":"操作成功!"}', tempSave: false);
+      expect((ok.status, ok.canRetry), (EvaluationWriteStatus.confirmed, false));
+
+      final alreadyDone = parseEvaluationSaveResponse('{"status":"500","message":"该课程已评过"}', tempSave: false);
+      expect((alreadyDone.status, alreadyDone.canRetry), (EvaluationWriteStatus.rejected, false));
+
+      final closed = parseEvaluationSaveResponse('{"status":"403","message":"评价已截止"}', tempSave: false);
+      expect((closed.status, closed.canRetry), (EvaluationWriteStatus.rejected, false));
+
+      final retryableReject = parseEvaluationSaveResponse('{"status":"400","message":"内部敏感学号20260001校验失败"}', tempSave: false);
+      expect((retryableReject.status, retryableReject.canRetry), (EvaluationWriteStatus.rejected, true));
+      expect(retryableReject.message, isNot(contains('20260001')));
+
+      for (final ambiguous in [
+        '{}',
+        '{"message":"无状态码"}',
+        '{"status":"999","message":"未知状态"}',
+        '{"status":"500","message":""}',
+        '{"status":"500","message":"提交成功但回调失败"}',
+        '<html>截断响应',
+        '',
+      ]) {
+        final out = parseEvaluationSaveResponse(ambiguous, tempSave: false);
+        expect((out.status, out.canRetry), (EvaluationWriteStatus.uncertain, false), reason: ambiguous);
+      }
+    });
+
+    test('预设与校规：禁止静默降分、拦截 4.99 绕过、校端草稿保护与评语仅填必填题（R1-04/05 + L1-5 + P2-02）', () {
       final forbidTop = parseEvaluationForm(_sampleFormHtml(forbidAllTop: true), _round(), _course(), formReferer: '/pj');
       expect(forbidTop.forbidAllTop, isTrue);
       expect(evaluationPresetBlockedReason(forbidTop, EvaluationPreset.full), isNotNull);
+      expect(evaluationPresetBlockedReason(forbidTop, EvaluationPreset.custom, customRatio: 1.0), isNotNull);
       expect(buildEvaluationDraft(forbidTop, EvaluationPreset.full).ok, isFalse);
+      // R1-04：自定义 100% 遇禁止全优绝不静默降分，必须跳过。
+      expect(buildEvaluationDraft(forbidTop, EvaluationPreset.custom, customRatio: 1.0).ok, isFalse);
+      // R1-04：手填 4.99、5、5 必须被精度校验阻断，不得四舍五入成 5 绕过防全优。
+      const bypassDraft = EvaluationDraft(
+        indicatorScores: {0: 4.99, 2: 5.0},
+        indicatorOptions: {1: '5@0002@01'},
+        questionSelections: {0: {'001'}},
+      );
+      expect(validateEvaluationDraft(forbidTop, bypassDraft, tempSave: false).valid, isFalse);
+      // 非有限值阻断。
+      const nanDraft = EvaluationDraft(
+        indicatorScores: {0: double.nan, 2: double.infinity},
+        indicatorOptions: {1: '5@0002@01'},
+        questionSelections: {0: {'001'}},
+      );
+      expect(validateEvaluationDraft(forbidTop, nanDraft, tempSave: false).valid, isFalse);
+
+      // R1-04：禁止全同下，混合数值 5 与等级 5分也必须检出全同。
+      final forbidSame = parseEvaluationForm(_sampleFormHtml(forbidAllSame: true), _round(), _course(), formReferer: '/pj');
+      const mixedAllSame = EvaluationDraft(
+        indicatorScores: {0: 5.0, 2: 5.0},
+        indicatorOptions: {1: '5@0002@01'},
+        questionSelections: {0: {'001'}},
+      );
+      expect(validateEvaluationDraft(forbidSame, mixedAllSame, tempSave: false).valid, isFalse);
       final varied = buildEvaluationDraft(forbidTop, EvaluationPreset.excellentVaried);
       expect(varied.ok, isTrue);
       expect(varied.draft!.indicatorScores[2], 4.5);
+      expect(varied.draft!.totalScore(forbidTop), 14.5);
+
+      // R1-05：列表未标暂存但校端表单已有暂存回显时，未经授权覆盖必须跳过。
+      final echoForm = parseEvaluationForm(_sampleFormHtml(tempSavedEcho: true), _round(), _course(tempSaved: false), formReferer: '/pj');
+      expect(buildEvaluationDraft(echoForm, EvaluationPreset.full, allowOverwriteDraft: false).ok, isFalse);
+      expect(buildEvaluationDraft(echoForm, EvaluationPreset.full, allowOverwriteDraft: true).ok, isTrue);
+
+      // R1-05 & L1-5：同时含必填和选填文字题时，评语仅填必填题、不写选填题、超长拒收不截断。
+      final mixedTextHtml = _sampleFormHtml(includeRequiredText: false).replaceFirst(
+        '</tbody></table>\n\n  <input type="button" id="butSave"',
+        '''
+        <tr id="tr2"><td>3. 必填收获(必填)</td></tr>
+        <tr><td id="td2" type="area"><textarea id="area2" name="area2" tmbh="0015" btflag="1" maxlength="10"></textarea></td></tr>
+        </tbody></table>\n\n  <input type="button" id="butSave"''',
+      ).replaceFirst('id="wjSize" name="wjSize" value="2"', 'id="wjSize" name="wjSize" value="3"');
+      final mixedForm = parseEvaluationForm(mixedTextHtml, _round(), _course(), formReferer: '/pj');
+      final builtWithComment = buildEvaluationDraft(mixedForm, EvaluationPreset.full, commentText: '收获很多');
+      expect(builtWithComment.ok, isTrue);
+      expect(builtWithComment.draft!.questionTexts[2], '收获很多');
+      expect(builtWithComment.draft!.questionTexts[1], isNull);
+      final overLong = buildEvaluationDraft(mixedForm, EvaluationPreset.full, commentText: '这是一段超过十个字限制的评语');
+      expect(overLong.ok, isFalse);
+
+      // P2-02：剩余 24 小时 30 分钟按分钟向上取整显示 2 天。
+      final roundWithTime = _round();
+      expect(roundWithTime.remainingDays(DateTime(2027, 1, 7, 19, 30)), 2);
+      expect(roundWithTime.remainingDays(DateTime(2027, 1, 8, 19, 30)), 1);
 
       final nonScored = parseEvaluationForm(_sampleFormHtml(includeNonScoredRadio: true), _round(), _course(), formReferer: '/pj');
       expect(buildEvaluationDraft(nonScored, EvaluationPreset.full).ok, isFalse);
@@ -372,29 +564,99 @@ void main() {
   });
 
   group('KingoClientEvaluation 网络边界与局部取消', () {
-    test('直接 406 与跳转 406 均识别 RATE_LIMITED，评语含登录词的 JSON 不误判失效', () async {
-      final client406 = KingoClient(
-        school: _school,
-        client: MockClient((_) async => http.Response('too frequent', 406)),
-      );
-      addTearDown(client406.dispose);
+    test('直接 406 与跳转 406、超 4MiB 响应、合法回显含登录词与取消回收限流槽（R1-01/10/13 + P2-03）', () async {
       final form = parseEvaluationForm(_sampleFormHtml(), _round(), _course(), formReferer: '/pj');
       final draft = buildEvaluationDraft(form, EvaluationPreset.full).draft!;
-      final res406 = await client406.submitEvaluation(form, draft, tempSave: false);
-      expect(res406.status, EvaluationWriteStatus.rejected);
-      expect(res406.gatewayCode, GatewayCode.rateLimited);
 
-      final clientJson = KingoClient(
+      // 直接 406 与跳转 406 在读、暂存、提交路径均识别 RATE_LIMITED。
+      for (final resp in [
+        http.Response('too frequent', 406),
+        http.Response('', 302, headers: {'location': '/jwweb/frame/errors/406.jsp'}),
+      ]) {
+        final c = KingoClient(school: _school, client: MockClient((_) async => resp));
+        addTearDown(c.dispose);
+        await expectLater(
+          () => c.fetchEvaluationCourses(_round()),
+          throwsA(isA<KingoCallException>().having((e) => e.failure.code, 'code', GatewayCode.rateLimited)),
+        );
+        final tmp = await c.submitEvaluation(form, draft, tempSave: true);
+        expect((tmp.status, tmp.gatewayCode), (EvaluationWriteStatus.rejected, GatewayCode.rateLimited));
+        final sub = await c.submitEvaluation(form, draft, tempSave: false);
+        expect((sub.status, sub.gatewayCode), (EvaluationWriteStatus.rejected, GatewayCode.rateLimited));
+      }
+
+      // R1-01：已派发后响应超过 4 MiB（CampusHttpTooLarge -> FormatException）必须归类 uncertain 禁止重试。
+      final hugeBytes = List<int>.filled(KingoClient.pageLimit + 1024, 0x20);
+      final hugeClient = KingoClient(
+        school: _school,
+        client: MockClient((_) async => http.Response.bytes(hugeBytes, 200)),
+      );
+      addTearDown(hugeClient.dispose);
+      final hugeRes = await hugeClient.submitEvaluation(form, draft, tempSave: false);
+      expect((hugeRes.status, hugeRes.canRetry), (EvaluationWriteStatus.uncertain, false));
+
+      // R1-10：合法评价表单的暂存评语含「请重新登录」不得误判会话失效；真正登录失效页仍抛 SESSION_EXPIRED。
+      final echoLoginWordHtml = _sampleFormHtml(tempSavedEcho: true).replaceFirst('示例意见', '如果系统提示请重新登录请刷新');
+      final echoClient = KingoClient(
         school: _school,
         client: MockClient((_) async => http.Response.bytes(
-          utf8.encode('{"status":"200","message":"操作成功!（含请重新登录字样）"}'),
+          utf8.encode(echoLoginWordHtml),
           200,
-          headers: {'content-type': 'application/json; charset=utf-8'},
+          headers: {'content-type': 'text/html; charset=utf-8'},
         )),
       );
-      addTearDown(clientJson.dispose);
-      final okRes = await clientJson.submitEvaluation(form, draft, tempSave: false);
-      expect(okRes.status, EvaluationWriteStatus.confirmed);
+      addTearDown(echoClient.dispose);
+      final parsedForm = await echoClient.fetchEvaluationForm(_round(), _course());
+      expect(parsedForm.questions[1].initialText, contains('请重新登录'));
+
+      final expiredClient = KingoClient(
+        school: _school,
+        client: MockClient((_) async => http.Response.bytes(
+          utf8.encode("<html><script>alert('请重新登录');location.href='/cas/login';</script></html>"),
+          200,
+          headers: {'content-type': 'text/html; charset=utf-8'},
+        )),
+      );
+      addTearDown(expiredClient.dispose);
+      await expectLater(
+        () => expiredClient.fetchEvaluationForm(_round(), _course()),
+        throwsA(isA<KingoCallException>().having((e) => e.failure.code, 'code', GatewayCode.sessionExpired)),
+      );
+
+      // P2-03：排队中被取消的请求必须回收预约槽，不让第三次请求多等一个窗口。
+      var now = Duration.zero;
+      final waits = <Duration>[];
+      final waitGate = Completer<void>();
+      final pacingClient = KingoClient(
+        school: const SchoolProfile(
+          id: 'synthetic.pacing',
+          name: '合成学院',
+          adapterId: 'builtin.kingo',
+          origin: 'https://jw.synthetic.example',
+          options: {'dataQuota': 1, 'dataWindowMs': 5000, 'supportsEvaluation': true},
+        ),
+        elapsed: () => now,
+        waitForPacing: (d) async {
+          waits.add(d);
+          if (waits.length == 1) return waitGate.future;
+          now += d;
+        },
+        client: MockClient((_) async => http.Response.bytes(
+          utf8.encode('<table><tr><td>没有检索到记录</td></tr></table>'),
+          200,
+          headers: {'content-type': 'text/html; charset=utf-8'},
+        )),
+      );
+      addTearDown(pacingClient.dispose);
+      await pacingClient.fetchEvaluationCourses(_round());
+      final cancelSecond = EduCancelToken();
+      final second = pacingClient.fetchEvaluationCourses(_round(), cancel: cancelSecond);
+      await Future<void>.delayed(Duration.zero);
+      cancelSecond.cancel();
+      await expectLater(second, throwsA(isA<http.RequestAbortedException>()));
+      // 第三次只应等待剩余 1 个窗口（5s），而非被取消请求占走的 10s。
+      await pacingClient.fetchEvaluationCourses(_round());
+      expect(waits, [const Duration(seconds: 5), const Duration(seconds: 5)]);
     });
 
     test('局部取消在排队前不发包且不伤及并行请求；发送后取消标 uncertain 且迟到 Cookie 不污染 jar', () async {

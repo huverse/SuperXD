@@ -304,13 +304,22 @@ class Walk:
         for route in ("/message", "/mine", "/today", "/service"):
             self.tab(route)
 
+    # 仅按学校能力条件显隐的学业入口允许缺席；其余必选入口（课表、成绩等）必须唯一可见，缺席或重复均抛出 StopWalk。
+    # 注：有评教能力时进入 /evaluation 会只读联网加载轮次与课程，走查随即返回、不触发任何写入操作。
+    OPTIONAL_ACADEMIC_ROUTES = frozenset({"/evaluation"})
+
     def academic(self):
         self.tab("/service")
         self.enter("/academic", "学业")
         for path, title in self.entries["academic"].items():
-            if not any(node.text == title and node.clickable for node in self.screen):
-                self.save(step=path, status="not_visible")
-                continue
+            if path in self.OPTIONAL_ACADEMIC_ROUTES:
+                matches = [
+                    node for node in self.screen
+                    if node.clickable and (node.text == title or node.text.split("\n")[0] == title)
+                ]
+                if not matches:
+                    self.save(step=path, status="not_visible")
+                    continue
             self.enter(path, title)
             if path == "/schedule":
                 self.enter("manage", "管理课程")

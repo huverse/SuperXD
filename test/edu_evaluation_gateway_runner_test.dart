@@ -1,10 +1,16 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:superxd/application/auto_sync.dart';
 import 'package:superxd/application/campus_evaluation.dart';
+import 'package:superxd/domain/account.dart';
+import 'package:superxd/domain/auto_sync.dart';
 import 'package:superxd/domain/campus_gateway.dart' show CaptchaView;
 import 'package:superxd/domain/edu_adapter.dart';
 import 'package:superxd/domain/evaluation.dart';
@@ -12,6 +18,8 @@ import 'package:superxd/domain/gateway_code.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/school_profile.dart';
 import 'package:superxd/edu/edu_adapters.dart';
+import 'package:superxd/edu/kingo_adapter.dart';
+import 'package:superxd/edu/kingo_client.dart';
 import 'package:superxd/gateway/account_gateway.dart';
 import 'package:superxd/gateway/edu_campus_gateway.dart';
 import 'package:superxd/local/account_store.dart';
@@ -23,6 +31,7 @@ const _school = SchoolProfile(
   name: '合成学院',
   adapterId: 'builtin.kingo',
   origin: 'https://eval.synthetic.example',
+  options: {'dataQuota': 6, 'dataWindowMs': 10000, 'supportsEvaluation': true},
 );
 
 const _term = TermRef(xn: '2026', xq: '0', label: '2026-2027学年第一学期');
@@ -359,7 +368,7 @@ void main() {
       adapter.onSubmit = (form, _, _) {
         return switch (form.course.courseCode) {
           'C1' => const EvaluationWriteOutcome(status: EvaluationWriteStatus.confirmed, message: 'ok'),
-          'C2' => const EvaluationWriteOutcome(status: EvaluationWriteStatus.rejected, message: '校验失败'),
+          'C2' => const EvaluationWriteOutcome(status: EvaluationWriteStatus.rejected, message: '校验失败', retryable: true),
           'C3' => const EvaluationWriteOutcome(status: EvaluationWriteStatus.uncertain, message: '超时未确认'),
           _ => const EvaluationWriteOutcome(status: EvaluationWriteStatus.confirmed, message: 'ok'),
         };
@@ -405,5 +414,425 @@ void main() {
       expect(rateOutcome.notRunCount, 2);
       expect(rateOutcome.retryableCourses, isEmpty);
     });
+
+    test('R1-01/05/11/12：真实 Kingo 栈贯通未知回执禁重试、读写串行互斥、校端草稿保护与 AutoSync 让路', () async {
+      String formHtml({bool tempEcho = false}) => '''
+        <form id="ActionForm">
+          <input type="hidden" name="xn" value="2026">
+          <input type="hidden" name="xq" value="0">
+          <input type="hidden" name="pjlc" value="2026001">
+          <input type="hidden" id="zbSize" name="zbSize" value="1">
+          <input type="hidden" id="zbmb" name="zbmb" value="001">
+          <input type="hidden" id="wjSize" name="wjSize" value="0">
+          <input type="hidden" id="wjmb" name="wjmb" value="">
+          <table><tbody>
+            <tr><td>1. 教学态度</td></tr>
+            <tr><td id="pjxx0"><input type="text" id="sel_scorecj0" name="sel_scorecj0" pjfs="01" zbdm="0001" djdm=" " mf="5" value="${tempEcho ? '4.5' : ''}"></td></tr>
+          </tbody></table>
+          <input type="button" id="butSave" value="提交">
+        </form>
+      ''';
+
+      // R1-01 端到端真实 KingoClient -> KingoAdapter -> EduCampusGateway -> Runner。
+      var saveIndex = 0;
+      final responses = <Future<http.Response> Function()>[
+        () async => http.Response('{}', 200),
+        () async => http.Response('{"status":"999","message":"未知"}', 200),
+        () async => http.Response.bytes(List<int>.filled(KingoClient.pageLimit + 512, 0x20), 200),
+        () async => http.Response.bytes(utf8.encode('{"status":"500","message":"已评过"}'), 200, headers: {'content-type': 'application/json; charset=utf-8'}),
+        () async => http.Response.bytes(utf8.encode('{"status":"400","message":"参数异常"}'), 200, headers: {'content-type': 'application/json; charset=utf-8'}),
+      ];
+      final db = await AppDatabase.openMemory();
+      await db.writeSession(const SavedSession(loginId: 'A', displayName: '林同学', className: '', cookieJson: '{"cookies":{"JSESSIONID":"s1"},"pageSession":"","userCode":"u1"}', savedAt: '2026-12-28T00:00:00Z'));
+      final client = KingoClient(
+        school: _school,
+        client: MockClient((req) async {
+          if (req.url.path.contains('wspj_tjzbpj_wjdcb_pj.jsp')) {
+            final isEcho = req.url.queryParameters['kcdm'] == 'ECHO';
+            return http.Response.bytes(utf8.encode(formHtml(tempEcho: isEcho)), 200, headers: {'content-type': 'text/html; charset=utf-8'});
+          }
+          if (req.url.path.contains('save.action')) {
+            return responses[saveIndex++]();
+          }
+          return http.Response('{}', 200);
+        }),
+      );
+      final adapter = KingoAdapter(school: _school, client: client);
+      final gateway = EduCampusGateway(database: db, adapter: adapter);
+      addTearDown(() async {
+        adapter.dispose();
+        await db.close();
+      });
+
+      final runner = CampusEvaluationRunner(gateway);
+      final c1 = _course('E1');
+      final c2 = _course('E2');
+      final c3 = _course('E3');
+      final c4 = _course('E4');
+      final c5 = _course('E5');
+      final cEcho = _course('ECHO', tempSaved: false);
+      final out = await runner.run(
+        round: _round(),
+        courses: [c1, c2, c3, c4, c5, cEcho],
+        preset: EvaluationPreset.full,
+      );
+      // E1/E2/E3 -> uncertain；E4(已评过) -> rejected(non-retryable)；E5(400) -> rejected(retryable)；ECHO -> skipped(校端草稿保护)。
+      expect(out.uncertainCount, 3);
+      expect(out.rejectedCount, 2);
+      expect(out.skippedCount, 1);
+      expect(out.retryableCourses.map((c) => c.courseCode), ['E5']);
+
+      // 显式授权 overwriteDraftKeys 后允许覆盖 ECHO 校端草稿。
+      responses.add(() async => http.Response('{"status":"200","message":"ok"}', 200));
+      final overwriteOut = await runner.run(
+        round: _round(),
+        courses: [cEcho],
+        preset: EvaluationPreset.full,
+        overwriteDraftKeys: {cEcho.key},
+      );
+      expect(overwriteOut.confirmedCount, 1);
+
+      // R1-11 & R1-12：评教读写互斥 + 评教占用期间 AutoSync 主动让路（不推进 lastAttemptAt、不写失败记录）。
+      final db2 = await AppDatabase.openMemory();
+      final fake = _FakeEvalAdapter();
+      final gw2 = EduCampusGateway(database: db2, adapter: fake);
+      await db2.writeSession(const SavedSession(loginId: 'A', displayName: '林同学', className: '', cookieJson: '{"cookie":"v1"}', savedAt: '2026-12-28T00:00:00Z'));
+      await db2.saveTerms([_term], currentXn: '2026', currentXq: '0');
+      await db2.saveAutoSyncSetting(const AutoSyncSetting(enabled: true, interval: Duration(hours: 6), contents: {SyncContent.schedule}), now: '2026-12-28T00:00:00Z');
+      addTearDown(() async {
+        fake.dispose();
+        await db2.close();
+      });
+
+      final submitGate = Completer<EvaluationWriteOutcome>();
+      fake.submitGate = submitGate;
+      final form = _form(_course('S1'));
+      final draft = buildEvaluationDraft(form, EvaluationPreset.full).draft!;
+      final writeFuture = gw2.submitEvaluation(form, draft, tempSave: false);
+      await Future<void>.delayed(Duration.zero);
+      expect(gw2.evaluationBusy, isTrue);
+      // 评教写进行中，同账号评教读必须被互斥阻断（R1-11）。
+      expect((await gw2.fetchEvaluationForm(_round(), _course('S2'))).error?.code, GatewayCode.syncBusy);
+
+      // AutoSync 在评教占用期间到期触发：不发请求、不推进 lastAttemptAt、不写失败状态（R1-12）。
+      final autoSync = AutoSync(gateway: gw2, clock: () => DateTime.utc(2026, 12, 28, 12));
+      addTearDown(autoSync.dispose);
+      await autoSync.runIfDue(foreground: true);
+      final afterAuto = (await gw2.readAutoSync()).data!;
+      expect(afterAuto.status.lastAttemptAt, isNull);
+      expect(afterAuto.status.state, isNull);
+
+      submitGate.complete(const EvaluationWriteOutcome(status: EvaluationWriteStatus.confirmed, message: 'ok'));
+      expect((await writeFuture).data?.confirmed, isTrue);
+      expect(gw2.evaluationBusy, isFalse);
+    });
+
+    test('R1-02/12/13：无绑定表单拒发、排队与在途切号/退出保护、cancelSyncRequests 不误伤评教与重登继承限流窗', () async {
+      final dir = await Directory.systemTemp.createTemp('eval-account-r1-');
+      addTearDown(() => dir.delete(recursive: true));
+      final store = await AccountStore.open(directory: dir.path);
+      final creds = _MemoryCredentials();
+      var now = Duration.zero;
+      final pacingWaits = <Duration>[];
+      Completer<void>? pacingHold;
+      Completer<http.Response>? postHold;
+      var postHits = 0;
+      var dataHits = 0;
+      var expireOnSixthData = false;
+      var syncRequestAborted = false;
+
+      KingoClient makeClient() => KingoClient(
+        school: _school,
+        elapsed: () => now,
+        waitForPacing: (d) async {
+          pacingWaits.add(d);
+          if (pacingHold != null) {
+            final gate = pacingHold!;
+            pacingHold = null;
+            return gate.future;
+          }
+          now += d;
+        },
+        client: MockClient((req) async {
+          if (req.url.path.contains('save.action')) {
+            postHits++;
+            if (postHold != null) {
+              final gate = postHold!;
+              postHold = null;
+              return gate.future;
+            }
+            return http.Response('{"status":"200","message":"ok"}', 200);
+          }
+          if (req.url.path.contains('wspj_tjzbpj_wjdcb_pj.jsp')) {
+            dataHits++;
+            if (expireOnSixthData && dataHits == 6) {
+              expireOnSixthData = false;
+              return http.Response.bytes(
+                utf8.encode("<html><script>alert('请重新登录');location.href='/cas/login';</script></html>"),
+                200,
+                headers: {'content-type': 'text/html; charset=utf-8'},
+              );
+            }
+            return http.Response.bytes(
+              utf8.encode('''
+                <form id="ActionForm">
+                  <input type="hidden" name="xn" value="2026">
+                  <input type="hidden" name="xq" value="0">
+                  <input type="hidden" name="pjlc" value="2026001">
+                  <input type="hidden" id="zbSize" name="zbSize" value="1">
+                  <input type="hidden" id="zbmb" name="zbmb" value="001">
+                  <input type="hidden" id="wjSize" name="wjSize" value="0">
+                  <input type="hidden" id="wjmb" name="wjmb" value="">
+                  <table><tbody>
+                    <tr><td>1. 教学态度</td></tr>
+                    <tr><td id="pjxx0"><input type="text" id="sel_scorecj0" name="sel_scorecj0" pjfs="01" zbdm="0001" djdm=" " mf="5" value=""></td></tr>
+                  </tbody></table>
+                  <input type="button" id="butSave" value="提交">
+                </form>
+              '''),
+              200,
+              headers: {'content-type': 'text/html; charset=utf-8'},
+            );
+          }
+          if (req.url.path.contains('logon.action') || req.url.path.contains('Logon.do') || req.url.path.contains('login')) {
+            return http.Response('{"status":"200"}', 200);
+          }
+          if (req.url.path.contains('xnxq')) {
+            syncRequestAborted = true;
+          }
+          return http.Response('{}', 200);
+        }),
+      );
+
+      // 用真实 _FakeEvalAdapter 配合登录 + 真实 KingoAdapter 测试。
+      final account = AccountGateway(
+        store: store,
+        credentials: creds,
+        clientFactory: makeClient,
+      );
+      addTearDown(account.close);
+
+      // 直接写入本机会话并恢复登录态（绕过青果 DES 登录 HTML 样板，聚焦真实 KingoClient 评教请求）。
+      final identity = AccountIdentity(source: _school.origin, loginId: '20260001');
+      final accDb = await store.openAccount(identity);
+      await accDb.writeSession(const SavedSession(
+        loginId: '20260001',
+        displayName: '林同学',
+        className: '',
+        cookieJson: '{"cookies":{"JSESSIONID":"s1"},"pageSession":"","userCode":"u1"}',
+        savedAt: '2026-12-28T00:00:00Z',
+      ));
+      await store.activate(identity, displayName: '林同学', binding: const AccountAdapterBinding(schoolId: 'synthetic.eval', adapterId: 'builtin.kingo', adapterVersion: '1'));
+      await accDb.close();
+      expect((await account.restoreSession()).ok, isTrue);
+
+      // 1) R1-02：无代次/修订绑定的表单直接拒绝，零 POST。
+      final unbound = _form(_course('U1'));
+      final draft = buildEvaluationDraft(unbound, EvaluationPreset.full).draft!;
+      final unboundRes = await account.submitEvaluation(unbound, draft, tempSave: false);
+      expect(unboundRes.ok, isFalse);
+      expect(postHits, 0);
+
+      // 2) R1-12：cancelSyncRequests 不中断独立在途评教请求。
+      final boundForm = (await account.fetchEvaluationForm(_round(), _course('B1'))).data!;
+      final boundDraft = buildEvaluationDraft(boundForm, EvaluationPreset.full).draft!;
+      final hold1 = Completer<http.Response>();
+      postHold = hold1;
+      final evalSubmit = account.submitEvaluation(boundForm, boundDraft, tempSave: true);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      account.cancelSyncRequests();
+      hold1.complete(http.Response('{"status":"200","message":"ok"}', 200));
+      final evalSubmitRes = await evalSubmit;
+      expect(evalSubmitRes.ok, isTrue);
+      expect(evalSubmitRes.data?.confirmed, isTrue);
+      expect(syncRequestAborted, isFalse);
+
+      // 3) R1-02：发送在途时触发 logout，结果必须保留 uncertain 且 gatewayCode == ACCOUNT_CHANGED（绝不误报明确未生效）。
+      final hold2 = Completer<http.Response>();
+      postHold = hold2;
+      final inflightSubmit = account.submitEvaluation(boundForm, boundDraft, tempSave: false);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final logoutFuture = account.logout();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final inflightRes = await inflightSubmit;
+      await logoutFuture;
+      expect(inflightRes.ok, isTrue);
+      expect(inflightRes.data?.status, EvaluationWriteStatus.uncertain);
+      expect(inflightRes.data?.gatewayCode, GatewayCode.accountChanged);
+
+      // 4) R1-02：限流排队中触发 logout，零 POST！
+      final accDb2 = await store.openAccount(identity);
+      await accDb2.writeSession(const SavedSession(
+        loginId: '20260001',
+        displayName: '林同学',
+        className: '',
+        cookieJson: '{"cookies":{"JSESSIONID":"s2"},"pageSession":"","userCode":"u1"}',
+        savedAt: '2026-12-28T00:00:00Z',
+      ));
+      await store.activate(identity, displayName: '林同学', binding: const AccountAdapterBinding(schoolId: 'synthetic.eval', adapterId: 'builtin.kingo', adapterVersion: '1'));
+      await accDb2.close();
+      expect((await account.restoreSession()).ok, isTrue);
+      now = Duration.zero;
+      // 填满 6 次数据配额。
+      late EvaluationForm latestForm;
+      for (var i = 0; i < 6; i++) {
+        latestForm = (await account.fetchEvaluationForm(_round(), _course('Q$i'))).data!;
+        now += const Duration(milliseconds: 500);
+      }
+      final postsBeforeQueued = postHits;
+      pacingHold = Completer<void>();
+      final queuedWrite = account.submitEvaluation(latestForm, buildEvaluationDraft(latestForm, EvaluationPreset.full).draft!, tempSave: false);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await account.logout();
+      final queuedRes = await queuedWrite;
+      expect(queuedRes.ok, isFalse);
+      expect(queuedRes.error?.code, GatewayCode.accountChanged);
+      expect(postHits, postsBeforeQueued);
+
+      // 5) R1-13：同源滑动窗口在 KingoAdapter 导出/导入后精确保留剩余冷却时间，第 7 次请求必须等待而非立刻发出。
+      final cA = makeClient();
+      final cB = makeClient();
+      addTearDown(cA.dispose);
+      addTearDown(cB.dispose);
+      final aA = KingoAdapter(school: _school, client: cA);
+      final aB = KingoAdapter(school: _school, client: cB);
+      now = Duration.zero;
+      pacingWaits.clear();
+      for (var i = 0; i < 6; i++) {
+        await aA.fetchEvaluationForm(_round(), _course('W$i'));
+        now += const Duration(seconds: 1);
+      }
+      // 第 6 次刚结束（t=6s，首个槽在 t=0s），导出剩余槽给恢复后的新客户端 aB。
+      aB.importDataSlotOffsets(aA.exportDataSlotOffsets());
+      await aB.fetchEvaluationForm(_round(), _course('W6'));
+      expect(pacingWaits, [const Duration(seconds: 4)]);
+    });
+
+    test('R1-02/10：读库阻塞窗口取消零发包、切号/同号重登零错投、暂存不重放与评语含登录词不清库会话', () async {
+      // 1) 读库（_openSession）阻塞期间触发取消（模拟 _pause 同步取消 contextCancel）：恢复后零发包！
+      final readGate = Completer<void>();
+      final innerDb = await AppDatabase.openMemory();
+      await innerDb.writeSession(const SavedSession(loginId: 'A', displayName: '林同学', className: '', cookieJson: '{"cookie":"v1"}', savedAt: '2026-12-28T00:00:00Z'));
+      final delayedDb = _DelayedReadDatabase(innerDb, readGate);
+      final fake = _FakeEvalAdapter();
+      final gw = EduCampusGateway(database: delayedDb, adapter: fake);
+      addTearDown(() async {
+        fake.dispose();
+        await innerDb.close();
+      });
+
+      final form = _form(_course('D1'));
+      final draft = buildEvaluationDraft(form, EvaluationPreset.full).draft!;
+      final cancelToken = EduCancelToken();
+      final pendingWrite = gw.submitEvaluation(form, draft, tempSave: false, cancel: cancelToken);
+      await Future<void>.delayed(Duration.zero);
+      cancelToken.cancel();
+      readGate.complete();
+      final cancelledRes = await pendingWrite;
+      expect(cancelledRes.ok, isTrue);
+      expect(cancelledRes.data?.status, EvaluationWriteStatus.notRun);
+      expect(fake.submitCalls, 0);
+
+      // 2) AccountGateway 切号与同账号重登：旧表单均零发包，暂存遇会话失效绝不自动重放。
+      final dir = await Directory.systemTemp.createTemp('eval-switch-r1-');
+      addTearDown(() => dir.delete(recursive: true));
+      final store = await AccountStore.open(directory: dir.path);
+      final creds = _MemoryCredentials();
+      final adapters = <_FakeEvalAdapter>[];
+      final account = AccountGateway(
+        store: store,
+        credentials: creds,
+        adapters: _FakeAdapters(() {
+          final a = _FakeEvalAdapter();
+          adapters.add(a);
+          return a;
+        }),
+      );
+      addTearDown(account.close);
+
+      await account.loginRemembered('A', 'p1', remember: true, schoolId: _school.id);
+      final formA = (await account.fetchEvaluationForm(_round(), _course('SW1'))).data!;
+      final draftA = buildEvaluationDraft(formA, EvaluationPreset.full).draft!;
+      // 暂存遇会话失效不自动重放。
+      adapters.last.expireNextSubmit = true;
+      final tempExpired = await account.submitEvaluation(formA, draftA, tempSave: true);
+      expect(tempExpired.error?.code, GatewayCode.sessionExpired);
+      expect(adapters.last.submitCalls, 1);
+
+      // 同账号重新登录 -> generation 递增 -> 旧表单零发包。
+      await account.loginRemembered('A', 'p1', remember: true, schoolId: _school.id);
+      final afterRelogin = await account.submitEvaluation(formA, draftA, tempSave: false);
+      expect(afterRelogin.error?.code, GatewayCode.accountChanged);
+      expect(adapters.last.submitCalls, 0);
+
+      // 切换到账号 B -> 账号 A 表单零发包。
+      final formA2 = (await account.fetchEvaluationForm(_round(), _course('SW2'))).data!;
+      await account.loginRemembered('B', 'p2', remember: false, schoolId: _school.id);
+      final afterSwitch = await account.submitEvaluation(formA2, draftA, tempSave: false);
+      expect(afterSwitch.error?.code, GatewayCode.accountChanged);
+      expect(adapters.last.submitCalls, 0);
+
+      // 3) R1-10：真实 KingoAdapter + EduCampusGateway 读取含「请重新登录」暂存评语的合法表，不清空本机会话。
+      final db3 = await AppDatabase.openMemory();
+      await db3.writeSession(const SavedSession(
+        loginId: 'A',
+        displayName: '林同学',
+        className: '',
+        cookieJson: '{"cookies":{"JSESSIONID":"keep-me"},"pageSession":"","userCode":"u1"}',
+        savedAt: '2026-12-28T00:00:00Z',
+      ));
+      final kClient = KingoClient(
+        school: _school,
+        client: MockClient((_) async => http.Response.bytes(
+          utf8.encode('''
+            <form id="ActionForm">
+              <input type="hidden" name="xn" value="2026">
+              <input type="hidden" name="xq" value="0">
+              <input type="hidden" name="pjlc" value="2026001">
+              <input type="hidden" id="zbSize" name="zbSize" value="1">
+              <input type="hidden" id="zbmb" name="zbmb" value="001">
+              <input type="hidden" id="wjSize" name="wjSize" value="1">
+              <input type="hidden" id="wjmb" name="wjmb" value="003">
+              <table><tbody>
+                <tr><td>1. 教学态度</td></tr>
+                <tr><td id="pjxx0"><input type="text" id="sel_scorecj0" name="sel_scorecj0" pjfs="01" zbdm="0001" djdm=" " mf="5" value="5"></td></tr>
+              </tbody></table>
+              <table><tbody>
+                <tr id="tr0"><td>1. 建议</td></tr>
+                <tr><td id="td0" type="area"><textarea id="area0" name="area0" tmbh="0012" btflag="0" maxlength="200">请重新登录核对一下</textarea></td></tr>
+              </tbody></table>
+              <input type="button" id="butSave" value="提交">
+            </form>
+          '''),
+          200,
+          headers: {'content-type': 'text/html; charset=utf-8'},
+        )),
+      );
+      final kAdapter = KingoAdapter(school: _school, client: kClient);
+      final gw3 = EduCampusGateway(database: db3, adapter: kAdapter);
+      addTearDown(() async {
+        kAdapter.dispose();
+        await db3.close();
+      });
+      final echoRes = await gw3.fetchEvaluationForm(_round(), _course('ECHO_LOGIN'));
+      expect(echoRes.ok, isTrue);
+      expect(echoRes.data!.questions.first.initialText, '请重新登录核对一下');
+      expect(await db3.readSession(), isNotNull);
+    });
   });
+}
+
+class _DelayedReadDatabase implements AppDatabase {
+  _DelayedReadDatabase(this._inner, this._gate);
+  final AppDatabase _inner;
+  final Completer<void> _gate;
+
+  @override
+  Future<SavedSession?> readSession() async {
+    await _gate.future;
+    return _inner.readSession();
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => _inner.noSuchMethod(invocation);
 }

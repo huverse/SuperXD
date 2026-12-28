@@ -41,6 +41,9 @@ class KingoAdapter implements EduAdapter, EduPasswordAdapter, EduEvaluationAdapt
   void clearSession() { client.clearSession(); _userCode = ''; }
   @override
   void cancelRequests() => client.cancelRequests();
+  void cancelSyncRequests() => client.cancelSyncRequests();
+  List<Duration> exportDataSlotOffsets() => client.exportRemainingDataSlots();
+  void importDataSlotOffsets(List<Duration> offsets) => client.importRemainingDataSlots(offsets);
   @override
   void dispose() => client.dispose();
   @override

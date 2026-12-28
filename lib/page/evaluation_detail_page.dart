@@ -31,6 +31,7 @@ class EvaluationDetailPage extends StatefulWidget {
     required this.course,
     this.isAccountCurrent,
     this.onSessionExpired,
+    this.now,
   });
 
   final CampusGateway gateway;
@@ -38,6 +39,7 @@ class EvaluationDetailPage extends StatefulWidget {
   final EvaluationCourse course;
   final bool Function()? isAccountCurrent;
   final Future<void> Function()? onSessionExpired;
+  final DateTime Function()? now;
 
   @override
   State<EvaluationDetailPage> createState() => _EvaluationDetailPageState();
@@ -53,10 +55,12 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
   EvaluationPreset? _quickPreset;
 
   bool _loading = true;
+  bool _verifyingUncertain = false;
   bool _savingTemp = false;
   bool _submitting = false;
   bool _uncertainLocked = false;
   bool _tempSavedOnce = false;
+  bool _rateLimited = false;
   String? _error;
   Map<String, String> _issues = const {};
 
@@ -66,9 +70,11 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
   final Map<String, GlobalKey> _itemKeys = {};
 
   bool get _active => mounted && (widget.isAccountCurrent?.call() ?? true);
+  DateTime get _now => (widget.now ?? DateTime.now)();
   bool get _busy => _savingTemp || _submitting;
-  bool get _readOnly => _form == null || _form!.readOnly || widget.course.evaluated || !_form!.round.open;
+  bool get _readOnly => _form == null || !_form!.canSubmit;
   bool get _dirty => !_readOnly && !_uncertainLocked && !_draft.matches(_initialDraft);
+  bool get _hasPendingReturn => _uncertainLocked || _tempSavedOnce;
 
   @override
   void initState() {
@@ -129,24 +135,41 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
     return false;
   }
 
-  Future<void> _loadForm() async {
+  Future<void> _loadForm({bool verifyingUncertain = false}) async {
+    if (verifyingUncertain && _verifyingUncertain) return;
     final epoch = ++_loadEpoch;
     _activeCancel?.cancel();
     final cancel = _activeCancel = EduCancelToken();
     setState(() {
-      _loading = true;
-      _error = null;
-      _issues = const {};
+      if (verifyingUncertain) {
+        _verifyingUncertain = true;
+      } else {
+        _loading = true;
+        _rateLimited = false;
+        _error = null;
+        _issues = const {};
+      }
     });
     try {
       final result = await widget.gateway.fetchEvaluationForm(widget.round, widget.course, cancel: cancel);
-      if (!_active || epoch != _loadEpoch) return;
+      if (!mounted || !_active || epoch != _loadEpoch) return;
       if (!result.ok || result.data == null) {
         if (await _handleGatewayError(result.error)) return;
-        setState(() {
-          _loading = false;
-          _error = result.error?.message ?? '读取评价表失败';
-        });
+        if (!mounted || !_active || epoch != _loadEpoch) return;
+        final isLimited = result.error?.code == GatewayCode.rateLimited;
+        if (verifyingUncertain) {
+          setState(() {
+            _verifyingUncertain = false;
+            if (isLimited) _rateLimited = true;
+          });
+          showCampusToast(context, result.error?.message ?? '核对失败，请重试');
+        } else {
+          setState(() {
+            _loading = false;
+            _rateLimited = isLimited;
+            _error = result.error?.message ?? '读取评价表失败';
+          });
+        }
         return;
       }
       final form = result.data!;
@@ -158,16 +181,23 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
         _draft = initial;
         _quickPreset = null;
         _uncertainLocked = false;
+        _verifyingUncertain = false;
+        _rateLimited = false;
         _loading = false;
         _error = null;
       });
     } catch (error, stack) {
       campusLog('[EvaluationDetailPage] action=load errorType=${error.runtimeType}\n$stack');
-      if (_active && epoch == _loadEpoch) {
-        setState(() {
-          _loading = false;
-          _error = '读取评价表失败，请重试';
-        });
+      if (mounted && _active && epoch == _loadEpoch) {
+        if (verifyingUncertain) {
+          setState(() => _verifyingUncertain = false);
+          showCampusToast(context, '核对失败，请重试');
+        } else {
+          setState(() {
+            _loading = false;
+            _error = '读取评价表失败，请重试';
+          });
+        }
       }
     }
   }
@@ -215,9 +245,12 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
       nextIssues.remove(key);
     } else {
       final parsed = double.tryParse(trimmed);
-      if (parsed == null) {
+      if (parsed == null || !parsed.isFinite) {
         nextScores.remove(item.index);
         nextIssues[key] = '请输入有效数字';
+      } else if (!isValidEvaluationScoreNumber(parsed)) {
+        nextScores[item.index] = parsed;
+        nextIssues[key] = '最多保留一位小数';
       } else if (parsed < item.minScore - 1e-6 || parsed > item.maxScore + 1e-6) {
         nextScores[item.index] = parsed;
         nextIssues[key] = '请填 ${formatEvaluationScore(item.minScore)} 到 ${formatEvaluationScore(item.maxScore)}';
@@ -322,7 +355,11 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
       if (!mounted || !_active) return;
       if (!result.ok || result.data == null) {
         if (await _handleGatewayError(result.error)) return;
-        if (mounted && _active) showCampusToast(context, result.error?.message ?? '暂存失败，请重试');
+        if (!mounted || !_active) return;
+        if (result.error?.code == GatewayCode.rateLimited) {
+          setState(() => _rateLimited = true);
+        }
+        showCampusToast(context, result.error?.message ?? '暂存失败，请重试');
         return;
       }
       final outcome = result.data!;
@@ -381,7 +418,11 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
       if (!mounted || !_active) return;
       if (!result.ok || result.data == null) {
         if (await _handleGatewayError(result.error)) return;
-        if (mounted && _active) showCampusToast(context, result.error?.message ?? '提交失败，请重试');
+        if (!mounted || !_active) return;
+        if (result.error?.code == GatewayCode.rateLimited) {
+          setState(() => _rateLimited = true);
+        }
+        showCampusToast(context, result.error?.message ?? '提交失败，请重试');
         return;
       }
       final outcome = result.data!;
@@ -405,7 +446,7 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
   }
 
   Future<void> _handleBack() async {
-    if (_busy) return;
+    if (_busy || _verifyingUncertain) return;
     if (_dirty) {
       final discard = await _confirmDiscard();
       if (!discard || !mounted) return;
@@ -443,10 +484,30 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
     );
     final total = _draft.totalScore(form);
     final totalText = total == null ? '—' : formatEvaluationScore(total);
-    final subParts = [
-      if (widget.course.teacherName.isNotEmpty) widget.course.teacherName,
-      if (_readOnly) '已评' else if (widget.course.tempSaved || _tempSavedOnce) '已暂存',
-    ];
+
+    // 摘要状态严格区分原因（L1-2 + L1-3）：仅 course.evaluated 为真写「已评」，未确认常驻 attentionText。
+    String? statusLabel;
+    Color statusColor = palette.onSurfaceVariant;
+    if (_uncertainLocked) {
+      statusLabel = '未确认';
+      statusColor = palette.attentionText;
+    } else if (widget.course.evaluated) {
+      statusLabel = '已评';
+    } else if (!form.round.open) {
+      if (form.round.isEnded(_now)) {
+        statusLabel = '已截止';
+      } else if (form.round.isUpcoming(_now)) {
+        statusLabel = '未开始';
+      } else {
+        statusLabel = '暂不能评价';
+      }
+    } else if (!form.canSubmit) {
+      statusLabel = '暂不能评价';
+    } else if (widget.course.tempSaved || _tempSavedOnce) {
+      statusLabel = '已暂存';
+    }
+
+    final hasTeacher = widget.course.teacherName.isNotEmpty;
     return CampusSurface(
       padding: const EdgeInsets.all(20),
       child: Row(
@@ -457,9 +518,34 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 BalancedText(widget.course.courseName, style: titleStyle),
-                if (subParts.isNotEmpty) ...[
+                if (hasTeacher || statusLabel != null) ...[
                   const SizedBox(height: CampusGap.tight),
-                  DotSeparatedText(subParts.join(' · '), style: secondary),
+                  if (_uncertainLocked && statusLabel != null)
+                    Wrap(
+                      spacing: CampusGap.tight,
+                      runSpacing: CampusGap.hairline,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        if (hasTeacher) Text(widget.course.teacherName, style: secondary),
+                        if (hasTeacher) Text('·', style: secondary),
+                        Text(
+                          statusLabel,
+                          style: TextStyle(
+                            fontSize: CampusFontSize.secondary,
+                            fontWeight: FontWeight.w600,
+                            color: statusColor,
+                          ),
+                        ),
+                      ],
+                    )
+                  else
+                    DotSeparatedText(
+                      [
+                        if (hasTeacher) widget.course.teacherName,
+                        ?statusLabel,
+                      ].join(' · '),
+                      style: secondary,
+                    ),
                 ],
               ],
             ),
@@ -536,14 +622,20 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
       return Padding(
         key: _keyFor(keyId),
         padding: const EdgeInsets.all(CampusGap.large),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            titleRow(),
-            const SizedBox(height: CampusGap.small),
-            Text(valueText, style: TextStyle(fontSize: CampusFontSize.body, fontWeight: FontWeight.w600, color: palette.primary)),
-          ],
-        ),
+        child: LayoutBuilder(builder: (innerContext, _) {
+          final indent = campusTextWidth(innerContext, numberPrefix, style: bodyStyle);
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              titleRow(),
+              const SizedBox(height: CampusGap.small),
+              Padding(
+                padding: EdgeInsets.only(left: indent),
+                child: Text(valueText, style: TextStyle(fontSize: CampusFontSize.body, fontWeight: FontWeight.w600, color: palette.primary)),
+              ),
+            ],
+          );
+        }),
       );
     }
 
@@ -564,29 +656,41 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
         );
         final maxLabel = formatEvaluationScore(item.maxScore);
         final sampleValue = item.maxScore >= 10 ? maxLabel : '$maxLabel.5';
-        final fieldWidth = math.max(92.0, campusTextWidth(context, '$sampleValue $suffix', style: inputStyle) + 32);
-        Widget scoreField() => SizedBox(
-          width: fieldWidth,
-          child: TextField(
-            controller: controller,
-            enabled: !_busy && !_uncertainLocked,
-            textAlign: TextAlign.end,
-            style: inputStyle,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))],
-            decoration: InputDecoration(
-              isDense: true,
-              contentPadding: const EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.small),
-              hintText: formatEvaluationScore(item.minScore),
-              suffixText: ' $suffix',
-              suffixStyle: secondary,
-              errorText: null,
+        // 在 LayoutBuilder 内部 context 量取真实界面字体宽（P2-1），并以 suffixIcon 常驻展示满分上限（L1-4）。
+        control = LayoutBuilder(builder: (innerContext, constraints) {
+          final valueWidth = campusTextWidth(innerContext, sampleValue, style: inputStyle);
+          final suffixWidth = campusTextWidth(innerContext, suffix, style: secondary);
+          final fieldWidth = math.max(88.0, valueWidth + suffixWidth + CampusGap.large * 2 + CampusGap.tight);
+          final scoreField = SizedBox(
+            width: fieldWidth,
+            child: TextField(
+              controller: controller,
+              enabled: !_busy && !_uncertainLocked,
+              textAlign: TextAlign.end,
+              style: inputStyle,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              inputFormatters: [
+                TextInputFormatter.withFunction((oldValue, newValue) {
+                  if (newValue.text.isEmpty) return newValue;
+                  return RegExp(r'^\d{0,4}(?:\.\d?)?$').hasMatch(newValue.text) ? newValue : oldValue;
+                }),
+              ],
+              decoration: InputDecoration(
+                isDense: true,
+                contentPadding: const EdgeInsets.fromLTRB(CampusGap.medium, CampusGap.small, CampusGap.tight, CampusGap.small),
+                hintText: '—',
+                hintStyle: secondary,
+                suffixIcon: Padding(
+                  padding: const EdgeInsets.only(right: CampusGap.medium),
+                  child: Text(suffix, style: secondary),
+                ),
+                suffixIconConstraints: const BoxConstraints(minWidth: 0, minHeight: 0),
+                errorText: null,
+              ),
+              onChanged: (val) => _updateIndicatorScore(item, val),
             ),
-            onChanged: (val) => _updateIndicatorScore(item, val),
-          ),
-        );
-        control = LayoutBuilder(builder: (context, constraints) {
-          final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+          );
+          final scale = MediaQuery.textScalerOf(innerContext).scale(14) / 14;
           final sideBySide = constraints.maxWidth - fieldWidth - CampusGap.medium >= 160 * scale;
           if (sideBySide) {
             return Row(
@@ -594,7 +698,7 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
               children: [
                 Expanded(child: titleRow()),
                 const SizedBox(width: CampusGap.medium),
-                scoreField(),
+                scoreField,
               ],
             );
           }
@@ -603,7 +707,7 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
             children: [
               titleRow(),
               const SizedBox(height: CampusGap.medium),
-              Align(alignment: AlignmentDirectional.centerEnd, child: scoreField()),
+              Align(alignment: AlignmentDirectional.centerEnd, child: scoreField),
             ],
           );
         });
@@ -684,10 +788,11 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
     ];
     final titleText = tags.isEmpty ? q.title : '${q.title}（${tags.join('、')}）';
 
+    final numberPrefix = '${q.index + 1}. ';
     Widget heading = Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text('${q.index + 1}. ', style: bodyStyle),
+        Text(numberPrefix, style: bodyStyle),
         Expanded(child: BalancedText(titleText, style: bodyStyle)),
       ],
     );
@@ -703,17 +808,23 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
       return Padding(
         key: _keyFor(keyId),
         padding: const EdgeInsets.all(CampusGap.large),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            heading,
-            const SizedBox(height: CampusGap.small),
-            Text(
-              valueText.isEmpty ? '未选' : valueText,
-              style: TextStyle(fontSize: CampusFontSize.body, fontWeight: FontWeight.w600, color: palette.primary),
-            ),
-          ],
-        ),
+        child: LayoutBuilder(builder: (innerContext, _) {
+          final indent = campusTextWidth(innerContext, numberPrefix, style: bodyStyle);
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              heading,
+              const SizedBox(height: CampusGap.small),
+              Padding(
+                padding: EdgeInsets.only(left: indent),
+                child: Text(
+                  valueText.isEmpty ? '未选' : valueText,
+                  style: TextStyle(fontSize: CampusFontSize.body, fontWeight: FontWeight.w600, color: palette.primary),
+                ),
+              ),
+            ],
+          );
+        }),
       );
     }
 
@@ -798,6 +909,21 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
   Widget? _buildBottomBar(bool keyboardOpen) {
     final form = _form;
     if (form == null || _readOnly || keyboardOpen) return null;
+    if (_rateLimited) {
+      return CampusToastAnchor(
+        child: SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.small, CampusGap.large, CampusGap.large),
+            child: Text(
+              '教务提示请求太过频繁，请稍后再试',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: CampusFontSize.secondary, color: CampusPalette.of(context).danger),
+            ),
+          ),
+        ),
+      );
+    }
     if (_uncertainLocked) {
       return CampusToastAnchor(
         child: SafeArea(
@@ -806,11 +932,15 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
             padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.small, CampusGap.large, CampusGap.large),
             child: SizedBox(
               width: double.infinity,
-              child: FilledButton.icon(
+              child: FilledButton(
                 style: campusProminent,
-                onPressed: _loadForm,
-                icon: const CampusIcon(CampusIcons.sync, size: 20),
-                label: const Text('刷新核对'),
+                onPressed: _verifyingUncertain ? null : () => _loadForm(verifyingUncertain: true),
+                child: CampusBusyContent(
+                  busy: _verifyingUncertain,
+                  label: '刷新核对',
+                  busyLabel: '核对中',
+                  icon: const CampusIcon(CampusIcons.sync, size: 20),
+                ),
               ),
             ),
           ),
@@ -883,12 +1013,28 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
     if (_loading && form == null) {
       body = const CampusLoading(label: '正在读取评价表', network: true);
     } else if (_error != null && form == null) {
-      body = CampusLoadError(message: _error!, onRetry: _loadForm);
+      body = _rateLimited
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(CampusGap.section),
+                child: Text(
+                  _error!,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: CampusFontSize.body, color: palette.danger),
+                ),
+              ),
+            )
+          : CampusLoadError(message: _error!, onRetry: _loadForm);
     } else if (form != null) {
       final filledInd = _draft.filledIndicatorCount(form);
       final filledQ = _draft.filledQuestionCount(form);
+      final blockedNotice = !form.canSubmit && !widget.course.evaluated && form.round.open
+          ? (form.integrityError ??
+              (form.unsupportedRequiredCount > 0 ? '含暂不支持的必填题型，请在教务网页完成' : null))
+          : null;
+      // 仅在网络写/核对中拦截触摸，未确认锁定态允许自由滚动查看已填内容（P2-8），各控件本身已禁用。
       body = CampusReloadGuard(
-        loading: _busy || _uncertainLocked,
+        loading: _busy || _verifyingUncertain,
         child: CampusScrollFade(
           child: CustomScrollView(
             slivers: [
@@ -896,6 +1042,13 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
                 padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.large, CampusGap.large, 0),
                 sliver: SliverToBoxAdapter(child: _buildSummaryCard(form)),
               ),
+              if (blockedNotice != null)
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.medium, CampusGap.large, 0),
+                  sliver: SliverToBoxAdapter(
+                    child: Text(blockedNotice, style: TextStyle(fontSize: CampusFontSize.secondary, color: palette.danger)),
+                  ),
+                ),
               if (!_readOnly && !_uncertainLocked)
                 SliverPadding(
                   padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.medium, CampusGap.large, 0),
@@ -983,13 +1136,10 @@ class _EvaluationDetailPageState extends State<EvaluationDetailPage> {
     }
 
     return PopScope(
-      canPop: !_dirty && !_busy,
-      onPopInvokedWithResult: (didPop, _) async {
-        if (didPop || _busy) return;
-        final discard = await _confirmDiscard();
-        if (discard && context.mounted) {
-          Navigator.of(context).pop(_tempSavedOnce ? EvaluationDetailResult.tempSaved : null);
-        }
+      canPop: !_dirty && !_busy && !_verifyingUncertain && !_hasPendingReturn,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        unawaited(_handleBack());
       },
       child: Scaffold(
         appBar: AppBar(

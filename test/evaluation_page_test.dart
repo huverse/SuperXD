@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/evaluation.dart';
+import 'package:superxd/domain/gateway_code.dart';
 import 'package:superxd/page/academic_page.dart';
 import 'package:superxd/page/evaluation_detail_page.dart';
 import 'package:superxd/page/evaluation_page.dart';
@@ -20,17 +23,25 @@ class _EvalGateway extends FixtureCampusGateway implements EvaluationPort {
   final bool supported;
   List<EvaluationRound> rounds = const [];
   List<EvaluationCourse> courses = const [];
+  Future<GatewayResult<List<EvaluationRound>>> Function()? onListRounds;
+  Future<GatewayResult<List<EvaluationCourse>>> Function(EvaluationRound round)? onListCourses;
+  Future<GatewayResult<EvaluationForm>> Function(EvaluationRound round, EvaluationCourse course)? onFetchForm;
   EvaluationForm Function(EvaluationCourse course)? formBuilder;
   Future<GatewayResult<EvaluationWriteOutcome>> Function(EvaluationForm form, EvaluationDraft draft, bool tempSave)? onSubmit;
   int submitCount = 0;
   int tempSaveCount = 0;
+  int fetchFormCount = 0;
+  final List<String> submittedCourseCodes = [];
   bool failRoundsOnce = false;
 
   @override
   bool get canEvaluate => supported;
+  @override
+  bool get evaluationBusy => false;
 
   @override
   Future<GatewayResult<List<EvaluationRound>>> listEvaluationRounds({EduCancelToken? cancel}) async {
+    if (onListRounds != null) return onListRounds!();
     if (failRoundsOnce) {
       failRoundsOnce = false;
       return const GatewayResult(ok: false, source: 'edu', fetchedAt: '2026-12-28T00:00:00Z', error: GatewayError(code: 'NETWORK_FAILED', message: '无法连接教务系统'));
@@ -39,12 +50,17 @@ class _EvalGateway extends FixtureCampusGateway implements EvaluationPort {
   }
 
   @override
-  Future<GatewayResult<List<EvaluationCourse>>> listEvaluationCourses(EvaluationRound round, {EduCancelToken? cancel}) async =>
-      GatewayResult(ok: true, source: 'edu', fetchedAt: '2026-12-28T00:00:00Z', data: courses);
+  Future<GatewayResult<List<EvaluationCourse>>> listEvaluationCourses(EvaluationRound round, {EduCancelToken? cancel}) async {
+    if (onListCourses != null) return onListCourses!(round);
+    return GatewayResult(ok: true, source: 'edu', fetchedAt: '2026-12-28T00:00:00Z', data: courses);
+  }
 
   @override
-  Future<GatewayResult<EvaluationForm>> fetchEvaluationForm(EvaluationRound round, EvaluationCourse course, {EduCancelToken? cancel}) async =>
-      GatewayResult(ok: true, source: 'edu', fetchedAt: '2026-12-28T00:00:00Z', data: formBuilder?.call(course) ?? _sampleForm(round, course));
+  Future<GatewayResult<EvaluationForm>> fetchEvaluationForm(EvaluationRound round, EvaluationCourse course, {EduCancelToken? cancel}) async {
+    fetchFormCount++;
+    if (onFetchForm != null) return onFetchForm!(round, course);
+    return GatewayResult(ok: true, source: 'edu', fetchedAt: '2026-12-28T00:00:00Z', data: formBuilder?.call(course) ?? _sampleForm(round, course));
+  }
 
   @override
   Future<GatewayResult<EvaluationWriteOutcome>> submitEvaluation(EvaluationForm form, EvaluationDraft draft, {bool tempSave = false, EduCancelToken? cancel}) async {
@@ -52,6 +68,7 @@ class _EvalGateway extends FixtureCampusGateway implements EvaluationPort {
       tempSaveCount++;
     } else {
       submitCount++;
+      submittedCourseCodes.add(form.course.courseCode);
     }
     if (onSubmit != null) return onSubmit!(form, draft, tempSave);
     return GatewayResult(
@@ -283,7 +300,21 @@ void main() {
     await tester.tap(find.text('打开单门'));
     await tester.pumpAndSettle();
     expect(find.text('评价课程'), findsOneWidget);
-    expect(find.text('—'), findsOneWidget);
+    // L1-4：空表单未聚焦即显示「/ 5」满分提示与「—」占位，不出现像 0 分的「0」。
+    expect(find.text('/ 5'), findsOneWidget);
+    expect(find.text('0'), findsNothing);
+    expect(find.text('—'), findsNWidgets(2));
+
+    // P2-7：输入两位小数 4.55 自动限制为一位小数 4.5。
+    final scoreField = find.byType(TextField).first;
+    await tester.enterText(scoreField, '4.55');
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(scoreField).controller!.text, '');
+    await tester.enterText(scoreField, '4.5');
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(scoreField).controller!.text, '4.5');
+    await tester.enterText(scoreField, '');
+    await tester.pumpAndSettle();
 
     // 未填直接点提交 -> 阻断提交并滚动到首错。
     await tester.tap(find.text('提交'));
@@ -299,7 +330,7 @@ void main() {
     expect(find.text('10'), findsOneWidget);
     await tester.tap(find.text('撤销'));
     await tester.pumpAndSettle();
-    expect(find.text('—'), findsOneWidget);
+    expect(find.text('—'), findsNWidgets(2));
 
     // 重新点「满分」-> 暂存成功留在本页。
     await tester.tap(find.text('满分'));
@@ -318,7 +349,7 @@ void main() {
     expect(gw.submitCount, 1);
     expect(popResult, EvaluationDetailResult.submitted);
 
-    // 已评只读态：无快捷填分、无底栏按钮、直接显示文字结果。
+    // 已评只读态：无快捷填分、无底栏按钮、直接显示文字结果与「已评」。
     final done = _sampleCourse('C2', '编译原理', teacher: '合成教师丁', evaluated: true);
     await tester.pumpWidget(const SizedBox());
     await tester.pumpWidget(_app(EvaluationDetailPage(gateway: gw, round: round, course: done)));
@@ -326,11 +357,249 @@ void main() {
     expect(find.text('满分'), findsNothing);
     expect(find.text('暂存'), findsNothing);
     expect(find.text('提交'), findsNothing);
+    expect(find.textContaining('已评'), findsOneWidget);
     expect(find.text('5 / 5'), findsOneWidget);
     expect(find.text('讲授条理清楚'), findsOneWidget);
   });
 
-  testWidgets('多屏宽 × 两档字号 × 深浅色布局无溢出、无截断异常', (tester) async {
+  testWidgets('L1-1/R1-06：系统返回保留已暂存与未确认保护，刷新失败仍锁定且两批连续提交不重发', (tester) async {
+    final c1 = _sampleCourse('C1', '软件工程', teacher: '合成教师甲');
+    final c2 = _sampleCourse('C2', '计算机网络', teacher: '合成教师乙');
+    final gw = _EvalGateway(supported: true)
+      ..rounds = [_openRound()]
+      ..courses = [c1, c2];
+
+    await tester.pumpWidget(_app(EvaluationPage(gateway: gw, now: () => DateTime(2026, 12, 28))));
+    await tester.pumpAndSettle();
+
+    // 1) 进 C1 暂存后走系统返回（handlePopRoute），即使父页刷新失败，C1 仍保持已暂存且一键评教默认不勾。
+    await tester.tap(find.text('软件工程'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('满分'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('暂存'));
+    await tester.pumpAndSettle();
+
+    gw.failRoundsOnce = true;
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('已暂存'), findsOneWidget);
+
+    await tester.tap(find.text('一键评教'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 / 2'), findsOneWidget);
+    // 手动勾上 C1 触发覆盖提醒（P2-3）。
+    await tester.tap(find.text('全选'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 2 / 2'), findsOneWidget);
+    await tester.tap(find.text('满分'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('提交 2 门评价'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('将覆盖 1 门已暂存'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+
+    // 2) 进 C2 触发未确认后走系统返回，父页刷新失败时 C2 仍标「未确认」、不可进入、不进批量、底栏「刷新核对」。
+    gw.onSubmit = (_, _, _) async => const GatewayResult(
+      ok: true,
+      source: 'edu',
+      fetchedAt: '2026-12-28T00:00:00Z',
+      data: EvaluationWriteOutcome(status: EvaluationWriteStatus.uncertain, message: '提交超时'),
+    );
+    await tester.tap(find.text('计算机网络'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('满分'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('提交'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认提交'));
+    await tester.pumpAndSettle();
+
+    gw.failRoundsOnce = true;
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('未确认'), findsOneWidget);
+    expect(find.text('刷新核对'), findsOneWidget);
+    expect(find.text('一键评教'), findsNothing);
+    // 尝试点击未确认行不会打开详情页。
+    await tester.tap(find.text('计算机网络'));
+    await tester.pumpAndSettle();
+    expect(find.text('评价课程'), findsNothing);
+
+    // 3) 刷新成功后恢复，测试两批连续提交（先只勾 C1 提交，再点一键评教仅剩 C2，绝不重复提交 C1）。
+    gw.onSubmit = null;
+    gw.submittedCourseCodes.clear();
+    await tester.tap(find.text('刷新核对'));
+    await tester.pumpAndSettle();
+    expect(find.text('一键评教'), findsOneWidget);
+
+    await tester.tap(find.text('一键评教'));
+    await tester.pumpAndSettle();
+    // 取消勾 C2，只提交 C1。
+    final c2InSheet = find.text('计算机网络').last;
+    await tester.ensureVisible(c2InSheet);
+    await tester.pumpAndSettle();
+    await tester.tap(c2InSheet);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('满分'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('满分'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('提交 1 门评价'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认提交'));
+    await tester.pumpAndSettle();
+    expect(gw.submittedCourseCodes, ['C1']);
+
+    // 第二批点一键评教：C1 已排除，仅剩 C2（已选 1 / 1）。
+    await tester.tap(find.text('一键评教'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 / 1'), findsOneWidget);
+    await tester.tap(find.text('满分'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('提交 1 门评价'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认提交'));
+    await tester.pumpAndSettle();
+    expect(gw.submittedCourseCodes, ['C1', 'C2']);
+  });
+
+  testWidgets('L1-2/L1-3/R1-07/R1-13：未确认核对态与失败提示、截止未评不标已评、跨轮次原子刷新与 406 禁立即重试', (tester) async {
+    final gw = _EvalGateway(supported: true);
+    final openRound = _openRound();
+    final pending = _sampleCourse('C1', '离散数学', teacher: '合成教师甲');
+
+    // L1-2：单门未确认锁定 -> 摘要常驻「未确认」、慢响应显示「核对中」且防连点、失败提示保持锁定、成功解锁。
+    gw.onSubmit = (_, _, _) async => const GatewayResult(
+      ok: true,
+      source: 'edu',
+      fetchedAt: '2026-12-28T00:00:00Z',
+      data: EvaluationWriteOutcome(status: EvaluationWriteStatus.uncertain, message: '提交超时'),
+    );
+    await tester.pumpWidget(_app(EvaluationDetailPage(gateway: gw, round: openRound, course: pending)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('满分'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('提交'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认提交'));
+    await tester.pumpAndSettle();
+    expect(find.text('未确认'), findsOneWidget);
+    expect(find.text('刷新核对'), findsOneWidget);
+
+    final verifyGate = Completer<GatewayResult<EvaluationForm>>();
+    gw.onFetchForm = (_, _) => verifyGate.future;
+    final beforeVerifyCount = gw.fetchFormCount;
+    await tester.tap(find.text('刷新核对'));
+    await tester.pump();
+    expect(find.text('核对中'), findsOneWidget);
+    await tester.tap(find.text('核对中'));
+    await tester.pump();
+    expect(gw.fetchFormCount, beforeVerifyCount + 1);
+    verifyGate.complete(const GatewayResult(
+      ok: false,
+      source: 'edu',
+      fetchedAt: '2026-12-28T00:00:00Z',
+      error: GatewayError(code: GatewayCode.networkFailed, message: '核对连接失败'),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('核对连接失败'), findsOneWidget);
+    expect(find.text('未确认'), findsOneWidget);
+    expect(find.text('刷新核对'), findsOneWidget);
+
+    gw.onFetchForm = null;
+    await tester.tap(find.text('刷新核对'));
+    await tester.pumpAndSettle();
+    expect(find.text('未确认'), findsNothing);
+    expect(find.text('提交'), findsOneWidget);
+
+    // L1-3：截止未评写「已截止」，开放但只读保存禁用写「暂不能评价」，均不得写「已评」。
+    final endedRound = _openRound(open: false, start: '2026-12-01 00:00', end: '2026-12-20 20:00');
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(_app(EvaluationDetailPage(
+      gateway: gw,
+      round: endedRound,
+      course: pending,
+      now: () => DateTime(2026, 12, 28),
+    )));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已截止'), findsOneWidget);
+    expect(find.textContaining('已评'), findsNothing);
+
+    gw.formBuilder = (c) => _sampleForm(openRound, c, readOnly: true);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(_app(EvaluationDetailPage(gateway: gw, round: openRound, course: pending)));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('暂不能评价'), findsOneWidget);
+    expect(find.textContaining('已评'), findsNothing);
+    gw.formBuilder = null;
+
+    // R1-07：刷新时轮次 A 消失、轮次 B 开放但 B 取课失败，页面不得把 B 轮标题与 A 轮课程混配。
+    final roundA = _openRound(code: 'A', label: '2026-2027学年第一学期轮次甲');
+    final roundB = _openRound(code: 'B', label: '2026-2027学年第一学期轮次乙');
+    final courseA = _sampleCourse('CA', '轮次甲课程');
+    gw
+      ..rounds = [roundA]
+      ..courses = [courseA]
+      ..onListRounds = null
+      ..onListCourses = null;
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(_app(EvaluationPage(gateway: gw, now: () => DateTime(2026, 12, 28))));
+    await tester.pumpAndSettle();
+    expect(find.text('轮次甲课程'), findsOneWidget);
+
+    gw.rounds = [roundB];
+    gw.onListCourses = (r) async => const GatewayResult(
+      ok: false,
+      source: 'edu',
+      fetchedAt: '2026-12-28T00:00:00Z',
+      error: GatewayError(code: GatewayCode.networkFailed, message: '轮次乙读取失败'),
+    );
+    await tester.tap(find.byTooltip('刷新'));
+    await tester.pumpAndSettle();
+    // 仍保持原一致快照（轮次甲 + 轮次甲课程），未混配轮次乙标题。
+    expect(find.textContaining('第一学期轮次乙'), findsNothing);
+    expect(find.textContaining('第一学期轮次甲'), findsOneWidget);
+    expect(find.text('轮次甲课程'), findsOneWidget);
+
+    // R1-13：406 限流在列表首屏读取与单门写入后均不显示立即重试入口。
+    gw.onListRounds = () async => const GatewayResult(
+      ok: false,
+      source: 'edu',
+      fetchedAt: '2026-12-28T00:00:00Z',
+      error: GatewayError(code: GatewayCode.rateLimited, message: '教务提示请求太过频繁，请稍后再试'),
+    );
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(_app(EvaluationPage(gateway: gw, now: () => DateTime(2026, 12, 28))));
+    await tester.pumpAndSettle();
+    expect(find.text('教务提示请求太过频繁，请稍后再试'), findsOneWidget);
+    expect(find.text('重试'), findsNothing);
+
+    gw
+      ..onListRounds = null
+      ..onListCourses = null
+      ..onSubmit = (_, _, _) async => const GatewayResult(
+        ok: false,
+        source: 'edu',
+        fetchedAt: '2026-12-28T00:00:00Z',
+        error: GatewayError(code: GatewayCode.rateLimited, message: '教务提示请求太过频繁，请稍后再试'),
+      );
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(_app(EvaluationDetailPage(gateway: gw, round: openRound, course: pending)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('满分'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('暂存'));
+    await tester.pumpAndSettle();
+    expect(find.text('暂存'), findsNothing);
+    expect(find.text('提交'), findsNothing);
+    expect(find.text('教务提示请求太过频繁，请稍后再试'), findsWidgets);
+  });
+
+  testWidgets('多屏宽 × 两档字号 × 深浅色与 360dp 分数框左右排布局校验（P2-1/P2-10）', (tester) async {
     await loadCampusFonts(tester);
     final gw = _EvalGateway(supported: true)
       ..rounds = [_openRound(), _openRound(code: '2026002', label: '2026-2027学年实践环节教学评价')]
@@ -339,6 +608,15 @@ void main() {
         _sampleCourse('C2', '人工智能导论', teacher: '合成教师丙'),
         _sampleCourse('C3', '操作系统原理', teacher: '合成教师丁', evaluated: true, scoreText: '96'),
       ];
+
+    // P2-1：360dp 1.0× 真实字体下，第 1 题标题与分数输入框应左右排（竖直中心接近）。
+    await tester.binding.setSurfaceSize(const Size(360, 800));
+    await tester.pumpWidget(_app(EvaluationDetailPage(gateway: gw, round: gw.rounds.first, course: gw.courses[1])));
+    await tester.pumpAndSettle();
+    final titleRect = tester.getRect(find.textContaining('教学态度认真'));
+    final fieldRect = tester.getRect(find.byType(TextField).first);
+    expect(fieldRect.left, greaterThan(titleRect.right - 2));
+    expect((fieldRect.center.dy - titleRect.center.dy).abs(), lessThan(24));
 
     for (final width in [320.0, 360.0, 392.0, 840.0]) {
       for (final scale in [1.0, 1.3]) {

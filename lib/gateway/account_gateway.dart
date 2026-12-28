@@ -110,6 +110,24 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
     _recoveryClient?.cancelRequests();
   }
 
+  // 仅中断非隔离的常规教务同步请求（用于后台自动同步转交前台时收到系统叫停/超时），不误伤同账号独立运行的前台评教操作（R1-12）。
+  void cancelSyncRequests() {
+    final adapter = _active?.gateway.adapter;
+    if (adapter is KingoAdapter) {
+      adapter.cancelSyncRequests();
+    } else {
+      adapter?.cancelRequests();
+    }
+    _pending?.auth.adapter.cancelRequests();
+    _passwordChange?.adapter.cancelRequests();
+    final recovery = _recoveryClient;
+    if (recovery is KingoAdapter) {
+      recovery.cancelSyncRequests();
+    } else {
+      recovery?.cancelRequests();
+    }
+  }
+
   void cancelScriptRequests() {
     final adapter=_active?.gateway.adapter;
     if(adapter is ScriptAdapter)adapter.cancelRequests();
@@ -536,6 +554,11 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
       _generation++;
       committed = true;
       if (old != null) {
+        if (sameAccount && old.gateway.adapter is KingoAdapter && pending.auth.adapter is KingoAdapter) {
+          (pending.auth.adapter as KingoAdapter).importDataSlotOffsets(
+            (old.gateway.adapter as KingoAdapter).exportDataSlotOffsets(),
+          );
+        }
         old.gateway.adapter.dispose();
         if (!sameAccount) await old.gateway.database.close();
       }
@@ -570,7 +593,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
           }
         }
         if (database != null && !sameAccount) await database.close();
-        old?.accepting = true;
+        old?.resume();
       }
       return error is _CancelledAccountSwitch ? _changed() : _fail(GatewayCode.localStorageFailed, '账号切换未完成，请重试');
     } finally {
@@ -599,6 +622,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
   Future<void> _pause(_AccountContext? context) async {
     if (context == null) return;
     context.accepting = false;
+    context.contextCancel.cancel();
     context.gateway.adapter.cancelRequests();
     await context.drain();
   }
@@ -628,7 +652,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
       }
     } finally {
       _changing = false;
-      if (identical(_active, old)) old?.accepting = true;
+      if (identical(_active, old)) old?.resume();
       if (_active == null) notifyListeners();
     }
   });
@@ -671,7 +695,7 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
         campusLog('[AccountGateway] action=import_legacy errorType=${error.runtimeType}\n$stack');
         return _fail(GatewayCode.legacyImportFailed, '旧数据导入未完成，可重试；已有数据未被覆盖');
       } finally {
-        if (!imported) context.accepting = true;
+        if (!imported) context.resume();
         _changing = false;
         if (imported) notifyListeners();
       }
@@ -842,7 +866,11 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
     }),
   );
 
-  Future<GatewayResult<T>> _dispatch<T>(Future<GatewayResult<T>> Function(EduCampusGateway gateway) operation, {bool recover = false}) async {
+  Future<GatewayResult<T>> _dispatch<T>(
+    Future<GatewayResult<T>> Function(EduCampusGateway gateway) operation, {
+    bool recover = false,
+    GatewayResult<T>? Function(GatewayResult<T> result)? onAccountChanged,
+  }) async {
     final context = _active;
     final expectedGeneration = generation;
     if (Zone.current[_leaseZone] case (final _AccountContext owner, final GatewayError? error)) {
@@ -865,7 +893,9 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
     late GatewayResult<T> result;
     try { result = await _guard(() => operation(context.gateway)); }
     finally { context.release(); }
-    if (!identical(context, _active) || expectedGeneration != generation || !context.accepting) return _changed();
+    if (!identical(context, _active) || expectedGeneration != generation || !context.accepting) {
+      return onAccountChanged?.call(result) ?? _changed();
+    }
     if (!recover || result.error?.code != GatewayCode.sessionExpired || credentials == null) return result;
     final restored = revision != context.sessionRevision ? _ok(true) : await _recover(context);
     if (!restored.ok) return _fail(restored.error!.code, restored.error!.message);
@@ -873,7 +903,9 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
     context.inflight++;
     try {
       final replayed = await _guard(() => operation(context.gateway));
-      if (!identical(context, _active) || expectedGeneration != generation || !context.accepting) return _changed();
+      if (!identical(context, _active) || expectedGeneration != generation || !context.accepting) {
+        return onAccountChanged?.call(replayed) ?? _changed();
+      }
       if (replayed.error?.code == GatewayCode.sessionExpired) context.recoveryBlocked = true;
       return replayed;
     } finally { context.release(); }
@@ -940,7 +972,12 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
           if (previous == null) { await context.gateway.database.clearSession(); } else { await context.gateway.database.writeSession(previous); }
           return _changed();
         }
-        if (!identical(context.gateway.adapter, client)) context.gateway.adapter.dispose();
+        if (!identical(context.gateway.adapter, client)) {
+          if (context.gateway.adapter is KingoAdapter && client is KingoAdapter) {
+            (client as KingoAdapter).importDataSlotOffsets((context.gateway.adapter as KingoAdapter).exportDataSlotOffsets());
+          }
+          context.gateway.adapter.dispose();
+        }
         context.gateway = EduCampusGateway(database: context.gateway.database, adapter: client!, now: _now);
         context.sessionRevision++;
         _recoveryClient = null;
@@ -1019,18 +1056,38 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
   bool get canEvaluate => _active?.gateway.canEvaluate ?? false;
 
   @override
+  bool get evaluationBusy => _active?.gateway.evaluationBusy ?? false;
+
+  Future<GatewayResult<T>> _dispatchEvaluation<T>(
+    Future<GatewayResult<T>> Function(EduCampusGateway gateway, EduCancelToken effectiveCancel) operation, {
+    required bool recover,
+    EduCancelToken? cancel,
+    GatewayResult<T>? Function(GatewayResult<T> result)? onAccountChanged,
+  }) {
+    final active = _active;
+    if (_closed || active == null) return Future.value(_loginRequired());
+    if (_changing || !active.accepting) return Future.value(_changed());
+    final effectiveCancel = EduCancelToken.link(active.contextCancel, cancel);
+    return _dispatch(
+      (gateway) => operation(gateway, effectiveCancel),
+      recover: recover,
+      onAccountChanged: onAccountChanged,
+    );
+  }
+
+  @override
   Future<GatewayResult<List<EvaluationRound>>> listEvaluationRounds({EduCancelToken? cancel}) =>
-      _dispatch((gateway) => gateway.listEvaluationRounds(cancel: cancel), recover: true);
+      _dispatchEvaluation((gateway, effective) => gateway.listEvaluationRounds(cancel: effective), recover: true, cancel: cancel);
 
   @override
   Future<GatewayResult<List<EvaluationCourse>>> listEvaluationCourses(EvaluationRound round, {EduCancelToken? cancel}) =>
-      _dispatch((gateway) => gateway.listEvaluationCourses(round, cancel: cancel), recover: true);
+      _dispatchEvaluation((gateway, effective) => gateway.listEvaluationCourses(round, cancel: effective), recover: true, cancel: cancel);
 
   @override
   Future<GatewayResult<EvaluationForm>> fetchEvaluationForm(EvaluationRound round, EvaluationCourse course, {EduCancelToken? cancel}) {
     final boundGeneration = generation;
-    return _dispatch((gateway) async {
-      final result = await gateway.fetchEvaluationForm(round, course, cancel: cancel);
+    return _dispatchEvaluation((gateway, effective) async {
+      final result = await gateway.fetchEvaluationForm(round, course, cancel: effective);
       if (!result.ok || result.data == null) return result;
       final active = _active;
       if (active == null || boundGeneration != generation) return _changed();
@@ -1040,11 +1097,12 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
         fetchedAt: result.fetchedAt,
         data: result.data!.bindContext(accountGeneration: boundGeneration, sessionRevision: active.sessionRevision),
       );
-    }, recover: true);
+    }, recover: true, cancel: cancel);
   }
 
-  // 非幂等评教写入严禁 recover 自动重放（Stage 01 P0-1/P0-2）：
-  // 校验发起代次、会话修订与恢复状态，阻断跨账号与旧会话表单提交。
+  // 非幂等评教写入严禁 recover 自动重放（Stage 01 P0-1/P0-2 + R1-02）：
+  // 拒绝无绑定表单；把操作绑定到账号上下文取消令牌（_pause 同步失效）；校验代次、会话修订与恢复状态；
+  // 发送后若账号变化保留 uncertain/confirmed 语义（不误报明确未生效）。
   @override
   Future<GatewayResult<EvaluationWriteOutcome>> submitEvaluation(
     EvaluationForm form,
@@ -1055,29 +1113,69 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
     final active = _active;
     if (_closed || active == null) return Future.value(_loginRequired());
     if (_changing || !active.accepting) return Future.value(_changed());
-    if (form.accountGeneration != null && form.accountGeneration != generation) return Future.value(_changed());
+    if (form.accountGeneration == null || form.sessionRevision == null) {
+      return Future.value(_fail(GatewayCode.operationFailed, '评价表缺少会话绑定，请重新读取'));
+    }
+    if (form.accountGeneration != generation) return Future.value(_changed());
     if (active.recovery != null) return Future.value(_fail(GatewayCode.syncBusy, '会话正在恢复，请稍后再试'));
-    if (form.sessionRevision != null && form.sessionRevision != active.sessionRevision) {
+    if (form.sessionRevision != active.sessionRevision) {
       return Future.value(_ok(EvaluationWriteOutcome(
         status: EvaluationWriteStatus.rejected,
         message: '登录会话已更新，请重新读取评价表',
         tempSave: tempSave,
+        retryable: false,
       )));
     }
-    return _dispatch((gateway) {
-      final current = _active;
-      if (current == null || !identical(current, active)) return Future.value(_changed());
-      if (form.accountGeneration != null && form.accountGeneration != generation) return Future.value(_changed());
-      if (current.recovery != null) return Future.value(_fail(GatewayCode.syncBusy, '会话正在恢复，请稍后再试'));
-      if (form.sessionRevision != null && form.sessionRevision != current.sessionRevision) {
-        return Future.value(_ok(EvaluationWriteOutcome(
-          status: EvaluationWriteStatus.rejected,
-          message: '登录会话已更新，请重新读取评价表',
-          tempSave: tempSave,
-        )));
-      }
-      return gateway.submitEvaluation(form, draft, tempSave: tempSave, cancel: cancel);
-    }, recover: false);
+    return _dispatchEvaluation(
+      (gateway, effective) {
+        final current = _active;
+        if (current == null || !identical(current, active) || !current.accepting) return Future.value(_changed());
+        if (form.accountGeneration != generation) return Future.value(_changed());
+        if (current.recovery != null) return Future.value(_fail(GatewayCode.syncBusy, '会话正在恢复，请稍后再试'));
+        if (form.sessionRevision != current.sessionRevision) {
+          return Future.value(_ok(EvaluationWriteOutcome(
+            status: EvaluationWriteStatus.rejected,
+            message: '登录会话已更新，请重新读取评价表',
+            tempSave: tempSave,
+            retryable: false,
+          )));
+        }
+        return gateway.submitEvaluation(form, draft, tempSave: tempSave, cancel: effective);
+      },
+      recover: false,
+      cancel: cancel,
+      onAccountChanged: (result) {
+        final outcome = result.data;
+        if (!result.ok || outcome == null) return null;
+        if (outcome.uncertain) {
+          return GatewayResult(
+            ok: true,
+            source: result.source,
+            fetchedAt: result.fetchedAt,
+            data: EvaluationWriteOutcome(
+              status: EvaluationWriteStatus.uncertain,
+              message: tempSave ? '账号会话已变化，暂存结果未确认，请核对' : '账号会话已变化，提交结果未确认，请核对',
+              gatewayCode: GatewayCode.accountChanged,
+              tempSave: tempSave,
+            ),
+          );
+        }
+        if (outcome.confirmed) {
+          return GatewayResult(
+            ok: true,
+            source: result.source,
+            fetchedAt: result.fetchedAt,
+            data: EvaluationWriteOutcome(
+              status: EvaluationWriteStatus.confirmed,
+              message: outcome.message,
+              gatewayCode: GatewayCode.accountChanged,
+              tempSave: tempSave,
+            ),
+          );
+        }
+        return null;
+      },
+    );
   }
 
   String _stamp() => _now().toUtc().toIso8601String();
@@ -1140,7 +1238,13 @@ class _AccountContext {
   int sessionRevision = 0;
   int inflight = 0;
   bool accepting = true;
+  EduCancelToken contextCancel = EduCancelToken();
   Completer<void>? _drained;
+
+  void resume() {
+    accepting = true;
+    contextCancel = EduCancelToken();
+  }
 
   Future<void> drain() => inflight == 0 ? Future.value() : (_drained ??= Completer<void>()).future;
 

@@ -5,35 +5,48 @@ import 'package:html/parser.dart' as html_parser;
 import 'package:superxd/domain/evaluation.dart';
 
 // 青果 S902（提交教学评价表）纯协议解析与表单序列化。
-// 严格遵循 Stage 01 路线预审 P0-5：有序多值字段、不盲用固定 tableId、不吞重复字段、未识别页面明确抛 FormatException。
+// 严格遵循 Stage 01 P0-5 与 R1-01/03/08/09：
+// - 只接受已核实的 tableId 分支，缺 SetRootPath 配置或未知分支明确报错；
+// - 正确反转义 HTML 实体 → JS 字符串（含 \uXXXX / \xXX）→ JSON，按操作语义选链接并校验状态白名单；
+// - 严格校验单门表单对象绑定、题目完整性、控件原顺序与 tmpsave 控制字段唯一性；
+// - 保存回执按白名单确认成功与明确拒收，其余一律归类 uncertain。
 
 const _customNonDataTableSchools = {'10403', '12768', '11330'};
 const _altTable5529056Schools = {'10843', '13791', '11305'};
+const _verifiedTableIds = {'50058', '5529021', '5529056'};
+const _validYpFlags = {'0', '1'};
+const _validTempFlags = {'', '0', '1'};
+const _validModes = {'0', '1', '2'};
 
-// 按 wspj_tjzbpj_wjdcb.jsp 与 SetRootPath.jsp 决定课程列表的 DataTable tableId；
-// 遇不支持的定制学校 JSP 分支或无法识别的入口页时明确报错，绝不盲猜 50058。
 String resolveEvaluationTableId(String entryHtml, String rootPathJs) {
   if (!entryHtml.contains('getPjlcInfo.action') && !entryHtml.contains('wspj_tjzbpj_wjdcb')) {
     throw const FormatException('教务评教入口页格式无法识别');
   }
   final schoolCode = RegExp(r'''G_SCHOOL_CODE\s*=\s*['"]([^'"]+)['"]''').firstMatch(rootPathJs)?.group(1)?.trim() ?? '';
-  final appraiseMethod = RegExp(r'''G_Appraise_Method\s*=\s*['"]([^'"]+)['"]''').firstMatch(rootPathJs)?.group(1)?.trim().toLowerCase() ?? 'false';
+  if (schoolCode.isEmpty) {
+    throw const FormatException('缺少学校评教配置（G_SCHOOL_CODE）');
+  }
+  final appraiseMatch = RegExp(r'''G_Appraise_Method\s*=\s*['"]([^'"]+)['"]''').firstMatch(rootPathJs);
+  final appraiseMethod = appraiseMatch?.group(1)?.trim().toLowerCase() ?? 'false';
+  if (appraiseMethod != 'true' && appraiseMethod != 'false') {
+    throw const FormatException('未识别的评教模式配置（G_Appraise_Method）');
+  }
 
   if (_customNonDataTableSchools.contains(schoolCode)) {
     throw const FormatException('此学校使用定制评教页面，暂不支持');
   }
+  String target;
   if (appraiseMethod == 'true') {
-    if (entryHtml.contains('tableId=5529021')) return '5529021';
-    throw const FormatException('未识别的评教表格配置（5529021）');
+    target = '5529021';
+  } else if (_altTable5529056Schools.contains(schoolCode)) {
+    target = '5529056';
+  } else {
+    target = '50058';
   }
-  if (_altTable5529056Schools.contains(schoolCode)) {
-    if (entryHtml.contains('tableId=5529056')) return '5529056';
-    throw const FormatException('未识别的评教表格配置（5529056）');
+  if (!_verifiedTableIds.contains(target) || !entryHtml.contains('tableId=$target')) {
+    throw FormatException('未识别的评教表格配置（$target）');
   }
-  if (entryHtml.contains('tableId=50058')) return '50058';
-  final fallback = RegExp(r'DataTable\.jsp\?tableId=(\d+)').firstMatch(entryHtml)?.group(1);
-  if (fallback != null && fallback.isNotEmpty) return fallback;
-  throw const FormatException('未能识别学校评教课程列表接口');
+  return target;
 }
 
 List<EvaluationRound> parseEvaluationRounds(String body, {required String tableId}) {
@@ -79,19 +92,19 @@ List<EvaluationCourse> parseEvaluationCourses(String body, EvaluationRound round
   final trimmed = body.trim();
   if (trimmed.isEmpty) throw const FormatException('评教课程列表为空响应');
   final doc = html_parser.parse(trimmed);
-  final hasHeader = doc.querySelector('#head_kc') != null ||
-      trimmed.contains('课程/环节') ||
-      trimmed.contains('DataTable.js');
   final links = doc.querySelectorAll('a[onclick*="jxpj("]');
+  final hasExplicitEmpty = trimmed.contains('没有检索到记录') ||
+      trimmed.contains('暂无') ||
+      RegExp(r'(?:总共|共)\s*0\s*条').hasMatch(trimmed);
   if (links.isEmpty) {
-    if (hasHeader || trimmed.contains('没有检索到记录') || trimmed.contains('暂无')) {
-      return const [];
-    }
-    throw const FormatException('评教课程列表格式异常');
+    if (hasExplicitEmpty) return const [];
+    throw const FormatException('评教课程列表数据不完整或格式异常');
   }
 
-  final courses = <EvaluationCourse>[];
-  final seen = <String>{};
+  // 按稳定课程键聚合同一行的多个操作链接（如「评价」「删除暂存」「查看」），按操作语义择优，不受 DOM 顺序倒置影响（R1-03）。
+  final orderedKeys = <String>[];
+  final chosenByKey = <String, ({EvaluationCourse course, int priority})>{};
+
   for (final link in links) {
     final onclick = link.attributes['onclick'] ?? '';
     final parsed = _extractJxpjCall(onclick);
@@ -102,7 +115,16 @@ List<EvaluationCourse> parseEvaluationCourses(String body, EvaluationRound round
     final courseName = _str(jsonMap['kcmc']);
     if (courseCode.isEmpty || courseName.isEmpty) continue;
 
-    // 尝试读取同行已有分数（若有评教分数列，仅作展示用）。
+    final linkText = link.text.trim();
+    final isDeleteDraftLink = linkText.contains('删除') || linkText.contains('撤销');
+
+    final ypRaw = _str(jsonMap['ypflag']);
+    final tempRaw = _str(jsonMap['yptwflag']);
+    final statusKnown = _validYpFlags.contains(ypRaw) &&
+        _validTempFlags.contains(tempRaw) &&
+        _validModes.contains(mode) &&
+        !isDeleteDraftLink;
+
     final row = link.parent?.parent;
     var scoreText = '';
     if (row != null) {
@@ -115,6 +137,8 @@ List<EvaluationCourse> parseEvaluationCourses(String body, EvaluationRound round
       }
     }
 
+    final evaluated = ypRaw == '1';
+    final tempSaved = tempRaw == '1';
     final course = EvaluationCourse(
       roundCode: _str(jsonMap['pjlc'], fallback: round.roundCode),
       xn: _str(jsonMap['xn'], fallback: round.xn),
@@ -132,15 +156,50 @@ List<EvaluationCourse> parseEvaluationCourses(String body, EvaluationRound round
       isLeadTeacher: _str(jsonMap['sfzjjs'], fallback: '1'),
       subjectCode: _str(jsonMap['pjzt_m'], fallback: round.subjectCode),
       templateCode: _str(jsonMap['zbmb_m']),
-      evaluated: _str(jsonMap['ypflag']) == '1',
-      tempSaved: _str(jsonMap['yptwflag']) == '1',
+      evaluated: evaluated,
+      tempSaved: tempSaved,
       mode: mode,
       scoreText: scoreText,
+      statusKnown: statusKnown,
     );
-    if (seen.add(course.key)) {
-      courses.add(course);
+
+    final priority = isDeleteDraftLink
+        ? 0
+        : (!evaluated && mode == '0' && (linkText.contains('评价') || linkText.isEmpty))
+        ? 30
+        : (evaluated && (linkText.contains('查看') || mode == '2' || mode == '1'))
+        ? 25
+        : statusKnown
+        ? 15
+        : 5;
+
+    final existing = chosenByKey[course.key];
+    if (existing == null) {
+      orderedKeys.add(course.key);
+      chosenByKey[course.key] = (course: course, priority: priority);
+    } else if (priority > existing.priority) {
+      chosenByKey[course.key] = (course: course, priority: priority);
     }
   }
+
+  final courses = [for (final key in orderedKeys) chosenByKey[key]!.course];
+
+  // 分页与总数完整性核查（R1-08）：若服务端声明总记录数大于当前解析门数或存在未加载下一页，明确报错而非漏课。
+  final totalMatch = RegExp(r'(?:总共|共)\s*(\d+)\s*(?:条|门)').firstMatch(trimmed);
+  if (totalMatch != null) {
+    final declaredTotal = int.tryParse(totalMatch.group(1)!) ?? 0;
+    if (declaredTotal > courses.length) {
+      throw const FormatException('评教课程列表存在未加载分页，暂不支持提交');
+    }
+  }
+  final pageMatch = RegExp(r'第\s*(\d+)\s*/\s*(\d+)\s*页|页次[:：]\s*(\d+)\s*/\s*(\d+)').firstMatch(trimmed);
+  if (pageMatch != null) {
+    final totalPages = int.tryParse(pageMatch.group(2) ?? pageMatch.group(4) ?? '1') ?? 1;
+    if (totalPages > 1) {
+      throw const FormatException('评教课程列表超过一页，暂不支持部分加载');
+    }
+  }
+
   return courses;
 }
 
@@ -185,28 +244,86 @@ EvaluationForm parseEvaluationForm(
   }
 
   final hiddenFields = <MapEntry<String, String>>[];
+  final hiddenLookup = <String, String>{};
+  var hasConflictingTempSaveField = false;
   for (final input in formEl.querySelectorAll('input')) {
     final type = (input.attributes['type'] ?? 'text').toLowerCase();
     final name = input.attributes['name'] ?? '';
     if (type != 'hidden' || name.isEmpty || input.attributes.containsKey('disabled')) continue;
-    hiddenFields.add(MapEntry(name, input.attributes['value'] ?? ''));
+    final val = input.attributes['value'] ?? '';
+    if (name == 'wspjZbpjWjdcForm.tmpsave' || name == 'tmpsave') {
+      if (val.trim().isNotEmpty && val.trim() != '0') {
+        hasConflictingTempSaveField = true;
+      }
+      continue;
+    }
+    hiddenFields.add(MapEntry(name, val));
+    hiddenLookup.putIfAbsent(name, () => val.trim());
   }
 
   final zbTemplateCode = formEl.querySelector('#zbmb')?.attributes['value']?.trim() ?? course.templateCode;
   final wjTemplateCode = formEl.querySelector('#wjmb')?.attributes['value']?.trim() ?? '';
 
-  // 从页面内联脚本检测防全优（dj1flag）与防全同（sameflag）条件在当前学校是否激活。
+  // 核对单门评价表返回的隐藏身份字段与所请求轮次/课程/教师/教学班/类别/模板是否一致（R1-03）。
+  var formIntegrityValid = true;
+  String? integrityError;
+  void failIntegrity(String reason) {
+    if (formIntegrityValid) {
+      formIntegrityValid = false;
+      integrityError = reason;
+    }
+  }
+
+  void expectHiddenMatch(List<String> names, String expected, String label) {
+    if (expected.trim().isEmpty) return;
+    for (final name in names) {
+      final actual = hiddenLookup[name];
+      if (actual != null && actual.isNotEmpty && actual != expected.trim()) {
+        failIntegrity('评价表$label与所选课程不一致，已阻止提交');
+        return;
+      }
+    }
+  }
+
+  expectHiddenMatch(const ['pjlc', 'wspjZbpjWjdcForm.pjlc'], round.roundCode, '轮次');
+  if (course.roundCode.isNotEmpty && course.roundCode != round.roundCode) {
+    failIntegrity('课程与评价轮次不一致，已阻止提交');
+  }
+  expectHiddenMatch(const ['xn', 'wspjZbpjWjdcForm.xn'], course.xn, '学年');
+  expectHiddenMatch(const ['xq', 'wspjZbpjWjdcForm.xq'], course.xq, '学期');
+  expectHiddenMatch(const ['kcdm', 'wspjZbpjWjdcForm.kcdm'], course.courseCode, '课程');
+  expectHiddenMatch(const ['jsid', 'wspjZbpjWjdcForm.jsid'], course.teacherId, '教师');
+  expectHiddenMatch(const ['skbjdm', 'wspjZbpjWjdcForm.skbjdm'], course.classCode, '教学班');
+  expectHiddenMatch(const ['pjlb_m', 'wspjZbpjWjdcForm.pjlb_m'], course.categoryCode, '评价类别');
+  if (course.templateCode.trim().isNotEmpty && zbTemplateCode.isNotEmpty && zbTemplateCode != course.templateCode.trim()) {
+    failIntegrity('评价表模板与列表不一致，已阻止提交');
+  }
+
   final forbidAllTop = _isActiveLiteralGuard(body, 'dj1flag');
   final forbidAllSame = _isActiveLiteralGuard(body, 'sameflag');
-
   var unsupportedRequiredCount = 0;
 
   // 第一部分：指标式评价（zbtable）
   final indicators = <EvaluationIndicator>[];
-  final zbSize = int.tryParse(formEl.querySelector('#zbSize')?.attributes['value']?.trim() ?? '') ?? 0;
-  for (var i = 0; i < zbSize; i++) {
+  final rawZbSize = formEl.querySelector('#zbSize')?.attributes['value']?.trim();
+  final parsedZbSize = rawZbSize == null || rawZbSize.isEmpty ? 0 : int.tryParse(rawZbSize);
+  if (parsedZbSize == null) {
+    failIntegrity('评价指标数量格式异常');
+  }
+  final zbSize = parsedZbSize ?? 0;
+  if (zbSize < 0 || zbSize > evaluationMaxIndicators) {
+    failIntegrity('评价指标数量超出安全上限');
+  }
+  if (zbTemplateCode.isNotEmpty && zbSize == 0) {
+    failIntegrity('指标模板存在但缺少评价指标');
+  }
+  final safeZbSize = zbSize.clamp(0, evaluationMaxIndicators);
+  for (var i = 0; i < safeZbSize; i++) {
     final cell = formEl.querySelector('#pjxx$i');
-    if (cell == null) continue;
+    if (cell == null) {
+      failIntegrity('评价指标项缺失，已阻止提交');
+      continue;
+    }
     final title = _cleanQuestionTitle(_precedingRowText(cell));
     final inputs = cell.querySelectorAll('input');
     if (inputs.isEmpty) {
@@ -228,12 +345,17 @@ EvaluationForm parseEvaluationForm(
         maxScore = double.tryParse(blur.group(1)!) ?? maxScore;
         minScore = double.tryParse(blur.group(2)!) ?? minScore;
       }
+      if (!minScore.isFinite || !maxScore.isFinite || minScore < 0 || maxScore < minScore || maxScore > 1000) {
+        failIntegrity('评价指标分值范围异常');
+      }
       final step = double.tryParse(scoreInput.attributes['step']?.trim() ?? '') ?? 1.0;
       final rawVal = (scoreInput.attributes['value'] ?? '').trim();
       final initialScore = rawVal.isEmpty ? null : double.tryParse(rawVal);
+      final code = (scoreInput.attributes['zbdm'] ?? '').trim();
+      if (code.isEmpty) failIntegrity('评价指标缺少编号');
       indicators.add(EvaluationIndicator(
         index: i,
-        code: (scoreInput.attributes['zbdm'] ?? '').trim(),
+        code: code,
         gradeCode: scoreInput.attributes['djdm'] ?? ' ',
         pjfs: pjfs.isEmpty ? '01' : pjfs,
         title: title,
@@ -241,8 +363,8 @@ EvaluationForm parseEvaluationForm(
         type: inputType,
         minScore: minScore,
         maxScore: maxScore,
-        step: step > 0 ? step : 1.0,
-        initialScore: initialScore,
+        step: step > 0 && step.isFinite ? step : 1.0,
+        initialScore: initialScore != null && initialScore.isFinite ? initialScore : null,
       ));
     } else {
       final radios = inputs.where((el) => (el.attributes['type'] ?? '').toLowerCase() == 'radio').toList();
@@ -250,9 +372,12 @@ EvaluationForm parseEvaluationForm(
         unsupportedRequiredCount++;
         continue;
       }
+      if (radios.length > evaluationMaxOptionsPerItem) {
+        failIntegrity('评价指标选项数量超出上限');
+      }
       final options = <EvaluationOption>[];
       String? initialSelected;
-      for (final radio in radios) {
+      for (final radio in radios.take(evaluationMaxOptionsPerItem)) {
         final id = radio.attributes['id'] ?? '';
         final labelEl = id.isEmpty ? null : formEl.querySelector('label[for="$id"]');
         final labelText = (labelEl?.text ?? '').trim();
@@ -265,15 +390,17 @@ EvaluationForm parseEvaluationForm(
           value: value,
           label: labelText.isNotEmpty ? labelText : value,
           gradeCode: djdm,
-          numericScore: numericScore,
+          numericScore: numericScore != null && numericScore.isFinite ? numericScore : null,
           isTopGrade: djdm == '01',
         ));
       }
       final maxOpt = options.map((o) => o.numericScore).whereType<double>().fold<double>(0.0, (a, b) => a > b ? a : b);
       final minOpt = options.map((o) => o.numericScore).whereType<double>().fold<double>(maxOpt, (a, b) => a < b ? a : b);
+      final code = (radios.first.attributes['zbdm'] ?? '').trim();
+      if (code.isEmpty) failIntegrity('评价指标缺少编号');
       indicators.add(EvaluationIndicator(
         index: i,
-        code: (radios.first.attributes['zbdm'] ?? '').trim(),
+        code: code,
         gradeCode: (radios.first.attributes['djdm'] ?? '').trim(),
         pjfs: pjfs.isEmpty ? '02' : pjfs,
         title: title,
@@ -289,10 +416,25 @@ EvaluationForm parseEvaluationForm(
 
   // 第二部分：问卷式评价（wjtable）
   final questions = <EvaluationQuestion>[];
-  final wjSize = int.tryParse(formEl.querySelector('#wjSize')?.attributes['value']?.trim() ?? '') ?? 0;
-  for (var i = 0; i < wjSize; i++) {
+  final rawWjSize = formEl.querySelector('#wjSize')?.attributes['value']?.trim();
+  final parsedWjSize = rawWjSize == null || rawWjSize.isEmpty ? 0 : int.tryParse(rawWjSize);
+  if (parsedWjSize == null) {
+    failIntegrity('问卷题目数量格式异常');
+  }
+  final wjSize = parsedWjSize ?? 0;
+  if (wjSize < 0 || wjSize > evaluationMaxQuestions) {
+    failIntegrity('问卷题目数量超出安全上限');
+  }
+  if (wjTemplateCode.isNotEmpty && wjSize == 0) {
+    failIntegrity('问卷模板存在但缺少题目');
+  }
+  final safeWjSize = wjSize.clamp(0, evaluationMaxQuestions);
+  for (var i = 0; i < safeWjSize; i++) {
     final td = formEl.querySelector('#td$i');
-    if (td == null) continue;
+    if (td == null) {
+      failIntegrity('问卷题目项缺失，已阻止提交');
+      continue;
+    }
     final tdType = (td.attributes['type'] ?? '').trim().toLowerCase();
     final titleRow = formEl.querySelector('#tr$i');
     final rawTitle = titleRow?.text ?? _precedingRowText(td);
@@ -306,9 +448,11 @@ EvaluationForm parseEvaluationForm(
       }
       final required = (area.attributes['btflag'] ?? '').trim() == '1';
       final maxLen = int.tryParse(area.attributes['maxlength']?.trim() ?? '') ?? 500;
+      final code = (area.attributes['tmbh'] ?? '').trim();
+      if (code.isEmpty) failIntegrity('问卷文字题缺少题号');
       questions.add(EvaluationQuestion(
         index: i,
-        code: (area.attributes['tmbh'] ?? '').trim(),
+        code: code,
         title: title,
         type: EvaluationQuestionType.text,
         required: required,
@@ -322,11 +466,14 @@ EvaluationForm parseEvaluationForm(
         unsupportedRequiredCount++;
         continue;
       }
+      if (inputs.length > evaluationMaxOptionsPerItem) {
+        failIntegrity('问卷题目选项数量超出上限');
+      }
       final options = <EvaluationOption>[];
       final selected = <String>{};
       var required = false;
       var code = '';
-      for (final inp in inputs) {
+      for (final inp in inputs.take(evaluationMaxOptionsPerItem)) {
         final id = inp.attributes['id'] ?? '';
         final labelEl = id.isEmpty ? null : formEl.querySelector('label[for="$id"]');
         final labelText = (labelEl?.text ?? '').trim();
@@ -340,6 +487,7 @@ EvaluationForm parseEvaluationForm(
           numericScore: _parseScoreLabel(labelText),
         ));
       }
+      if (code.isEmpty) failIntegrity('问卷选择题缺少题号');
       questions.add(EvaluationQuestion(
         index: i,
         code: code,
@@ -351,7 +499,7 @@ EvaluationForm parseEvaluationForm(
         initialSelected: selected,
       ));
     } else {
-      if (td.innerHtml.contains("btflag='1'") || td.innerHtml.contains('btflag="1"')) {
+      if (td.innerHtml.contains("btflag='1'") || td.innerHtml.contains('btflag="1"') || td.querySelectorAll('input,select,textarea').isNotEmpty) {
         unsupportedRequiredCount++;
       }
     }
@@ -360,6 +508,15 @@ EvaluationForm parseEvaluationForm(
   if (indicators.isEmpty && questions.isEmpty) {
     throw const FormatException('教学评价表未包含任何评价题目');
   }
+  if (round.hasIndicator && zbSize > 0 && indicators.length != zbSize) {
+    failIntegrity('评价指标解析不完整');
+  }
+  if (round.hasQuestionnaire && wjSize > 0 && questions.length != wjSize) {
+    failIntegrity('问卷题目解析不完整');
+  }
+
+  // 记录原始 DOM 控件顺序槽位，保证 buildEvaluationSubmitFields 按成功控件真实顺序输出（R1-09）。
+  final controlSlots = _collectControlSlots(formEl, indicators, questions);
 
   final saveButton = formEl.querySelector('#butSave');
   final readOnly = course.evaluated || saveButton == null || saveButton.attributes.containsKey('disabled');
@@ -373,14 +530,74 @@ EvaluationForm parseEvaluationForm(
     questions: questions,
     hiddenFields: hiddenFields,
     formReferer: formReferer,
+    controlSlots: controlSlots,
     forbidAllTop: forbidAllTop,
     forbidAllSame: forbidAllSame,
     readOnly: readOnly,
     unsupportedRequiredCount: unsupportedRequiredCount,
+    formIntegrityValid: formIntegrityValid,
+    integrityError: integrityError,
+    hasConflictingTempSaveField: hasConflictingTempSaveField,
   );
 }
 
-// 构造与 wspj_tjzbpj_wjdcb_pj.jsp 的 save()/saveSub() 一致的有序表单字段列表（保留重复字段与精确分隔符）。
+List<EvaluationControlSlot> _collectControlSlots(
+  Element formEl,
+  List<EvaluationIndicator> indicators,
+  List<EvaluationQuestion> questions,
+) {
+  final indicatorIndices = {for (final item in indicators) item.index};
+  final questionIndices = {for (final q in questions) q.index};
+  final emittedInd = <int>{};
+  final emittedQ = <int>{};
+  final slots = <EvaluationControlSlot>[];
+
+  void walk(Element el) {
+    final tag = el.localName?.toLowerCase();
+    final id = el.attributes['id'] ?? '';
+    if (tag == 'td' && id.startsWith('pjxx')) {
+      final idx = int.tryParse(id.substring(4));
+      if (idx != null && indicatorIndices.contains(idx) && emittedInd.add(idx)) {
+        slots.add(EvaluationControlSlot.indicator(idx));
+        return;
+      }
+    }
+    if (tag == 'td' && id.startsWith('td')) {
+      final idx = int.tryParse(id.substring(2));
+      if (idx != null && questionIndices.contains(idx) && emittedQ.add(idx)) {
+        slots.add(EvaluationControlSlot.question(idx));
+        return;
+      }
+    }
+    if (tag == 'input') {
+      final type = (el.attributes['type'] ?? 'text').toLowerCase();
+      final name = el.attributes['name'] ?? '';
+      if (type == 'hidden' &&
+          name.isNotEmpty &&
+          !el.attributes.containsKey('disabled') &&
+          name != 'wspjZbpjWjdcForm.tmpsave' &&
+          name != 'tmpsave') {
+        slots.add(EvaluationControlSlot.hidden(name, el.attributes['value'] ?? ''));
+      }
+      return;
+    }
+    for (final child in el.children) {
+      walk(child);
+    }
+  }
+
+  walk(formEl);
+  for (final item in indicators) {
+    if (emittedInd.add(item.index)) slots.add(EvaluationControlSlot.indicator(item.index));
+  }
+  for (final q in questions) {
+    if (emittedQ.add(q.index)) slots.add(EvaluationControlSlot.question(q.index));
+  }
+  return slots;
+}
+
+// 构造与 wspj_tjzbpj_wjdcb_pj.jsp 的 save()/saveSub() 一致的有序表单字段列表：
+// 按原始 DOM 控件顺序输出，强制剥离上游 tmpsave 并由 tempSave 参数唯一决定控制字段（R1-09）。
 List<MapEntry<String, String>> buildEvaluationSubmitFields(
   EvaluationForm form,
   EvaluationDraft draft, {
@@ -398,7 +615,7 @@ List<MapEntry<String, String>> buildEvaluationSubmitFields(
       }
     } else {
       final score = draft.indicatorScores[item.index];
-      if (score != null) {
+      if (score != null && score.isFinite) {
         final formatted = formatEvaluationScore(score);
         zbBuf.write('$formatted@${item.code}@${item.gradeCode};');
         totalCj += score;
@@ -420,8 +637,7 @@ List<MapEntry<String, String>> buildEvaluationSubmitFields(
         }
       case EvaluationQuestionType.text:
         final text = draft.questionTexts[q.index] ?? '';
-        final clipped = text.length > q.maxLength ? text.substring(0, q.maxLength) : text;
-        final encoded = clipped.isEmpty ? '' : Uri.encodeComponent(clipped);
+        final encoded = text.isEmpty ? '' : Uri.encodeComponent(text);
         wjTextBuf.write('${q.code}@#@$encoded;');
     }
   }
@@ -442,21 +658,21 @@ List<MapEntry<String, String>> buildEvaluationSubmitFields(
 
   final fields = <MapEntry<String, String>>[];
   final seenOverride = <String>{};
-  for (final entry in form.hiddenFields) {
-    if (overrides.containsKey(entry.key)) {
-      fields.add(MapEntry(entry.key, overrides[entry.key]!));
-      seenOverride.add(entry.key);
+  final indicatorByIndex = {for (final item in form.indicators) item.index: item};
+  final questionByIndex = {for (final q in form.questions) q.index: q};
+
+  void emitHidden(String name, String value) {
+    if (name == 'wspjZbpjWjdcForm.tmpsave' || name == 'tmpsave') return;
+    if (overrides.containsKey(name)) {
+      if (seenOverride.add(name)) {
+        fields.add(MapEntry(name, overrides[name]!));
+      }
     } else {
-      fields.add(entry);
-    }
-  }
-  for (final entry in overrides.entries) {
-    if (!seenOverride.contains(entry.key)) {
-      fields.add(entry);
+      fields.add(MapEntry(name, value));
     }
   }
 
-  for (final item in form.indicators) {
+  void emitIndicator(EvaluationIndicator item) {
     if (item.type == EvaluationIndicatorType.radio) {
       final value = draft.indicatorOptions[item.index] ?? '';
       if (value.isNotEmpty) fields.add(MapEntry(item.inputName, value));
@@ -466,7 +682,7 @@ List<MapEntry<String, String>> buildEvaluationSubmitFields(
     }
   }
 
-  for (final q in form.questions) {
+  void emitQuestion(EvaluationQuestion q) {
     switch (q.type) {
       case EvaluationQuestionType.radio:
       case EvaluationQuestionType.checkbox:
@@ -477,8 +693,38 @@ List<MapEntry<String, String>> buildEvaluationSubmitFields(
           }
         }
       case EvaluationQuestionType.text:
-        final text = draft.questionTexts[q.index] ?? '';
-        fields.add(MapEntry(q.inputName, text.length > q.maxLength ? text.substring(0, q.maxLength) : text));
+        fields.add(MapEntry(q.inputName, draft.questionTexts[q.index] ?? ''));
+    }
+  }
+
+  if (form.controlSlots.isNotEmpty) {
+    for (final slot in form.controlSlots) {
+      switch (slot.kind) {
+        case EvaluationControlSlotKind.hidden:
+          emitHidden(slot.name, slot.value);
+        case EvaluationControlSlotKind.indicator:
+          final item = indicatorByIndex[slot.index];
+          if (item != null) emitIndicator(item);
+        case EvaluationControlSlotKind.question:
+          final q = questionByIndex[slot.index];
+          if (q != null) emitQuestion(q);
+      }
+    }
+  } else {
+    for (final entry in form.hiddenFields) {
+      emitHidden(entry.key, entry.value);
+    }
+    for (final item in form.indicators) {
+      emitIndicator(item);
+    }
+    for (final q in form.questions) {
+      emitQuestion(q);
+    }
+  }
+
+  for (final entry in overrides.entries) {
+    if (seenOverride.add(entry.key)) {
+      fields.add(entry);
     }
   }
 
@@ -492,42 +738,65 @@ String encodeOrderedForm(List<MapEntry<String, String>> fields) => fields
     .map((entry) => '${Uri.encodeQueryComponent(entry.key)}=${Uri.encodeQueryComponent(entry.value)}')
     .join('&');
 
+// 保存回执严格白名单判定（R1-01 + P2-04）：
+// - 仅 status == "200" 确认成功；
+// - 仅已核实拒收状态（400/403/500）且带明确业务原因归类 rejected（已评/截止等终态标 retryable: false，采用本地受控文案）；
+// - 空 JSON、缺 status、未知业务码或非 JSON 一律归类 uncertain（禁止重试）。
 EvaluationWriteOutcome parseEvaluationSaveResponse(String body, {required bool tempSave}) {
   final trimmed = body.trim();
+  final uncertainMsg = tempSave ? '暂存结果未确认，请刷新核对' : '提交结果未确认，请刷新核对';
   if (trimmed.isEmpty) {
-    return EvaluationWriteOutcome(
-      status: EvaluationWriteStatus.uncertain,
-      message: tempSave ? '暂存结果未确认，请刷新核对' : '提交结果未确认，请刷新核对',
-      tempSave: tempSave,
-    );
+    return EvaluationWriteOutcome(status: EvaluationWriteStatus.uncertain, message: uncertainMsg, tempSave: tempSave);
   }
   try {
     final decoded = jsonDecode(trimmed);
     if (decoded is! Map) {
-      return EvaluationWriteOutcome(
-        status: EvaluationWriteStatus.uncertain,
-        message: tempSave ? '暂存结果未确认，请刷新核对' : '提交结果未确认，请刷新核对',
-        tempSave: tempSave,
-      );
+      return EvaluationWriteOutcome(status: EvaluationWriteStatus.uncertain, message: uncertainMsg, tempSave: tempSave);
     }
     final status = '${decoded['status'] ?? ''}'.trim();
-    final message = '${decoded['message'] ?? ''}'.trim();
+    final rawMessage = '${decoded['message'] ?? ''}'.trim();
     if (status == '200') {
       return EvaluationWriteOutcome(
         status: EvaluationWriteStatus.confirmed,
-        message: message.isEmpty ? (tempSave ? '已暂存' : '已提交') : message,
+        message: tempSave ? '已暂存' : '已提交',
         tempSave: tempSave,
       );
     }
+    if (status == '400' || status == '403' || status == '500') {
+      if (rawMessage.contains('已评') || rawMessage.contains('重复')) {
+        return EvaluationWriteOutcome(
+          status: EvaluationWriteStatus.rejected,
+          message: '该课程已完成评价，请刷新核对',
+          tempSave: tempSave,
+          retryable: false,
+        );
+      }
+      if (rawMessage.contains('截止') || rawMessage.contains('关闭') || rawMessage.contains('不在') || rawMessage.contains('未开放')) {
+        return EvaluationWriteOutcome(
+          status: EvaluationWriteStatus.rejected,
+          message: '当前不在评价时间内',
+          tempSave: tempSave,
+          retryable: false,
+        );
+      }
+      if (rawMessage.isNotEmpty && !rawMessage.contains('成功')) {
+        return EvaluationWriteOutcome(
+          status: EvaluationWriteStatus.rejected,
+          message: tempSave ? '教务未接受暂存，请核对内容后重试' : '教务未接受本次评价，请重试',
+          tempSave: tempSave,
+          retryable: true,
+        );
+      }
+    }
     return EvaluationWriteOutcome(
-      status: EvaluationWriteStatus.rejected,
-      message: message.isEmpty ? (tempSave ? '暂存失败' : '教务未接受本次评价') : message,
+      status: EvaluationWriteStatus.uncertain,
+      message: uncertainMsg,
       tempSave: tempSave,
     );
   } on FormatException {
     return EvaluationWriteOutcome(
       status: EvaluationWriteStatus.uncertain,
-      message: tempSave ? '暂存结果未确认，请刷新核对' : '提交结果未确认，请刷新核对',
+      message: uncertainMsg,
       tempSave: tempSave,
     );
   }
@@ -542,6 +811,53 @@ Map<String, Object?>? _decodeJsonMap(String raw) {
   }
 }
 
+// 正确解析 JS 字符串字面量（含 \uXXXX、\xXX、\"、\'、\\、\n 等转义，R1-08）。
+String _unescapeJsString(String raw) {
+  final buf = StringBuffer();
+  for (var i = 0; i < raw.length; i++) {
+    final ch = raw[i];
+    if (ch != r'\' || i + 1 >= raw.length) {
+      buf.write(ch);
+      continue;
+    }
+    final next = raw[++i];
+    switch (next) {
+      case 'u' when i + 4 < raw.length:
+        final hex = raw.substring(i + 1, i + 5);
+        final code = int.tryParse(hex, radix: 16);
+        if (code != null) {
+          buf.writeCharCode(code);
+          i += 4;
+        } else {
+          buf.write(r'\u');
+        }
+      case 'x' when i + 2 < raw.length:
+        final hex = raw.substring(i + 1, i + 3);
+        final code = int.tryParse(hex, radix: 16);
+        if (code != null) {
+          buf.writeCharCode(code);
+          i += 2;
+        } else {
+          buf.write(r'\x');
+        }
+      case 'n':
+        buf.write('\n');
+      case 'r':
+        buf.write('\r');
+      case 't':
+        buf.write('\t');
+      case '"':
+      case "'":
+      case r'\':
+      case '/':
+        buf.write(next);
+      default:
+        buf.write(next);
+    }
+  }
+  return buf.toString();
+}
+
 (Map<String, Object?>, String)? _extractJxpjCall(String onclick) {
   final start = onclick.indexOf('jxpj(');
   if (start < 0) return null;
@@ -549,13 +865,13 @@ Map<String, Object?>? _decodeJsonMap(String raw) {
   if (args.isEmpty) return null;
   final quote = args[0];
   if (quote != '"' && quote != "'") return null;
-  final buf = StringBuffer();
+  final rawJs = StringBuffer();
   var i = 1;
   var escaped = false;
   for (; i < args.length; i++) {
     final ch = args[i];
     if (escaped) {
-      buf.write(ch);
+      rawJs..write(r'\')..write(ch);
       escaped = false;
       continue;
     }
@@ -567,9 +883,10 @@ Map<String, Object?>? _decodeJsonMap(String raw) {
       i++;
       break;
     }
-    buf.write(ch);
+    rawJs.write(ch);
   }
-  final jsonMap = _decodeJsonMap(buf.toString());
+  final unescaped = _unescapeJsString(rawJs.toString());
+  final jsonMap = _decodeJsonMap(unescaped);
   if (jsonMap == null) return null;
   final rest = args.substring(i);
   final modeMatch = RegExp(r'''^\s*,\s*['"]?([^'")\s]+)['"]?''').firstMatch(rest);

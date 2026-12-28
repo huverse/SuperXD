@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import 'package:superxd/application/campus_evaluation.dart';
 import 'package:superxd/application/campus_sync.dart';
 import 'package:superxd/domain/auto_sync.dart';
 import 'package:superxd/domain/campus_gateway.dart';
@@ -98,14 +99,18 @@ class AutoSync extends ChangeNotifier {
 
   static bool _always() => true;
 
+  bool _evaluationActive() => CampusEvaluationRunner.activeRuns > 0 || gateway.evaluationBusy;
+
   Future<void> _runIfDue(bool foreground, int generation, bool Function() keepGoing) async {
     bool sameAccount() => _generation() == generation;
     final read = await gateway.readAutoSync();
     if (!read.ok || read.data == null || !sameAccount()) return;
     final current = read.data!, now = _clock();
-    if (!autoSyncDue(current, now, foreground: foreground) || CampusSync.activeRuns > 0 || !keepGoing()) return;
+    // 评教进行中主动让路，不推进同步到期时间、不写入失败记录（R1-12）。
+    if (!autoSyncDue(current, now, foreground: foreground) || CampusSync.activeRuns > 0 || _evaluationActive() || !keepGoing()) return;
     final years = current.setting.years ?? await _currentYear();
     final previous = current.status;
+    if (!sameAccount() || CampusSync.activeRuns > 0 || _evaluationActive() || !keepGoing()) return;
     if (years == null) {
       await _record(AutoSyncStatus(lastAttemptAt: now, state: AutoSyncState.failed, message: '还没有学期，先在今天页手动同步一次'), current, generation);
       return;
@@ -119,9 +124,9 @@ class AutoSync extends ChangeNotifier {
     final report = await gateway.keepSessionDuring(() => _sync.run(
       contents: current.setting.contents,
       years: years,
-      // 有人手动同步了就让路（下一个检查点停下，手动那轮等这里收尾再发请求），不和它抢同一个教务会话；换了账号或组合根叫停也停。
+      // 有人手动同步或开始评教就让路（下一个检查点停下），不抢同一个教务会话；换了账号或组合根叫停也停。
       yields: true,
-      isActive: () => CampusSync.activeRuns == 1 && sameAccount() && keepGoing(),
+      isActive: () => CampusSync.activeRuns == 1 && !_evaluationActive() && sameAccount() && keepGoing(),
       // 冲突时不覆盖：教务这份和上次同步的一样（只是你自己改过）就悄悄保留本地、以后也不问；教务确有新改动才留到打扰时机问。
       resolveSchedule: (term, plan, courses) async => KeepLocal(remember: plan.base != null && fingerprint(plan.base!) == fingerprint(courses)),
       // 采用别的学期的作息必须本人确认，自动同步不改作息来源。
@@ -132,7 +137,11 @@ class AutoSync extends ChangeNotifier {
       campusLog('[AutoSync] action=finish skipped=account_changed');
       return;
     }
-    final status = _statusOf(report, now, previous);
+    // 若在刚启动窗口被评教抢占（未完成任何有效同步且仅遇到 SYNC_BUSY 或立即让路），还原上次尝试时间，不白白消耗一个同步周期。
+    final yieldedToEvaluation = report.cancelled &&
+        _evaluationActive() &&
+        report.items.every((item) => item.code == GatewayCode.syncBusy);
+    final status = yieldedToEvaluation ? previous : _statusOf(report, now, previous);
     campusLog('[AutoSync] action=finish state=${status.state?.name} cancelled=${report.cancelled} items=${report.items.length} unfinished=${report.unfinished.length}');
     await _record(status, current, generation);
     await _reloadHeld(generation);

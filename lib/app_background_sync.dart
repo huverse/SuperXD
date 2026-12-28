@@ -892,7 +892,8 @@ class ForegroundSync {
       if (cancelled) return;
       cancelled = true;
       resources.stop();
-      if (inEducation && gateway is AccountGateway && gateway.generation == generation) gateway.cancelActiveRequests();
+      // 仅中断属于教务同步的在途请求，避免系统叫停后台同步时误伤同账号独立运行的前台评教操作（R1-12）。
+      if (inEducation && gateway is AccountGateway && gateway.generation == generation) gateway.cancelSyncRequests();
     }
     _activeOhosRunId = ohosRunId;
     _activeOhosCancelled = false;

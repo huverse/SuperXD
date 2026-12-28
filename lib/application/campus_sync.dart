@@ -147,6 +147,7 @@ class CampusSync {
         onProgress?.call(const CampusSyncProgress('正在等自动同步停下'));
         await Future.wait([..._yielding]);
       }
+      if (yields && !isActive()) return const CampusSyncReport([], cancelled: true);
       // 显式同步才刷新学期，防止本地列表过期导致漏同步新学期。
       // [人工决策-2026-09-25 14:45:43] 进度只报告已有任务阶段，不改同步范围、顺序和确认规则，不生成假百分比。
       onProgress?.call(const CampusSyncProgress('正在刷新学期列表'));
