@@ -84,6 +84,8 @@ final Map<IconData, String> _symbols = {
   CampusIcons.lab: 'flask',
   CampusIcons.handwriting: 'pencil.and.outline',
   CampusIcons.academic: 'graduationcap',
+  CampusIcons.evaluation: 'list.bullet.clipboard',
+  CampusIcons.saveDraft: 'square.and.arrow.down',
   CampusIcons.pendingSync: 'calendar.badge.clock',
   CampusIcons.installFile: 'doc.badge.arrow.up',
   CampusIcons.web: 'globe',

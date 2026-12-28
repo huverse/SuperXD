@@ -308,6 +308,9 @@ class Walk:
         self.tab("/service")
         self.enter("/academic", "学业")
         for path, title in self.entries["academic"].items():
+            if not any(node.text == title and node.clickable for node in self.screen):
+                self.save(step=path, status="not_visible")
+                continue
             self.enter(path, title)
             if path == "/schedule":
                 self.enter("manage", "管理课程")

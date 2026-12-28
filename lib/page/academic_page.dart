@@ -211,9 +211,10 @@ class _AcademicPageState extends State<AcademicPage> {
           ],
           const SizedBox(height: 16),
           CampusSurface(padding: EdgeInsets.zero, child: Column(children: [
-            // 各项数据的入口来自学业功能登记（academic_catalog.dart）。
+            // 各项数据的入口来自学业功能登记（academic_catalog.dart），按当前学校/适配能力显隐。
             for (final feature in academicFeatures)
-              ListTile(contentPadding: rowPadding, leading: CampusIcon(feature.icon), title: Text(feature.title), trailing: const CampusIcon(CampusIcons.next), onTap: () => _open(feature.path)),
+              if (feature.isVisible(widget.gateway))
+                ListTile(contentPadding: rowPadding, leading: CampusIcon(feature.icon), title: Text(feature.title), trailing: const CampusIcon(CampusIcons.next), onTap: () => _open(feature.path)),
           ])),
           const SizedBox(height: 16),
           CampusSurface(padding: EdgeInsets.zero, child: Column(children: [

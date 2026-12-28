@@ -7,6 +7,8 @@ import 'package:go_router/go_router.dart';
 
 import 'package:superxd/app_services.dart';
 import 'package:superxd/app_session.dart';
+import 'package:superxd/domain/campus_gateway.dart';
+import 'package:superxd/domain/evaluation.dart';
 import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/page/academic_catalog.dart';
 import 'package:superxd/playground/playground_catalog.dart';
@@ -34,51 +36,73 @@ Iterable<String> _paths(List<RouteBase> routes) sync* {
   }
 }
 
+class _EvaluationFixtureAccounts extends FixtureAccounts implements EvaluationPort {
+  _EvaluationFixtureAccounts(super.inner, {required super.signedIn});
+  @override
+  bool get canEvaluate => true;
+  @override
+  Future<GatewayResult<List<EvaluationRound>>> listEvaluationRounds({EduCancelToken? cancel}) async =>
+      const GatewayResult(ok: true, source: 'edu', fetchedAt: 'stamp', data: []);
+  @override
+  Future<GatewayResult<List<EvaluationCourse>>> listEvaluationCourses(EvaluationRound round, {EduCancelToken? cancel}) async =>
+      const GatewayResult(ok: true, source: 'edu', fetchedAt: 'stamp', data: []);
+  @override
+  Future<GatewayResult<EvaluationForm>> fetchEvaluationForm(EvaluationRound round, EvaluationCourse course, {EduCancelToken? cancel}) async =>
+      const GatewayResult(ok: false, source: 'local', fetchedAt: 'stamp', error: GatewayError(code: 'OPERATION_FAILED', message: 'fixture'));
+  @override
+  Future<GatewayResult<EvaluationWriteOutcome>> submitEvaluation(EvaluationForm form, EvaluationDraft draft, {bool tempSave = false, EduCancelToken? cancel}) async =>
+      const GatewayResult(ok: false, source: 'local', fetchedAt: 'stamp', error: GatewayError(code: 'OPERATION_FAILED', message: 'fixture'));
+}
+
 void main() {
   for (final signedIn in [false, true]) {
-    testWidgets('会话恢复与教务登录状态 $signedIn 下逐项核对路由门禁和灰度入口', (tester) async {
-      const anchor = SizedBox();
-      await tester.pumpWidget(anchor);
-      final context = tester.element(find.byWidget(anchor));
-      final session = AppSession(FixtureAccounts(FixtureCampusGateway(readText: (_) async => throw StateError('unexpected read')), signedIn: signedIn));
-      final gate = _Gate();
-      final toolbox = ToolboxRuntime(catalog: toolboxCatalog, features: gate);
-      final playground = PlaygroundStore.memory();
-      final router = buildRouter(session: session, services: AppServices(features: gate), toolbox: toolbox, playground: playground);
-      addTearDown(session.dispose);
-      addTearDown(toolbox.close);
-      addTearDown(playground.dispose);
-      addTearDown(router.dispose);
+    for (final canEvaluate in [false, true]) {
+      testWidgets('会话恢复与教务登录状态 $signedIn（评教能力 $canEvaluate）下逐项核对路由门禁和灰度入口', (tester) async {
+        const anchor = SizedBox();
+        await tester.pumpWidget(anchor);
+        final context = tester.element(find.byWidget(anchor));
+        final inner = FixtureCampusGateway(readText: (_) async => throw StateError('unexpected read'));
+        final session = AppSession(canEvaluate ? _EvaluationFixtureAccounts(inner, signedIn: signedIn) : FixtureAccounts(inner, signedIn: signedIn));
+        final gate = _Gate();
+        final toolbox = ToolboxRuntime(catalog: toolboxCatalog, features: gate);
+        final playground = PlaygroundStore.memory();
+        final router = buildRouter(session: session, services: AppServices(features: gate), toolbox: toolbox, playground: playground);
+        addTearDown(session.dispose);
+        addTearDown(toolbox.close);
+        addTearDown(playground.dispose);
+        addTearDown(router.dispose);
 
-      final config = router.configuration;
-      Future<String?> redirect(String path) async {
-        final match = config.findMatch(Uri.parse(path));
-        expect(match.isError, isFalse, reason: path);
-        return config.topRedirect(context, config.buildTopLevelGoRouterState(match));
-      }
+        final config = router.configuration;
+        Future<String?> redirect(String path) async {
+          final match = config.findMatch(Uri.parse(path));
+          expect(match.isError, isFalse, reason: path);
+          return config.topRedirect(context, config.buildTopLevelGoRouterState(match));
+        }
 
-      final paths = _paths(config.routes).expand((path) => path == '/legal/:kind'
-          ? ['/legal/privacy', '/legal/service'] : [path]).toList();
-      for (final path in paths) {
-        expect(await redirect(path), path == '/boot' ? null : '/boot', reason: path);
-      }
-      await session.restore();
-      expect(await redirect('/toolbox/lab'), '/toolbox');
-      expect(await redirect('/toolbox/lab/panache'), '/toolbox');
-      expect(await redirect('/toolbox/manga'), '/toolbox');
-      expect(await redirect('/toolbox/cinema/anime'), '/toolbox/cinema');
-      expect(await redirect('/toolbox/life/pangguai'), '/toolbox/life');
-      gate.enabled = true;
-      for (final path in paths) {
-        final public = path.startsWith('/legal/') || path.startsWith('/toolbox') || path.startsWith('/playground');
-        final expected = switch (path) {
-          '/boot' => signedIn ? '/today' : '/login',
-          '/login' => signedIn ? '/today' : null,
-          _ => signedIn || public ? null : '/login',
-        };
-        expect(await redirect(path), expected, reason: path);
-      }
-    });
+        final paths = _paths(config.routes).expand((path) => path == '/legal/:kind'
+            ? ['/legal/privacy', '/legal/service'] : [path]).toList();
+        for (final path in paths) {
+          expect(await redirect(path), path == '/boot' ? null : '/boot', reason: path);
+        }
+        await session.restore();
+        expect(await redirect('/toolbox/lab'), '/toolbox');
+        expect(await redirect('/toolbox/lab/panache'), '/toolbox');
+        expect(await redirect('/toolbox/manga'), '/toolbox');
+        expect(await redirect('/toolbox/cinema/anime'), '/toolbox/cinema');
+        expect(await redirect('/toolbox/life/pangguai'), '/toolbox/life');
+        gate.enabled = true;
+        for (final path in paths) {
+          final public = path.startsWith('/legal/') || path.startsWith('/toolbox') || path.startsWith('/playground');
+          final expected = switch (path) {
+            '/boot' => signedIn ? '/today' : '/login',
+            '/login' => signedIn ? '/today' : null,
+            '/evaluation' => signedIn ? (canEvaluate ? null : '/academic') : '/login',
+            _ => signedIn || public ? null : '/login',
+          };
+          expect(await redirect(path), expected, reason: path);
+        }
+      });
+    }
   }
 
   testWidgets('鸿蒙真机走查清单覆盖实际路由、工具子模块、快捷入口与自由模式游戏', (tester) async {

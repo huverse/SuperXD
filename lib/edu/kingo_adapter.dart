@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/edu_adapter.dart';
+import 'package:superxd/domain/evaluation.dart';
 import 'package:superxd/domain/gateway_code.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/school_profile.dart';
@@ -11,7 +12,7 @@ import 'package:superxd/edu/login_rules.dart';
 import 'package:superxd/edu/parse_grades.dart';
 
 // 青果协议的语义边界；原客户端里的网络顺序和解析 isolate 保持不变。
-class KingoAdapter implements EduAdapter, EduPasswordAdapter {
+class KingoAdapter implements EduAdapter, EduPasswordAdapter, EduEvaluationAdapter {
   KingoAdapter({SchoolProfile school = builtinKingoSchool, KingoClient? client})
       : client = client ?? KingoClient(school: school), school = client == null ? school : school.withOrigin(client.base);
   final KingoClient client;
@@ -82,6 +83,20 @@ class KingoAdapter implements EduAdapter, EduPasswordAdapter {
   Future<CaptchaView> refreshPasswordChangeCaptcha() => _call(client.refreshPasswordChangeCaptcha);
   @override
   void cancelPasswordChange() => client.cancelPasswordChange();
+  @override
+  bool get supportsEvaluation => school.options['supportsEvaluation'] == true;
+  @override
+  Future<List<EvaluationRound>> listEvaluationRounds({EduCancelToken? cancel}) =>
+      _call(() => client.fetchEvaluationRounds(cancel: cancel));
+  @override
+  Future<List<EvaluationCourse>> listEvaluationCourses(EvaluationRound round, {EduCancelToken? cancel}) =>
+      _call(() => client.fetchEvaluationCourses(round, cancel: cancel));
+  @override
+  Future<EvaluationForm> fetchEvaluationForm(EvaluationRound round, EvaluationCourse course, {EduCancelToken? cancel}) =>
+      _call(() => client.fetchEvaluationForm(round, course, cancel: cancel));
+  @override
+  Future<EvaluationWriteOutcome> submitEvaluation(EvaluationForm form, EvaluationDraft draft, {bool tempSave = false, EduCancelToken? cancel}) =>
+      _call(() => client.submitEvaluation(form, draft, tempSave: tempSave, cancel: cancel));
   @override
   Future<CaptchaView> refreshCaptcha() => _call(() async => _captcha(await client.fetchCaptcha()));
   CaptchaView _captcha(CaptchaViewData value) => CaptchaView(prompt: value.prompt, hint: value.hint, contentType: value.contentType, imageBase64: value.imageBase64);

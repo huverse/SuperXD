@@ -1,4 +1,6 @@
 import 'package:superxd/domain/auto_sync.dart';
+import 'package:superxd/domain/evaluation.dart';
+import 'package:superxd/domain/gateway_code.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/sync_record.dart';
 
@@ -384,4 +386,47 @@ extension CampusGatewayWarm on CampusGateway {
 // 一轮同步中所有教务请求共用开始时的适配版本。
 abstract interface class EduSyncLease {
   Future<T> withSyncAdapter<T>(Future<T> Function() run);
+}
+
+// 可选的教学评价能力端口（同 WarmCampusGateway 模式，不改动 CampusGateway 接口签名与旧测试替身）。
+abstract interface class EvaluationPort {
+  bool get canEvaluate;
+  Future<GatewayResult<List<EvaluationRound>>> listEvaluationRounds({EduCancelToken? cancel});
+  Future<GatewayResult<List<EvaluationCourse>>> listEvaluationCourses(EvaluationRound round, {EduCancelToken? cancel});
+  Future<GatewayResult<EvaluationForm>> fetchEvaluationForm(EvaluationRound round, EvaluationCourse course, {EduCancelToken? cancel});
+  Future<GatewayResult<EvaluationWriteOutcome>> submitEvaluation(EvaluationForm form, EvaluationDraft draft, {bool tempSave = false, EduCancelToken? cancel});
+}
+
+extension CampusGatewayEvaluation on CampusGateway {
+  bool get canEvaluate => switch (this) {
+    final EvaluationPort port => port.canEvaluate,
+    _ => false,
+  };
+
+  GatewayResult<T> _unsupportedEvaluation<T>() => const GatewayResult(
+    ok: false,
+    source: 'local',
+    fetchedAt: '',
+    error: GatewayError(code: GatewayCode.adapterUnsupported, message: '当前学校暂不支持教学评价'),
+  );
+
+  Future<GatewayResult<List<EvaluationRound>>> listEvaluationRounds({EduCancelToken? cancel}) => switch (this) {
+    final EvaluationPort port => port.listEvaluationRounds(cancel: cancel),
+    _ => Future.value(_unsupportedEvaluation()),
+  };
+
+  Future<GatewayResult<List<EvaluationCourse>>> listEvaluationCourses(EvaluationRound round, {EduCancelToken? cancel}) => switch (this) {
+    final EvaluationPort port => port.listEvaluationCourses(round, cancel: cancel),
+    _ => Future.value(_unsupportedEvaluation()),
+  };
+
+  Future<GatewayResult<EvaluationForm>> fetchEvaluationForm(EvaluationRound round, EvaluationCourse course, {EduCancelToken? cancel}) => switch (this) {
+    final EvaluationPort port => port.fetchEvaluationForm(round, course, cancel: cancel),
+    _ => Future.value(_unsupportedEvaluation()),
+  };
+
+  Future<GatewayResult<EvaluationWriteOutcome>> submitEvaluation(EvaluationForm form, EvaluationDraft draft, {bool tempSave = false, EduCancelToken? cancel}) => switch (this) {
+    final EvaluationPort port => port.submitEvaluation(form, draft, tempSave: tempSave, cancel: cancel),
+    _ => Future.value(_unsupportedEvaluation()),
+  };
 }

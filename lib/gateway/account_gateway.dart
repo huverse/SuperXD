@@ -11,6 +11,7 @@ import 'package:superxd/gateway/account_access.dart';
 import 'package:superxd/domain/account.dart';
 import 'package:superxd/domain/auto_sync.dart';
 import 'package:superxd/domain/campus_gateway.dart';
+import 'package:superxd/domain/evaluation.dart';
 import 'package:superxd/gateway/edu_campus_gateway.dart';
 import 'package:superxd/domain/edu_adapter.dart';
 import 'package:superxd/local/account_store.dart';
@@ -27,7 +28,7 @@ import 'package:superxd/edu/script_adapter.dart';
 import 'package:superxd/domain/edu_plugin.dart';
 
 // 门面只选择固定账号上下文；协议、缓存和课表业务仍由原网关负责。
-class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGateway {
+class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGateway, EvaluationPort {
   AccountGateway({required this.store, this.clientFactory, this.credentials, DateTime Function()? now, this.adapters, this.adaptersFactory, this.schoolBindingGuard})
       : _now = now ?? DateTime.now;
 
@@ -1013,6 +1014,71 @@ class AccountGateway extends AccountAccess implements EduSyncLease, WarmCampusGa
   Future<GatewayResult<ScheduleRevision>> readScheduleRevision(TermRef term, String id) => _dispatch((gateway) => gateway.readScheduleRevision(term, id));
   @override
   Future<GatewayResult<RevisionView>> restoreScheduleRevision(TermRef term, String id, {required String? expectedRevisionId}) => _notifyWrite(_dispatch((gateway) => gateway.restoreScheduleRevision(term, id, expectedRevisionId: expectedRevisionId)));
+
+  @override
+  bool get canEvaluate => _active?.gateway.canEvaluate ?? false;
+
+  @override
+  Future<GatewayResult<List<EvaluationRound>>> listEvaluationRounds({EduCancelToken? cancel}) =>
+      _dispatch((gateway) => gateway.listEvaluationRounds(cancel: cancel), recover: true);
+
+  @override
+  Future<GatewayResult<List<EvaluationCourse>>> listEvaluationCourses(EvaluationRound round, {EduCancelToken? cancel}) =>
+      _dispatch((gateway) => gateway.listEvaluationCourses(round, cancel: cancel), recover: true);
+
+  @override
+  Future<GatewayResult<EvaluationForm>> fetchEvaluationForm(EvaluationRound round, EvaluationCourse course, {EduCancelToken? cancel}) {
+    final boundGeneration = generation;
+    return _dispatch((gateway) async {
+      final result = await gateway.fetchEvaluationForm(round, course, cancel: cancel);
+      if (!result.ok || result.data == null) return result;
+      final active = _active;
+      if (active == null || boundGeneration != generation) return _changed();
+      return GatewayResult(
+        ok: true,
+        source: result.source,
+        fetchedAt: result.fetchedAt,
+        data: result.data!.bindContext(accountGeneration: boundGeneration, sessionRevision: active.sessionRevision),
+      );
+    }, recover: true);
+  }
+
+  // 非幂等评教写入严禁 recover 自动重放（Stage 01 P0-1/P0-2）：
+  // 校验发起代次、会话修订与恢复状态，阻断跨账号与旧会话表单提交。
+  @override
+  Future<GatewayResult<EvaluationWriteOutcome>> submitEvaluation(
+    EvaluationForm form,
+    EvaluationDraft draft, {
+    bool tempSave = false,
+    EduCancelToken? cancel,
+  }) {
+    final active = _active;
+    if (_closed || active == null) return Future.value(_loginRequired());
+    if (_changing || !active.accepting) return Future.value(_changed());
+    if (form.accountGeneration != null && form.accountGeneration != generation) return Future.value(_changed());
+    if (active.recovery != null) return Future.value(_fail(GatewayCode.syncBusy, '会话正在恢复，请稍后再试'));
+    if (form.sessionRevision != null && form.sessionRevision != active.sessionRevision) {
+      return Future.value(_ok(EvaluationWriteOutcome(
+        status: EvaluationWriteStatus.rejected,
+        message: '登录会话已更新，请重新读取评价表',
+        tempSave: tempSave,
+      )));
+    }
+    return _dispatch((gateway) {
+      final current = _active;
+      if (current == null || !identical(current, active)) return Future.value(_changed());
+      if (form.accountGeneration != null && form.accountGeneration != generation) return Future.value(_changed());
+      if (current.recovery != null) return Future.value(_fail(GatewayCode.syncBusy, '会话正在恢复，请稍后再试'));
+      if (form.sessionRevision != null && form.sessionRevision != current.sessionRevision) {
+        return Future.value(_ok(EvaluationWriteOutcome(
+          status: EvaluationWriteStatus.rejected,
+          message: '登录会话已更新，请重新读取评价表',
+          tempSave: tempSave,
+        )));
+      }
+      return gateway.submitEvaluation(form, draft, tempSave: tempSave, cancel: cancel);
+    }, recover: false);
+  }
 
   String _stamp() => _now().toUtc().toIso8601String();
   GatewayResult<T> _ok<T>(T data) => GatewayResult(ok: true, source: 'local', fetchedAt: _stamp(), data: data);

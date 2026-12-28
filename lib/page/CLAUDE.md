@@ -52,8 +52,10 @@
   - grades_page.dart 的 GradesPage 只同步成绩。GradesViewMemory 按账号代次保留范围、学年、学期、模式和筛选，热缓存首帧原位渲染。切换时预读目标本机数据，淡出到底再换。学期名按名称去掉学年，不依赖教务代码。
   - 搜索仅局部刷新，筛选、排序在弹层即选即生效。列表按需构建，分数靠右，不及格明确标注并用警示色。见 _filterLabel、domain/grades.dart 的 gradeFailing。绩点缺失写「—」，明确无成绩只画空状态。详见 _summaryFigures、_emptyGrades 与 _details。
 - 学业：
-  - academic_catalog.dart 在 academicFeatures 登记稳定路径、名字、图标及构造器。AcademicHost 由路由传入网关、会话、同步、提醒、分享与视图记忆。同步步骤只在 application/campus_sync.dart 的 campusSyncSteps 登记。
-  - academic_page.dart 汇总当前学期、周次、最近同步和待处理课表。同步与今天页共用选择、合并和作息来源确认。这里是自动同步设置的唯一入口。前台同步结果更新时只重读本机。
+  - academic_catalog.dart 在 academicFeatures 登记稳定路径、名字、图标、可选能力可见性谓词（visible）及构造器（课表、成绩与支持评教的内置青果教学评价）。AcademicHost 由路由传入网关、会话、同步、提醒、分享与视图记忆。同步步骤只在 application/campus_sync.dart 的 campusSyncSteps 登记。
+  - academic_page.dart 汇总当前学期、周次、最近同步和待处理课表，按 feature.isVisible 展示可用入口。同步与今天页共用选择、合并和作息来源确认。这里是自动同步设置的唯一入口。前台同步结果更新时只重读本机。
+  - evaluation_page.dart：教学评价列表页 EvaluationPage（打开即读取轮次与课程，见类上人工决策）：多轮次下拉、进度摘要卡、待评/已评分组卡、一键评教配置弹层（满分/高分微调/良好/自定义、选填评语、已暂存默认不勾选）、不可逆警示二次确认、原位行进度与「停止」/PopScope 拦截、结束汇总与仅限 confirmed rejected 的重试。
+  - evaluation_detail_page.dart：单门课程评价页 EvaluationDetailPage（摘要总分、快捷填分与撤销、评分数字/等级/滑块题、问卷单选/多选/文字题、错误定位滚动、键盘感知暂存/提交底栏、uncertain 锁定刷新核对与已评只读态）。
   - sync_records_page.dart 列手动与自动同步历史，成绩通知直达。详情按类别显示变化、未变项或待处理入口。撤回须确认，基于当前 head 将同步前课表存为新版本，见 domain/sync_record.dart。
 - 同步：
   - sync_selection_dialog.dart 默认读本地学期，手动刷新才联网。学年和内容均支持多选。

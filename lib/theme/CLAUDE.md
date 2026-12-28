@@ -11,7 +11,7 @@
   - campus_tone.dart 提供 CampusTone，按 OKLCH 分调明度、彩度和色相，超 sRGB 则降彩度。红包主题和汉诺塔共用。
   - campus_theme.dart 的 campusTheme 生成 ThemeData，按钮显式带应用字体。AppBar 返回与 16 边距对齐、标题从 56 起。OutlinedButton 和 TextButton 用中性胶囊，输入框对卡片底至少 3:1，聚焦主色加粗。选中框白勾。
   - campusFieldGap 随浮标字号留空，campusSystemOverlay 保持系统栏透明。CampusScrollBehavior 弹性回弹、不拉伸玻璃，iOS 拖动收键盘。按压整块变暗不用水波。CampusBackground 仅作兼容。
-  - campus_icons.dart 映射 Lucide。反选用 invertSelection，与 replaceSchedule 共用替换图标及系统符号。CampusIcon 负责静态图标和 iOS 返回尖角，CampusMorphIcon 仅切换时挂形变。启动用 configureCampusIcons 与 precacheCampusMorphIcons。CampusMenuGlyph 自绘两长一短的侧栏图标。
+  - campus_icons.dart 映射 Lucide（含教学评价 evaluation 与暂存 saveDraft）。反选用 invertSelection，与 replaceSchedule 共用替换图标及系统符号。CampusIcon 负责静态图标和 iOS 返回尖角，CampusMorphIcon 仅切换时挂形变。启动用 configureCampusIcons 与 precacheCampusMorphIcons。CampusMenuGlyph 自绘两长一短的侧栏图标。
 - 模块共用组件：
   - campus_module_bar.dart 的 CampusModuleBar 处理返回、多选关闭和无痕图标，操作触区与视觉尺寸见类内决策。CampusModeTitle 按两种模式较长名称量宽，余宽不足切短名。CampusBarSearch 复用页面持有的控制器与焦点。
   - campus_tabs.dart 的 CampusTabs 按选中字重量宽，放不下时横滚并居中。PageController 驱动下划线，减少动画时只跟随选中项。

@@ -10,6 +10,7 @@
 
 - edu_schools.dart 的 EduSchools 管本机学校、搜索和最近选校。自填学校允许改址，按新来源重新登录，旧绑定和凭据不迁移，见 updateCustomAddress。删除仍核对账号占用，变更与登录落库共用 withSchoolBinding 的锁，保存成功后才通知。
 
+- campus_evaluation.dart：教学评价批量一键评教编排 CampusEvaluationRunner，经 EduSyncLease.withSyncAdapter 固定账号上下文串行执行，区分「停止（等当前门自然返回后停）」与「立即中断（退页/换号）」，严守四态结果契约（uncertain 绝不进入 retryableCourses）。
 - campus_sync.dart：显式同步的唯一编排入口 CampusSync。遇到教务要求改密立即停止，手动提示重新登录，auto_sync.dart 记为暂停。
   - 先刷新学期列表，再按所选学年依次处理：先同步全部学期的课表，再逐学期同步作息和成绩；每个实例内按顺序逐项请求。
   - 同步流水线（[人工决策] 在 CampusSyncStep 上）：每类数据一个步骤（ScheduleSyncStep、BellsSyncStep、GradesSyncStep，各自只用对应的窄端口），登记在 campusSyncSteps，登记顺序即执行顺序、leading 的先做完全部学期；CampusSync 只管学期、待办、离开与该停就停，步骤返回这一项做没做完（没做完的留在未处理里）；加一类数据只加一个步骤。
