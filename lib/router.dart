@@ -93,7 +93,8 @@ GoRouter buildRouter({required AppSession session, required AppServices services
   };
   List<QuickEntry> quickEntries() => [
     QuickEntry(id: '/academic', title: '学业', icon: CampusIcons.academic, group: '学业', keywords: const ['同步', '教务'], open: (context) => context.push('/academic')),
-    for (final feature in academicFeatures) QuickEntry(id: feature.path, title: feature.title, icon: feature.icon, group: '学业', open: (context) => context.push(feature.path)),
+    for (final feature in academicFeatures)
+      if (feature.isVisible(gateway)) QuickEntry(id: feature.path, title: feature.title, icon: feature.icon, group: '学业', keywords: feature.id == 'evaluation' ? const ['评教', '一键评教'] : const [], open: (context) => context.push(feature.path)),
     QuickEntry(id: '/academic/records', title: '同步记录', icon: CampusIcons.history, group: '学业', open: (context) => context.push('/academic/records')),
     QuickEntry(id: '/toolbox', title: '百宝箱', icon: CampusIcons.toolbox, group: '百宝箱', keywords: const ['工具'], open: (context) => context.push('/toolbox')),
     for (final tool in pages)
@@ -171,6 +172,9 @@ GoRouter buildRouter({required AppSession session, required AppServices services
       final publicPlay = location == '/playground' || playgroundCatalog.any((game) => location == '/playground/${game.id}');
       if (!session.loggedIn && !atLogin && !legal && !publicTool && !publicPlay) return '/login';
       if (session.loggedIn && atLogin) return '/today';
+      for (final feature in academicFeatures) {
+        if (location == feature.path && !feature.isVisible(gateway)) return '/academic';
+      }
       // 解锁（人工决策见服务端 src/modules/unlock/unlock_rules.ts）：锁着的游戏与隐藏的工具（含它的快捷入口）不让直接进，回到各自的首页。
       final segments = location.split('/');
       if (unlocks != null && segments.length >= 3 && segments[1] == 'playground' && unlocks.locked(playgroundUnlockId(segments[2]))) return '/playground';

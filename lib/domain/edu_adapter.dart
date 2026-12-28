@@ -1,4 +1,5 @@
 import 'package:superxd/domain/campus_gateway.dart';
+import 'package:superxd/domain/evaluation.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/school_profile.dart';
 
@@ -115,4 +116,13 @@ abstract interface class EduPasswordAdapter {
   Future<PasswordChangeView?> submitPasswordChangeCaptcha(String code);
   Future<CaptchaView> refreshPasswordChangeCaptcha();
   void cancelPasswordChange();
+}
+
+// 仅供支持教学评价（青果 S902）的适配实现，不修改 EduCapability，不扩展外部脚本契约 v1。
+abstract interface class EduEvaluationAdapter {
+  bool get supportsEvaluation;
+  Future<List<EvaluationRound>> listEvaluationRounds({EduCancelToken? cancel});
+  Future<List<EvaluationCourse>> listEvaluationCourses(EvaluationRound round, {EduCancelToken? cancel});
+  Future<EvaluationForm> fetchEvaluationForm(EvaluationRound round, EvaluationCourse course, {EduCancelToken? cancel});
+  Future<EvaluationWriteOutcome> submitEvaluation(EvaluationForm form, EvaluationDraft draft, {bool tempSave = false, EduCancelToken? cancel});
 }

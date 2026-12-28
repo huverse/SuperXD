@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:ui';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:path/path.dart' as path;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -12,7 +15,9 @@ import 'package:superxd/app_background_sync.dart';
 import 'package:superxd/app_lifecycle.dart';
 import 'package:superxd/app_session.dart';
 import 'package:superxd/application/network_preference.dart';
+import 'package:superxd/domain/evaluation.dart';
 import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/domain/school_profile.dart';
 import 'package:superxd/local/network_mode_memory.dart';
 import 'package:superxd/application/auto_sync.dart';
 import 'package:superxd/device/sync_notifications.dart';
@@ -879,6 +884,9 @@ void main() {
       addTearDown(gateway.close);
       expect((await gateway.login('A', 'secret')).ok, isTrue);
       client.cancels = 0;
+      client.allCancels = 0;
+      client.syncCancels = 0;
+      client.cancels = 0;
 
       final foreground = await claimAccountStore();
       addTearDown(foreground.disposeForTest);
@@ -916,6 +924,75 @@ void main() {
       autoSync.gate.complete();
       expect(await runFuture, isTrue);
     });
+
+    test('R1-12：转交前台的后台同步被系统叫停或超预算时，只中断同步请求，不中断同账号独立在途评教请求', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      debugCampusOsOverride = CampusOs.ohos;
+      addTearDown(() => debugCampusOsOverride = null);
+
+      final dir = await Directory.systemTemp.createTemp('ohos-eval-iso-');
+      addTearDown(() => dir.delete(recursive: true));
+      final evalGate = Completer<http.Response>();
+      final evalStarted = Completer<void>();
+      final client = _Client(
+        httpClient: MockClient((req) async {
+          if (req.url.path.contains('wspj_tjzbpj_wjdcb.jsp')) {
+            if (!evalStarted.isCompleted) evalStarted.complete();
+            return evalGate.future;
+          }
+          if (req.url.path.contains('SetRootPath.jsp')) {
+            return http.Response("G_SCHOOL_CODE='13322';G_Appraise_Method='false';", 200);
+          }
+          if (req.url.path.contains('getPjlcInfo.action')) {
+            return http.Response.bytes(utf8.encode('未定义评价轮次'), 200, headers: {'content-type': 'text/plain; charset=utf-8'});
+          }
+          return http.Response('', 200);
+        }),
+      );
+      final gateway = AccountGateway(
+        store: await AccountStore.open(directory: path.join(dir.path, 'databases')),
+        clientFactory: () => client,
+      );
+      addTearDown(gateway.close);
+      expect((await gateway.login('A', 'secret')).ok, isTrue);
+      client.cancels = 0;
+      client.allCancels = 0;
+      client.syncCancels = 0;
+
+      final foreground = await claimAccountStore();
+      addTearDown(foreground.disposeForTest);
+      final autoSync = _RecordingAutoSync(gateway: gateway);
+      foreground.attach(autoSync);
+
+      // 启动真实 KingoClientEvaluation 在途 HTTP 请求（挂起在 evalGate）。
+      final evalCancel = EduCancelToken();
+      final evalFuture = gateway.listEvaluationRounds(cancel: evalCancel);
+      await evalStarted.future;
+
+      // 模拟系统转交后台同步后立即收到 stopSync（与超预算走同一 cancelInFlight 路径）。
+      final runFuture = foreground.handleOhosWorkCall(MethodCall('runSync', {
+        'deadlineMs': DateTime.now().add(const Duration(minutes: 2)).millisecondsSinceEpoch,
+        'runId': 91,
+      }));
+      await autoSync.started.future;
+      await foreground.handleOhosWorkCall(const MethodCall('stopSync', {
+        'runId': 91,
+        'reason': 'work_stopped',
+      }));
+      expect(autoSync.keepGoing!(), isFalse);
+      expect(client.syncCancels, 1);
+      expect(client.allCancels, 0);
+      expect(evalCancel.isCancelled, isFalse);
+
+      // 真实在途评教 HTTP 未被误伤，响应返回后整条评教调用链正常成功。
+      evalGate.complete(http.Response('<script>getPjlcInfo.action; tableId=50058</script>', 200));
+      final evalRes = await evalFuture;
+      expect(evalRes.ok, isTrue);
+      expect(evalRes.data, isEmpty);
+
+      autoSync.gate.complete();
+      expect(await runFuture, isTrue);
+    });
   });
 }
 
@@ -941,18 +1018,39 @@ class _UnusedGateway implements CampusGateway {
 }
 
 class _Client extends KingoClient {
-  _Client() : super(base: 'https://school.example/edu');
+  _Client({http.Client? httpClient})
+      : super(
+          school: const SchoolProfile(
+            id: 'synthetic.bg',
+            name: '合成学院',
+            adapterId: 'builtin.kingo',
+            origin: 'https://school.example/edu',
+            options: {'supportsEvaluation': true},
+          ),
+          client: httpClient,
+        );
   int logins = 0;
   int reads = 0;
   int cancels = 0;
+  int allCancels = 0;
+  int syncCancels = 0;
   final started = Completer<void>();
   Completer<void>? request;
 
   @override
   void cancelRequests() {
     cancels++;
+    allCancels++;
     if (started.isCompleted && request?.isCompleted == false) request!.complete();
     super.cancelRequests();
+  }
+
+  @override
+  void cancelSyncRequests() {
+    cancels++;
+    syncCancels++;
+    if (started.isCompleted && request?.isCompleted == false) request!.complete();
+    super.cancelSyncRequests();
   }
 
   @override

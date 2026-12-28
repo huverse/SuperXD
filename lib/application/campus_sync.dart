@@ -147,12 +147,16 @@ class CampusSync {
         onProgress?.call(const CampusSyncProgress('正在等自动同步停下'));
         await Future.wait([..._yielding]);
       }
+      if (yields && !isActive()) return const CampusSyncReport([], cancelled: true);
       // 显式同步才刷新学期，防止本地列表过期导致漏同步新学期。
       // [人工决策-2026-09-25 14:45:43] 进度只报告已有任务阶段，不改同步范围、顺序和确认规则，不生成假百分比。
       onProgress?.call(const CampusSyncProgress('正在刷新学期列表'));
       final listed = await gateway.syncTerms();
       // [人工决策-2026-09-30 03:14:15] 离开前已拿到的失败照常写入报告，“同步已中止”同时显示失败原因；会话失效仍按原规则提示重新登录。
       final failed = !listed.ok || listed.data == null;
+      if (yields && failed && listed.error?.code == GatewayCode.syncBusy && !isActive()) {
+        return const CampusSyncReport([], cancelled: true, unfinished: ['所选学年的全部内容']);
+      }
       if (failed) items.add(_failure('学期列表', listed.error));
       if (!isActive()) return CampusSyncReport(items, cancelled: true, unfinished: const ['所选学年的全部内容']);
       if (failed) return CampusSyncReport(items);
@@ -280,8 +284,10 @@ class ScheduleSyncStep extends CampusSyncStep {
     run.onProgress?.call(CampusSyncProgress('正在同步$label'));
     // 同步前本机这学期的课表：之后对比出改了什么，撤回时恢复它。
     final before = (await gateway.readSchedule(ScheduleScope.term(term))).data;
+    if (!isActive()) return false;
     final fetched = await gateway.syncSchedule(term);
     if (!fetched.ok || fetched.data == null) {
+      if (fetched.error?.code == GatewayCode.syncBusy && !isActive()) return false;
       items.add(_failure(label, fetched.error));
       return true;
     }
@@ -404,6 +410,7 @@ class BellsSyncStep extends CampusSyncStep {
         }
       }
       if (!candidate.ok || candidate.data == null) {
+        if (candidate.error?.code == GatewayCode.syncBusy && !isActive()) return;
         items.add(_failure('作息 · ${term.label}', candidate.error));
         if (_stopCodes.contains(candidate.error?.code)) return;
         continue;
@@ -440,15 +447,17 @@ class GradesSyncStep extends CampusSyncStep {
     final GradesPort gateway = run.gateway;
     run.onProgress?.call(CampusSyncProgress('正在同步成绩 · ${term.label}'));
     final previous = await gateway.readGrades(term);
+    if (!run.isActive()) return false;
     final grades = await gateway.syncGrades(term);
-    if (grades.ok && grades.data != null) {
-      // 本机没同步过这学期时 readGrades 照样成功、cached 为假：当没有原来的，记成第一次。
-      final change = gradeSyncChange(term, previous.data?.cached == true ? previous.data : null, grades.data!);
-      if (change != null) run.changes.add(change);
+    if (!grades.ok || grades.data == null) {
+      if (grades.error?.code == GatewayCode.syncBusy && !run.isActive()) return false;
+      run.items.add(_failure('成绩 · ${term.label}', grades.error));
+      return true;
     }
-    run.items.add(grades.ok && grades.data != null
-        ? SyncItemResult('成绩 · ${term.label}', SyncOutcome.completed, grades.data!.empty ? '教务暂无成绩，已保存空结果' : '已同步')
-        : _failure('成绩 · ${term.label}', grades.error));
+    // 本机没同步过这学期时 readGrades 照样成功、cached 为假：当没有原来的，记成第一次。
+    final change = gradeSyncChange(term, previous.data?.cached == true ? previous.data : null, grades.data!);
+    if (change != null) run.changes.add(change);
+    run.items.add(SyncItemResult('成绩 · ${term.label}', SyncOutcome.completed, grades.data!.empty ? '教务暂无成绩，已保存空结果' : '已同步'));
     return true;
   }
 }

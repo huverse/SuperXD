@@ -20,9 +20,12 @@ import 'package:superxd/edu/parse_terms.dart';
 import 'package:superxd/domain/campus_gateway.dart' show PasswordChangeView, PasswordPolicy, CaptchaView;
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/evaluation.dart';
 import 'package:superxd/domain/gateway_code.dart';
+import 'package:superxd/edu/parse_evaluation.dart';
 
 part 'package:superxd/edu/kingo_password.dart';
+part 'package:superxd/edu/kingo_evaluation.dart';
 
 // 保留协议工具的旧入口；配置的唯一权威定义在 builtin_schools.dart。
 const kingoBase = builtinKingoOrigin;
@@ -89,17 +92,43 @@ class KingoClient {
 
   final Map<String, String> jar = {};
   String pageSession = '';
-  final Set<Completer<void>> _requests = {};
+  final Set<({Completer<void> abort, bool isolated})> _requests = {};
   int _requestEpoch = 0;
+  int _syncEpoch = 0;
   bool _disposed = false;
   // 一个会话里只取一次：成绩查询页给的入学年级（账号不变就不变）、作息查询前要先打开的公开课表页。重新登录与 dispose 时清掉。
   ({String rxnj, String nj})? _gradeForm;
   bool _timetableOpened = false;
 
+  // 导出与继承滑动限流窗口内未过期的剩余预约偏移（供自动重登更换客户端时保持同一限流预算，R1-13）。
+  List<Duration> exportRemainingDataSlots() {
+    final now = elapsed?.call() ?? _clock.elapsed;
+    _dataSlots.removeWhere((slot) => slot <= now - dataWindow);
+    return [for (final slot in _dataSlots) slot - now];
+  }
+
+  void importRemainingDataSlots(List<Duration> offsets) {
+    final now = elapsed?.call() ?? _clock.elapsed;
+    for (final offset in offsets) {
+      final slot = now + offset;
+      if (slot > now - dataWindow) _dataSlots.add(slot);
+    }
+    _dataSlots.sort();
+  }
+
   void cancelRequests() {
     _requestEpoch++;
+    _syncEpoch++;
     for (final request in _requests) {
-      if (!request.isCompleted) request.complete();
+      if (!request.abort.isCompleted) request.abort.complete();
+    }
+  }
+
+  // 仅中断非隔离的常规教务同步请求（如后台自动同步被系统叫停），不误伤同账号独立运行的前台评教操作（R1-12）。
+  void cancelSyncRequests() {
+    _syncEpoch++;
+    for (final request in _requests) {
+      if (!request.isolated && !request.abort.isCompleted) request.abort.complete();
     }
   }
 
@@ -335,31 +364,55 @@ class KingoClient {
     }
   }
 
-  Future<KingoResponse> _get(String path, {String? referer, String accept = 'text/plain, */*; q=0.01', bool data = false}) {
-    return _send('GET', path, null, referer: referer, accept: accept, data: data);
+  Future<KingoResponse> _get(String path, {String? referer, String accept = 'text/plain, */*; q=0.01', bool data = false, EduCancelToken? cancel}) {
+    return _send('GET', path, null, referer: referer, accept: accept, data: data, cancel: cancel);
   }
 
   Future<KingoResponse> _getBytes(String path, {required String accept}) {
     return _send('GET', path, null, accept: accept);
   }
 
-  Future<KingoResponse> _post(String path, String body, {String? referer, String accept = 'text/html, */*; q=0.01', bool data = false}) {
-    return _send('POST', path, body, referer: referer, accept: accept, data: data);
+  Future<KingoResponse> _post(String path, String body, {String? referer, String accept = 'text/html, */*; q=0.01', bool data = false, EduCancelToken? cancel}) {
+    return _send('POST', path, body, referer: referer, accept: accept, data: data, cancel: cancel);
   }
 
-  Future<KingoResponse> _send(String method, String path, String? body, {String? referer, required String accept, bool data = false, bool redirects = false}) async {
+  Future<KingoResponse> _send(
+    String method,
+    String path,
+    String? body, {
+    String? referer,
+    required String accept,
+    bool data = false,
+    bool redirects = false,
+    EduCancelToken? cancel,
+    void Function()? onDispatch,
+  }) async {
     final uri = Uri.parse(path.startsWith('http') ? path : '$base$path');
-    if (_disposed) throw http.RequestAbortedException(uri);
+    if (_disposed || (cancel?.isCancelled ?? false)) throw http.RequestAbortedException(uri);
     final cas = uri.scheme == 'https' && uri.origin == casOrigin && uri.origin != baseOrigin;
     if (!cas && uri.origin != baseOrigin) throw const FormatException('教务返回了非同源地址');
     final cookie = cas ? _casCookieHeader(uri) : jar.entries.map((e) => '${e.key}=${e.value}').join('; ');
+    final isolated = cancel != null;
     final epoch = _requestEpoch;
-    final abort = Completer<void>();
-    _requests.add(abort);
+    final syncEpoch = _syncEpoch;
+    final entry = (abort: Completer<void>(), isolated: isolated);
+    _requests.add(entry);
+    // 用可解除监听将 cancel 桥接到本请求独立的 entry.abort，在 finally 彻底解绑，防止长生命周期令牌滞留已结束请求与答案字节（R2-01）。
+    final unlinkCancel = cancel?.addListener(() {
+      if (!entry.abort.isCompleted) entry.abort.complete();
+    });
+    final stopFuture = entry.abort.future;
+    bool aborted() =>
+        _disposed ||
+        epoch != _requestEpoch ||
+        (!isolated && syncEpoch != _syncEpoch) ||
+        (cancel?.isCancelled ?? false);
     late final http.Response response;
+    Duration? reservedSlot;
+    var dispatched = false;
     try {
       if (data) {
-        // 按调用先后预约发出时刻，保证任意dataWindow内至多dataQuota次；排队中可被cancelRequests立即打断且不再发出。
+        // 按调用先后预约发出时刻，保证任意dataWindow内至多dataQuota次；排队中可被cancelRequests或局部cancel立即打断且回收未派发预约槽。
         final now = elapsed?.call() ?? _clock.elapsed;
         _dataSlots.removeWhere((slot) => slot <= now - dataWindow);
         var slot = _dataSlots.isNotEmpty && _dataSlots.last > now ? _dataSlots.last : now;
@@ -367,11 +420,15 @@ class KingoClient {
           slot = _dataSlots[_dataSlots.length - dataQuota] + dataWindow;
         }
         _dataSlots.add(slot);
-        if (slot > now) await Future.any([(waitForPacing ?? Future<void>.delayed)(slot - now), abort.future]);
-        if (_disposed || epoch != _requestEpoch) throw http.RequestAbortedException(uri);
+        reservedSlot = slot;
+        if (slot > now) await Future.any([(waitForPacing ?? Future<void>.delayed)(slot - now), stopFuture]);
+        if (aborted()) throw http.RequestAbortedException(uri);
       }
+      if (aborted()) throw http.RequestAbortedException(uri);
       final grades = uri.path.endsWith('/xscj.stuckcj_data.jsp') || uri.path.endsWith('/xscj.stuckcj_data_exp.jsp');
-      // 超时管到读完响应体、到点或 cancelRequests 都中断连接、响应边读边限长，都在共用内核 CampusHttp；
+      dispatched = true;
+      onDispatch?.call();
+      // 超时管到读完响应体、到点或 cancelRequests/局部 cancel 都中断连接、响应边读边限长，都在共用内核 CampusHttp；
       // 开发者模式下的请求记录也由它记（从真正发出算起，不含限流排队）。
       response = await _http.send(
         method,
@@ -389,7 +446,7 @@ class KingoClient {
         },
         body: body,
         followRedirects: false,
-        cancel: abort.future,
+        cancel: stopFuture,
         collect: grades ? _gradeBody : null,
       );
     } on CampusHttpTooLarge catch (_, stack) {
@@ -397,10 +454,12 @@ class KingoClient {
     } on TimeoutException catch (_, stack) {
       Error.throwWithStackTrace(TimeoutException('教务请求超时', requestTimeout), stack);
     } finally {
-      _requests.remove(abort);
+      unlinkCancel?.call();
+      if (!dispatched && reservedSlot != null) _dataSlots.remove(reservedSlot);
+      _requests.remove(entry);
     }
     // 即使测试传输或平台未响应 abort，取消后的迟到响应也不能改写 cookie。
-    if (_disposed || epoch != _requestEpoch) throw http.RequestAbortedException(uri);
+    if (aborted()) throw http.RequestAbortedException(uri);
     if (redirects && response.statusCode >= 300 && response.statusCode < 400 && response.headers['location'] != null) {
       final target = uri.resolve(response.headers['location']!);
       if ((target.scheme != 'http' && target.scheme != 'https') ||
@@ -411,8 +470,8 @@ class KingoClient {
     if (response.statusCode >= 300 && response.statusCode < 400 && (response.headers['location'] ?? '').contains('/cas/login')) {
       throw KingoCallException(const LoginFailure(code: GatewayCode.sessionExpired, message: '教务登录已失效，需要重新登录'));
     }
-    // 教务的频率限制页：不是登录失效，报RATE_LIMITED让同步停下，不自动重试。
-    if (response.statusCode >= 300 && response.statusCode < 400 && (response.headers['location'] ?? '').contains('/frame/errors/406')) {
+    // 教务的频率限制页（含 302 跳转 /frame/errors/406 与直接 HTTP 406）：不是登录失效，报 RATE_LIMITED 让同步/评教停下，不自动重试。
+    if (response.statusCode == 406 || (response.statusCode >= 300 && response.statusCode < 400 && (response.headers['location'] ?? '').contains('/frame/errors/406'))) {
       throw KingoCallException(const LoginFailure(code: GatewayCode.rateLimited, message: '教务提示请求太过频繁，请约1分钟后再同步'));
     }
     final redirect = redirects && const {301, 302, 303, 307, 308}.contains(response.statusCode);

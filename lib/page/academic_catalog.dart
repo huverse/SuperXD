@@ -2,6 +2,7 @@ import 'package:flutter/widgets.dart';
 
 import 'package:superxd/application/campus_reminders.dart';
 import 'package:superxd/domain/campus_gateway.dart';
+import 'package:superxd/page/evaluation_page.dart';
 import 'package:superxd/page/grades_page.dart';
 import 'package:superxd/page/schedule_page.dart';
 import 'package:superxd/social/social_service.dart';
@@ -37,16 +38,25 @@ class AcademicHost {
 
 // 学业功能登记（[人工决策-2026-11-16 17:26:21] 学业功能注册表，用户选定架构推荐方案）：学业页的入口与路由都从这里生成（同百宝箱的 toolboxCatalog），
 // 加一项教务数据的页面只在这里登记一次，不用再改学业页与 router.dart；这类数据怎么同步登记在 application/campus_sync.dart 的 campusSyncSteps。
-// id 就是路径（/schedule、/grades），发出后不改（同步记录的「查看课表」等按路径打开）。
+// id 就是路径（/schedule、/grades、/evaluation），发出后不改（同步记录的「查看课表」等按路径打开）。
 class AcademicFeature {
-  const AcademicFeature({required this.id, required this.title, required this.icon, required this.builder});
+  const AcademicFeature({required this.id, required this.title, required this.icon, required this.builder, this.visible});
   final String id, title;
   final IconData icon;
   final Widget Function(BuildContext context, AcademicHost host) builder;
+  final bool Function(CampusGateway gateway)? visible;
   String get path => '/$id';
+  bool isVisible(CampusGateway gateway) => visible?.call(gateway) ?? true;
 }
 
 final academicFeatures = <AcademicFeature>[
   AcademicFeature(id: 'schedule', title: '课表', icon: CampusIcons.todaySelected, builder: (context, host) => SchedulePage(gateway: host.gateway, reminders: host.reminders, social: host.social, onSync: host.requestSync, memory: host.scheduleMemory)),
   AcademicFeature(id: 'grades', title: '成绩', icon: CampusIcons.grades, builder: (context, host) => GradesPage(gateway: host.gateway, isAccountCurrent: host.isAccountCurrent, onLoginRequired: host.requestLogin, memory: host.gradesMemory)),
+  AcademicFeature(
+    id: 'evaluation',
+    title: '教学评价',
+    icon: CampusIcons.evaluation,
+    visible: (gateway) => gateway.canEvaluate,
+    builder: (context, host) => EvaluationPage(gateway: host.gateway, isAccountCurrent: host.isAccountCurrent, onSessionExpired: host.onSessionExpired),
+  ),
 ];

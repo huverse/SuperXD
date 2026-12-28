@@ -174,6 +174,62 @@ class NavigationTest(unittest.TestCase):
         self.assertEqual(record.call_count, 1)
         self.assertEqual(layout.call_count, 3)
 
+    @patch("device_walk.layout", return_value=[])
+    def test_academic_requires_core_entries_and_skips_only_optional_evaluation(self, layout):
+        from io import StringIO
+        entries = {
+            "tabs": {"/service": "服务"},
+            "academic": {"/schedule": "课表", "/grades": "成绩", "/evaluation": "教学评价"},
+        }
+
+        def make_walk(academic_nodes):
+            report = StringIO()
+            walk = Walk(entries, "3", None, report)
+            walk.screen = list(academic_nodes)
+            visited = []
+            walk.tab = lambda route: visited.append(("tab", route))
+
+            def fake_enter(step, label, expected=None):
+                if step not in ("/academic", "/academic/records", "manage"):
+                    button(walk.screen, label, first_line=True)
+                visited.append(("enter", step))
+
+            walk.enter = fake_enter
+            walk.back = lambda step, expected: visited.append(("back", step))
+            return walk, visited, report
+
+        # 缺课表或成绩必须抛 StopWalk，不得静默跳过。
+        for broken in [
+            [Node("成绩", True, False, (0, 0, 20, 30))],
+            [Node("课表", True, False, (0, 0, 20, 30))],
+            [Node("课表", True, False, (0, 0, 20, 30)), Node("课表", True, False, (0, 40, 20, 70)), Node("成绩", True, False, (0, 80, 20, 110))],
+        ]:
+            walk, _, _ = make_walk(broken)
+            with self.assertRaises(StopWalk):
+                walk.academic()
+
+        # 成绩带换行副文案正常匹配；无教学评价入口时仅记录 not_visible 并继续。
+        walk, visited, report = make_walk([
+            Node("课表", True, False, (0, 0, 20, 30)),
+            Node("成绩\n2026-2027学年", True, False, (0, 40, 20, 70)),
+        ])
+        walk.academic()
+        self.assertIn(("enter", "/schedule"), visited)
+        self.assertIn(("enter", "manage"), visited)
+        self.assertIn(("enter", "/grades"), visited)
+        self.assertNotIn(("enter", "/evaluation"), visited)
+        self.assertIn('"/evaluation", "status": "not_visible"', report.getvalue())
+
+        # 有教学评价入口时正常进入并立即返回（不触发写入）。
+        walk2, visited2, _ = make_walk([
+            Node("课表", True, False, (0, 0, 20, 30)),
+            Node("成绩\n2026-2027学年", True, False, (0, 40, 20, 70)),
+            Node("教学评价\n快捷提交", True, False, (0, 80, 20, 110)),
+        ])
+        walk2.academic()
+        self.assertIn(("enter", "/evaluation"), visited2)
+        self.assertIn(("back", "/evaluation"), visited2)
+
 
 if __name__ == "__main__":
     unittest.main()

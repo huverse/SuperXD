@@ -13,6 +13,7 @@ import 'package:superxd/edu/script_adapter.dart';
 import 'package:superxd/domain/auto_sync.dart';
 import 'package:superxd/domain/campus_gateway.dart';
 import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/evaluation.dart';
 import 'package:superxd/local/app_database.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/domain/sync_record.dart';
@@ -22,7 +23,7 @@ import 'package:superxd/domain/grades.dart' as grades;
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/gateway_code.dart';
 
-class EduCampusGateway implements CampusGateway, WarmCampusGateway {
+class EduCampusGateway implements CampusGateway, WarmCampusGateway, EvaluationPort {
   EduCampusGateway({required this.database, EduAdapter? adapter, DateTime Function()? now})
       : adapter = adapter ?? const EduAdapters().create(),
         _now = now ?? DateTime.now;
@@ -31,6 +32,7 @@ class EduCampusGateway implements CampusGateway, WarmCampusGateway {
   final EduAdapter adapter;
   final DateTime Function() _now;
   int _networkCalls = 0;
+  int _evaluationCalls = 0;
   Future<GatewayResult<GradesView>>? _gradesInFlight;
   String? _gradesTerm;
 
@@ -136,10 +138,44 @@ class EduCampusGateway implements CampusGateway, WarmCampusGateway {
 
   Future<GatewayResult<T>> _networkGuard<T>(Future<GatewayResult<T>> Function(SavedSession?) body, {bool publicBells = false}) async {
     if (_gradesInFlight != null) return _fail(GatewayCode.syncBusy, '成绩同步进行中，请稍后重试');
+    if (_evaluationCalls > 0) return _fail(GatewayCode.syncBusy, '教学评价进行中，请稍后重试');
     // 脚本的每次方法都从快照恢复。前一次从读取到提交之间不能交错恢复同一个适配。
     if (adapter is ScriptAdapter && _networkCalls > 0) return _fail(GatewayCode.syncBusy, '其他教务同步进行中，请稍后重试');
     _networkCalls++;
     try { return await _syncGuard(body, publicBells: publicBells); } finally { _networkCalls--; }
+  }
+
+  // 同账号全部评教网络操作统一互斥（覆盖开会话到快照收尾），避免评教读写并发互相覆盖 Cookie 快照（R1-11）；
+  // 并在异步 _openSession() 前后检查取消令牌，阻断切号/退出窗口内旧账号发包（R1-02）。
+  Future<GatewayResult<T>> _evaluationGuard<T>(
+    Future<GatewayResult<T>> Function(SavedSession?, EduEvaluationAdapter) body, {
+    EduCancelToken? cancel,
+    GatewayResult<T> Function()? onCancelledBeforeDispatch,
+  }) async {
+    final evalAdapter = adapter is EduEvaluationAdapter ? adapter as EduEvaluationAdapter : null;
+    if (evalAdapter == null || !evalAdapter.supportsEvaluation) {
+      return _fail(GatewayCode.adapterUnsupported, '当前学校暂不支持教学评价');
+    }
+    if (cancel?.isCancelled == true) {
+      return onCancelledBeforeDispatch?.call() ?? _fail(GatewayCode.operationFailed, '操作已取消');
+    }
+    if (_gradesInFlight != null || _networkCalls > 0) {
+      return _fail(GatewayCode.syncBusy, '其他教务同步进行中，请稍后重试');
+    }
+    if (_evaluationCalls > 0) {
+      return _fail(GatewayCode.syncBusy, '教学评价进行中，请稍后重试');
+    }
+    _evaluationCalls++;
+    try {
+      return await _syncGuard((saved) async {
+        if (cancel?.isCancelled == true) {
+          return onCancelledBeforeDispatch?.call() ?? _fail(GatewayCode.operationFailed, '操作已取消');
+        }
+        return body(saved, evalAdapter);
+      });
+    } finally {
+      _evaluationCalls--;
+    }
   }
   late final EduAuth _auth = EduAuth(adapter: adapter, now: _now);
 
@@ -290,7 +326,7 @@ class EduCampusGateway implements CampusGateway, WarmCampusGateway {
   Future<GatewayResult<GradesView>> syncGrades(TermRef term) {
     final pending = _gradesInFlight;
     if (pending != null) return _gradesTerm == term.key ? pending : Future.value(_fail(GatewayCode.syncBusy, '另一个学期正在同步，请稍后重试'));
-    if (_networkCalls > 0) return Future.value(_fail(GatewayCode.syncBusy, '其他教务同步进行中，请稍后重试'));
+    if (_networkCalls > 0 || _evaluationCalls > 0) return Future.value(_fail(GatewayCode.syncBusy, '其他教务同步进行中，请稍后重试'));
     _gradesTerm = term.key;
     final future = _syncGrades(term);
     _gradesInFlight = future;
@@ -636,6 +672,100 @@ class EduCampusGateway implements CampusGateway, WarmCampusGateway {
     if (_cachedWriteRevision == database.writeRevision) _reminderSettingCache[term.key] = setting;
     return _ok(setting, source: 'local', fetchedAt: _stamp());
   });
+
+  @override
+  bool get canEvaluate => switch (adapter) {
+    final EduEvaluationAdapter eval => eval.supportsEvaluation,
+    _ => false,
+  };
+
+  @override
+  bool get evaluationBusy => _evaluationCalls > 0;
+
+  @override
+  Future<GatewayResult<List<EvaluationRound>>> listEvaluationRounds({EduCancelToken? cancel}) =>
+      _evaluationGuard((saved, eval) async {
+        if (saved == null) return _fail(GatewayCode.sessionExpired, '教务登录已失效，需要重新登录');
+        final rounds = await eval.listEvaluationRounds(cancel: cancel);
+        if (!await _saveSnapshot(saved)) return _sessionChanged();
+        campusLog('[Evaluation] action=rounds count=${rounds.length}');
+        return _ok(rounds, source: 'edu', fetchedAt: _stamp());
+      }, cancel: cancel);
+
+  @override
+  Future<GatewayResult<List<EvaluationCourse>>> listEvaluationCourses(EvaluationRound round, {EduCancelToken? cancel}) =>
+      _evaluationGuard((saved, eval) async {
+        if (saved == null) return _fail(GatewayCode.sessionExpired, '教务登录已失效，需要重新登录');
+        final courses = await eval.listEvaluationCourses(round, cancel: cancel);
+        if (!await _saveSnapshot(saved)) return _sessionChanged();
+        final pendingCount = courses.where((c) => !c.evaluated).length;
+        campusLog('[Evaluation] action=courses total=${courses.length} pending=$pendingCount');
+        return _ok(courses, source: 'edu', fetchedAt: _stamp());
+      }, cancel: cancel);
+
+  @override
+  Future<GatewayResult<EvaluationForm>> fetchEvaluationForm(EvaluationRound round, EvaluationCourse course, {EduCancelToken? cancel}) =>
+      _evaluationGuard((saved, eval) async {
+        if (saved == null) return _fail(GatewayCode.sessionExpired, '教务登录已失效，需要重新登录');
+        final form = await eval.fetchEvaluationForm(round, course, cancel: cancel);
+        if (!await _saveSnapshot(saved)) return _sessionChanged();
+        campusLog('[Evaluation] action=form indicators=${form.indicators.length} questions=${form.questions.length} readOnly=${form.readOnly}');
+        return _ok(form, source: 'edu', fetchedAt: _stamp());
+      }, cancel: cancel);
+
+  @override
+  Future<GatewayResult<EvaluationWriteOutcome>> submitEvaluation(
+    EvaluationForm form,
+    EvaluationDraft draft, {
+    bool tempSave = false,
+    EduCancelToken? cancel,
+  }) => _evaluationGuard(
+    (saved, eval) async {
+      if (saved == null) return _fail(GatewayCode.sessionExpired, '教务登录已失效，需要重新登录');
+      final check = validateEvaluationDraft(form, draft, tempSave: tempSave);
+      if (!check.valid) {
+        return _ok(
+          EvaluationWriteOutcome(
+            status: EvaluationWriteStatus.rejected,
+            message: check.firstMessage ?? '评价表校验未通过',
+            tempSave: tempSave,
+            retryable: false,
+          ),
+          source: 'local',
+          fetchedAt: _stamp(),
+        );
+      }
+      final outcome = await eval.submitEvaluation(form, draft, tempSave: tempSave, cancel: cancel);
+      campusLog('[Evaluation] action=${tempSave ? 'tmpsave' : 'submit'} status=${outcome.status.name}');
+      if (outcome.status == EvaluationWriteStatus.rejected && outcome.gatewayCode == GatewayCode.sessionExpired) {
+        await database.clearSessionIfCurrent(saved);
+        adapter.clearSession();
+        return _fail(GatewayCode.sessionExpired, outcome.message.isEmpty ? '教务登录已失效，需要重新登录' : outcome.message);
+      }
+      if (outcome.status == EvaluationWriteStatus.rejected && outcome.gatewayCode == GatewayCode.rateLimited) {
+        return _fail(GatewayCode.rateLimited, outcome.message.isEmpty ? '教务提示请求太过频繁，请稍后再试' : outcome.message);
+      }
+      if (outcome.status != EvaluationWriteStatus.notRun) {
+        // 只要收到可信服务端回执（含 confirmed、业务 rejected、uncertain），同步条件持久化可能轮换的会话 Cookie，
+        // 避免后续核对拉表恢复旧 Cookie；快照冲突或写盘失败绝不覆盖原写入结果（Stage 01 P0-3 + R1-11）。
+        try {
+          final updated = await _saveSnapshot(saved);
+          if (!updated) {
+            campusLog('[Evaluation] action=save_snapshot updated=false reason=session_changed');
+          }
+        } catch (error, stack) {
+          campusLog('[Evaluation] action=save_snapshot errorType=${error.runtimeType}\n$stack');
+        }
+      }
+      return _ok(outcome, source: 'edu', fetchedAt: _stamp());
+    },
+    cancel: cancel,
+    onCancelledBeforeDispatch: () => _ok(
+      EvaluationWriteOutcome(status: EvaluationWriteStatus.notRun, message: '已取消', tempSave: tempSave),
+      source: 'local',
+      fetchedAt: _stamp(),
+    ),
+  );
 
   @override
   Future<GatewayResult<ReminderSetting>> saveReminderSetting(TermRef term, ReminderSetting setting) => _guard(() async {

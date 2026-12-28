@@ -99,7 +99,7 @@
   - 页面和 AppSession 只依赖这个接口；login 与 loginRemembered 可传 schoolId，省略仍用内置学校；activeSchool 与 activeAdapterBinding 给账号页读当前学校与绑定。
   - scheduleChanges：学期、课表、作息、开学日或提醒设置在本机写入成功后通知，组合根据此重新对账课前提醒；默认实现从不通知。
   - recordSync、readSyncRecords：同步记录（人工决策见 domain/sync_record.dart），默认实现不接库（测试替身用），AccountGateway 转给账号库。
-- account_gateway.dart：AccountAccess 的实现 AccountGateway。这个门面只负责选中固定的账号上下文。
+- account_gateway.dart：AccountAccess 的实现 AccountGateway，同时实现 EvaluationPort（评教读取走 recover: true 并为单门表单绑定代次与 sessionRevision，非幂等写入走 recover: false 并阻断跨账号/旧修订/恢复中提交）。这个门面只负责选中固定的账号上下文。
   - 活动上下文包含身份、会话和该账号专属的 EduCampusGateway。
     - 业务调用经 _dispatch 转发，并记录在途请求数。
     - 账号变化后，迟到的调用返回 ACCOUNT_CHANGED。
@@ -129,7 +129,7 @@
   - persistSession 把会话和学期写入账号库。固定账号网关和切换门面共用这一个方法。
 - edu_campus_gateway.dart：固定账号的 CampusGateway 实现 EduCampusGateway，只依赖 EduAdapter 的协议能力。
   - 读操作只读本地库，例如 readSchedule、readGrades、readGradeYear、readBells；同时实现 WarmCampusGateway，按本机库写修订号维护内存热缓存（启动与切账号后经 warmPrimary 预热当前学期），供页面首帧同步 peek、省去推入首帧的空白占位。
-  - 同步操作访问教务网络：syncTerms、syncSchedule、syncGrades、syncBells。成绩同步与其他网络同步互斥，冲突时返回 SYNC_BUSY。
+  - 同步操作访问教务网络：syncTerms、syncSchedule、syncGrades、syncBells；另实现 EvaluationPort（与常规教务网络同步双向互斥冲突报 SYNC_BUSY，远端确认成功后本地快照写入异常不改判可重试失败）。成绩同步与其他网络同步互斥，冲突时返回 SYNC_BUSY。
   - syncSchedule：写库和更新姓名前，核对适配返回的非空学号与当前会话。发现本地有自定义版本时不写入，只返回确认文案；由 planScheduleSync 判断（冲突时带上基准，最近一次教务同步的版本），再由 commitScheduleSync（整份）或 commitScheduleMerge（逐项合并）提交。
   - holdScheduleSync、readHeldScheduleSyncs：等用户来选的教务课表；readAutoSync、saveAutoSyncSetting、recordAutoSync：自动同步的设置与上次结果；recordSync、readSyncRecords：同步记录（最多 50 条）；都只读写本机账号库。
   - syncGrades：

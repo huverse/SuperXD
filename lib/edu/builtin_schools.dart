@@ -15,5 +15,6 @@ const builtinKingoSchool = SchoolProfile(
     'dataQuota': 6,
     'dataWindowMs': 10000,
     'bellsSchoolName': '山东现代学院',
+    'supportsEvaluation': true,
   },
 );

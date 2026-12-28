@@ -14,8 +14,10 @@
 - script_host.dart：每方法的同步 HTML 句柄、编码、密码学（RSA 模数限制 512–4096 位且指数不超过模数位长）及 session 能力，不直接联网。
 - edu_plugin_package.dart：ZIP 文件清单、路径、压缩方式、解压上限与 UTF-8 校验，读包后返回清单与脚本。
 
-- kingo_adapter.dart：内置青果实现 EduAdapter，转换协议结果、保管会话快照与青果学期语义，不增加请求或解析 isolate。
-- builtin_schools.dart：内置学校地址、名称、UA、查询配额与作息标题配置。
+- kingo_adapter.dart：内置青果实现 EduAdapter 与 EduEvaluationAdapter（按学校配置 supportsEvaluation 开放教学评价），转换协议结果、保管会话快照与青果学期语义，不增加请求或解析 isolate。
+- builtin_schools.dart：内置学校地址、名称、UA、查询配额、supportsEvaluation 与作息标题配置。
+- kingo_evaluation.dart（kingo_client.dart 的 part）：青果 S902 提交教学评价表网络协议（轮次、DataTable 课程列表、单门评价表与非幂等 save.action 暂存/正式提交），复用 KingoClient 的 10 秒 6 次滑动限流窗口、同源检查与操作级 EduCancelToken，按 dispatched 精确区分 confirmed/rejected/uncertain/notRun，并拦截直接 HTTP 406 限流。
+- parse_evaluation.dart：S902 tableId 分支判定、轮次/课程（jxpj 反转义）/单门指标与问卷表单解析、保序多值表单构建（buildEvaluationSubmitFields / encodeOrderedForm）与保存回执解析。
 - edu_adapters.dart：按账号绑定创建适配；缺失或版本不兼容时返回只允许本地恢复的不可用适配（经 knownSchools 保留本机存着的校名）。create 可接学校 id；已绑定账号按学校 id、适配 id 和版本匹配，未知学校不回退默认。
 
 - kingo_password.dart：KingoClient 的统一认证、受限跳转、强制与主动改密。统一认证 Cookie 按路径只留在内存，青果独立保管，会话快照只含青果数据。改密验证码只展示学校图片，用户手填。kingo_password_test.dart 用合成响应核对两条路径、改密规则、签名与隔离。
