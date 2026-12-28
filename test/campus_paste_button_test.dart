@@ -791,14 +791,14 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    // CampusFontSize.body = 16，1.2x = 19.2 → 半像素舍入 19.0vp
-    expect((pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map)['fontSize'], closeTo(19.0, 0.01));
+    // CampusFontSize.body = 16，1.2x = 19.2 → 0.1vp 精度对齐 Flutter 渲染字号
+    expect((pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map)['fontSize'], closeTo(19.2, 0.01));
 
-    // 2.0x 超大字号封顶 1.3x（16 * 1.3 = 20.8 → 半像素舍入 21.0vp），与占位按钮 MediaQuery.withClampedTextScaling 一致
+    // 2.0x 超大字号封顶 1.3x（16 * 1.3 = 20.8 → 0.1vp 精度对齐 Flutter 渲染字号），与占位按钮 MediaQuery.withClampedTextScaling 一致
     pasteCalls.clear();
     setHostState(() => scale = 2.0);
     await tester.pump();
-    expect((pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map)['fontSize'], closeTo(21.0, 0.01));
+    expect((pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map)['fontSize'], closeTo(20.8, 0.01));
 
     // 侧栏展开时自动隐藏，合拢后恢复
     pasteCalls.clear();
@@ -897,5 +897,59 @@ void main() {
     campusPrivacyMaskDepth.value = 0;
     await tester.pump();
     expect(pasteCalls.map((c) => c.method), ['sync']);
+  });
+
+  testWidgets('鸿蒙同步当前应用字体键（maple/serif/system）并在切换字体时重发 sync，占位按钮按自然行高居中', (tester) async {
+    debugCampusOhosOverride = true;
+    String? activeFont = 'Maple Mono NF CN';
+    late StateSetter setHostState;
+
+    await tester.pumpWidget(
+      StatefulBuilder(
+        builder: (context, setState) {
+          setHostState = setState;
+          return MaterialApp(
+            theme: campusTheme(fontFamily: activeFont),
+            home: Scaffold(
+              appBar: AppBar(title: const Text('视频解析')),
+              body: Padding(
+                padding: const EdgeInsets.fromLTRB(20, 40, 20, 0),
+                child: CampusPasteButton(onPasted: (_) {}),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1) 默认 Maple Mono NF CN：同步 fontFamily='maple'，占位文字清除 outlinedButtonTheme 的 height: 1.25
+    final mapleArgs = (pasteCalls.lastWhere((c) => c.method == 'sync').arguments as Map).cast<String, Object?>();
+    expect(mapleArgs['fontFamily'], 'maple');
+    final pasteText = tester.widget<Text>(
+      find.descendant(of: find.byType(CampusPasteButton), matching: find.text('粘贴')),
+    );
+    expect(pasteText.style?.fontFamily, 'Maple Mono NF CN');
+    expect(pasteText.style?.height, isNull);
+    final outlined = tester.widget<OutlinedButton>(
+      find.descendant(of: find.byType(CampusPasteButton), matching: find.byType(OutlinedButton)),
+    );
+    expect(outlined.style?.textStyle?.resolve(const <WidgetState>{})?.height, isNull);
+
+    // 2) 切换为 Noto Serif SC：MaterialApp AnimatedTheme 落定后签名变化自动重发 sync(fontFamily='serif')
+    pasteCalls.clear();
+    setHostState(() => activeFont = 'Noto Serif SC');
+    await tester.pumpAndSettle();
+    final serifSyncs = pasteCalls.where((c) => c.method == 'sync').toList();
+    expect(serifSyncs, hasLength(1));
+    expect((serifSyncs.last.arguments as Map)['fontFamily'], 'serif');
+
+    // 3) 切换为系统字体：重发 sync(fontFamily='system')
+    pasteCalls.clear();
+    setHostState(() => activeFont = null);
+    await tester.pumpAndSettle();
+    final sysSyncs = pasteCalls.where((c) => c.method == 'sync').toList();
+    expect(sysSyncs, hasLength(1));
+    expect((sysSyncs.last.arguments as Map)['fontFamily'], 'system');
   });
 }

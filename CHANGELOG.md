@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 根治鸿蒙 `CampusPasteButton` 弹层开关与转场切层时的字体变形、图标 6px 横跳及字形差异：原生 `SuperXdPasteButtonPlugin` 通过 ArkGraphics2D 同步加载当前应用 500 字重字体（`Maple Mono NF CN` / 已下载 `Noto Serif SC`）并绑定 `PasteButton.fontFamily`，底层 Flutter 占位按钮同步对齐 OpenHarmony Apache-2.0 线性粘贴矢量路径、自然行高居中与 0.1dp 坐标精度，并在鸿蒙真机实测与原生层 0px 对齐且授权粘贴正常。
 - 清理过期入口与跨端原生体验收口：彻底移除电影院「解析」分段与云解析代码及 `toolbox.cinema.parse` 开关（兼容旧规则包 `parsers` 字段并同步精简法务披露，不影响短视频解析）；移除不可卸载且无默认地址的内置漫画「公开漫画目录（JSON Feed 参考源）」并在旧库升级时幂等清理遗留记录与偏好（保留 `superxd.builtin.` 保留前缀防线与书架数据）；根治鸿蒙 `CampusPasteButton` 离屏幽灵按钮、嵌套滚动/页签穿模、双按钮叠层、LIFO 错抢归属、`fp` 双倍缩放及切后台残留问题，并同步加固 `CampusKnockShareScope` 与鸿蒙日期选择器防重入；为漫画与动漫五栏接入鸿蒙 API 23+ `HdsTabs` 与 iOS 26+ `UITabBar` 原生悬浮底栏（含全量符号、自定义无痕圆点色、推入/退栈转场与全宽弹簧动画、浮层深度避让与多选操作条切换），补齐 iOS 菜单缺失 SF Symbols、漫画书单全平台系统分享、封面大图浮层深度、鸿蒙密码锁窗口保护校验及动漫系统返回首栏一致性。
 - 更正 README 与常见问题里动漫模式「默认开放」的说法（现为默认隐藏、灰度开放），同步修正模块索引的过期描述并精简过长条目。
 - 调整研发流程：集成后即开 PR，CI 与初审并行；推送前本机跑全量测试；深度审查按风险触发，超大改动先按切片审；复审后可复现的阻断允许定向修复一次。CI 遇到 CocoaPods 限流时自动重跑，鸿蒙检查在功能分支上不再重复运行。

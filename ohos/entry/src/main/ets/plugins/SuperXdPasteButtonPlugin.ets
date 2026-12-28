@@ -1,4 +1,6 @@
-import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
+import { text } from '@kit.ArkGraphics2D';
+import { BusinessError, deviceInfo, pasteboard } from '@kit.BasicServicesKit';
+import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   FlutterPlugin,
@@ -15,6 +17,12 @@ const TAG = 'SuperXdPasteButton';
 const CHANNEL_NAME = 'superxd/paste_button';
 const DEFAULT_FONT_COLOR = '#FF2563EB';
 const DEFAULT_BG_COLOR = '#FFE3E8EE';
+const DEFAULT_FONT_FAMILY = 'HarmonyOS Sans';
+const MAPLE_FONT_ALIAS = 'SuperXdPasteMaple';
+const SERIF_FONT_ALIAS = 'SuperXdPasteSerif';
+const MAPLE_MEDIUM_RAWFILE = 'flutter_assets/assets/fonts/maple_mono_nf_cn_medium.ttf';
+const SERIF_MEDIUM_FILE_RE = /^noto_serif_sc_medium-[0-9a-f]+\.ttf$/;
+const RESOURCE_TYPE_RAWFILE = 30000;
 
 export interface SuperXdPasteButtonSnapshot {
   id: string;
@@ -28,6 +36,117 @@ export interface SuperXdPasteButtonSnapshot {
   iconSize: number;
   fontColorHex: string;
   bgColorHex: string;
+  fontFamily: string;
+}
+
+export interface PasteButtonFontRegistry {
+  resolve(fontKey: string): string;
+}
+
+class SystemPasteButtonFontRegistry implements PasteButtonFontRegistry {
+  private readonly bundleName: string;
+  private readonly moduleName: string;
+  private readonly filesDirs: Array<string>;
+  private mapleLoaded: boolean = false;
+  private loadedSerifPath: string = '';
+
+  constructor(bundleName: string, moduleName: string, filesDirs: Array<string>) {
+    this.bundleName = bundleName;
+    this.moduleName = moduleName;
+    this.filesDirs = filesDirs;
+  }
+
+  resolve(fontKey: string): string {
+    if (fontKey === 'maple') {
+      return this.ensureMapleLoaded() ? MAPLE_FONT_ALIAS : DEFAULT_FONT_FAMILY;
+    }
+    if (fontKey === 'serif') {
+      return this.ensureSerifLoaded() ? SERIF_FONT_ALIAS : DEFAULT_FONT_FAMILY;
+    }
+    return DEFAULT_FONT_FAMILY;
+  }
+
+  private loadIntoCollection(alias: string, source: string | Resource): boolean {
+    try {
+      const collection = text.FontCollection.getGlobalInstance();
+      if (deviceInfo.sdkApiVersion >= 23) {
+        collection.loadFontSyncWithCheck(alias, source);
+      } else {
+        collection.loadFontSync(alias, source);
+      }
+      return true;
+    } catch (err) {
+      hilog.warn(0x0000, TAG, 'loadFontSync failed alias=%{public}s code=%{public}d', alias, nativeErrorCode(err));
+      return false;
+    }
+  }
+
+  private ensureMapleLoaded(): boolean {
+    if (this.mapleLoaded) {
+      return true;
+    }
+    if (this.bundleName.length === 0) {
+      return false;
+    }
+    const resource: Resource = {
+      id: 0,
+      type: RESOURCE_TYPE_RAWFILE,
+      params: [MAPLE_MEDIUM_RAWFILE],
+      bundleName: this.bundleName,
+      moduleName: this.moduleName,
+    };
+    if (this.loadIntoCollection(MAPLE_FONT_ALIAS, resource)) {
+      this.mapleLoaded = true;
+      return true;
+    }
+    return false;
+  }
+
+  private findSerifMediumPath(): string | null {
+    for (let i = 0; i < this.filesDirs.length; i++) {
+      const dir = `${this.filesDirs[i]}/font_packs`;
+      try {
+        if (!fileIo.accessSync(dir)) {
+          continue;
+        }
+        const entries = fileIo.listFileSync(dir);
+        entries.sort();
+        for (let j = entries.length - 1; j >= 0; j--) {
+          const name = entries[j];
+          if (SERIF_MEDIUM_FILE_RE.test(name)) {
+            const fullPath = `${dir}/${name}`;
+            if (fileIo.accessSync(fullPath)) {
+              return fullPath;
+            }
+          }
+        }
+      } catch (err) {
+        hilog.warn(0x0000, TAG, 'scan font_packs failed code=%{public}d', nativeErrorCode(err));
+      }
+    }
+    return null;
+  }
+
+  private ensureSerifLoaded(): boolean {
+    if (this.loadedSerifPath.length > 0) {
+      try {
+        if (fileIo.accessSync(this.loadedSerifPath)) {
+          return true;
+        }
+      } catch (_) {
+      }
+      this.loadedSerifPath = '';
+    }
+    const filePath = this.findSerifMediumPath();
+    if (filePath === null) {
+      return false;
+    }
+    if (this.loadIntoCollection(SERIF_FONT_ALIAS, `file://${filePath}`)) {
+      this.loadedSerifPath = filePath;
+      return true;
+    }
+    return false;
+  }
 }
 
 export type SuperXdPasteButtonObserver = (snapshot: SuperXdPasteButtonSnapshot) => void;
@@ -99,6 +218,7 @@ export class SuperXdPasteButtonCoordinator {
     iconSize: 16,
     fontColorHex: DEFAULT_FONT_COLOR,
     bgColorHex: DEFAULT_BG_COLOR,
+    fontFamily: DEFAULT_FONT_FAMILY,
   };
 
   static getInstance(): SuperXdPasteButtonCoordinator {
@@ -121,6 +241,7 @@ export class SuperXdPasteButtonCoordinator {
       iconSize: this.state.iconSize,
       fontColorHex: this.state.fontColorHex,
       bgColorHex: this.state.bgColorHex,
+      fontFamily: this.state.fontFamily,
     };
   }
 
@@ -155,7 +276,8 @@ export class SuperXdPasteButtonCoordinator {
     fontSize: number,
     iconSize: number,
     fontColorHex: string,
-    bgColorHex: string
+    bgColorHex: string,
+    fontFamily: string = DEFAULT_FONT_FAMILY
   ): void {
     if (!this.foreground) {
       this.applyHide(null);
@@ -177,6 +299,7 @@ export class SuperXdPasteButtonCoordinator {
       iconSize: clamp(iconSize, 14, 22),
       fontColorHex,
       bgColorHex,
+      fontFamily: fontFamily.length > 0 ? fontFamily : DEFAULT_FONT_FAMILY,
     };
     this.emit();
   }
@@ -237,6 +360,8 @@ export class SuperXdPasteButtonCoordinator {
 
 export class SuperXdPasteButtonPlugin implements FlutterPlugin, MethodCallHandler {
   private channel: MethodChannel | null = null;
+  private fontRegistry: PasteButtonFontRegistry | null = null;
+  private readonly injectedFontRegistry: PasteButtonFontRegistry | null;
   private readonly onForegroundCallback = (): void => {
     SuperXdPasteButtonCoordinator.getInstance().setForeground(true);
   };
@@ -244,13 +369,58 @@ export class SuperXdPasteButtonPlugin implements FlutterPlugin, MethodCallHandle
     SuperXdPasteButtonCoordinator.getInstance().setForeground(false);
   };
 
+  constructor(fontRegistry?: PasteButtonFontRegistry) {
+    this.injectedFontRegistry = fontRegistry ?? null;
+  }
+
   getUniqueClassName(): string {
     return TAG;
+  }
+
+  private buildDefaultFontRegistry(binding: FlutterPluginBinding): PasteButtonFontRegistry {
+    const filesDirs: Array<string> = [];
+    let bundleName = '';
+    let moduleName = 'entry';
+    try {
+      const appCtx = binding.getApplicationContext();
+      if (appCtx !== null && appCtx !== undefined) {
+        if (typeof appCtx.applicationInfo?.name === 'string') {
+          bundleName = appCtx.applicationInfo.name;
+        }
+        if (typeof appCtx.filesDir === 'string' && appCtx.filesDir.length > 0) {
+          filesDirs.push(appCtx.filesDir);
+        }
+        const rootCtx = typeof appCtx.getApplicationContext === 'function' ? appCtx.getApplicationContext() : null;
+        if (rootCtx !== null && rootCtx !== undefined) {
+          if (bundleName.length === 0 && typeof rootCtx.applicationInfo?.name === 'string') {
+            bundleName = rootCtx.applicationInfo.name;
+          }
+          if (typeof rootCtx.filesDir === 'string' && rootCtx.filesDir.length > 0 && !filesDirs.includes(rootCtx.filesDir)) {
+            filesDirs.push(rootCtx.filesDir);
+          }
+        }
+      }
+    } catch (_) {
+    }
+    const abilityCtx = SuperXdHostState.getInstance().getAbilityContext();
+    if (abilityCtx !== null) {
+      if (bundleName.length === 0 && typeof abilityCtx.applicationInfo?.name === 'string') {
+        bundleName = abilityCtx.applicationInfo.name;
+      }
+      if (typeof abilityCtx.abilityInfo?.moduleName === 'string' && abilityCtx.abilityInfo.moduleName.length > 0) {
+        moduleName = abilityCtx.abilityInfo.moduleName;
+      }
+      if (typeof abilityCtx.filesDir === 'string' && abilityCtx.filesDir.length > 0 && !filesDirs.includes(abilityCtx.filesDir)) {
+        filesDirs.push(abilityCtx.filesDir);
+      }
+    }
+    return new SystemPasteButtonFontRegistry(bundleName, moduleName, filesDirs);
   }
 
   onAttachedToEngine(binding: FlutterPluginBinding): void {
     this.channel = new MethodChannel(binding.getBinaryMessenger(), CHANNEL_NAME);
     this.channel.setMethodCallHandler(this);
+    this.fontRegistry = this.injectedFontRegistry ?? this.buildDefaultFontRegistry(binding);
     const hostState = SuperXdHostState.getInstance();
     const coordinator = SuperXdPasteButtonCoordinator.getInstance();
     coordinator.setForeground(hostState.isForeground());
@@ -279,6 +449,7 @@ export class SuperXdPasteButtonPlugin implements FlutterPlugin, MethodCallHandle
     SuperXdPasteButtonCoordinator.getInstance().applyHide(null);
     this.channel?.setMethodCallHandler(null);
     this.channel = null;
+    this.fontRegistry = null;
   }
 
   onMethodCall(call: MethodCall, result: MethodResult): void {
@@ -295,6 +466,10 @@ export class SuperXdPasteButtonPlugin implements FlutterPlugin, MethodCallHandle
         const iconSize = (call.argument('iconSize') as number | null) ?? 16;
         const fontColor = call.argument('fontColor') as number | null;
         const bgColor = call.argument('bgColor') as number | null;
+        const fontKey = (call.argument('fontFamily') as string | null) ?? 'system';
+        const resolvedFontFamily = visible && id.length > 0 && width >= 48 && height >= 32
+          ? (this.fontRegistry?.resolve(fontKey) ?? DEFAULT_FONT_FAMILY)
+          : DEFAULT_FONT_FAMILY;
         coordinator.applySync(
           id,
           visible,
@@ -305,7 +480,8 @@ export class SuperXdPasteButtonPlugin implements FlutterPlugin, MethodCallHandle
           fontSize,
           iconSize,
           typeof fontColor === 'number' ? argbToOpaqueHex(fontColor) : DEFAULT_FONT_COLOR,
-          typeof bgColor === 'number' ? argbToOpaqueHex(bgColor) : DEFAULT_BG_COLOR
+          typeof bgColor === 'number' ? argbToOpaqueHex(bgColor) : DEFAULT_BG_COLOR,
+          resolvedFontFamily
         );
         result.success(null);
         break;

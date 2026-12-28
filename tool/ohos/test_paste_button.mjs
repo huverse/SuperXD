@@ -15,12 +15,20 @@ const script = stripTypeScriptTypes(
     .replace(/^export /gm, '')
 );
 
-function setup(pasteDataOrFactory) {
+function setup(pasteDataOrFactory, options = {}) {
   const snapshots = [];
   const invoked = [];
   const warnings = [];
+  const loadedFonts = [];
   let getBoardCalls = 0;
   let getDataSyncCalled = false;
+  const sdkApiVersion = options.sdkApiVersion ?? 26;
+  const bundleName = options.bundleName ?? 'com.superxd.superxd';
+  const moduleName = options.moduleName ?? 'entry';
+  const filesDir = options.filesDir ?? '/data/storage/el2/base/files';
+  const virtualDirs = options.virtualDirs ?? new Map();
+  const virtualFiles = options.virtualFiles ?? new Set();
+  const loadError = options.loadError ?? null;
 
   class MockMethodChannel {
     constructor(_messenger, name) {
@@ -51,21 +59,67 @@ function setup(pasteDataOrFactory) {
     },
   };
 
+  const fontCollection = {
+    loadFontSync(alias, source) {
+      if (loadError) {
+        const err = typeof loadError === 'function' ? loadError(alias, source) : loadError;
+        if (err) throw err;
+      }
+      loadedFonts.push({ api: 'loadFontSync', alias, source });
+    },
+    loadFontSyncWithCheck(alias, source) {
+      if (loadError) {
+        const err = typeof loadError === 'function' ? loadError(alias, source) : loadError;
+        if (err) throw err;
+      }
+      loadedFonts.push({ api: 'loadFontSyncWithCheck', alias, source });
+    },
+  };
+
+  const fileIo = {
+    accessSync(target) {
+      return virtualDirs.has(target) || virtualFiles.has(target);
+    },
+    listFileSync(dir) {
+      if (!virtualDirs.has(dir)) {
+        const err = new Error('ENOENT');
+        err.code = 13900002;
+        throw err;
+      }
+      return [...virtualDirs.get(dir)];
+    },
+  };
+
   const exportsObj = runInNewContext(
     script + '\n({ SuperXdHostState, SuperXdPasteButtonCoordinator, SuperXdPasteButtonPlugin })',
     {
       MethodChannel: MockMethodChannel,
       pasteboard,
+      deviceInfo: { sdkApiVersion },
+      text: { FontCollection: { getGlobalInstance: () => fontCollection } },
+      fileIo,
       hilog: { warn: (...args) => warnings.push(args), error() {} },
     }
   );
 
   const hostState = exportsObj.SuperXdHostState.getInstance();
+  hostState.setAbilityContext({
+    applicationInfo: { name: bundleName },
+    abilityInfo: { moduleName },
+    filesDir,
+  });
   const coordinator = exportsObj.SuperXdPasteButtonCoordinator.getInstance();
   coordinator.setObserver(snapshot => snapshots.push(snapshot));
 
-  const plugin = new exportsObj.SuperXdPasteButtonPlugin();
-  plugin.onAttachedToEngine({ getBinaryMessenger: () => ({}) });
+  const plugin = new exportsObj.SuperXdPasteButtonPlugin(options.fontRegistry);
+  plugin.onAttachedToEngine({
+    getBinaryMessenger: () => ({}),
+    getApplicationContext: () => ({
+      applicationInfo: { name: bundleName },
+      filesDir,
+      getApplicationContext: () => ({ applicationInfo: { name: bundleName }, filesDir }),
+    }),
+  });
 
   function call(method, args = {}) {
     const replies = [];
@@ -88,13 +142,18 @@ function setup(pasteDataOrFactory) {
     snapshots,
     invoked,
     warnings,
+    loadedFonts,
+    virtualDirs,
+    virtualFiles,
     getBoardCalls: () => getBoardCalls,
     getDataSyncCalled: () => getDataSyncCalled,
   };
 }
 
-test('Index.ets PasteButton 使用 vp 单位对齐 Flutter 缩放字号与图标尺寸', () => {
+test('Index.ets PasteButton 使用 vp 单位与动态 fontFamily 对齐 Flutter 缩放字号、图标尺寸与字体', () => {
   assert.match(indexPage, /\.fontSize\(`\$\{this\.pasteBtnFontSize\}vp`\)/);
+  assert.match(indexPage, /\.fontFamily\(this\.pasteBtnFontFamily\)/);
+  assert.match(indexPage, /this\.pasteBtnFontFamily\s*=\s*snapshot\.fontFamily/);
   assert.match(indexPage, /\.iconSize\(`\$\{this\.pasteBtnIconSize\}vp`\)/);
   assert.match(indexPage, /\.padding\(\{\s*left:\s*8,\s*right:\s*8,\s*top:\s*4,\s*bottom:\s*4\s*\}\)/);
 });
@@ -305,4 +364,80 @@ test('引擎分离时自动撤下叠加并清理回调', async () => {
   assert.equal(f.coordinator.getSnapshot().mounted, false);
   await f.coordinator.handlePasteClick('paste_6', true);
   assert.equal(f.invoked.length, 0);
+});
+
+test('sync 按应用字体键同步注册 500 字重字体（maple/serif/system），缓存复用、支持下载后重试与异常降级', () => {
+  const filesDir = '/data/storage/el2/base/files';
+  const fontPacksDir = `${filesDir}/font_packs`;
+  const serifFile = 'noto_serif_sc_medium-02c86556249e.ttf';
+  const f = setup(null, {
+    sdkApiVersion: 26,
+    bundleName: 'com.superxd.superxd.sandbox',
+    filesDir,
+    virtualDirs: new Map(),
+    virtualFiles: new Set(),
+  });
+
+  // 1) maple：经 rawfile Resource 同步注册一次并缓存，动态绑定当前 bundleName
+  f.call('sync', { id: 'p1', visible: true, x: 16, y: 200, width: 80, height: 38, fontFamily: 'maple' });
+  assert.equal(f.coordinator.getSnapshot().fontFamily, 'SuperXdPasteMaple');
+  assert.equal(f.loadedFonts.length, 1);
+  assert.equal(f.loadedFonts[0].api, 'loadFontSyncWithCheck');
+  assert.equal(f.loadedFonts[0].alias, 'SuperXdPasteMaple');
+  assert.deepEqual(JSON.parse(JSON.stringify(f.loadedFonts[0].source)), {
+    id: 0,
+    type: 30000,
+    params: ['flutter_assets/assets/fonts/maple_mono_nf_cn_medium.ttf'],
+    bundleName: 'com.superxd.superxd.sandbox',
+    moduleName: 'entry',
+  });
+
+  // 再次 sync maple 不重复加载字体文件
+  f.call('sync', { id: 'p1', visible: true, x: 16, y: 204, width: 80, height: 38, fontFamily: 'maple' });
+  assert.equal(f.loadedFonts.length, 1);
+
+  // 2) serif 尚未下载时平滑回退 HarmonyOS Sans，且不锁死失败缓存
+  f.call('sync', { id: 'p1', visible: true, x: 16, y: 204, width: 80, height: 38, fontFamily: 'serif' });
+  assert.equal(f.coordinator.getSnapshot().fontFamily, 'HarmonyOS Sans');
+  assert.equal(f.loadedFonts.length, 1);
+
+  // 下载完成后再次 sync serif 立即注册并切换至 SuperXdPasteSerif
+  f.virtualDirs.set(fontPacksDir, ['noto_serif_sc_regular-6749e5e6e30a.ttf', serifFile]);
+  f.virtualFiles.add(`${fontPacksDir}/${serifFile}`);
+  f.call('sync', { id: 'p1', visible: true, x: 16, y: 204, width: 80, height: 38, fontFamily: 'serif' });
+  assert.equal(f.coordinator.getSnapshot().fontFamily, 'SuperXdPasteSerif');
+  assert.equal(f.loadedFonts.length, 2);
+  assert.equal(f.loadedFonts[1].source, `file://${fontPacksDir}/${serifFile}`);
+
+  // 再次 sync serif 命中缓存不重复加载；若本机字体包被删除则平滑回退 HarmonyOS Sans
+  f.call('sync', { id: 'p1', visible: true, x: 16, y: 208, width: 80, height: 38, fontFamily: 'serif' });
+  assert.equal(f.coordinator.getSnapshot().fontFamily, 'SuperXdPasteSerif');
+  assert.equal(f.loadedFonts.length, 2);
+  f.virtualFiles.delete(`${fontPacksDir}/${serifFile}`);
+  f.virtualDirs.set(fontPacksDir, []);
+  f.call('sync', { id: 'p1', visible: true, x: 16, y: 212, width: 80, height: 38, fontFamily: 'serif' });
+  assert.equal(f.coordinator.getSnapshot().fontFamily, 'HarmonyOS Sans');
+
+  // 3) system 回退 HarmonyOS Sans
+  f.call('sync', { id: 'p1', visible: true, x: 16, y: 204, width: 80, height: 38, fontFamily: 'system' });
+  assert.equal(f.coordinator.getSnapshot().fontFamily, 'HarmonyOS Sans');
+
+  // 4) API < 23 走 loadFontSync（不调 @since 23 的 loadFontSyncWithCheck）
+  const legacy = setup(null, { sdkApiVersion: 20 });
+  legacy.call('sync', { id: 'p2', visible: true, x: 16, y: 200, width: 80, height: 38, fontFamily: 'maple' });
+  assert.equal(legacy.coordinator.getSnapshot().fontFamily, 'SuperXdPasteMaple');
+  assert.equal(legacy.loadedFonts[0].api, 'loadFontSync');
+
+  // 5) 字体加载抛错时记告警并回退 HarmonyOS Sans，不阻断 PasteButton 挂载
+  const broken = setup(null, {
+    loadError: () => {
+      const err = new Error('corrupt font');
+      err.code = 25900008;
+      return err;
+    },
+  });
+  broken.call('sync', { id: 'p3', visible: true, x: 16, y: 200, width: 80, height: 38, fontFamily: 'maple' });
+  assert.equal(broken.coordinator.getSnapshot().mounted, true);
+  assert.equal(broken.coordinator.getSnapshot().fontFamily, 'HarmonyOS Sans');
+  assert.ok(broken.warnings.length >= 1);
 });

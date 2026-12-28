@@ -54,6 +54,7 @@ struct Index {
   @State pasteBtnIconSize: number = 16;
   @State pasteBtnFontColor: string = '#FF2563EB';
   @State pasteBtnBgColor: string = '#FFE3E8EE';
+  @State pasteBtnFontFamily: string = 'HarmonyOS Sans';
 
   aboutToAppear(): void {
     SuperXdTabBarCoordinator.getInstance().setObserver((snapshot: SuperXdTabBarSnapshot) => {
@@ -128,6 +129,7 @@ struct Index {
       this.pasteBtnIconSize = snapshot.iconSize;
       this.pasteBtnFontColor = snapshot.fontColorHex;
       this.pasteBtnBgColor = snapshot.bgColorHex;
+      this.pasteBtnFontFamily = snapshot.fontFamily;
     });
   }
 
@@ -312,6 +314,7 @@ struct Index {
           .height(this.pasteBtnHeight)
           .fontSize(`${this.pasteBtnFontSize}vp`)
           .fontWeight(FontWeight.Medium)
+          .fontFamily(this.pasteBtnFontFamily)
           .iconSize(`${this.pasteBtnIconSize}vp`)
           .textIconSpace(6)
           .fontColor(this.pasteBtnFontColor)

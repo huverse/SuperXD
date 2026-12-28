@@ -198,6 +198,12 @@ GPL 的例外：下文第四节所述 math-curve-loaders 改编部分（lib/them
    版权：Copyright (c) 2019 bloc97（LICENSE），Copyright (c) 2019-2021 bloc97（着色器文件）
    用途：电影院动漫模式的 mpv 画面增强，含 Clamp Highlights 和 Restore CNN 系列。
 
+18. OpenHarmony 粘贴安全控件图标几何（ohos_paste_button_line.svg）
+   来源：OpenHarmony SDK（arkui_ace_engine / previewer resources `ohos_paste_button_line.svg`）
+   许可：Apache License 2.0（全文见第七节）
+   版权：Copyright (c) Huawei Device Co., Ltd.
+   用途：鸿蒙端 `lib/theme/campus_paste_button.dart` 的 `OhosPasteGlyph` 占位图标路径，仅在鸿蒙原生 `PasteButton` 安全控件撤下期间保持与系统 `PasteIconStyle.LINES` 一致。
+
 
 三、参考与借鉴
 
