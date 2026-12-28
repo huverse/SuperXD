@@ -223,118 +223,153 @@ def _is_always_trigger_path(rel_path: str) -> bool:
     return False
 
 
-def _tokenize_dart(source: str) -> tuple[list[_Token], dict[int, str]]:
+def _tokenize_dart(source: str) -> tuple[list[_Token], dict[int, str], bool]:
     """Lex Dart source into tokens while preserving exact 1-based line numbers.
 
-    Also returns per-line code text with line/block comments stripped so line-level
-    regex checks do not match comments.
+    Properly handles Dart string interpolation `${...}` containing nested strings
+    and braces (e.g. `RegExp(r'[\\/:*?"<>|\\s]+')`), and returns `(tokens,
+    code_lines, had_unterminated)` so malformed/unterminated literals fail safe.
     """
     tokens: list[_Token] = []
     code_chars: list[str] = []
     n = len(source)
     i = 0
     line = 1
+    had_unterminated = False
 
-    while i < n:
-        ch = source[i]
-        # Line comment
-        if ch == "/" and i + 1 < n and source[i + 1] == "/":
-            i += 2
-            while i < n and source[i] != "\n":
-                i += 1
-            continue
-        # Block comment (Dart supports nested /* ... */)
-        if ch == "/" and i + 1 < n and source[i + 1] == "*":
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
-                    depth += 1
-                    i += 2
-                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
-                    depth -= 1
-                    i += 2
-                else:
-                    if source[i] == "\n":
+    def scan_string(start_pos: int) -> None:
+        nonlocal i, line, had_unterminated
+        is_raw = source[start_pos] == "r"
+        quote_pos = start_pos + 1 if is_raw else start_pos
+        q = source[quote_pos]
+        if source[quote_pos : quote_pos + 3] == q * 3:
+            delim = q * 3
+            j = quote_pos + 3
+        else:
+            delim = q
+            j = quote_pos + 1
+
+        start_line = line
+        has_interp = False
+        # Preserve raw quote prefix in code_chars for line-level matching; nested
+        # interpolation code is also appended to code_chars as it is tokenized.
+        code_chars.append(source[start_pos:j])
+        i = j
+
+        while i < n:
+            if not is_raw and source[i] == "\\":
+                if i + 1 < n:
+                    if source[i + 1] == "\n":
                         line += 1
-                        code_chars.append("\n")
+                    code_chars.append(source[i : i + 2])
+                    i += 2
+                    continue
+                code_chars.append(source[i])
+                i += 1
+                break
+            if not is_raw and source[i : i + 2] == "${":
+                has_interp = True
+                code_chars.append("${")
+                i += 2
+                scan_code(stop_on_rbrace=True)
+                if i < n and source[i] == "}":
+                    code_chars.append("}")
                     i += 1
-            code_chars.append(" ")
-            continue
-        # Newline
-        if ch == "\n":
-            line += 1
-            code_chars.append("\n")
+                else:
+                    had_unterminated = True
+                continue
+            if source[i : i + len(delim)] == delim:
+                code_chars.append(delim)
+                i += len(delim)
+                literal = source[start_pos:i]
+                kind = "INTERP_STRING" if has_interp else "STRING"
+                tokens.append(_Token(kind, literal, start_line, line))
+                return
+            if source[i] == "\n":
+                line += 1
+            code_chars.append(source[i])
             i += 1
-            continue
-        # Whitespace
-        if ch.isspace():
+
+        # Unterminated string literal: emit conservative token and mark failure.
+        had_unterminated = True
+        tokens.append(_Token("INTERP_STRING", source[start_pos:i], start_line, line))
+
+    def scan_code(*, stop_on_rbrace: bool) -> None:
+        nonlocal i, line, had_unterminated
+        brace_depth = 0
+        while i < n:
+            ch = source[i]
+            # Line comment
+            if ch == "/" and i + 1 < n and source[i + 1] == "/":
+                i += 2
+                while i < n and source[i] != "\n":
+                    i += 1
+                continue
+            # Block comment (Dart supports nested /* ... */)
+            if ch == "/" and i + 1 < n and source[i + 1] == "*":
+                depth = 1
+                i += 2
+                while i < n and depth > 0:
+                    if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                        depth += 1
+                        i += 2
+                    elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                        depth -= 1
+                        i += 2
+                    else:
+                        if source[i] == "\n":
+                            line += 1
+                            code_chars.append("\n")
+                        i += 1
+                if depth > 0:
+                    had_unterminated = True
+                code_chars.append(" ")
+                continue
+            if ch == "\n":
+                line += 1
+                code_chars.append("\n")
+                i += 1
+                continue
+            if ch.isspace():
+                code_chars.append(ch)
+                i += 1
+                continue
+            # End of `${...}` interpolation expression
+            if stop_on_rbrace and ch == "}" and brace_depth == 0:
+                return
+            # Raw or regular string literal
+            if (ch == "r" and i + 1 < n and source[i + 1] in ("'", '"')) or ch in (
+                "'",
+                '"',
+            ):
+                scan_string(i)
+                continue
+            m = IDENT_RE.match(source, i)
+            if m:
+                txt = m.group(0)
+                tokens.append(_Token("IDENT", txt, line, line))
+                code_chars.append(txt)
+                i = m.end()
+                continue
+            if source[i : i + 2] in ("?.", "??", "=="):
+                op = source[i : i + 2]
+                tokens.append(_Token("PUNCT", op, line, line))
+                code_chars.append(op)
+                i += 2
+                continue
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+            tokens.append(_Token("PUNCT", ch, line, line))
             code_chars.append(ch)
             i += 1
-            continue
-        # String literal (raw or regular, single or triple quoted)
-        is_raw = False
-        str_start = i
-        if ch == "r" and i + 1 < n and source[i + 1] in ("'", '"'):
-            is_raw = True
-            quote_pos = i + 1
-        elif ch in ("'", '"'):
-            quote_pos = i
-        else:
-            quote_pos = -1
 
-        if quote_pos >= 0:
-            q = source[quote_pos]
-            if source[quote_pos : quote_pos + 3] == q * 3:
-                delim = q * 3
-                j = quote_pos + 3
-            else:
-                delim = q
-                j = quote_pos + 1
-            start_line = line
-            while j < n:
-                if not is_raw and source[j] == "\\":
-                    if j + 1 < n and source[j + 1] == "\n":
-                        line += 1
-                    j += 2
-                    continue
-                if source[j : j + len(delim)] == delim:
-                    j += len(delim)
-                    break
-                if source[j] == "\n":
-                    line += 1
-                j += 1
-            literal = source[str_start:j]
-            tokens.append(_Token("STRING", literal, start_line, line))
-            code_chars.append(literal)
-            i = j
-            continue
-
-        # Identifier
-        m = IDENT_RE.match(source, i)
-        if m:
-            txt = m.group(0)
-            tokens.append(_Token("IDENT", txt, line, line))
-            code_chars.append(txt)
-            i = m.end()
-            continue
-
-        # Multi-char punctuation we care about
-        if source[i : i + 2] in ("?.", "??", "=="):
-            op = source[i : i + 2]
-            tokens.append(_Token("PUNCT", op, line, line))
-            code_chars.append(op)
-            i += 2
-            continue
-
-        tokens.append(_Token("PUNCT", ch, line, line))
-        code_chars.append(ch)
-        i += 1
-
+    scan_code(stop_on_rbrace=False)
     code_lines: dict[int, str] = {}
     for idx, text in enumerate("".join(code_chars).splitlines(), start=1):
         code_lines[idx] = text
-    return tokens, code_lines
+    return tokens, code_lines, had_unterminated
 
 
 def _extract_static_string(token: _Token) -> str | None:
@@ -404,7 +439,7 @@ def _parse_channel_ctor(tokens: list[_Token], type_idx: int) -> tuple[int, str |
     """If tokens[type_idx] starts a channel constructor call, return (close_paren_idx, static_name_or_None)."""
     if tokens[type_idx].kind != "IDENT" or tokens[type_idx].text not in CHANNEL_TYPES:
         return None
-    open_idx = type_idx + 1
+    open_idx = _skip_optional_type_args(tokens, type_idx + 1)
     if open_idx >= len(tokens) or tokens[open_idx].text != "(":
         return None
     close_idx = _find_matching_paren(tokens, open_idx)
@@ -430,8 +465,8 @@ def _parse_channel_ctor(tokens: list[_Token], type_idx: int) -> tuple[int, str |
     return close_idx, None
 
 
-def _analyze_dart_file(source: str) -> tuple[dict[int, str], list[_ChannelSpan]]:
-    tokens, code_lines = _tokenize_dart(source)
+def _analyze_dart_file(source: str) -> tuple[dict[int, str], list[_ChannelSpan], bool]:
+    tokens, code_lines, had_unterminated = _tokenize_dart(source)
     ctor_spans: list[_ChannelSpan] = []
     ctor_by_close: dict[int, str | None] = {}
     symbol_channels: dict[str, set[str | None]] = {}
@@ -454,8 +489,7 @@ def _analyze_dart_file(source: str) -> tuple[dict[int, str], list[_ChannelSpan]]
             )
         )
 
-        # Look backward for `ident = [const] MethodChannel(...)` or `ident = x ?? [const] MethodChannel(...)`
-        # or `ident ??= [const] MethodChannel(...)`.
+        # Look backward for `ident = [const] MethodChannel<T>(...)` or `ident = x ?? [const] MethodChannel<T>(...)`.
         back = idx - 1
         if back >= 0 and tokens[back].kind == "IDENT" and tokens[back].text in ("const", "new"):
             back -= 1
@@ -469,10 +503,10 @@ def _analyze_dart_file(source: str) -> tuple[dict[int, str], list[_ChannelSpan]]
             if lhs.kind == "IDENT":
                 symbol_channels.setdefault(lhs.text, set()).add(ch_name)
 
-    # Also mark any parameter/field typed as MethodChannel/EventChannel/etc. without static binding as unknown (None).
+    # Also mark any parameter/field typed as MethodChannel/BasicMessageChannel<T>/etc. without static binding as unknown (None).
     for idx, tok in enumerate(tokens):
         if tok.kind == "IDENT" and tok.text in CHANNEL_TYPES:
-            nxt = idx + 1
+            nxt = _skip_optional_type_args(tokens, idx + 1)
             if nxt < len(tokens) and tokens[nxt].text == "?":
                 nxt += 1
             if nxt < len(tokens) and tokens[nxt].kind == "IDENT":
@@ -498,10 +532,13 @@ def _analyze_dart_file(source: str) -> tuple[dict[int, str], list[_ChannelSpan]]
         close_idx = _find_matching_paren(tokens, after_name)
         end_tok = tokens[close_idx] if close_idx is not None else tokens[-1]
 
-        recv_tok = tokens[idx - 2]
+        recv_idx = idx - 2
+        if recv_idx >= 1 and tokens[recv_idx].text == "!":
+            recv_idx -= 1
+        recv_tok = tokens[recv_idx]
         resolved: set[str | None] | None = None
-        if recv_tok.text == ")" and (idx - 2) in ctor_by_close:
-            resolved = {ctor_by_close[idx - 2]}
+        if recv_tok.text == ")" and recv_idx in ctor_by_close:
+            resolved = {ctor_by_close[recv_idx]}
         elif recv_tok.kind == "IDENT":
             if recv_tok.text in symbol_channels:
                 resolved = set(symbol_channels[recv_tok.text])
@@ -524,7 +561,7 @@ def _analyze_dart_file(source: str) -> tuple[dict[int, str], list[_ChannelSpan]]
             )
         )
 
-    return code_lines, ctor_spans + call_spans
+    return code_lines, ctor_spans + call_spans, had_unterminated
 
 
 def _extract_changed_line_numbers(diff_text: str) -> tuple[set[int], set[int]]:
@@ -563,6 +600,9 @@ def _channels_trigger_ios(
     return None
 
 
+CHANNEL_METHOD_RE = re.compile(r"\b(?:" + "|".join(sorted(CHANNEL_METHODS)) + r")\b")
+
+
 def _check_file_version_lines(
     source: str | None,
     changed_lines: set[int],
@@ -571,7 +611,15 @@ def _check_file_version_lines(
 ) -> str | None:
     if not source or not changed_lines:
         return None
-    code_lines, spans = _analyze_dart_file(source)
+    code_lines, spans, had_unterminated = _analyze_dart_file(source)
+    raw_lines = source.splitlines()
+
+    if had_unterminated:
+        # Fail-safe fallback when lexical parsing encounters an unterminated literal/comment.
+        for ln in sorted(changed_lines):
+            raw_code = raw_lines[ln - 1] if 1 <= ln <= len(raw_lines) else ""
+            if IOS_DIRECT_RE.search(raw_code) or CHANNEL_TYPE_RE.search(raw_code) or CHANNEL_METHOD_RE.search(raw_code):
+                return f"line {ln}: conservative trigger on unterminated Dart literal"
 
     for ln in sorted(changed_lines):
         code = code_lines.get(ln, "")
@@ -588,7 +636,7 @@ def _check_file_version_lines(
                 return f"lines {span.start_line}-{span.end_line} ({span.label}): {reason}"
 
     # Fallback: if a changed line mentions a channel type name outside any constructor call
-    # (e.g., type annotation or tear-off), check whether it's bound to a known non-iOS channel.
+    # (e.g., type annotation or tear-off), check whether it's covered by a classified span.
     for ln in sorted(changed_lines):
         code = code_lines.get(ln, "")
         if not CHANNEL_TYPE_RE.search(code):
@@ -611,6 +659,9 @@ def detect_ios_needed(
 
     base_sha = _resolve_commit(repo, base or "", "base")
     head_sha = _resolve_commit(repo, head or "", "head")
+    merge_base_sha = (
+        _git_bytes(repo, ["merge-base", base_sha, head_sha]).decode("ascii").strip()
+    )
     diff_range = f"{base_sha}...{head_sha}"
 
     raw_names = _git_bytes(
@@ -655,7 +706,7 @@ def detect_ios_needed(
             if reason is not None:
                 return True, f"diff:{rel_path} ({reason})"
         if base_lines:
-            base_src = _git_show_text(repo, base_sha, rel_path)
+            base_src = _git_show_text(repo, merge_base_sha, rel_path)
             reason = _check_file_version_lines(base_src, base_lines, ios_channels, non_ios_only)
             if reason is not None:
                 return True, f"diff-removed:{rel_path} ({reason})"

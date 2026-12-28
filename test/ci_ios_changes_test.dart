@@ -7,14 +7,11 @@ void main() {
   final scriptPath = File('tool/ci_ios_changes.py').absolute.path;
 
   Map<String, String> isolatedGitEnv() {
-    final env = Map<String, String>.from(Platform.environment)
-      ..remove('GIT_DIR')
-      ..remove('GIT_WORK_TREE')
-      ..remove('GIT_INDEX_FILE')
-      ..remove('GIT_COMMON_DIR')
-      ..remove('GIT_OBJECT_DIRECTORY')
-      ..remove('GIT_ALTERNATE_OBJECT_DIRECTORIES')
-      ..remove('GIT_PREFIX');
+    final env = <String, String>{};
+    for (final key in ['PATH', 'HOME', 'TMPDIR', 'TEMP', 'TMP', 'LANG', 'LC_ALL']) {
+      final value = Platform.environment[key];
+      if (value != null) env[key] = value;
+    }
     env['GIT_CONFIG_NOSYSTEM'] = '1';
     env['GIT_CONFIG_GLOBAL'] = '/dev/null';
     env['GIT_AUTHOR_NAME'] = 'SuperXD Test';
@@ -30,6 +27,7 @@ void main() {
       ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args],
       workingDirectory: repo.path,
       environment: isolatedGitEnv(),
+      includeParentEnvironment: false,
     );
     expect(
       result.exitCode,
@@ -44,6 +42,7 @@ void main() {
       ['rev-parse', 'HEAD'],
       workingDirectory: repo.path,
       environment: isolatedGitEnv(),
+      includeParentEnvironment: false,
     );
     expect(rev.exitCode, 0, reason: rev.stderr.toString());
     return rev.stdout.toString().trim();
@@ -69,7 +68,8 @@ void main() {
     await write(
       'ios/Runner/NativeDialogs.swift',
       'let ch = FlutterMethodChannel(name: "superxd/native_ui", binaryMessenger: m)\n'
-          'let clip = FlutterMethodChannel(name: "superxd/sensitive_clipboard", binaryMessenger: m)\n',
+          'let clip = FlutterMethodChannel(name: "superxd/sensitive_clipboard", binaryMessenger: m)\n'
+          'let cal = FlutterMethodChannel(name: "superxd/calendar_export", binaryMessenger: m)\n',
     );
     await write(
       'ohos/entry/src/main/ets/SuperXdPasteButtonPlugin.ets',
@@ -143,7 +143,26 @@ void main() {
           'const _plat = MethodChannel(\n'
           "  'flutter/platform',\n"
           ');\n'
+          'const BasicMessageChannel<Object?> system = BasicMessageChannel<Object?>(\n'
+          "  'flutter/system',\n"
+          '  JSONMessageCodec(),\n'
+          ');\n'
+          'Future<void> pingSys() => system.send({"a": 1});\n'
+          'Future<void> pingHttp(dynamic client) => client.send("ok");\n'
           'const title = "hello";\n',
+    );
+    await write(
+      'lib/page/calendar_export.dart',
+      "import 'package:flutter/services.dart';\n"
+          "const _channel = MethodChannel('superxd/calendar_export');\n"
+          "const label = 'cal';\n"
+          'String makeName(String name) {\n'
+          "  return 'SuperXD_课表_\${name.replaceAll(RegExp(r'[\\\\/:*?\"<>|\\s]+'), '_')}.ics';\n"
+          '}\n'
+          'Future<void> openCalendar(String p) => _channel.invokeMethod<void>(\n'
+          "  'open',\n"
+          "  {'path': p},\n"
+          ');\n',
     );
     await write('lib/main.dart', 'void main() {}\n');
     await write('lib/device/CLAUDE.md', '# Device\n');
@@ -178,6 +197,7 @@ void main() {
       ],
       workingDirectory: repo.path,
       environment: isolatedGitEnv(),
+      includeParentEnvironment: false,
     );
     final rawOut = ghOut.existsSync() ? ghOut.readAsStringSync().trim() : '';
     return (
@@ -298,7 +318,7 @@ void main() {
     );
     await File(path.join(repo.path, 'lib/device/CLAUDE.md'))
         .writeAsString('# Device\n- doc update\n');
-    // 5. 改含 iOS 通道文件的无关常量与注释
+    // 5. 改含 iOS 通道文件的无关常量与注释，以及 HTTP client.send 与含正则插值文件的无关常量
     await File(path.join(repo.path, 'lib/page/sensitive_clipboard.dart'))
         .writeAsString(
       "import 'package:flutter/services.dart';\n"
@@ -308,6 +328,35 @@ void main() {
       'Future<void> copySensitive(String text) => _channel.invokeMethod<void>(\n'
       "  'copy',\n"
       "  {'text': text, 'clearAfterMs': 60000},\n"
+      ');\n',
+    );
+    await File(path.join(repo.path, 'lib/page/multiline_channel.dart'))
+        .writeAsString(
+      'const _ui = MethodChannel(\n'
+      "  'superxd/native_ui',\n"
+      ');\n'
+      'const _plat = MethodChannel(\n'
+      "  'flutter/platform',\n"
+      ');\n'
+      'const BasicMessageChannel<Object?> system = BasicMessageChannel<Object?>(\n'
+      "  'flutter/system',\n"
+      '  JSONMessageCodec(),\n'
+      ');\n'
+      'Future<void> pingSys() => system.send({"a": 1});\n'
+      'Future<void> pingHttp(dynamic client) => client.send("still_http");\n'
+      'const title = "world";\n',
+    );
+    await File(path.join(repo.path, 'lib/page/calendar_export.dart'))
+        .writeAsString(
+      "import 'package:flutter/services.dart';\n"
+      "const _channel = MethodChannel('superxd/calendar_export');\n"
+      "const label = 'cal_v2';\n"
+      'String makeName(String name) {\n'
+      "  return 'SuperXD_课表_\${name.replaceAll(RegExp(r'[\\\\/:*?\"<>|\\s]+'), '_')}.ics';\n"
+      '}\n'
+      'Future<void> openCalendar(String p) => _channel.invokeMethod<void>(\n'
+      "  'open',\n"
+      "  {'path': p},\n"
       ');\n',
     );
 
@@ -385,7 +434,58 @@ void main() {
             'const _plat = MethodChannel(\n'
             "  'flutter/textinput',\n"
             ');\n'
+            'const BasicMessageChannel<Object?> system = BasicMessageChannel<Object?>(\n'
+            "  'flutter/system',\n"
+            '  JSONMessageCodec(),\n'
+            ');\n'
+            'Future<void> pingSys() => system.send({"a": 1});\n'
+            'Future<void> pingHttp(dynamic client) => client.send("ok");\n'
             'const title = "hello";\n',
+      ),
+      '修改泛型 BasicMessageChannel<Object?> 通道名（Post-R2 P1-2）': (
+        file: 'lib/page/multiline_channel.dart',
+        content: 'const _ui = MethodChannel(\n'
+            "  'superxd/native_ui',\n"
+            ');\n'
+            'const _plat = MethodChannel(\n'
+            "  'flutter/platform',\n"
+            ');\n'
+            'const BasicMessageChannel<Object?> system = BasicMessageChannel<Object?>(\n'
+            "  'flutter/keyevent',\n"
+            '  JSONMessageCodec(),\n'
+            ');\n'
+            'Future<void> pingSys() => system.send({"a": 1});\n'
+            'Future<void> pingHttp(dynamic client) => client.send("ok");\n'
+            'const title = "hello";\n',
+      ),
+      '仅修改泛型 BasicMessageChannel<Object?>.send 参数（Post-R2 P1-2）': (
+        file: 'lib/page/multiline_channel.dart',
+        content: 'const _ui = MethodChannel(\n'
+            "  'superxd/native_ui',\n"
+            ');\n'
+            'const _plat = MethodChannel(\n'
+            "  'flutter/platform',\n"
+            ');\n'
+            'const BasicMessageChannel<Object?> system = BasicMessageChannel<Object?>(\n'
+            "  'flutter/system',\n"
+            '  JSONMessageCodec(),\n'
+            ');\n'
+            'Future<void> pingSys() => system.send({"a": 2});\n'
+            'Future<void> pingHttp(dynamic client) => client.send("ok");\n'
+            'const title = "hello";\n',
+      ),
+      '含正则嵌套引号插值之后的共享通道调用变更（Post-R2 P1-3）': (
+        file: 'lib/page/calendar_export.dart',
+        content: "import 'package:flutter/services.dart';\n"
+            "const _channel = MethodChannel('superxd/calendar_export');\n"
+            "const label = 'cal';\n"
+            'String makeName(String name) {\n'
+            "  return 'SuperXD_课表_\${name.replaceAll(RegExp(r'[\\\\/:*?\"<>|\\s]+'), '_')}.ics';\n"
+            '}\n'
+            'Future<void> openCalendar(String p) => _channel.invokeMethod<void>(\n'
+            "  'open',\n"
+            "  {'filePath': p},\n"
+            ');\n',
       ),
       '动态插值 superxd/ohos_\$name 通道（P1-2）': (
         file: 'lib/page/interp_ch.dart',
@@ -459,6 +559,34 @@ void main() {
     await git(repo, ['mv', 'lib/device/backup_exclusion.dart', 'lib/page/moved.dart']);
     await commitAll(repo, 'rename out of device');
     final res = await runDetector(repo, base: base);
+    expect(res.exitCode, 0, reason: res.stderr);
+    expect(res.outputValue, 'ios=true', reason: res.stdout);
+  });
+
+  test('分叉分支中在基线开头插入行后删除 iOS 判断，按 merge-base 仍准确命中（P2）', () async {
+    final repo = await initFixtureRepo();
+    await git(repo, ['checkout', '-b', 'feat-diverge']);
+    // PR 分支删除了 lib/app_background_sync.dart 中含 campusIsIos 的行
+    await File(path.join(repo.path, 'lib/app_background_sync.dart'))
+        .writeAsString(
+      "const _ohos = MethodChannel('superxd/background_sync');\n"
+      'Duration get budget => const Duration(minutes: 8);\n'
+      'void cancelSync() {}\n',
+    );
+    final featHead = await commitAll(repo, 'remove campusIsIos on feature');
+
+    // main 分支同步前进，在该文件顶部插入 3 行注释使行号偏移
+    await git(repo, ['checkout', 'main']);
+    await File(path.join(repo.path, 'lib/app_background_sync.dart'))
+        .writeAsString(
+      '// main line 1\n// main line 2\n// main line 3\n'
+      "const _ohos = MethodChannel('superxd/background_sync');\n"
+      'Duration get budget => campusIsIos ? const Duration(seconds: 25) : const Duration(minutes: 8);\n'
+      'void cancelSync() {}\n',
+    );
+    final mainHead = await commitAll(repo, 'advance main');
+
+    final res = await runDetector(repo, base: mainHead, head: featHead);
     expect(res.exitCode, 0, reason: res.stderr);
     expect(res.outputValue, 'ios=true', reason: res.stdout);
   });
