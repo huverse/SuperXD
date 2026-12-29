@@ -146,7 +146,7 @@
 - 每次跑 project_structure_test.dart 和 code_conventions_test.dart。前者检查分层、索引、日志与请求，后者检查路由、文案、无障碍和组件用法。改发版工具或版本节跑 release_changelog_test.dart。release_cleanup_test.dart 用 bash、rsync 验证发布清理。
 - golden_test.dart 在 Linux 按 goldenTolerance 比较深浅色。先审阅 test/failures 或 CI 的 golden-failures 差异图，确认有意变化后由集成负责人执行 flutter test --update-goldens test/golden_test.dart 并重跑；基准图不能替代实际交互和转场验收。
 - 测试入口 flutter_test_config.dart。合成网关、页面、百宝箱和排版支撑见 fixture_campus_gateway.dart、page_fixture_support.dart、toolbox_test_support.dart、form_layout_support.dart、text_fit_support.dart。更新、签名、中转和学习通替身见 app_update_fakes.dart、content_signing_support.dart、fake_relay.dart、chaoxing_fake_server.dart、chaoxing_fake_hub.dart。
-- CI 按文件分片，tool/coverage_check.dart 查合并覆盖率。服务端 npm run coverage 只出报告。tool/ci_native_retry.sh 只在 sqlite3、wxscan 的 TFLite、libmpv、漫画源码包或 CocoaPods 下载与校验报错时整条重跑，最多三次。tool/apk_size_check.dart 查 arm64 profile 体积，有意增长在同一 PR 调预算并说明理由。
+- CI 按文件分片，tool/coverage_check.dart 查合并覆盖率。服务端 npm run coverage 只出报告。tool/ci_native_retry.sh 只在 sqlite3、wxscan 的 TFLite、libmpv、漫画源码包或 CocoaPods 下载与校验报错时整条重跑，最多三次。tool/ci_ios_changes.py 按变动路径与 diff 行判定 PR 是否触发 iOS 构建与冒烟，由 test/ci_ios_changes_test.dart 守护。tool/apk_size_check.dart 查 arm64 profile 体积，有意增长在同一 PR 调预算并说明理由。
 
 # 平台与工具入口
 

@@ -166,10 +166,17 @@ jobs:
           cd "$RUNNER_TEMP" && dart coverage_check.dart "${args[@]}"
 
   # [人工决策-2026-11-19 13:27:19] iOS 构建按改动范围跑（用户选定的流程提速：iOS 构建加模拟器冒烟每条 PR 要 14–31 分钟，是最慢的一项）：
-  # PR 上只有动了 iOS 宿主、依赖、组合根（lib/main.dart、lib/app_*.dart）、设备适配（lib/device）、这份工作流，或改到的 dart 文件里用了原生通道、
-  # 平台判断或 UiKitView 时才编 iOS 与冒烟，其余 PR 这一项跳过（跳过的必需检查算通过）；推到 main 与手动运行照常全跑，发版流水线照常编 iOS。
+  # PR 上只有动了 iOS 宿主、依赖、组合根、设备适配、这份工作流，或改到的 dart 代码涉及原生通道、平台判断或 UiKitView 时才编 iOS 与冒烟，
+  # 其余 PR 这一项跳过（跳过的必需检查算通过）；推到 main 与手动运行照常全跑，发版流水线照常编 iOS。
   # [人工决策-2026-12-02 18:20:25] 教务脚本选用自维护 dart_qjs 修补版；首次引入及以后包内改动（含 C 源码）都编 iOS。
   # [人工决策-2026-12-18 18:34:41] 漫画原生引擎包内改动均触发 iOS 构建和模拟器冒烟，覆盖 C ABI、格式能力与 PNG 探测。
+  # [人工决策-2026-12-28 23:28:12] 收紧 PR 上 iOS 变动扫描范围，减少非 iOS PR 误触发 20 分钟冒烟（用户选定 E1）：
+  # 逻辑抽至 tool/ci_ios_changes.py 并由 test/ci_ios_changes_test.dart 守护；常驻触发路径保留 ios/、两个原生包、pubspec、ci.yml、
+  # tool/ios_engine_smoke.dart、tool/ci_ios_changes.py、lib/domain/campus_platform.dart、冷启动组合根（lib/main.dart 及除
+  # app_background_sync/app_anime_* 外的全部 lib/app_*.dart）、lib/theme/native_glass.dart 及非鸿蒙专属 lib/device/*.dart；
+  # 其余 lib/**/*.dart 改按 git diff -U0 变动行结合文件内通道声明与调用映射扫描，动态对照 ios/ 与 ohos/android 宿主清单排除纯鸿蒙/纯安卓通道
+  # （标准 flutter/* 通道与动态/多行/未归类通道保守触发）；扫描失败或输出异常时由 iOS build 必需检查明确失败。
+  # 推 main 与手动运行照常编 iOS 与冒烟，发版流水线照常编 iOS。
   changes:
     name: Changed paths
     runs-on: ubuntu-latest
@@ -184,35 +191,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT" != pull_request ]; then
-            echo ios=true >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          git diff --name-only "$BASE"...HEAD > changed.txt
-          ios=false
-          if grep -qE '^(ios/|packages/superxd_qjs/|packages/superxd_manga_native/|pubspec\.(yaml|lock)$|\.github/workflows/ci\.yml$|lib/(main|app_[a-z_]+)\.dart$|lib/device/|lib/theme/native_glass\.dart$)' changed.txt; then
-            ios=true
-          else
-            while IFS= read -r file; do
-              case "$file" in
-                lib/*.dart)
-                  if [ -f "$file" ]; then
-                    if grep -qE 'MethodChannel|EventChannel|BasicMessageChannel|Platform\.isIOS|TargetPlatform\.iOS|UiKitView|\bcampusIos\b|\bcampusSystemTabBar\b' "$file"; then
-                      ios=true
-                      break
-                    fi
-                  elif git show "$BASE:$file" 2>/dev/null | grep -qE 'MethodChannel|EventChannel|BasicMessageChannel|Platform\.isIOS|TargetPlatform\.iOS|UiKitView|\bcampusIos\b|\bcampusSystemTabBar\b'; then
-                    ios=true
-                    break
-                  fi
-                  ;;
-              esac
-            done < changed.txt
-          fi
-          echo "ios=$ios" >> "$GITHUB_OUTPUT"
-          echo "iOS 构建：$ios"
+        run: python3 -I tool/ci_ios_changes.py --event "$EVENT" --base "$BASE" --github-output "$GITHUB_OUTPUT"
 
   # [人工决策-2026-10-26 20:18:03] iOS 只出未签名 ipa，测试者在手机上用全能签加自己的证书签名安装（用户选定，不买开发者账号、不走 TestFlight）。
   # 本机是 Linux、没有 Mac，iOS 只能在这里编译；PR 包不带中转地址与高德 key，私信、代签、更新与地图不可用。
@@ -345,21 +324,24 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # 必需检查「iOS build」：正式包与冒烟都过才算过；没动 iOS 相关的 PR 上两项都跳过，这一项也跳过（跳过的必需检查算通过，同以前）。
+  # 必需检查「iOS build」：仅当 changes 成功且明确输出 ios=false 时合法跳过；扫描失败、输出缺失或非法时明确失败，
+  # 正常触发时要求正式包与冒烟均成功。
   ios-build:
     name: iOS build
     needs: [changes, ios-release, ios-smoke]
-    if: ${{ !cancelled() && needs.changes.outputs.ios == 'true' }}
+    if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.ios == 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Release build and smoke passed
         env:
+          CHANGES: ${{ needs.changes.result }}
+          IOS_NEEDED: ${{ needs.changes.outputs.ios }}
           RELEASE: ${{ needs.ios-release.result }}
           SMOKE: ${{ needs.ios-smoke.result }}
         run: |
-          echo "[IosBuild] release=$RELEASE smoke=$SMOKE"
-          [ "$RELEASE" = success ] && [ "$SMOKE" = success ]
+          echo "[IosBuild] changes=$CHANGES ios=$IOS_NEEDED release=$RELEASE smoke=$SMOKE"
+          [ "$CHANGES" = success ] && [ "$IOS_NEEDED" = true ] && [ "$RELEASE" = success ] && [ "$SMOKE" = success ]
 
   # [人工决策-2026-11-17 21:24:25] 安卓构建与模拟器启动冒烟（用户同意审查建议 P1-5，按最佳实践做）：安卓是主平台，以前 CI 不编安卓原生，
   # 插件、Gradle 与 Kotlin 的问题要到发版构建才暴露。Android build 编开发包的 profile 包（arm64：Dart 按发版同样 AOT 编译、原生照常编，调试签名）；
