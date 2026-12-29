@@ -132,7 +132,41 @@ MangaStatus _status(Object? code) =>
 UpdateStrategy _strategy(Object? code) =>
     code == UpdateStrategy.onlyFetchOnce.index ? UpdateStrategy.onlyFetchOnce : UpdateStrategy.alwaysUpdate;
 
-/// 最近上传间隔的中位数。过期后保留到期状态，不因每次刷新而向后平移。
+const _uploadDayLimit = 12;
+
+DateTime _campusDay(DateTime instant) {
+  final local = campusInstant(instant);
+  return DateTime.utc(local.year, local.month, local.day);
+}
+
+int _dayStartMs(DateTime day) => campusMoment(formatCampusDate(day), 0).millisecondsSinceEpoch;
+
+// 输入已经按上传时刻倒序排列。每个校园日只留最新一章，保证连发不改变周期和锚点。
+Map<DateTime, int> _latestByDay(Iterable<int> newestFirst) {
+  final dates = <DateTime, int>{};
+  for (final ms in newestFirst) {
+    final day = _campusDay(DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true));
+    dates.putIfAbsent(day, () => ms);
+    if (dates.length == _uploadDayLimit) break;
+  }
+  return dates;
+}
+
+/// 先按校园日期算相隔天数。偶数个间隔的中位数四舍五入到整天。
+int? computeSmartIntervalDays(List<int> chapterUploadDatesMs, {required DateTime now}) =>
+    _smartCadence(chapterUploadDatesMs, now)?.interval;
+
+({int latest, int interval})? _smartCadence(List<int> chapterUploadDatesMs, DateTime now) {
+  final dates = chapterUploadDatesMs.where((ms) => ms > 0 && ms <= now.millisecondsSinceEpoch).toList()
+    ..sort((a, b) => b.compareTo(a));
+  final days = _latestByDay(dates).keys.toList();
+  if (days.length < 2) return null;
+  final gaps = [for (var i = 1; i < days.length; i++) days[i - 1].difference(days[i]).inDays]..sort();
+  final median = (gaps[(gaps.length - 1) ~/ 2] + gaps[gaps.length ~/ 2] + 1) ~/ 2;
+  return (latest: dates.first, interval: median.clamp(1, 90));
+}
+
+/// 过期后保留到期状态，不因每次刷新而向后平移。
 int computeSmartNextUpdate(
   List<int> chapterUploadDatesMs, {
   required MangaStatus status,
@@ -143,14 +177,20 @@ int computeSmartNextUpdate(
       const {MangaStatus.completed, MangaStatus.cancelled, MangaStatus.dropped}.contains(status)) {
     return 0;
   }
-  final dates = chapterUploadDatesMs.where((ms) => ms > 0 && ms <= now.millisecondsSinceEpoch).toSet().toList()
-    ..sort((a, b) => b.compareTo(a));
-  if (dates.length < 2) return 0;
-  final gaps = [for (var i = 1; i < min(dates.length, 12); i++) dates[i - 1] - dates[i]]..sort();
-  final median = (gaps[(gaps.length - 1) ~/ 2] + gaps[gaps.length ~/ 2]) ~/ 2;
-  const day = Duration.millisecondsPerDay;
-  return dates.first + median.clamp(day, 90 * day);
+  final cadence = _smartCadence(chapterUploadDatesMs, now);
+  if (cadence == null) return 0;
+  return cadence.latest + Duration(days: cadence.interval).inMilliseconds;
 }
+
+const _upcomingFilter = '''m.favorite=1 AND m.status=? AND m.update_strategy=?
+    AND m.next_update>=? AND m.next_update<?''';
+
+List<int> _upcomingArgs(DateTime start, DateTime end, {MangaUpcomingCursor? after}) => [
+  MangaStatus.ongoing.index,
+  UpdateStrategy.alwaysUpdate.index,
+  max(_dayStartMs(start), after?.nextUpdate ?? 0),
+  _dayStartMs(end),
+];
 
 // 只有两列都空才沿用官方验签。固定公钥损坏时禁止降级。
 MangaRepoSigningKey? _repoKey(Map<String, Object?> row) =>
@@ -407,34 +447,87 @@ extension MangaExtensionDatabase on MangaDatabase {
     ];
   }
 
-  Future<List<MangaUpcomingEntry>> upcomingBooks(DateTime now, {int days = 30}) async {
-    RangeError.checkValueInInterval(days, 1, 365);
-    final today = campusInstant(now);
-    final start = DateTime.utc(today.year, today.month, today.day);
-    final end = campusMoment(formatCampusDate(start.add(Duration(days: days))), 0);
-    final rows = await raw.rawQuery(
-      '''
-      SELECT id,title,next_update FROM manga WHERE favorite=1 AND status=? AND update_strategy=?
-      AND next_update>=? AND next_update<? ORDER BY next_update,id LIMIT 1000''',
-      [
-        MangaStatus.ongoing.index,
-        UpdateStrategy.alwaysUpdate.index,
-        campusMoment(formatCampusDate(start), 0).millisecondsSinceEpoch,
-        end.millisecondsSinceEpoch,
-      ],
-    );
-    return [for (final row in rows) _upcoming(row['id'] as int, row['title'] as String, row['next_update'] as int)];
+  Future<List<MangaUpcomingDaySummary>> upcomingDaySummaries(DateTime now, {int days = 14}) async {
+    RangeError.checkValueInInterval(days, 1, 365, 'days');
+    final start = _campusDay(now);
+    DateTime day(int offset) => start.add(Duration(days: offset));
+    // 每天在索引内单独计数，整段一次提交，不读取书目或沿用旧日历的条数上限。
+    final batch = raw.batch();
+    for (var i = 0; i < days; i++) {
+      batch.rawQuery(
+        'SELECT COUNT(*) AS count FROM manga m INDEXED BY manga_upcoming WHERE $_upcomingFilter',
+        _upcomingArgs(day(i), day(i + 1)),
+      );
+    }
+    final result = await batch.commit();
+    return [
+      for (final (i, rows) in result.indexed)
+        MangaUpcomingDaySummary(day: day(i), count: (rows as List<Map<String, Object?>>).single['count'] as int),
+    ];
   }
 
-  MangaUpcomingEntry _upcoming(int id, String title, int time) {
-    final instant = DateTime.fromMillisecondsSinceEpoch(time, isUtc: true);
-    final local = campusInstant(instant);
-    return MangaUpcomingEntry(
-      mangaId: id,
-      title: title,
-      nextUpdate: instant,
-      day: DateTime.utc(local.year, local.month, local.day),
+  Future<MangaUpcomingDayPage> upcomingBooksForDay(
+    DateTime day, {
+    MangaUpcomingCursor? after,
+    int limit = 60,
+  }) async {
+    _checkPage(0, limit);
+    final start = DateTime.utc(day.year, day.month, day.day);
+    final rows = await _upcomingRows(start, start.add(const Duration(days: 1)), limit + 1, after: after);
+    final more = rows.length > limit;
+    final items = await _upcomingEntries(rows.take(limit), DateTime.now().toUtc());
+    return MangaUpcomingDayPage(
+      day: start,
+      items: items,
+      hasMore: more,
+      nextCursor: more
+          ? MangaUpcomingCursor(nextUpdate: items.last.nextUpdate.millisecondsSinceEpoch, mangaId: items.last.mangaId)
+          : null,
     );
+  }
+
+  Future<List<MangaUpcomingEntry>> upcomingBooks(DateTime now, {int days = 30}) async {
+    RangeError.checkValueInInterval(days, 1, 365, 'days');
+    final start = _campusDay(now);
+    final rows = await _upcomingRows(start, start.add(Duration(days: days)), 1000);
+    return _upcomingEntries(rows, now);
+  }
+
+  Future<List<Map<String, Object?>>> _upcomingRows(
+    DateTime start,
+    DateTime end,
+    int limit, {
+    MangaUpcomingCursor? after,
+  }) => raw.rawQuery('''
+    SELECT m.id,m.title,m.next_update,m.cover_path,m.custom_cover_path,COALESCE(NULLIF(s.name,''),m.source_id) AS source_name
+    FROM manga m INDEXED BY manga_upcoming LEFT JOIN source s ON s.id=m.source_id
+    WHERE $_upcomingFilter
+    ${after == null ? '' : 'AND (m.next_update>? OR (m.next_update=? AND m.id>?))'}
+    ORDER BY m.next_update,m.id LIMIT ?''', [
+      ..._upcomingArgs(start, end, after: after),
+      if (after != null) ...[after.nextUpdate, after.nextUpdate, after.mangaId],
+      limit,
+    ]);
+
+  Future<List<MangaUpcomingEntry>> _upcomingEntries(Iterable<Map<String, Object?>> rows, DateTime now) async {
+    final result = <MangaUpcomingEntry>[];
+    for (final books in mangaChunks(rows)) {
+      final dates = await _sampleUploadDates(raw, [for (final row in books) row['id'] as int], now.millisecondsSinceEpoch);
+      result.addAll(await Future.wait(books.map((row) async {
+        final id = row['id'] as int;
+        final instant = DateTime.fromMillisecondsSinceEpoch(row['next_update'] as int, isUtc: true);
+        return MangaUpcomingEntry(
+          mangaId: id,
+          title: row['title'] as String,
+          nextUpdate: instant,
+          day: _campusDay(instant),
+          sourceName: row['source_name'] as String,
+          coverPath: await mangaCoverPath(baseDirectory, row),
+          intervalDays: computeSmartIntervalDays(dates[id]!, now: now),
+        );
+      })));
+    }
+    return result;
   }
 
   /// 迁源只取章号、名称、身份和阅读状态，跳过页清单及不参与匹配的备忘等大字段。

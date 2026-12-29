@@ -462,20 +462,31 @@ mixin _SearchMigration on _ExtensionService {
             skipped++;
           } else {
             try {
-              final remote = await _gate(() => _db.remoteManga(book.id));
+              // 候选按批读取，排队期间用户仍可移出书架。详情页的单书刷新不受此限制。
+              final remote = await _gate(() async {
+                final rows = await _db.raw.query(
+                  'manga', columns: ['id'], where: 'id=? AND favorite=1', whereArgs: [book.id],
+                );
+                if (rows.isEmpty) return null;
+                return _db.remoteManga(book.id);
+              });
               if (!running()) return;
-              if (remote.instanceId != book.instanceId) throw _changed;
-              await _sync(
-                book.instanceId,
-                remote.manga,
-                false,
-                due ? MangaPurpose.maintenance : MangaPurpose.browse,
-                cancel: stop.future,
-                keepGoing: running,
-                refreshMetadata: prefs.refreshMetadata,
-              );
-              updated++;
-              if (running() && !book.categories.any(excludedDownloads.contains)) await onUpdated?.call(book.id);
+              if (remote == null) {
+                skipped++;
+              } else {
+                if (remote.instanceId != book.instanceId) throw _changed;
+                await _sync(
+                  book.instanceId,
+                  remote.manga,
+                  false,
+                  due ? MangaPurpose.maintenance : MangaPurpose.browse,
+                  cancel: stop.future,
+                  keepGoing: running,
+                  refreshMetadata: prefs.refreshMetadata,
+                );
+                updated++;
+                if (running() && !book.categories.any(excludedDownloads.contains)) await onUpdated?.call(book.id);
+              }
             } catch (error, stack) {
               if (_closed || stop.isCompleted) return;
               campusLog('[Manga] action=update_book errorType=${error.runtimeType}\n$stack');

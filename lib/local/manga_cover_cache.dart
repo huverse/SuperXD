@@ -8,6 +8,7 @@ import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_geometry.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/local/manga_database.dart';
+import 'package:superxd/local/manga_library_query.dart' show mangaCoverPath;
 import 'package:superxd/local/manga_local_cover.dart';
 import 'package:superxd/local/manga_local_files.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
@@ -172,25 +173,30 @@ final class MangaCoverCache extends MangaPreviewCache {
   Future<void> saveToLibrary(MangaDatabase db, int mangaId, String path) async {
     final key = _name.firstMatch(p.basename(path))?[1];
     if (key == null) throw _invalid;
+    final rows = await db.raw.query('manga', where: 'id=?', whereArgs: [mangaId]);
+    if (rows.isEmpty) return;
+    final row = rows.single;
+    if (await mangaCoverPath(db.baseDirectory, row) != null) return;
+    final prevCover = row['cover_path'], prevCustom = row['custom_cover_path'];
     final bytes = await _run(() async {
       if (await _lookup(key) != path) throw _invalid;
       return readLocalFile(File(path), maxCoverBytes);
     });
-    const missing = 'id=? AND cover_path IS NULL AND custom_cover_path IS NULL';
-    final rows = await db.raw.query('manga', where: missing, whereArgs: [mangaId]);
-    if (rows.isEmpty) return;
     final candidate = await MangaCoverCandidate.probe(bytes);
     final library = MangaLocalCover(Directory(db.baseDirectory), db);
     final name = await library.save(candidate, key: 'remote/$mangaId');
+    var saved = false;
     try {
-      checkMangaRow({...rows.single, 'cover_path': name}, book: true);
-      final count = await db.raw.update('manga', {'cover_path': name}, where: missing, whereArgs: [mangaId]);
-      if (count == 1) return;
-    } catch (_) {
-      await db.discardUnreferencedCover(name);
-      rethrow;
+      checkMangaRow({...row, 'cover_path': name}, book: true);
+      final count = await db.raw.update(
+        'manga', {'cover_path': name},
+        where: 'id=? AND cover_path IS ? AND custom_cover_path IS ?',
+        whereArgs: [mangaId, prevCover, prevCustom],
+      );
+      saved = count == 1;
+    } finally {
+      if (!saved) await db.discardUnreferencedCover(name);
     }
-    await db.discardUnreferencedCover(name);
   }
 }
 

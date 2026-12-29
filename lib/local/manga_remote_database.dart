@@ -61,6 +61,37 @@ typedef MangaRemoteReadingProgress = ({
   bool complete,
 });
 
+// 同步和日历共用按书的有界采样。每轮每本至多取剩余天数那么多行。
+// 若同日连发占满该批，直接从最早已见日的零点前续查，最多取 _uploadDayLimit 批。
+Future<Map<int, List<int>>> _sampleUploadDates(DatabaseExecutor db, List<int> ids, int nowMs) async {
+  final samples = {for (final id in ids) id: <int>[]};
+  var pending = {for (final id in ids) id: nowMs};
+  while (pending.isNotEmpty) {
+    final batch = db.batch();
+    final books = pending.keys.toList();
+    for (final id in books) {
+      batch.rawQuery('''
+        SELECT date_upload FROM chapter INDEXED BY chapter_uploaded
+        WHERE manga_id=? AND date_upload>0 AND date_upload<=? ORDER BY date_upload DESC LIMIT ?''',
+        [id, pending[id], _uploadDayLimit - samples[id]!.length],
+      );
+    }
+    final result = await batch.commit();
+    pending = {};
+    for (final (index, id) in books.indexed) {
+      final rows = result[index] as List<Map<String, Object?>>;
+      final dates = _latestByDay(rows.map((row) => row['date_upload'] as int));
+      final sample = samples[id]!;
+      final full = rows.length == _uploadDayLimit - sample.length;
+      sample.addAll(dates.values);
+      if (full && sample.length < _uploadDayLimit) {
+        pending[id] = _dayStartMs(dates.keys.last) - 1;
+      }
+    }
+  }
+  return samples;
+}
+
 extension MangaRemoteDatabase on MangaDatabase {
   // 只回写本机已经同步过的书和章节。恢复的原始 URL、追踪编号不能代替绑定。
   Future<MangaRemoteReadingProgress?> enhancedProgress(int mangaId) async {
@@ -368,12 +399,9 @@ extension MangaRemoteDatabase on MangaDatabase {
       await batch.commit(noResult: true);
     }
     if (plugin && chapters.isNotEmpty) {
-      final dates = await tx.rawQuery(
-        'SELECT DISTINCT date_upload FROM chapter WHERE manga_id=? AND date_upload>0 ORDER BY date_upload DESC LIMIT 12',
-        [mangaId],
-      );
+      final dates = await _sampleUploadDates(tx, [mangaId], now);
       final next = computeSmartNextUpdate(
-        [for (final row in dates) row['date_upload'] as int],
+        dates[mangaId]!,
         status: status ?? _status(previous?['status']),
         strategy: strategy ?? _strategy(previous?['update_strategy']),
         now: DateTime.fromMillisecondsSinceEpoch(now, isUtc: true),

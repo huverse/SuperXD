@@ -192,6 +192,54 @@ class CampusPrivacyGuard extends StatefulWidget {
 
   static const _method = MethodChannel('superxd/anti_peep');
   static const _events = EventChannel('superxd/anti_peep_events');
+  static final _peeping = ValueNotifier(false);
+  static StreamSubscription<Object?>? _sub;
+  static Future<bool>? _window;
+  static int _refs = 0;
+  static int _hideRevision = 0;
+
+  // 原生只保留一个事件接收者。嵌套页面共用订阅和窗口租约，独立于页面主动申请的防截屏。
+  static void _retain() {
+    // 首次申请可能早于窗口就绪。新守卫可重新申请，迟到的失败不能清掉新租约。
+    if (_window == null) {
+      final pending = _window = _send('pushPrivacy');
+      unawaited(pending.then((ok) {
+        if (!ok && identical(_window, pending)) _window = null;
+      }));
+    }
+    if (++_refs > 1) return;
+    _sub = _events.receiveBroadcastStream().listen(
+      (event) {
+        if (event == 'hide') {
+          _hideRevision++;
+          _peeping.value = true;
+        } else if (event == 'pass') {
+          _peeping.value = false;
+        }
+      },
+      onError: (Object error, StackTrace stack) {
+        campusLog('[PrivacyGuard] action=stream errorType=${error.runtimeType}\n$stack');
+      },
+    );
+  }
+
+  static void _release() {
+    if (--_refs > 0) return;
+    unawaited(_sub?.cancel());
+    _sub = null;
+    _peeping.value = false;
+    _window = null;
+    unawaited(_send('popPrivacy'));
+  }
+
+  static Future<bool> _send(String action) async {
+    try {
+      return await _method.invokeMethod<bool>(action) == true;
+    } catch (error, stack) {
+      campusLog('[PrivacyGuard] action=$action errorType=${error.runtimeType}\n$stack');
+      return false;
+    }
+  }
 
   static Future<bool> isAntiPeepAvailable() async {
     if (!campusOhos) return false;
@@ -207,103 +255,123 @@ class CampusPrivacyGuard extends StatefulWidget {
 }
 
 class _CampusPrivacyGuardState extends State<CampusPrivacyGuard> {
-  StreamSubscription<Object?>? _sub;
+  bool _active = false;
   bool _peeping = false;
-  bool _pushed = false;
-  bool _maskCounted = false;
+  FocusNode? _previousFocus;
 
-  void _setPeeping(bool next, {bool notify = true}) {
+  bool _contains(FocusNode node) {
+    final target = node.context;
+    if (target == null || !target.mounted) return false;
+    var inside = false;
+    target.visitAncestorElements((element) {
+      inside = identical(element, context);
+      return !inside;
+    });
+    return inside;
+  }
+
+  void _setPeeping(bool next, {bool disposing = false}) {
     if (next == _peeping) return;
     _peeping = next;
-    if (next && !_maskCounted) {
-      _maskCounted = true;
-      shiftCampusPrivacyMaskDepth(1);
-    } else if (!next && _maskCounted) {
-      _maskCounted = false;
-      shiftCampusPrivacyMaskDepth(-1);
+    shiftCampusPrivacyMaskDepth(next ? 1 : -1);
+    if (next) {
+      final focus = FocusManager.instance.primaryFocus;
+      if (focus != null && focus is! FocusScopeNode && _contains(focus)) {
+        _previousFocus = focus;
+        focus.unfocus();
+      }
+      return;
     }
-    if (notify && mounted) setState(() {});
+    final previous = _previousFocus;
+    _previousFocus = null;
+    if (previous == null || disposing) return;
+    // 等 ExcludeFocus 解除，再核对旧节点仍属于本页，避免抢走其他输入框的焦点。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _peeping || !previous.canRequestFocus || !_contains(previous)) return;
+      if (ModalRoute.isCurrentOf(context) == false) return;
+      final current = FocusManager.instance.primaryFocus;
+      if (current == null || current is FocusScopeNode || _contains(current)) previous.requestFocus();
+    });
   }
+
+  void _changed() => setState(() => _setPeeping(CampusPrivacyGuard._peeping.value));
 
   @override
   void initState() {
     super.initState();
-    if (widget.enabled && campusOhos) _activate();
+    _sync();
   }
 
   @override
   void didUpdateWidget(CampusPrivacyGuard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.enabled == oldWidget.enabled || !campusOhos) return;
-    if (widget.enabled) {
-      _activate();
-    } else {
-      _deactivate();
-    }
+    _sync();
   }
 
   @override
   void dispose() {
-    _deactivate(notify: false);
+    _sync(disposing: true);
     super.dispose();
   }
 
-  void _activate() {
-    if (_pushed) return;
-    _pushed = true;
-    unawaited(CampusPrivacyGuard._method.invokeMethod<bool>('pushPrivacy').catchError((Object _) => false));
-    _sub = CampusPrivacyGuard._events.receiveBroadcastStream().listen(
-      (event) {
-        if (!mounted) return;
-        _setPeeping(event == 'hide');
-      },
-      onError: (_) {},
-    );
-  }
-
-  void _deactivate({bool notify = true}) {
-    if (!_pushed) return;
-    _pushed = false;
-    unawaited(_sub?.cancel());
-    _sub = null;
-    unawaited(CampusPrivacyGuard._method.invokeMethod<bool>('popPrivacy').catchError((Object _) => false));
-    _setPeeping(false, notify: notify);
+  void _sync({bool disposing = false}) {
+    final active = !disposing && widget.enabled && campusOhos;
+    if (active == _active) return;
+    _active = active;
+    if (active) {
+      CampusPrivacyGuard._retain();
+      CampusPrivacyGuard._peeping.addListener(_changed);
+    } else {
+      CampusPrivacyGuard._peeping.removeListener(_changed);
+      CampusPrivacyGuard._release();
+    }
+    _setPeeping(active && CampusPrivacyGuard._peeping.value, disposing: disposing);
   }
 
   Future<void> _dismissMask() async {
-    try {
-      await CampusPrivacyGuard._method.invokeMethod<bool>('passAntiPeep');
-    } catch (_) {
-    }
-    if (mounted) _setPeeping(false);
+    final revision = CampusPrivacyGuard._hideRevision;
+    await CampusPrivacyGuard._send('passAntiPeep');
+    if (_active && revision == CampusPrivacyGuard._hideRevision) CampusPrivacyGuard._peeping.value = false;
   }
 
   @override
-  Widget build(BuildContext context) {
-    if (!_peeping) return widget.child;
-    final palette = CampusPalette.of(context);
-    return Stack(
-      fit: StackFit.passthrough,
-      children: [
-        ImageFiltered(imageFilter: ImageFilter.blur(sigmaX: 18, sigmaY: 18), child: widget.child),
-        Positioned.fill(
-          child: ColoredBox(
-            color: palette.isDark ? const Color(0xBB0F1419) : const Color(0xBBEEF3F7),
-            child: Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  CampusIcon(CampusIcons.privacy, size: 36, color: palette.primary),
-                  const SizedBox(height: 12),
-                  Text('已开启防窥遮罩', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: palette.onSurface)),
-                  const SizedBox(height: 8),
-                  OutlinedButton(onPressed: _dismissMask, child: const Text('继续查看')),
-                ],
-              ),
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.passthrough,
+    children: [
+      ExcludeSemantics(
+        excluding: _peeping,
+        child: ExcludeFocus(
+          excluding: _peeping,
+          child: AbsorbPointer(
+            absorbing: _peeping,
+            child: ImageFiltered(
+              enabled: _peeping,
+              imageFilter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+              child: widget.child,
             ),
           ),
         ),
-      ],
+      ),
+      if (_peeping) Positioned.fill(child: _mask(context)),
+    ],
+  );
+
+  Widget _mask(BuildContext context) {
+    final palette = CampusPalette.of(context);
+    return ColoredBox(
+      color: palette.isDark ? const Color(0xBB0F1419) : const Color(0xBBEEF3F7),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CampusIcon(CampusIcons.privacy, size: 36, color: palette.primary),
+            const SizedBox(height: 12),
+            Text('已开启防窥遮罩', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: palette.onSurface)),
+            const SizedBox(height: 8),
+            OutlinedButton(onPressed: _dismissMask, child: const Text('继续查看')),
+          ],
+        ),
+      ),
     );
   }
 }

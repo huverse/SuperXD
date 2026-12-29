@@ -7,7 +7,15 @@ import 'package:superxd/theme/campus_surface.dart';
 // 搜索框为胶囊形，底色与描边同卡片 CampusSurface，大字号时随文字长高。
 // 用占位文字不用浮动标签。空框沿用搜索图标的紧凑高度，有字时为「清空搜索」留足 48dp 触区。
 class CampusSearchField extends StatelessWidget {
-  const CampusSearchField({super.key, required this.controller, required this.hint, this.onSubmitted, this.enabled = true, this.focusNode});
+  const CampusSearchField({
+    super.key,
+    required this.controller,
+    required this.hint,
+    this.onSubmitted,
+    this.enabled = true,
+    this.focusNode,
+    this.enableIMEPersonalizedLearning = true,
+  });
   static const _compact = BoxConstraints(minWidth: 44, minHeight: 40);
   final TextEditingController controller;
   // 要由调用方拿焦点（侧栏进入搜索时弹键盘）时给它。
@@ -16,6 +24,7 @@ class CampusSearchField extends StatelessWidget {
   // 按键盘的「搜索」才搜的页面（电影院找片）给它；边打边筛的页面不给。
   final ValueChanged<String>? onSubmitted;
   final bool enabled;
+  final bool enableIMEPersonalizedLearning;
 
   @override
   Widget build(BuildContext context) {
@@ -24,6 +33,9 @@ class CampusSearchField extends StatelessWidget {
     return ListenableBuilder(
       listenable: controller,
       builder: (context, _) => TextField(
+        // 切换学习偏好时重建输入连接，查询内容仍由外部控制器持有。
+        key: ValueKey(enableIMEPersonalizedLearning),
+        enableIMEPersonalizedLearning: enableIMEPersonalizedLearning,
         controller: controller,
         focusNode: focusNode,
         enabled: enabled,

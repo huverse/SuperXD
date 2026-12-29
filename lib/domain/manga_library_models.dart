@@ -462,6 +462,9 @@ final class MangaHistoryRecord {
     required this.readDuration,
     this.lastPageRead = 0,
     this.coverPath,
+    this.read = false,
+    this.favorite = false,
+    this.offlineReadable = false,
   });
 
   final int chapterId;
@@ -472,6 +475,17 @@ final class MangaHistoryRecord {
   final int readDuration;
   final int lastPageRead;
   final String? coverPath;
+  final bool read;
+  final bool favorite;
+
+  /// 整本书存在可离线续读的可见章，实际打开时仍须复验文件。
+  final bool offlineReadable;
+}
+
+/// 历史已清空，只有桌面卡同步失败。重试时应读取最新续读快照。
+final class MangaHistoryWidgetSyncException implements Exception {
+  const MangaHistoryWidgetSyncException(this.cause);
+  final Object cause;
 }
 
 /// 未筛选的收藏摘要。时刻按 UTC 毫秒，0 表示尚无记录。
@@ -510,6 +524,12 @@ final class MangaUpdateEntry {
     this.read = false,
     this.offline = false,
     this.local = false,
+    this.bookmarked = false,
+    this.lastPageRead = 0,
+    this.downloadable = false,
+    this.chapterNumber = -1,
+    this.sourceId = '',
+    this.sourceName = '',
   });
 
   final int mangaId;
@@ -521,6 +541,90 @@ final class MangaUpdateEntry {
   final bool read;
   final bool offline;
   final bool local;
+  final bool bookmarked;
+  final int lastPageRead;
+
+  /// 仅限有可用图源和章节绑定、允许访问且尚未离线的远端章。
+  final bool downloadable;
+  final double chapterNumber;
+  final String sourceId;
+  final String sourceName;
+}
+
+final class MangaUpdateFilter {
+  const MangaUpdateFilter({
+    this.unread = false,
+    this.started = false,
+    this.downloaded = false,
+    this.bookmarked = false,
+    this.categoryId,
+    this.sourceId,
+  });
+
+  final bool unread;
+  final bool started;
+  final bool downloaded;
+  final bool bookmarked;
+  final int? categoryId;
+  final String? sourceId;
+
+  bool get isEmpty => !unread && !started && !downloaded && !bookmarked && categoryId == null && sourceId == null;
+
+  static const _unchanged = Object();
+
+  MangaUpdateFilter copyWith({
+    bool? unread,
+    bool? started,
+    bool? downloaded,
+    bool? bookmarked,
+    Object? categoryId = _unchanged,
+    Object? sourceId = _unchanged,
+  }) => MangaUpdateFilter(
+    unread: unread ?? this.unread,
+    started: started ?? this.started,
+    downloaded: downloaded ?? this.downloaded,
+    bookmarked: bookmarked ?? this.bookmarked,
+    categoryId: identical(categoryId, _unchanged) ? this.categoryId : categoryId as int?,
+    sourceId: identical(sourceId, _unchanged) ? this.sourceId : sourceId as String?,
+  );
+
+  @override
+  bool operator ==(Object other) => other is MangaUpdateFilter &&
+      unread == other.unread && started == other.started && downloaded == other.downloaded &&
+      bookmarked == other.bookmarked && categoryId == other.categoryId && sourceId == other.sourceId;
+
+  @override
+  int get hashCode => Object.hash(unread, started, downloaded, bookmarked, categoryId, sourceId);
+}
+
+final class MangaUpdateCursor {
+  const MangaUpdateCursor({
+    required this.fetchedAt,
+    required this.mangaId,
+    required this.chapterNumber,
+    required this.chapterId,
+  });
+
+  final int fetchedAt;
+  final int mangaId;
+  final double chapterNumber;
+  final int chapterId;
+
+  @override
+  bool operator ==(Object other) => other is MangaUpdateCursor &&
+      fetchedAt == other.fetchedAt && mangaId == other.mangaId &&
+      chapterNumber == other.chapterNumber && chapterId == other.chapterId;
+
+  @override
+  int get hashCode => Object.hash(fetchedAt, mangaId, chapterNumber, chapterId);
+}
+
+final class MangaUpdatesPageResult {
+  const MangaUpdatesPageResult({required this.items, required this.beforeMs, this.nextCursor, required this.hasMore});
+  final List<MangaUpdateEntry> items;
+  final int beforeMs;
+  final MangaUpdateCursor? nextCursor;
+  final bool hasMore;
 }
 
 final class MangaSourceGroup {

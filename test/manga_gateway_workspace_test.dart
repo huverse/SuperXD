@@ -20,6 +20,8 @@ import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_cover_cache.dart';
+import 'package:superxd/local/manga_database.dart';
+import 'package:superxd/local/manga_library_query.dart' show mangaCoverPath;
 import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
 
@@ -257,6 +259,35 @@ void main() {
       expect(await File(stored!).exists(), isTrue);
       expect(await sync(cover), id);
       expect(requests.where((r) => r.url.path == '/book'), hasLength(1));
+    });
+
+    test('书库封面遗失后只在允许时补取，保留仍可读的用户封面', () async {
+      final book = (await workspace.browseSource(_instance)).items.single;
+      final item = MangaRemoteMangaItem(id: book.id, title: book.title, cover: cover);
+      Future<int> sync() => workspace.syncSourceManga(_instance, item);
+      final id = await sync();
+      final stored = File((await workspace.manga(id))!.coverPath!);
+      await workspace.clearCoverCache();
+      await stored.delete();
+      await workspace.setCover(id, File('test/fixtures/manga_native/page.png').absolute);
+      final custom = File((await workspace.manga(id))!.coverPath!);
+      expect(await sync(), id);
+      expect((await workspace.manga(id))!.coverPath, custom.path);
+      await custom.delete();
+      final reader = await workspace.readerPreferences();
+      await workspace.saveReaderPreferences(reader.copyWith(incognito: true));
+      expect(await sync(), id);
+      await workspace.saveReaderPreferences(reader);
+      final prefs = await workspace.preferences();
+      await workspace.savePreferences(prefs.copyWith(downloadedOnly: true));
+      expect(await sync(), id);
+      expect((await workspace.manga(id))!.coverPath, isNull);
+      expect(requests.where((r) => r.url.path == '/book'), hasLength(1));
+      await workspace.savePreferences(prefs);
+      expect(await sync(), id);
+      expect(await stored.exists(), isTrue);
+      expect((await workspace.manga(id))!.coverPath, stored.path);
+      expect(requests.where((r) => r.url.path == '/book'), hasLength(2));
     });
   });
 
@@ -584,6 +615,73 @@ void cacheTests() {
 
     final key = 'a' * 64;
     Future<Uint8List> fixture(String name) => File('test/fixtures/manga_native/$name').readAsBytes();
+
+    test('先核验用户封面，缺失、越界或链接均回退到安全的探测封面', () async {
+      final covers = await Directory(path.join(root.path, 'covers')).create();
+      final normal = 'covers/$key.png', custom = 'covers/${'b' * 64}.jpg';
+      final fallback = await File(path.join(root.path, normal)).writeAsBytes(await fixture('page.png'));
+      final user = File(path.join(root.path, custom));
+      Future<String?> read(Object? preferred) => mangaCoverPath(root.path, {
+        'custom_cover_path': preferred, 'cover_path': normal,
+      });
+      final invalid = await File(path.join(covers.path, 'other.png')).writeAsBytes(await fixture('page.png'));
+      for (final bad in [null, 1, '../other', invalid.path, 'covers/other.png', custom]) {
+        expect(await read(bad), fallback.path);
+      }
+      await Link(user.path).create(fallback.path);
+      expect(await read(custom), fallback.path);
+      await fallback.delete();
+      expect(await read(custom), isNull);
+      await Link(user.path).delete();
+      await user.writeAsBytes(await fixture('page.jpg'));
+      await fallback.writeAsBytes(await fixture('page.png'));
+      expect(await read(custom), user.path);
+      await covers.rename(path.join(root.path, 'moved'));
+      await Link(covers.path).create(path.join(root.path, 'moved'));
+      expect(await read(custom), isNull);
+    });
+
+    test('补图逐列核对两条旧路径，竞态或落库失败时回收无引用文件', () async {
+      final db = MangaDatabase(inMemoryDatabasePath, baseDirectory: root.path);
+      await db.open();
+      addTearDown(db.close);
+      final covers = await Directory(path.join(root.path, 'covers')).create();
+      final cached = await cache.store(key, await fixture('page.png'));
+      final dead = 'covers/${'d' * 64}.png', chosen = 'covers/${'b' * 64}.jpg';
+      final user = await File(path.join(root.path, chosen)).writeAsBytes(await fixture('page.jpg'));
+      final id = await db.raw.insert('manga', {'source_id': '1', 'remote_url': 'book', 'cover_path': dead});
+      final outer = Zone.current;
+      for (final field in ['custom_cover_path', 'cover_path']) {
+        await db.raw.update('manga', {'cover_path': dead, 'custom_cover_path': null});
+        // 在读取旧行后、写入新封面前换图，不依赖解码与数据库的相对速度。
+        var changed = false;
+        await IOOverrides.runZoned(() => cache.saveToLibrary(db, id, cached), fseGetType: (file, follow) async {
+          if (!changed && file == path.join(root.path, dead)) {
+            changed = true;
+            await db.raw.update('manga', {field: chosen});
+          }
+          return outer.run(() => FileSystemEntity.type(file, followLinks: follow));
+        });
+        expect(changed, isTrue);
+        final row = (await db.raw.query('manga')).single;
+        expect(row[field], chosen);
+        if (field == 'custom_cover_path') expect(row['cover_path'], dead);
+        expect(await covers.list().map((entry) => entry.path).toList(), [user.path]);
+      }
+      await db.raw.update('manga', {'cover_path': '../bad', 'custom_cover_path': dead});
+      await db.raw.execute('''CREATE TRIGGER reject_cover BEFORE UPDATE OF cover_path ON manga
+        BEGIN SELECT RAISE(ABORT,'test'); END''');
+      await expectLater(cache.saveToLibrary(db, id, cached), throwsA(isA<DatabaseException>()));
+      expect(await covers.list().map((entry) => entry.path).toList(), [user.path]);
+      await db.raw.execute('DROP TRIGGER reject_cover');
+      await cache.saveToLibrary(db, id, cached);
+      final healed = (await db.raw.query('manga')).single;
+      expect(healed['custom_cover_path'], dead);
+      final restored = await mangaCoverPath(root.path, healed);
+      expect(await File(restored!).readAsBytes(), await File(cached).readAsBytes());
+      await cache.saveToLibrary(db, id, await cache.store('c' * 64, await fixture('page.jpg')));
+      expect((await db.raw.query('manga')).single['cover_path'], healed['cover_path']);
+    });
 
     test('缓存键隔离实例和地址，规范化请求头名称和顺序', () {
       String id(String instance, String path, Map<String, String> headers) =>

@@ -9,6 +9,7 @@ import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -503,6 +504,59 @@ void main() {
     _expectPublic(latin1.decode(await File(p.join(base.path, 'manga.db')).readAsBytes()));
   });
 
+  test('新错误码与旧库固定文案还原相同原因，改序保留实例，重试清除原因', () {
+    final task = MangaDownloadTask(
+      chapterId: 1, mangaId: 2, instanceId: 'shelf-1', title: '星海', chapterName: '第一话', updatedAt: DateTime.utc(2026),
+    );
+    expect(task.failureReason, isNull);
+    const cases = [
+      (MangaErrorCode.unauthorized, MangaDownloadFailureReason.unauthorized, '请更新图源认证信息后重试'),
+      (MangaErrorCode.challengeRequired, MangaDownloadFailureReason.challengeRequired, '图源要求验证'),
+      (MangaErrorCode.noSpace, MangaDownloadFailureReason.noSpace, '离线空间不足，请清理或调高配额'),
+      (MangaErrorCode.rateLimited, MangaDownloadFailureReason.rateLimited, '图源限流，请稍后重试'),
+      (MangaErrorCode.timeout, MangaDownloadFailureReason.timeout, '下载超时'),
+      (MangaErrorCode.restricted, MangaDownloadFailureReason.restricted, '图源访问受限'),
+      (MangaErrorCode.corrupt, MangaDownloadFailureReason.corrupt, '下载内容不完整或格式异常'),
+      (MangaErrorCode.externalStorageUnavailable, MangaDownloadFailureReason.externalStorageUnavailable, '外部存储目录不可用，请检查授权'),
+      (MangaErrorCode.conflict, MangaDownloadFailureReason.conflict, '外部目录已有同名章节'),
+      (MangaErrorCode.network, MangaDownloadFailureReason.other, '下载失败，请检查图源和剩余空间'),
+    ];
+    for (final (code, reason, message) in cases) {
+      final status = code == MangaErrorCode.unauthorized ? MangaDownloadStatus.authRequired : MangaDownloadStatus.failed;
+      final current = task.copyWith(status: status, failureReason: MangaDownloadFailureReason.fromCode(code));
+      final legacy = task.copyWith(status: status, error: message);
+      for (final sample in [current, legacy]) {
+        final moved = sample.copyWith(position: 3);
+        expect((moved.failureReason, moved.error, moved.instanceId), (reason, message, 'shelf-1'));
+        final retried = moved.copyWith(status: MangaDownloadStatus.queued, clearError: true);
+        expect((retried.failureReason, retried.error), (null, null));
+      }
+    }
+    final unknown = task.copyWith(status: MangaDownloadStatus.failed, error: '旧版未知错误');
+    expect(unknown.failureReason, MangaDownloadFailureReason.other);
+  });
+
+  test('限流截止随失败原因持久化，重新开库按任务实例恢复，不创建验证请求', () async {
+    final now = DateTime.utc(2026, 12, 29, 15, 59, 59);
+    await open(now: () => now);
+    remote.pages = 1;
+    final id = (await seed(instance: 'shelf-1')).single.id;
+    remote.onImage = (_, _) async => http.Response(_secret, 429, headers: {'retry-after': '60'});
+    await run([id], target: MangaDownloadStatus.failed);
+    Future<void> verify() async {
+      final task = (await workspace.downloads()).single;
+      expect(task.failureReason, MangaDownloadFailureReason.rateLimited);
+      expect(task.instanceId, 'shelf-1');
+      expect(task.error, '图源限流，请在2026-12-30 00:00:59 后重试');
+    }
+    await verify();
+    await workspace.close();
+    final before = remote.requests;
+    await open();
+    await verify();
+    expect(remote.requests, before);
+  });
+
   for (final html in [true, false]) {
     test('${html ? '伪装为图片的 HTML' : '带 PNG 文件头的截断图片'} 不发布残章，须手动重试', () async {
       await open();
@@ -513,12 +567,16 @@ void main() {
         return http.Response.bytes(bytes, 200, headers: {'content-type': 'image/png'});
       };
       await run([chapter.id], target: MangaDownloadStatus.failed);
+      final failed = (await workspace.downloads()).single;
+      expect(failed.failureReason, html ? MangaDownloadFailureReason.challengeRequired : MangaDownloadFailureReason.corrupt);
+      expect(failed.instanceId, 'sample');
       expect(remote.requestedPages, [1, 2]);
       expect(await workspace.offlineChapterIds(chapter.mangaId), isEmpty);
       expect(await _files(offline), isEmpty);
       expect(await _files(staging), isEmpty);
       remote.onImage = null;
       await run([chapter.id], action: () => workspace.retryDownload(chapter.id));
+      expect((await workspace.downloads()).single.failureReason, isNull);
       expect(remote.requestedPages.where((n) => n == 2), hasLength(2));
       expect(await workspace.offlineChapterIds(chapter.mangaId), {chapter.id});
     });
@@ -768,6 +826,7 @@ void main() {
     const low = MangaDownloadPreferences(quotaBytes: 256 << 20);
     await workspace.saveDownloadPreferences(low);
     await run([chapter.id], target: MangaDownloadStatus.failed);
+    expect((await workspace.downloads()).single.failureReason, MangaDownloadFailureReason.noSpace);
     expect(await workspace.offlineChapterIds(chapter.mangaId), isEmpty);
     expect(await _files(offline), isEmpty);
     expect(await _files(staging), isEmpty);
@@ -784,6 +843,7 @@ void main() {
     final id = (await seed()).single.id;
     remote.onImage = (_, _) async => http.Response('', 401);
     await run([id], target: MangaDownloadStatus.authRequired);
+    expect((await workspace.downloads()).single.failureReason, MangaDownloadFailureReason.unauthorized);
     expect(remote.requestedPages, [1, 2]);
     expect(await _files(offline), isEmpty);
     remote.onImage = null;
@@ -917,6 +977,7 @@ void main() {
     await run(ids, target: MangaDownloadStatus.paused);
     expect(remote.requests, before);
     expect((await workspace.downloads()).map((t) => t.error), everyElement(contains('Wi-Fi')));
+    expect((await workspace.downloads()).map((t) => t.failureReason), everyElement(isNull));
     wifi = true;
     final release = Completer<void>();
     remote.onImage = (_, number) async {
@@ -1450,6 +1511,7 @@ void main() {
     final task = (await workspace.downloads()).first;
     expect((task.chapterId, task.status), (first, MangaDownloadStatus.failed));
     expect(task.error, contains('无法保存'));
+    expect(task.failureReason, MangaDownloadFailureReason.other);
     expect(remote.requestedPages, hasLength(4));
     expect(await workspace.offlineChapterIds(chapters.first.mangaId), ids.skip(1).toSet());
     await workspace.close();

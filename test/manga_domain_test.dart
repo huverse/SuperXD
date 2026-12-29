@@ -4,12 +4,48 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/domain/background_task.dart';
 import 'package:superxd/domain/feature_flags.dart';
+import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
 
 void main() {
+  test('历史、更新和日历兼容旧构造，不推测下载资格、封面或周期', () {
+    const history = MangaHistoryRecord(
+      chapterId: 1, mangaId: 2, title: '样本', chapterName: '第一话', readAt: 1, readDuration: 0,
+    );
+    expect((history.read, history.favorite, history.offlineReadable), (false, false, false));
+    const update = MangaUpdateEntry(mangaId: 2, chapterId: 1, title: '样本', chapterName: '第一话', fetchedAt: 1);
+    expect((update.bookmarked, update.lastPageRead, update.downloadable), (false, 0, false));
+    expect((update.chapterNumber, update.sourceId, update.sourceName), (-1, '', ''));
+    final day = DateTime.utc(2026, 12, 29);
+    final entry = MangaUpcomingEntry(mangaId: 2, title: '样本', day: day, nextUpdate: day);
+    expect((entry.intervalDays, entry.coverPath, entry.sourceName), (null, null, ''));
+  });
+
+  test('更新条件和游标按值判等，分类零和本地源可单独保留或清空', () {
+    const empty = MangaUpdateFilter();
+    final both = empty.copyWith(categoryId: 0, sourceId: '0');
+    expect(empty.isEmpty, isTrue);
+    expect(both.copyWith(categoryId: null), const MangaUpdateFilter(sourceId: '0'));
+    expect(both.copyWith(sourceId: null), const MangaUpdateFilter(categoryId: 0));
+    expect(both.copyWith(categoryId: null, sourceId: null), empty);
+    final filters = {
+      empty.copyWith(unread: true), empty.copyWith(started: true), empty.copyWith(bookmarked: true),
+      empty.copyWith(downloaded: true), empty.copyWith(categoryId: 0), empty.copyWith(sourceId: '0'),
+    };
+    expect(filters, hasLength(6));
+    for (final filter in filters) {
+      expect(filter.isEmpty, isFalse);
+      expect(filters.contains(filter.copyWith()), isTrue);
+    }
+    MangaUpdateCursor cursor([int id = 3]) =>
+        MangaUpdateCursor(fetchedAt: 1, mangaId: 2, chapterNumber: 4.5, chapterId: id);
+    expect({cursor(), cursor(), cursor(4)}, hasLength(2));
+  });
+
   final source = MangaSourceKey(
     runtimeKind: MangaRuntimeKind.https,
     issuerOrInstance: 'synthetic',
