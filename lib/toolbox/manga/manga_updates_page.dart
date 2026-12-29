@@ -73,6 +73,7 @@ enum _Action { download, read, unread, bookmark, delete }
 enum _Menu { calendar, queue, scope }
 
 typedef _Group = ({DateTime day, int mangaId});
+typedef _Members = ({Set<int> ids, int unread});
 typedef _Cursor = ({int beforeMs, MangaUpdateCursor? after});
 
 _Group _groupOf(MangaUpdateEntry entry) {
@@ -80,20 +81,28 @@ _Group _groupOf(MangaUpdateEntry entry) {
   return (day: DateTime.utc(date.year, date.month, date.day), mangaId: entry.mangaId);
 }
 
+_Members _membersOf(List<MangaUpdateEntry> entries) => (
+  ids: {for (final entry in entries) entry.chapterId},
+  unread: entries.where((entry) => !entry.read).length,
+);
+
 class MangaUpdatesPageState extends State<MangaUpdatesPage> {
+  static const _days = 30;
   final _progress = ValueNotifier<MangaLibraryUpdateProgress?>(null);
   late final AppLifecycleListener _lifecycle;
   Completer<void>? _cancel;
   MangaLibraryUpdateResult? _result;
   final _selected = <int, MangaUpdateEntry>{};
   final _expanded = <_Group>{};
-  final _groupSizes = <_Group, int>{};
+  // 仅为选中的组按需核对。空值表示读取中或失败，不能据片段判定已经全选。
+  var _members = <_Group, _Members?>{};
   List<MangaUpdateEntry> _loaded = const [];
   MangaUpdateFilter _filter = const MangaUpdateFilter();
   int? _beforeMs;
   int _listEpoch = 0;
   int _cursorRequest = 0;
   _Action? _applying;
+  int _choiceRevision = 0;
   bool _choosing = false;
   bool _scanning = false;
   late int _restoreRevision;
@@ -151,6 +160,7 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
 
   void _refreshSources() {
     if (!widget.active) return;
+    _members = {};
     if (_restoreRevision != widget.service.restoreRevision) _changeSelection(_reset);
     unawaited(_readSources());
   }
@@ -259,9 +269,12 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     final activity = widget.service.workspace as MangaActivityWorkspacePort;
     final request = ++_cursorRequest;
     final page = await activity.recentUpdatesPage(
-      limit: limit, filter: _filter, beforeMs: cursor?.beforeMs, after: cursor?.after,
+      days: _days, limit: limit, filter: _filter, beforeMs: cursor?.beforeMs, after: cursor?.after,
     );
-    if (mounted && request == _cursorRequest) _beforeMs = page.beforeMs;
+    if (mounted && request == _cursorRequest && _beforeMs != page.beforeMs) {
+      _members = {};
+      _beforeMs = page.beforeMs;
+    }
     return MangaPagedCursorPage<MangaUpdateEntry>(
       items: page.items,
       firstCursor: (beforeMs: page.beforeMs, after: null),
@@ -298,9 +311,17 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
   void _changeSelection(VoidCallback change) {
     final wasSelecting = selecting;
     setState(change);
-    if (!selecting) _groupSizes.clear();
+    if (!selecting) {
+      _members = {};
+    } else if (_members.isNotEmpty) {
+      final groups = _selected.values.map(_groupOf).toSet();
+      _members.removeWhere((key, _) => !groups.contains(key));
+    }
     if (selecting) {
-      widget.host?.setReplacement(this, _selectionBar());
+      if (widget.host?.setReplacement(this, _selectionBar()) == false) {
+        _clearSelection();
+        _applying = null;
+      }
     } else if (wasSelecting) {
       widget.host?.clearReplacement(this);
     }
@@ -308,14 +329,15 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
   }
 
   void _clearSelection() {
+    _choiceRevision++;
     _choosing = false;
     _selected.clear();
-    _groupSizes.clear();
+    _members = {};
   }
 
   bool closeSelection() {
     if (!selecting) return false;
-    if (_applying == null && !_choosing) _changeSelection(_clearSelection);
+    if (_applying == null) _changeSelection(_clearSelection);
     return true;
   }
 
@@ -334,6 +356,31 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     });
   }
 
+  Future<List<MangaUpdateEntry>> _bookDay(MangaActivityWorkspacePort port, _Group group) =>
+      port.updatesForBookDay(group.day, group.mangaId, days: _days, filter: _filter, beforeMs: _beforeMs);
+
+  // 逐章和窗口全选只查实际渲染的组首，避免一次全选为所有书排队查库。
+  void _requestMembers(_Group group) {
+    final snapshot = _members;
+    final Object port = widget.service.workspace;
+    if (port is! MangaActivityWorkspacePort || snapshot.containsKey(group)) return;
+    snapshot[group] = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted || snapshot != _members || !widget.active || !snapshot.containsKey(group)) return;
+      if (_loaded.isEmpty) {
+        snapshot.remove(group);
+        return;
+      }
+      try {
+        final rows = await _bookDay(port, group);
+        if (!mounted || snapshot != _members || !snapshot.containsKey(group) || snapshot[group] != null) return;
+        if (rows.isNotEmpty) setState(() => snapshot[group] = _membersOf(rows));
+      } catch (error, stack) {
+        campusLog('[Manga] action=readUpdateGroup errorType=${error.runtimeType}\n$stack');
+      }
+    });
+  }
+
   // [人工决策-2026-12-29] 长按折叠组选择同书同日全部章节，沿用首屏时间和本地筛选，跨窗按章节主键选择。
   Future<void> _toggleGroup(List<MangaUpdateEntry> entries) async {
     if (!_canSelect) return;
@@ -341,21 +388,20 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     final revision = service.restoreRevision;
     final lock = service.lockRevision;
     final epoch = _listEpoch;
-    bool current() => _canShowNotice(service, revision, lock) && epoch == _listEpoch;
+    final request = ++_choiceRevision;
+    bool current() => request == _choiceRevision && _canShowNotice(service, revision, lock) && epoch == _listEpoch;
     if (!current()) return;
     if (!selecting) unawaited(HapticFeedback.selectionClick());
     final group = _groupOf(entries.first);
     _changeSelection(() => _choosing = true);
     try {
       final members = switch (service.workspace) {
-        MangaActivityWorkspacePort port => await port.updatesForBookDay(
-          group.day, group.mangaId, filter: _filter, beforeMs: _beforeMs,
-        ),
+        MangaActivityWorkspacePort port => await _bookDay(port, group),
         _ => entries,
       };
       if (!current() || members.isEmpty) return;
       final remove = members.every((row) => _selected.containsKey(row.chapterId));
-      _groupSizes[group] = members.length;
+      if (service.workspace is MangaActivityWorkspacePort) _members[group] = _membersOf(members);
       for (final member in members) {
         if (remove) {
           _selected.remove(member.chapterId);
@@ -370,7 +416,9 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
         campusLog('[Manga] action=selectUpdateGroup errorType=${error.runtimeType}\n$stack');
       }
     } finally {
-      if (_current(service, revision)) _changeSelection(() => _choosing = false);
+      if (_current(service, revision) && request == _choiceRevision) {
+        _changeSelection(() => _choosing = false);
+      }
     }
   }
 
@@ -411,8 +459,10 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     }
     if (workspace case MangaActivityWorkspacePort activity) {
       for (final group in _selected.values.map(_groupOf).toSet()) {
-        merge(await activity.updatesForBookDay(group.day, group.mangaId, filter: _filter, beforeMs: _beforeMs));
+        final members = await _bookDay(activity, group);
         if (!current()) return false;
+        _members[group] = _membersOf(members);
+        merge(members);
       }
     } else {
       for (final offset in {for (final id in _selected.keys) _offsets[id] ?? 0}) {
@@ -528,7 +578,8 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     final revision = service.restoreRevision;
     final lock = service.lockRevision;
     final epoch = _listEpoch;
-    bool current() => _canShowNotice(service, revision, lock) && epoch == _listEpoch && _loaded.isNotEmpty;
+    bool current() => _canShowNotice(service, revision, lock) && epoch == _listEpoch &&
+        _loaded.isNotEmpty && (widget.host?.ownsReplacement(this) ?? true);
     if (!current()) return;
     final workspace = service.workspace;
     final count = _selected.length;
@@ -690,7 +741,7 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     setState(() {
       _filter = next;
       _expanded.clear();
-      _groupSizes.clear();
+      _members = {};
     });
   }
   Widget? _status() {
@@ -879,6 +930,7 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
                 filter: _filter,
                 idOf: (entry) => entry.chapterId,
                 appendPaused: _cancel != null || _scanning,
+                canChangeWindow: () => _applying == null,
                 onItemsChanged: _itemsChanged,
                 sliverBuilder: (context, rows) => MangaChapterDownloads(
                   service: widget.service,

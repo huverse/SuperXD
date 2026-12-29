@@ -63,6 +63,8 @@ class _History extends Fake implements MangaWorkspacePort, MangaActivityWorkspac
   final removals = <({int? chapter, int? book})>[];
   final batches = <Set<int>>[];
   final added = <Set<int>>[];
+  bool askCategory = false;
+  Set<int>? assigned;
   final reads = <int>[];
   final readerReady = Completer<MangaReaderPreferences>();
   Completer<void>? opening;
@@ -94,7 +96,16 @@ class _History extends Fake implements MangaWorkspacePort, MangaActivityWorkspac
   }) async => const [];
 
   @override
-  Future<MangaModuleSettings> moduleSettings() async => const MangaModuleSettings(defaultCategoryId: 0);
+  Future<MangaModuleSettings> moduleSettings() async => MangaModuleSettings(defaultCategoryId: askCategory ? null : 0);
+
+  @override
+  Future<List<MangaCategory>> categories() async => const [MangaCategory(id: 1, name: '其他分类', order: 1)];
+
+  @override
+  Future<int> createCategory(String name) async {
+    expect(name, '合成新分类');
+    return 42;
+  }
 
   @override
   Future<MangaReaderPreferences> readerPreferences() => readerReady.future;
@@ -106,6 +117,7 @@ class _History extends Fake implements MangaWorkspacePort, MangaActivityWorkspac
   Future<void> setFavorite(Set<int> mangaIds, bool favorite, {Set<int>? categoryIds}) async {
     expect(favorite, isTrue);
     added.add({...mangaIds});
+    assigned = categoryIds;
   }
 
   @override
@@ -405,6 +417,30 @@ void main() {
     expect(workspace.removals.last, (chapter: null, book: 1));
     expect(workspace.rows, isEmpty);
   });
+
+  for (final change in ['普通刷新', '锁屏再解锁', '恢复备份']) {
+    testWidgets('历史行菜单新建分类后加入书架，核对$change', (tester) async {
+      final workspace = _History([_record()])..askCategory = true;
+      final service = await _open(tester, workspace);
+      await _tap(tester, find.byTooltip('历史记录操作'));
+      await _tap(tester, find.text('加入书架'));
+      await _tap(tester, find.text('新建分类'));
+      await tester.enterText(find.byType(TextFormField), '合成新分类');
+      await _tap(tester, find.text('创建'));
+      expect(find.text('合成新分类'), findsOneWidget);
+      expect(workspace.added, isEmpty);
+      if (change == '锁屏再解锁') _relock(service);
+      if (change == '恢复备份') service.refresh(restored: true);
+      await tester.pumpAndSettle();
+      await _tap(tester, find.text('加入书架'));
+      if (change == '普通刷新') {
+        expect(workspace.added, [{1}]);
+        expect(workspace.assigned, {42});
+      } else {
+        expect(workspace.added, isEmpty);
+      }
+    });
+  }
 
   testWidgets('批量选择、全选与反选使用当前书目，移除一次提交整批', (tester) async {
     final workspace = _History([_record(), _record(id: 2, title: '潮汐往复')]);

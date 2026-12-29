@@ -6,10 +6,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_chapter_download.dart';
+import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
@@ -29,6 +32,20 @@ class _Queue extends Fake implements MangaWorkspacePort, MangaDownloadReceiptPor
   Set<int>? receipt;
   bool scheduleFailed = false;
   Completer<void>? pending;
+  Completer<void>? challenge;
+  final sessionWrites = <String>[];
+
+  @override
+  Future<MangaModuleSettings> moduleSettings() async => const MangaModuleSettings(lockTimeoutMinutes: 1);
+
+  @override
+  Future<MangaReaderPreferences> readerPreferences() async => const MangaReaderPreferences();
+
+  @override
+  Future<bool> hasMangaPin() async => true;
+
+  @override
+  Future<bool> verifyMangaPin(String pin) async => pin == '2468';
 
   @override
   Stream<List<MangaDownloadTask>> watchDownloads() => events.stream;
@@ -99,6 +116,7 @@ class _Queue extends Fake implements MangaWorkspacePort, MangaDownloadReceiptPor
   @override
   Future<MangaChallengeOutcome> open(MangaChallengeRequest request) async {
     instances.add(request.sourceId);
+    await challenge?.future;
     return MangaChallengeOutcome(
       completed: true,
       session: MangaChallengeSession.sanitize(
@@ -109,7 +127,10 @@ class _Queue extends Fake implements MangaWorkspacePort, MangaDownloadReceiptPor
   }
 
   @override
-  Future<void> saveSourceSession(String sourceId, MangaChallengeSession session) async => instances.add(sourceId);
+  Future<void> saveSourceSession(String sourceId, MangaChallengeSession session) async {
+    instances.add(sourceId);
+    sessionWrites.add(sourceId);
+  }
 
   void report(MangaDownloadStatus status, {MangaDownloadFailureReason? reason, String instance = 'second'}) {
     events.add([
@@ -125,32 +146,39 @@ void main() {
   late _Queue workspace;
   late MangaService service;
 
-  Future<void> open(WidgetTester tester, {bool downloadable = true, bool paged = false}) async {
+  Future<void> open(WidgetTester tester, {bool downloadable = true, bool paged = false, bool pin = false}) async {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     workspace = _Queue();
     service = MangaService(workspace: workspace, publisher: FakePublisher(), challengeBridge: workspace);
     addTearDown(workspace.events.close);
     addTearDown(service.dispose);
+    final runtime = ToolboxRuntime(catalog: (_) => const []);
     final button = MangaChapterDownloads(
       service: service,
-      runtime: ToolboxRuntime(catalog: (_) => const []),
+      runtime: runtime,
       child: MangaChapterDownloadButton(chapterId: 7, offline: false, downloadable: downloadable),
+    );
+    final page = Scaffold(
+      body: !paged ? button : MangaPagedList<int>(
+        service: service,
+        searching: false,
+        hint: '',
+        load: (_, _, _) async {
+          workspace.loads++;
+          return [7];
+        },
+        emptyBuilder: (_, _) => const SizedBox.shrink(),
+        sliverBuilder: (_, _) => SliverToBoxAdapter(child: Center(child: button)),
+      ),
     );
     await tester.pumpWidget(MaterialApp(
       theme: campusTheme(),
-      home: Scaffold(
-        body: !paged ? button : MangaPagedList<int>(
-          service: service,
-          searching: false,
-          hint: '',
-          load: (_, _, _) async {
-            workspace.loads++;
-            return [7];
-          },
-          emptyBuilder: (_, _) => const SizedBox.shrink(),
-          sliverBuilder: (_, _) => SliverToBoxAdapter(child: Center(child: button)),
-        ),
-      ),
+      home: pin ? MangaAccessGuard(
+        service: service,
+        runtime: runtime,
+        onLeave: () {},
+        builder: (_) => page,
+      ) : page,
     ));
     await tester.pumpAndSettle();
   }
@@ -221,6 +249,7 @@ void main() {
 
   testWidgets('验证与重放只发给任务所属图源实例，验证完成后仍需明确重试', (tester) async {
     await open(tester);
+    service.reportAccess(Object(), unlocked: true);
     workspace.report(MangaDownloadStatus.failed, reason: MangaDownloadFailureReason.challengeRequired);
     await tester.pumpAndSettle();
     await tap(tester, find.byTooltip('验证图源'));
@@ -235,6 +264,76 @@ void main() {
     await tap(tester, find.text('重试下载'));
     expect(workspace.retries, [7]);
   });
+
+  for (final scenario in ['宽限期', '超时解锁', '列表刷新', '恢复备份', '更换任务实例', '扩展变化']) {
+    testWidgets('单章原生验证在暂停时返回，前台 PIN 放行后复核原实例：$scenario', (tester) async {
+      await open(tester, pin: true, paged: scenario == '列表刷新');
+      Future<void> unlock() async {
+        for (final digit in '2468'.split('')) {
+          await tester.tap(find.text(digit));
+          await tester.pump();
+        }
+        await tap(tester, find.text('解锁'));
+      }
+
+      await unlock();
+      workspace
+        ..challenge = Completer<void>()
+        ..report(MangaDownloadStatus.failed, reason: MangaDownloadFailureReason.challengeRequired);
+      await tester.pumpAndSettle();
+      await tap(tester, find.byTooltip('验证图源'));
+      await tester.tap(find.text('进行验证'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(workspace.instances, ['second', 'second']);
+      final change = tester.binding.handleAppLifecycleStateChanged;
+      final lock = service.lockRevision;
+      change(AppLifecycleState.inactive);
+      change(AppLifecycleState.hidden);
+      change(AppLifecycleState.paused);
+      try {
+        expect(service.lockRevision, greaterThan(lock));
+        expect(service.mangaUnlocked, isFalse);
+        if (scenario != '宽限期') await tester.pump(const Duration(minutes: 2));
+        workspace.challenge!.complete();
+        await tester.pump();
+        expect(workspace.sessionWrites, isEmpty);
+        expect(workspace.retries, isEmpty);
+      } finally {
+        change(AppLifecycleState.hidden);
+        change(AppLifecycleState.inactive);
+        change(AppLifecycleState.resumed);
+      }
+      await tester.pumpAndSettle();
+      if (scenario != '宽限期') {
+        expect(service.mangaUnlocked, isFalse);
+        expect(find.text('漫画已锁定'), findsOneWidget);
+        expect(workspace.sessionWrites, isEmpty);
+        if (scenario == '列表刷新') service.refresh();
+        if (scenario == '恢复备份') service.refresh(restored: true);
+        if (scenario == '更换任务实例') {
+          workspace.report(MangaDownloadStatus.failed, reason: MangaDownloadFailureReason.challengeRequired, instance: 'first');
+        }
+        if (scenario == '扩展变化') service.refreshExtensions();
+        await tester.pumpAndSettle();
+        await unlock();
+      }
+      expect(service.mangaUnlocked, isTrue);
+      expect(workspace.retries, isEmpty);
+      if (scenario == '宽限期' || scenario == '超时解锁' || scenario == '列表刷新') {
+        if (scenario == '列表刷新') expect(workspace.loads, 2);
+        expect(workspace.sessionWrites, ['second']);
+        expect(workspace.instances, List.filled(4, 'second'));
+        expect(find.text('重试下载？'), findsOneWidget);
+        await tap(tester, find.text('重试下载'));
+        expect(workspace.retries, [7]);
+      } else {
+        expect(workspace.sessionWrites, isEmpty);
+        expect(workspace.instances, ['second', 'second']);
+        expect(find.text('重试下载？'), findsNothing);
+      }
+    });
+  }
 
   testWidgets('自托管保存认证回读后，更新行按新代次重试，不重复打开编辑器', (tester) async {
     await open(tester, paged: true);

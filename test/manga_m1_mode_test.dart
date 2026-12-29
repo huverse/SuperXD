@@ -34,6 +34,7 @@ class _Modes extends ChangeNotifier implements MangaShellHost {
 
   @override
   Future<bool> setDownloadedOnly(bool value) async {
+    changes.add(value);
     downloadedOnly = value;
     notifyListeners();
     return true;
@@ -43,7 +44,9 @@ class _Modes extends ChangeNotifier implements MangaShellHost {
   void openModeSetting({required bool incognito}) => opened.add(incognito);
 
   @override
-  void setReplacement(Object owner, Widget? bar) => throw UnimplementedError();
+  bool setReplacement(Object owner, Widget bar) => throw UnimplementedError();
+  @override
+  bool ownsReplacement(Object owner) => throw UnimplementedError();
   @override
   void clearReplacement(Object owner) => throw UnimplementedError();
 }
@@ -116,7 +119,7 @@ void main() {
             final close = find.descendant(of: _close(name), matching: find.byIcon(CampusIcons.close));
             expect(tester.getTopLeft(symbol).dx - tester.getTopLeft(fill).dx, closeTo(12, .01));
             expect(tester.getTopLeft(label).dx - tester.getTopRight(symbol).dx, closeTo(4, .01));
-            expect(tester.getTopLeft(close).dx - tester.getTopRight(label).dx, closeTo(4, .01));
+            expect(tester.getTopLeft(close).dx - tester.getTopRight(label).dx, closeTo(incognito && offline ? 12 : 4, .01));
             expect(tester.getTopRight(fill).dx - tester.getTopRight(close).dx, closeTo(12, .01));
             expect(text.color, palette.onSurface);
             expect(text.fontSize, 14);
@@ -132,6 +135,35 @@ void main() {
       }
     }
   });
+
+  for (final scale in [1.0, 1.3]) {
+    testWidgets('360dp × $scale 双模式文字右缘只定位更多，关闭触区独占 48dp', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(360, 730);
+      addTearDown(tester.view.reset);
+      await loadCampusFonts(tester);
+      final host = _Modes()..downloadedOnly = true;
+      addTearDown(host.dispose);
+      await tester.pumpWidget(_app(host, scale: scale));
+      await tester.pumpAndSettle();
+      for (final incognito in [true, false]) {
+        final name = incognito ? '无痕模式' : '仅限已下载';
+        final label = find.text(incognito && scale == 1.3 ? '无痕' : name);
+        final body = find.ancestor(of: label, matching: find.byType(InkWell)).first;
+        final close = _close(name);
+        final rect = tester.getRect(close);
+        expect(tester.getRect(body).right, lessThanOrEqualTo(rect.left));
+        expect(rect.size, const Size.square(48));
+        expect(rect.right, lessThanOrEqualTo(360));
+        expect(close.hitTestable(at: const Alignment(-.96, 0)), findsOneWidget);
+        expect(close.hitTestable(at: const Alignment(.96, 0)), findsOneWidget);
+        await tester.tapAt(tester.getRect(label).centerRight - const Offset(2, 0));
+        await tester.pump();
+        expect(host.opened, incognito ? [true] : [true, false]);
+        expect(host.changes, isEmpty);
+      }
+    });
+  }
 
   testWidgets('关闭无痕需等待窗口确认，失败可重试，确认后收起并可撤销', (tester) async {
     final host = _Modes()..confirm = Completer<bool>();

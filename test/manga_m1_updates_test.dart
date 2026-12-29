@@ -62,7 +62,7 @@ MangaUpdateEntry _entry(
 class _Activity extends Fake implements MangaWorkspacePort, MangaActivityWorkspacePort {
   final entries = <MangaUpdateEntry>[];
   final pages = <MangaUpdateFilter>[];
-  final groups = <({String day, int id, int? before, MangaUpdateFilter filter})>[];
+  final groups = <({String day, int id, int days, int? before, MangaUpdateFilter filter})>[];
   final changes = <({Set<int> ids, bool? read, bool? bookmark})>[];
   final enqueued = <int>[];
   final deleted = <int>[];
@@ -164,7 +164,7 @@ class _Activity extends Fake implements MangaWorkspacePort, MangaActivityWorkspa
     MangaUpdateFilter filter = const MangaUpdateFilter(),
     int? beforeMs,
   }) async {
-    groups.add((day: formatCampusDate(campusDay), id: mangaId, before: beforeMs, filter: filter));
+    groups.add((day: formatCampusDate(campusDay), id: mangaId, days: days, before: beforeMs, filter: filter));
     if (checkingSelection case final gate?) await gate.future;
     return _matching(filter).where((e) => e.mangaId == mangaId).toList();
   }
@@ -232,7 +232,11 @@ void main() {
     ));
     await tester.pumpAndSettle();
     if (shell) {
-      await tester.tap(_nav('更新'));
+      if (Theme.of(tester.element(find.byType(MangaPage))).platform == TargetPlatform.iOS && _nav('更新').evaluate().isEmpty) {
+        tester.widget<CampusAdaptiveNavigationBar>(find.byType(CampusAdaptiveNavigationBar)).onSelected(1);
+      } else {
+        await tester.tap(_nav('更新'));
+      }
       await tester.pumpAndSettle();
     }
   }
@@ -396,6 +400,133 @@ void main() {
     expect(find.byType(CampusBatchBar), findsNothing);
     expect(find.byTooltip('检查更新'), findsOneWidget);
   });
+
+  Future<void> selectWindowEnd(WidgetTester tester, int tail) async {
+    // 另一书的章节折成一行，视口未满自动续页，仍要读足十页才会出现换窗按钮。
+    workspace.entries.addAll([
+      for (var chapter = 1; chapter <= 598; chapter++) _entry(chapter, book: 2, local: true),
+      for (var chapter = 599; chapter <= 600 + tail; chapter++) _entry(chapter, offline: true),
+    ]);
+    await open(tester);
+    expect(workspace.pages, hasLength(10));
+    expect(find.text('下一组'), findsOneWidget);
+    workspace.upperBound++;
+    await tester.tap(find.text(_first));
+    await tester.pumpAndSettle();
+    expect(find.text('第601话'), findsNothing);
+    final gate = workspace.checkingSelection = Completer<void>();
+    await tester.longPress(find.text('第599话'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('第600话'));
+    await tester.pumpAndSettle();
+    await tester.tap(_arrow('收起'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选2/2章'), findsNothing);
+    expect(tester.widget<MangaCoverTile>(_cover(_first)).partialSelected, isTrue);
+    expect(workspace.groups.single, (day: '2026-12-30', id: 1, days: 30, before: _instant, filter: workspace.pages.first));
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('已选2/${tail + 2}章'), findsOneWidget);
+  }
+
+  Future<void> pendingDelete(WidgetTester tester, String window) async {
+    final gate = workspace.deleting = Completer<void>();
+    await tester.tap(_action('删除离线'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('所选 2 章'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, '删除'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump();
+    expect(workspace.deleted, hasLength(1));
+    final jump = find.ancestor(of: find.text(window), matching: find.byWidgetPredicate((w) => w is FilledButton));
+    expect(tester.widget<FilledButton>(jump).enabled, isFalse);
+    await tester.tap(jump);
+    await tester.pump();
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(workspace.deleted, unorderedEquals([599, 600]));
+    expect(find.byType(CampusBatchBar), findsNothing);
+  }
+
+  for (final tail in [1, 2]) {
+    testWidgets('同日同书跨 600 条窗口，尾窗 $tail 章半选和展开共用成员，只删首窗 599 与 600', (tester) async {
+      await selectWindowEnd(tester, tail);
+      await tester.tap(find.text('下一组'));
+      await tester.pumpAndSettle();
+      expect(workspace.pages, hasLength(11));
+      expect(find.text('已选2/${tail + 2}章'), findsOneWidget);
+      expect(tester.widget<MangaCoverTile>(_cover(_first)).selected, isFalse);
+      expect(tester.widget<MangaCoverTile>(_cover(_first)).partialSelected, isTrue);
+      expect(find.descendant(of: _cover(_first), matching: find.byIcon(CampusIcons.operatorSubtract)), findsOneWidget);
+      await tester.tap(_arrow('展开'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选2/${tail + 2}章'), findsOneWidget);
+      expect(find.text('第599话'), findsNothing);
+      expect(find.text('第600话'), findsNothing);
+      for (var chapter = 601; chapter <= 600 + tail; chapter++) {
+        final row = find.ancestor(of: find.text('第$chapter话'), matching: find.byType(CampusCardRow));
+        final check = find.descendant(of: row, matching: find.byType(Checkbox));
+        expect(tester.widget<Checkbox>(check).value, isFalse);
+      }
+      await pendingDelete(tester, '上一组');
+      expect(workspace.groups.last, workspace.groups.first);
+    });
+  }
+
+  testWidgets('首窗同书仅一章，未核实前不显示全选，核实后显示跨窗半选', (tester) async {
+    workspace.entries.addAll([
+      for (var i = 1; i < 600; i++) _entry(i, book: 2, local: true),
+      _entry(600), _entry(601),
+    ]);
+    await open(tester);
+    final gate = workspace.checkingSelection = Completer<void>();
+    await tester.longPress(find.text(_first));
+    await tester.pumpAndSettle();
+    expect(tester.widget<MangaCoverTile>(_cover(_first)).partialSelected, isTrue);
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('已选1/2章'), findsOneWidget);
+    expect(tester.widget<MangaCoverTile>(_cover(_first)).partialSelected, isTrue);
+  });
+
+  testWidgets('首窗批量删除等待文件回执时禁用下一组', (tester) async {
+    await selectWindowEnd(tester, 2);
+    await pendingDelete(tester, '下一组');
+  });
+
+  testWidgets('整组查询允许三种返回退出，迟到结果不能覆盖新一轮选择', (tester) async {
+    workspace.entries.addAll([_entry(1), _entry(2)]);
+    await open(tester, shell: true);
+    Completer<void>? previous;
+    for (final back in ['系统', '顶栏', '侧滑']) {
+      final gate = workspace.checkingSelection = Completer<void>();
+      await tester.longPress(find.text(_first));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      if (previous != null) {
+        previous.complete();
+        await tester.pump();
+      }
+      expect(tester.widget<CampusBatchBar>(find.byType(CampusBatchBar)).count, 0);
+      switch (back) {
+        case '顶栏':
+          await tester.tap(find.byTooltip('关闭'));
+        case '系统':
+          await tester.binding.handlePopRoute();
+        case '侧滑':
+          await tester.timedDragFrom(const Offset(24, 330), const Offset(300, 0), const Duration(milliseconds: 450));
+      }
+      await tester.pumpAndSettle();
+      expect(find.byType(CampusBatchBar), findsNothing);
+      expect(find.byTooltip('检查更新'), findsOneWidget);
+      previous = gate;
+    }
+    previous!.complete();
+    await tester.pumpAndSettle();
+    expect(workspace.groups, hasLength(3));
+    expect(find.byType(CampusBatchBar), findsNothing);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   testWidgets('未读进度与书签图标在章节名后显示，使用书签反向动作且提交期间拦截返回和切栏', (tester) async {
     workspace.entries.add(_entry(1, marked: true, page: 11));

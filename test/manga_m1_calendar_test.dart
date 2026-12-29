@@ -213,6 +213,22 @@ void main() {
     expect(workspace.requests.last.$1, _date(0));
   });
 
+  testWidgets('日期条横拖后重选同一天重新居中，不重复查询书目', (tester) async {
+    workspace.counts[_date(7)] = 1;
+    await open(tester);
+    await tap(tester, findDotted('看周二 1/5 · 1本'));
+    selected(tester, 7);
+    expect(tester.getCenter(_day(7)).dx, closeTo(180, .01));
+    final requests = workspace.requests.length;
+    await tester.drag(_day(7), const Offset(-80, 0));
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(_day(7)).dx, lessThan(150));
+    await tap(tester, _day(7));
+    selected(tester, 7);
+    expect(tester.getCenter(_day(7)).dx, closeTo(180, .01));
+    expect(workspace.requests, hasLength(requests));
+  });
+
   testWidgets('两周都空时提供检查更新，服务刷新后显示真实数量和本日书目', (tester) async {
     var checks = 0;
     await open(tester, onCheck: () => checks++);

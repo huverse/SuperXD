@@ -113,7 +113,10 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     if (downloaded != null && _preferences?.downloadedOnly != downloaded) {
       _preferences = _preferences?.copyWith(downloadedOnly: downloaded);
     }
-    if (!widget.active) _stop();
+    if (!widget.active && oldWidget.active) {
+      _listRevision++;
+      _stop();
+    }
   }
 
   void _stop() {
@@ -229,7 +232,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
         showLanguageBadge: before.showLanguageBadge == next.showLanguageBadge ? null : next.showLanguageBadge,
         showContinueButton: before.showContinueButton == next.showContinueButton ? null : next.showContinueButton,
       );
-      await service.workspace.saveModuleSettings(settings);
+      await service.saveModuleSettings(settings);
       if (!current()) return false;
       setState(() => _moduleSettings = settings);
       return true;
@@ -278,6 +281,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     FocusScope.of(context).unfocus();
     final service = widget.service;
     final revision = service.restoreRevision;
+    final list = _listRevision;
     final action = await showCampusMenu<_Action>(
       anchor,
       items: [
@@ -295,7 +299,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
       case _Action.random:
         await _randomBook();
       case _Action.select:
-        _select();
+        _select(list);
       case _Action.layout:
         final mode = await showCampusMenu<MangaViewMode>(
           anchor,
@@ -330,7 +334,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
       if (books.isEmpty) {
         showCampusToast(context, '当前书架没有可选漫画');
       } else {
-        _open(books.first);
+        _open(books.first, list);
       }
     } catch (error, stack) {
       if (mounted && current()) {
@@ -352,9 +356,10 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     final service = widget.service;
     final revision = service.restoreRevision;
     final list = _listRevision;
+    final navigation = service.navigationRevision;
     try {
       final book = await service.workspace.manga(entry.id);
-      if (!mounted || list != _listRevision || !_canNavigate(service, revision)) return;
+      if (!mounted || navigation != service.navigationRevision || list != _listRevision || !_canNavigate(service, revision)) return;
       final resume = book?.resume;
       if (resume == null) {
         showCampusToast(context, book?.downloadedOnly == true ? '暂无可读的离线章节' : '暂无可阅读章节');
@@ -439,14 +444,18 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     }
   }
 
-  void _select([MangaLibraryEntry? entry]) {
-    if (_visibleItems.isEmpty || entry != null && !_visibleItems.contains(entry)) return;
+  void _select(int list, [MangaLibraryEntry? entry]) {
+    if (!mounted || !widget.active || _busy || list != _listRevision || !mangaCanAct(context, widget.service, _restoreRevision) ||
+        _visibleItems.isEmpty || entry != null && !_visibleItems.contains(entry)) {
+      return;
+    }
     FocusScope.of(context).unfocus();
     widget.batch.select(_favorite, entry);
   }
 
-  void _open(MangaLibraryEntry entry) {
-    if (widget.batch.active) return _select(entry);
+  void _open(MangaLibraryEntry entry, int list) {
+    if (!mounted || !widget.active || list != _listRevision) return;
+    if (widget.batch.active) return _select(list, entry);
     Navigator.push(
       context,
       CampusPageRoute<void>(
@@ -606,6 +615,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
         }
       },
       sliverBuilder: (context, items) {
+        final list = _listRevision;
         final tiles = mangaLibraryTiles(
           context,
           items: items,
@@ -615,9 +625,9 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
           resuming: _resuming,
           selected: batch.active ? batch._selected.keys.toSet() : null,
           onTap: _busy || batch._busy ? null : (entry) {
-            if (_visibleItems.contains(entry)) _open(entry);
+            if (_visibleItems.contains(entry)) _open(entry, list);
           },
-          onLongPress: _busy || batch._busy ? null : _select,
+          onLongPress: _busy || batch._busy ? null : (entry) => _select(list, entry),
         );
         final search = _searchSources(_query);
         if (search == null) return tiles;
@@ -872,10 +882,11 @@ class MangaLibraryBatch extends ChangeNotifier {
 }
 
 class MangaBatchBar extends StatefulWidget {
-  const MangaBatchBar({super.key, required this.batch, required this.service});
+  const MangaBatchBar({super.key, required this.batch, required this.service, this.host});
 
   final MangaLibraryBatch batch;
   final MangaService service;
+  final MangaShellHost? host;
 
   @override
   State<MangaBatchBar> createState() => _MangaBatchBarState();
@@ -895,6 +906,7 @@ class _MangaBatchBarState extends State<MangaBatchBar> {
   Widget build(BuildContext context) {
     final batch = widget.batch;
     final owner = _owner;
+    bool current() => mounted && owner == _owner && (widget.host?.ownsReplacement(batch) ?? true);
     final enabled = !batch._busy && batch._selected.isNotEmpty;
     return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -911,7 +923,7 @@ class _MangaBatchBarState extends State<MangaBatchBar> {
               compact: action == _Batch.download ? '下载' : action.label,
               icon: action.icon,
               busy: batch._action == action,
-              onTap: enabled ? () => batch._run(context, widget.service, action, () => mounted && owner == _owner) : null,
+              onTap: enabled ? () => batch._run(context, widget.service, action, current) : null,
             ),
           ),
       ],

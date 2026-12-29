@@ -38,6 +38,7 @@ import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_trackers_page.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_settings_sheet.dart';
+import 'package:superxd/toolbox/toolbox_module.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 part 'package:superxd/toolbox/manga/manga_settings_sections.dart';
@@ -287,6 +288,9 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
     try {
       await task();
       if (notify) service.refresh();
+    } on MangaProtectionSaved catch (error, stack) {
+      campusLog('[Manga] action=settingsCleanup errorType=${error.cause.runtimeType}\n$stack');
+      if (mounted) showCampusToast(context, '防截屏策略已保存，缓存或队列调整失败');
     } on MangaScheduleException catch (error, stack) {
       if (mounted) {
         showMangaError(context, error.cause, stack, message: '设置已保存，排程更新失败');
@@ -294,13 +298,15 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
         campusLog('[Manga] action=settings_schedule errorType=${error.cause.runtimeType}\n$stack');
       }
     } catch (error, stack) {
-      if (mounted) {
+      if (mounted && !service.applyingPrivacy) {
         showMangaError(context, error, stack, message: mangaRemoteError(error, '操作未完成，请核对当前设置'));
       } else {
         campusLog('[Manga] action=settings errorType=${error.runtimeType}\n$stack');
       }
     } finally {
-      if (mounted) {
+      // 失败期间由根遮罩统一重试，避免设置页提前读出尚未受保护的策略或缓存同一次错误。
+      if (service.privacyRecovery case final recovery?) await recovery;
+      if (mounted && widget.service == service) {
         try {
           _current = await load();
         } catch (error, stack) {
@@ -313,7 +319,7 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
     }
   }
 
-  Future<void> save(MangaModuleSettings value) => run(() => workspace.saveModuleSettings(value));
+  Future<void> save(MangaModuleSettings value) => run(() => widget.service.saveModuleSettings(value));
 
   // [人工决策-2026-12-24 17:20:00] 直接按用户切换的开关更新维护偏好，不再重复询问联网。
   Future<void> saveMaintenance(MangaMaintenanceEdit edit) =>

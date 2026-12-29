@@ -312,7 +312,20 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
 
   Future<String?> _sync(MangaWebDavSummary summary, {bool push = false, bool pull = false}) async {
     final workspace = widget.service.workspace;
-    var result = await workspace.syncWebDav(pushOnly: push, pullOnly: pull);
+    final service = widget.service;
+    Future<MangaSyncOutcome> sync([MangaSyncResolution? choice, MangaSyncConflict? conflict]) {
+      Future<MangaSyncOutcome> run() => workspace.syncWebDav(
+        pushOnly: choice == null && push, pullOnly: choice == null && pull, resolution: choice, confirmedConflict: conflict,
+      );
+      final receiving = choice == null ? pull : choice == MangaSyncResolution.applyRemoteMerge || choice == MangaSyncResolution.useRemote;
+      if (!receiving) return run();
+      // 合并完成后的临时文件回收也可能报错，只有明确未合并的结果才能跳过核对。
+      return service.restorePreferences(run, changed: (outcome) => switch (outcome.status) {
+        MangaSyncStatus.downloaded || MangaSyncStatus.failed || MangaSyncStatus.blockedLocalMode => true,
+        _ => false,
+      });
+    }
+    var result = await sync();
     while (mounted && result.status == MangaSyncStatus.conflict && result.conflict != null) {
       final conflict = result.conflict!;
       final choice = await _resolve(conflict, summary);
@@ -332,13 +345,12 @@ class _MangaSyncPageState extends State<MangaSyncPage> {
             return '已取消覆盖';
           }
         }
-        result = await workspace.syncWebDav(resolution: choice, confirmedConflict: conflict);
+        result = await sync(choice, conflict);
       } else {
         await workspace.syncWebDav(resolution: MangaSyncResolution.cancel, confirmedConflict: conflict);
         return '已取消同步';
       }
     }
-    if (mounted && result.status == MangaSyncStatus.downloaded) widget.service.refresh(restored: true);
     return result.message.isEmpty ? _status(result.status) : result.message;
   }
 

@@ -155,7 +155,11 @@ class _MangaUpcomingPageState extends State<MangaUpcomingPage> {
     _refresh();
   }
 
-  void _select(DateTime day) => setState(() => _selected = day);
+  void _select(DateTime day) => setState(() {
+    _selected = day;
+    // 手动横拖后重选同一天也要重新定位，普通重建则保留滚动位置。
+    _centered = null;
+  });
 
   void _stop() {
     if (_cancel?.isCompleted == false) _cancel!.complete();

@@ -37,6 +37,9 @@ bool Function() mangaListGuard(BuildContext context) {
 bool mangaListHasMore(BuildContext context) =>
     context.findAncestorStateOfType<_MangaPagedListState<Object?>>()?._more ?? false;
 
+bool mangaListHasPrevious(BuildContext context) =>
+    context.findAncestorStateOfType<_MangaPagedListState<Object?>>()?._shown.previous != null;
+
 // 详情单选时还有「标记此前已读」或离线刷新，书架与更新则给无痕图标留位。
 String mangaSelectionTitle(BuildContext context, int count, String unit, {bool extraAction = false}) {
   final title = '已选 $count $unit';
@@ -73,6 +76,7 @@ class MangaPagedList<T> extends StatefulWidget {
     this.loadCursor,
     this.idOf,
     this.appendPaused = false,
+    this.canChangeWindow,
     this.showSearchField = true,
     this.externalQuery,
     this.incognito = false,
@@ -96,6 +100,7 @@ class MangaPagedList<T> extends StatefulWidget {
   final Future<MangaPagedCursorPage<T>> Function(Object? after, int limit)? loadCursor;
   final Object Function(T)? idOf;
   final bool appendPaused;
+  final bool Function()? canChangeWindow;
   final bool showSearchField;
   final String? externalQuery;
   final bool incognito;
@@ -409,10 +414,14 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     }
   }
 
+  bool _canJump(bool previous) =>
+      (previous || !widget.appendPaused) && (widget.canChangeWindow?.call() ?? true);
+
   Widget _jump({required bool previous}) => SliverToBoxAdapter(
     child: Center(
       child: FilledButton.icon(
-        onPressed: _loading || _blocked || (!previous && widget.appendPaused) ? null : () {
+        onPressed: _loading || _blocked || !_canJump(previous) ? null : () {
+          if (!_canJump(previous)) return;
           if (previous) {
             _goTo(_shown.previous!);
           } else {

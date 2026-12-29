@@ -28,7 +28,9 @@ abstract interface class MangaShellHost {
   Future<bool> setIncognito(bool value);
   Future<bool> setDownloadedOnly(bool value);
   void openModeSetting({required bool incognito});
-  void setReplacement(Object owner, Widget? bar);
+  // 拒绝离屏或已被替换的分支，调用方同步撤销选择。
+  bool setReplacement(Object owner, Widget bar);
+  bool ownsReplacement(Object owner);
   void clearReplacement(Object owner);
 }
 
@@ -44,6 +46,7 @@ class MangaModeStrip extends StatefulWidget {
 }
 
 class _MangaModeStripState extends State<MangaModeStrip> {
+  static const _iconSize = 16.0;
   bool? _closingIncognito;
 
   Future<void> _close(MangaShellHost host, {required bool incognito}) async {
@@ -67,7 +70,7 @@ class _MangaModeStripState extends State<MangaModeStrip> {
     final palette = CampusPalette.of(context);
     final color = incognito ? palette.attentionText : palette.accentText;
     final label = incognito ? '无痕模式' : '仅限已下载';
-    // 末枚向外借侧边距，相邻时只借两枚间的 8dp。关闭触区恰好止于下一枚的左缘。
+    // 仅底色让出胶囊间距和末端留白，正文与关闭按钮始终各占一格。
     final extra = followed ? CampusGap.small : CampusGap.large;
     return Stack(
       children: [
@@ -81,42 +84,41 @@ class _MangaModeStripState extends State<MangaModeStrip> {
             ),
           ),
         ),
-        Padding(
-          padding: EdgeInsetsDirectional.only(end: 32 + extra),
-          child: Semantics(
-            button: true,
-            child: InkWell(
-              customBorder: const StadiumBorder(),
-              onTap: _closingIncognito == null ? () => host.openModeSetting(incognito: incognito) : null,
-              child: Container(
-                height: kMinInteractiveDimension,
-                constraints: const BoxConstraints(minWidth: kMinInteractiveDimension),
-                padding: const EdgeInsetsDirectional.only(start: CampusGap.medium),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  spacing: CampusGap.tight,
-                  children: [
-                    CampusIcon(incognito ? CampusIcons.hatGlasses : CampusIcons.download, size: 16, color: color),
-                    Text(title, style: style, semanticsLabel: label, maxLines: 1),
-                  ],
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Semantics(
+              button: true,
+              child: InkWell(
+                customBorder: const StadiumBorder(),
+                onTap: _closingIncognito == null ? () => host.openModeSetting(incognito: incognito) : null,
+                child: Container(
+                  height: kMinInteractiveDimension,
+                  constraints: const BoxConstraints(minWidth: kMinInteractiveDimension),
+                  padding: const EdgeInsetsDirectional.only(start: CampusGap.medium),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    spacing: CampusGap.tight,
+                    children: [
+                      CampusIcon(incognito ? CampusIcons.hatGlasses : CampusIcons.download, size: _iconSize, color: color),
+                      Text(title, style: style, semanticsLabel: label, maxLines: 1),
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
-        ),
-        PositionedDirectional(
-          end: 0, top: 0,
-          child: SizedBox.square(
-            dimension: kMinInteractiveDimension,
-            child: IconButton(
-              tooltip: '关闭$label',
-              padding: EdgeInsetsDirectional.only(end: followed ? CampusGap.small : CampusGap.section),
-              onPressed: _closingIncognito == null ? () => _close(host, incognito: incognito) : null,
-              icon: _closingIncognito == incognito
-                  ? CampusLoader(size: 16, color: color, delay: Duration.zero)
-                  : CampusIcon(CampusIcons.close, size: 16, color: color),
+            SizedBox.square(
+              dimension: kMinInteractiveDimension,
+              child: IconButton(
+                tooltip: '关闭$label',
+                padding: EdgeInsetsDirectional.only(end: followed ? CampusGap.small : CampusGap.section),
+                onPressed: _closingIncognito == null ? () => _close(host, incognito: incognito) : null,
+                icon: _closingIncognito == incognito
+                    ? CampusLoader(size: _iconSize, color: color, delay: Duration.zero)
+                    : CampusIcon(CampusIcons.close, size: _iconSize, color: color),
+              ),
             ),
-          ),
+          ],
         ),
       ],
     );
@@ -130,10 +132,12 @@ class _MangaModeStripState extends State<MangaModeStrip> {
         builder: (context, bounds) {
           final style = Theme.of(context).textTheme.bodyMedium!.copyWith(color: CampusPalette.of(context).onSurface);
           final both = incognito && downloaded;
-          double width(String title) => campusTextWidth(context, title, style: style) + 64;
-          double total(String title) => 2 * CampusGap.large +
-              (incognito ? width(title) : 0) + (both ? CampusGap.small : 0) +
-              (downloaded ? width('仅限已下载') : 0);
+          double width(String title) {
+            final body = CampusGap.medium + _iconSize + CampusGap.tight + campusTextWidth(context, title, style: style);
+            return math.max(body, kMinInteractiveDimension) + kMinInteractiveDimension;
+          }
+          double total(String title) => CampusGap.large +
+              (incognito ? width(title) : 0) + (downloaded ? width('仅限已下载') : 0);
           final name = both && total('无痕模式') > bounds.maxWidth ? '无痕' : '无痕模式';
           final row = Padding(
             padding: const EdgeInsetsDirectional.only(start: CampusGap.large),

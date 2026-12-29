@@ -5,9 +5,9 @@
 
 # 文件职责
 
-- manga_service.dart 管工作区打开、统一图源同步、下载通知、关闭与清除数据。系统备份与私有备份共用确认和副本回收。仅在内存保留最近要求验证的图源编号，上限见 setNeedsVerification。单页系统分享经 shareImage，副本回收见上层索引。导出经 publishExternal 发布 .tachibk、加密侧车或单页图片，发布结束清理缓存副本，清除数据不动已导出的文件。
+- manga_service.dart 管工作区打开、统一图源同步、下载通知、关闭与清除数据。系统备份与私有备份共用确认和副本回收。模式、恢复与防截屏切换先推进导航代次并建立 applyingPrivacy，再回读权威设置和窗口保护。仅在内存保留最近要求验证的图源编号，上限见 setNeedsVerification。单页系统分享经 shareImage，副本回收见上层索引。导出经 publishExternal 发布 .tachibk、加密侧车或单页图片，发布结束清理缓存副本，清除数据不动已导出的文件。
 - manga_page.dart 复用 CampusFloatingBar 和分支动画，按需挂载书架、更新、历史、浏览、更多。处理键盘和底部安全区，鸿蒙续读卡经 resumeReading 与历史共用续读入口。
-- manga_page.dart 实现 manga_parts.dart 的 MangaShellHost。书架、历史、更新和浏览内扩展选择或提交时独占底栏，按 Flutter 栏高留白。_editing、MangaEditingSwipe 与 _back 共用返回顺序，见人工决策。
+- manga_page.dart 实现 manga_parts.dart 的 MangaShellHost。书架、历史、更新和浏览内扩展选择或提交时独占底栏，按 Flutter 栏高留白。活动分支才可持有替换栏，切栏会取消离屏指针。安全设置临时失败用根遮罩保留子路由和草稿，明确离开才退出。_editing、MangaEditingSwipe 与 _back 共用返回顺序，见人工决策。
 - 五栏顶栏下固定 MangaModeStrip。manga_service.dart 串行合并阅读器与书架偏好，MangaAccessGuard 等窗口保护确认后才完成切换，失败遮挡内容并允许重试。
 - manga_parts.dart 提供顶栏、MangaTabs、分组卡、日期头、设置行、进度环与书架空态。manga_cover.dart 管本机封面、缩略图藏书印、选择及半选角标与详情头图。
 - manga_metrics.dart 供更多和阅读统计共用，按实际字宽调整列数，读屏保留完整值。
@@ -38,7 +38,7 @@
 - manga_extensions_page.dart 管可安装扩展简介、更新说明展开、图源会话、启停、升级权限差异、回退和图源偏好。编辑偏好前停用恢复快照，弹层退场后恢复。
 - manga_global_search_page.dart 按所选图源分组展示搜索结果，单源可重试。只选一个脚本图源时可手动打开筛选。取消查询时保留已显示的书名并停止取封面，进入详情和阅读器时不改收藏。
 - manga_migration_view.dart 按图源选书，展示最近迁移，确认撤销后提示保留的追踪绑定数，记录回读期间保留列表并禁用旧操作。manga_migration_page.dart 缺目标时直达添加服务与扩展管理，按书名查找目标、核对章号和置信度，确认后才迁移。
-- manga_updates_page.dart 管检查与停止、重扫、本地筛选和检查范围。折叠组沿用首屏上界、日期与筛选选整组，取消全部选择跨窗口生效。五格操作顺序见人工决策。
+- manga_updates_page.dart 管检查与停止、重扫、本地筛选和检查范围。折叠组沿用首屏上界、日期与筛选按同一 beforeMs 查询真实成员，跨窗选择按章节 ID 计算半选，提交期间禁换窗且整组查询可取消。五格操作顺序见人工决策。
 - manga_update_rows.dart 按校园日和书号合并章节，固定未读点沟槽和尾槽。提交前回读资格与书签，离线删除核对索引，部分失败只保留未确认项。
 - manga_upcoming_page.dart 固定两周日期条，宽屏切换周一开头的日历。使用整日统计和单日游标，书库刷新、前台唤醒或校园午夜按绝对日期重新定位。
 - manga_chapter_download.dart 为更新与详情共用列表订阅和单章操作，书架与详情共用下载未读。入队按回执计数，失败按原因和实例引导验证或重试，删除结果由离线索引与队列通知核对。

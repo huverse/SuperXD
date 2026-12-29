@@ -41,6 +41,11 @@ final class MangaDisableFailure implements Exception {
   final bool disabled;
 }
 
+final class MangaProtectionSaved implements Exception {
+  const MangaProtectionSaved(this.cause);
+  final Object cause;
+}
+
 /// 百宝箱持有工作区，切换教务账号或退出漫画页面不关闭它。
 class MangaService extends ChangeNotifier implements ToolboxService {
   MangaService({
@@ -80,14 +85,48 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   bool mangaPinEnabled = false;
   MangaSecureScreenMode secureScreenMode = MangaSecureScreenMode.incognito;
   bool confirmedIncognito = false;
-  bool _applyingPrivacy = false;
-  bool get applyingPrivacy => _applyingPrivacy;
+  int _navigationRevision = 0;
+  int get navigationRevision => _navigationRevision;
+  int _pendingPrivacy = 0;
+  final _unknownPrivacy = <Object>{};
+  bool get applyingPrivacy => _pendingPrivacy != 0 || _unknownPrivacy.isNotEmpty;
+  Completer<void>? _recovery;
+  Future<void>? get privacyRecovery => _recovery?.future;
+
+  void reportPrivacy(Object owner, {required bool confirmed}) {
+    if (confirmed) {
+      if (_unknownPrivacy.remove(owner) && _unknownPrivacy.isEmpty) {
+        _recovery?.complete();
+        _recovery = null;
+      }
+    } else if (_unknownPrivacy.add(owner)) {
+      _recovery ??= Completer<void>();
+      _navigationRevision++;
+    }
+  }
+
   final _access = <Object, bool>{};
   bool get mangaUnlocked => _shutdown == null && _access.isNotEmpty && !_access.containsValue(false);
   // 原生确认可能比锁屏遮罩更晚返回。重新解锁也不沿用锁定前的批量授权。
   int _lockRevision = 0;
   int get lockRevision => _lockRevision;
   ValueChanged<bool>? _onUnlock;
+  Completer<bool>? _pendingUnlock;
+
+  // 验证窗口返回时 PIN 可能还在等待输入。只保留解锁信号，会话留在原调用栈，超时即放弃。
+  Future<bool> waitForChallengeUnlock() {
+    if (_shutdown != null || !_access.containsValue(false)) return Future.value(mangaUnlocked);
+    final pending = _pendingUnlock ??= Completer<bool>();
+    return pending.future.timeout(const Duration(minutes: 3), onTimeout: () {
+      if (identical(pending, _pendingUnlock)) _finishUnlock(false);
+      return false;
+    });
+  }
+
+  void _finishUnlock(bool unlocked) {
+    _pendingUnlock?.complete(unlocked);
+    _pendingUnlock = null;
+  }
 
   // 漫画首页、收到的书单搜源和仓库链接可能同时在栈中，离页时移除本入口。
   void reportAccess(Object owner, {required bool? unlocked}) {
@@ -97,31 +136,54 @@ class MangaService extends ChangeNotifier implements ToolboxService {
       if (!unlocked && mangaPinEnabled && mangaUnlocked) _lockRevision++;
       _access[owner] = unlocked;
     }
-    if (!_access.containsValue(false)) _onUnlock?.call(_access.isNotEmpty);
+    if (!_access.containsValue(false)) {
+      _finishUnlock(mangaUnlocked);
+      _onUnlock?.call(_access.isNotEmpty);
+    }
   }
 
   // 模式与书架、阅读器各自共用一份偏好。串行读改写，旧面板不能复写另一入口刚切换的模式。
   final _preferenceLock = Lock();
-  final _privacyGuards = <Future<bool> Function()>{};
+  final _privacyGuards = <Future<bool> Function(), VoidCallback>{};
+  bool _writingPrivacy = false;
+  bool get writingPrivacy => _writingPrivacy;
 
-  VoidCallback registerPrivacyGuard(Future<bool> Function() confirmed) {
-    _privacyGuards.add(confirmed);
+  VoidCallback registerPrivacyGuard(Future<bool> Function() confirmed, VoidCallback beforeWrite) {
+    _privacyGuards[confirmed] = beforeWrite;
     return () => _privacyGuards.remove(confirmed);
   }
 
-  Future<void> _confirmPrivacy() async {
-    _applyingPrivacy = true;
-    try {
-      refresh();
-      // refresh 同步发起各守卫的本轮核对，可能有书单、仓库链接等多个窗口租约。
-      final applied = await Future.wait([for (final guard in _privacyGuards) guard()]);
-      if (applied.contains(false)) throw StateError('窗口保护未确认');
-    } finally {
-      _applyingPrivacy = false;
+  // 附属清理可能慢于数据库提交。提前遮住尚未受保护的窗口，普通刷新不能以旧值撤掉遮罩。
+  void _beforePrivacyWrite() {
+    _writingPrivacy = true;
+    for (final prepare in _privacyGuards.values) {
+      prepare();
     }
   }
 
-  Future<T> _edit<T>(Future<T> Function(void Function() check) write, {bool needsUnlock = true}) {
+  // 从用户意图开始阻止旧续读，即使偏好锁仍由上一笔持有。排队期间不能由前一笔提前放行。
+  Future<T> _transition<T>(Future<T> Function() operation) async {
+    _navigationRevision++;
+    _pendingPrivacy++;
+    try {
+      return await operation();
+    } finally {
+      _pendingPrivacy--;
+    }
+  }
+
+  Future<void> _confirmPrivacy({bool restored = false}) async {
+    // refresh 同步发起各守卫的权威回读。任一窗口尚未核对，都不能宣布切换完成。
+    _writingPrivacy = false;
+    _refresh(restored: restored);
+    final applied = await Future.wait([for (final guard in _privacyGuards.keys) guard()]);
+    if (applied.contains(false)) throw StateError('窗口保护未确认');
+  }
+
+  Future<T> _edit<T>(Future<T> Function(void Function() check) write, {
+    bool needsUnlock = true,
+    bool privacy = false,
+  }) {
     final restore = restoreRevision;
     final lock = lockRevision;
     void check() {
@@ -130,43 +192,89 @@ class MangaService extends ChangeNotifier implements ToolboxService {
         throw StateError('漫画工作区已切换或锁定');
       }
     }
-    return _preferenceLock.synchronized(() {
+    Future<T> edit() => _preferenceLock.synchronized(() {
       check();
       return write(check);
     });
+    return privacy ? _transition(edit) : edit();
   }
 
-  int _modeRevision = 0;
-  int get modeRevision => _modeRevision;
+  Future<void> _writeMode(MangaReaderPreferences next) async {
+    _beforePrivacyWrite();
+    try {
+      await workspace.saveReaderPreferences(next);
+    } finally {
+      await _confirmPrivacy();
+    }
+  }
 
   Future<void> setIncognito(bool value) => _edit((check) async {
     final latest = await workspace.readerPreferences();
     check();
-    await workspace.saveReaderPreferences(latest.copyWith(incognito: value));
-    _modeRevision++;
-    await _confirmPrivacy();
+    await _writeMode(latest.copyWith(incognito: value));
     check();
-  });
+  }, privacy: true);
 
-  Future<void> setSecureScreenMode(MangaSecureScreenMode mode) => _edit((check) async {
+  Future<void> setSecureScreenMode(MangaSecureScreenMode mode) =>
+      _saveModuleSettings((latest) => latest.copyWith(secureScreenMode: mode), privacy: true);
+
+  // 普通设置面板可能早于安全设置，禁止用旧副本覆盖当前防截屏策略。
+  Future<void> saveModuleSettings(MangaModuleSettings settings) =>
+      _saveModuleSettings((latest) => settings.copyWith(secureScreenMode: latest.secureScreenMode));
+
+  Future<void> _saveModuleSettings(
+    MangaModuleSettings Function(MangaModuleSettings) edit, {
+    bool privacy = false,
+  }) => _edit((check) async {
     final latest = await workspace.moduleSettings();
     check();
-    await workspace.saveModuleSettings(latest.copyWith(secureScreenMode: mode));
-    await _confirmPrivacy();
-    check();
-  });
+    final next = edit(latest);
+    if (privacy) _beforePrivacyWrite();
+    try {
+      await workspace.saveModuleSettings(next);
+    } catch (error, stack) {
+      // SQLite 提交后，缓存驱逐或队列调整仍可能失败。先按库中策略核对所有窗口，禁止重放写入。
+      try {
+        await _confirmPrivacy();
+        // 确认后仍回读权威策略，附属清理失败不能让设置页沿用旧值。
+        secureScreenMode = (await workspace.moduleSettings()).secureScreenMode;
+      } catch (_) {
+        campusLog('[Manga] action=saveModuleSettings errorType=${error.runtimeType}\n$stack');
+        rethrow;
+      }
+      if (privacy && secureScreenMode == next.secureScreenMode) {
+        Error.throwWithStackTrace(MangaProtectionSaved(error), stack);
+      }
+      rethrow;
+    }
+    if (privacy) {
+      await _confirmPrivacy();
+      check();
+    }
+  }, privacy: privacy);
 
-  // 阅读器退场后的写队列可能晚于「更多」的切换。仅明确改过无痕且代次仍一致时才修改它。
-  Future<void> saveReaderSettings(MangaReaderPreferences settings, {int? modeRevision}) => _edit((check) async {
+  // 阅读器切换无痕时立即进入同一写队列，其他延迟的偏好保存始终合并最新模式。
+  Future<void> saveReaderSettings(MangaReaderPreferences settings, {bool changeMode = false}) => _edit((check) async {
+    if (changeMode) return _writeMode(settings);
     final latest = await workspace.readerPreferences();
     check();
-    final changeMode = modeRevision == _modeRevision && latest.incognito != settings.incognito;
-    await workspace.saveReaderPreferences(changeMode ? settings : settings.copyWith(incognito: latest.incognito));
-    if (changeMode) {
-      _modeRevision++;
-      await _confirmPrivacy();
+    await workspace.saveReaderPreferences(settings.copyWith(incognito: latest.incognito));
+  }, needsUnlock: changeMode, privacy: changeMode);
+
+  // 标准备份、侧车和远端合并都可能替换阅读偏好。完成核对前不开放恢复后的书库。
+  Future<T> restorePreferences<T>(Future<T> Function() restore, {bool Function(T)? changed}) => _edit((check) async {
+    final T result;
+    try {
+      result = await restore();
+    } catch (error, stack) {
+      // 恢复失败也可能已经切库，旧书号、草稿和授权不能继续使用。
+      campusLog('[Manga] action=restorePreferences errorType=${error.runtimeType}\n$stack');
+      await _confirmPrivacy(restored: true);
+      rethrow;
     }
-  }, needsUnlock: modeRevision != null);
+    if (changed?.call(result) ?? true) await _confirmPrivacy(restored: true);
+    return result;
+  }, privacy: true);
 
   Future<MangaLibraryPreferences> editLibraryPreferences(
     MangaLibraryPreferences Function(MangaLibraryPreferences latest) edit,
@@ -180,7 +288,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   });
 
   Future<void> setDownloadedOnly(bool value) async {
-    await editLibraryPreferences((latest) => latest.copyWith(downloadedOnly: value));
+    await _transition(() => editLibraryPreferences((latest) => latest.copyWith(downloadedOnly: value)));
   }
 
   Future<void>? _shutdown;
@@ -400,9 +508,18 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   }
 
   void refresh({bool restored = false}) {
+    _refresh(restored: restored);
+    if (restored && _privacyGuards.isNotEmpty) {
+      unawaited(_transition(() => _confirmPrivacy()).catchError((Object error, StackTrace stack) {
+        campusLog('[Manga] action=restorePrivacy errorType=${error.runtimeType}\n$stack');
+      }));
+    }
+  }
+
+  void _refresh({required bool restored}) {
     if (restored) {
+      _navigationRevision++;
       _restoreRevision++;
-      _modeRevision++;
     }
     if (_shutdown == null) notifyListeners();
   }
@@ -499,9 +616,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   ) async {
     try {
       if (!await confirm()) return null;
-      final result = await workspace.restoreBackup(backup);
-      refresh(restored: true);
-      return result;
+      return await restorePreferences(() => workspace.restoreBackup(backup));
     } finally {
       try {
         await workspace.discardBackup(backup);
@@ -627,6 +742,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   }
 
   Future<void> _finish({required bool clear}) async {
+    _finishUnlock(false);
     // 工作区关闭时会回收缓存，先等原生完成读取。
     await _publishing?.future;
     await _oauth.close();

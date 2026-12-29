@@ -161,6 +161,7 @@ Future<bool> confirmMangaInteraction(
   MangaChallengeBridgePort? bridge,
   DisplayOrientationPort? display,
   MangaChallengeRequest request, {
+  Future<bool> Function()? beforeReplay,
   Future<void> Function(String sourceId, MangaChallengeSession session)? saveSession,
 }) async {
   bool current() => context.mounted && ModalRoute.of(context)?.isCurrent == true &&
@@ -181,10 +182,7 @@ Future<bool> confirmMangaInteraction(
     if (!current()) return false;
     final outcome = await bridge.open(request);
     if (!outcome.completed) return false;
-    if (outcome.session case final session? when saveSession != null) {
-      await saveSession(request.sourceId, session);
-    }
-    // Android 的 onActivityResult 可能先于宿主 onResume 到达。
+    // Android 的 onActivityResult 可能先于宿主 onResume 到达。先回前台并核对授权，再写会话或重放。
     if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
       final resumed = Completer<void>();
       final listener = AppLifecycleListener(onResume: () {
@@ -195,6 +193,11 @@ Future<bool> confirmMangaInteraction(
       } finally {
         listener.dispose();
       }
+    }
+    if (!current()) return false;
+    if (beforeReplay != null && (!await beforeReplay() || !current())) return false;
+    if (outcome.session case final session? when saveSession != null) {
+      await saveSession(request.sourceId, session);
     }
     return current();
   } catch (error, stack) {
@@ -214,6 +217,7 @@ Future<T> mangaManualRead<T>(
   MangaChallengeBridgePort? bridge,
   DisplayOrientationPort? display,
   Future<T> Function() read, {
+  Future<bool> Function()? beforeReplay,
   Future<void> Function(String sourceId, MangaChallengeSession session)? saveSession,
 }) async {
   try {
@@ -222,7 +226,9 @@ Future<T> mangaManualRead<T>(
     final request = error.challenge;
     if (request == null ||
         !context.mounted ||
-        !await confirmMangaInteraction(context, bridge, display, request, saveSession: saveSession)) {
+        !await confirmMangaInteraction(
+          context, bridge, display, request, beforeReplay: beforeReplay, saveSession: saveSession,
+        )) {
       rethrow;
     }
     return request.retry(read);

@@ -647,13 +647,36 @@ void main() {
     await reader.updatePreferences(reader.preferences.copyWith(grayscale: true));
     final closing = reader.close();
     await service.setIncognito(true);
-    expect(workspace.savedPreferences.single.incognito, isTrue);
+    expect(workspace.savedPreferences, isNotEmpty);
+    expect(workspace.savedPreferences.last.incognito, isTrue);
     pending.complete();
     await progress;
     await closing;
     expect(workspace.savedPreferences.last.grayscale, isTrue);
     expect(workspace.savedPreferences.last.incognito, isTrue);
     expect(errors, isEmpty);
+  });
+
+  testWidgets('外部切入无痕后旧阅读器的排队锚点与退场均不再提交', (tester) async {
+    setupReader();
+    await reader.load();
+    reader.reportAnchor(_anchor(3));
+    final pending = workspace.waitingForProgress = Completer<void>();
+    final first = reader.flushProgress();
+    await tester.pump();
+    reader.reportAnchor(_anchor(4));
+    final queued = reader.flushProgress();
+    final change = service.setIncognito(true);
+    expect(service.applyingPrivacy, isTrue);
+    reader.reportAnchor(_anchor(5));
+    await change;
+    pending.complete();
+    await first;
+    await queued;
+    reader.reportAnchor(_anchor(6));
+    await reader.close();
+    expect(workspace.writes.single.anchor.pageIndex, 3);
+    expect(workspace.savedPreferences.single.incognito, isTrue);
   });
 
   testWidgets('退后台锁定时只保存排队的普通阅读设置，不改无痕偏好', (tester) async {

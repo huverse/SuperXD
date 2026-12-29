@@ -6,16 +6,20 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/share_card.dart';
+import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_categories_page.dart';
 import 'package:superxd/toolbox/manga/manga_more_view.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_shared_list_page.dart';
 import 'package:superxd/toolbox/manga/manga_upcoming_page.dart';
+import 'package:superxd/toolbox/toolbox_module.dart';
 
 import 'manga_ui_support.dart';
 import 'toolbox_test_support.dart';
@@ -71,6 +75,15 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   Future<MangaLibraryPreferences> preferences() async => const MangaLibraryPreferences();
 
   @override
+  Future<MangaModuleSettings> moduleSettings() async => const MangaModuleSettings();
+
+  @override
+  Future<MangaReaderPreferences> readerPreferences() async => const MangaReaderPreferences();
+
+  @override
+  Future<MangaDownloadPreferences> downloadPreferences() async => const MangaDownloadPreferences();
+
+  @override
   Future<MangaMaintenancePreferences> maintenancePreferences() async => const MangaMaintenancePreferences();
 
   @override
@@ -83,7 +96,96 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   );
 }
 
+class _ClearRuntime extends MangaTestRuntime {
+  _ClearRuntime(super.manga);
+
+  int clears = 0;
+
+  @override
+  ToolboxModule? module(String id) => id != MangaService.serviceId ? null : ToolboxModule(
+    id: id, name: '漫画', icon: CampusIcons.manga, clearedData: '合成书库', openService: (_) async => manga,
+  );
+
+  @override
+  Future<void> clearData(String id) async {
+    expect(id, MangaService.serviceId);
+    clears++;
+  }
+}
+
 void main() {
+  for (final advanced in [false, true]) {
+    for (final change in ['锁定', '锁定后解锁', '恢复备份', '切换服务', '离开栏目', '仍然有效']) {
+      testWidgets('${advanced ? "高级设置" : "更多"}清除漫画数据，确认期间$change', (tester) async {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(420, 1100);
+        addTearDown(tester.view.reset);
+        final owner = Object();
+        MangaService fresh() {
+          final service = MangaService(workspace: _Workspace(), publisher: FakePublisher())
+            ..mangaPinEnabled = true
+            ..reportAccess(owner, unlocked: true);
+          addTearDown(service.dispose);
+          return service;
+        }
+        final service = fresh();
+        final runtime = _ClearRuntime(service);
+        final controller = ScrollController();
+        final state = ValueNotifier((service: service, active: true));
+        addTearDown(controller.dispose);
+        addTearDown(state.dispose);
+        await tester.pumpWidget(MaterialApp(
+          theme: campusTheme(),
+          home: ValueListenableBuilder(
+            valueListenable: state,
+            builder: (_, value, _) => runtime.clears > 0 ? const SizedBox.shrink() : MangaMoreView(
+              service: value.service, runtime: runtime, active: value.active,
+              onBack: () => state.value = (service: service, active: false),
+              onClearing: (_) {}, incognito: false, controller: controller,
+              overview: const MangaModuleOverview(),
+            ),
+          ),
+        ));
+        await tester.pumpAndSettle();
+        if (advanced) {
+          await tester.tap(find.text('设置'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('高级'));
+          await tester.pumpAndSettle();
+        } else {
+          controller.jumpTo(controller.position.maxScrollExtent);
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(find.text(advanced ? '清除全部漫画数据' : '清除漫画数据'));
+        await tester.pumpAndSettle();
+        expect(find.text('清除漫画数据？'), findsOneWidget);
+        expect(runtime.clears, 0);
+
+        switch (change) {
+          case '锁定':
+            service.reportAccess(owner, unlocked: false);
+          case '锁定后解锁':
+            service.reportAccess(owner, unlocked: false);
+            service.reportAccess(owner, unlocked: true);
+            expect(service.mangaUnlocked, isTrue);
+            expect(service.lockRevision, 1);
+          case '恢复备份':
+            service.refresh(restored: true);
+          case '切换服务':
+            state.value = (service: fresh(), active: true);
+          case '离开栏目':
+            state.value = (service: service, active: false);
+        }
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('清除'));
+        await tester.pumpAndSettle();
+        expect(find.text('清除漫画数据？'), findsNothing);
+        expect(runtime.clears, change == '仍然有效' ? 1 : 0);
+      });
+    }
+  }
+
   testWidgets('320dp 两倍字号下完整展示长分类、书单和日历书名，切换日期显示空态', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(320, 640);

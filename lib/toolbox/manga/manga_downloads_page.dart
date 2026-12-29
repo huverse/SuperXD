@@ -401,7 +401,7 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
       MangaDownloadStatus.authRequired ||
       MangaDownloadStatus.failed => action('重试', CampusIcons.sync, () => _run(generation, id, (w) => w.retryDownload(id))),
       MangaDownloadStatus.published => action('打开', CampusIcons.course, () {
-        if (!_hasTasks(generation)) return;
+        if (!_hasTasks(generation) || !mangaCanAct(context, _loadedService, _loadedRestore)) return;
         final service = _loadedService;
         final runtime = widget.runtime;
         unawaited(Navigator.push<void>(

@@ -42,6 +42,7 @@ import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
+import 'package:superxd/toolbox/manga/manga_library_view.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
@@ -637,6 +638,32 @@ class _Workspace extends Fake with MangaBatchWrites {
     updateCancelled = true;
     return const MangaLibraryUpdateResult(updated: 1, cancelled: true);
   }
+}
+
+class _NavigationWorkspace extends _Workspace {
+  final removedBooks = <int?>[];
+  final shelfWrites = <int>[];
+
+  @override
+  Future<List<MangaHistoryRecord>> history({String query = '', int offset = 0, int limit = 100}) async => [
+    if (removedBooks.isEmpty)
+      const MangaHistoryRecord(
+        mangaId: 2, chapterId: 22, title: '合成乙书', chapterName: '第二章', readAt: 1700000000000, readDuration: 880,
+      ),
+  ];
+
+  @override
+  Future<void> resetHistory({int? chapterId, int? mangaId}) async => removedBooks.add(mangaId);
+
+  @override
+  Future<void> markAllRead(Set<int> mangaIds, bool read) async => shelfWrites.addAll(mangaIds);
+
+  @override
+  Future<void> setFavorite(Set<int> mangaIds, bool favorite, {Set<int>? categoryIds}) async => shelfWrites.addAll(mangaIds);
+
+  @override
+  Future<void> assignCategories(Set<int> mangaIds, {Set<int> add = const {}, Set<int> remove = const {}}) async =>
+      shelfWrites.addAll(mangaIds);
 }
 
 class _Extensions extends _Workspace {
@@ -1351,6 +1378,60 @@ void main() {
     expect(find.text('全部更新？'), findsNothing);
     expect(plugins.calls, isNotEmpty);
   }
+
+  testWidgets('按住书架甲书时另一指切历史，迟到长按不能抢占乙书的批量栏', (tester) async {
+    final books = _NavigationWorkspace();
+    runtime = MangaTestRuntime(MangaService(workspace: books, publisher: _Publisher()));
+    addTearDown(runtime.manga.dispose);
+    await open(tester);
+    final shelf = tester.widget<MangaLibraryView>(find.byType(MangaLibraryView));
+    final held = await tester.startGesture(tester.getCenter(find.text('星图')));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.text('历史'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 700));
+    await held.up();
+    await tester.pumpAndSettle();
+    expect(shelf.batch.active, isFalse);
+    expect(find.byType(MangaBatchBar), findsNothing);
+    await tester.longPress(find.text('合成乙书'));
+    await tester.pumpAndSettle();
+    // 除指针取消外再直接模拟离屏分支的迟到回调，宿主应拒绝它并同步清掉书架选择。
+    shelf.batch.select(true, const MangaLibraryEntry(id: 7, title: '星图'));
+    expect(shelf.batch.active, isFalse);
+    await tester.pumpAndSettle();
+    expect(find.byType(MangaBatchBar), findsNothing);
+    final bar = tester.widget<CampusBatchBar>(find.byType(CampusBatchBar));
+    expect(bar.count, 1);
+    expect(bar.actions.map((action) => action.label), ['加入书架', '移除历史']);
+    await tap(tester, '移除历史');
+    await tap(tester, '移除');
+    expect(books.removedBooks, [2]);
+    expect(books.shelfWrites, isEmpty);
+    expect(books.downloaded, isEmpty);
+  });
+
+  testWidgets('未进入多选时全部更新不阻断底栏切换和系统返回书架', (tester) async {
+    final plugins = await extensions(tester);
+    await startUpdates(tester, plugins, 3);
+    final nav = find.byType(CampusNavigationBar);
+    void checkShelf() {
+      expect(tester.widget<CampusNavigationBar>(nav).selected, 0);
+      expect(find.byTooltip('筛选与排序').hitTestable(), findsOneWidget);
+    }
+    expect(find.text('更新中 1/3'), findsOneWidget);
+    await tap(tester, '书架');
+    checkShelf();
+    await tap(tester, '浏览');
+    expect(tester.widget<CampusNavigationBar>(nav).selected, 3);
+    expect(find.text('更新中 1/3'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    checkShelf();
+    plugins.pause.complete();
+    await tester.pumpAndSettle();
+    expect(plugins.calls, ['sample.books', 'sample.library', 'sample.review']);
+  });
 
   testWidgets('图源筛选只在图源栏显示，切栏保留语言与显示停用项，扩展仍可独立筛选', (tester) async {
     await extensions(tester, setup: (plugins) {

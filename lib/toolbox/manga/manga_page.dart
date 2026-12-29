@@ -75,9 +75,14 @@ class _MangaPageState extends State<MangaPage> {
   Future<void> _resume(MangaService service) async {
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
     final revision = service.restoreRevision;
+    final navigation = service.navigationRevision;
+    if (service.applyingPrivacy) return;
     try {
       final row = (await service.workspace.history(limit: 1)).firstOrNull;
-      if (!mounted || row == null || revision != service.restoreRevision || ModalRoute.of(context)?.isCurrent != true) return;
+      if (!mounted || row == null || navigation != service.navigationRevision ||
+          revision != service.restoreRevision || ModalRoute.of(context)?.isCurrent != true) {
+        return;
+      }
       await resumeMangaHistory(context, service, widget.runtime, row);
     } catch (error, stack) {
       if (mounted) showMangaError(context, error, stack, message: '请从历史记录继续阅读');
@@ -291,7 +296,8 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
   bool _failed = false;
   MangaModuleSettings? _settings;
   OverlayEntry? _cover;
-  bool _coverCounted = false;
+  bool _locked = false;
+  bool _checking = false;
   DateTime? _hiddenAt;
   Timer? _grace;
 
@@ -300,7 +306,7 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
     super.initState();
     _lifecycle = AppLifecycleListener(onInactive: _inactive, onHide: _hide, onResume: _resume);
     widget.service.reportAccess(_owner, unlocked: false);
-    _unregisterGuard = widget.service.registerPrivacyGuard(_confirmed);
+    _unregisterGuard = widget.service.registerPrivacyGuard(_confirmed, _beforeWrite);
     widget.service.addListener(_reload);
     _reload();
   }
@@ -310,7 +316,10 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
     _unregisterGuard();
     widget.service.removeListener(_reload);
     _lifecycle.dispose();
-    _uncover(leaving: true);
+    _grace?.cancel();
+    _snapshot(false);
+    _removeCover();
+    widget.service.reportPrivacy(_owner, confirmed: true);
     widget.service.reportAccess(_owner, unlocked: null);
     unawaited(_privacyLock.synchronized(() async {
       if (_protected == false) return;
@@ -323,7 +332,13 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
     super.dispose();
   }
 
+  void _beforeWrite() {
+    _revision++;
+    if (_entered && _protected != true) _blockForCheck();
+  }
+
   void _reload() {
+    if (widget.service.writingPrivacy) return;
     _privacyCheck = _loadPrivacy();
   }
 
@@ -344,12 +359,14 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
     // 用户切到后台时，密码写入或关闭操作可能还在等待安全库返回。
     if (_entered) {
       final state = WidgetsBinding.instance.lifecycleState;
-      if (!service.mangaPinEnabled && _cover != null) {
-        _uncover();
+      if (!service.mangaPinEnabled && _locked) {
+        _unlock();
       } else if (state == AppLifecycleState.hidden || state == AppLifecycleState.paused) {
         _hide();
       }
     }
+    // 写入可能已提交，窗口尚未受保护时先遮住整个栈，包括设置页和编辑弹层。
+    if (_entered && service.applyingPrivacy && _protected != true) _blockForCheck();
     try {
       final initial = _settings == null;
       final (settings, reader, pin) = await (
@@ -365,6 +382,7 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
       };
       await _privacyLock.synchronized(() async {
         if (!mounted || revision != _revision || protect == _protected) return;
+        if (_entered && protect) _blockForCheck();
         _protected = null;
         if (_display == null && (campusIsAndroid || campusIsOhos)) throw StateError('缺少窗口保护');
         await _display?.setPrivacyCaptureSuppressed(_owner, protect);
@@ -374,26 +392,27 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
       service.secureScreenMode = settings.secureScreenMode;
       service.confirmedIncognito = reader.incognito;
       if (initial) service.mangaPinEnabled = pin;
-      final retry = _failed;
+      service.reportPrivacy(_owner, confirmed: true);
       setState(() {
+        _checking = false;
         _failed = false;
         _settings = settings;
       });
-      if (_entered && retry && _cover == null) service.reportAccess(_owner, unlocked: true);
+      if (_entered && !_locked && _cover != null) _allowAccess();
       if (!service.mangaPinEnabled && !_entered) _enter();
       return true;
     } catch (error, stack) {
       campusLog('[Manga] action=loadPrivacy errorType=${error.runtimeType}\n$stack');
       if (!mounted || revision != _revision) return false;
+      service.reportPrivacy(_owner, confirmed: false);
+      setState(() {
+        _checking = false;
+        _failed = true;
+      });
       if (_entered) {
-        // 设置页可能还在本页之上。保护状态未确认时也不能继续操作这些子路由。
-        widget.service.reportAccess(_owner, unlocked: false);
-        final route = ModalRoute.of(context);
-        if (route != null && route.isActive && !route.isCurrent) {
-          Navigator.of(context).popUntil((current) => current == route);
-        }
+        service.reportAccess(_owner, unlocked: false);
+        _showCover();
       }
-      setState(() => _failed = true);
       return false;
     }
   }
@@ -426,33 +445,62 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
   // 进入后台先把整个路由栈移到屏外，包括已推入的阅读器和弹层。系统冻结计时器时，
   // 回前台仍要按绝对时刻复核；已经到期的锁不能通过再次切后台延长。
   void _hide() {
-    if (!_entered || !widget.service.mangaPinEnabled || _cover != null) return;
+    if (!_entered || !widget.service.mangaPinEnabled || _locked) return;
+    _locked = true;
     _inactive();
     final delay = Duration(minutes: _settings!.lockTimeoutMinutes);
     widget.service.reportAccess(_owner, unlocked: false);
     _hiddenAt = DateTime.now().toUtc();
     if (delay > Duration.zero) _grace = Timer(delay, () => _grace = null);
+    _showCover();
+  }
+
+  void _blockForCheck() {
+    if (_checking) return;
+    _checking = true;
+    _showCover();
+  }
+
+  // 只有用户明确离开才退出子路由。临时错误和 PIN 共用不透明根遮罩，保留原路由状态。
+  void _leaveCovered() {
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isActive) return;
+    Navigator.of(context).popUntil((current) => current == route);
+    widget.onLeave();
+  }
+
+  Widget _blocked() => Scaffold(
+    body: SafeArea(
+      child: Column(children: [
+        Expanded(
+          child: _checking
+              ? const CampusLoading(label: '正在核对窗口保护')
+              : CampusLoadError(message: '无法读取漫画安全设置', onRetry: _reload),
+        ),
+        TextButton.icon(onPressed: _leaveCovered, icon: const CampusIcon(CampusIcons.back), label: const Text('离开漫画')),
+      ]),
+    ),
+  );
+
+  void _showCover() {
+    if (_cover != null) {
+      _cover!.markNeedsBuild();
+      return;
+    }
     FocusManager.instance.primaryFocus?.unfocus();
     hideCampusToast();
-    final overlay = Overlay.of(context, rootOverlay: true);
     _cover = OverlayEntry(
       opaque: true,
-      builder: (_) => FocusScope(
-        autofocus: true,
-        child: _pin(_uncover, () {
-          final route = ModalRoute.of(context);
-          if (route == null || !route.isActive) return;
-          Navigator.of(context).popUntil((current) => current == route);
-          widget.onLeave();
-        }),
+      builder: (_) => BlockSemantics(
+        child: FocusScope(
+          autofocus: true,
+          child: _locked ? _pin(_unlock, _leaveCovered) : _blocked(),
+        ),
       ),
     );
-    overlay.insert(_cover!);
-    if (!_coverCounted) {
-      _coverCounted = true;
-      shiftCampusOverlayDepth(1);
-      shiftCampusOverlayMountedDepth(1);
-    }
+    Overlay.of(context, rootOverlay: true).insert(_cover!);
+    shiftCampusOverlayDepth(1);
+    shiftCampusOverlayMountedDepth(1);
   }
 
   void _resume() {
@@ -461,21 +509,31 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
     _hiddenAt = null;
     if (start == null || _grace == null) return;
     final elapsed = DateTime.now().toUtc().difference(start);
-    if (!elapsed.isNegative && elapsed < Duration(minutes: _settings!.lockTimeoutMinutes)) _uncover();
+    if (!elapsed.isNegative && elapsed < Duration(minutes: _settings!.lockTimeoutMinutes)) _unlock();
   }
 
-  void _uncover({bool leaving = false}) {
+  void _unlock() {
     _snapshot(false);
     _grace?.cancel();
     _grace = null;
     _hiddenAt = null;
-    if (_coverCounted) {
-      _coverCounted = false;
-      shiftCampusOverlayDepth(-1);
-      shiftCampusOverlayMountedDepth(-1);
+    _locked = false;
+    if (_failed || _checking) {
+      _showCover();
+    } else {
+      _allowAccess();
     }
+  }
+
+  void _allowAccess() {
+    _removeCover();
+    widget.service.reportAccess(_owner, unlocked: true);
+  }
+
+  void _removeCover() {
     if (_cover == null) return;
-    if (!leaving && !_failed) widget.service.reportAccess(_owner, unlocked: true);
+    shiftCampusOverlayDepth(-1);
+    shiftCampusOverlayMountedDepth(-1);
     _cover!.remove();
     _cover!.dispose();
     _cover = null;
@@ -490,7 +548,7 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
 
   @override
   Widget build(BuildContext context) {
-    if (_settings == null || _failed) {
+    if (!_entered && (_settings == null || _failed)) {
       return Scaffold(
         appBar: mangaAppBar(context, '漫画', onBack: widget.onLeave, incognito: false),
         body: _failed
@@ -538,6 +596,7 @@ class _MangaHome extends StatefulWidget {
 class _MangaHomeState extends State<_MangaHome> implements MangaShellHost {
   _Section _section = _Section.library;
   final _visited = {_Section.library};
+  final _pressed = <int>{};
   final _scroll = [for (final _ in _Section.values) ScrollController(keepScrollOffset: false)];
   final _batch = MangaLibraryBatch();
   final _updates = GlobalKey<MangaUpdatesPageState>();
@@ -604,19 +663,33 @@ class _MangaHomeState extends State<_MangaHome> implements MangaShellHost {
 
   void _librarySelectionChanged() {
     if (_batch.active) {
-      setReplacement(_batch, MangaBatchBar(batch: _batch, service: widget.service));
+      final bar = MangaBatchBar(batch: _batch, service: widget.service, host: this);
+      if (!setReplacement(_batch, bar)) _batch.close();
     } else {
       clearReplacement(_batch);
     }
   }
 
+  // 切栏时 _section 先改变，保活分支下一帧才收到 active。期间只认当前分支的实际选择者。
+  Object? get _selectionOwner => switch (_section) {
+    _Section.library => _batch.active ? _batch : null,
+    _Section.history => _history.currentState?.selecting == true ? _history.currentState : null,
+    _Section.updates => _updates.currentState?.selecting == true ? _updates.currentState : null,
+    _Section.browse => _browseKey.currentState?.selectionOwner,
+    _Section.more => null,
+  };
+
   @override
-  void setReplacement(Object owner, Widget? bar) {
-    if (bar == null) return clearReplacement(owner);
-    if (!mounted || _replacementOwner != null && !identical(owner, _replacementOwner)) return;
+  bool ownsReplacement(Object owner) =>
+      mounted && identical(_selectionOwner, owner) && identical(_replacementOwner, owner);
+
+  @override
+  bool setReplacement(Object owner, Widget bar) {
+    if (!mounted || !identical(_selectionOwner, owner)) return false;
     _replacementOwner = owner;
     _replacement = bar;
     _selectionChanged();
+    return true;
   }
 
   @override
@@ -872,10 +945,11 @@ class _MangaHomeState extends State<_MangaHome> implements MangaShellHost {
 
   void _select(_Section section) {
     if (_section == section || _clearing || _selecting || _changingMode) return;
-    if (_section == _Section.browse &&
-        (widget.service.extensionUpdates.value != null || widget.service.extensionToggles.value != null)) {
-      return;
+    // IgnorePointer 只拦截新命中。另一指切栏时取消正文里尚未成立的长按和轻触。
+    for (final pointer in _pressed) {
+      WidgetsBinding.instance.cancelPointer(pointer);
     }
+    _pressed.clear();
     FocusScope.of(context).unfocus();
     setState(() {
       _section = section;
@@ -901,10 +975,7 @@ class _MangaHomeState extends State<_MangaHome> implements MangaShellHost {
   }
 
   bool get _editing => _searching || _selecting;
-  bool get _selecting => _replacementOwner != null || _batch.active ||
-      (_section == _Section.history && (_history.currentState?.selecting ?? false)) ||
-      (_section == _Section.updates && (_updates.currentState?.selecting ?? false)) ||
-      (_section == _Section.browse && (_browseKey.currentState?.selecting ?? false));
+  bool get _selecting => _selectionOwner != null;
 
   // [人工决策-2026-12-19 18:53:32] 普通浏览时左上返回及 iOS 侧滑直接离开，系统返回先回书架。
   // [人工决策-2026-12-22 17:36:37] 三种返回都先退出书架、更新或扩展多选，以及当前搜索。
@@ -1027,7 +1098,7 @@ class _MangaHomeState extends State<_MangaHome> implements MangaShellHost {
     builder: (context, nativeHeight) {
       final media = MediaQuery.of(context);
       final keyboard = media.viewInsets.bottom > 0;
-      final showReplacement = _replacementOwner != null;
+      final showReplacement = _replacementOwner != null && ownsReplacement(_replacementOwner!);
       final reserved = CampusFloatingBar.reservedOf(context, nativeHeight: showReplacement ? null : nativeHeight);
       final body = media.copyWith(
         padding: media.padding.copyWith(bottom: reserved),
@@ -1057,9 +1128,14 @@ class _MangaHomeState extends State<_MangaHome> implements MangaShellHost {
                       data: keyboard ? media : body,
                       child: MangaEditingSwipe(
                         onBack: _editing && !_clearing ? _back : null,
-                        child: AnimatedBranches(
-                          index: _section.index,
-                          children: [for (final section in _Section.values) _panel(section)],
+                        child: Listener(
+                          onPointerDown: (event) => _pressed.add(event.pointer),
+                          onPointerUp: (event) => _pressed.remove(event.pointer),
+                          onPointerCancel: (event) => _pressed.remove(event.pointer),
+                          child: AnimatedBranches(
+                            index: _section.index,
+                            children: [for (final section in _Section.values) _panel(section)],
+                          ),
                         ),
                       ),
                     ),

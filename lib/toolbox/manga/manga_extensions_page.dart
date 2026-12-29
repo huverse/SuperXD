@@ -307,7 +307,11 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
     final host = widget.host;
     if (host != null) {
       if (_selecting) {
-        host.setReplacement(this, _selectionButtons(_visiblePlugins, busy: !_canChangeSelection));
+        if (!host.setReplacement(this, _selectionButtons(_visiblePlugins, busy: !_canChangeSelection))) {
+          _selecting = false;
+          _submitting = null;
+          _selected.clear();
+        }
       } else {
         host.clearReplacement(this);
       }
@@ -382,6 +386,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
     final embedded = _selecting && widget.host != null;
     final action = enabled ? _BatchAction.enable : _BatchAction.disable;
     if (embedded) {
+      if (!widget.host!.ownsReplacement(this)) return;
       _changeSelection(() => _submitting = action);
     } else if (_selecting) {
       _exitSelection();

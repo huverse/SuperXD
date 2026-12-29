@@ -393,7 +393,9 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
   bool _waitingForIndex(_Progress? task) => widget.authoritativeOffline &&
       task?.status == MangaDownloadStatus.published && (!_hasSnapshot || !widget.offline);
 
-  Future<bool> _confirmRetry(MangaService service, _Progress task, bool Function() current) async {
+  Future<bool> _confirmRetry(
+    MangaService service, _Progress task, bool Function() current, VoidCallback unlocked,
+  ) async {
     final reason = task.reason ?? MangaDownloadFailureReason.other;
     final verify = reason == MangaDownloadFailureReason.challengeRequired;
     if (!verify && reason != MangaDownloadFailureReason.unauthorized) {
@@ -404,7 +406,6 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
     final workspace = service.workspace;
     final instance = task.instanceId;
     final revision = service.extensionRevision;
-    final lock = service.lockRevision;
     final restore = service.restoreRevision;
     bool valid() => current() && revision == service.extensionRevision;
     final runtime = _owner.widget.runtime;
@@ -488,10 +489,22 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
             rethrow;
           }
         },
+        beforeReplay: () async {
+          // 独立 Activity 会让宿主进入后台。只给原验证结果重新授权，后续下载仍须另行确认。
+          if (!await service.waitForChallengeUnlock() || !mounted || !service.mangaUnlocked ||
+              !_owner._current(service, restore) || service.extensionRevision != revision ||
+              progress.value?.instanceId != instance) {
+            return false;
+          }
+          unlocked();
+          if (!valid()) return false;
+          final latest = await workspace.allSources();
+          return valid() && service.mangaUnlocked && latest.any((item) =>
+              item.enabled && item.instanceId == instance && item.sourceId == source.sourceId &&
+              item.kind == source.kind && item.pluginId == source.pluginId);
+        },
         saveSession: (id, session) async {
-          // Android 验证结果可能先于宿主恢复前台，重放前再核前台。
-          if (!mounted || !_owner._current(service, restore) || id != instance ||
-              service.extensionRevision != revision || service.lockRevision != lock) {
+          if (id != instance || !service.mangaUnlocked || !valid()) {
             throw const MangaException(MangaErrorCode.cancelled, '操作已取消');
           }
           await workspace.saveSourceSession(instance, session);
@@ -509,8 +522,8 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
     MangaDownloadStatus? status, _Progress? task, MangaService service, int restore, int generation, int id,
   ) async {
     if (!mounted || _checking || _busy) return;
-    final currentList = mangaListGuard(context);
-    final lock = service.lockRevision;
+    var currentList = mangaListGuard(context);
+    var lock = service.lockRevision;
     bool current() => mounted && _owner._generation == generation && widget.chapterId == id && _owner._current(service, restore);
     bool canShowResult() => current() && lock == service.lockRevision && _owner._canShowNotice(service, restore);
     bool canAct() => currentList() && canShowResult() && widget.enabled && !_owner._deletes.contains(id) &&
@@ -537,8 +550,12 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
       if (status == MangaDownloadStatus.failed || status == MangaDownloadStatus.authRequired) {
         _checking = true;
         final revision = service.extensionRevision;
-        if (!await _confirmRetry(service, task!, canAct) || !mounted || !canAct() ||
-            revision != service.extensionRevision) {
+        final confirmed = await _confirmRetry(service, task!, canAct, () {
+          // 其他章节发布可刷新在屏列表。验证后重取当前行的门禁，再按任务和实例复核。
+          lock = service.lockRevision;
+          currentList = mangaListGuard(context);
+        });
+        if (!confirmed || !mounted || !canAct() || revision != service.extensionRevision) {
           return;
         }
       }

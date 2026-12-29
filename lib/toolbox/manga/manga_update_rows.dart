@@ -8,6 +8,9 @@ typedef _UpdateLine = ({
   _Group key,
   List<MangaUpdateEntry> entries,
   MangaUpdateEntry? child,
+  bool grouped,
+  int chosen,
+  _Members? members,
 });
 
 extension _UpdateRows on MangaUpdatesPageState {
@@ -18,11 +21,11 @@ extension _UpdateRows on MangaUpdatesPageState {
       final key = _groupOf(entry);
       ((days[key.day] ??= {})[key] ??= []).add(entry);
     }
-    final counts = <_Group, int>{};
+    final selected = <_Group, Set<int>>{};
     for (final entry in _selected.values) {
-      final key = _groupOf(entry);
-      counts[key] = (counts[key] ?? 0) + 1;
+      (selected[_groupOf(entry)] ??= {}).add(entry.chapterId);
     }
+    final complete = !mangaListHasPrevious(context) && !mangaListHasMore(context);
     final now = DateTime.now().toUtc();
     final slivers = <Widget>[];
     for (final MapEntry(key: day, value: books) in days.entries) {
@@ -35,10 +38,16 @@ extension _UpdateRows on MangaUpdatesPageState {
           final order = b.chapterNumber.compareTo(a.chapterNumber);
           return order != 0 ? order : b.chapterId.compareTo(a.chapterId);
         });
-        lines.add((key: key, entries: entries, child: null));
-        if (_expanded.contains(key) && (entries.length > 1 || (_groupSizes[key] ?? 0) > 1)) {
+        final ids = selected[key] ?? const <int>{};
+        final members = _members[key] ?? (complete && ids.isNotEmpty ? _membersOf(entries) : null);
+        // 同组在当前窗可能只剩一章。箭头、子行、分母和角标共用一次判定。
+        final grouped = entries.length > 1 || (members?.ids.length ?? 0) > 1 ||
+            ids.isNotEmpty && members == null;
+        final chosen = members == null ? ids.length : ids.where(members.ids.contains).length;
+        lines.add((key: key, entries: entries, child: null, grouped: grouped, chosen: chosen, members: members));
+        if (grouped && _expanded.contains(key)) {
           for (final chapter in entries) {
-            lines.add((key: key, entries: entries, child: chapter));
+            lines.add((key: key, entries: entries, child: chapter, grouped: false, chosen: 0, members: null));
           }
         }
       }
@@ -59,7 +68,7 @@ extension _UpdateRows on MangaUpdatesPageState {
                     height: 1, thickness: 1, indent: _titleInset, endIndent: CampusGap.medium,
                     color: CampusPalette.of(context).outlineSubtle,
                   ),
-                _updateLine(context, line, counts[line.key] ?? 0),
+                _updateLine(context, line),
               ],
             ),
           ),
@@ -99,18 +108,18 @@ extension _UpdateRows on MangaUpdatesPageState {
     fontFeatures: const [FontFeature.tabularFigures()],
   );
 
-  Widget _updateLine(BuildContext context, _UpdateLine line, int chosen) {
+  Widget _updateLine(BuildContext context, _UpdateLine line) {
     final entries = line.entries;
     final entry = line.child ?? entries.first;
     final key = line.key;
     final nested = line.child != null;
-    final known = _groupSizes[key] ?? 0;
-    final loaded = known > entries.length ? known : entries.length;
-    final total = chosen > loaded ? chosen : loaded;
-    final grouped = !nested && total > 1;
+    final grouped = line.grouped;
+    final total = line.members?.ids.length;
+    final chosen = line.chosen;
+    if (grouped && chosen > 0 && total == null && _canSelect) _requestMembers(key);
     final expanded = grouped && _expanded.contains(key);
-    final unread = grouped ? entries.where((chapter) => !chapter.read).length : entry.read ? 0 : 1;
-    final selected = grouped ? chosen == total : _selected.containsKey(entry.chapterId);
+    final unread = grouped ? line.members?.unread ?? entries.where((chapter) => !chapter.read).length : entry.read ? 0 : 1;
+    final selected = grouped ? chosen > 0 && chosen == total : _selected.containsKey(entry.chapterId);
     final partial = grouped && chosen > 0 && !selected;
     final dim = !nested && widget.host?.downloadedOnly == true &&
         !entries.any((chapter) => chapter.local || chapter.offline);
@@ -198,8 +207,10 @@ extension _UpdateRows on MangaUpdatesPageState {
                   child: nested
                       ? _chapter(context, entry, secondary.copyWith(color: entry.read ? palette.onSurfaceVariant : palette.onSurface))
                       : _description(context, entry, secondary,
-                          total: grouped ? entries.length : null, unread: unread, dim: dim,
-                          selection: grouped && selecting && (!expanded || total > entries.length) ? '已选$chosen/$total章' : null),
+                          total: grouped ? total ?? entries.length : null, unread: unread, dim: dim,
+                          selection: grouped && selecting && (!expanded || total != entries.length)
+                              ? total == null ? '已选$chosen章' : '已选$chosen/$total章'
+                              : null),
                 ),
                 const SizedBox(width: CampusGap.tight),
                 SizedBox.square(

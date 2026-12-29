@@ -393,6 +393,33 @@ class _SecurityState extends _SettingsState<MangaSecuritySettingsPage, _Security
   }
 }
 
+// 更多与高级设置共用确认。原生弹窗可以跨过后台锁屏，重新解锁也不能沿用旧确认。
+Future<void> confirmMangaClearData(
+  BuildContext context,
+  MangaService service,
+  ToolboxRuntime runtime,
+  Future<void> Function() clear,
+) async {
+  final lock = service.lockRevision;
+  final restore = service.restoreRevision;
+  bool current() => context.mounted && service.mangaUnlocked &&
+      mangaCanAct(context, service, restore, lockRevision: lock);
+  if (!current()) return;
+  final module = runtime.module(MangaService.serviceId);
+  if (module == null || module.openService == null) {
+    showCampusToast(context, '无法确认清除范围，请从百宝箱重新打开漫画');
+    return;
+  }
+  final agreed = await showCampusConfirm(
+    context,
+    title: '清除漫画数据？',
+    message: '会删除本机保存的${toolboxClearedData(module)}；已保存到相册或下载目录的文件保留。',
+    action: '清除',
+    destructive: true,
+  );
+  if (agreed && current()) await clear();
+}
+
 class MangaAdvancedSettingsPage extends _SettingsPage {
   const MangaAdvancedSettingsPage({super.key, required super.runtime, required super.service, required this.onClearData});
 
@@ -414,6 +441,15 @@ class _AdvancedState extends _SettingsState<MangaAdvancedSettingsPage, MangaLibr
     if (!mounted || !ok) return;
     final result = await task();
     if (mounted) showCampusToast(context, result);
+  }
+
+  Future<void> _clear() {
+    final service = widget.service;
+    final runtime = widget.runtime;
+    return confirmMangaClearData(context, service, runtime, () async {
+      if (!mounted || !identical(widget.service, service) || !identical(widget.runtime, runtime)) return;
+      await widget.onClearData(context);
+    });
   }
 
   Future<void> _rebuild(Future<int> Function() task) async {
@@ -443,7 +479,7 @@ class _AdvancedState extends _SettingsState<MangaAdvancedSettingsPage, MangaLibr
       MangaSettingRow(
         label: '清除全部漫画数据',
         icon: CampusIcons.delete,
-        onTap: () => widget.onClearData(context),
+        onTap: _clear,
         trailing: CampusIcon(CampusIcons.warning, color: CampusPalette.of(context).danger),
       ),
     ]),

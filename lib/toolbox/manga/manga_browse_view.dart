@@ -123,7 +123,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     return widget.active && _tab == 1 && page != null && page.widget.service == _service && page.selecting;
   }
 
-  bool get selecting => _extensionsSelecting;
+  Object? get selectionOwner => _extensionsSelecting ? _extensionsPage.currentState : null;
   bool closeSelection() => _tab == 1 && (_extensionsPage.currentState?.closeSelection() ?? false);
 
   void _selectionChanged() {

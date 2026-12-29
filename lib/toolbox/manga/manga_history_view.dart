@@ -126,9 +126,11 @@ Future<void> openActivityChapter(
 }) async {
   if (!context.mounted) return;
   final currentList = mangaListGuard(context);
+  final navigation = service.navigationRevision;
   final revision = service.restoreRevision;
   final lock = service.lockRevision;
-  bool current() => currentList() && mangaCanAct(context, service, revision, lockRevision: lock) &&
+  bool current() => currentList() && navigation == service.navigationRevision &&
+      mangaCanAct(context, service, revision, lockRevision: lock) &&
       (canRead?.call() ?? context.findAncestorWidgetOfExactType<MangaHistoryView>()?.active ?? true);
   if (!current()) return;
   try {
@@ -154,11 +156,12 @@ Future<void> openActivityChapter(
       if (!context.mounted || !current()) return;
     }
     final ids = checkOffline ? await workspace.offlineChapterIds(mangaId) : null;
-    if (!context.mounted || !current()) return;
     if (ids != null && !ids.contains(target)) {
+      if (!context.mounted || !current()) return;
       showCampusToast(context, chapterId == null ? '暂无可读的离线章节' : '本章尚未下载');
       return;
     }
+    if (!context.mounted || !current()) return;
     await Navigator.push(
       context,
       CampusPageRoute<void>(
@@ -360,7 +363,10 @@ class MangaHistoryViewState extends State<MangaHistoryView> {
 
   void _publish() {
     if (selecting) {
-      widget.host?.setReplacement(this, _bar());
+      if (widget.host?.setReplacement(this, _bar()) == false) {
+        _clearSelection();
+        _applying = null;
+      }
     } else {
       widget.host?.clearReplacement(this);
     }
@@ -433,7 +439,8 @@ class MangaHistoryViewState extends State<MangaHistoryView> {
     if (!mounted || !selecting || _busy || _loaded.isEmpty) return;
     final service = widget.service;
     final workspace = service.workspace;
-    final current = _guard();
+    final ready = _guard();
+    bool current() => ready() && (widget.host?.ownsReplacement(this) ?? true);
     final add = action == _HistoryBatch.add;
     final ids = {for (final entry in _selected.entries) if (!add || !entry.value) entry.key};
     if (ids.isEmpty || !current()) return;
@@ -452,6 +459,7 @@ class MangaHistoryViewState extends State<MangaHistoryView> {
       if (!ok || !current() || !selecting || _loaded.isEmpty) return;
       setState(() => _applying = action);
       _publish();
+      if (!current()) return;
       if (add) {
         await workspace.setFavorite(ids, true);
         applied.addAll(ids);
@@ -546,8 +554,9 @@ class MangaHistoryViewState extends State<MangaHistoryView> {
         final book = await service.workspace.manga(row.mangaId);
         if (book == null || !mounted || !current() || !sameList() || selecting) return;
         final lock = service.lockRevision;
+        // 新建分类会刷新列表。面板接管后由 _CategoryAccess 核对当前路由和恢复代次。
         await addMangaToLibrary(context, service, book, isCurrent: () =>
-            mounted && widget.active && widget.service == service && lock == service.lockRevision && sameList());
+            mounted && widget.active && identical(widget.service, service) && lock == service.lockRevision);
         return;
       }
       final chapter = action == _HistoryAction.chapter;

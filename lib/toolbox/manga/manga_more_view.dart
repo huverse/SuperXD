@@ -30,7 +30,6 @@ import 'package:superxd/toolbox/manga/manga_stats_page.dart';
 import 'package:superxd/toolbox/manga/manga_sync_page.dart';
 import 'package:superxd/toolbox/manga/manga_trackers_page.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
-import 'package:superxd/toolbox/toolbox_module.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 class MangaMoreView extends StatefulWidget {
@@ -257,24 +256,13 @@ class MangaMoreViewState extends State<MangaMoreView> {
     }
   }
 
-  Future<void> _clear([BuildContext? origin]) async {
-    if (_clearing || _saving) return;
-    final runtime = widget.runtime;
-    final module = runtime.module(MangaService.serviceId);
-    if (module == null || module.openService == null) {
-      showCampusToast(context, '无法确认清除范围，请从百宝箱重新打开漫画');
+  Future<void> _clear(MangaService service, ToolboxRuntime runtime, [BuildContext? origin]) async {
+    // 高级设置可能仍持有上一个工作区的回调，核对更多页实际绑定的服务后再退出子路由。
+    if (!mounted || !widget.active || _clearing || _saving ||
+        !identical(widget.service, service) || !identical(widget.runtime, runtime)) {
       return;
     }
-    final agreed = await showCampusConfirm(
-      origin ?? context,
-      title: '清除漫画数据？',
-      message: '会删除本机保存的${toolboxClearedData(module)}；已保存到相册或下载目录的文件保留。',
-      action: '清除',
-      destructive: true,
-    );
-    if (!agreed || !mounted || !widget.active) return;
     if (origin != null) {
-      if (!origin.mounted || ModalRoute.isCurrentOf(origin) != true) return;
       final home = ModalRoute.of(context);
       Navigator.popUntil(context, (route) => route == home);
     }
@@ -372,7 +360,9 @@ class MangaMoreViewState extends State<MangaMoreView> {
             icon: CampusIcons.settings,
             wrapSummary: true,
             summary: '阅读、下载与隐私',
-            onTap: () => _open(MangaSettingsPage(runtime: runtime, service: service, onClearData: _clear)),
+            onTap: () => _open(MangaSettingsPage(
+              runtime: runtime, service: service, onClearData: (origin) => _clear(service, runtime, origin),
+            )),
           ),
           MangaSettingRow(
             label: '下载队列',
@@ -443,7 +433,7 @@ class MangaMoreViewState extends State<MangaMoreView> {
         ]),
         CampusSurface(
           margin: const EdgeInsets.only(top: CampusGap.medium),
-          onTap: _clearing ? null : _clear,
+          onTap: _clearing ? null : () => confirmMangaClearData(context, service, runtime, () => _clear(service, runtime)),
           child: Center(
             child: DefaultTextStyle.merge(
               style: TextStyle(color: danger, fontSize: CampusFontSize.body, fontWeight: FontWeight.w500),
