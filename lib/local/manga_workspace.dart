@@ -56,6 +56,7 @@ abstract interface class MangaWorkspaceRemote
         MangaTrackerWorkspacePort, MangaM6RemotePort {
   Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing});
   void cancelMaintenance();
+  void cancelLibraryUpdates(Set<int> mangaIds);
   Future<MangaReaderFiles> readerPages(
     MangaReaderLocation location,
     MangaRequest request, {
@@ -273,7 +274,7 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
   });
 
   @override
-  Future<void> syncReadingWidget() => _write(() => _publishWidget(strict: true));
+  Future<void> syncReadingWidget() => _run(() => _publishWidget(strict: true));
 
   Future<void> _publishWidget({bool clear = false, bool strict = false}) async {
     final publish = _onWidgetChanged;
@@ -1473,7 +1474,10 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
   Future<void> setFavorite(Set<int> mangaIds, bool favorite, {Set<int>? categoryIds}) {
     final ids = Set.of(mangaIds);
     final categories = categoryIds == null ? null : Set.of(categoryIds);
-    return _write(() => _db.setFavorite(ids, favorite, categoryIds: categories));
+    return _write(() async {
+      await _db.setFavorite(ids, favorite, categoryIds: categories);
+      if (!favorite) _remote?.cancelLibraryUpdates(ids);
+    });
   }
 
   @override

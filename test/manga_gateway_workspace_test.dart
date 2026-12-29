@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -19,11 +20,13 @@ import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
+import 'package:superxd/gateway/manga/manga_remote_http.dart';
 import 'package:superxd/local/manga_cover_cache.dart';
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_library_query.dart' show mangaCoverPath;
 import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
+import 'package:superxd/local/manga_source_vault.dart';
 
 const _instance = 'opds-test';
 const _origin = 'books.example.org';
@@ -43,6 +46,18 @@ MangaRemoteServerConfig _config({
   secret: secret,
   useRest: useRest,
 );
+
+// 每次申请网络槽位前读取会话，可观察尚未到达模拟服务端的书架请求。
+class _SessionStorage extends MapView<String, String> {
+  _SessionStorage() : super({});
+  void Function()? onRead;
+
+  @override
+  String? operator [](Object? key) {
+    if (key == 'session.books') onRead?.call();
+    return super[key];
+  }
+}
 
 class _Policy extends ChangeNotifier implements NetworkPolicy {
   NetworkMode _mode = NetworkMode.local;
@@ -327,7 +342,7 @@ void main() {
       );
     }
 
-    Future<void> prepare(int books) async {
+    Future<void> prepare(int books, {_SessionStorage? sessions, bool Function()? isForeground}) async {
       await workspace.close();
       policy = _Policy()..mode = NetworkMode.online;
       wifi = true;
@@ -341,8 +356,9 @@ void main() {
         network: policy,
         client: MockClient(komga),
         vault: vault,
+        sourceVault: MemoryMangaSourceVault(sessions),
         wifiConnected: () async => wifi,
-        isForeground: () => foreground,
+        isForeground: isForeground ?? () => foreground,
       );
       addTearDown(workspace.close);
       await workspace.saveRemoteServer(
@@ -383,6 +399,94 @@ void main() {
       await workspace.runMaintenanceNow();
       expect(updated, ['b21']);
       expect(imageRequests, 1);
+    });
+
+    for (final queued in [true, false]) {
+      test('维护等待${queued ? '网络槽位' : '章节响应'}时移出书架，跳过自动下载并轮转游标', () async {
+        const timeout = Duration(seconds: 5);
+        final sessions = _SessionStorage();
+        await prepare(21, sessions: sessions);
+        final books = await workspace.library();
+        final id = books.singleWhere((book) => book.title == '图册1').id;
+        booksWithNewChapters.add('b1');
+        final started = Completer<void>(), next = Completer<void>(), release = Completer<void>();
+        final blockers = <Future<void>>[];
+        if (queued) {
+          final full = Completer<void>();
+          beforeResponse = () {
+            if (updated.length == MangaRemoteHttp.perSourceLimit) full.complete();
+            return release.future;
+          };
+          final last = books.singleWhere((book) => book.title == '图册21').id;
+          for (var i = 0; i < MangaRemoteHttp.perSourceLimit; i++) {
+            blockers.add(workspace.refreshRemoteManga(last));
+          }
+          await full.future.timeout(timeout);
+          updated.clear();
+          beforeResponse = null;
+        } else {
+          beforeResponse = () async {
+            if (updated.last != 'b1') return;
+            started.complete();
+            await release.future;
+          };
+        }
+        var reads = 0;
+        sessions.onRead = () {
+          reads++;
+          // 内存会话读取在微任务内完成，下一事件到来时第一本已排队。
+          if (queued && reads == 1) Timer.run(started.complete);
+          if (reads == 2) next.complete();
+        };
+        final pending = workspace.runMaintenanceNow();
+        try {
+          await started.future.timeout(timeout);
+          await workspace.setFavorite({id}, false);
+          // 无需腾出槽位或等迟到响应，维护就应开始处理下一本。
+          await next.future.timeout(timeout);
+        } finally {
+          release.complete();
+          await Future.wait(blockers);
+          await pending;
+        }
+        expect(updated, [if (!queued) 'b1', for (var i = 2; i <= 20; i++) 'b$i']);
+        expect((await pending).lastSummary, contains('更新 19 本，失败 0 本'));
+        expect(await workspace.chapters(id), hasLength(1));
+        expect(await workspace.downloads(), isEmpty);
+        expect(await workspace.offlineChapterIds(id), isEmpty);
+        expect(imageRequests, 0);
+        expect((await transient()).where((file) => file.path.endsWith('.cbz')), isEmpty);
+        updated.clear();
+        await workspace.runMaintenanceNow();
+        expect(updated, ['b21']);
+      });
+    }
+
+    test('维护已选出新章后移出书架，入队落库前复核收藏，仍允许手动下载', () async {
+      final previous = debugCampusOsOverride;
+      debugCampusOsOverride = CampusOs.ios;
+      addTearDown(() => debugCampusOsOverride = previous);
+      late int id;
+      Future<void>? removed;
+      var checks = 0;
+      await prepare(1, isForeground: () {
+        // iOS 在记录章节上界、挑选新章和提交队列前分别核对前台状态。
+        if (++checks == 3) removed = workspace.setFavorite({id}, false);
+        return true;
+      });
+      id = (await workspace.library()).single.id;
+      booksWithNewChapters.add('b1');
+      await workspace.runMaintenanceNow();
+      await removed;
+      expect((await workspace.manga(id))!.favorite, isFalse);
+      final chapter = (await workspace.chapters(id)).singleWhere((c) => c.chapterNumber == 2);
+      expect(await workspace.downloads(), isEmpty);
+      expect(await workspace.offlineChapterIds(id), isEmpty);
+      expect(imageRequests, 0);
+      await workspace.enqueueDownloads([chapter.id]);
+      await workspace.watchDownloads().firstWhere((tasks) => tasks.single.status == MangaDownloadStatus.published)
+          .timeout(const Duration(seconds: 5));
+      expect(await workspace.offlineChapterIds(id), {chapter.id});
     });
 
     test('排除分类仍收录新章，同轮未排除的书正常自动下载', () async {

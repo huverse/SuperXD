@@ -257,6 +257,7 @@ class CampusPrivacyGuard extends StatefulWidget {
 class _CampusPrivacyGuardState extends State<CampusPrivacyGuard> {
   bool _active = false;
   bool _peeping = false;
+  final _pressed = <int>{};
   FocusNode? _previousFocus;
 
   bool _contains(FocusNode node) {
@@ -275,6 +276,11 @@ class _CampusPrivacyGuardState extends State<CampusPrivacyGuard> {
     _peeping = next;
     shiftCampusPrivacyMaskDepth(next ? 1 : -1);
     if (next) {
+      // AbsorbPointer 只拦截新命中，遮罩出现前按下的按钮也不能在松手时生效。
+      for (final pointer in _pressed) {
+        WidgetsBinding.instance.cancelPointer(pointer);
+      }
+      _pressed.clear();
       final focus = FocusManager.instance.primaryFocus;
       if (focus != null && focus is! FocusScopeNode && _contains(focus)) {
         _previousFocus = focus;
@@ -344,10 +350,23 @@ class _CampusPrivacyGuardState extends State<CampusPrivacyGuard> {
           excluding: _peeping,
           child: AbsorbPointer(
             absorbing: _peeping,
-            child: ImageFiltered(
-              enabled: _peeping,
-              imageFilter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-              child: widget.child,
+            child: Listener(
+              behavior: HitTestBehavior.translucent,
+              onPointerDown: (event) {
+                if (_peeping) {
+                  // hide 已到达但 AbsorbPointer 尚未重建。
+                  WidgetsBinding.instance.cancelPointer(event.pointer);
+                } else {
+                  _pressed.add(event.pointer);
+                }
+              },
+              onPointerUp: (event) => _pressed.remove(event.pointer),
+              onPointerCancel: (event) => _pressed.remove(event.pointer),
+              child: ImageFiltered(
+                enabled: _peeping,
+                imageFilter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                child: widget.child,
+              ),
             ),
           ),
         ),

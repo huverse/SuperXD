@@ -898,6 +898,9 @@ final class MangaDatabase {
     });
   }
 
+  Future<bool> isFavorite(int mangaId) async =>
+      (await raw.query('manga', columns: ['id'], where: 'id=? AND favorite=1', whereArgs: [mangaId])).isNotEmpty;
+
   Future<void> setFavorite(Set<int> mangaIds, bool favorite, {Set<int>? categoryIds}) =>
       raw.transaction((tx) async {
         final now = DateTime.now().toUtc().millisecondsSinceEpoch;
@@ -1199,11 +1202,14 @@ final class MangaDatabase {
   }) async {
     _checkPage(offset, limit);
     final search = normalizeMangaSearchText(query);
-    // 章名保留原字形，折叠前的全角、繁体或片假名也要能命中。
-    final names = {search, query.trim().toLowerCase()};
+    // SQLite 的 lower 只折叠 ASCII，全角大写等字形仍须按原文匹配。
+    final original = query.trim();
+    final names = {search, original.toLowerCase()};
+    final matchOriginal = !names.contains(original);
     final matches = [
       'instr(${mangaSearchColumn('m.search_title')},?)>0',
       for (final _ in names) 'instr(lower(c.name),?)>0',
+      if (matchOriginal) 'instr(c.name,?)>0',
     ];
     final rows = await raw.rawQuery(
       '''
@@ -1223,7 +1229,7 @@ final class MangaDatabase {
       ${search.isEmpty ? '' : 'AND (${matches.join(' OR ')})'}
       ORDER BY s.recent_read_at DESC,s.recent_chapter_id DESC LIMIT ? OFFSET ?''',
       [
-        if (search.isNotEmpty) ...[search, ...names],
+        if (search.isNotEmpty) ...[search, ...names, if (matchOriginal) original],
         limit,
         offset,
       ],

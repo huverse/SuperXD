@@ -68,7 +68,7 @@
 - manga_search_migration.dart 的 browseSource 只把网址交给扩展分支，manga_extension_service.dart 按元数据站点和 resolveLink 能力路由，不回退关键词搜索。
 - manga_script_arbiter.dart 与 CLI 共用目录、详情、章节、页面、resolveLink 和 resolveImage 校验。章节 scanlator 兼容 group，pages 兼容 getPageList。按授权规则及命中子域生成验证入口，后台和下载不生成入口。宿主助手、响应头及编码见 docs/manga_source_sdk.md。
 - manga_search_migration.dart 合并图源置顶状态，按 globalSearchConcurrency 并行搜源。迁源保留成功候选，无候选且搜索不完整时报告图源错误和限流截止时间。只对唯一章号匹配，执行前重验预览。扩展目录与安装检查 mangaExtensions。
-- manga_search_migration.dart 手动更新检查 mangaBrowse，到期检查 mangaAuto，抓取前复核收藏，移出书架计入跳过并推进游标。未取消时记录最近检查。跳过规则与元数据刷新见 MangaUpdatePreferences，自动下载的分类排除只影响入队。
+- manga_search_migration.dart 手动更新检查 mangaBrowse，到期检查 mangaAuto，抓取和通知新章前复核收藏。移出书架后取消该书的排队和在途请求，计入跳过并推进游标。未取消时记录最近检查。跳过规则与元数据刷新见 MangaUpdatePreferences，自动下载的分类排除只影响入队。
 - manga_script_runtime_test.dart 覆盖真实脚本、教务优先、千章分页、逐跳请求头和响应头、单书 GET 复用、链接路由、动态筛选和 Next.js 提取边界。manga_extension_catalog_test.dart 守护签名域、吊销、权限复审、回滚、分组筛选及扩展封面入架和在线、离线重组。manga_search_migration_update_test.dart 覆盖搜索、迁源、日历与离线阅读。
 - manga_remote_http.dart 经 CampusHttp 逐跳校验地址，公网默认用 publicOnly。自托管目录逐跳同源，跨源移除认证头。扩展按清单校验请求头，重定向按目标和实际方法裁剪，同源也不恢复移除的头。图片、详情、章节和读页等 GET 等待清单限频窗口时让出网络槽位，不重试 429。日志用脱敏 logUri。
 - 扩展声明 decrypt 的图片先核对传输长度和验证页，在同一并发名额内用 Isolate 解密，明文图直接透传。缓存和离线章只接收经原生探图的明文。见 manga_script_arbiter_test.dart 和 manga_extension_catalog_test.dart。
@@ -78,7 +78,7 @@
 - manga_remote_connectors.dart 适配 Suwayomi GraphQL 与手选 REST、Komga、Kavita 并接入 OPDS。Kavita 的并发认证共用同一请求，密钥和令牌不得进入日志。
 - manga_opds.dart 读取 Atom 与 JSON 目录、同源 OpenSearch、归档和图片。XML 按事件解析，拒绝文档类型和外部实体。OPDS 归档按租约清理，整包同样受 pageLimit 限制。只保留最近一页，游标和待选目录引用各不超过 _maxItems 的两倍。
 - manga_download_queue.dart 按 downloadConcurrency 调度，每章用 _pageWorkers 并行取图，按页序核验落盘，失败或取消时等所有任务收尾。与阅读共用 MangaRemoteHttp 并发限制。队列上限见 MangaDownloadPreferences.maxTasks。启动先应用读图缓存上限再核对任务与文件，整队或单章暂停均保留已核验页，继续只唤醒已暂停任务，取消清除暂存。重启后由用户继续。外部章节发布使用图源、书名和章名。手动删除与读后删除须先核对授权和文件，成功后才清除索引。
-- manga_download_queue.dart 在串行区去重落库后、调度前发入队回执。到期删除即使没有终态任务也广播本批离线索引变化，回归见 manga_download_queue_test.dart。
+- manga_download_queue.dart 与 manga_maintenance.dart 在自动入队落库的同一串行区复核收藏，手动下载不受限制。去重落库后、调度前发入队回执。到期删除即使没有终态任务也广播本批离线索引变化，见 manga_download_queue_test.dart。
 - 下载任务按 instanceId 归属图源，失败按错误码映射 MangaDownloadFailureReason，入库仅保留脱敏提示。认证过期使用 authRequired，交互验证保留独立原因，重试清除旧错误。
 - 章节清单的请求头、解密与重组声明参与续传摘要。逐页获取动态声明，暂停后沿用已核验页的布局，发布时核验完整布局。解密密钥不入库。
 - 下载章清单与图片前按需复核 Wi-Fi。仅超时和临时网络失败退避重试，每章共用 downloadRetries 次，认证、限流、验证和写盘失败不重试。

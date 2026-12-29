@@ -15,8 +15,12 @@ void main() {
   const events = MethodChannel('superxd/anti_peep_events');
   final calls = <String>[];
 
-  Future<void> send(WidgetTester tester, String event) async {
+  Future<void> emit(String event) async {
     await messenger.handlePlatformMessage(events.name, const StandardMethodCodec().encodeSuccessEnvelope(event), (_) {});
+  }
+
+  Future<void> send(WidgetTester tester, String event) async {
+    await emit(event);
     await tester.pump();
   }
 
@@ -88,6 +92,29 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     semantics.dispose();
   });
+
+  for (final beforeHide in [true, false]) {
+    testWidgets('防窥信号${beforeHide ? '之前' : '之后至上屏前'}按住解锁，解除遮罩后须重新点击', (tester) async {
+      var unlocks = 0;
+      await tester.pumpWidget(page(CampusPrivacyGuard(
+        child: Center(child: FilledButton(onPressed: () => unlocks++, child: const Text('解锁'))),
+      )));
+      final unlock = find.text('解锁');
+      if (!beforeHide) await emit('hide');
+      final gesture = await tester.startGesture(tester.getCenter(unlock));
+      if (beforeHide) await emit('hide');
+      await tester.pump();
+      await gesture.up();
+      await tester.pump();
+      expect(unlocks, 0);
+      expect(campusPrivacyMaskDepth.value, 1);
+      await send(tester, 'pass');
+      expect(campusPrivacyMaskDepth.value, 0);
+      await tester.tap(unlock);
+      expect(unlocks, 1);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
 
   testWidgets('嵌套守卫共用一份订阅和窗口租约，迟入守卫继承遮罩，退出不影响外层', (tester) async {
     Widget tree({bool inner = false}) => page(CampusPrivacyGuard(

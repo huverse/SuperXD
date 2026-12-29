@@ -80,7 +80,7 @@
   - campus_surface.dart 的 CampusSurface 在边距足够时默认不裁剪，贴边内容抗锯齿裁剪。可点击或长按的卡片有按钮语义。campusSurfaceFill 常态 91% 不透明，无障碍时实色。
   - 纯列表卡用零内边距，长列表用 CampusSliverCard 和 CampusCardRow。留白放进行内，按压与选中贴合首尾外角，单行裁四角。独立行和弹层选项用 campus_theme.dart 的列表项圆角，见 campus_surface_test.dart。
   - campus_segmented.dart 的 CampusSegmented 用于两至三项单选。优先等宽，再按文字宽度分配，最后才省略。高度为触区加一行字的实际增量。拖动只在跨中点时重建文字，避免重复落位。轻微纵偏仍提交一次，重复点击选中段也触发 onSelected，供完整档重试。
-  - campus_search_field.dart 的 CampusSearchField 使用胶囊和占位文字，空框沿用紧凑前缀，有字时为清空按钮保留完整触区。调用方可传 focusNode 控制焦点。切换 enableIMEPersonalizedLearning 重建输入连接。
+  - campus_search_field.dart 的 CampusSearchField 使用胶囊和占位文字，空框沿用紧凑前缀，有字时为清空按钮保留完整触区。调用方可传 focusNode 控制焦点。切换 enableIMEPersonalizedLearning 时仅为仍聚焦的搜索框恢复输入连接。
   - campus_fog_scroll.dart 的 CampusFogScroll 让侧栏内容向顶部渐隐。未滚入时不挂遮罩，完整玻璃档用 ProgressiveBlur，保持固定槽位。透明过渡或不支持着色器时只淡出，滚动区内不放玻璃。不要用分段模糊，文字经过会有硬边。
   - campus_field_table.dart：详情里的「标签 值」两列行 CampusFieldTable（左列次要色按最宽标签对齐，值可选中复制，空值的行不画）；课程详情与成绩详情共用。
   - campus_prose.dart：按行排版的长说明 CampusProse（带 parse 有界行解析缓存与单行 buildLine，供长文页面按段懒加载构建；splitOnEntry 判断鸿蒙进场状态，paragraph 按 runLength 个完整字符分段绘制，仍用一个段落换行和读屏，theme_components_test.dart 守护）：「1. 正文」编号悬挂缩进，「登录：正文」冒号前的段内小标题半粗，以冒号结尾的整行是小节标题；协议、隐私政策、首次同意弹窗与学习通同意说明共用，文字原样显示。
@@ -115,7 +115,7 @@
 - app_pr7_polish_test.dart 检查原地回读、菜单锚点、刷新互斥、原生符号与搜索框空态高度和清空触区。
 - navigation_drag_test.dart 覆盖底栏拖动、跨栏图文复用、光随指动、弹性回位、栏目数变化与同一面板内的操作条切换。campus_glass_test.dart 检查悬浮栏双影、各配色对比度及自绘头图切换渐隐时保留滚动位置。
 - campus_smart_reach_test.dart：握姿订阅、动画、嵌套分享、动态启用与页面载荷和临时文件生命周期。
-- campus_smart_reach.dart 的 CampusPrivacyGuard 共用防窥事件订阅和窗口租约，保持内容元素，遮罩期间隔离指针、焦点与读屏。嵌套与焦点恢复见 campus_privacy_guard_test.dart。
+- campus_smart_reach.dart 的 CampusPrivacyGuard 共用防窥事件订阅和窗口租约，保持内容元素，收到遮罩信号即取消在途指针，遮罩期间隔离指针、焦点与读屏。嵌套与焦点恢复见 campus_privacy_guard_test.dart。
 - campus_activity_theme_test.dart 检查未读点和选中日数量胶囊的合成对比度、输入法学习切换与外壳接管返回。
 - campus_glass_button_state_test.dart 检查圆钮与行内进度的弧线、读屏、合成对比度、动画收尾和浮层采样。
 - 玻璃与按钮：campus_glass_test.dart（含关闭档实色与显示自检、暂不可用的选择标签）、campus_glass_button_test.dart、campus_glass_menu_test.dart（锚点、限高、危险操作分隔、高对比度与下拉交互）。native_glass_test.dart 覆盖鸿蒙菜单和弹窗自绘、日期与外观通道，test_native_ui.mjs 覆盖原生日期颜色与回调、外观和材质能力。iOS 的系统组件分支也在 native_glass_test.dart（按 iOS 跑：系统弹窗、菜单的参数，开关滑杆与磨砂档、不建平台视图，系统底栏随推入与浮层交给原生的位置与显隐；原生长什么样只能在 iPhone 上看）。

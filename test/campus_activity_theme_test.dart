@@ -69,7 +69,8 @@ void main() {
     final field = find.byType(TextField);
     await tester.pumpWidget(app(true));
     await tester.pumpAndSettle();
-    await tester.enterText(field, '第６话');
+    var expected = '第６话';
+    await tester.enterText(field, expected);
     await tester.pump();
     expect(tester.testTextInput.setClientArgs?['enableIMEPersonalizedLearning'], isTrue);
     for (final learning in [false, true]) {
@@ -79,9 +80,14 @@ void main() {
       expect(tester.element(field), isNot(same(previous)));
       expect(tester.widget<TextField>(field).key, ValueKey(learning));
       expect(tester.widget<CampusSearchField>(find.byType(CampusSearchField)).enableIMEPersonalizedLearning, learning);
-      expect(query.text, '第６话');
-      await tester.showKeyboard(field);
+      expect(query.text, expected);
+      expect(focus.hasPrimaryFocus, isTrue);
+      expect(tester.testTextInput.hasAnyClients, isTrue);
       expect(tester.testTextInput.setClientArgs?['enableIMEPersonalizedLearning'], learning);
+      expected += learning ? '篇' : '番外';
+      tester.testTextInput.enterText(expected);
+      await tester.pump();
+      expect(query.text, expected);
       final current = tester.element(field);
       await tester.pumpWidget(app(learning));
       expect(tester.element(field), same(current));
@@ -89,6 +95,34 @@ void main() {
     await tester.binding.handlePopRoute();
     await tester.pump();
     expect(query.text, isEmpty);
+  });
+
+  testWidgets('搜索框自管焦点时切换学习偏好可续输，失焦后切换不会抢回输入', (tester) async {
+    final query = TextEditingController();
+    addTearDown(query.dispose);
+    Widget app(bool learning) => MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(body: Column(children: [
+        CampusSearchField(controller: query, hint: '搜索', enableIMEPersonalizedLearning: learning),
+        const TextField(),
+      ])),
+    );
+    await tester.pumpWidget(app(true));
+    await tester.enterText(find.byType(TextField).first, '甲');
+    await tester.pumpWidget(app(false));
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.hasAnyClients, isTrue);
+    expect(tester.testTextInput.setClientArgs?['enableIMEPersonalizedLearning'], isFalse);
+    tester.testTextInput.enterText('甲乙');
+    await tester.pump();
+    expect(query.text, '甲乙');
+    await tester.enterText(find.byType(TextField).last, '丙');
+    await tester.pumpWidget(app(true));
+    await tester.pumpAndSettle();
+    tester.testTextInput.enterText('丙丁');
+    await tester.pump();
+    expect(find.text('丙丁'), findsOneWidget);
+    expect(query.text, '甲乙');
   });
 
   testWidgets('外壳接管返回时顶栏不拦截、不清空，关闭按钮仍退出一次', (tester) async {

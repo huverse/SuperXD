@@ -146,18 +146,29 @@ final class MangaDownloadQueue {
     if (_events.hasListener) _events.add(_snapshot());
   }
 
-  Future<void> _save(List<MangaDownloadTask> changes, {bool reorder = false}) async {
-    if (changes.isEmpty) return;
+  Future<bool> _save(
+    List<MangaDownloadTask> changes, {
+    bool reorder = false,
+    Future<bool> Function()? allowAutomatic,
+  }) async {
+    if (changes.isEmpty) return true;
     final updates = reorder
         ? changes.where((task) => task.position != _tasks[task.chapterId]!.position).toList()
         : changes;
-    await _gate(() => _db.saveDownloadTasks(updates));
+    // 队列等待和读取章节期间仍可移出书架，最后一次复核与落库共用串行区。
+    final saved = await _gate(() async {
+      if (allowAutomatic != null && !await allowAutomatic()) return false;
+      await _db.saveDownloadTasks(updates);
+      return true;
+    });
+    if (!saved) return false;
     if (reorder) _tasks.clear();
     for (final task in changes) {
       _tasks[task.chapterId] = task;
       if (!task.running) _automatic.remove(task.chapterId);
     }
     _notify();
+    return true;
   }
 
   Future<MangaDownloadPreferences> downloadPreferences() async => _preferences;
@@ -186,7 +197,11 @@ final class MangaDownloadQueue {
     cacheBytes: _store.cacheBytes,
   );
 
-  Future<void> enqueueDownloads(Iterable<int> chapterIds, {bool automatic = false, void Function(Set<int>)? onAdded}) {
+  Future<void> enqueueDownloads(
+    Iterable<int> chapterIds, {
+    Future<bool> Function()? allowAutomatic,
+    void Function(Set<int>)? onAdded,
+  }) {
     final ids = <int>{};
     for (final id in chapterIds) {
       ids.add(id);
@@ -212,7 +227,7 @@ final class MangaDownloadQueue {
       }
       var position = _tasks.isEmpty ? 0 : _tasks.values.last.position + 1;
       final now = DateTime.now().toUtc();
-      await _save([
+      final saved = await _save([
         for (final id in ids)
           MangaDownloadTask(
             chapterId: id,
@@ -223,8 +238,12 @@ final class MangaDownloadQueue {
             position: _tasks[id]?.position ?? position++,
             updatedAt: now,
           ),
-      ]);
-      if (automatic) _automatic.addAll(ids);
+      ], allowAutomatic: allowAutomatic);
+      if (!saved) {
+        onAdded?.call(const <int>{});
+        return;
+      }
+      if (allowAutomatic != null) _automatic.addAll(ids);
       // 不能从前后两份快照推断归属。此处已排除其他提交和离线索引，且写入已完成。
       onAdded?.call(Set<int>.unmodifiable(ids));
       await _schedule();

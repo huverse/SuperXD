@@ -345,6 +345,34 @@ void main() {
       expect(calls.single.path, '/api/v1/series/k/books');
       expect((await workspace.manga(id))!.favorite, isFalse);
     });
+
+    test('${due ? '到期' : '手动'}更新在途移出单书，取消请求并保留同源其他书的进度', () async {
+      await komga('books');
+      final id = await workspace.syncSourceManga('books', const MangaRemoteMangaItem(id: 'k', title: '移出'));
+      await workspace.syncSourceManga('books', const MangaRemoteMangaItem(id: 'next', title: '保留'));
+      calls.clear();
+      final started = Completer<void>(), release = Completer<void>();
+      onRequest = (url) async {
+        if (url.path != '/api/v1/series/k/books') return;
+        started.complete();
+        await release.future;
+      };
+      final progress = <MangaLibraryUpdateProgress>[];
+      final pending = due
+          ? workspace.updateDueLibrary(onProgress: progress.add)
+          : workspace.updateLibrary(onProgress: progress.add);
+      try {
+        await started.future.timeout(const Duration(seconds: 5));
+        await workspace.setFavorite({id}, false);
+        final result = await pending.timeout(const Duration(seconds: 5));
+        expect((result.updated, result.failed, result.skipped, result.cancelled), (1, 0, 1, false));
+        expect(progress.map((item) => (item.completed, item.total)), [(0, 2), (1, 2), (2, 2)]);
+        expect(calls.map((uri) => uri.path), unorderedEquals(['/api/v1/series/k/books', '/api/v1/series/next/books']));
+      } finally {
+        release.complete();
+        await pending;
+      }
+    });
   }
 
   test('脚本源默认只刷新章节与连载状态，开启后同步书名、作者和标签', () async {

@@ -77,7 +77,7 @@
 - manga_app_pref.settings 用 JSON 保存一份设备级漫画设置，含默认关闭的自动切线，旧记录缺读图上限时用默认档。升级按列补齐 manga_update_pref 的 skip_unstarted 和 refresh_metadata。删除分类同步清理入架、更新和自动下载规则中的引用。
 - manga_database.dart 分批重建检索字段与书架摘要。unreadDownloads 按选书顺序与队列容量取可下载的未读章。manga_workspace.dart 统计目录占用和清理孤立封面时不跟随符号链接，读图缓存清理交给 manga_offline_store.dart 跳过在读租约。
 - 设置漫画密码锁前先撤下桌面续读信息。开启后，阅读、恢复和 WebDAV 合并都只发布空卡片，关闭密码锁后恢复展示。
-- manga_workspace.dart 实现 MangaActivityWorkspacePort。清空历史提交后再清卡，发布失败抛 MangaHistoryWidgetSyncException。syncReadingWidget 在写锁内按当前密码锁状态重读快照并回报发布结果。
+- manga_workspace.dart 实现 MangaActivityWorkspacePort。清空历史提交后再清卡，发布失败抛 MangaHistoryWidgetSyncException。syncReadingWidget 串行重读当前密码锁状态和快照并回报发布结果，保留备份预检。
 - manga_shelf_insights.dart 管书架概览、图源分组、更新流与迁移历史。升级决策见 _shelfColumns。更新流和未读角标共用校园日界，仅收录入架后抓取的可见章。
 - recentUpdatesPage 和 updatesForBookDay 共用首请求的 beforeMs、窗口天数与筛选。续页按抓取时间、书号、章号和章节主键定位，下载资格按 remoteChapters 校验并排除本地及离线章。
 - manga_source_state 每个图源实例仅保留一条置顶与最近使用记录，移除源时清理。无痕模式跳过最近使用写入。迁移时间随撤销快照一同清理。

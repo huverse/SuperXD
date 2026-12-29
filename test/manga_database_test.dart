@@ -841,6 +841,8 @@ void main() {
       await workspace.deleteCategory(category);
       final plan = await workspace.inspectBackup(backup);
       expect(plan.report.metadata.backupCategories.single.name, '样本');
+      // 重发续读卡不改变书库，已预检的备份仍可确认。
+      await (workspace as MangaActivityWorkspacePort).syncReadingWidget();
       await workspace.restoreBackup(plan);
       expect((await workspace.categories()).last.name, '样本');
       expect(
@@ -1457,6 +1459,9 @@ void main() {
       final records = await db.history(query: ' 第６８話 ');
       expect(records.map((r) => (r.mangaId, r.read, r.favorite)), [(second, false, true), (first, true, false)]);
       expect((await db.history(query: 'EXTRA', offset: 1, limit: 1)).single.mangaId, first);
+      await db.raw.update('chapter', {'name': 'ＥＸＴＲＡ'},
+          where: 'manga_id=? AND chapter_number=3', whereArgs: [first]);
+      expect((await db.history(query: ' ＥＸＴＲＡ ')).map((r) => r.mangaId), [second, first]);
       expect((await db.history(query: '云上')).single.mangaId, first);
       expect(await db.history(query: '第2话'), isEmpty);
     });
