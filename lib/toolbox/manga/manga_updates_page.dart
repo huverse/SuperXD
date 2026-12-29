@@ -9,8 +9,11 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/theme/campus_animated_list.dart';
+import 'package:superxd/theme/campus_batch_bar.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -19,8 +22,12 @@ import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_chapter_download.dart';
+import 'package:superxd/toolbox/manga/manga_cover.dart';
+import 'package:superxd/toolbox/manga/manga_detail_page.dart';
+import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_history_view.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
@@ -29,12 +36,15 @@ import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/manga_upcoming_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
+part 'package:superxd/toolbox/manga/manga_update_rows.dart';
+
 class MangaUpdatesPage extends StatefulWidget {
   const MangaUpdatesPage({
     super.key,
     required this.runtime,
     required this.service,
     this.controller,
+    this.host,
     this.active = true,
     this.onBack,
     this.onSelectionChanged,
@@ -46,6 +56,7 @@ class MangaUpdatesPage extends StatefulWidget {
   final ToolboxRuntime runtime;
   final MangaService service;
   final ScrollController? controller;
+  final MangaShellHost? host;
   final bool active;
   final VoidCallback? onBack;
   final VoidCallback? onSelectionChanged;
@@ -57,24 +68,39 @@ class MangaUpdatesPage extends StatefulWidget {
   State<MangaUpdatesPage> createState() => MangaUpdatesPageState();
 }
 
-enum _Action { read, bookmark, download }
+enum _Action { download, read, unread, bookmark, delete }
 
-typedef _UpdateRow = ({MangaUpdateEntry entry, int extra, bool expanded});
+enum _Menu { calendar, queue, scope }
+
+typedef _Group = ({DateTime day, int mangaId});
+typedef _Cursor = ({int beforeMs, MangaUpdateCursor? after});
+
+_Group _groupOf(MangaUpdateEntry entry) {
+  final date = campusInstant(DateTime.fromMillisecondsSinceEpoch(entry.fetchedAt, isUtc: true));
+  return (day: DateTime.utc(date.year, date.month, date.day), mangaId: entry.mangaId);
+}
 
 class MangaUpdatesPageState extends State<MangaUpdatesPage> {
   final _progress = ValueNotifier<MangaLibraryUpdateProgress?>(null);
   late final AppLifecycleListener _lifecycle;
   Completer<void>? _cancel;
   MangaLibraryUpdateResult? _result;
-  final _selected = <int, bool>{}; // 章节 id 对应是否可下载。
-  final _expanded = <int>{};
+  final _selected = <int, MangaUpdateEntry>{};
+  final _expanded = <_Group>{};
+  final _groupSizes = <_Group, int>{};
   List<MangaUpdateEntry> _loaded = const [];
-  List<_UpdateRow> _visible = const [];
+  MangaUpdateFilter _filter = const MangaUpdateFilter();
+  int? _beforeMs;
+  int _listEpoch = 0;
+  int _cursorRequest = 0;
   _Action? _applying;
+  bool _choosing = false;
   bool _scanning = false;
   late int _restoreRevision;
-  int _localOnly = 0;
-  late Future<int> _sources;
+  int? _localOnly;
+  bool _sourceError = false;
+  int _sourceRequest = 0;
+  bool _readingSources = false;
 
   @override
   void initState() {
@@ -88,55 +114,79 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
   @override
   void didUpdateWidget(MangaUpdatesPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!widget.active || oldWidget.service != widget.service) {
+    final changed = oldWidget.service != widget.service;
+    if (changed || (!widget.active && oldWidget.active)) {
       _stop();
+      _sourceRequest++;
       _result = null;
-      _selected.clear();
+      _clearSelection();
+      oldWidget.host?.clearReplacement(this);
     }
-    if (oldWidget.service != widget.service) {
+    if (changed) {
       oldWidget.service.removeListener(_refreshSources);
       widget.service.addListener(_refreshSources);
-      _expanded.clear();
-      _localOnly = 0;
+      _reset();
     }
-    if (widget.active && (!oldWidget.active || oldWidget.service != widget.service)) _refreshSources();
+    if (widget.active && (!oldWidget.active || changed)) _refreshSources();
+  }
+
+  void _reset() {
+    _stop();
+    _cancel = null;
+    _result = null;
+    _applying = null;
+    _scanning = false;
+    _restoreRevision = widget.service.restoreRevision;
+    _filter = const MangaUpdateFilter();
+    _sourceError = false;
+    _expanded.clear();
+    _clearSelection();
+    _loaded = const [];
+    _localOnly = null;
+    _beforeMs = null;
+    _cursorRequest++;
+    _offsets.clear();
+    _listEpoch++;
   }
 
   void _refreshSources() {
     if (!widget.active) return;
-    if (_restoreRevision != widget.service.restoreRevision) {
-      _restoreRevision = widget.service.restoreRevision;
-      _expanded.clear();
-      if (selecting) _changeSelection(_selected.clear);
-    }
-    final request = _sources = _readSources();
-    unawaited(request.then((count) {
-      if (mounted && widget.active && request == _sources && count != _localOnly) {
-        setState(() => _localOnly = count);
-      }
-    }));
+    if (_restoreRevision != widget.service.restoreRevision) _changeSelection(_reset);
+    unawaited(_readSources());
   }
 
-  Future<int> _readSources() async {
+  Future<void> _readSources() async {
+    final request = ++_sourceRequest;
+    _readingSources = true;
+    int? local;
     try {
       final groups = await widget.service.workspace.librarySources();
-      return groups.length == 1 && groups.single.sourceId.isLocal ? groups.single.count : 0;
+      local = groups.length == 1 && groups.single.sourceId.isLocal ? groups.single.count : 0;
     } catch (error, stack) {
       campusLog('[Manga] action=updateSources errorType=${error.runtimeType}\n$stack');
-      return 0;
     }
+    if (!mounted || !widget.active || request != _sourceRequest) return;
+    setState(() {
+      _readingSources = false;
+      _localOnly = local;
+      _sourceError = local == null;
+    });
   }
 
   void _stop() {
     if (_cancel?.isCompleted == false) _cancel!.complete();
   }
 
-  bool _canShowNotice(MangaService service, int revision) =>
-      mounted && widget.active && widget.service == service && mangaCanAct(context, service, revision);
+  bool _current(MangaService service, int revision) =>
+      mounted && widget.service == service && service.restoreRevision == revision;
+
+  bool _canShowNotice(MangaService service, int revision, int lock) =>
+      _current(service, revision) && widget.active && mangaCanAct(context, service, revision, lockRevision: lock);
 
   @override
   void dispose() {
     widget.service.removeListener(_refreshSources);
+    if (selecting) widget.host?.clearReplacement(this);
     _lifecycle.dispose();
     _stop();
     _progress.dispose();
@@ -144,9 +194,17 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
   }
 
   Future<void> _run() async {
-    if (!widget.active || _cancel != null || _scanning || _applying != null || _selected.isNotEmpty) return;
     final service = widget.service;
     final revision = service.restoreRevision;
+    final lock = service.lockRevision;
+    if (_cancel != null || _scanning || selecting || !_canShowNotice(service, revision, lock)) return;
+    if (_readingSources) return;
+    if (_sourceError) {
+      setState(() => _sourceError = false);
+      return _readSources();
+    }
+    if (_localOnly == null) return;
+    if (_localOnly! > 0) return _scan();
     final cancel = Completer<void>();
     setState(() {
       _cancel = cancel;
@@ -154,97 +212,228 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
       _result = null;
     });
     try {
-      final local = await _sources;
-      if (cancel.isCompleted || !mounted || !_canShowNotice(service, revision)) return;
-      if (local > 0) {
-        showCampusToast(context, '没有需要检查更新的远端漫画');
-        return;
-      }
       final result = await service.workspace.updateLibrary(
         cancel: cancel.future,
         onProgress: (value) {
-          if (mounted) _progress.value = value;
+          if (mounted && _cancel == cancel) _progress.value = value;
         },
       );
-      if (_canShowNotice(service, revision)) _result = result;
+      // 预计日历或下载队列在上方时仍保存本次结果，返回后可查看。
+      if (_current(service, revision) && widget.active && _cancel == cancel) _result = result;
     } catch (error, stack) {
-      if (mounted && _canShowNotice(service, revision)) {
+      if (mounted && _canShowNotice(service, revision, lock)) {
         showMangaError(context, error, stack, message: mangaRemoteError(error, '更新失败'));
       } else {
         campusLog('[Manga] action=updateLibrary errorType=${error.runtimeType}\n$stack');
       }
     } finally {
-      if (mounted) setState(() => _cancel = null);
-      service.refresh();
+      if (mounted && _cancel == cancel) setState(() => _cancel = null);
+      if (service.restoreRevision == revision) service.refresh();
     }
   }
 
   Future<void> _scan() async {
-    if (_scanning || !_canShowNotice(widget.service, _restoreRevision)) return;
     final service = widget.service;
     final revision = service.restoreRevision;
-    setState(() => _scanning = true);
+    final lock = service.lockRevision;
+    setState(() {
+      _scanning = true;
+      _result = null;
+    });
     try {
       final result = await service.scanLocal();
-      // 提示条会新插入根浮层，锁屏前清理过的旧提示不能保护迟到的扫描结果。
-      if (mounted && _canShowNotice(service, revision)) showMangaScanResult(context, result);
+      if (mounted && _canShowNotice(service, revision, lock)) showMangaScanResult(context, result);
     } catch (error, stack) {
-      if (mounted && _canShowNotice(service, revision)) {
+      if (mounted && _canShowNotice(service, revision, lock)) {
         showMangaError(context, error, stack, message: '重扫本地文件失败');
       } else {
         campusLog('[Manga] action=scanUpdates errorType=${error.runtimeType}\n$stack');
       }
     } finally {
-      if (mounted) setState(() => _scanning = false);
+      if (_current(service, revision)) setState(() => _scanning = false);
     }
   }
 
-  bool get selecting => _selected.isNotEmpty;
-
-  void _changeSelection(VoidCallback change) {
-    final wasSelecting = selecting;
-    setState(change);
-    if (wasSelecting != selecting) widget.onSelectionChanged?.call();
+  Future<MangaPagedCursorPage<MangaUpdateEntry>> _cursorPage(Object? position, int limit) async {
+    final cursor = position as _Cursor?;
+    final activity = widget.service.workspace as MangaActivityWorkspacePort;
+    final request = ++_cursorRequest;
+    final page = await activity.recentUpdatesPage(
+      limit: limit, filter: _filter, beforeMs: cursor?.beforeMs, after: cursor?.after,
+    );
+    if (mounted && request == _cursorRequest) _beforeMs = page.beforeMs;
+    return MangaPagedCursorPage<MangaUpdateEntry>(
+      items: page.items,
+      firstCursor: (beforeMs: page.beforeMs, after: null),
+      nextCursor: page.hasMore ? (beforeMs: page.beforeMs, after: page.nextCursor) : null,
+      hasMore: page.hasMore,
+    );
   }
 
-  bool closeSelection() {
-    if (!selecting) return false;
-    if (_applying == null) _changeSelection(_selected.clear);
-    return true;
-  }
-
-  bool get _canSelect => widget.active && _applying == null && _cancel == null && !_scanning && _visible.isNotEmpty;
-  bool get _allSelected => _visible.isNotEmpty && _visible.every((row) => _selected.containsKey(row.entry.chapterId));
-
-  void _selectEntry(MangaUpdateEntry entry, {required bool toggle}) {
-    if (toggle && _selected.remove(entry.chapterId) != null) return;
-    _selected[entry.chapterId] = !entry.local && !entry.offline;
-  }
-
-  void _toggle(MangaUpdateEntry entry) {
-    if (!_canSelect) return;
-    if (_selected.isEmpty) unawaited(HapticFeedback.selectionClick());
-    _changeSelection(() => _selectEntry(entry, toggle: true));
-  }
-
-  // 折叠隐藏的章节和其他分页不参与切换，仍保留用户此前的选择。
-  void _selectVisible({bool invert = false}) {
-    if (!_canSelect || _selected.isEmpty) return;
-    final toggle = invert || _allSelected;
+  void _itemsChanged(List<MangaUpdateEntry> rows) {
     _changeSelection(() {
-      for (final row in _visible) {
-        _selectEntry(row.entry, toggle: toggle);
+      if (rows.isEmpty) _listEpoch++;
+      _loaded = rows;
+      if (_offsets.isNotEmpty && rows.isNotEmpty) {
+        final keep = {..._selected.keys, for (final row in rows) row.chapterId};
+        _offsets.removeWhere((id, _) => !keep.contains(id));
+      }
+      // 换窗和回读只更新命中项，其他窗口、折叠组和未提交项继续保留。
+      for (final entry in rows) {
+        if (_selected.containsKey(entry.chapterId)) _selected[entry.chapterId] = entry;
       }
     });
   }
 
-  // 首个事件就是有界快照。超时覆盖 first 的退订等待，收到事件时不能提前撤掉时限。
+  bool get selecting => _choosing || _applying != null || _selected.isNotEmpty;
+
+  bool get _canSelect => widget.active && _applying == null && !_choosing &&
+      _cancel == null && !_scanning && _loaded.isNotEmpty;
+
+  bool get _allSelected => _loaded.isNotEmpty && _loaded.every((row) => _selected.containsKey(row.chapterId));
+  bool get _allBookmarked => _selected.isNotEmpty && _selected.values.every((entry) => entry.bookmarked);
+  bool _downloadable(MangaUpdateEntry entry) => entry.downloadable && !entry.local && !entry.offline;
+  bool _deletable(MangaUpdateEntry entry) => !entry.local && entry.offline;
+
+  void _changeSelection(VoidCallback change) {
+    final wasSelecting = selecting;
+    setState(change);
+    if (!selecting) _groupSizes.clear();
+    if (selecting) {
+      widget.host?.setReplacement(this, _selectionBar());
+    } else if (wasSelecting) {
+      widget.host?.clearReplacement(this);
+    }
+    if (wasSelecting != selecting) widget.onSelectionChanged?.call();
+  }
+
+  void _clearSelection() {
+    _choosing = false;
+    _selected.clear();
+    _groupSizes.clear();
+  }
+
+  bool closeSelection() {
+    if (!selecting) return false;
+    if (_applying == null && !_choosing) _changeSelection(_clearSelection);
+    return true;
+  }
+
+  void _toggle(MangaUpdateEntry entry) {
+    if (!_canSelect) return;
+    if (!selecting) unawaited(HapticFeedback.selectionClick());
+    _changeSelection(() {
+      if (_selected.remove(entry.chapterId) == null) _selected[entry.chapterId] = entry;
+    });
+  }
+
+  void _expand(_Group key) {
+    if (_loaded.isEmpty || _applying != null || _choosing) return;
+    setState(() {
+      if (!_expanded.remove(key)) _expanded.add(key);
+    });
+  }
+
+  // [人工决策-2026-12-29] 长按折叠组选择同书同日全部章节，沿用首屏时间和本地筛选，跨窗按章节主键选择。
+  Future<void> _toggleGroup(List<MangaUpdateEntry> entries) async {
+    if (!_canSelect) return;
+    final service = widget.service;
+    final revision = service.restoreRevision;
+    final lock = service.lockRevision;
+    final epoch = _listEpoch;
+    bool current() => _canShowNotice(service, revision, lock) && epoch == _listEpoch;
+    if (!current()) return;
+    if (!selecting) unawaited(HapticFeedback.selectionClick());
+    final group = _groupOf(entries.first);
+    _changeSelection(() => _choosing = true);
+    try {
+      final members = switch (service.workspace) {
+        MangaActivityWorkspacePort port => await port.updatesForBookDay(
+          group.day, group.mangaId, filter: _filter, beforeMs: _beforeMs,
+        ),
+        _ => entries,
+      };
+      if (!current() || members.isEmpty) return;
+      final remove = members.every((row) => _selected.containsKey(row.chapterId));
+      _groupSizes[group] = members.length;
+      for (final member in members) {
+        if (remove) {
+          _selected.remove(member.chapterId);
+        } else {
+          _selected[member.chapterId] = member;
+        }
+      }
+    } catch (error, stack) {
+      if (mounted && current()) {
+        showMangaError(context, error, stack, message: '无法读取整组章节');
+      } else {
+        campusLog('[Manga] action=selectUpdateGroup errorType=${error.runtimeType}\n$stack');
+      }
+    } finally {
+      if (_current(service, revision)) _changeSelection(() => _choosing = false);
+    }
+  }
+
+  // [人工决策-2026-12-29] 全选和反选作用于当前已加载范围，取消全部选择直接清空所有窗口。
+  void _selectLoaded({bool invert = false}) {
+    if (!_canSelect || !selecting) return;
+    _changeSelection(() {
+      if (!invert && _allSelected) return _clearSelection();
+      for (final entry in _loaded) {
+        if (invert && _selected.remove(entry.chapterId) != null) continue;
+        _selected[entry.chapterId] = entry;
+      }
+    });
+  }
+
+  // 旧工作区没有整组查询，按已选章节所在页分批回读。只留当前窗口与选中项的位置。
+  final _offsets = <int, int>{};
+
+  Future<List<MangaUpdateEntry>> _legacyPage(String query, int offset, int limit) async {
+    final service = widget.service;
+    final revision = service.restoreRevision;
+    final rows = await service.workspace.recentUpdates(offset: offset, limit: limit);
+    if (_current(service, revision)) {
+      for (final row in rows) {
+        _offsets[row.chapterId] = offset;
+      }
+    }
+    return rows;
+  }
+
+  // 写入前按书和校园日重新核对。范围随用户选择，不能仅查当前展开或当前窗口的章节。
+  Future<bool> _verifySelection(MangaWorkspacePort workspace, bool Function() current) async {
+    final fresh = <int, MangaUpdateEntry>{};
+    void merge(List<MangaUpdateEntry> rows) {
+      for (final row in rows) {
+        if (_selected.containsKey(row.chapterId)) fresh[row.chapterId] = row;
+      }
+    }
+    if (workspace case MangaActivityWorkspacePort activity) {
+      for (final group in _selected.values.map(_groupOf).toSet()) {
+        merge(await activity.updatesForBookDay(group.day, group.mangaId, filter: _filter, beforeMs: _beforeMs));
+        if (!current()) return false;
+      }
+    } else {
+      for (final offset in {for (final id in _selected.keys) _offsets[id] ?? 0}) {
+        merge(await workspace.recentUpdates(offset: offset));
+        if (!current()) return false;
+      }
+    }
+    _selected.updateAll((id, previous) => fresh[id] ?? previous);
+    if (fresh.length == _selected.length) return true;
+    _selected.removeWhere((id, _) => !fresh.containsKey(id));
+    if (mounted) showCampusToast(context, '章节范围已变化，请重新核对');
+    widget.service.refresh();
+    return false;
+  }
+
+  // 首帧就是有界快照。三秒时限覆盖 first 的退订等待，迟到退订不能再发起写入。
   Future<Set<int>> _queued(MangaService service, Set<int> ids) async => {
     for (final task in await service.watchDownloads().first.timeout(const Duration(seconds: 3)))
       if (task.status != MangaDownloadStatus.cancelled && ids.contains(task.chapterId)) task.chapterId,
   };
 
-  // 回读只证明哪些章节已有任务，不能区分并发提交者。
   Future<Set<int>?> _verifyQueued(MangaService service, Set<int> pending) async {
     try {
       return await _queued(service, pending);
@@ -254,41 +443,33 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     }
   }
 
-  Future<String?> _enqueue(MangaService service, int revision, Set<int> ids) async {
-    final queuedBefore = await _queued(service, ids);
-    if (!_canShowNotice(service, revision) || _visible.isEmpty) return null;
-    // 等待快照时可能刚好回读了列表，只提交仍有资格的章节。
-    ids.removeWhere((id) => _selected[id] != true);
+  Future<String> _enqueue(MangaService service, Set<int> ids, Set<int> queuedBefore, Set<int> applied) async {
     final pending = ids.difference(queuedBefore);
+    applied.addAll(queuedBefore.intersection(ids));
     if (pending.isEmpty) return '没有新增下载任务';
-    final workspace = service.workspace;
     Set<int>? added;
     try {
-      if (workspace case MangaDownloadReceiptPort queue) {
-        await queue.enqueueDownloads(pending, onAdded: (ids) => added = ids);
-      } else {
-        await workspace.enqueueDownloads(pending);
-      }
+      await enqueueMangaDownloads(service.workspace, pending, onAdded: (ids) => added = ids);
     } catch (error, stack) {
-      // 有回执时整批已经落库或去重。无回执时只剔除已核实的任务，保留失败或未知的选择。
+      // 回执后整批已经落库或去重。无回执时只能核实任务是否存在，不冒领其他提交者的新增。
       final committed = added;
       if (committed == null) {
         final queued = await _verifyQueued(service, pending);
-        if (!mounted || widget.service != service || service.restoreRevision != revision) rethrow;
-        final remaining = queued == null ? pending : pending.difference(queued);
-        if (remaining.isNotEmpty) {
-          _selected.removeWhere((id, _) => ids.contains(id) && !remaining.contains(id));
-          if (queued != null) rethrow;
+        if (queued == null) {
           campusLog('[Manga] action=enqueueUpdates errorType=${error.runtimeType}\n$stack');
-          if (_canShowNotice(service, revision)) showCampusToast(context, '提交结果未知，请查看下载队列');
-          return null;
+          return '提交结果未知，请查看下载队列';
         }
+        applied.addAll(queued);
+        if (!queued.containsAll(pending)) rethrow;
+      } else {
+        applied.addAll(pending);
       }
       campusLog('[Manga] action=enqueueUpdates errorType=${error.runtimeType}\n$stack');
       return committed == null || committed.isEmpty
           ? '所选章节已有任务，请查看下载队列'
           : '新增 ${committed.length} 章，调度异常请查看下载队列';
     }
+    applied.addAll(pending);
     final committed = added;
     if (committed == null) return '已提交，新增数量请查看下载队列';
     if (committed.isEmpty) return '没有新增下载任务';
@@ -297,90 +478,152 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     return '已将 ${committed.length} 章加入下载队列';
   }
 
-  Future<void> _apply(_Action action) async {
-    if (_selected.isEmpty || !_canSelect || !_canShowNotice(widget.service, _restoreRevision)) return;
-    final download = action == _Action.download;
-    String? downloadNotice;
-    final ids = {for (final e in _selected.entries) if (!download || e.value) e.key};
-    if (ids.isEmpty) return;
-    setState(() => _applying = action);
-    final service = widget.service;
-    final revision = service.restoreRevision;
-    // 最后一批落库后还可能等待续读卡发布，收尾前保留选择态以消费返回。
-    final applied = <int>{};
-    var succeeded = false;
+  Future<String?> _deleteOffline(
+    MangaService service, int revision, Set<int> targets, Set<int> applied, bool Function() current,
+  ) async {
+    final workspace = service.workspace;
+    final books = <int, Set<int>>{};
+    for (final id in targets) {
+      final entry = _selected[id]!;
+      if (_deletable(entry)) (books[entry.mangaId] ??= {}).add(id);
+    }
+    var attempted = false;
+    service.beginOfflineDelete();
     try {
-      if (download) {
-        downloadNotice = await _enqueue(service, revision, ids);
-        if (downloadNotice == null) return;
-        if (!mounted || widget.service != service || service.restoreRevision != revision) return;
-        // 列表回读可能晚于入队，不能用旧离线标记清掉未提交项。新快照到达时再同步下载资格。
-        if (_selected.keys.any((id) => !ids.contains(id))) {
-          _changeSelection(() => _selected.removeWhere((id, _) => ids.contains(id)));
-          if (_canShowNotice(service, revision)) showCampusToast(context, downloadNotice);
-          return;
-        }
-      } else {
-        await service.workspace.setChapters(
-          ids,
-          read: action == _Action.read ? true : null,
-          bookmark: action == _Action.bookmark ? true : null,
-          onApplied: applied.addAll,
-        );
-      }
-      if (!mounted || widget.service != service || service.restoreRevision != revision) return;
-      succeeded = true;
-      if (widget.active) {
-        if (!_canShowNotice(service, revision)) return;
-        showCampusToast(context, switch (action) {
-          _Action.read => '已标记已读',
-          _Action.bookmark => '已添加书签',
-          _Action.download => downloadNotice!,
-        });
-      }
-    } catch (error, stack) {
-      if (!_canShowNotice(service, revision)) {
-        campusLog('[Manga] action=applyUpdates errorType=${error.runtimeType}\n$stack');
-        return;
-      }
-      if (mounted && widget.service == service && service.restoreRevision == revision) {
-        final message = switch (applied.length) {
-          0 => mangaRemoteError(error, '操作失败，请重试'),
-          final count when count == ids.length => '已更新 $count 章，后续处理失败',
-          final count => '已更新 $count 章，其余章节可重试',
-        };
-        showMangaError(context, error, stack, message: message);
-      }
-    } finally {
-      if (mounted) {
-        _changeSelection(() {
-          _applying = null;
-          if (widget.service != service || service.restoreRevision != revision) return;
-          if (succeeded) {
-            _selected.clear();
-          } else {
-            for (final id in applied) {
-              _selected.remove(id);
+      for (final MapEntry(key: book, value: ids) in books.entries) {
+        final before = await workspace.offlineChapterIds(book);
+        for (final id in ids.intersection(before)) {
+          if (!current()) return null;
+          attempted = true;
+          try {
+            await workspace.deleteOfflineChapter(id);
+            applied.add(id);
+          } catch (error, stack) {
+            campusLog('[Manga] action=deleteUpdateOffline errorType=${error.runtimeType}\n$stack');
+            if (!_current(service, revision)) return null;
+            try {
+              // 外部文件清理抛错前，离线索引可能已提交。只移除已核实项，不重放删除。
+              final remaining = await workspace.offlineChapterIds(book);
+              applied.addAll(ids.difference(remaining));
+            } catch (error, stack) {
+              campusLog('[Manga] action=verifyUpdateOffline errorType=${error.runtimeType}\n$stack');
+              return '删除结果暂时无法核对，请刷新后再操作';
             }
+            if (applied.isEmpty) return '删除离线副本失败，请重试';
+            return applied.length == targets.length
+                ? '离线记录已移除，文件清理可能未完成'
+                : '已移除 ${applied.length} 章离线记录，其余章节请核对后重试';
           }
-        });
+        }
       }
-      if (applied.isNotEmpty) service.refresh();
+      return applied.isEmpty ? '所选章节已无离线副本' : '已删除离线副本';
+    } finally {
+      await service.endOfflineDelete(shouldRefresh: () => attempted && service.restoreRevision == revision);
     }
   }
 
+  Future<void> _apply(_Action action) async {
+    if (_selected.isEmpty || !_canSelect) return;
+    final service = widget.service;
+    final revision = service.restoreRevision;
+    final lock = service.lockRevision;
+    final epoch = _listEpoch;
+    bool current() => _canShowNotice(service, revision, lock) && epoch == _listEpoch && _loaded.isNotEmpty;
+    if (!current()) return;
+    final workspace = service.workspace;
+    final count = _selected.length;
+    final unmark = action == _Action.bookmark && _allBookmarked;
+    final deleting = action == _Action.delete;
+    final download = action == _Action.download;
+    final targets = {
+      for (final row in _selected.values)
+        if (deleting ? _deletable(row) : !download || _downloadable(row)) row.chapterId,
+    };
+    if (targets.isEmpty) return;
+    if (deleting || action == _Action.unread || unmark) {
+      final ok = await showCampusConfirm(
+        context,
+        title: deleting ? '删除离线章节？' : unmark ? '取消书签？' : '标记未读？',
+        message: deleting
+            ? '删除所选 ${targets.length} 章的离线副本（包括外部目录中的下载），保留阅读记录。'
+            : unmark ? '将取消所选 $count 章的书签。' : '将重置所选 $count 章的阅读页码，保留历史和书签。',
+        action: deleting ? '删除' : unmark ? '取消书签' : '标记未读',
+        destructive: deleting || unmark,
+      );
+      if (!ok || !current() || !_canSelect || _selected.length != count || !targets.every(_selected.containsKey)) return;
+    }
+    final applied = <int>{};
+    _changeSelection(() => _applying = action);
+    try {
+      final queued = download ? await _queued(service, targets) : const <int>{};
+      if (!current() || !await _verifySelection(workspace, current) || !current()) return;
+      String? notice;
+      if (deleting) {
+        notice = await _deleteOffline(service, revision, targets, applied, current);
+      } else if (download) {
+        targets.removeWhere((id) => !_downloadable(_selected[id]!));
+        notice = targets.isEmpty ? '没有可下载的章节' : await _enqueue(service, targets, queued, applied);
+      } else {
+        if (action == _Action.bookmark && unmark != _allBookmarked) {
+          if (mounted) showCampusToast(context, '书签已变化，请重新核对');
+          service.refresh();
+          return;
+        }
+        final read = switch (action) {
+          _Action.read => true,
+          _Action.unread => false,
+          _ => null,
+        };
+        await workspace.setChapters(
+          targets, read: read, bookmark: action == _Action.bookmark ? !unmark : null, onApplied: applied.addAll,
+        );
+        applied.addAll(targets);
+        notice = switch (read) {
+          true => '已标记已读',
+          false => '已标记未读',
+          null => unmark ? '已取消书签' : '已添加书签',
+        };
+      }
+      if (notice != null && mounted && _canShowNotice(service, revision, lock)) showCampusToast(context, notice);
+    } catch (error, stack) {
+      if (mounted && _canShowNotice(service, revision, lock)) {
+        final message = switch (applied.length) {
+          _ when download || deleting || applied.isEmpty => mangaRemoteError(error, '操作失败，请重试'),
+          final count when count == targets.length => '已更新 $count 章，后续处理失败',
+          final count => '已更新 $count 章，其余章节可重试',
+        };
+        showMangaError(context, error, stack, message: message);
+      } else {
+        campusLog('[Manga] action=applyUpdates errorType=${error.runtimeType}\n$stack');
+      }
+    } finally {
+      if (_current(service, revision)) {
+        // 收尾结束前始终占有底栏和返回事件。只移除已提交项，保留跨窗或读后删除的未提交项。
+        _changeSelection(() {
+          _applying = null;
+          _selected.removeWhere((id, _) => applied.contains(id));
+        });
+      }
+      if (!download && !deleting && applied.isNotEmpty && service.restoreRevision == revision) service.refresh();
+    }
+  }
+
+  // [人工决策-2026-12-29] 五格顺序固定，禁用项保留位置，下载与删除离线分居两端。
   Widget _selectionBar() {
-    Widget button(_Action action, String label, IconData icon) => mangaAction(
-      label, icon, _canSelect ? () => _apply(action) : null, busy: _applying == action,
+    final unmark = _allBookmarked;
+    CampusBatchButton button(_Action action, String label, String compact, IconData icon, bool enabled) => CampusBatchButton(
+      icon: icon, label: label, action: label, compact: compact, busy: _applying == action,
+      destructive: action == _Action.delete, onTap: _canSelect && enabled ? () => _apply(action) : null,
     );
-    return Wrap(
-      alignment: WrapAlignment.center,
-      spacing: CampusGap.small,
-      runSpacing: CampusGap.tight,
-      children: [
-        button(_Action.read, '标已读', CampusIcons.success),
-        button(_Action.bookmark, '书签', CampusIcons.bookmark),
-        if (_selected.containsValue(true)) button(_Action.download, '下载', CampusIcons.download),
+    return CampusBatchBar(
+      count: _selected.length,
+      actions: [
+        button(_Action.download, '下载', '下载', CampusIcons.download, _selected.values.any(_downloadable)),
+        button(_Action.read, '标已读', '已读', CampusIcons.success, _selected.values.any((entry) => !entry.read)),
+        button(_Action.unread, '标未读', '未读', CampusIcons.eyeClosed,
+            _selected.values.any((entry) => entry.read || entry.lastPageRead > 0)),
+        button(_Action.bookmark, unmark ? '取消书签' : '书签', unmark ? '取消' : '书签', CampusIcons.bookmark, true),
+        button(_Action.delete, '删除离线', '删除', CampusIcons.delete, _selected.values.any(_deletable)),
       ],
     );
   }
@@ -388,23 +631,68 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
   void _calendar() => Navigator.push(
     context,
     CampusPageRoute<void>(
-      builder: (_) => MangaUpcomingPage(service: widget.service, runtime: widget.runtime),
+      builder: (_) => MangaUpcomingPage(
+        service: widget.service, runtime: widget.runtime, incognito: widget.incognito, onCheck: _run,
+      ),
     ),
   );
 
-  void _scope() {
+  Future<void> _menu(BuildContext anchor) async {
     final service = widget.service;
     final revision = service.restoreRevision;
-    if (!_canShowNotice(service, revision)) return;
-    showCampusSheet<void>(
-      context: context,
-      builder: (_) => _UpdateScope(
-        service: service,
-        canAct: (sheet) => mounted && widget.active && widget.service == service && mangaCanAct(sheet, service, revision),
-      ),
+    final lock = service.lockRevision;
+    if (!_canShowNotice(service, revision, lock)) return;
+    final action = await showCampusMenu<_Menu>(
+      anchor,
+      items: const [
+        CampusMenuItem(value: _Menu.calendar, label: '预计日历', icon: CampusIcons.today),
+        CampusMenuItem(value: _Menu.queue, label: '下载队列', icon: CampusIcons.download),
+        CampusMenuItem(value: _Menu.scope, label: '检查范围', icon: CampusIcons.settings),
+      ],
     );
+    if (!mounted || !_canShowNotice(service, revision, lock) || selecting) return;
+    switch (action) {
+      case _Menu.calendar:
+        _calendar();
+      case _Menu.queue:
+        await Navigator.push(context, CampusPageRoute<void>(
+          builder: (_) => MangaDownloadsPage(service: service, runtime: widget.runtime),
+        ));
+      case _Menu.scope:
+        await showCampusSheet<void>(
+          context: context,
+          builder: (_) => _UpdateScope(
+            service: service,
+            canAct: (sheet) => _current(service, revision) && widget.active &&
+                mangaCanAct(sheet, service, revision, lockRevision: lock),
+          ),
+        );
+      case null:
+        break;
+    }
   }
 
+  Future<void> _filters() async {
+    final service = widget.service;
+    final revision = service.restoreRevision;
+    final lock = service.lockRevision;
+    if (!_canShowNotice(service, revision, lock) || selecting) return;
+    final next = await showCampusSheet<MangaUpdateFilter>(
+      context: context,
+      builder: (_) => _UpdateFilterSheet(
+        initial: _filter,
+        service: service,
+        canAct: (sheet) => _current(service, revision) && widget.active &&
+            mangaCanAct(sheet, service, revision, lockRevision: lock),
+      ),
+    );
+    if (next == null || next == _filter || !_canShowNotice(service, revision, lock)) return;
+    setState(() {
+      _filter = next;
+      _expanded.clear();
+      _groupSizes.clear();
+    });
+  }
   Widget? _status() {
     final result = _result;
     final style = Theme.of(context).textTheme.bodyMedium;
@@ -457,8 +745,15 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
   }
 
   Widget _empty(BuildContext context) {
-    final checked = widget.lastCheckedAt;
-    if (_localOnly > 0) {
+    if (_sourceError) return CampusLoadError(message: '无法读取书架图源', onRetry: _run);
+    if (_localOnly == null) return const CampusLoading(label: '正在读取书架图源');
+    if (!_filter.isEmpty) {
+      return mangaActivityEmpty(
+        context, CampusIcons.filter, '没有匹配的更新',
+        action: mangaAction('调整筛选', CampusIcons.filter, _filters),
+      );
+    }
+    if (_localOnly! > 0) {
       return mangaActivityEmpty(
         context,
         CampusIcons.folder,
@@ -472,7 +767,7 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
             mangaAction(
               _scanning ? '正在重扫' : '重扫本地文件',
               CampusIcons.sync,
-              _scanning ? null : _scan,
+              _scanning ? null : _run,
               primary: true,
               busy: _scanning,
             ),
@@ -481,70 +776,89 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
         ),
       );
     }
-    final checkedText = checked == 0
-        ? '下拉或点检查更新，获取书架新章节'
-        : '上次检查 ${formatCampusRelative(DateTime.fromMillisecondsSinceEpoch(checked, isUtc: true).toIso8601String())}';
+    final checked = widget.lastCheckedAt;
     return mangaActivityEmpty(
       context,
       CampusIcons.reminder,
       '最近没有更新',
-      subtitle: checkedText,
+      subtitle: checked == 0
+          ? '下拉或点检查更新，获取书架新章节'
+          : '检查于 ${formatCampusClock(DateTime.fromMillisecondsSinceEpoch(checked, isUtc: true))}',
       action: Wrap(
         alignment: WrapAlignment.center,
         spacing: CampusGap.small,
         runSpacing: CampusGap.small,
         children: [
-          mangaAction('检查更新', CampusIcons.sync, _cancel == null && !_scanning ? _run : null, primary: true),
+          mangaAction('检查更新', CampusIcons.sync, _cancel == null ? _run : null, primary: true),
           mangaAction('预计日历', CampusIcons.today, _calendar),
         ],
       ),
     );
   }
 
+  List<Widget> _actions() {
+    if (selecting) {
+      return [
+        CampusGlassCircleButton(
+          label: _allSelected ? '取消全部选择' : '全选',
+          size: 44,
+          active: _allSelected,
+          busy: _choosing,
+          onPressed: _canSelect ? _selectLoaded : null,
+          icon: const CampusIcon(CampusIcons.success),
+        ),
+        CampusGlassCircleButton(
+          label: '反选',
+          size: 44,
+          onPressed: _canSelect ? () => _selectLoaded(invert: true) : null,
+          icon: const CampusIcon(CampusIcons.invertSelection),
+        ),
+      ];
+    }
+    final cancel = _cancel;
+    final waiting = _localOnly == null && !_sourceError;
+    return [
+      ValueListenableBuilder(
+        valueListenable: _progress,
+        builder: (_, progress, _) => CampusGlassCircleButton(
+          label: cancel != null ? '停止' : _sourceError ? '重试读取图源' :
+              waiting ? '正在读取书架图源' : _localOnly! > 0 ? '重扫本地文件' : '检查更新',
+          size: 44,
+          busy: cancel != null || _scanning || waiting,
+          progress: cancel != null && progress != null && progress.total > 0 ? progress.completed / progress.total : null,
+          onPressed: _scanning || waiting ? null : cancel == null ? _run : cancel.isCompleted ? null : () => setState(_stop),
+          icon: CampusIcon(cancel == null ? CampusIcons.sync : CampusIcons.stop, size: cancel == null ? null : 16),
+        ),
+      ),
+      CampusGlassCircleButton(
+        label: '筛选',
+        size: 44,
+        active: !_filter.isEmpty,
+        onPressed: _filters,
+        icon: const CampusIcon(CampusIcons.filter),
+      ),
+      CampusMenuButton(label: '更新操作', onOpen: _menu),
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
-    final cancel = _cancel;
-    return PopScope(
-      canPop: !selecting,
-      child: Scaffold(
-        appBar: mangaAppBar(
-          context,
-          selecting ? mangaSelectionTitle(context, _selected.length, '章') : '更新',
-          closing: selecting,
-          onBack: widget.onBack ?? (selecting ? closeSelection : () => Navigator.maybePop(context)),
-          incognito: widget.incognito,
-          actions: selecting ? mangaSelectionActions(
-            allSelected: _allSelected,
-            enabled: _canSelect,
-            onToggleAll: _selectVisible,
-            onInvert: () => _selectVisible(invert: true),
-          ) : [
-            ValueListenableBuilder(
-              valueListenable: _progress,
-              builder: (_, progress, _) => CampusGlassCircleButton(
-                label: cancel == null ? '检查更新' : '停止',
-                size: 44,
-                busy: cancel != null || _scanning,
-                progress: cancel != null && progress != null && progress.total > 0 ? progress.completed / progress.total : null,
-                onPressed: _scanning ? null : cancel == null ? _run : cancel.isCompleted ? null : () => setState(_stop),
-                icon: CampusIcon(cancel == null ? CampusIcons.sync : CampusIcons.stop, size: cancel == null ? null : 16),
-              ),
-            ),
-            CampusGlassCircleButton(
-              label: '预计日历',
-              size: 44,
-              onPressed: _calendar,
-              icon: const CampusIcon(CampusIcons.today),
-            ),
-            CampusGlassCircleButton(
-              label: '更新范围',
-              size: 44,
-              onPressed: cancel == null ? _scope : null,
-              icon: const CampusIcon(CampusIcons.filter),
-            ),
-          ],
-        ),
-        body: SafeArea(
+    final standalone = widget.host == null;
+    final workspace = widget.service.workspace;
+    final page = Scaffold(
+      appBar: mangaAppBar(
+        context,
+        selecting ? '已选 ${_selected.length} 章' : '更新',
+        compactTitle: selecting ? '${_selected.length} 章' : null,
+        closing: selecting,
+        onBack: widget.onBack ?? (selecting ? closeSelection : () => Navigator.maybePop(context)),
+        incognito: widget.incognito,
+        showIncognitoIcon: false,
+        actions: _actions(),
+      ),
+      body: MangaModeStrip(
+        host: widget.host,
+        child: SafeArea(
           bottom: false,
           child: Center(
             child: ConstrainedBox(
@@ -554,183 +868,205 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
                 controller: widget.controller,
                 active: widget.active,
                 searching: false,
+                incognito: widget.incognito,
                 hint: '',
-                header: selecting ? _selectionBar() : _status(),
+                header: selecting ? null : _sourceError && _loaded.isNotEmpty
+                    ? CampusLoadError(message: '无法读取书架图源', onRetry: _run)
+                    : _status(),
                 refreshControl: selecting ? null : CampusRefreshControl(onRefresh: _run),
-                load: (_, offset, limit) => widget.service.workspace.recentUpdates(offset: offset, limit: limit),
-                onItemsChanged: (rows) => setState(() {
-                  _loaded = rows;
-                  // 回读覆盖本窗内所有选中项（含折叠组），不丢弃其他分页的选择。
-                  for (final entry in rows) {
-                    if (_selected.containsKey(entry.chapterId)) _selectEntry(entry, toggle: false);
-                  }
-                  // 替换等待时旧组仍在屏上，保留展开位置，只清空顶栏可选范围。
-                  _visible = rows.isEmpty ? const [] : _compact(rows);
-                }),
-                sliverBuilder: (context, rows) {
-                  final feed = MangaChapterDownloads(
-                    service: widget.service,
-                    active: widget.active,
-                    child: mangaActivityDays(
-                      // 切换分页时列表暂时保留旧行，等新一组到齐再允许批量操作。
-                      _visible.isEmpty ? _compact(rows) : _visible,
-                      instant: (row) => row.entry.fetchedAt,
-                      id: (row) => row.entry.chapterId,
-                      builder: _row,
-                    ),
-                  );
-                  if (_cancel != null || _result != null || widget.lastCheckedAt == 0) return feed;
-                  return SliverMainAxisGroup(
-                    slivers: [
-                      SliverToBoxAdapter(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: CampusGap.large + CampusGap.medium),
-                          child: Text(
-                            '上次检查 ${formatCampusRelative(DateTime.fromMillisecondsSinceEpoch(widget.lastCheckedAt, isUtc: true).toIso8601String())}',
-                            style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant),
-                          ),
-                        ),
-                      ),
-                      feed,
-                    ],
-                  );
-                },
+                load: _legacyPage,
+                loadCursor: workspace is MangaActivityWorkspacePort ? _cursorPage : null,
+                filter: _filter,
+                idOf: (entry) => entry.chapterId,
+                appendPaused: _cancel != null || _scanning,
+                onItemsChanged: _itemsChanged,
+                sliverBuilder: (context, rows) => MangaChapterDownloads(
+                  service: widget.service,
+                  runtime: widget.runtime,
+                  active: widget.active,
+                  child: _feed(context, rows),
+                ),
                 emptyBuilder: (context, _) => _empty(context),
               ),
             ),
           ),
         ),
       ),
+      bottomNavigationBar: standalone && selecting
+          ? CampusToastAnchor(child: SafeArea(top: false, child: _selectionBar()))
+          : null,
     );
-  }
-
-  // 只合并连续的同书同日章节。展开后仍保留懒构建，长目录不会一次实例化所有下载按钮。
-  List<_UpdateRow> _compact(List<MangaUpdateEntry> entries) {
-    final result = <_UpdateRow>[];
-    final current = <int>{};
-    DateTime day(MangaUpdateEntry row) => campusInstant(
-      DateTime.fromMillisecondsSinceEpoch(row.fetchedAt, isUtc: true),
-    );
-    for (var i = 0; i < entries.length;) {
-      final entry = entries[i];
-      var end = i + 1;
-      final date = day(entry);
-      while (end < entries.length &&
-          entries[end].mangaId == entry.mangaId &&
-          DateUtils.isSameDay(date, day(entries[end]))) {
-        end++;
-      }
-      if (end > i + 1) current.add(entry.chapterId);
-      final expanded = _expanded.contains(entry.chapterId);
-      result.add((entry: entry, extra: end - i - 1, expanded: expanded));
-      if (expanded) {
-        for (var j = i + 1; j < end; j++) {
-          result.add((entry: entries[j], extra: 0, expanded: false));
-        }
-      }
-      i = end;
-    }
-    _expanded.retainAll(current);
-    return result;
-  }
-
-  void _toggleGroup(_UpdateRow row) {
-    if (_visible.isEmpty) return;
-    setState(() {
-      if (row.expanded) {
-        _expanded.remove(row.entry.chapterId);
-      } else {
-        _expanded.add(row.entry.chapterId);
-      }
-      _visible = _compact(_loaded);
-    });
-  }
-
-  Widget _row(BuildContext context, _UpdateRow row) {
-    final service = widget.service;
-    final entry = row.entry;
-    final selecting = _selected.isNotEmpty;
-    final selected = _selected.containsKey(entry.chapterId);
-    void toggle() => _toggle(entry);
-    // 依据实际字号给章节名与操作留位。组操作在窄屏移到下一行，文字仍可换行。
-    final controls = <Widget>[];
-    var actionsWidth = selecting || !entry.local ? kMinInteractiveDimension : 0.0;
-    if (row.extra > 0) {
-      final label = row.expanded ? '收起' : '另有 ${row.extra} 章';
-      final style = Theme.of(context).textTheme.bodyMedium;
-      const iconSize = 16.0;
-      const padding = CampusGap.small;
-      const gap = CampusGap.tight;
-      final natural = campusTextWidth(context, label, style: style).ceilToDouble() + padding * 2 + gap + iconSize;
-      final width = natural.clamp(kMinInteractiveDimension, 220.0 - actionsWidth);
-      controls.add(SizedBox(
-        width: width,
-        child: Semantics(
-          expanded: row.expanded,
-          child: OutlinedButton(
-            style: OutlinedButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: padding, vertical: CampusGap.tight),
-              visualDensity: VisualDensity.standard,
-              textStyle: style,
-            ),
-            onPressed: _visible.isEmpty ? null : () => _toggleGroup(row),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              spacing: gap,
-              children: [
-                Flexible(child: Text(label, textAlign: TextAlign.center)),
-                CampusIcon(row.expanded ? CampusIcons.collapse : CampusIcons.expand, size: iconSize),
-              ],
-            ),
-          ),
-        ),
-      ));
-      actionsWidth += width;
-    }
-    if (selecting) {
-      controls.add(SizedBox.square(
-        dimension: kMinInteractiveDimension,
-        child: ExcludeSemantics(child: Checkbox(value: selected, onChanged: _canSelect ? (_) => toggle() : null)),
-      ));
-    } else if (!entry.local) {
-      controls.add(MangaChapterDownloadButton(
-        chapterId: entry.chapterId,
-        offline: entry.offline,
-        enabled: widget.active && _visible.isNotEmpty,
-      ));
-    }
-    final activity = MangaActivityRow(
-      onLongPress: toggle,
-      onTap: selecting ? toggle : null,
-      canRead: () => mounted && widget.active && widget.service == service && _selected.isEmpty && _visible.isNotEmpty,
-      service: service,
-      local: entry.local,
-      runtime: widget.runtime,
-      mangaId: entry.mangaId,
-      chapterId: entry.chapterId,
-      title: entry.title,
-      coverPath: entry.coverPath,
-      read: entry.read,
-      subtitle: Text(entry.chapterName),
-      actionsWidth: actionsWidth,
-      trailing: controls.isEmpty ? null : Wrap(
-        alignment: WrapAlignment.end,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        runSpacing: CampusGap.tight,
-        children: controls,
-      ),
-    );
-    return Semantics(
-      checked: selecting ? selected : null,
-      child: ColoredBox(
-        color: selected ? CampusPalette.of(context).selectedFill : Colors.transparent,
-        child: activity,
-      ),
+    if (!standalone) return page;
+    return PopScope(
+      canPop: !selecting,
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped) closeSelection();
+      },
+      child: page,
     );
   }
 }
 
 typedef _ScopeData = ({MangaUpdatePreferences settings, List<MangaCategory> categories});
+typedef _FilterData = ({List<MangaCategory> categories, List<MangaSourceGroup> sources});
+
+/// 两个面板独立读取。重试期间撤下错误入口，切换工作区或重新上锁后不再发起请求。
+class _UpdateSheet<T> extends StatefulWidget {
+  const _UpdateSheet({
+    required this.title,
+    required this.error,
+    required this.canAct,
+    required this.read,
+    required this.builder,
+  });
+
+  final String title;
+  final String error;
+  final bool Function(BuildContext) canAct;
+  final Future<T> Function() read;
+  final Widget Function(T) builder;
+
+  @override
+  State<_UpdateSheet<T>> createState() => _UpdateSheetState<T>();
+}
+
+class _UpdateSheetState<T> extends State<_UpdateSheet<T>> {
+  late Future<T> _data = readMangaData(widget.read);
+
+  @override
+  Widget build(BuildContext context) => MangaSheet(
+    title: widget.title,
+    child: FutureBuilder<T>(
+      future: _data,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) return const CampusLoading(label: '读取中');
+        if (snapshot.hasError) {
+          return CampusLoadError(
+            message: widget.error,
+            onRetry: () {
+              if (!widget.canAct(context)) return;
+              setState(() {
+                // 重试若立即失败，重建 FutureBuilder 前也要有错误接收者。
+                _data = readMangaData(widget.read)..ignore();
+              });
+            },
+          );
+        }
+        return widget.builder(snapshot.requireData);
+      },
+    ),
+  );
+}
+
+/// 只限定本地更新流，不改手动检查范围或自动更新偏好。
+class _UpdateFilterSheet extends StatefulWidget {
+  const _UpdateFilterSheet({required this.service, required this.canAct, required this.initial});
+  final MangaService service;
+  final bool Function(BuildContext) canAct;
+  final MangaUpdateFilter initial;
+
+  @override
+  State<_UpdateFilterSheet> createState() => _UpdateFilterSheetState();
+}
+
+class _UpdateFilterSheetState extends State<_UpdateFilterSheet> {
+  late MangaUpdateFilter _draft = widget.initial;
+
+  void _change(MangaUpdateFilter value) {
+    if (widget.canAct(context)) setState(() => _draft = value);
+  }
+
+  Widget _options(_FilterData data) {
+    final heading = Theme.of(context).textTheme.titleMedium;
+    Widget chip(String label, IconData icon, bool selected, MangaUpdateFilter Function(bool) change) =>
+        CampusGlassChip(
+          label: label,
+          leading: CampusIcon(icon, size: 16),
+          selected: selected,
+          onSelected: (value) => _change(change(value)),
+        );
+    Widget choices(List<Widget> items) => Wrap(
+      spacing: CampusGap.small,
+      runSpacing: CampusGap.tight,
+      children: items,
+    );
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Flexible(
+          child: CampusScrollFade(
+            fogVeil: false,
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: CampusGap.small,
+                children: [
+                  choices([
+                    chip('未读', CampusIcons.eyeClosed, _draft.unread, (v) => _draft.copyWith(unread: v)),
+                    chip('已开始', CampusIcons.history, _draft.started, (v) => _draft.copyWith(started: v)),
+                    chip('已下载', CampusIcons.download, _draft.downloaded, (v) => _draft.copyWith(downloaded: v)),
+                    chip('有书签', CampusIcons.bookmark, _draft.bookmarked, (v) => _draft.copyWith(bookmarked: v)),
+                  ]),
+                  Text('分类', style: heading),
+                  choices([
+                    chip('全部分类', CampusIcons.tags, _draft.categoryId == null, (_) => _draft.copyWith(categoryId: null)),
+                    for (final category in data.categories)
+                      chip(
+                        category.isDefault ? '默认分类' : category.name,
+                        CampusIcons.tag,
+                        _draft.categoryId == category.id,
+                        (v) => _draft.copyWith(categoryId: v ? category.id : null),
+                      ),
+                  ]),
+                  Text('图源', style: heading),
+                  choices([
+                    chip('全部图源', CampusIcons.compass, _draft.sourceId == null, (_) => _draft.copyWith(sourceId: null)),
+                    for (final source in data.sources)
+                      chip(
+                        source.name,
+                        source.sourceId.isLocal ? CampusIcons.folder : CampusIcons.web,
+                        _draft.sourceId == source.sourceId.decimal,
+                        (v) => _draft.copyWith(sourceId: v ? source.sourceId.decimal : null),
+                      ),
+                  ]),
+                ],
+              ),
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.small, CampusGap.large, CampusGap.large),
+          child: Wrap(
+            alignment: WrapAlignment.end,
+            spacing: CampusGap.small,
+            runSpacing: CampusGap.tight,
+            children: [
+              mangaAction('重置', CampusIcons.restore, () => _change(const MangaUpdateFilter())),
+              mangaAction('应用', CampusIcons.check, () {
+                if (widget.canAct(context)) Navigator.pop(context, _draft);
+              }, primary: true),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => _UpdateSheet<_FilterData>(
+    title: '筛选',
+    error: '无法读取筛选条件',
+    canAct: widget.canAct,
+    read: () async {
+      final workspace = widget.service.workspace;
+      final (categories, sources) = await (workspace.categories(), workspace.librarySources()).wait;
+      return (categories: categories, sources: sources);
+    },
+    builder: _options,
+  );
+}
 
 class _UpdateScope extends StatefulWidget {
   const _UpdateScope({required this.service, required this.canAct});
@@ -742,20 +1078,17 @@ class _UpdateScope extends StatefulWidget {
 }
 
 class _UpdateScopeState extends State<_UpdateScope> {
-  late Future<_ScopeData> _data = _load();
   MangaUpdatePreferences? _current;
   bool _saving = false;
 
-  Future<_ScopeData> _load() => readMangaData(() async {
-    final workspace = widget.service.workspace;
-    return (settings: await workspace.updatePreferences(), categories: await workspace.categories());
-  });
-
-  Future<void> _save(MangaUpdatePreferences settings) async {
+  Future<void> _save(MangaUpdatePreferences Function(MangaUpdatePreferences) change) async {
     if (_saving || !widget.canAct(context)) return;
     setState(() => _saving = true);
     try {
-      await widget.service.workspace.saveUpdatePreferences(settings);
+      final workspace = widget.service.workspace;
+      final settings = change(await workspace.updatePreferences());
+      if (!mounted || !widget.canAct(context)) return;
+      await workspace.saveUpdatePreferences(settings);
       _current = settings;
     } catch (error, stack) {
       if (mounted && widget.canAct(context)) {
@@ -768,12 +1101,21 @@ class _UpdateScopeState extends State<_UpdateScope> {
     }
   }
 
-  Widget _switch(String label, bool value, MangaUpdatePreferences Function(bool) change) =>
-      CampusSwitchTile(contentPadding: EdgeInsets.zero, title: Text(label), value: value, onChanged: (v) => _save(change(v)));
+  Widget _switch(
+    String label,
+    bool value,
+    MangaUpdatePreferences Function(MangaUpdatePreferences, bool) change, {
+    String? subtitle,
+  }) => CampusSwitchTile(
+    contentPadding: EdgeInsets.zero,
+    title: Text(label),
+    subtitle: subtitle == null ? null : Text(subtitle),
+    value: value,
+    onChanged: (v) => _save((current) => change(current, v)),
+  );
 
   Widget _preferences(_ScopeData data) {
     final settings = _current ?? data.settings;
-    final excluded = settings.excludedCategoryIds;
     return IgnorePointer(
       ignoring: _saving,
       child: CampusScrollFade(
@@ -784,9 +1126,11 @@ class _UpdateScopeState extends State<_UpdateScope> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (_saving) const CampusLoading(label: '保存中', inline: true),
-              _switch('智能更新', settings.smartUpdate, (v) => settings.copyWith(smartUpdate: v)),
-              _switch('跳过已完结', settings.skipCompleted, (v) => settings.copyWith(skipCompleted: v)),
-              _switch('跳过未读', settings.skipUnread, (v) => settings.copyWith(skipUnread: v)),
+              _switch('智能更新', settings.smartUpdate, (p, v) => p.copyWith(smartUpdate: v), subtitle: '仅用于自动检查'),
+              _switch('跳过已完结', settings.skipCompleted, (p, v) => p.copyWith(skipCompleted: v)),
+              _switch('跳过未读', settings.skipUnread, (p, v) => p.copyWith(skipUnread: v)),
+              _switch('跳过未开始', settings.skipUnstarted, (p, v) => p.copyWith(skipUnstarted: v)),
+              _switch('同步刷新元数据', settings.refreshMetadata, (p, v) => p.copyWith(refreshMetadata: v)),
               if (data.categories.isNotEmpty) ...[
                 const SizedBox(height: CampusGap.large),
                 Text('排除分类', style: Theme.of(context).textTheme.titleMedium),
@@ -799,9 +1143,11 @@ class _UpdateScopeState extends State<_UpdateScope> {
                       CampusGlassChip(
                         label: category.isDefault ? '默认分类' : category.name,
                         leading: const CampusIcon(CampusIcons.tag, size: 16),
-                        selected: excluded.contains(category.id),
-                        onSelected: (value) => _save(settings.copyWith(
-                          excludedCategoryIds: value ? {...excluded, category.id} : ({...excluded}..remove(category.id)),
+                        selected: settings.excludedCategoryIds.contains(category.id),
+                        onSelected: (value) => _save((p) => p.copyWith(
+                          excludedCategoryIds: value
+                              ? {...p.excludedCategoryIds, category.id}
+                              : ({...p.excludedCategoryIds}..remove(category.id)),
                         )),
                       ),
                   ],
@@ -817,23 +1163,15 @@ class _UpdateScopeState extends State<_UpdateScope> {
   @override
   Widget build(BuildContext context) => PopScope(
     canPop: !_saving,
-    child: MangaSheet(
-      title: '更新范围',
-      child: FutureBuilder<_ScopeData>(
-        future: _data,
-        builder: (context, snapshot) {
-          if (snapshot.connectionState != ConnectionState.done) return const CampusLoading(label: '读取中');
-          if (snapshot.hasError) {
-            return CampusLoadError(
-              message: '无法读取更新设置',
-              onRetry: () => setState(() {
-                _data = _load();
-              }),
-            );
-          }
-          return _preferences(snapshot.data!);
-        },
-      ),
+    child: _UpdateSheet<_ScopeData>(
+      title: '检查范围',
+      error: '无法读取更新设置',
+      canAct: widget.canAct,
+      read: () async {
+        final workspace = widget.service.workspace;
+        return (settings: await workspace.updatePreferences(), categories: await workspace.categories());
+      },
+      builder: _preferences,
     ),
   );
 }

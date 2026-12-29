@@ -25,6 +25,7 @@ import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_backup_page.dart';
+import 'package:superxd/toolbox/manga/manga_chapter_download.dart' show mangaCanAct;
 import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
 import 'package:superxd/toolbox/manga/manga_history_view.dart';
@@ -184,6 +185,7 @@ class _SettingsHub extends State<MangaSettingsPage> {
           child: CampusSearchField(
             controller: _search,
             hint: '搜索设置',
+            enableIMEPersonalizedLearning: !widget.service.confirmedIncognito,
             onSubmitted: (_) {
               if (matches.length == 1) unawaited(_open(matches.single));
             },
@@ -222,7 +224,7 @@ class _SettingsHub extends State<MangaSettingsPage> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: mangaAppBar(context, '设置', onBack: () => Navigator.pop(context), incognito: false),
+    appBar: mangaAppBar(context, '设置', onBack: () => Navigator.pop(context), incognito: widget.service.confirmedIncognito),
     body: SafeArea(
       bottom: false,
       child: Center(

@@ -44,6 +44,7 @@ class MangaMoreView extends StatefulWidget {
     required this.incognito,
     required this.controller,
     required this.overview,
+    this.host,
   });
 
   final ToolboxRuntime runtime;
@@ -54,14 +55,39 @@ class MangaMoreView extends StatefulWidget {
   final bool incognito;
   final ScrollController controller;
   final MangaModuleOverview overview;
+  final MangaShellHost? host;
 
   @override
-  State<MangaMoreView> createState() => _MoreState();
+  State<MangaMoreView> createState() => MangaMoreViewState();
 }
 
 typedef _Queue = ({String size, String summary});
 
-class _MoreState extends State<MangaMoreView> {
+class MangaMoreViewState extends State<MangaMoreView> {
+  final _incognitoKey = GlobalKey();
+  final _downloadedKey = GlobalKey();
+
+  void revealMode({required bool incognito}) {
+    final controller = widget.controller;
+    if (!mounted || !widget.active || !controller.hasClients) return;
+    // 开关在概览之后，滚得很远时 ListView 可能已回收这一项。
+    final key = incognito ? _incognitoKey : _downloadedKey;
+    void reveal() {
+      if (!mounted || !widget.active) return;
+      final target = key.currentContext;
+      if (target != null) {
+        unawaited(Scrollable.ensureVisible(target, alignment: .3,
+            duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 200)));
+      }
+    }
+    if (key.currentContext == null) {
+      controller.jumpTo(0);
+      WidgetsBinding.instance.addPostFrameCallback((_) => reveal());
+    } else {
+      reveal();
+    }
+  }
+
   bool? _downloaded;
   bool _saving = false;
   bool _reading = false;
@@ -129,14 +155,16 @@ class _MoreState extends State<MangaMoreView> {
     final workspace = widget.service.workspace;
     setState(() => _reading = true);
     final (prefs, maintenance, stats) = await (
-      _read('preferences', workspace.preferences),
+      widget.host == null
+          ? _read('preferences', () async => (await workspace.preferences()).downloadedOnly)
+          : Future<bool?>.value(),
       _read('maintenance', workspace.maintenancePreferences),
       _read('stats', workspace.readingHeatmap),
     ).wait;
     if (!mounted || _clearing || generation != _generation) return;
     setState(() {
       _reading = false;
-      _downloaded = prefs?.downloadedOnly;
+      _downloaded = prefs;
       _maintenance = maintenance?.enabled;
       _backup = maintenance?.lastBackupAt?.millisecondsSinceEpoch;
       _streak = stats?.currentStreak;
@@ -189,18 +217,17 @@ class _MoreState extends State<MangaMoreView> {
   Future<void> _toggle(bool value, {required bool download}) async {
     if (_saving || _clearing) return;
     final service = widget.service;
-    final workspace = service.workspace;
+    final host = widget.host;
     setState(() => _saving = true);
     try {
-      if (download) {
-        final prefs = await workspace.preferences();
-        await workspace.savePreferences(prefs.copyWith(downloadedOnly: value));
+      if (host != null) {
+        await (download ? host.setDownloadedOnly(value) : host.setIncognito(value));
+      } else if (download) {
+        await service.setDownloadedOnly(value);
         _downloaded = value;
       } else {
-        final prefs = await workspace.readerPreferences();
-        await workspace.saveReaderPreferences(prefs.copyWith(incognito: value));
+        await service.setIncognito(value);
       }
-      service.refresh();
     } catch (error, stack) {
       if (mounted) showMangaError(context, error, stack, message: '设置未保存，请重试');
     } finally {
@@ -300,8 +327,9 @@ class _MoreState extends State<MangaMoreView> {
     mode: CampusGlassMode.off,
     capped: false,
     child: _group([
-      if (_downloaded case final enabled?)
+      if (widget.host?.downloadedOnly ?? _downloaded case final enabled?)
         CampusSwitchTile(
+          key: _downloadedKey,
           title: const BalancedText('仅限已下载'),
           leading: CampusIcon(CampusIcons.cloudOff, color: CampusPalette.of(context).primary),
           value: enabled,
@@ -311,10 +339,11 @@ class _MoreState extends State<MangaMoreView> {
         MangaSettingRow(
           label: '仅限已下载',
           icon: CampusIcons.cloudOff,
-          onTap: _reading ? null : _load,
+          onTap: _reading ? null : widget.host == null ? _load : widget.service.refresh,
           trailing: _reading ? const CampusLoader(size: 22) : const CampusIcon(CampusIcons.sync, semanticLabel: '重试'),
         ),
       CampusSwitchTile(
+        key: _incognitoKey,
         title: const BalancedText('无痕模式'),
         leading: CampusIcon(CampusIcons.hatGlasses, color: CampusPalette.of(context).primary),
         value: widget.incognito,
@@ -434,19 +463,22 @@ class _MoreState extends State<MangaMoreView> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: mangaAppBar(context, '更多', onBack: widget.onBack, incognito: widget.incognito),
-    body: CampusScrollFade(
-      bottom: MediaQuery.paddingOf(context).bottom,
-      child: SafeArea(
-        bottom: false,
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 720),
-            child: IgnorePointer(
-              ignoring: _clearing || _saving,
-              child: StreamBuilder<_Queue>(
-                stream: _queue,
-                builder: (_, snapshot) => _content(snapshot.data),
+    appBar: mangaAppBar(context, '更多', onBack: widget.onBack, incognito: widget.incognito, showIncognitoIcon: false),
+    body: MangaModeStrip(
+      host: widget.host,
+      child: CampusScrollFade(
+        bottom: MediaQuery.paddingOf(context).bottom,
+        child: SafeArea(
+          bottom: false,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: IgnorePointer(
+                ignoring: _clearing || _saving,
+                child: StreamBuilder<_Queue>(
+                  stream: _queue,
+                  builder: (_, snapshot) => _content(snapshot.data),
+                ),
               ),
             ),
           ),

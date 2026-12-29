@@ -23,11 +23,13 @@ import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/local/network_mode_memory.dart';
+import 'package:superxd/theme/campus_batch_bar.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_theme.dart';
@@ -168,6 +170,7 @@ class _Workspace extends Fake with MangaBatchWrites {
   String installedRepo = 'catalog';
   int refreshed = 0;
   bool completeUpdate = false;
+  Completer<MangaLibraryUpdateResult>? pendingUpdate;
   bool localOnly = false;
   Completer<List<MangaSourceGroup>>? pendingSources;
   int scans = 0;
@@ -611,11 +614,11 @@ class _Workspace extends Fake with MangaBatchWrites {
     expect(days, 14);
     final today = campusInstant();
     return [
-      for (final offset in [0, 1, 1, 4])
+      for (final (index, offset) in [0, 1, 1, 4].indexed)
         MangaUpcomingEntry(
-          mangaId: 7,
+          mangaId: 7 + index,
           title: '连载 $offset',
-          nextUpdate: today,
+          nextUpdate: today.add(Duration(days: offset)),
           day: today.add(Duration(days: offset)),
         ),
     ];
@@ -629,6 +632,7 @@ class _Workspace extends Fake with MangaBatchWrites {
     checks++;
     if (completeUpdate) return const MangaLibraryUpdateResult(updated: 2, failed: 1, skipped: 4);
     onProgress!(const MangaLibraryUpdateProgress(completed: 1, total: 2));
+    if (pendingUpdate case final result?) return result.future;
     await cancel!;
     updateCancelled = true;
     return const MangaLibraryUpdateResult(updated: 1, cancelled: true);
@@ -1048,6 +1052,17 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  Future<void> updateMenu(WidgetTester tester, String label) async {
+    await tap(tester, '更新操作', tooltip: true);
+    expect(find.text('下载队列').hitTestable(), findsOneWidget);
+    await tester.tap(find.text(label).hitTestable());
+    await tester.pumpAndSettle();
+  }
+
+  Finder batchButton(String label) => find.byWidgetPredicate((w) => w is CampusBatchButton && w.label == label);
+
+  CampusBatchButton batchAction(WidgetTester tester, String label) => tester.widget<CampusBatchButton>(batchButton(label));
+
   group('首错重试', () {
     late _RetryWorkspace reads;
     setUp(() {
@@ -1197,11 +1212,11 @@ void main() {
       await retry(tester, session, '已保存验证会话');
     });
 
-    testWidgets('更新范围重试时不能重复读取分类', (tester) async {
+    testWidgets('检查范围重试时不能重复读取分类', (tester) async {
       await open(tester);
       await tap(tester, '更新');
       final categories = reads.categoriesRead = _RetryRead();
-      await tap(tester, '更新范围', tooltip: true);
+      await updateMenu(tester, '检查范围');
       expect(find.text('无法读取更新设置'), findsOneWidget);
       await retry(tester, categories, '智能更新');
     });
@@ -1407,6 +1422,36 @@ void main() {
     expect(tester.widget<MangaTabs>(tabs).selected, 2);
     await tap(tester, '图源');
     expect(tester.widget<MangaTabs>(tabs).selected, 0);
+  });
+
+  testWidgets('扩展批量停用提交中，旧切栏与返回不能提前释放底栏', (tester) async {
+    final plugins = await extensions(tester);
+    final pending = plugins.togglePause = Completer<void>();
+    CampusAdaptiveNavigationBar shell() => tester.widget<CampusAdaptiveNavigationBar>(find.byType(CampusAdaptiveNavigationBar));
+    final switchTab = shell().onSelected;
+    await tester.longPress(find.text('星图'));
+    await tester.pumpAndSettle();
+    await tap(tester, 'North');
+    await tester.tap(batchButton('停用 (2)'));
+    await tester.pump();
+    await tester.pump();
+    expect(plugins.toggleCalls, hasLength(2));
+    switchTab(2);
+    await tester.binding.handlePopRoute();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(shell().selected, 3);
+    expect(shell().showReplacement, isTrue);
+    final batch = tester.widget<CampusBatchBar>(find.byType(CampusBatchBar));
+    expect(batch.count, 2);
+    expect(batch.actions.every((button) => button.onTap == null), isTrue);
+    expect(batchAction(tester, '停用 (2)').busy, isTrue);
+    expect(find.text('已选 2 项'), findsOneWidget);
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(plugins.toggleCalls, hasLength(2));
+    expect(find.text('已停用 2 个扩展'), findsOneWidget);
+    expect(shell().showReplacement, isFalse);
+    expect(find.byType(CampusBatchBar), findsNothing);
   });
 
   testWidgets('iOS 扩展多选时在分栏和正文右滑均只退出多选', (tester) async {
@@ -1832,7 +1877,7 @@ void main() {
     expect(find.text('没有匹配的已安装扩展'), findsOneWidget);
     expect(find.text('已选 0 项'), findsOneWidget);
     for (final label in ['启用 (0)', '停用 (0)']) {
-      expectDisabled(tester, find.text(label));
+      expect(batchAction(tester, label).onTap, isNull);
     }
     expect(plugins.toggleCalls, isEmpty);
   });
@@ -1848,7 +1893,7 @@ void main() {
     expect(find.text('已选 0 项'), findsOneWidget);
     expect(plugins.toggleCalls, isEmpty);
     expect(find.text('停用 (0)'), findsOneWidget);
-    expectDisabled(tester, find.text('停用 (0)'));
+    expect(batchAction(tester, '停用 (0)').onTap, isNull);
   });
 
   testWidgets('扩展批量选择支持长按、全选取消全选与反选，排除损坏与吊销项，窄屏大字不溢出且返回先退出多选', (tester) async {
@@ -2926,11 +2971,13 @@ void main() {
     expect(find.text('暂无远端更新'), findsOneWidget);
     expect(find.text('书架里当前仅有 1 本本地漫画'), findsOneWidget);
     expect(find.text('浏览图源'), findsOneWidget);
-    await tap(tester, '检查更新', tooltip: true);
+    expect(find.byTooltip('检查更新'), findsNothing);
+    await tap(tester, '重扫本地文件', tooltip: true);
+    expect(workspace.scans, 1);
     expect(workspace.checks, 0);
     expect(find.textContaining('更新 0 本'), findsNothing);
     await tap(tester, '重扫本地文件');
-    expect(workspace.scans, 1);
+    expect(workspace.scans, 2);
     expect(find.text('共 1 本，6 章'), findsOneWidget);
   });
 
@@ -2940,7 +2987,7 @@ void main() {
       for (final id in [1, 2, 3])
         MangaUpdateEntry(
           mangaId: id, title: '星图 $id', chapterId: id, chapterName: '第 $id 话',
-          fetchedAt: now, local: id == 1, offline: id == 2,
+          fetchedAt: now, local: id == 1, offline: id == 2, downloadable: id == 3,
         ),
     ]);
     await open(tester, narrow: true, pushRoute: pushRoute);
@@ -3025,16 +3072,20 @@ void main() {
       await tester.pumpAndSettle();
       await tap(tester, '全选', tooltip: true);
       final pending = workspace.finishingChapters = Completer<void>();
-      await tester.tap(find.text('标已读'));
+      await tester.tap(batchButton('标已读'));
       await tester.pump();
       expect(workspace.finishingChapters, isNull);
       expect(workspace.readChapters, [1, 2, 3]);
       expect(find.byTooltip('关闭'), findsOneWidget);
+      final shell = find.byType(CampusAdaptiveNavigationBar);
+      tester.widget<CampusAdaptiveNavigationBar>(shell).onSelected(2);
       await triggerBack(tester);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
       expect(find.byType(MangaUpdatesPage), findsOneWidget);
       expect(find.text('已选 3 章'), findsOneWidget);
+      expect(tester.widget<CampusAdaptiveNavigationBar>(shell).showReplacement, isTrue);
+      expect(batchAction(tester, '标已读').busy, isTrue);
       pending.complete();
       await tester.pumpAndSettle();
       expect(find.byTooltip('检查更新'), findsOneWidget);
@@ -3061,7 +3112,7 @@ void main() {
     await tester.longPress(find.text('第 1 话'));
     await tester.pumpAndSettle();
     final pending = workspace.finishingChapters = Completer<void>();
-    await tester.tap(find.text('标已读'));
+    await tester.tap(batchButton('标已读'));
     await tester.pump();
     expect(workspace.finishingChapters, isNull);
     pending.completeError(StateError('合成续读卡发布失败'));
@@ -3079,11 +3130,11 @@ void main() {
       expect(find.text('已选 1 章'), findsOneWidget);
       expect(find.byTooltip('全选'), findsOneWidget);
     }
-    for (final action in ['取消全选', '反选']) {
+    for (final action in ['取消全部选择', '反选']) {
       await selectFirst();
       await tap(tester, '全选', tooltip: true);
       expect(find.text('已选 3 章'), findsOneWidget);
-      expect(find.byTooltip('取消全选'), findsOneWidget);
+      expect(find.byTooltip('取消全部选择'), findsOneWidget);
       await tap(tester, action, tooltip: true);
       expect(find.byTooltip('检查更新'), findsOneWidget);
       expect(find.byTooltip('反选'), findsNothing);
@@ -3104,10 +3155,14 @@ void main() {
       await tester.longPress(find.text('第 1 话'));
       await tester.pumpAndSettle();
       expect(find.text('已选 1 章'), findsOneWidget);
-      expect(find.text('下载'), findsNothing);
+      // [人工决策-2026-12-29] 五格固定，只有可下载项才激活下载格。
+      expect(tester.widget<CampusBatchBar>(find.byType(CampusBatchBar)).actions.map((button) => button.label),
+          ['下载', '标已读', '标未读', '书签', '删除离线']);
+      expect(batchAction(tester, '下载').onTap, isNull);
       await tap(tester, '第 2 话');
-      expect(find.text('下载'), findsNothing);
+      expect(batchAction(tester, '下载').onTap, isNull);
       await tap(tester, '第 3 话');
+      expect(batchAction(tester, '下载').onTap, isNotNull);
       expect(find.text('已选 3 章'), findsOneWidget);
     }
     await select();
@@ -3116,11 +3171,13 @@ void main() {
     expect(find.byTooltip('检查更新'), findsOneWidget);
     await select();
     workspace.failChapter = 2;
-    await tap(tester, '标已读');
+    await tester.tap(batchButton('标已读'));
+    await tester.pumpAndSettle();
     expect(workspace.readChapters, [1]);
     expect(find.text('已选 2 章'), findsOneWidget);
     workspace.failChapter = null;
-    await tap(tester, '标已读');
+    await tester.tap(batchButton('标已读'));
+    await tester.pumpAndSettle();
     expect(workspace.readChapters, [1, 2, 3]);
     await select();
     await tap(tester, '书签');
@@ -3134,7 +3191,7 @@ void main() {
     await open(tester);
     await tap(tester, '更新');
     expect(find.byType(MangaUpdatesPage), findsOneWidget);
-    await tap(tester, '预计日历', tooltip: true);
+    await updateMenu(tester, '预计日历');
     expect(find.byType(MangaUpcomingPage), findsOneWidget);
     expect(find.text('今天'), findsOneWidget);
     expect(find.text('明天'), findsOneWidget);
@@ -3142,11 +3199,17 @@ void main() {
     await tap(tester, '明天');
     expect(find.text('连载 1'), findsNWidgets(2));
     await tap(tester, '返回', tooltip: true);
-    await tap(tester, '更新范围', tooltip: true);
+    await updateMenu(tester, '检查范围');
+    expect(find.text('智能更新'), findsOneWidget);
+    expect(find.text('仅用于自动检查'), findsOneWidget);
     await tap(tester, '科幻');
     await tap(tester, '跳过未读');
+    await tap(tester, '跳过未开始');
+    await tap(tester, '同步刷新元数据');
     expect(workspace.settings.excludedCategoryIds, {2});
     expect(workspace.settings.skipUnread, isTrue);
+    expect(workspace.settings.skipUnstarted, isTrue);
+    expect(workspace.settings.refreshMetadata, isTrue);
     await tap(tester, '关闭', tooltip: true);
     await tap(tester, '检查更新', tooltip: true);
     expect(find.text('已处理 1 / 2 本'), findsOneWidget);
@@ -3163,7 +3226,24 @@ void main() {
     expect(find.text('更新 2 本，跳过 4 本，失败 1 本'), findsOneWidget);
   });
 
-  testWidgets('更新按日合并同书相邻章节，全选仅作用于展开可见的章节并保留收起前的选择', (tester) async {
+  testWidgets('检查期间推入预计日历，检查完成后返回仍保留结果摘要', (tester) async {
+    final pending = workspace.pendingUpdate = Completer<MangaLibraryUpdateResult>();
+    await open(tester);
+    await tap(tester, '更新');
+    await tap(tester, '检查更新', tooltip: true);
+    expect(find.text('已处理 1 / 2 本'), findsOneWidget);
+    await updateMenu(tester, '预计日历');
+    expect(find.byType(MangaUpcomingPage), findsOneWidget);
+    pending.complete(const MangaLibraryUpdateResult(updated: 2, failed: 1, skipped: 4));
+    await tester.pumpAndSettle();
+    expect(find.byType(MangaUpcomingPage), findsOneWidget);
+    await tap(tester, '返回', tooltip: true);
+    expect(find.text('更新 2 本，跳过 4 本，失败 1 本'), findsOneWidget);
+    expect(find.byTooltip('检查更新'), findsOneWidget);
+    expect(workspace.checks, 1);
+  });
+
+  testWidgets('同书跨日分组，长按选中当日全组，收起时保留半选，取消全部选择清空折叠项', (tester) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     workspace.updates.addAll([
       for (final id in [3, 2, 1])
@@ -3176,21 +3256,34 @@ void main() {
     await tap(tester, '更新');
     expect(find.text('第 1 话'), findsOneWidget);
     expect(find.text('第 2 话'), findsNothing);
-    await tester.longPress(find.text('第 3 话'));
+    expect(find.text('第 3 话'), findsNothing);
+    // [人工决策-2026-12-29] 折叠组长按选整组，取消全部选择包含折叠项。
+    await tester.longPress(find.text('星图').first);
     await tester.pumpAndSettle();
-    await tap(tester, '全选', tooltip: true);
     expect(find.text('已选 2 章'), findsOneWidget);
-    expect(find.byTooltip('取消全选'), findsOneWidget);
-    await tap(tester, '另有 1 章');
+    expect(find.text('已选2/2章'), findsOneWidget);
+    await tap(tester, '展开', tooltip: true);
     expect(find.text('第 2 话'), findsOneWidget);
-    await tap(tester, '全选', tooltip: true);
-    expect(find.text('已选 3 章'), findsOneWidget);
-    await tap(tester, '收起');
+    await tap(tester, '第 3 话');
+    await tap(tester, '收起', tooltip: true);
     expect(find.text('第 2 话'), findsNothing);
-    await tap(tester, '取消全选', tooltip: true);
-    expect(find.text('已选 1 章'), findsOneWidget);
+    expect(find.text('已选1/2章'), findsOneWidget);
     await tap(tester, '书签');
     expect(workspace.bookmarks, [2]);
+
+    await tester.longPress(find.text('第 1 话'));
+    await tester.pumpAndSettle();
+    await tap(tester, '全选', tooltip: true);
+    expect(find.text('已选 3 章'), findsOneWidget);
+    expect(find.text('已选2/2章'), findsOneWidget);
+    await tap(tester, '取消全部选择', tooltip: true);
+    expect(find.byType(CampusBatchBar), findsNothing);
+    expect(find.byTooltip('检查更新'), findsOneWidget);
+    await tester.longPress(find.text('第 1 话'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 章'), findsOneWidget);
+    await tap(tester, '书签');
+    expect(workspace.bookmarks, [2, 1]);
   });
 
   testWidgets('浏览换绑同修订号的服务后只监听新工作区，销毁释放监听', (tester) async {

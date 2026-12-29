@@ -13,7 +13,6 @@ import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
-import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_refresh.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -46,6 +45,8 @@ class MangaLibraryView extends StatefulWidget {
     required this.incognito,
     required this.overview,
     required this.batch,
+    this.host,
+    this.onDownloadedOnlyChanged,
   });
 
   final MangaService service;
@@ -61,6 +62,8 @@ class MangaLibraryView extends StatefulWidget {
   final bool incognito;
   final MangaModuleOverview overview;
   final MangaLibraryBatch batch;
+  final MangaShellHost? host;
+  final ValueChanged<bool?>? onDownloadedOnlyChanged;
 
   @override
   State<MangaLibraryView> createState() => _MangaLibraryViewState();
@@ -106,6 +109,10 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
       _preferences = null;
       _refresh();
     }
+    final downloaded = widget.host?.downloadedOnly;
+    if (downloaded != null && _preferences?.downloadedOnly != downloaded) {
+      _preferences = _preferences?.copyWith(downloadedOnly: downloaded);
+    }
     if (!widget.active) _stop();
   }
 
@@ -142,10 +149,21 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
   Future<void> _readSettings() async {
     final revision = ++_revision;
     final workspace = widget.service.workspace;
+    // 模式条不依赖分类或显示设置。复用同一笔查询，分类回读失败也能准确展示离线限制。
+    Future<MangaLibraryPreferences> readPreferences() async {
+      try {
+        final value = await workspace.preferences();
+        if (mounted && revision == _revision) widget.onDownloadedOnlyChanged?.call(value.downloadedOnly);
+        return value;
+      } catch (_) {
+        if (mounted && revision == _revision) widget.onDownloadedOnlyChanged?.call(null);
+        rethrow;
+      }
+    }
     final before = (_preferences, _moduleSettings);
     try {
       final (preferences, categories, settings) = await (
-        workspace.preferences(), workspace.categories(), workspace.moduleSettings(),
+        readPreferences(), workspace.categories(), workspace.moduleSettings(),
       ).wait;
       if (!mounted || revision != _revision) return;
       setState(() {
@@ -168,7 +186,11 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     final service = widget.service;
     final restore = service.restoreRevision;
     try {
-      if (updated != _preferences) await service.workspace.savePreferences(updated);
+      if (updated != _preferences) {
+        updated = await service.editLibraryPreferences(
+          (latest) => updated.copyWith(downloadedOnly: latest.downloadedOnly),
+        );
+      }
       if (!mounted || widget.service != service || service.restoreRevision != restore) return false;
       setState(() {
         if (_favorite != favorite) _category = null;
@@ -362,7 +384,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     final service = widget.service;
     final revision = service.restoreRevision;
     final network = widget.runtime.network;
-    // 书架下拉可能涉及多个图源。仅本机和仅限已下载时，与菜单重扫一样只读本地目录。
+    // 书架下拉可能涉及多个图源。自动联网受限或仅限已下载时，与菜单重扫一样只读本地目录。
     bool localOnly() => _preferences!.downloadedOnly || network?.allows(NetworkService.mangaAuto) == false;
     void checkPolicy() {
       if (localOnly()) _stop();
@@ -537,38 +559,19 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
     final selected = tabs.indexWhere((c) => c.id == _category) + 1;
     final categoryId = selected == 0 ? null : _category;
     final batch = widget.batch;
-    final palette = CampusPalette.of(context);
     return MangaPagedList<MangaLibraryEntry>(
       service: widget.service,
       controller: widget.controller,
       active: widget.active,
       searching: widget.searching,
+      incognito: widget.incognito,
       searchEnabled: !batch.active,
       refreshControl: batch.active ? null : CampusRefreshControl(onRefresh: () => _refreshShelf(pull: true)),
       hint: '搜索书名、章节或表达式，如 unread:>0',
-      header: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (preferences.downloadedOnly)
-            Container(
-              color: palette.selectedFill,
-              padding: const EdgeInsets.symmetric(vertical: CampusGap.tight),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                spacing: CampusGap.tight,
-                children: [
-                  CampusIcon(CampusIcons.download, size: 16, color: palette.accentText),
-                  Text('仅限已下载', style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: palette.onSurface)),
-                ],
-              ),
-            ),
-          if (tabs.isNotEmpty)
-            MangaTabs(
-              labels: ['全部', for (final tab in tabs) tab.name],
-              selected: selected,
-              onSelected: (index) => setState(() => _category = index == 0 ? null : tabs[index - 1].id),
-            ),
-        ],
+      header: tabs.isEmpty ? null : MangaTabs(
+        labels: ['全部', for (final tab in tabs) tab.name],
+        selected: selected,
+        onSelected: (index) => setState(() => _category = index == 0 ? null : tabs[index - 1].id),
       ),
       // 只有列表需要查章节进度，切换时保留现有条目和滚动位置。
       projection: preferences.view == MangaViewMode.list,
@@ -638,6 +641,7 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
         count: batch.active || _preferences == null || !_moduleSettings.showLibraryCount ? 0 : widget.overview.totalCount,
         onBack: widget.onBack,
         closing: batch.active,
+        showIncognitoIcon: false,
         incognito: widget.incognito,
         actions: batch.active ? mangaSelectionActions(
           allSelected: batch.allSelected(_visibleItems),
@@ -675,19 +679,22 @@ class _MangaLibraryViewState extends State<MangaLibraryView> {
             CampusMenuButton(label: '书架操作', busy: _busy, onOpen: ready ? _menu : null),
         ],
       ),
-      body: SafeArea(
-        bottom: false,
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 900),
-            child: _failed || _preferences == null
-                ? mangaScrollPlaceholder(
-                    controller: widget.controller,
-                    child: _failed
-                        ? CampusLoadError(message: '书架加载失败', onRetry: _refresh)
-                        : const CampusLoading(label: '正在打开书架'),
-                  )
-                : _shelf(_preferences!),
+      body: MangaModeStrip(
+        host: widget.host,
+        child: SafeArea(
+          bottom: false,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 900),
+              child: _failed || _preferences == null
+                  ? mangaScrollPlaceholder(
+                      controller: widget.controller,
+                      child: _failed
+                          ? CampusLoadError(message: '书架加载失败', onRetry: _refresh)
+                          : const CampusLoading(label: '正在打开书架'),
+                    )
+                  : _shelf(_preferences!),
+            ),
           ),
         ),
       ),
@@ -760,13 +767,6 @@ class MangaLibraryBatch extends ChangeNotifier {
     notifyListeners();
   }
 
-  // 弹层有自己的路由。底栏被替换或复用时，旧操作不得继续向原服务提交。
-  bool _owns(BuildContext context, MangaService service) {
-    if (!context.mounted || !active) return false;
-    final bar = context.widget;
-    return bar is MangaBatchBar && bar.batch == this && bar.service == service;
-  }
-
   // 无需覆盖分类的书由调用方一次入架，只有补分类的子集单独提交。
   Future<bool> _addUngrouped(
     BuildContext context,
@@ -802,12 +802,12 @@ class MangaLibraryBatch extends ChangeNotifier {
     return true;
   }
 
-  Future<void> _run(BuildContext context, MangaService service, _Batch action) async {
+  Future<void> _run(BuildContext context, MangaService service, _Batch action, bool Function() owner) async {
     if (!active || _selected.isEmpty || _busy) return;
     final restore = service.restoreRevision;
     var lock = service.lockRevision;
     final count = _selected.length;
-    bool ownsBatch() => _owns(context, service);
+    bool ownsBatch() => context.mounted && active && owner();
     bool ownsLock() => ownsBatch() && service.lockRevision == lock;
     bool current() => ownsBatch() && mangaCanAct(context, service, restore, lockRevision: lock);
     if (!current()) return;
@@ -871,14 +871,30 @@ class MangaLibraryBatch extends ChangeNotifier {
   }
 }
 
-class MangaBatchBar extends StatelessWidget {
+class MangaBatchBar extends StatefulWidget {
   const MangaBatchBar({super.key, required this.batch, required this.service});
 
   final MangaLibraryBatch batch;
   final MangaService service;
 
   @override
+  State<MangaBatchBar> createState() => _MangaBatchBarState();
+}
+
+class _MangaBatchBarState extends State<MangaBatchBar> {
+  // 同一底栏可原位换服务或批次，旧弹层只能向发起它的那一代提交。
+  Object _owner = Object();
+
+  @override
+  void didUpdateWidget(MangaBatchBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.batch != widget.batch || oldWidget.service != widget.service) _owner = Object();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final batch = widget.batch;
+    final owner = _owner;
     final enabled = !batch._busy && batch._selected.isNotEmpty;
     return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -895,7 +911,7 @@ class MangaBatchBar extends StatelessWidget {
               compact: action == _Batch.download ? '下载' : action.label,
               icon: action.icon,
               busy: batch._action == action,
-              onTap: enabled ? () => batch._run(context, service, action) : null,
+              onTap: enabled ? () => batch._run(context, widget.service, action, () => mounted && owner == _owner) : null,
             ),
           ),
       ],

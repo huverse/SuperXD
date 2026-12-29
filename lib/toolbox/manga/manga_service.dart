@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
+import 'package:synchronized/synchronized.dart';
 import 'package:uuid/uuid.dart';
 
 import 'package:superxd/domain/campus_log.dart';
@@ -12,6 +13,7 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_storage_location.dart';
@@ -77,6 +79,9 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   // 每次进入漫画时从安全库重新核对。设置页写成功后更新，切到后台时可以同步遮住内容。
   bool mangaPinEnabled = false;
   MangaSecureScreenMode secureScreenMode = MangaSecureScreenMode.incognito;
+  bool confirmedIncognito = false;
+  bool _applyingPrivacy = false;
+  bool get applyingPrivacy => _applyingPrivacy;
   final _access = <Object, bool>{};
   bool get mangaUnlocked => _shutdown == null && _access.isNotEmpty && !_access.containsValue(false);
   // 原生确认可能比锁屏遮罩更晚返回。重新解锁也不沿用锁定前的批量授权。
@@ -93,6 +98,89 @@ class MangaService extends ChangeNotifier implements ToolboxService {
       _access[owner] = unlocked;
     }
     if (!_access.containsValue(false)) _onUnlock?.call(_access.isNotEmpty);
+  }
+
+  // 模式与书架、阅读器各自共用一份偏好。串行读改写，旧面板不能复写另一入口刚切换的模式。
+  final _preferenceLock = Lock();
+  final _privacyGuards = <Future<bool> Function()>{};
+
+  VoidCallback registerPrivacyGuard(Future<bool> Function() confirmed) {
+    _privacyGuards.add(confirmed);
+    return () => _privacyGuards.remove(confirmed);
+  }
+
+  Future<void> _confirmPrivacy() async {
+    _applyingPrivacy = true;
+    try {
+      refresh();
+      // refresh 同步发起各守卫的本轮核对，可能有书单、仓库链接等多个窗口租约。
+      final applied = await Future.wait([for (final guard in _privacyGuards) guard()]);
+      if (applied.contains(false)) throw StateError('窗口保护未确认');
+    } finally {
+      _applyingPrivacy = false;
+    }
+  }
+
+  Future<T> _edit<T>(Future<T> Function(void Function() check) write, {bool needsUnlock = true}) {
+    final restore = restoreRevision;
+    final lock = lockRevision;
+    void check() {
+      if (_shutdown != null || restoreRevision != restore ||
+          needsUnlock && (lockRevision != lock || mangaPinEnabled && !mangaUnlocked)) {
+        throw StateError('漫画工作区已切换或锁定');
+      }
+    }
+    return _preferenceLock.synchronized(() {
+      check();
+      return write(check);
+    });
+  }
+
+  int _modeRevision = 0;
+  int get modeRevision => _modeRevision;
+
+  Future<void> setIncognito(bool value) => _edit((check) async {
+    final latest = await workspace.readerPreferences();
+    check();
+    await workspace.saveReaderPreferences(latest.copyWith(incognito: value));
+    _modeRevision++;
+    await _confirmPrivacy();
+    check();
+  });
+
+  Future<void> setSecureScreenMode(MangaSecureScreenMode mode) => _edit((check) async {
+    final latest = await workspace.moduleSettings();
+    check();
+    await workspace.saveModuleSettings(latest.copyWith(secureScreenMode: mode));
+    await _confirmPrivacy();
+    check();
+  });
+
+  // 阅读器退场后的写队列可能晚于「更多」的切换。仅明确改过无痕且代次仍一致时才修改它。
+  Future<void> saveReaderSettings(MangaReaderPreferences settings, {int? modeRevision}) => _edit((check) async {
+    final latest = await workspace.readerPreferences();
+    check();
+    final changeMode = modeRevision == _modeRevision && latest.incognito != settings.incognito;
+    await workspace.saveReaderPreferences(changeMode ? settings : settings.copyWith(incognito: latest.incognito));
+    if (changeMode) {
+      _modeRevision++;
+      await _confirmPrivacy();
+    }
+  }, needsUnlock: modeRevision != null);
+
+  Future<MangaLibraryPreferences> editLibraryPreferences(
+    MangaLibraryPreferences Function(MangaLibraryPreferences latest) edit,
+  ) => _edit((check) async {
+    final latest = await workspace.preferences();
+    check();
+    final next = edit(latest);
+    await workspace.savePreferences(next);
+    if (next.downloadedOnly != latest.downloadedOnly) refresh();
+    return next;
+  });
+
+  Future<void> setDownloadedOnly(bool value) async {
+    await editLibraryPreferences((latest) => latest.copyWith(downloadedOnly: value));
   }
 
   Future<void>? _shutdown;
@@ -312,7 +400,10 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   }
 
   void refresh({bool restored = false}) {
-    if (restored) _restoreRevision++;
+    if (restored) {
+      _restoreRevision++;
+      _modeRevision++;
+    }
     if (_shutdown == null) notifyListeners();
   }
 

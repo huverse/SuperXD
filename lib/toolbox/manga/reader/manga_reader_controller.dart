@@ -86,6 +86,7 @@ class MangaReaderController extends ChangeNotifier {
   Future<void>? _reloading;
   Future<void>? _resetting;
   bool _preferencesChanged = false;
+  int? _modeRevision;
   bool _bookChanged = false;
   final _readingTime = Stopwatch();
   MangaChapterAnchor? _anchor;
@@ -657,6 +658,7 @@ class MangaReaderController extends ChangeNotifier {
   Future<void> updatePreferences(MangaReaderPreferences value) async {
     if (_closed) return;
     if (value.incognito != incognito) {
+      _modeRevision = _service.modeRevision;
       // 在切入隐身前截取正常会话末次可见锚点，后续隐身期间不再产生进度。
       if (!incognito) unawaited(flushProgress());
       _textures?.setIncognito(value.incognito);
@@ -752,7 +754,10 @@ class MangaReaderController extends ChangeNotifier {
     if (_preferencesChanged) {
       _preferencesChanged = false;
       final value = preferences;
-      unawaited(_save('preferences', '阅读偏好保存失败', () => _workspace.saveReaderPreferences(value)));
+      final modeRevision = _modeRevision;
+      _modeRevision = null;
+      unawaited(_save('preferences', '阅读偏好保存失败', () =>
+          _service.saveReaderSettings(value, modeRevision: modeRevision)));
     }
     if (_bookChanged && id != null) {
       _bookChanged = false;

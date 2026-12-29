@@ -1300,7 +1300,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
             context, _selected.length, '章', extraAction: _offlineUncertain || _selected.length == 1,
           ),
           closing: true,
-          incognito: false,
+          incognito: widget.service.confirmedIncognito,
           onBack: _closeSelection,
           actions: [
             if (_offlineUncertain)
@@ -1329,6 +1329,12 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
           ),
           leading: IconButton(tooltip: '返回', icon: const CampusIcon(CampusIcons.back), onPressed: () => Navigator.pop(context)),
           actions: [
+            if (widget.service.confirmedIncognito)
+              Padding(
+                padding: const EdgeInsetsDirectional.only(end: CampusGap.small),
+                child: CampusIcon(CampusIcons.hatGlasses, size: 18, color: CampusPalette.of(context).attentionText,
+                    semanticLabel: '无痕模式已开启'),
+              ),
             if (book != null && _offlineUncertain)
               _offlineRetryButton()
             else if (book != null && _connected)
@@ -1347,6 +1353,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
           ],
         ),
         body: MangaChapterDownloads(
+          runtime: widget.runtime,
           service: widget.service,
           mangaId: _downloadBookId,
           onOfflineChanged: _onOfflineChanged,

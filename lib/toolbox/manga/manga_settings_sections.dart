@@ -85,11 +85,11 @@ class _ReaderGlobalState extends _SettingsState<MangaReaderGlobalSettingsPage, M
     setState(() => _current = value);
     if (_writing) return;
     _writing = true;
-    final store = workspace;
+    final service = widget.service;
     try {
       while (true) {
         final next = _current!;
-        await store.saveReaderPreferences(next);
+        await service.saveReaderSettings(next);
         if (identical(next, _current)) break;
       }
     } catch (error, stack) {
@@ -333,19 +333,22 @@ class _SecurityState extends _SettingsState<MangaSecuritySettingsPage, _Security
 
   Future<void> _pin({required bool enabled, bool disable = false}) async {
     final service = widget.service;
+    final restore = service.restoreRevision;
+    final lock = service.lockRevision;
+    bool current() => mounted && widget.service == service && mangaCanAct(context, service, restore, lockRevision: lock);
     if (enabled) {
       final value = await _ask('验证当前密码', verify: true);
-      if (!mounted || value == null) return;
+      if (!mounted || !current() || value == null) return;
     }
     if (disable) {
       final agreed = await showCampusConfirm(context, title: '关闭漫画密码锁？', message: '下次打开漫画时无需验证密码。', action: '关闭', destructive: true);
-      if (!mounted || !agreed) return;
+      if (!agreed || !current()) return;
       await workspace.clearMangaPin();
     } else {
       final next = await _ask('设置新密码');
-      if (!mounted || next == null) return;
+      if (!current() || next == null) return;
       final confirmed = await _ask('再次输入新密码', confirm: next);
-      if (!mounted || confirmed == null) return;
+      if (!current() || confirmed == null) return;
       await workspace.setMangaPin(confirmed);
     }
     service.mangaPinEnabled = !disable;
@@ -359,7 +362,7 @@ class _SecurityState extends _SettingsState<MangaSecuritySettingsPage, _Security
     return [
       group('隐私', [
         toggle('无痕模式', CampusIcons.hatGlasses, reader.incognito,
-            (v) => run(() => workspace.saveReaderPreferences(reader.copyWith(incognito: v)))),
+            (v) => run(() => widget.service.setIncognito(v), notify: false)),
         if (campusIos)
           const MangaSettingRow(label: '防截屏', icon: CampusIcons.privacy, subtitle: 'iOS 不支持阻止系统截屏')
         else
@@ -367,7 +370,7 @@ class _SecurityState extends _SettingsState<MangaSecuritySettingsPage, _Security
             MangaSecureScreenMode.off: '关闭',
             MangaSecureScreenMode.incognito: '仅无痕与凭据页',
             MangaSecureScreenMode.always: '漫画全程开启',
-          }, (v) => save(s.copyWith(secureScreenMode: v))),
+          }, (v) => run(() => widget.service.setSecureScreenMode(v), notify: false)),
       ]),
       if (!campusIos && s.secureScreenMode == MangaSecureScreenMode.off)
         Padding(
@@ -427,7 +430,7 @@ class _AdvancedState extends _SettingsState<MangaAdvancedSettingsPage, MangaLibr
       })),
       action('重置书架筛选与排序', CampusIcons.restore, () => _confirm('重置书架筛选与排序', '保留封面布局和仅限已下载设置。', () async {
         final service = widget.service;
-        await workspace.savePreferences(clearMangaFilters(p, resetSorting: true));
+        await service.editLibraryPreferences((latest) => clearMangaFilters(latest, resetSorting: true));
         service.resetLibraryFilters();
         return '已重置书架筛选与排序';
       }), notify: false),

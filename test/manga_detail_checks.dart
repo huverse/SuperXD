@@ -3142,8 +3142,8 @@ void main() {
     service.refresh();
     await tester.pumpAndSettle();
     expect(find.text('第66话'), findsOneWidget);
-    expect(find.textContaining('第 2 页 · 14:20'), findsOneWidget);
-    await tester.tap(find.byTooltip('继续阅读'));
+    expect(findDotted('第2页 · 14:20', containing: true), findsOneWidget);
+    await tester.tap(find.text('山川'));
     await tester.pumpAndSettle();
     expect(find.text('暂无可读的离线章节'), findsOneWidget);
   });

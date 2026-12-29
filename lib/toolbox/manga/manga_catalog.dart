@@ -281,7 +281,7 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
               decoration: BoxDecoration(color: palette.surfaceSelected, borderRadius: BorderRadius.circular(CampusGap.small)),
               child: Center(child: CampusIcon(CampusIcons.folder, color: palette.onSurfaceVariant)),
             )
-          : MangaCoverTile(path: path, preview: preview, thumbnail: true),
+          : MangaCoverTile(path: path, preview: preview, thumbnail: true, fallbackTitle: item.title),
     );
     if (grid) {
       return Stack(

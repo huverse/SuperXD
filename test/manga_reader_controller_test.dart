@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -43,6 +44,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   MangaRemoteException? pageError;
   bool blockAuto = false;
   final writes = <MangaReaderProgressCommit>[];
+  Completer<void>? waitingForProgress;
   final savedPreferences = <MangaReaderPreferences>[];
   final handles = <_Page>[];
   MangaReaderPageProbe probe = const MangaReaderPageProbe(width: 512, height: 60000);
@@ -59,7 +61,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   @override
   Future<MangaReaderPreferences> readerPreferences() async {
     if (corrupt) throw const FormatException('阅读偏好损坏');
-    return const MangaReaderPreferences(lowMemory: true);
+    return savedPreferences.lastOrNull ?? const MangaReaderPreferences(lowMemory: true);
   }
 
   @override
@@ -120,6 +122,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   @override
   Future<MangaWriteOutcome> commitReadingProgress(MangaReaderProgressCommit commit) async {
     writes.add(commit);
+    await waitingForProgress?.future;
     return outcome;
   }
 }
@@ -631,6 +634,47 @@ void main() {
     expect(workspace.opened, [2, 3, 1]);
     expect(workspace.writes.last.chapterId, 1);
     await reader.close();
+  });
+
+  testWidgets('退场后迟到的阅读器设置不能覆盖更多页刚开启的无痕', (tester) async {
+    setupReader();
+    await reader.load();
+    reader.reportAnchor(_anchor(4));
+    final pending = workspace.waitingForProgress = Completer<void>();
+    final progress = reader.flushProgress();
+    await tester.pump();
+    expect(workspace.writes, hasLength(1));
+    await reader.updatePreferences(reader.preferences.copyWith(grayscale: true));
+    final closing = reader.close();
+    await service.setIncognito(true);
+    expect(workspace.savedPreferences.single.incognito, isTrue);
+    pending.complete();
+    await progress;
+    await closing;
+    expect(workspace.savedPreferences.last.grayscale, isTrue);
+    expect(workspace.savedPreferences.last.incognito, isTrue);
+    expect(errors, isEmpty);
+  });
+
+  testWidgets('退后台锁定时只保存排队的普通阅读设置，不改无痕偏好', (tester) async {
+    setupReader();
+    final owner = Object();
+    service.mangaPinEnabled = true;
+    service.reportAccess(owner, unlocked: true);
+    await reader.load();
+    reader.reportAnchor(_anchor(4));
+    final pending = workspace.waitingForProgress = Completer<void>();
+    final progress = reader.flushProgress();
+    await tester.pump();
+    await reader.updatePreferences(reader.preferences.copyWith(grayscale: true));
+    reader.setForeground(false);
+    service.reportAccess(owner, unlocked: false);
+    pending.complete();
+    await progress;
+    await reader.close();
+    expect(workspace.savedPreferences.single.grayscale, isTrue);
+    expect(workspace.savedPreferences.single.incognito, isFalse);
+    expect(errors, isEmpty);
   });
 
   testWidgets('正常转隐身仅保存进入前的锚点，隐身翻页及退后台不写历史', (tester) async {

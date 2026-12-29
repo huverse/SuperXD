@@ -48,8 +48,11 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     MangaCategory(id: 1, name: _title, order: 1),
   ];
 
+  int? calendarDays;
+
   @override
   Future<List<MangaUpcomingEntry>> upcomingCalendar({int days = 30}) async {
+    calendarDays = days;
     final today = campusInstant();
     return [MangaUpcomingEntry(mangaId: 1, title: _title, nextUpdate: today, day: today)];
   }
@@ -85,7 +88,8 @@ void main() {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(320, 640);
     addTearDown(tester.view.reset);
-    final service = MangaService(workspace: _Workspace(), publisher: FakePublisher());
+    final workspace = _Workspace();
+    final service = MangaService(workspace: workspace, publisher: FakePublisher());
     addTearDown(service.dispose);
     final runtime = MangaTestRuntime(service);
     final card = await service.workspace.buildPublicReadingList([1], listTitle: _title);
@@ -110,10 +114,18 @@ void main() {
         tester.checkMangaLayout('书单操作');
       }
     }
+    // 旧工作区没有按日接口，仍应在客户端分组计数，不补写未知的更新周期。
+    expect(workspace.calendarDays, 14);
+    expect(find.descendant(of: find.byKey(const ValueKey('manga-upcoming-count-0')), matching: find.text('1')), findsOneWidget);
+    expect(find.textContaining('约每'), findsNothing);
     await tester.checkMangaTarget(find.ancestor(of: find.text('明天'), matching: find.byType(InkWell)));
     await tester.tap(find.text('明天'));
     await tester.pumpAndSettle();
     expect(find.text('当天暂无预计更新'), findsOneWidget);
+    await tester.tap(find.byTooltip('回到今天'));
+    await tester.pumpAndSettle();
+    expect(find.text(_title), findsOneWidget);
+    tester.checkMangaLayout('旧工作区日历回到今天');
   });
 
   testWidgets('更多页按宽度和字号重排，概览读出完整数值，滚到底部各组摘要都不省略', (tester) async {

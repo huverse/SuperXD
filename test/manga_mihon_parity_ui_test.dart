@@ -601,6 +601,33 @@ void _settings() {
     expect(display.owners, isEmpty);
   });
 
+  for (final restore in [false, true]) {
+    check('关闭密码锁二次确认跨过${restore ? '备份恢复' : '重新解锁'}后不再生效', (tester) async {
+      final service = runtime.manga;
+      await tester.resolve(service.workspace.setMangaPin('3297'));
+      await open(tester);
+      await tester.see(find.text('漫画已锁定'));
+      await pin(tester, '3297');
+      await hub(tester);
+      await tester.tapWhenReady(find.text('安全与隐私'));
+      await tester.tapWhenReady(find.text('关闭密码锁'));
+      await tester.see(find.text('验证当前密码'));
+      await pin(tester, '3297');
+      await tester.see(find.text('关闭漫画密码锁？'));
+      if (restore) {
+        service.refresh(restored: true);
+      } else {
+        await background(tester);
+        await tester.see(find.text('漫画已锁定'));
+        await pin(tester, '3297');
+      }
+      await tester.tapWhenReady(find.text('关闭'));
+      await tester.see(find.text('关闭密码锁'));
+      expect(await tester.resolve(service.workspace.hasMangaPin()), isTrue);
+      expect(service.mangaPinEnabled, isTrue);
+    });
+  }
+
   check('工具页单页滚动区贴顶排列，设置下拉菜单右缘对齐触发项', (tester) async {
     await tester.pumpWidget(MaterialApp(
       theme: campusTheme(),

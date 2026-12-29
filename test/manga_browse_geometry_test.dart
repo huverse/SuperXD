@@ -423,7 +423,9 @@ void main() {
   testWidgets('320dp 双倍字号下清空搜索触区至少 48dp 且四边可点，点左缘清空并恢复列表', (tester) async {
     await _open(tester, _Workspace([_pinned, _plain]), extensions: true, size: const Size(320, 900), scale: 2);
     final field = find.byType(CampusSearchField);
-    await tester.enterText(find.descendant(of: field, matching: find.byType(TextField)), _plain.manifest.name);
+    final input = find.descendant(of: field, matching: find.byType(TextField));
+    expect(tester.widget<TextField>(input).enableIMEPersonalizedLearning, isTrue);
+    await tester.enterText(input, _plain.manifest.name);
     await tester.pumpAndSettle();
     expect(_row(_pinned.id), findsNothing);
     final clear = find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '清空搜索');
@@ -900,6 +902,8 @@ void main() {
           await tester.pumpAndSettle();
           await _tap(tester, find.text('前往扩展管理'));
         }
+        final search = find.descendant(of: find.byType(MangaExtensionsPage), matching: find.byType(TextField));
+        expect(tester.widget<TextField>(search).enableIMEPersonalizedLearning, isFalse);
         await _tap(tester, find.byTooltip('批量操作'));
         await _tap(tester, find.text('批量选择'));
         await _tap(tester, find.byTooltip('全选'));

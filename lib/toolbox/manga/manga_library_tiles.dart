@@ -77,7 +77,7 @@ Widget mangaLibraryTiles(
       path: entry.coverPath,
       title: mode == MangaViewMode.compactGrid && titleGap == 0 ? title : null,
       titleInset: resume ? _target : 0,
-      fallbackTitle: mode == MangaViewMode.coverOnly && titleGap == 0 ? title : null,
+      fallbackTitle: list || mode == MangaViewMode.coverOnly && titleGap == 0 ? title : null,
       // 小图收紧圆角，给角标留出连续底色，空封面不再叠一枚占位图标。
       plainPlaceholder: narrow,
       unread: list ? 0 : unread,
