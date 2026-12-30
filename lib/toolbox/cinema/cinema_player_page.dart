@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
+import 'package:synchronized/synchronized.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'package:superxd/domain/campus_log.dart';
@@ -33,7 +34,7 @@ import 'package:superxd/toolbox/cinema/cinema_service.dart';
 
 // 播放页（播放内核见 cinema_engine.dart：安卓默认系统播放器 ExoPlayer、iOS 默认 mpv，可在「播放内核」里换；控件与手势在 cinema_player_controls.dart，人工决策在那里）：竖屏上面是画面、下面是选集与换源，
 // 画面区的高度：横片至少按 16:9（比 16:9 更宽的电影在框里上下留边），竖片按比例、最多占屏高的 cinemaPortraitMaxHeight；
-// 全屏在同一页里切（画面与控件经 GlobalKey 挪过去，不重建纹理、不丢锁定与倍速），横片转成真横屏（左右两种横向都行），竖片保持竖屏，
+// 全屏在同一页里切（画面与控件经 GlobalKey 挪过去，不重建纹理、保留基础倍速），横片转成真横屏（左右两种横向都行），竖片保持竖屏，
 // 退出全屏回到竖屏（应用平时锁竖屏，[人工决策] 在清单的 MainActivity 与 ios/Runner/Info.plist）。
 // 首帧常要 10–20 秒（交接实测，腾讯系首屏要缓冲两三个分片），缓冲超过 15 秒才提示可以换源，不早报失败。
 // 看片记录：每 10 秒、换集、离开时记一次看到哪。
@@ -54,6 +55,19 @@ class CinemaPlayerPage extends StatefulWidget {
 
   @override
   State<CinemaPlayerPage> createState() => _CinemaPlayerPageState();
+
+  // 同一服务的写入按调用顺序落库。页面销毁时已把最后一份进度快照入队。
+  static final _history = Expando<Lock>();
+  Lock get _writes => _history[service] ??= Lock();
+
+  Future<void> push(BuildContext context) async {
+    final route = CampusPageRoute<void>(name: 'CinemaPlayerPage', builder: (_) => this);
+    unawaited(Navigator.of(context).push(route));
+    await route.completed;
+    await flushHistory();
+  }
+
+  Future<void> flushHistory() => _writes.synchronized(() async {});
 }
 
 // 竖屏时画面区最多占屏高的这么多（竖片）。
@@ -96,7 +110,22 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
   String? _error;
   // 只认最近一次打开：换集、换源快速连点时旧的结果不再写界面。
   var _generation = 0;
+  CinemaSourceRef? _switchTarget;
+  bool get _switching => _switchTarget != null;
+  var _menuOpen = false;
+  var _seekSequence = 0;
+  var _prepared = false;
+  var _hasFrame = false;
+  bool get _waiting => _switching || (!_pauseIntent && (_opening || _stalled));
+  Duration get _retryPosition => _hasFrame && _currentMedia ? _engine.state.position : _openStart;
   var _fullscreen = false;
+  // 播放资格按页面代次维护。内核收到迟到的起播回执时，后台或用户暂停意图仍优先。
+  var _foreground = true;
+  var _leaving = false;
+  var _foregroundGeneration = 0;
+  var _pauseIntent = false;
+  var _explicitPlayGeneration = -1;
+  final _controlsKey = GlobalKey<CinemaPlayerControlsState>();
   DisplayLease? _displayLease;
   var _fit = CinemaFit.automatic;
   // 片子的宽高比（取到画面尺寸之前为空，按 16:9 排）。
@@ -107,14 +136,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
   final _stageKey = GlobalKey();
   // 这一次打开还在等的请求（换集、换源、离开时取消）与交给播放器的地址（本机代理的一路，换掉时交回）。
   Completer<void>? _cancel;
-  CinemaPlayable? _playable;
+  CinemaPlayable? _playable, _preparing;
   // 这一次打开从什么时候算首帧、播放结果记过没有、下一集预取过没有。
   final _openWatch = Stopwatch();
   var _recorded = true;
   var _warmedNext = false;
   // 这一次交给播放器的媒体地址（交出去之前为空）与下一集预取的取消（离开时完成）。
   String? _mediaUri;
-  final _warmCancel = Completer<void>();
+  var _warmCancel = Completer<void>();
   // 片源菜单的顺序（按本机播放记录排一次，之后来的源接在末尾，见 _onSources）。
   late List<CinemaSourceRef> _sources = rankCinemaSources(widget.title.sources, widget.service.knownStats);
   // 「找其他片源」正在搜（按钮原地转圈），离开时不再等。
@@ -127,6 +156,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
   var _savedSources = 0;
   // 现在是否让屏幕常亮（见 _syncAwake）。
   var _awake = false;
+  static final _wakeChanges = Lock();
   var _initialOpenScheduled = false;
   Animation<double>? _routeAnimation;
   AnimationStatusListener? _routeListener;
@@ -135,18 +165,72 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
   void initState() {
     super.initState();
     _engine = createCinemaEngine(cinemaEngineOf(widget.service.enginePreference));
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    _pauseIntent = !_foreground;
     _source = widget.source;
     _rule = widget.service.rule(widget.source.ruleId);
     _road = widget.road;
     _episode = widget.episode;
     _roads = widget.roads;
+    _openStart = widget.start;
     _resumedFrom = widget.start > Duration.zero ? widget.start : null;
     // 每 10 秒记一次看到哪；暂停了等 1 秒合并着记，切到后台立即记（之后可能被系统杀掉）。
     _saves = CinemaSaveSchedule(_save);
     _attach();
     _syncAwake();
-    _lifecycle = AppLifecycleListener(onHide: () => unawaited(_saves.now()));
+    _lifecycle = AppLifecycleListener(
+      onInactive: _background,
+      onPause: _background,
+      onHide: _background,
+      onResume: _foregroundResume,
+    );
     _sourceChanges = widget.title.changes.listen((_) => _onSources());
+  }
+
+  void _background() {
+    if (!_foreground) return;
+    _controlsKey.currentState?.cancelGestures();
+    setState(() {
+      _foreground = false;
+      _foregroundGeneration++;
+      _pauseIntent = true;
+    });
+    _watchSlow();
+    if (!_leaving) unawaited(_saves.now());
+    unawaited(_setPlaying(false));
+  }
+
+  void _foregroundResume() {
+    if (_foreground || _leaving) return;
+    // 切后台的暂停意图须由用户明确解除，迟到的打开回执不能借回前台重新起播。
+    setState(() => _foreground = true);
+    _watchSlow();
+  }
+
+  bool _canContinue() =>
+      mounted && _foreground && !_pauseIntent && !_waiting && !_menuOpen && _error == null &&
+      _currentMedia && ModalRoute.isCurrentOf(context) != false;
+
+  void _togglePlayback() {
+    if (!_foreground || _error != null) return;
+    final play = !_engine.state.playing;
+    if (play) _explicitPlayGeneration = _foregroundGeneration;
+    setState(() => _pauseIntent = !play);
+    _watchSlow();
+    if (!play || _prepared) unawaited(_setPlaying(play));
+  }
+
+  Future<void> _setPlaying(bool play) async {
+    final engine = _engine, generation = _generation;
+    try {
+      await engine.setPlaying(play);
+      if (!mounted || generation != _generation || engine != _engine) return;
+      if (play && engine.state.playing && (_pauseIntent || !_foreground)) await engine.setPlaying(false);
+    } catch (error, stack) {
+      campusLog('[CinemaPlayer] action=play play=$play errorType=${error.runtimeType}\n$stack');
+      if (mounted && generation == _generation && _foreground) showCampusToast(context, '播放操作失败');
+    }
   }
 
   @override
@@ -165,7 +249,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
       animation.removeStatusListener(listener);
       _routeAnimation = null;
       _routeListener = null;
-      if (mounted) unawaited(_open(start: widget.start));
+      if (mounted && !_leaving && _generation == 0) unawaited(_open(start: widget.start));
     }
     _routeListener = listener;
     animation.addStatusListener(listener);
@@ -174,14 +258,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
   // 挂上播放内核的事件（换内核时先 _detach 再挂新的）。
   void _attach() {
     _subscriptions
-      ..add(_engine.stream.buffering.listen(_buffering))
+      ..add(_engine.stream.buffering.listen((value) {
+        if (_currentMedia && !_switching && _error == null) _buffering(value);
+      }))
       ..add(_engine.stream.width.listen((_) => _measure()))
       ..add(_engine.stream.duration.listen(_compareCut))
       ..add(_engine.stream.height.listen((_) => _measure()))
       ..add(_engine.stream.error.listen((message) {
         campusLog('[CinemaPlayer] action=error id=$_generation engine=${_engine.kind.name} errorType=PlayerError message=${cinemaLogSafe(message)} current=$_currentMedia');
         // 换集、重新载入时上一个视频晚到的错误不算这一次的（见 _currentMedia）。
-        if (!_currentMedia) return;
+        if (!_currentMedia || _switching || _error != null) return;
         // 系统播放器首帧前就报错：这一页退回 mpv 再开一次（人工决策见 cinema_engine.dart 文件头）。
         if (_opening && _canFallBack) return unawaited(_fallBack(message));
         _record(ok: false);
@@ -199,7 +285,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
       }))
       ..add(_engine.stream.position.listen((position) {
         // 只认这一次交给播放器的媒体：重新载入时旧视频还在播，它的进度不能把这次记成播成、也不能收起加载动画。
-        if (!_currentMedia) return;
+        if (!_currentMedia || _switching || _error != null) return;
         if (_opening) {
           final seen = _firstSeen;
           if (seen == null || position < seen) _firstSeen = position;
@@ -211,7 +297,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
             final generation = _generation;
             unawaited(_engine.describe().then((info) => campusLog('[CinemaPlayer] action=decoder id=$generation $info')).catchError((Object error, StackTrace stack) => campusLog('[CinemaPlayer] action=decoder errorType=${error.runtimeType}\n$stack')));
           }
-          setState(() => _opening = false);
+          setState(() {
+            _hasFrame = true;
+            _opening = false;
+          });
           _watchSlow();
         }
         // 卡住缓冲时位置照样连着往前走了一秒多：内核的缓冲状态没及时收回（11-21 真机：ExoPlayer 已经在播还显示「还在缓冲」），按没卡住算。
@@ -230,6 +319,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
         _warmNext(position);
       }))
       ..add(_engine.stream.playing.listen((playing) {
+        if (playing && (!_foreground || _pauseIntent || _error != null || _mediaUri == null)) {
+          unawaited(_setPlaying(false));
+          return;
+        }
         if (!playing) _saves.soon();
         if (mounted) _syncAwake();
       }));
@@ -258,20 +351,43 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
   // 换内核：先挂上新的再释放旧的，倍速与音量带过去，在 start 用新的重开。
   Future<void> _switchEngine(CinemaEngineKind kind, {required Duration start}) async {
     final old = _engine, before = old.state;
+    final rate = _controlsKey.currentState?.baseRate ?? before.rate;
+    final generation = _beginOperation();
     _detach();
-    setState(() => _engine = createCinemaEngine(kind));
+    final engine = createCinemaEngine(kind);
+    setState(() {
+      _engine = engine;
+      _mediaUri = null;
+      _prepared = _hasFrame = false;
+      _openStart = start;
+      _opening = true;
+      _error = null;
+    });
     _attach();
+    _watchSlow();
     unawaited(old.dispose().catchError((Object error, StackTrace stack) => campusLog('[CinemaPlayer] action=engine_dispose errorType=${error.runtimeType}\n$stack')));
-    await _engine.setRate(before.rate);
-    await _engine.setVolume(before.volume);
-    await _open(start: start);
+    try {
+      await engine.setRate(rate);
+      if (!mounted || generation != _generation) return;
+      await engine.setVolume(before.volume);
+      if (!mounted || generation != _generation) return;
+      await _open(start: start);
+    } catch (error, stack) {
+      campusLog('[CinemaPlayer] action=switch_engine errorType=${error.runtimeType}\n$stack');
+      if (!mounted || generation != _generation) return;
+      setState(() {
+        _error = '切换内核失败，请重新载入';
+        _opening = false;
+      });
+      _watchSlow();
+    }
   }
 
   // 「播放内核」里换了（或打不开时点了「改用 mpv」）：记在本机，立即在当前位置用新内核重开；之后这一页不再自动换内核。
   Future<void> _chooseEngine(CinemaEngineKind kind) async {
-    if (!cinemaAvailableEngines.contains(kind) || kind == _engine.kind) return;
+    if (!mounted || !_foreground || !cinemaAvailableEngines.contains(kind) || kind == _engine.kind) return;
     // 系统播放器没打开成时读不到位置，照这一次打开的起点重开。
-    final start = _opening || _engineFailed ? _openStart : _engine.state.position;
+    final start = _retryPosition;
     unawaited(_saves.now());
     unawaited(widget.service.chooseEngine(kind.name).catchError((Object error, StackTrace stack) => campusLog('[CinemaPlayer] action=choose_engine errorType=${error.runtimeType}\n$stack')));
     _mayFallBack = false;
@@ -281,7 +397,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
   // 打开以后又来的源（搜索晚回来的、「找其他片源」补到的）接在片源菜单末尾，已有的顺序与正在播的不动。
   void _onSources() => setState(() => _sources = appendCinemaSources(_sources, widget.title.sources));
 
-  // 「找其他片源」（人工决策见 CinemaService.findMoreSources）：点了才按片名搜同意过的源，找到的接进片源菜单，由用户自己换。
+  // 「找其他片源」（人工决策见 CinemaService.findMoreSources）：点了才按片名搜验签规则中的源，找到的接进片源菜单，由用户自己换。
   Future<void> _findSources() async {
     setState(() => _finding = true);
     try {
@@ -305,23 +421,23 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
     _syncAwake();
   }
 
-  void _syncGate() => (_opening || _stalled) && _error == null ? ToolboxImageGate.hold(this) : ToolboxImageGate.release(this);
+  void _syncGate() => _foreground && _waiting && _error == null ? ToolboxImageGate.hold(this) : ToolboxImageGate.release(this);
 
   // [人工决策-2026-11-25 22:00:34] 屏幕常亮归播放页一处管（用户报看片时按系统的屏幕超时熄屏，要求参考主流流媒体应用，按最佳实践定）：
   // 打开中与播放中（没出错）常亮，暂停、播完、出错与离开放开、照系统超时熄屏，同 YouTube、Netflix、B 站与安卓播放器的 keepScreenOn。
   // 原来只有 mpv 的 Video 自带常亮，11-21 起安卓默认的系统播放器（video_player）不管，所以熄屏；mpv 的那份已关掉（wakelock: false），免得两处互相放开。
   void _syncAwake() {
-    final awake = _error == null && (_opening || _engine.state.playing);
+    final awake = _foreground && !_pauseIntent && _error == null && (_opening || _engine.state.playing);
     if (awake == _awake) return;
     _awake = awake;
     _toggleAwake(awake);
   }
 
-  static void _toggleAwake(bool awake) => unawaited(WakelockPlus.toggle(enable: awake).catchError((Object error, StackTrace stack) => campusLog('[CinemaPlayer] action=wakelock errorType=${error.runtimeType}\n$stack')));
+  static void _toggleAwake(bool awake) => unawaited(_wakeChanges.synchronized(() => WakelockPlus.toggle(enable: awake).timeout(const Duration(seconds: 3))).catchError((Object error, StackTrace stack) => campusLog('[CinemaPlayer] action=wakelock errorType=${error.runtimeType}\n$stack')));
 
   void _measure() {
     final width = _engine.state.width, height = _engine.state.height;
-    if (width == null || height == null || width <= 0 || height <= 0 || !mounted) return;
+    if (!_currentMedia || _switching || width == null || height == null || width <= 0 || height <= 0 || !mounted) return;
     final aspect = width / height;
     if (aspect != _aspect) setState(() => _aspect = aspect);
   }
@@ -352,11 +468,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
 
   // 在等（打开中或卡住缓冲）就开始计 15 秒，不等了就收起提示。
   void _watchSlow() {
-    _slowTimer?.cancel();
-    if (!_opening && !_stalled) {
+    if (!_waiting || !_foreground || (!_switching && _error != null)) {
+      _slowTimer?.cancel();
       if (_slow) setState(() => _slow = false);
       return;
     }
+    // 首帧到达前，内核反复切换缓冲标记也不重置本次等待时长。
+    if (_slow || (_slowTimer?.isActive ?? false)) return;
     _slowTimer = Timer(const Duration(seconds: 15), () {
       if (mounted) setState(() => _slow = true);
     });
@@ -384,7 +502,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
   // 一集剩最后 2 分钟时预取下一集（人工决策见 cinema_service.dart 的 warm）；打开中或卡住缓冲时先不取（播放优先，播顺了下一次进度再取）。
   void _warmNext(Duration position) {
     final roads = _roads, duration = _engine.state.duration;
-    if (_warmedNext || !_hasNext || roads == null || _opening || _stalled || duration <= Duration.zero || duration - position > const Duration(minutes: 2)) return;
+    if (!_foreground || _warmedNext || !_hasNext || roads == null || _opening || _stalled || duration <= Duration.zero || duration - position > const Duration(minutes: 2)) return;
     _warmedNext = true;
     unawaited(widget.service.warm(roads[_road].episodes[_episode + 1].url, rule: _rule, cancel: _warmCancel.future));
   }
@@ -395,13 +513,40 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
     return roads[_road].episodes[_episode];
   }
 
+  void _cancelRequest() {
+    final pending = _cancel;
+    if (pending != null && !pending.isCompleted) pending.complete();
+    _cancel = null;
+    if (_preparing case final playable?) {
+      _preparing = null;
+      widget.service.release(playable);
+    }
+  }
+
+  // 任何可能替换当前媒体的动作都在第一个 await 前取代旧动作。
+  int _beginOperation() {
+    _controlsKey.currentState?.cancelGestures();
+    _switchTarget = null;
+    _slow = false;
+    _cancelRequest();
+    _slowTimer?.cancel();
+    if (!_warmCancel.isCompleted) _warmCancel.complete();
+    _warmCancel = Completer<void>();
+    return ++_generation;
+  }
+
   Future<void> _open({Duration start = Duration.zero, bool fresh = false}) async {
-    final generation = ++_generation;
-    // 换了媒体：上一个视频还在等的跳转不再算（媒体归属）。
-    _engine.resetSeeks();
+    if (!mounted || _leaving) return;
+    final generation = _beginOperation();
+    final foreground = _foregroundGeneration;
+    final service = widget.service, source = _source, engine = _engine;
+    bool current() => mounted && generation == _generation && identical(source, _source) && identical(engine, _engine);
+    engine.resetSeeks();
     _openStart = start;
-    _firstSeen = null;
-    _cancel?.complete();
+    _firstSeen = _lastPosition = _stallFrom = null;
+    _stalledAt = null;
+    _stallAhead = null;
+    _prepared = _hasFrame = _stalled = false;
     final cancel = _cancel = Completer<void>();
     _openWatch
       ..reset()
@@ -419,101 +564,105 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
     // 交给了内核却没打开成的这一路（系统播放器打不开时先交回再退回 mpv）。
     CinemaPlayable? opened;
     try {
+      // 换源匹配阶段允许旧媒体播放。开始替换时先暂停，选集或预取失败也不能留下失控的旧音轨。
+      if (engine.state.playing) {
+        await engine.setPlaying(false);
+        if (!mounted || generation != _generation) return;
+      }
       final rule = _rule;
       if (rule == null) throw const CinemaRuleException('这个源已经下架，换一个源试试');
-      // 源还没同意（续播时规则包已换了接口主机或改走转发）当场问（人工决策见 cinema_consent.dart）。
-      // 停在同意框上的时间不算打开用时（首帧用时会记进这个源的播放记录、影响排序），慢提示也从同意那一刻重新计。
-      void agreed() {
-        if (!mounted || generation != _generation) return;
-        _openWatch
-          ..reset()
-          ..start();
-        setState(() => _slow = false);
-        _watchSlow();
-      }
-
-      final roads = _roads = fresh || _roads == null ? await cinemaChapters(context, widget.service, rule, _source.source, fresh: fresh, cancel: cancel.future, carried: _source.carried, onAgreed: agreed) : _roads!;
-      if (generation != _generation) return;
+      // 搜索、续播与换源都直接按验签规则取选集，见 cinema_consent.dart。
+      final roads = fresh || _roads == null
+          ? await cinemaChapters(context, service, rule, source.source, fresh: fresh, cancel: cancel.future, carried: source.carried)
+          : _roads!;
+      if (!current()) return;
+      _roads = roads;
       _road = _road.clamp(0, roads.length - 1);
       _episode = _episode.clamp(0, roads[_road].episodes.length - 1);
       _browsing = null;
-      final playable = await widget.service.playable(roads[_road].episodes[_episode].url, rule: rule, fresh: fresh, cancel: cancel.future);
-      if (generation != _generation || !mounted) {
-        widget.service.release(playable);
+      final playable = await service.playable(roads[_road].episodes[_episode].url, rule: rule, fresh: fresh, cancel: cancel.future);
+      if (!current()) {
+        service.release(playable);
         return;
       }
+      _preparing = opened = playable;
       if (campusDiagnostics) {
-        // 一次打开一条（id 是这一页里的第几次打开，stream 对得上本机代理的日志）；不记地址与片名。
-        campusLog('[CinemaPlayer] action=open id=$generation engine=${_engine.kind.name} rule=${rule.id} road=$_road episode=$_episode startMs=${start.inMilliseconds} fresh=$fresh stream=${playable.uri.queryParameters['s'] ?? '-'} ms=${_openWatch.elapsedMilliseconds}');
+        // 仅本机代理签发的编号可关联代理日志。直链查询参数不参与诊断。
+        campusLog('[CinemaPlayer] action=open id=$generation engine=${engine.kind.name} rule=${rule.id} road=$_road episode=$_episode startMs=${start.inMilliseconds} fresh=$fresh stream=${playable.proxyStreamId ?? '-'} ms=${_openWatch.elapsedMilliseconds}');
       }
-      opened = playable;
       final uri = _mediaUri = playable.uri.toString();
-      await _engine.open(uri, playable.headers, start: start, playlist: playable.playlist);
-      // 等内核打开的这段时间里又开了新的一次（打开中跳转重开、换集换源）：这一路只交回自己，不覆盖、不交回当前的
-      // （11-21 Codex 复核复现：旧的晚回来把新的一路当成上一路交回，当前视频再取子清单、密钥就 404）。
-      if (generation != _generation) {
-        widget.service.release(playable);
-        return;
+      await engine.prepareMedia(uri, playable.headers, start: start, playlist: playable.playlist);
+      if (!current() || _error != null) return;
+      _prepared = true;
+      // 准备阶段不出声。回执到达后核对前台代次，退后台再回来也不能自动起播。
+      final canStart = foreground == _foregroundGeneration || _explicitPlayGeneration == _foregroundGeneration;
+      await engine.setPlaying(_foreground && canStart && !_pauseIntent);
+      if (!current() || _error != null) return;
+      if ((!_foreground || _pauseIntent) && engine.state.playing) {
+        await engine.setPlaying(false);
+        if (!current() || _error != null) return;
       }
-      // 播放器换上新的之后再交回上一路（先交回的话旧的那一路会报错、误记到这一次）。
       final previous = _playable;
       _playable = playable;
-      if (previous != null) widget.service.release(previous);
-      if (mounted) setState(() {});
+      _preparing = opened = null;
+      if (previous != null) service.release(previous);
+      setState(() {});
     } on http.RequestAbortedException {
       return;
     } on CinemaRuleException catch (error) {
-      if (generation == _generation && error is! CinemaConsentDeclined) _record(ok: false);
-      if (mounted && generation == _generation) setState(() => _error = error.message);
+      if (current()) _error = error.message;
     } on CinemaHttpException catch (error) {
-      if (generation == _generation) _record(ok: false);
-      if (mounted && generation == _generation) setState(() => _error = '这个源${error.message}，换一个源试试');
+      if (current()) _error = '这个源${error.message}，换一个源试试';
     } on CinemaEngineException catch (error) {
-      if (opened != null) widget.service.release(opened);
-      // 首帧前的报错事件已经让这一页退回了 mpv（见 _attach 的 error）：这是旧内核晚到的异常，不再报错。
-      if (!mounted || generation != _generation || _engine.kind != CinemaEngineKind.system) return;
+      if (!current()) return;
       if (_canFallBack) return _fallBack(error.message);
-      // 手动选的系统播放器打不开：不自动换，原地写打不开、给「改用 mpv」。
-      campusLog('[CinemaPlayer] action=engine_failed id=$generation engine=system errorType=CinemaEngineException reason=${cinemaLogSafe(error.message)}');
-      _record(ok: false);
-      setState(() {
-        _engineFailed = cinemaSupportsMpv;
-        _error = _systemCannotOpen;
-      });
+      campusLog('[CinemaPlayer] action=engine_failed id=$generation engine=${engine.kind.name} errorType=CinemaEngineException reason=${cinemaLogSafe(error.message)}');
+      _engineFailed = cinemaSupportsMpv && engine.kind == CinemaEngineKind.system;
+      _error = engine.kind == CinemaEngineKind.system ? _systemCannotOpen : '没能打开，可以重新载入或换个源';
     } catch (error, stack) {
       campusLog('[CinemaPlayer] action=open errorType=${error.runtimeType}\n$stack');
-      if (generation == _generation) _record(ok: false);
-      if (mounted && generation == _generation) setState(() => _error = '没能打开，可以重新载入或换个源');
+      if (current()) _error = '没能打开，可以重新载入或换个源';
     } finally {
-      if (mounted && generation == _generation && _error != null) setState(() => _opening = false);
+      // 已被取代的打开只能交回自己申请的代理租约。
+      if (opened != null && identical(_preparing, opened)) {
+        _preparing = null;
+        service.release(opened);
+      }
+      if (current() && _error != null) {
+        _record(ok: false);
+        setState(() => _opening = false);
+        _watchSlow();
+      }
     }
   }
 
   // 记下看到哪；出错只记日志，不打扰播放。进度还没动（打开中、没打开成、出错了）时不记，免得接着看的位置被 0 盖掉。
   Future<void> _save() async {
     final title = widget.title, source = _source, episode = _current;
-    if (episode == null || _opening || _error != null) return;
-    final state = _engine.state;
+    if (episode == null || !_hasFrame || !_currentMedia || _error != null) return;
+    final state = _engine.state, store = widget.service.store;
+    final record = CinemaHistory(
+      key: title.key,
+      name: title.name,
+      cover: title.cover,
+      ruleId: source.ruleId,
+      source: source.source,
+      road: _road,
+      episode: _episode,
+      episodeName: episode.name,
+      position: state.position,
+      duration: state.duration,
+      updatedAt: DateTime.now().toUtc(),
+    );
     try {
-      await widget.service.store.saveHistory(CinemaHistory(
-        key: title.key,
-        name: title.name,
-        cover: title.cover,
-        ruleId: source.ruleId,
-        source: source.source,
-        road: _road,
-        episode: _episode,
-        episodeName: episode.name,
-        position: state.position,
-        duration: state.duration,
-        updatedAt: DateTime.now().toUtc(),
-      ));
-      // 这部片的各个源也记下（人工决策见 cinema_search_section.dart 的 _resume）：下次从「看过的」接着看，源坏了直接换，不用再搜。
-      final sources = title.sources;
-      if (sources.length != _savedSources) {
-        await widget.service.store.saveTitleSources(title.key, sources);
-        _savedSources = sources.length;
-      }
+      await widget._writes.synchronized(() async {
+        await store.saveHistory(record);
+        final sources = title.sources;
+        if (sources.length != _savedSources) {
+          await store.saveTitleSources(title.key, sources);
+          _savedSources = sources.length;
+        }
+      });
     } catch (error, stack) {
       campusLog('[CinemaPlayer] action=save errorType=${error.runtimeType}\n$stack');
     }
@@ -533,29 +682,45 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
   // 再记目标、发出时在不在缓存里（true、false、unknown）、原生恢复与目标处走起来各用了多久、结果与落点；连着跳只记最后一次（前面的记 superseded）。
   // 11-21 Codex 总交接第 12.5 节：原来 await seek 之后 1 秒读位置，seek 0–1 毫秒就返回、位置立刻报成目标，记到的是目标本身、不是恢复时间。
   void _seeked(Duration target) {
-    _saves.soon();
-    // 打开中（还没出首帧）就跳：两个内核在媒体还没就绪时都可能吞掉跳转（11-21 真机：续播打开中点「从头播放」，mpv 那次等满 20 秒没动），
-    // 改成在目标位置重开；首帧也就按新的起点算（原来 ExoPlayer 跳回片头后一直等原来起点的首帧，转圈不停、菜单一直不能点）。
-    if (_opening && _error == null) {
+    if (!_foreground || _error != null) return;
+    _resumedFrom = null;
+    if (_opening || !_currentMedia) {
       if (campusDiagnostics) campusLog('[CinemaPlayer] action=seek_while_opening id=$_generation engine=${_engine.kind.name} targetMs=${target.inMilliseconds}');
       unawaited(_open(start: target));
       return;
     }
-    if (!campusDiagnostics) return;
-    final generation = _generation;
-    unawaited(_engine.beginSeek(target).then((seek) {
-      if (mounted && generation == _generation) {
-        campusLog('[CinemaPlayer] action=seek id=$generation engine=${_engine.kind.name} seek=${seek.id} targetMs=${target.inMilliseconds} cached=${seek.cached ?? 'unknown'} result=${seek.result} restartMs=${seek.restartMs ?? '-'} playingMs=${seek.playingMs ?? '-'} landedMs=${_engine.state.position.inMilliseconds}');
-      }
-    }));
+    unawaited(_seek(target));
   }
 
-  Future<void> _pickEpisode(int road, int episode) async {
-    if (road == _road && episode == _episode && _error == null) return;
+  Future<void> _seek(Duration target) async {
+    final engine = _engine, generation = _generation, sequence = ++_seekSequence;
+    bool current() => mounted && generation == _generation && engine == _engine && sequence == _seekSequence;
+    try {
+      if (campusDiagnostics) {
+        unawaited(engine.beginSeek(target).then((seek) {
+          if (!current()) return;
+          campusLog('[CinemaPlayer] action=seek id=$generation engine=${engine.kind.name} seek=${seek.id} targetMs=${target.inMilliseconds} cached=${seek.cached ?? 'unknown'} result=${seek.result} restartMs=${seek.restartMs ?? '-'} playingMs=${seek.playingMs ?? '-'} landedMs=${engine.state.position.inMilliseconds}');
+        }).catchError((Object error, StackTrace stack) => campusLog('[CinemaPlayer] action=seek_result errorType=${error.runtimeType}\n$stack')));
+      }
+      await engine.seek(target);
+      if (current()) _saves.soon();
+    } catch (error, stack) {
+      campusLog('[CinemaPlayer] action=seek errorType=${error.runtimeType}\n$stack');
+      if (mounted && current()) showCampusToast(context, '跳转失败');
+    }
+  }
+
+  Future<void> _pickEpisode(int road, int episode, {bool automatic = false}) async {
+    if (!_foreground || road == _road && episode == _episode && _error == null) return;
     _abandon();
+    final generation = _beginOperation(), foreground = _foregroundGeneration, seek = _seekSequence;
     await _saves.now();
+    if (!mounted || generation != _generation || foreground != _foregroundGeneration || !_foreground) return;
+    // 保存期间仍可开面板、锁屏或回拖。倒数结束时的资格不能沿用到现在。
+    if (automatic && (seek != _seekSequence || !_canContinue() || _controlsKey.currentState?.canAutoNext != true)) return;
     _road = road;
     _episode = episode;
+    _pauseIntent = false;
     _resumedFrom = null;
     await _open();
   }
@@ -567,7 +732,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
 
   // 换源：在新源里找同一集（cinemaMatchEpisode：原名、集号、两边都只有一集；先找同序号的线路，再找全部线路），找不到就留在原来的源。
   // 原来的源一直没取到选集（如续播时源已下架）时按第几集找，从记下的位置接着看。
-  Future<void> _pickSource(CinemaSourceRef source) async {
+  Future<void> _pickSource(CinemaSourceRef source, {bool fresh = false}) async {
+    if (!mounted || !_foreground) return;
     final rule = widget.service.rule(source.ruleId);
     final name = _current?.name;
     final single = _roads != null && _road < _roads!.length && _roads![_road].episodes.length == 1;
@@ -575,68 +741,116 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
       showCampusToast(context, '这个源已经下架');
       return;
     }
-    _cancel?.complete();
+    _abandon();
+    final generation = _beginOperation();
     final cancel = _cancel = Completer<void>();
-    // 先记下旧媒体看到哪，再进「打开中」（11-22 Codex 复核：原来先置打开中，_save 见打开中直接返回，新源没打开成就退出会丢掉最近一段）。
-    await _saves.now();
-    if (!mounted) return;
-    // 没换成时还原：原来出错的仍显示出错（能重新载入），不留一块既不转圈也不报错的黑屏。
-    final previousError = _error;
-    void stay() => setState(() {
-      _opening = false;
-      _error = previousError;
-    });
+    bool current() => mounted && generation == _generation && identical(source, _switchTarget);
+    // 旧媒体可继续播放并保存自己的进度，但事件不得改变换源中的等待、错误和统计。
+    final wasOpening = _opening;
     setState(() {
-      _opening = true;
-      _error = null;
+      _switchTarget = source;
+      if (_error != null && _foreground) _pauseIntent = false;
     });
+    _watchSlow();
+    await _saves.now();
+    if (!mounted || generation != _generation) return;
+    void stay(String message) {
+      if (!current()) return;
+      setState(() {
+        _switchTarget = null;
+        if (wasOpening && !_prepared) {
+          _opening = false;
+          _error ??= '没能打开，可以重新载入或换个源';
+        }
+      });
+      _watchSlow();
+      showCampusToast(context, message);
+    }
     try {
-      // 源还没同意当场问（人工决策见 cinema_consent.dart）。
-      final roads = await cinemaChapters(context, widget.service, rule, source.source, cancel: cancel.future, carried: source.carried);
+      // 验签规则已生效，换源不再逐源确认，见 cinema_consent.dart。
+      final roads = await cinemaChapters(context, widget.service, rule, source.source, fresh: fresh, cancel: cancel.future, carried: source.carried);
+      if (!current()) return;
       final order = [if (_road < roads.length) _road, for (var index = 0; index < roads.length; index++) if (index != _road) index];
       for (final road in order) {
         final episode = cinemaMatchEpisode(roads[road].episodes, name, index: _episode, single: single);
         if (episode < 0) continue;
-        _abandon();
-        if (!mounted) return;
-        // 位置取换过去这一刻的（取选集时旧视频还在播）。
-        final position = _engine.state.position;
-        final start = position > Duration.zero ? position : (_resumedFrom ?? Duration.zero);
-        final before = _engine.state.duration;
+        final start = _retryPosition;
+        final before = _hasFrame ? _engine.state.duration : Duration.zero;
         _source = source;
         _rule = rule;
         _roads = roads;
         _road = road;
         _episode = episode;
         _resumedFrom = null;
-        // 先登记再打开（_open 用下一个序号）：新片长的事件可能在打开返回之前就到。
         _cutFrom = before > Duration.zero ? (_generation + 1, before) : null;
         await _open(start: start);
         return;
       }
-      if (mounted) {
-        stay();
-        showCampusToast(context, name == null ? '这个源没有这一集' : '这个源没有「$name」');
-      }
+      stay(name == null ? '这个源没有这一集' : '这个源没有「$name」');
     } on CinemaRuleException catch (error) {
-      if (mounted) {
-        stay();
-        showCampusToast(context, error.message);
-      }
+      stay(error.message);
     } on CinemaHttpException catch (error) {
-      if (mounted) {
-        stay();
-        showCampusToast(context, '这个源${error.message}');
-      }
+      stay('这个源${error.message}');
     } on http.RequestAbortedException {
       return;
+    } catch (error, stack) {
+      campusLog('[CinemaPlayer] action=switch_source errorType=${error.runtimeType}\n$stack');
+      stay('换源失败，请稍后再试');
     }
+  }
+
+  void _retry() {
+    if (!_foreground) return;
+    if (_switchTarget case final target?) {
+      unawaited(_pickSource(target, fresh: true));
+      return;
+    }
+    final start = _retryPosition;
+    if (_error != null) _pauseIntent = false;
+    unawaited(_open(start: start, fresh: true));
+  }
+
+  void _stopWaiting() {
+    _abandon();
+    _openStart = _retryPosition;
+    unawaited(_saves.now());
+    _beginOperation();
+    setState(() {
+      _opening = _stalled = _slow = false;
+      _engineFailed = false;
+      _pauseIntent = true;
+      _error = '已停止等待';
+      _mediaUri = null;
+    });
+    unawaited(_setPlaying(false));
+    if (_playable case final playable?) {
+      _playable = null;
+      widget.service.release(playable);
+    }
+  }
+
+  Future<void> _switchMenu(BuildContext anchor) async {
+    final generation = _generation, foreground = _foregroundGeneration;
+    bool current() => mounted && generation == _generation && foreground == _foregroundGeneration;
+    if (_sources.length <= 1 && !_finding) await _findSources();
+    if (!current() || !anchor.mounted || _sources.length <= 1) return;
+    final picked = await showCampusMenu<CinemaSourceRef>(
+      anchor,
+      items: [for (final ref in _sources) CampusMenuItem(value: ref, label: cinemaSourceLabel(widget.service, ref))],
+      selected: _source,
+    );
+    if (current() && picked != null && !picked.same(_source)) unawaited(_pickSource(picked));
+  }
+
+  void _menuChanged(bool open) {
+    if (mounted) setState(() => _menuOpen = open);
   }
 
   // [人工决策-2026-12-18 17:20:23] 5A 只在全屏持有窗口租约。横片和比例未知时横屏，竖片保持竖屏。
   Future<void> _setFullscreen(bool on) async {
     if (on == _fullscreen) return;
     setState(() => _fullscreen = on);
+    if (!on) _controlsKey.currentState?.cancelGestures();
     try {
       if (on) {
         final landscape = (_aspect ?? 16 / 9) >= 1;
@@ -669,8 +883,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
     _findCancel.complete();
     _abandon();
     _generation++;
-    _cancel?.complete();
-    _warmCancel.complete();
+    _cancelRequest();
+    if (!_warmCancel.isCompleted) _warmCancel.complete();
     if (_playable case final playable?) widget.service.release(playable);
     if (_displayLease case final lease?) {
       unawaited(lease.release().catchError((Object error, StackTrace stack) => campusLog('[CinemaPlayer] action=fullscreen_exit errorType=${error.runtimeType}\n$stack')));
@@ -678,10 +892,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
     _saves.dispose();
     _lifecycle.dispose();
     _slowTimer?.cancel();
-    for (final subscription in _subscriptions) {
-      unawaited(subscription.cancel());
-    }
-    unawaited(_save().whenComplete(() => _engine.dispose()).catchError((Object error, StackTrace stack) => campusLog('[CinemaPlayer] action=dispose errorType=${error.runtimeType}\n$stack')));
+    _detach();
+    unawaited(_save());
+    unawaited(_engine.dispose().catchError((Object error, StackTrace stack) => campusLog('[CinemaPlayer] action=dispose errorType=${error.runtimeType}\n$stack')));
     super.dispose();
   }
 
@@ -698,29 +911,38 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
           children: [
             _engine.view(fit: _fit.fit, ratio: _fit.ratio),
             CinemaPlayerControls(
-              // 换了内核就换一份控件状态（订阅跟着新内核）；倍速与音量由 _switchEngine 带过去。
-              key: ObjectKey(_engine),
+              // 控件在 _bind 重新订阅，倍速和音量由 _switchEngine 带过去。
+              key: _controlsKey,
               player: _engine,
               title: heading,
               subtitle: _current?.name ?? '',
               fullscreen: _fullscreen,
-              busy: (_opening || _stalled) && _error == null,
-              error: _error,
+              busy: _waiting && (_switching || _error == null),
+              error: _switching ? null : _error,
               hint: _slow ? '还在缓冲，可以换个源试试' : null,
               // 手动选的系统播放器打不开时，中间的按钮是「改用 mpv」（同在「播放内核」里选 mpv）。
-              onReload: _engineFailed ? () => unawaited(_chooseEngine(CinemaEngineKind.mpv)) : () => unawaited(_open(start: _engine.state.position, fresh: true)),
+              onReload: _engineFailed ? () => unawaited(_chooseEngine(CinemaEngineKind.mpv)) : _retry,
               reloadLabel: _engineFailed ? '改用 ${CinemaEngineKind.mpv.label}' : '重新载入',
               fit: _fit,
               onFit: (fit) => setState(() => _fit = fit),
               onBack: _fullscreen ? () => unawaited(_setFullscreen(false)) : () => Navigator.maybePop(context),
               onFullscreen: () => unawaited(_setFullscreen(!_fullscreen)),
               onNext: _hasNext ? () => unawaited(_pickEpisode(_road, _episode + 1)) : null,
+              onAutoNext: () => unawaited(_pickEpisode(_road, _episode + 1, automatic: true)),
               episodes: [for (final episode in episodes) episode.name],
               episode: _episode,
               onEpisode: (index) => unawaited(_pickEpisode(_road, index)),
               resumedFrom: _resumedFrom,
               onSeek: _seeked,
               seekable: _engine.seekable,
+              onToggle: _togglePlayback,
+              autoNextAllowed: _canContinue,
+              foreground: _foreground,
+              generation: (_generation, _foregroundGeneration),
+              menuOpen: _menuOpen,
+              onStop: _stopWaiting,
+              onRetry: _retry,
+              onSwitchSource: _switchMenu,
             ),
           ],
         ),
@@ -734,7 +956,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
     return PopScope(
       canPop: !_fullscreen,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) unawaited(_setFullscreen(false));
+        if (didPop) {
+          _leaving = true;
+          _background();
+          _generation++;
+          _cancelRequest();
+          return;
+        }
+        if (!_fullscreen) return;
+        if (_controlsKey.currentState?.handleBack() ?? false) return;
+        unawaited(_setFullscreen(false));
       },
       child: _fullscreen
           ? Scaffold(backgroundColor: Colors.black, body: _stage(heading))
@@ -754,7 +985,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
                             final width = constraints.maxWidth, most = MediaQuery.sizeOf(context).height * cinemaPortraitMaxHeight;
                             // [人工决策-2026-11-21 22:23:30] 竖屏画面区至少 16:9（用户嫌 2.35:1 的电影画面区太小，同主流视频 App 的竖屏播放器）：
                             // 改 11-20 播放器重做时「跟片子的真实比例走」里横片那一半，原来最矮到 9:21；竖片照旧按比例、不超过 cinemaPortraitMaxHeight。
-                            final height = (width / (_aspect ?? 16 / 9)).clamp(min(width * 9 / 16, most), most).toDouble();
+                            final height = (width / (_aspect ?? 16 / 9)).clamp(min(max(192.0, width * 9 / 16), most), most).toDouble();
                             return AnimatedContainer(duration: const Duration(milliseconds: 240), curve: Curves.easeOutCubic, height: height, child: _stage(heading));
                           },
                         ),
@@ -787,7 +1018,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
             runSpacing: CampusGap.small,
             children: [
               OutlinedButton.icon(
-                onPressed: () => unawaited(_open(start: _engine.state.position, fresh: true)),
+                onPressed: _retry,
                 icon: const CampusIcon(CampusIcons.sync),
                 label: const Text('重新载入'),
               ),
@@ -810,7 +1041,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
                       label: '片源',
                       selected: _source,
                       items: [for (final ref in _sources) CampusMenuItem(value: ref, label: cinemaSourceLabel(widget.service, ref))],
-                      onChanged: _opening ? null : (ref) => unawaited(_pickSource(ref)),
+                      onMenuChanged: _menuChanged,
+                      onChanged: (_opening || _switching) && !_slow ? null : (ref) => unawaited(_pickSource(ref)),
                     ),
                     if (cinemaAvailableEngines.length > 1)
                       Divider(height: 1, indent: CampusGap.large, endIndent: CampusGap.large, color: palette.surfaceBorder),
@@ -821,7 +1053,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
                       label: '播放内核',
                       selected: _engine.kind,
                       items: [for (final kind in cinemaAvailableEngines) CampusMenuItem(value: kind, label: kind == cinemaDefaultEngine ? '${kind.label}（推荐）' : kind.label)],
-                      onChanged: _opening ? null : (kind) => unawaited(_chooseEngine(kind)),
+                      onMenuChanged: _menuChanged,
+                      onChanged: (_opening || _switching) && !_slow ? null : (kind) => unawaited(_chooseEngine(kind)),
                     ),
                 ],
               ),
@@ -842,6 +1075,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
                 padding: EdgeInsets.fromLTRB(CampusGap.large, campusFieldGap(context), CampusGap.large, CampusGap.large),
                 child: CampusMenuField<int>(
                   label: '线路',
+                  onOpenChanged: _menuChanged,
                   value: browsing,
                   items: [for (final (index, road) in roads.indexed) CampusMenuItem(value: index, label: road.name)],
                   onChanged: (index) => setState(() => _browsing = index),
@@ -866,6 +1100,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
 String cinemaLogSafe(String message) {
   final text = message
       .replaceAll(RegExp(r'[a-z][a-z0-9+.-]*://\S+', caseSensitive: false), '<地址>')
+      .replaceAll(RegExp(r'\?\S+'), '<参数>')
       .replaceAll(
         RegExp(r'(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?::\d{1,5})?(?![\d.])'),
         '<地址>',
@@ -876,11 +1111,12 @@ String cinemaLogSafe(String message) {
 
 // 设置卡片里的一行（片源、播放内核）：左边名字，右边当前选的、末尾一个箭头，点了从这一行弹出玻璃菜单；打开中（onChanged 为空）变淡、点不动。
 class CinemaSettingRow<T> extends StatelessWidget {
-  const CinemaSettingRow({super.key, required this.label, required this.selected, required this.items, required this.onChanged});
+  const CinemaSettingRow({super.key, required this.label, required this.selected, required this.items, required this.onChanged, this.onMenuChanged});
   final String label;
   final T selected;
   final List<CampusMenuItem<T>> items;
   final ValueChanged<T>? onChanged;
+  final ValueChanged<bool>? onMenuChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -892,8 +1128,13 @@ class CinemaSettingRow<T> extends StatelessWidget {
     return InkWell(
       onTap: enabled
           ? () async {
-              final picked = await showCampusMenu<T>(context, items: items, selected: selected);
-              if (picked != null && picked != selected) onChanged?.call(picked);
+              onMenuChanged?.call(true);
+              try {
+                final picked = await showCampusMenu<T>(context, items: items, selected: selected);
+                if (context.mounted && picked != null && picked != selected) onChanged?.call(picked);
+              } finally {
+                onMenuChanged?.call(false);
+              }
             }
           : null,
       child: Padding(

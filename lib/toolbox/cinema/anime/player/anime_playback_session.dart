@@ -10,6 +10,7 @@ import 'package:superxd/toolbox/cinema/anime/player/anime_oped_bar.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_subtitle_sheet.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
+import 'package:superxd/toolbox/cinema/cinema_playback_truth.dart';
 import 'package:superxd/toolbox/cinema/cinema_player_page.dart' show cinemaFirstFrame;
 
 void logAnimePlayer(String action, Object error, StackTrace stack) {
@@ -35,6 +36,16 @@ final class AnimePlayerInput {
   final _cancel = Completer<void>();
   AnimePlayerMedia? _media, _castMp4;
   bool get _publicationCurrent => download?.isCurrent?.call() ?? true;
+  bool get isAuthorized =>
+      !_cancel.isCompleted &&
+      _publicationCurrent &&
+      source?.isAuthorized?.call() != false &&
+      _media?.isAuthorized?.call() != false;
+
+  void _checkAuthorization() {
+    if (!isAuthorized) throw StateError('播放授权已失效');
+  }
+
   Uri? get castUri => _publicationCurrent ? _castMp4?.url : null;
 
   /// 鸿蒙和 iOS 离线 MP4 仅在用户点投屏后补签回环租约，本机播放始终走私有文件。
@@ -67,21 +78,14 @@ final class AnimePlayerInput {
   Uri? get remoteUrl => _media?.remoteUrl;
   Map<String, String> get externalHeaders => _media?.externalHeaders ?? const {};
   AnimePlayerRequest? get lastRequest => _media?.lastRequest?.call();
-  bool get canCast =>
-      _publicationCurrent &&
-      _media?.isAuthorized?.call() != false &&
-      (_media?.canCast ?? download?.path.endsWith('/video.mp4') == true);
+  bool get canCast => isAuthorized && (_media?.canCast ?? download?.path.endsWith('/video.mp4') == true);
   String get sourceId => source?.sourceId ?? download!.sourceId;
   String get roadKey => source?.roadKey ?? download!.roadKey;
 
   // 无后缀地址偶尔返回 HLS。网关已确认清单时复用同一租约，仅允许这次改用 HLS 类型。
   bool useDetectedPlaylist() {
     final media = _media;
-    if (media == null ||
-        media.playlist ||
-        _playlist != null ||
-        _cancel.isCompleted ||
-        media.isAuthorized?.call() == false) {
+    if (media == null || media.playlist || _playlist != null || !isAuthorized) {
       return false;
     }
     final replacement = media.detectedPlaylist?.call();
@@ -96,12 +100,13 @@ final class AnimePlayerInput {
   }
 
   Future<void> resolve([Future<AnimePlayerMedia> Function(String path)? offlineHls]) async {
-    if (_media != null || _cancel.isCompleted) return;
+    if (_cancel.isCompleted) return;
+    _checkAuthorization();
+    if (_media != null) return;
     if (download != null) {
-      if (!_publicationCurrent) throw StateError('离线成品已撤销');
       await download!.verify?.call();
       if (_cancel.isCompleted) return;
-      if (!_publicationCurrent) throw StateError('离线成品已撤销');
+      _checkAuthorization();
     }
     final AnimePlayerMedia media;
     if (source case final selected?) {
@@ -117,18 +122,18 @@ final class AnimePlayerInput {
       return;
     }
     _media = media;
+    _checkAuthorization();
   }
 
   Future<void> open(CinemaEngine engine, Duration start) async {
-    if (_cancel.isCompleted) throw StateError('已取消播放');
-    if (!_publicationCurrent) throw StateError('离线成品已撤销');
+    _checkAuthorization();
     if (download case final file? when _media == null) {
-      await engine.openLocal(file.path, start: start);
+      await engine.prepareMedia(file.path, const {}, start: start, local: true);
     } else {
       final media = _media!;
-      await engine.open(url!.toString(), const {}, start: start, playlist: media.playlist || _playlist != null);
+      await engine.prepareMedia(url!.toString(), const {}, start: start, playlist: media.playlist || _playlist != null);
     }
-    if (!_publicationCurrent) throw StateError('离线成品已撤销');
+    _checkAuthorization();
   }
 
   Future<void> release() async {
@@ -139,6 +144,8 @@ final class AnimePlayerInput {
 
 /// 媒体时钟和绘制层跟随本路内核。低频位置事件只校时，不触发整页布局。
 final class AnimePlaybackSession {
+  static const _commandLimit = Duration(seconds: 4);
+
   AnimePlaybackSession({
     required this.input,
     required this.engine,
@@ -151,6 +158,7 @@ final class AnimePlaybackSession {
     required this.onSeek,
     required this.sendChat,
     required this.searchDanDan,
+    this.canSave,
     AnimeDanDanMatch? matchDanDan,
     bool Function()? danmakuAutoAllowed,
     Duration Function()? now,
@@ -169,7 +177,7 @@ final class AnimePlaybackSession {
       searchDanDan: searchDanDan,
       matchDanDan: matchDanDan,
       danmakuAutoAllowed: danmakuAutoAllowed,
-    );
+    )..canSave = canSave;
     final streams = engine.stream;
     _subscriptions
       ..add(
@@ -182,7 +190,7 @@ final class AnimePlaybackSession {
             finishAnimePlayer(
               'pause_error',
               () => _commands.synchronized(() async {
-                if (!_disposed && engine.state.playing) await engine.playOrPause();
+                if (!_disposed && engine.state.playing) await engine.setPlaying(false).timeout(_commandLimit);
               }),
             ),
           );
@@ -193,20 +201,23 @@ final class AnimePlaybackSession {
       ..add(
         streams.position.listen((value) {
           if (_disposed || failed) return;
+          _verifySeek?.call();
           if (!_ready) {
             _checkFrame(value);
             return;
           }
-          position = value;
-          clock.update(position: value);
-          _tick();
+          _moved(value);
         }),
       )
       ..add(
         streams.duration.listen((value) {
           if (_disposed || failed || value <= Duration.zero || duration == value) return;
           duration = value;
-          if (!_ready) return;
+          _checkCut();
+          if (!_ready) {
+            _checkFrame();
+            return;
+          }
           _calibrate();
           _tick();
           onState();
@@ -226,7 +237,9 @@ final class AnimePlaybackSession {
       )
       ..add(
         streams.buffering.listen((busy) {
-          if (_disposed || failed) return;
+          if (_disposed || failed || _nativeBuffering == busy) return;
+          _nativeBuffering = busy;
+          _resetAdvance();
           clock.update(buffering: busy);
           _tick();
           if (_ready) onState();
@@ -235,13 +248,21 @@ final class AnimePlaybackSession {
       ..add(
         streams.playing.listen((playing) {
           if (_disposed || failed) return;
-          if (!_ready) {
-            // mpv 的起播事件可晚于 open。暂停交接不能等到画面就绪才停掉声音。
-            if (playing && _allowClock?.call() == false) {
-              unawaited(finishAnimePlayer('pause_candidate', () => setPlaying(false)));
+          _verifyPlay?.call();
+          if (!playing) _rejectedPlay = false;
+          if (playing && (_wantsPlay == false || _allowClock != null && !_canStart)) {
+            // 失效的起播可能晚于暂停完成，只有新的上升沿才允许补停一次。
+            if (!_rejectedPlay) {
+              _rejectedPlay = true;
+              unawaited(finishAnimePlayer('pause_late', () => setPlaying(false)));
             }
             return;
           }
+          if (!_ready) {
+            _checkFrame();
+            return;
+          }
+          if (!playing) _resetAdvance();
           clock.update(playing: playing);
           _tick();
           onState();
@@ -250,6 +271,7 @@ final class AnimePlaybackSession {
       ..add(
         streams.completed.listen((done) {
           if (!done || !_ready || _disposed || failed) return;
+          if (_seeking || provisionalPosition) return;
           if (duration > Duration.zero) position = duration;
           clock.update(position: position, playing: false);
           onEnded?.call();
@@ -263,6 +285,7 @@ final class AnimePlaybackSession {
   final AnimePlayerInput input;
   final AnimeWorkspacePort workspace;
   final AnimeSettings settings;
+  final bool Function()? canSave;
   final AnimeMediaClock clock;
   final void Function() onState, onFailure, onShaderError;
   final void Function()? onEnded;
@@ -275,15 +298,24 @@ final class AnimePlaybackSession {
   late final AnimeDanmakuSession comments;
   AnimeOpEdController? segments;
   Duration position = Duration.zero, duration = Duration.zero, _start = Duration.zero;
+  double _baseRate = 1;
+  double get baseRate => _baseRate;
   int? _width, _height;
   bool Function()? _allowClock;
+  bool get _canStart => !clampedToEnd && _allowClock?.call() == true && input.isAuthorized;
   bool _ready = false, _disposed = false, failed = false, _reported = false;
+  bool _nativeBuffering = false, _seeking = false;
   bool get playing => clock.playing && !failed;
   bool get buffering => clock.buffering && !failed;
 
-  final _identified = Completer<void>(), _stopped = Completer<void>();
+  var _identified = Completer<void>();
+  final _stopped = Completer<void>();
 
   void _stopPreparing() {
+    _resetAdvance();
+    for (final pending in _pending.toList()) {
+      if (!pending.isCompleted) pending.complete();
+    }
     if (!_stopped.isCompleted) _stopped.complete();
     _finishWaiting();
   }
@@ -298,12 +330,106 @@ final class AnimePlaybackSession {
     if (!_identified.isCompleted) _identified.complete();
   }
 
-  // 容器片长和 seek 到起点都不能证明已出画。暂停时不以迟到的进度代替真实视频尺寸。
+  // 更短剪辑可能把旧位置直接夹到片尾，或只让它进入原本未达到的完播区。
+  // 两者都要等用户选择新位置或真实推进才写回，只有越界时需要阻止自动起播。
+  Duration? _previousDuration;
+  bool _provisional = false, _clamped = false;
+  bool get provisionalPosition => _provisional;
+  bool get clampedToEnd => _clamped;
+
+  // 换到短剪辑后又换源时，应当沿用最近一次可确认的观看进度。
+  Duration get handoverPosition => provisionalPosition ? _start : position;
+  Duration get handoverDuration => provisionalPosition ? _previousDuration ?? duration : duration;
+
+  void _checkCut() {
+    if (duration <= Duration.zero) return;
+    final before = _previousDuration;
+    bool completed(Duration cut) =>
+        AnimeWatchProgress.isCompleted(positionMs: _start.inMilliseconds, durationMs: cut.inMilliseconds);
+    final wasClamped = clampedToEnd;
+    _clamped = _start >= duration;
+    _provisional = _clamped || before != null && before > duration && !completed(before) && completed(duration);
+    if (!clampedToEnd) return;
+    position = duration;
+    if (!wasClamped && (_ready || _allowClock != null) && engine.state.playing) {
+      unawaited(finishAnimePlayer('pause_cut', () => setPlaying(false)));
+    }
+  }
+
+  Duration _withinCut(Duration value) {
+    if (value.isNegative) return Duration.zero;
+    return duration > Duration.zero && value > duration ? duration : value;
+  }
+
+  int _advances = 0;
+  Duration _anchor = Duration.zero;
+  Timer? _stall;
+
+  void _resetAdvance() {
+    _advances = 0;
+    _anchor = position;
+    _stall?.cancel();
+    _stall = null;
+  }
+
+  void _moved(Duration value) {
+    if (_seeking || _expiredSeeks.remove(value)) return;
+    final previous = position;
+    position = _withinCut(value);
+    final wasBuffering = buffering;
+    final wasProvisional = _provisional;
+    // 只有本路时钟多次向前，才推翻原生缓冲信号。切媒体、跳转、暂停均重置采样。
+    if (_nativeBuffering || _provisional) {
+      final delta = position - previous;
+      if (!playing || delta.isNegative || delta > CinemaPlaybackTruth.playingWindow) {
+        _resetAdvance();
+      } else if (delta > Duration.zero && ++_advances >= 2 && position - _anchor >= CinemaPlaybackTruth.playingLead) {
+        if (_provisional) {
+          _provisional = _clamped = false;
+          _start = Duration.zero;
+        }
+        if (_nativeBuffering) {
+          _stall?.cancel();
+          // 内核可能始终不撤 buffering。后续真的停住时仍要冻结弹幕。
+          _stall = Timer(CinemaPlaybackTruth.seekTolerance, () {
+            _resetAdvance();
+            if (!_nativeBuffering || !playing || _disposed) return;
+            clock.update(position: position, buffering: true);
+            _tick();
+            onState();
+          });
+        }
+      }
+    }
+    clock.update(position: position, buffering: _nativeBuffering && _stall == null);
+    _tick();
+    if (wasBuffering != buffering || wasProvisional != _provisional) onState();
+  }
+
+  // 短跳时按本次距离缩小容差，避免把原处不动误当成成功，尤其是暂停时 0→1 秒。
+  bool _atTarget(Duration target, {Duration previous = Duration.zero}) {
+    final fraction = (target - previous).abs() ~/ 8;
+    const maximum = CinemaPlaybackTruth.seekTolerance;
+    final tolerance = fraction < maximum ? fraction : maximum;
+    return (_withinCut(engine.state.position) - target).abs() <= tolerance;
+  }
+
+  // 播放时宽高只是容器元数据。暂停交接没有推进事件，要求尺寸就绪且实际落在续播点附近。
   void _checkFrame([Duration? at]) {
     if (_identified.isCompleted || _allowClock == null) return;
+    if (!input.isAuthorized) {
+      _finishWaiting();
+      return;
+    }
     final video = (_width ?? 0) > 0 && (_height ?? 0) > 0;
-    if (video ||
-        at != null && _allowClock!() && engine.state.playing && cinemaFirstFrame(at, start: _start, firstSeen: null)) {
+    final playing = engine.state.playing;
+    final rendered = switch (engine) {
+      CinemaRenderedFrame(hasRenderedFrame: true) => true,
+      _ => false,
+    };
+    final advanced = at != null && cinemaFirstFrame(at, start: _start, firstSeen: null);
+    final paused = !playing && video && (_start == Duration.zero || _atTarget(_withinCut(_start)));
+    if (_canStart ? playing && (rendered || advanced) : paused) {
       _elapsed.stop();
       _finishWaiting();
     }
@@ -314,42 +440,58 @@ final class AnimePlaybackSession {
     required bool Function() play,
     required double rate,
     required double volume,
+    Duration? previousDuration,
   }) async {
+    // 保留旧宿主传入的目标音量，激活前绝不提前出声。
+    _restoreVolume = volume;
     _start = start;
+    _previousDuration = previousDuration;
     await input.open(engine, start);
     if (_disposed || failed) return;
-    if (!play()) await setPlaying(false);
+    // 各平台先准备，再静音起播。应用前台、定时和授权都可能在准备或调速时变化。
+    if (engine.state.volume != 0) await engine.setVolume(0);
     if (_disposed || failed) return;
     if (engine.state.rate != rate) await engine.setRate(rate);
-    if (!_disposed && !failed && engine.state.volume != volume) await engine.setVolume(volume);
     if (_disposed || failed) return;
-    // mpv 打开成功只表示入队。尺寸可能已随 open 返回，也可能在后续事件中分开到达。
+    input._checkAuthorization();
     final opened = engine.state;
+    _baseRate = opened.rate;
+    if (opened.duration > Duration.zero) duration = opened.duration;
+    _checkCut();
     _width ??= opened.width;
     _height ??= opened.height;
     _allowClock = play;
-    _checkFrame(opened.position);
+    await setPlaying(_canStart, canPlay: () => _canStart);
+    if (_disposed || failed) return;
+    _checkFrame(engine.state.position);
     await _identified.future;
     if (_disposed || failed) return;
-    if (!play() && engine.state.playing) await setPlaying(false);
+    input._checkAuthorization();
+    if (!_canStart && engine.state.playing) await setPlaying(false);
     if (_disposed || failed) return;
+    input._checkAuthorization();
     final state = engine.state;
     if (state.duration > Duration.zero) duration = state.duration;
-    position = start > Duration.zero && state.position == Duration.zero ? start : state.position;
-    if (duration > Duration.zero && position > duration) position = duration;
+    position = _withinCut(start > Duration.zero && state.position == Duration.zero ? start : state.position);
+    _checkCut();
     clock.update(position: position, playing: state.playing, playbackRate: state.rate, sourceChanged: true);
   }
 
+  double _restoreVolume = 0;
+
   void activate(void Function() onSubtitleError) {
-    if (_ready || _disposed || failed || !_identified.isCompleted || !input._publicationCurrent) {
+    if (_ready || _disposed || failed || !_identified.isCompleted || !input.isAuthorized || canSave?.call() == false) {
       throw const CinemaEngineException('候选画面尚不可用');
     }
     _allowClock = null;
     _ready = true;
     recordRoute(true);
+    if (_restoreVolume > 0) {
+      unawaited(finishAnimePlayer('volume', () => command(() => engine.setVolume(_restoreVolume))));
+    }
     final state = engine.state;
-    if (state.position > Duration.zero) position = state.position;
-    if (duration > Duration.zero && position > duration) position = duration;
+    if (state.position > Duration.zero) position = _withinCut(state.position);
+    _resetAdvance();
     clock.update(position: position, playing: state.playing);
     _calibrate();
     _tick();
@@ -369,10 +511,15 @@ final class AnimePlaybackSession {
     if (duration <= Duration.zero) return;
     final explicit = input.source?.cutKey ?? input.download?.cutKey;
     // [人工决策-2026-12-23 19:05:06] 按番、季和剪辑版隔离，只跳播放轴。
-    // 未提供剪辑标识时，同一线路按实际片长区分，防止等长的其他版本误用本路标记。
+    // 旧标记没有来源条目摘要。只有身份仍为原键才沿用，不能把同线路同片长当成同一剪辑。
     final key = explicit != null && explicit.isNotEmpty
         ? explicit
-        : animePlayerCutKey(input.sourceId, input.roadKey, duration);
+        : animePlayerCutKey(
+            input.sourceId,
+            input.roadKey,
+            duration,
+            sourceDigest: input.source?.sourceDigest ?? input.download?.sourceDigest,
+          );
     if (segments?.cutKey == key) return;
     final mode = segments?.mode ?? settings.skipMode;
     segments?.dispose();
@@ -388,44 +535,152 @@ final class AnimePlaybackSession {
   }
 
   void _tick() {
-    if (_ready && !_disposed && !failed) segments?.update(position, duration, clock.advancing);
+    if (_ready && !_disposed && !failed && !provisionalPosition) {
+      segments?.update(position, duration, clock.advancing);
+    }
   }
 
   final _commands = AnimeSyncLock();
+  final _pending = <Completer<void>>{};
+  final _expiredSeeks = <Duration>{};
+  void Function()? _verifySeek, _verifyPlay;
+  int _playRevision = 0;
+  bool? _wantsPlay;
+  bool _rejectedPlay = false;
+
+  // 命令回执只代表原生调用返回。播放和跳转还要核对状态，超时后只认已经观察到的结果。
+  // 解除等待时一并移除验收回调；迟到的 Future 不能修改新命令的时钟或触发重试。
+  Future<void> _wait(
+    Future<void> operation, {
+    bool Function()? applied,
+    bool seek = false,
+  }) async {
+    final done = Completer<void>();
+    _pending.add(done);
+    var returned = false;
+    void verify() {
+      if (!done.isCompleted && returned && (applied == null || applied())) done.complete();
+    }
+
+    if (applied != null) {
+      if (seek) {
+        _verifySeek = verify;
+      } else {
+        _verifyPlay = verify;
+      }
+    }
+    unawaited(operation.then<void>((_) {
+      returned = true;
+      verify();
+    }, onError: (Object error, StackTrace stack) {
+      if (!done.isCompleted) done.completeError(error, stack);
+    }));
+    try {
+      await done.future.timeout(_commandLimit);
+    } on TimeoutException {
+      if (applied?.call() != true) rethrow;
+    } finally {
+      if (!done.isCompleted) done.complete();
+      _pending.remove(done);
+      if (_verifySeek == verify) _verifySeek = null;
+      if (_verifyPlay == verify) _verifyPlay = null;
+    }
+  }
+
   Future<void> command(Future<void> Function() run) => _commands.synchronized(() async {
-    if (!_disposed && !failed) await run();
+    if (_disposed || failed) return;
+    input._checkAuthorization();
+    await _wait(run());
   });
 
-  Future<void> seek(Duration target) => command(() async {
-    if (duration > Duration.zero && target > duration) target = duration;
-    if (target.isNegative) target = Duration.zero;
+  Future<void> seek(Duration target, {bool handover = false}) => _commands.synchronized(() async {
+    if (_disposed || failed) return;
+    final bounded = _withinCut(target);
+    final previous = _withinCut(engine.state.position);
     final paused = !engine.state.playing;
-    await engine.seek(target);
+    _seeking = true;
+    _expiredSeeks.remove(bounded);
+    _resetAdvance();
+    try {
+      await _wait(
+        engine.seek(bounded),
+        applied: () => _atTarget(bounded, previous: previous),
+        seek: true,
+      );
+    } on TimeoutException {
+      // 旧内核的事件没有命令号，排除超时命令迟报的落点。只保留最近几次，主动再跳时清除。
+      if (_expiredSeeks.length == 4) _expiredSeeks.remove(_expiredSeeks.first);
+      _expiredSeeks.add(bounded);
+      rethrow;
+    } finally {
+      _seeking = false;
+    }
     if (_disposed || failed) return;
-    if (paused && engine.state.playing) await engine.playOrPause();
+    if (paused && engine.state.playing) await _wait(engine.setPlaying(false));
     if (_disposed || failed) return;
-    position = target;
-    clock.update(position: target, playing: engine.state.playing, seek: true);
+    _start = handover ? target : Duration.zero;
+    _provisional = false;
+    position = bounded;
+    _checkCut();
+    _resetAdvance();
+    clock.update(position: position, playing: engine.state.playing, buffering: _nativeBuffering, seek: true);
     _tick();
+    if (_ready) onState();
   });
 
-  Future<void> setPlaying(bool value, {bool Function()? canPlay}) => command(() async {
-    if (value && canPlay?.call() == false) return;
-    if (engine.state.playing != value) await engine.playOrPause();
-    if (_disposed || failed) return;
-    clock.update(playing: engine.state.playing);
-    _tick();
-    onState();
-  });
+  Future<void> setPlaying(bool value, {bool Function()? canPlay}) async {
+    final interruptPlay = !value && _verifyPlay != null && engine is CinemaPreparedEngine;
+    final revision = ++_playRevision;
+    _wantsPlay = value;
+    // 旧画面暂停时可以凭尺寸准备候选。若恢复字幕期间用户点了播放，须重新等真实出画。
+    final needFrame = !_ready && value && _identified.isCompleted && !_disposed && !failed;
+    if (needFrame) {
+      _identified = Completer<void>();
+      _start = position;
+    }
+    Future<void> apply() async {
+      if (_disposed || failed || revision != _playRevision) return;
+      if (value && (canPlay?.call() == false || !input.isAuthorized)) {
+        _wantsPlay = false;
+        _checkFrame();
+        return;
+      }
+      if (interruptPlay || engine.state.playing != value) {
+        await _wait(engine.setPlaying(value), applied: () => engine.state.playing == value);
+      }
+      if (_disposed || failed || revision != _playRevision) return;
+      if (value && (canPlay?.call() == false || !input.isAuthorized)) {
+        _wantsPlay = false;
+        if (engine.state.playing) await _wait(engine.setPlaying(false), applied: () => !engine.state.playing);
+      }
+      if (_disposed || failed || revision != _playRevision) return;
+      if (!_ready) {
+        _checkFrame(engine.state.position);
+        return;
+      }
+      clock.update(playing: engine.state.playing);
+      _tick();
+      onState();
+    }
 
-  Future<void> setRate(double value) => command(() async {
-    await engine.setRate(value);
-    if (!_disposed) clock.update(playbackRate: engine.state.rate);
+    // 后台暂停不应排在慢跳转之后。旧式 toggle 仍与前一条播放命令串行，避免反向误切。
+    await (interruptPlay || !value && _seeking ? apply() : _commands.synchronized(apply));
+    if (needFrame && revision == _playRevision && _canStart) await _identified.future;
+  }
+
+  Future<void> setRate(double value, {bool temporary = false}) => _commands.synchronized(() async {
+    if (_disposed || failed) return;
+    await _wait(engine.setRate(value));
+    if (_disposed || failed) return;
+    final applied = engine.state.rate;
+    if (!temporary) _baseRate = applied;
+    clock.update(playbackRate: applied);
   });
 
   void recordRoute(bool success) {
     final source = input.source;
-    if (_reported || source == null || settings.incognito) return;
+    bool allowed() => !_disposed && input.isAuthorized && canSave?.call() != false;
+    if (_reported || source == null || settings.incognito || !allowed()) return;
     _reported = true;
     final elapsed = _elapsed.elapsedMilliseconds;
     try {
@@ -435,7 +690,9 @@ final class AnimePlaybackSession {
     }
     unawaited(
       finishAnimePlayer('route_stat', () async {
+        if (!allowed()) return;
         final stats = await workspace.listRouteStats(source.sourceId);
+        if (!allowed()) return;
         final last = stats.where((s) => s.roadKey == source.roadKey).firstOrNull;
         await workspace.saveRouteStat(
           AnimeRouteStat(

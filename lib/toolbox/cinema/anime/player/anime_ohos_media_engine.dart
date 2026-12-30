@@ -10,7 +10,7 @@ typedef AnimeResolutionState = ({bool supported, bool enabled});
 typedef _Surface = ({int id, int? width, int? height});
 
 /// 每次换源新建独立端口。候选播放器与当前画面并存，直到内核准备成功。
-final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine {
+final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine, CinemaPreparedEngine {
   AnimeOhosMediaEngine(this._port);
   final AnimeOhosMediaPort _port;
   final _surface = ValueNotifier<_Surface?>(null);
@@ -22,6 +22,8 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
   int _position = 0, _duration = 0;
   double _rate = 1, _volume = 100;
   bool _playing = false, _muted = false, _prepared = false;
+  int _playRevision = 0, _rateRevision = 0, _volumeRevision = 0, _audioRevision = 0;
+  double? _appliedVolume;
   List<CinemaTrack> _tracks = const [];
   (int, int)? _window;
 
@@ -113,6 +115,19 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
     Duration start = Duration.zero,
     bool playlist = false,
   }) async {
+    final revision = _playRevision;
+    await prepareMedia(uri, headers, start: start, playlist: playlist);
+    if (!_disposed && !_terminated && revision == _playRevision) await setPlaying(true);
+  }
+
+  @override
+  Future<void> prepareMedia(
+    String uri,
+    Map<String, String> headers, {
+    Duration start = Duration.zero,
+    bool playlist = false,
+    bool local = false,
+  }) async {
     if (_disposed || _uri != null || headers.isNotEmpty) throw const CinemaEngineException('无效播放请求');
     _uri = uri;
     _events = _port.events.listen(
@@ -126,34 +141,37 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
     if (_disposed || _terminated) return;
     if (_surface.value == null) throw const CinemaEngineException('未取得播放器纹理');
     _prepared = true;
-    if (_muted) await setVolume(_volume);
-    if (!_disposed && start > Duration.zero) await seek(start);
-    if (!_disposed) await _setPlaying(true);
+    if (_muted || _volume != 100) await setVolume(_volume);
+    if (!_disposed && !_terminated && start > Duration.zero) await seek(start);
   }
 
   @override
   Future<void> openLocal(String path, {Duration start = Duration.zero}) => open(path, const {}, start: start);
 
   @override
-  Future<void> seek(Duration target) async {
+  Future<void> seek(Duration target) {
+    // AVPlayer.seek 只提交请求，真实落点由 timeUpdate 或 seekDone 回读。会话负责核对目标和等待时限。
     final ms = target.inMilliseconds.clamp(0, _duration > 0 ? _duration : 2147483647);
-    await _port.command('seek', {'position': ms});
-    _accept({'position': ms});
-  }
-
-  Future<void> _setPlaying(bool play) async {
-    if (_terminated) throw const CinemaEngineException('系统播放器已停止');
-    await _port.command(play ? 'play' : 'pause');
-    _accept({'playing': play});
+    return _port.command('seek', {'position': ms});
   }
 
   @override
-  Future<void> playOrPause() => _setPlaying(!_playing);
+  Future<void> setPlaying(bool play) async {
+    final revision = ++_playRevision;
+    if (_terminated || _disposed) throw const CinemaEngineException('系统播放器已停止');
+    if (!_prepared) return;
+    await _port.command(play ? 'play' : 'pause');
+    if (revision == _playRevision) _accept({'playing': play});
+  }
+
+  @override
+  Future<void> playOrPause() => setPlaying(!_playing);
 
   @override
   Future<void> setRate(double rate) async {
+    final revision = ++_rateRevision;
     final applied = await _port.setRate(rate);
-    if (!_disposed && !_terminated) _rate = applied;
+    if (!_disposed && !_terminated && revision == _rateRevision) _rate = applied;
   }
 
   Future<void> muteForCast(bool muted) async {
@@ -163,7 +181,15 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
 
   @override
   Future<void> setVolume(double volume) async {
-    await _port.command('setVolume', {'volume': _muted ? 0.0 : volume / 100});
+    final revision = ++_volumeRevision;
+    final target = _muted ? 0.0 : volume / 100;
+    // 候选静音和投屏静音可以同时生效，投屏解除后只恢复会话确认的音量。
+    if (_prepared && _appliedVolume != target) {
+      _appliedVolume = null;
+      await _port.command('setVolume', {'volume': target});
+      if (_disposed || _terminated || revision != _volumeRevision) return;
+      _appliedVolume = target;
+    }
     _volume = volume;
   }
 
@@ -173,7 +199,9 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
   @override
   Future<void> selectAudioTrack(String id) async {
     if (!_tracks.any((track) => track.id == id)) throw const CinemaEngineException('音轨不可用');
+    final revision = ++_audioRevision;
     await _port.command('selectAudioTrack', {'index': int.parse(id)});
+    if (_disposed || _terminated || revision != _audioRevision) return;
     _tracks = [for (final track in _tracks) CinemaTrack(id: track.id, label: track.label, selected: track.id == id)];
   }
 

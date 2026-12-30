@@ -26,6 +26,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_episodes.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_overlays.dart';
 
 /// 片名只交给启用的扩展，选择搜索结果后才加载分集。
 Future<void> showAnimeSourceSheet(
@@ -51,9 +52,10 @@ Future<void> _showPicker(
   bool batch,
 ) async {
   final generation = service.dataGeneration;
-  final openDetail = await service.pushSheet<bool>(
-    context,
-    (_) => AnimeSourceSheet(service: service, subject: subject, target: target, initialBatch: batch),
+  final openDetail = await showAnimePlayerSheet<bool>(
+    context: context,
+    service: service,
+    builder: (_) => AnimeSourceSheet(service: service, subject: subject, target: target, initialBatch: batch),
   );
   if (openDetail == true && context.mounted && generation == service.dataGeneration) {
     await openAnimeDetailAfterPlayback(context, service, subject);
@@ -488,7 +490,7 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
   Future<void> _edit([_SourceRow? row]) async {
     _autoExpand = false;
     if (_fetching != null) setState(_cancelChapters);
-    final query = await showCampusDialog<String>(
+    final query = await showAnimePlayerDialog<String>(
       context: context,
       builder: (_) => _KeywordDialog(
         name: row?.item.name ?? '换个名字搜',
@@ -724,7 +726,7 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       request,
       confirmLegacy: () async {
         if (!mounted || !active()) return null;
-        final choice = await showCampusDialog<bool>(
+        final choice = await showAnimePlayerDialog<bool>(
           context: context,
           builder: (dialog) => CampusGlassDialog(
             title: const Text('发现旧版下载'),
@@ -775,7 +777,7 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
   Future<void> _menu(BuildContext anchor) async {
     _autoExpand = false;
     if (_fetching != null) setState(_cancelChapters);
-    final action = await showCampusMenu<_Menu>(
+    final action = await showAnimePlayerMenu<_Menu>(
       anchor,
       items: const [
         CampusMenuItem(value: _Menu.manage, label: '管理番源', icon: CampusIcons.toolbox),

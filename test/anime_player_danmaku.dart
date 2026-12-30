@@ -35,6 +35,8 @@ class _DanmakuWorkspace extends Fake implements AnimeGatewayPort {
   final rules = <AnimeShieldRule>[];
   final requests = <int>[];
   final started = Completer<void>();
+  bool failMapRead = false;
+  Completer<void>? delayMapRead;
   Completer<List<AnimeDanmakuItem>>? pending;
   List<AnimeDanmakuItem> comments = const [
     AnimeDanmakuItem(timeSec: 0, text: '开场', source: AnimeDanmakuSource.danDan),
@@ -49,12 +51,17 @@ class _DanmakuWorkspace extends Fake implements AnimeGatewayPort {
   @override
   Future<void> saveShieldRule(AnimeShieldRule rule) async => rules.add(rule);
   @override
+  Future<void> deleteShieldRule(String ruleId) async => rules.removeWhere((rule) => rule.ruleId == ruleId);
+  @override
   Future<AnimeDanmakuMap?> loadDanmakuMap(
     String subjectId,
     String episodeId,
-  ) async => mapping?.subjectId == subjectId && mapping?.episodeId == episodeId
-      ? mapping
-      : null;
+  ) async {
+    if (failMapRead) throw StateError('读取失败');
+    if (delayMapRead case final delay?) await delay.future;
+    return mapping?.subjectId == subjectId && mapping?.episodeId == episodeId ? mapping : null;
+  }
+
   @override
   Future<void> saveDanmakuMap(AnimeDanmakuMap value) async => mapping = value;
   @override
@@ -174,6 +181,142 @@ void registerDanmakuTests() {
       expect(find.text('房间聊天'), findsNothing);
       expect(workspace.requests, isEmpty);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('弹幕映射未知时不写偏移或匹配，重试恢复原有分集', (tester) async {
+      final workspace = _DanmakuWorkspace()..failMapRead = true;
+      final original = workspace.mapping;
+      final session = _session(
+        workspace,
+        tester: tester,
+        danmakuAutoAllowed: () => true,
+        matchDanDan: (_, _) async => 999,
+      );
+      await session.initialize();
+      await session.setOffset(500);
+      await session.mapEpisode(789);
+      expect(workspace.mapping, same(original));
+      expect(workspace.requests, isEmpty);
+      await tester.pumpWidget(
+        MaterialApp(theme: campusTheme(), home: Scaffold(body: session.panel())),
+      );
+      expect(find.text('弹幕映射读取失败'), findsOneWidget);
+      expect(find.byTooltip('偏移归零'), findsNothing);
+      expect(find.text('手动选择剧集'), findsNothing);
+      workspace.failMapRead = false;
+      await tester.tap(find.text('重试读取设置'));
+      await tester.pumpAndSettle();
+      expect(find.text('弹幕映射读取失败'), findsNothing);
+      expect(find.byTooltip('偏移归零'), findsOneWidget);
+      expect(workspace.requests, [17]);
+      await session.setOffset(1500);
+      expect(workspace.mapping?.provider, 'danDan');
+      expect(workspace.mapping?.danDanEpisodeId, 17);
+      expect(workspace.mapping?.offsetMs, 1500);
+    });
+
+    testWidgets('映射重读成功替换临时线路弹幕，仍使用原分集', (tester) async {
+      final workspace = _DanmakuWorkspace()..failMapRead = true;
+      final session = _session(
+        workspace,
+        tester: tester,
+        danmakuAutoAllowed: () => true,
+        sidecar: (_, {required automatic}) async => utf8.encode('<i><d p="0,5,18,255">线路</d></i>'),
+      );
+      await session.initialize();
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: Scaffold(body: session.panel())));
+      expect(find.text('线路附带 1 条'), findsOneWidget);
+      workspace.failMapRead = false;
+      await tester.tap(find.text('重试读取设置'));
+      await tester.pumpAndSettle();
+      expect(workspace.requests, [17]);
+      expect(find.text('弹弹play 1 条'), findsOneWidget);
+      expect(find.text('线路附带 1 条'), findsNothing);
+    });
+
+    test('工作区切换时丢弃排队的映射、偏移和屏蔽词，收尾等到队列清空', () async {
+      final delay = Completer<void>();
+      final workspace = _DanmakuWorkspace()..delayMapRead = delay;
+      final original = workspace.mapping;
+      var active = true, flushed = false;
+      final session = _session(workspace)..canSave = () => active;
+      final ready = session.initialize();
+      final writes = [
+        session.mapEpisode(88),
+        session.setOffset(500),
+        session.addShield('过滤'),
+        session.flushSettings().then<void>((_) => flushed = true),
+      ];
+      await Future<void>.delayed(Duration.zero);
+      expect(flushed, isFalse);
+      active = false;
+      delay.complete();
+      await Future.wait([ready, ...writes]);
+      expect(flushed, isTrue);
+      expect(workspace.mapping, same(original));
+      expect(workspace.rules, isEmpty);
+      expect(workspace.requests, isEmpty);
+    });
+
+    testWidgets('屏蔽词删除确认期间切换工作区，旧弹层不能修改新工作区', (tester) async {
+      final workspace = _DanmakuWorkspace();
+      var active = true;
+      final session = _session(workspace, tester: tester)..canSave = () => active;
+      await session.initialize();
+      await session.addShield('过滤');
+      await tester.pumpWidget(
+        MaterialApp(theme: campusTheme(), home: Scaffold(body: session.panel())),
+      );
+      for (final target in [find.text('更多弹幕设置'), find.text('屏蔽词（1）'), find.byTooltip('管理屏蔽词')]) {
+        await tester.ensureVisible(target);
+        await tester.pumpAndSettle();
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(find.text('删除'));
+      await tester.pumpAndSettle();
+      expect(find.text('删除屏蔽词？'), findsOneWidget);
+      active = false;
+      await tester.tap(find.text('删除'));
+      await tester.pumpAndSettle();
+      expect(workspace.rules.single.pattern, '过滤');
+    });
+
+    testWidgets('字幕占满画面时展示提示，恢复时给最小区域一条轨道', (tester) async {
+      final workspace = _DanmakuWorkspace()
+        ..settings = const AnimeSettings(danmakuEnabled: true, danmakuArea: .125);
+      final bottom = ValueNotifier<double>(0);
+      final session = _session(workspace, tester: tester, avoid: bottom);
+      await session.initialize();
+      session.clock.update(playing: true);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: Scaffold(
+            body: Column(
+              children: [
+                SizedBox(width: 360, height: 202.5, child: session.overlay()),
+                Expanded(child: SizedBox(width: 320, child: session.panel())),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(session.controller.snapshot.single.lane, 0);
+      final label = find.text('字号 20');
+      final slider = find.byType(CampusSlider).first;
+      expect(tester.getCenter(label).dy, closeTo(tester.getCenter(slider).dy, .1));
+      expect(tester.getSize(slider).height, 48);
+      final hint = find.text('字幕占满画面，暂时无法显示弹幕');
+      bottom.value = 1;
+      await tester.pump();
+      expect(session.controller.snapshot, isEmpty);
+      expect(hint, findsOneWidget);
+      bottom.value = 0;
+      await tester.pump();
+      expect(hint, findsNothing);
+      expect(session.controller.snapshot.single.lane, 0);
     });
 
     testWidgets('面板微调与大步偏移即时同步，归零不触发额外请求', (tester) async {

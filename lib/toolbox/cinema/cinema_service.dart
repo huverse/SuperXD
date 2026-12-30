@@ -43,13 +43,20 @@ class CinemaRulesFeed {
 }
 
 class CinemaPlayable {
-  const CinemaPlayable({required this.uri, required this.headers, this.playlist = false});
+  const CinemaPlayable({required this.uri, required this.headers, this.playlist = false}) : _lease = null;
+  CinemaPlayable._proxy(CinemaProxyLease lease, this.headers)
+    : uri = lease.uri,
+      playlist = true,
+      _lease = lease;
   // 交给播放器的地址（m3u8 是本机代理地址）。
   final Uri uri;
   // 是 HLS 清单（经本机代理，地址没有 .m3u8 后缀；系统播放器要明说格式）。
   final bool playlist;
   // 播放器取分片、密钥时带的请求头（规则的 UA，没写 Referer 就不带）。
   final Map<String, String> headers;
+  // 仅由本机代理签发。直链即使带有同名查询参数也没有此标识。
+  final CinemaProxyLease? _lease;
+  String? get proxyStreamId => _lease?.streamId;
 }
 
 class CinemaService implements ToolboxService {
@@ -542,10 +549,12 @@ class CinemaService implements ToolboxService {
     if (!cinemaPlaylistUrl(url)) return CinemaPlayable(uri: uri, headers: headers);
     final stream = CinemaStream(headers: headers);
     await _proxy.warm(uri, stream, cancel: cancel, fresh: fresh);
-    return CinemaPlayable(uri: await _proxy.open(uri, stream), headers: headers, playlist: true);
+    return CinemaPlayable._proxy(await _proxy.acquire(uri, stream), headers);
   }
 
-  void release(CinemaPlayable playable) => _proxy.release(playable.uri);
+  void release(CinemaPlayable playable) {
+    if (playable._lease case final lease?) _proxy.releaseLease(lease);
+  }
 
   // [人工决策-2026-11-20 20:32:51] 预取（Codex 建议第 6 条，用户选「快播完时预取下一集，再加选集页预取当前集」）：选集页取到选集后预取「接着看」那一集（没看过就第一集），
   // 一集剩最后 2 分钟时预取下一集。只取播放清单（主清单再取第一个码率的子清单）并探好域名前置，几 KB，发给的是同一个片源站；

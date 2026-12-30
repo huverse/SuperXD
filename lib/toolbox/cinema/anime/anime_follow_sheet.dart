@@ -18,6 +18,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_overlays.dart';
 
 /// 详情、播放面板共用。读失败时不允许将已有评价覆盖为「想看」。
 class AnimeFollowPill extends StatefulWidget {
@@ -200,9 +201,10 @@ typedef _FollowResult = ({AnimeFollowRecord record, bool removed, String? userna
 
 Future<bool> showAnimeFollowSheet(BuildContext context, AnimeService service, AnimeSubject subject) async {
   final generation = service.dataGeneration;
-  final result = await service.pushSheet<_FollowResult>(
-    context,
-    (_) => AnimeFollowSheet(service: service, subject: subject),
+  final result = await showAnimePlayerSheet<_FollowResult>(
+    context: context,
+    service: service,
+    builder: (_) => AnimeFollowSheet(service: service, subject: subject),
   );
   if (result == null) return false;
   if (!context.mounted || generation != service.dataGeneration) return true;
@@ -264,7 +266,7 @@ Future<void> _sync(
     final overwrite = preview.reviewOverwrites.contains(id);
     if (!context.mounted || stopped()) return;
     if (overwrite &&
-        !await showCampusConfirm(
+        !await showAnimePlayerConfirm(
           context,
           title: '覆盖远端已有评价？',
           message: '远端的评分、吐槽或标签会被改写或清空。',
@@ -388,7 +390,7 @@ class _AnimeFollowSheetState extends State<AnimeFollowSheet> {
     if (_busy || _confirming || ModalRoute.isCurrentOf(context) != true) return;
     if (_dirty && _current) {
       _confirming = true;
-      final close = await showCampusConfirm(
+      final close = await showAnimePlayerConfirm(
         context,
         title: '放弃修改？',
         message: '本次不保存，重新打开仍可继续编辑草稿。',
@@ -403,12 +405,12 @@ class _AnimeFollowSheetState extends State<AnimeFollowSheet> {
   }
 
   Future<void> _remove(BuildContext anchor) async {
-    final remove = await showCampusMenu<bool>(
+    final remove = await showAnimePlayerMenu<bool>(
       anchor,
       items: const [CampusMenuItem(value: true, label: '移除追番', icon: CampusIcons.delete, destructive: true)],
     );
     if (!mounted || remove != true || _busy) return;
-    final confirmed = await showCampusConfirm(
+    final confirmed = await showAnimePlayerConfirm(
       context,
       title: '移除追番？',
       message: '个人评价和标签也会移除，观看记录保留。',
@@ -453,7 +455,7 @@ class _AnimeFollowSheetState extends State<AnimeFollowSheet> {
 
   Future<void> _createGroup() async {
     final field = GlobalKey<FormFieldState<String>>();
-    final group = await showCampusDialog<String>(
+    final group = await showAnimePlayerDialog<String>(
       context: context,
       builder: (dialog) {
         void submit() {

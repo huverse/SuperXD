@@ -33,10 +33,12 @@ class CinemaStream {
   final Map<String, String> headers;
 }
 
-class _Stream {
-  _Stream(this.stream);
-  final CinemaStream stream;
-  final released = Completer<void>();
+final class CinemaProxyLease {
+  CinemaProxyLease._(this.streamId, this.uri, this._stream);
+  final String streamId;
+  final Uri uri;
+  final CinemaStream _stream;
+  final _released = Completer<void>();
 }
 
 class CinemaProxy {
@@ -49,7 +51,7 @@ class CinemaProxy {
   Future<HttpServer>? _starting;
   final String _token = base64UrlNoPad(secureRandomBytes(16));
   // 正在播的几路（换集、换源时新登记一路，旧的交回或按先后挤掉）。
-  final _streams = <String, _Stream>{};
+  final _streams = <String, CinemaProxyLease>{};
   var _nextStream = 0;
   // 探测的结论（见文件头）与正在探的。
   final _unwrap = LruMap<String, (DateTime, bool)>(maximumSize: probeLimit);
@@ -80,24 +82,31 @@ class CinemaProxy {
   static const warmVariants = 4;
 
   // 登记一路播放，返回交给播放器的本机地址（先 warm 备好，见文件头）。
-  Future<Uri> open(Uri playlist, CinemaStream stream) async {
+  Future<Uri> open(Uri playlist, CinemaStream stream) async => (await acquire(playlist, stream)).uri;
+
+  Future<CinemaProxyLease> acquire(Uri playlist, CinemaStream stream) async {
     final server = await (_starting ??= _start());
     final id = '${_nextStream++}';
-    _streams[id] = _Stream(stream);
+    final lease = _streams[id] = CinemaProxyLease._(id, _link(server, id, playlist), stream);
     while (_streams.length > _streamLimit) {
       _drop(_streams.keys.first);
     }
-    return _link(server, id, playlist);
+    return lease;
   }
 
-  // 交回一路（open 给的地址）：这一路还在等的请求不等了，之后再来的回 404。
+  // 仅接受本实例实际交给调用者的租约，不能从外部地址的查询串推断租约。
+  void releaseLease(CinemaProxyLease lease) {
+    if (identical(_streams[lease.streamId], lease)) _drop(lease.streamId);
+  }
+
   void release(Uri link) {
-    if (link.queryParameters['s'] case final id?) _drop(id);
+    final lease = _streams.values.where((value) => identical(link, value.uri)).firstOrNull;
+    if (lease != null) releaseLease(lease);
   }
 
   void _drop(String id) {
     final entry = _streams.remove(id);
-    if (entry != null && !entry.released.isCompleted) entry.released.complete();
+    if (entry != null && !entry._released.isCompleted) entry._released.complete();
   }
 
   // 预取一份清单（打开前与 CinemaService.warm）：主清单再取各码率的子清单（最多 warmVariants 个，同时取），
@@ -147,17 +156,20 @@ class CinemaProxy {
 
   Future<void> _serve(HttpServer server, HttpRequest request) async {
     final response = request.response;
-    final streamId = request.uri.queryParameters['s'];
+    String? acceptedId, acceptedKind;
     final watch = Stopwatch()..start();
     try {
       final segments = request.uri.pathSegments;
+      final streamId = request.uri.queryParameters['s'];
       final entry = _streams[streamId];
       final upstream = Uri.tryParse(request.uri.queryParameters['u'] ?? '');
       if (segments.length != 2 || segments[0] != _token || (segments[1] != 'p' && segments[1] != 'k') || entry == null || upstream == null || streamId == null) {
         response.statusCode = HttpStatus.notFound;
         return;
       }
-      final stream = entry.stream, released = entry.released.future;
+      acceptedId = entry.streamId;
+      acceptedKind = segments[1];
+      final stream = entry._stream, released = entry._released.future;
       if (segments[1] == 'k') {
         final known = _knownKey(upstream, stream.headers);
         final watch = Stopwatch()..start();
@@ -224,7 +236,7 @@ class CinemaProxy {
       response.statusCode = HttpStatus.internalServerError;
     } finally {
       // 写回复时播放器已经断开（等不及先放弃了）：记下这一路、哪一类与等了多久（见文件头），不算我们的错误。
-      await response.close().catchError((Object error) => campusLog('[CinemaProxy] action=client_gone stream=${streamId ?? '-'} kind=${request.uri.pathSegments.lastOrNull ?? '-'} ms=${watch.elapsedMilliseconds} errorType=${error.runtimeType}'));
+      await response.close().catchError((Object error) => campusLog('[CinemaProxy] action=client_gone stream=${acceptedId ?? '-'} kind=${acceptedKind ?? '-'} ms=${watch.elapsedMilliseconds} errorType=${error.runtimeType}'));
     }
   }
 

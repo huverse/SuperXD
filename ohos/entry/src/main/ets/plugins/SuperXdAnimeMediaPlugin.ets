@@ -279,10 +279,15 @@ class AnimeMediaSession {
       }
       this.checkFailure(player);
     });
-    player.on('timeUpdate', (position: number) => {
-      if (this.player !== player || position < 0) return;
+    const reportPosition = (position: number): void => {
+      if (this.player !== player || !Number.isSafeInteger(position) || position < 0) return;
       this.lastPosition = position;
       this.send({ position: position });
+    };
+    player.on('timeUpdate', reportPosition);
+    // 暂停时没有连续走时。seekDone 的参数只是请求值，实际落点须回读当前内核。
+    player.on('seekDone', () => {
+      if (this.player === player) reportPosition(player.currentTime);
     });
     player.on('durationUpdate', (duration: number) => {
       if (this.player === player && duration > 0) this.send({ duration: duration });

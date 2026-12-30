@@ -433,7 +433,9 @@ final class AnimeSourcesBinding implements AnimeSourcePort, AnimeSourceChallenge
   // [人工决策-2026-12-24 17:20:00] 首帧确认后保存公开条目标识。直链、会话与临时参数不落库。
   Future<void> _remember(AnimeSubject subject, _AnimeSelection selection, String roadKey) async {
     try {
-      if (!selection.valid() || workspace.currentSettings.incognito) return;
+      if (!selection.valid() || !workspace.allows(NetworkService.animeBrowse) || workspace.currentSettings.incognito) {
+        return;
+      }
       await workspace.saveSourceBinding(
         AnimeSourceBinding(
           subjectId: subject.subjectId,
@@ -549,24 +551,25 @@ final class AnimeSourcesBinding implements AnimeSourcePort, AnimeSourceChallenge
     if (!workspace.allows(NetworkService.animeBrowse)) throw _sourceDenied;
     final subject = request.subject;
     final id = request.sourceId;
+    final progress = request.progress;
     final _AnimeSelection selection;
     if (request.road != null) {
       selection = _selection(request);
     } else {
       if (id.isEmpty) throw StateError('请在此设备选择片源');
+      if (progress != null &&
+          (progress.subjectId != subject.subjectId || progress.sourceId != id ||
+              progress.roadKey != request.roadKey || progress.episodeId != request.episodeId)) {
+        throw StateError('原条目已变更，请重新选集');
+      }
       final key = (subject.subjectId, id);
       final latest = (await workspace.loadDownloadBindings({key}))[key];
-      final progress = request.progress;
       final digest = progress?.sourceDigest;
       final original = latest != null && (digest == null || latest.sourceSubjectId == digest) ? latest : null;
       final ref = progress?.sourceRef;
       // [人工决策-2026-12-24 17:20:00] 逐集保留历史条目，同番同源换过版本也能按旧进度恢复。
       var binding = original;
-      if (ref != null &&
-          digest != null &&
-          progress != null &&
-          progress.sourceId == id &&
-          progress.subjectId == subject.subjectId) {
+      if (ref != null && digest != null && progress != null) {
         binding = AnimeSourceBinding(
           subjectId: subject.subjectId,
           sourceId: id,
@@ -585,15 +588,18 @@ final class AnimeSourcesBinding implements AnimeSourcePort, AnimeSourceChallenge
     final current = sources.where((source) => source.roadKey == request.roadKey).firstOrNull;
     final episode = current?.episodes.where((e) => e.episodeId == request.episodeId).firstOrNull;
     if (current == null || episode == null ||
-        request.progress?.seasonId != null && request.progress!.seasonId != episode.seasonId) {
+        progress?.seasonId != null && progress!.seasonId != episode.seasonId ||
+        request.road == null && progress?.sourceDigest != null && progress!.sourceDigest != current.sourceDigest) {
       throw StateError('原分集已变更，请重新选集');
     }
+    final resume = workspace.currentSettings.incognito ? null : progress;
     return AnimePlayerArgs.online(
       subject: subject,
       episode: episode,
       sources: sources,
       current: current,
-      start: request.progress == null ? null : Duration(milliseconds: request.resumeMs),
+      start: resume == null ? null : Duration(milliseconds: request.resumeMs),
+      resumeProgress: resume,
     );
   }
 
@@ -659,6 +665,7 @@ final class AnimeSourcesBinding implements AnimeSourcePort, AnimeSourceChallenge
     final routes = _measurements(selection.id);
     final digest = animeSourceRefDigest(selection.ref);
     final sourceRef = animeResumableSourceRef(selection.ref, digest);
+    bool authorized() => selection.valid() && workspace.allows(NetworkService.animeBrowse);
     final names = {for (final route in installed.package?.manifest.routes ?? const []) route.id: route.name};
     final options = <AnimePlayerSource>[];
     for (final (index, road) in selection.roads.indexed) {
@@ -696,15 +703,16 @@ final class AnimeSourcesBinding implements AnimeSourcePort, AnimeSourceChallenge
           score: router.playbackScore(selection.id),
           rttMs: measured?.rttMs,
           health: measured?.health,
+          isAuthorized: authorized,
           onPlayback: (success, elapsed) {
-            if (selection.valid()) {
+            if (authorized()) {
               router.recordPlayback(selection.id, success: success, firstFrameMs: success ? elapsed : null);
             }
           },
           onFirstFrame: () => _remember(subject, selection, 'road:$index'),
           // [人工决策-2026-12-24 17:20:00] 脚本、网页和直链共用逐集授权与解析。
           canAutoNext: true,
-          canAutoPlay: (episode) => selection.valid() && requests.containsKey(episode.episodeId),
+          canAutoPlay: (episode) => requests.containsKey(episode.episodeId),
           resolveAuto: (episode, cancel) => _play(requests[episode.episodeId]!, cancel, autoNext: true),
           resolve: (episode, cancel) => _play(requests[episode.episodeId]!, cancel),
         ),
@@ -1366,7 +1374,7 @@ final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort,
     var firstOpen = true;
     final download = await AnimePlayerDownload.locate(
       directory: publication.directory,
-      isCurrent: publication.isCurrent,
+      isCurrent: () => current() && publication.isCurrent(),
       verify: () async {
         if (firstOpen) {
           firstOpen = false;
@@ -1410,7 +1418,7 @@ final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort,
           sourceId: id.sourceId,
           roadKey: id.roadKey,
           sourceDigest: id.sourceDigest,
-          isCurrent: preview.isCurrent,
+          isCurrent: () => current() && preview.isCurrent(),
           verify: () async {
             publications[file.path] = await preview.verify();
           },
@@ -1426,8 +1434,19 @@ final class AnimeDownloadBinding implements AnimeDownloadsPort, AnimeExportPort,
     }
     check();
     if (!publication.isCurrent()) throw const FormatException('离线文件已变更');
+    final progress = request.progress;
+    final otherSeason = progress?.seasonId != null && progress!.seasonId != episode.seasonId;
+    if (request.offlinePath == null && otherSeason) throw StateError('原分集已变更，请重新选集');
+    final resume = workspace.currentSettings.incognito || otherSeason ? null : progress;
     return (
-      args: AnimePlayerArgs.offline(subject: subject, episode: episode, download: download, otherDownloads: other),
+      args: AnimePlayerArgs.offline(
+        subject: subject,
+        episode: episode,
+        download: download,
+        otherDownloads: other,
+        start: resume == null ? null : Duration(milliseconds: request.resumeMs),
+        resumeProgress: resume,
+      ),
       publication: publication,
       publicationFor: (String path) => publications[path] ?? (throw StateError('离线成品尚未校验')),
     );

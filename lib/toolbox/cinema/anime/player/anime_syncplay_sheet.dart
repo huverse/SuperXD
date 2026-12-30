@@ -18,6 +18,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_share_sheet.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_overlays.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 
 typedef AnimeRoomIdentity = ({String subjectId, String episodeId, int cutDurationMs});
@@ -145,6 +146,7 @@ class AnimeSyncplayController extends ChangeNotifier {
     required this.seek,
     required this.setPlaying,
     required this.setRate,
+    this.baseRate,
     this.buffering,
   });
 
@@ -156,6 +158,7 @@ class AnimeSyncplayController extends ChangeNotifier {
   final Future<void> Function(Duration) seek;
   final Future<void> Function(bool) setPlaying;
   final Future<void> Function(double) setRate;
+  final double Function()? baseRate;
   final bool Function()? buffering;
   AnimeSyncplayRoom? _room;
   Uri? _endpoint;
@@ -243,10 +246,13 @@ class AnimeSyncplayController extends ChangeNotifier {
     }
   }
 
-  Future<void> show(BuildContext context, {AnimeSyncPlayShare? invitation}) => showCampusSheet<void>(
-    context: context,
-    builder: (_) => CampusSheetPanel(child: _RoomSheet(this, invitation)),
-  );
+  Future<void> show(BuildContext context, {AnimeSyncPlayShare? invitation}) {
+    final valid = AnimePlayerOverlays.capture(context);
+    return showAnimePlayerSheet<void>(
+      context: context,
+      builder: (_) => CampusSheetPanel(child: _RoomSheet(this, invitation, valid)),
+    );
+  }
 
   Future<void> join({
     required String address,
@@ -255,9 +261,10 @@ class AnimeSyncplayController extends ChangeNotifier {
     String? password,
     bool createdHere = false,
     bool plainTcp = false,
+    bool Function()? isCurrent,
   }) async {
     final factory = open;
-    if (_disposed || _phase != _Phase.idle || factory == null) return;
+    if (_disposed || _phase != _Phase.idle || factory == null || isCurrent?.call() == false) return;
     final target = _roomTarget(address);
     if (target == null || !plainTcp && target.endpoint.scheme == 'tcp') {
       _warning = target == null ? '请填写公网 TLS 服务器地址或房间邀请链接' : '此房间使用明文 TCP，请手动开启或换用 TLS';
@@ -300,7 +307,8 @@ class AnimeSyncplayController extends ChangeNotifier {
         identity: identity,
         password: password == '' ? null : password,
       );
-      if (_generation != generation) {
+      if (_generation != generation || isCurrent?.call() == false) {
+        if (_generation == generation) await leave();
         await client.close();
         return;
       }
@@ -329,6 +337,7 @@ class AnimeSyncplayController extends ChangeNotifier {
         notifyListeners();
       }, onError: failed);
       await client.connect();
+      if (_generation == generation && isCurrent?.call() == false) await leave();
     } catch (error, stack) {
       if (_generation != generation) return;
       _log('join', error, stack);
@@ -381,7 +390,7 @@ class AnimeSyncplayController extends ChangeNotifier {
   final _rates = AnimeSyncLock();
 
   Future<bool> _clearAdjustment() async {
-    final rate = _userRate;
+    final rate = _userRate == null ? null : baseRate?.call() ?? _userRate;
     final restore = rate != null && rate != _roomRate && state().rate == _roomRate;
     if (restore) await setRate(rate);
     _userRate = _roomRate = null;
@@ -421,7 +430,7 @@ class AnimeSyncplayController extends ChangeNotifier {
           }
           final rate = state().rate;
           if (rate == event.speed) return;
-          if (rate != _roomRate) _userRate = rate;
+          if (rate != _roomRate) _userRate = baseRate?.call() ?? rate;
           await setRate(event.speed);
           _roomRate = state().rate;
         });
@@ -559,8 +568,9 @@ class AnimeSyncplayController extends ChangeNotifier {
 }
 
 class _RoomSheet extends StatefulWidget {
-  const _RoomSheet(this.controller, this.invitation);
+  const _RoomSheet(this.controller, this.invitation, this.isCurrent);
   final AnimeSyncplayController controller;
+  final bool Function() isCurrent;
   final AnimeSyncPlayShare? invitation;
 
   @override
@@ -621,6 +631,7 @@ class _RoomSheetState extends State<_RoomSheet> {
     // [人工决策-2026-12-24 17:20:00] 预填邀请不主动入房，点加入后直接连接。
     if (create && _name.text.trim().isEmpty) _name.text = 'SXD-${const Uuid().v4()}';
     final joining = room.join(
+      isCurrent: widget.isCurrent,
       createdHere: create,
       plainTcp: _plainTcp,
       address: widget.invitation?.endpoint.toString() ?? _address.text,
@@ -633,39 +644,41 @@ class _RoomSheetState extends State<_RoomSheet> {
   }
 
   Future<void> _copy() async {
+    if (!widget.isCurrent()) return;
     try {
       await Clipboard.setData(ClipboardData(text: room.invitation()));
-      if (mounted) showCampusToast(context, '邀请链接已复制');
+      if (mounted && widget.isCurrent()) showCampusToast(context, '邀请链接已复制');
     } catch (error, stack) {
       _log('invite', error, stack);
-      if (mounted) showCampusToast(context, '无法复制邀请链接');
+      if (mounted && widget.isCurrent()) showCampusToast(context, '无法复制邀请链接');
     }
   }
 
   Future<void> _share() async {
+    if (!widget.isCurrent()) return;
     try {
       await showAnimeSharePreview(context, room.invitationCard(), room._room?.shareCard);
     } catch (error, stack) {
       _log('share', error, stack);
-      if (mounted) showCampusToast(context, '请核对公开服务器、房间名和剧集信息');
+      if (mounted && widget.isCurrent()) showCampusToast(context, '请核对公开服务器、房间名和剧集信息');
     }
   }
 
   Future<void> _send() async {
-    if (_sending || _text.text.trim().isEmpty) return;
+    if (!widget.isCurrent() || _sending || _text.text.trim().isEmpty) return;
     setState(() => _sending = true);
     try {
       await room.sendChat(_text.text);
-      if (mounted) _text.clear();
+      if (mounted && widget.isCurrent()) _text.clear();
     } catch (error, stack) {
       _log('chat', error, stack);
-      if (mounted) showCampusToast(context, '发送未确认，请核对聊天记录');
+      if (mounted && widget.isCurrent()) showCampusToast(context, '发送未确认，请核对聊天记录');
     } finally {
-      if (mounted) setState(() => _sending = false);
+      if (mounted && widget.isCurrent()) setState(() => _sending = false);
     }
   }
 
-  Future<void> _members() => showCampusSheet<void>(
+  Future<void> _members() => showAnimePlayerSheet<void>(
     context: context,
     builder: (_) => CampusSheetPanel(
       child: ListenableBuilder(

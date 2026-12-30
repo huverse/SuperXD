@@ -85,7 +85,7 @@ class FlowWorkspace extends Fake implements AnimeGatewayPort {
 }
 
 // 位置只由 move 或 seek 推进。测试可独立控制媒体时间和 Flutter 帧时间。
-class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine {
+class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine, CinemaRenderedFrame {
   FlowEngine(this.kind);
   @override
   final CinemaEngineKind kind;
@@ -123,8 +123,11 @@ class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine {
   Duration start = Duration.zero, _position = Duration.zero;
   double _rate = 1, _volume = 100;
   bool disposed = false, playlist = false, _active = false;
+  @override
+  bool hasRenderedFrame = true;
   int? width = 1920, height = 1080;
   final seeks = <Duration>[];
+  final rates = <double>[];
   final shaders = <List<String>>[];
   int toggles = 0;
   Completer<void>? waitForToggle, waitForSeek, waitForRate;
@@ -191,6 +194,7 @@ class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine {
 
   @override
   Future<void> setRate(double rate) async {
+    rates.add(rate);
     if (waitForRate case final wait?) await wait.future;
     _rate = rate;
   }
@@ -259,6 +263,7 @@ class FlowFixture {
   final confirmed = <String>[];
   final playback = <(String, bool)>[];
   final synced = <AnimeWatchProgress>[];
+  final revoked = <String>{};
   bool waitForFrame = false;
   Duration otherDuration = const Duration(minutes: 24);
   Completer<void>? waitForSource;
@@ -286,18 +291,20 @@ class FlowFixture {
       if (reject) throw StateError('测试解析失败');
       return AnimePlayerMedia(
         url: Uri.parse('http://127.0.0.1:10240/$key'),
+        isAuthorized: () => !revoked.contains(key),
         playlist: id == 'a',
         release: () async => released.add(key),
       );
     },
   );
 
-  AnimePlayerArgs args({Duration? start, bool canAutoNext = false}) {
+  AnimePlayerArgs args({Duration? start, AnimeWatchProgress? resumeProgress, bool canAutoNext = false}) {
     final first = _source('a', '甲源', canAutoNext: canAutoNext);
     return AnimePlayerArgs.online(
       subject: flowSubject,
       episode: flowEpisode,
       start: start,
+      resumeProgress: resumeProgress,
       sources: [first, _source('b', '乙源')],
       current: first,
     );
@@ -306,7 +313,10 @@ class FlowFixture {
   FlowEngine createEngine(CinemaEngineKind kind) {
     final next = FlowEngine(kind);
     if (engines.isNotEmpty) next.duration = otherDuration;
-    if (waitForFrame) next.width = next.height = null;
+    if (waitForFrame) {
+      next.width = next.height = null;
+      next.hasRenderedFrame = false;
+    }
     engines.add(next);
     return next;
   }
@@ -348,6 +358,13 @@ Future<void> _tap(WidgetTester tester, String tip) async {
   await tester.tap(find.byTooltip(tip).hitTestable().first);
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 300));
+}
+
+Future<void> openPortraitDanmakuSettings(WidgetTester tester) async {
+  await _tap(tester, '更多操作');
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('弹幕设置'));
+  await tester.pumpAndSettle();
 }
 
 Future<void> _choose(WidgetTester tester, String name, {bool waitForFrame = true}) async {
@@ -424,6 +441,72 @@ void registerFlowTests() {
       expect(flow.workspace.history.last.positionMs, old.state.position.inMilliseconds);
     });
 
+    testWidgets('切源抽屉里的暂停立即作用于旧画面，取消后也不擅自恢复', (tester) async {
+      final flow = FlowFixture();
+      await pendingSwitch(tester, flow);
+      final old = flow.engines.first;
+      await tester.tapAt(tester.getCenter(find.byType(AnimePlayerStage)));
+      await tester.pump();
+      expect(old.state.playing, isFalse);
+      expect(find.byTooltip('关闭抽屉'), findsOneWidget);
+      await tester.ensureVisible(find.text('取消'));
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(old.state.playing, isFalse);
+      expect(old.disposed, isFalse);
+      expect(flow.released, ['b/ep1']);
+      await flow.close(tester);
+    });
+
+    testWidgets('切集解析期间暂停旧集，成功交接后也听从最新暂停意图', (tester) async {
+      final flow = FlowFixture();
+      await flow.mount(tester);
+      final old = flow.engine;
+      final wait = flow.waitForSource = Completer<void>();
+      await _tap(tester, '下一集');
+      await _tap(tester, '暂停');
+      expect(old.state.playing, isFalse);
+      wait.complete();
+      await tester.pumpAndSettle();
+      expect(flow.engine.currentUri, endsWith('a/ep2'));
+      expect(old.disposed, isTrue);
+      expect(flow.engine.state.playing, isFalse);
+      expect(flow.awake.last, isFalse);
+      await _tap(tester, '播放');
+      expect(flow.engine.state.playing, isTrue);
+      expect(flow.engine.state.volume, 100);
+      await flow.close(tester);
+    });
+
+    for (final reload in [false, true]) {
+      testWidgets('同源${reload ? '重载' : '切集'}时原集可暂停，取消后迟到的租约不能起播', (tester) async {
+        final flow = FlowFixture();
+        await flow.mount(tester);
+        final old = flow.engine;
+        final wait = flow.waitForSource = Completer<void>();
+        final request = reload ? 'a/ep1' : 'a/ep2';
+        if (reload) {
+          tester.widget<AnimePlayerControls>(find.byType(AnimePlayerControls)).onReload();
+          await tester.pump();
+        } else {
+          await _tap(tester, '下一集');
+        }
+        expect(flow.resolved, ['a/ep1', request]);
+        expect(old.state.playing, isTrue);
+        await _tap(tester, '暂停');
+        expect(old.state.playing, isFalse);
+        await _tap(tester, '取消载入');
+        expect(flow.cancelled, [request]);
+        wait.complete();
+        await tester.pumpAndSettle();
+        expect(flow.released, [request]);
+        expect(flow.confirmed, ['a']);
+        expect(old.disposed, isFalse);
+        expect(old.state.playing, isFalse);
+        await flow.close(tester);
+      });
+    }
+
     testWidgets('T14 等待期间旧线路继续播放，新首帧交接对齐最新进度并还原音量', (tester) async {
       final flow = FlowFixture();
       await pendingSwitch(tester, flow);
@@ -436,12 +519,68 @@ void registerFlowTests() {
       expect(flow.released, isEmpty);
       next.reportWidth(1280);
       next.reportHeight(720);
+      await tester.pump();
+      // 正在播放时宽高只是元数据，起点也可能是 seek 回执。
+      expect(flow.confirmed, ['a']);
+      expect(next.state.volume, 0);
+      expect(old.disposed, isFalse);
+      next.hasRenderedFrame = true;
+      next.move(position + const Duration(milliseconds: 500));
       await tester.pumpAndSettle();
       expect(flow.confirmed, ['a', 'b']);
       expect(flow.released, ['a/ep1']);
       expect(next.state.position, latest);
       expect(next.state.playing, isTrue);
       expect(next.state.volume, volume);
+      await flow.close(tester);
+    });
+
+    testWidgets('首帧等待期间已撤权的候选不接管，不写绑定或线路统计', (tester) async {
+      final flow = FlowFixture();
+      await pendingSwitch(tester, flow);
+      flow.revoked.add('b/ep1');
+      flow.engine.move(position + const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+      expect(flow.confirmed, ['a']);
+      expect(flow.playback, [('a', true)]);
+      expect(flow.workspace.routeStats.containsKey(('b', 'road-b')), isFalse);
+      expect(flow.released, ['b/ep1']);
+      expect(flow.engines.first.state.playing, isTrue);
+      expect(flow.engines.first.disposed, isFalse);
+      await flow.close(tester);
+    });
+
+    testWidgets('离线切集已通过首检，出画前成品代次撤销仍回退原集', (tester) async {
+      final flow = FlowFixture();
+      var current = true;
+      AnimePlayerDownload file(int index) => AnimePlayerDownload(
+        taskKey: 'file$index',
+        sourceId: 'a',
+        roadKey: 'road-a',
+        path: '/private/$index/video.mp4',
+        isCurrent: () => index == 1 || current,
+      );
+      await flow.mount(
+        tester,
+        args: AnimePlayerArgs.offline(
+          subject: flowSubject,
+          episode: flowEpisode,
+          download: file(1),
+          otherDownloads: {_second: file(2)},
+        ),
+      );
+      final old = flow.engine;
+      flow.waitForFrame = true;
+      await _tap(tester, '下一集');
+      expect(flow.engine.localPath, '/private/2/video.mp4');
+      current = false;
+      flow.engine.move(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+      expect(flow.engine.disposed, isTrue);
+      expect(old.disposed, isFalse);
+      expect(old.state.playing, isTrue);
+      expect(flow.workspace.routeStats, isEmpty);
+      expect(flow.synced, isEmpty);
       await flow.close(tester);
     });
 
@@ -624,7 +763,7 @@ void registerFlowTests() {
       await flow.mount(tester, size: const Size(390, 844));
       expect(flow.engine.state.rate, 1.5);
       expect(flow.engine.state.playing, isTrue);
-      await _tap(tester, '弹幕');
+      await openPortraitDanmakuSettings(tester);
       expect(flow.engine.state.playing, isFalse);
       Navigator.of(tester.element(find.text('显示弹幕'))).pop();
       await tester.pumpAndSettle();
@@ -706,7 +845,7 @@ void registerFlowTests() {
         );
         await flow.mount(tester, args: flow.args(start: explicit ? position : null));
         expect(flow.engine.start, position);
-        final slider = tester.getRect(find.byType(Slider));
+        final slider = tester.getRect(find.byKey(const ValueKey('player-progress')));
         await tester.dragFrom(slider.center, Offset(-slider.width, 0));
         await tester.pumpAndSettle();
         expect(flow.engine.seeks.single, Duration.zero);
@@ -727,7 +866,7 @@ void registerFlowTests() {
       expect(flow.awake.last, isFalse);
       expect(flow.workspace.history.single.positionMs, position.inMilliseconds);
 
-      final bar = tester.getRect(find.byType(Slider));
+      final bar = tester.getRect(find.byKey(const ValueKey('player-progress')));
       final drag = await tester.startGesture(bar.center);
       await drag.moveBy(Offset(bar.width / 6, 0));
       await drag.up();
@@ -780,7 +919,7 @@ void registerFlowTests() {
       flow.engine.move(position);
       await tester.pump();
       await _tap(tester, '暂停');
-      await tester.tapAt(tester.getCenter(find.byType(Slider)));
+      await tester.tap(find.byKey(const ValueKey('player-progress')));
       await tester.pump(const Duration(seconds: 2));
       await _tap(tester, '播放');
       await tester.pump(const Duration(seconds: 11));
@@ -830,6 +969,111 @@ void registerFlowTests() {
       await tester.pumpAndSettle();
       expect(flow.engine.seeks.last, const Duration(minutes: 9));
       await flow.close(tester);
+      expect(flow.workspace.saved?.positionMs, const Duration(minutes: 9).inMilliseconds);
+      expect(flow.synced, isEmpty);
+    });
+
+    testWidgets('切到更短剪辑仅夹取临时位置，迟报片尾、定时保存及退出均不判完播', (tester) async {
+      final flow = FlowFixture()..otherDuration = const Duration(minutes: 12);
+      await flow.mount(tester);
+      const elapsed = Duration(minutes: 18);
+      flow.engine.move(elapsed);
+      await tester.pump();
+      await _choose(tester, '乙源');
+      expect(flow.confirmed, ['a', 'b']);
+      expect(find.text('按比例'), findsOneWidget);
+      flow.engine.move(flow.engine.duration);
+      flow.engine.completed.add(true);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 11));
+      await flow.close(tester);
+      final saved = flow.workspace.history.last;
+      expect((saved.sourceId, saved.positionMs), ('a', elapsed.inMilliseconds));
+      expect(flow.workspace.history.any((row) => row.completed), isFalse);
+      expect(flow.synced, isEmpty);
+    });
+
+    testWidgets('未确认短剪辑又切回原版，沿用原片长和进度，不把临时片尾当作续播点', (tester) async {
+      final flow = FlowFixture()..otherDuration = const Duration(minutes: 12);
+      await flow.mount(tester);
+      const elapsed = Duration(minutes: 18);
+      flow.engine.move(elapsed);
+      await tester.pump();
+      await _choose(tester, '乙源');
+      expect(flow.confirmed, ['a', 'b']);
+      flow.engine.completed.add(true);
+      await tester.pump();
+      expect(find.text('已看完'), findsNothing);
+      await _tap(tester, '关闭抽屉');
+      await tester.pump(const Duration(seconds: 7));
+      flow.otherDuration = const Duration(minutes: 24);
+      await _choose(tester, '甲源');
+      expect(flow.confirmed, ['a', 'b', 'a']);
+      expect(flow.engine.start, elapsed);
+      expect(flow.engine.seeks, isEmpty);
+      expect(find.text('按比例'), findsNothing);
+      await flow.close(tester);
+      expect(flow.workspace.saved?.positionMs, elapsed.inMilliseconds);
+      expect(flow.workspace.history.any((row) => row.completed), isFalse);
+      expect(flow.synced, isEmpty);
+    });
+
+    for (final restart in [false, true]) {
+      testWidgets('历史带原剪辑片长和显式起点，${restart ? '指定零从头播' : '按原剪辑比例换算'}', (tester) async {
+        final flow = FlowFixture();
+        const position = Duration(minutes: 15);
+        final progress = AnimeWatchProgress(
+          subjectId: 'series',
+          seasonId: 'season',
+          episodeId: 'ep1',
+          sourceId: 'b',
+          roadKey: 'road-b',
+          completed: true,
+          playbackCompleted: false,
+          positionMs: position.inMilliseconds,
+          durationMs: const Duration(minutes: 24).inMilliseconds,
+          cutDurationMs: const Duration(minutes: 30).inMilliseconds,
+          updatedAt: DateTime.utc(2026),
+        );
+        final start = restart ? Duration.zero : position;
+        await flow.mount(tester, args: flow.args(start: start, resumeProgress: progress));
+        await tester.pumpAndSettle();
+        expect(flow.engine.start, start);
+        expect(flow.workspace.reads, isEmpty);
+        if (restart) {
+          expect(find.text('按比例'), findsNothing);
+          flow.engine.move(const Duration(seconds: 4));
+          await tester.pump();
+        } else {
+          await tester.tap(find.text('按比例'));
+          await tester.pumpAndSettle();
+          expect(flow.engine.seeks.single, const Duration(minutes: 12));
+        }
+        await flow.close(tester);
+        final record = flow.workspace.history.last;
+        expect((record.completed, record.playbackCompleted), (true, false));
+        expect(flow.synced, isEmpty);
+      });
+    }
+
+    testWidgets('长按期间切集只继承基础倍率，旧指针取消不会改写新集和默认值', (tester) async {
+      final flow = FlowFixture();
+      flow.workspace.settings = flow.workspace.settings.withDefault(AnimeDefault.playbackSpeed, 1.25);
+      await flow.mount(tester);
+      final old = flow.engine;
+      final hold = await tester.startGesture(const Offset(220, 216));
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(old.state.rate, 2);
+      tester.widget<AnimePlayerControls>(find.byType(AnimePlayerControls)).onNext!();
+      await tester.pumpAndSettle();
+      expect(flow.resolved, ['a/ep1', 'a/ep2']);
+      expect(flow.engine.rates, isNot(contains(2)));
+      expect(flow.engine.state.rate, 1.25);
+      await hold.cancel();
+      await tester.pump();
+      expect(flow.engine.state.rate, 1.25);
+      expect(flow.workspace.settings.readDefault(AnimeDefault.playbackSpeed), 1.25);
+      await flow.close(tester);
     });
 
     testWidgets('暂停时换源保留位置和暂停状态', (tester) async {
@@ -858,12 +1102,18 @@ void registerFlowTests() {
       expect(flow.engine.shaders.single, AnimeShaderPreset.sharpen.files);
       await _tap(tester, '播放设置');
       await tester.pumpAndSettle();
-      for (final label in ['质量', '1.25×', '裁切填充']) {
-        final chip = find.widgetWithText(CampusGlassChip, label);
-        expect(tester.widget<CampusGlassChip>(chip).leading, isNull);
-        await tester.ensureVisible(chip);
-        await tester.pumpAndSettle();
-        await tester.tap(chip);
+      final quality = find.widgetWithText(CampusGlassChip, '质量');
+      expect(tester.widget<CampusGlassChip>(quality).leading, isNull);
+      await tester.ensureVisible(quality);
+      await tester.pumpAndSettle();
+      await tester.tap(quality);
+      await tester.pumpAndSettle();
+      await _tap(tester, '关闭抽屉');
+      await tester.pumpAndSettle();
+      await _tap(tester, '倍速');
+      await tester.pumpAndSettle();
+      for (final label in ['1.25×', '裁切填充']) {
+        await tester.tap(find.text(label).hitTestable());
         await tester.pumpAndSettle();
       }
       expect(flow.engine.shaders.last, AnimeShaderPreset.quality.files);
@@ -906,7 +1156,10 @@ void registerFlowTests() {
       flow.waitForFrame = true;
       await _tap(tester, '播放设置');
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(CampusGlassChip, 'mpv'));
+      final mpv = find.widgetWithText(CampusGlassChip, 'mpv');
+      await tester.ensureVisible(mpv);
+      await tester.pumpAndSettle();
+      await tester.tap(mpv);
       await tester.pump();
       expect(flow.engine.kind, CinemaEngineKind.mpv);
       flow.engine.fail();
@@ -921,7 +1174,7 @@ void registerFlowTests() {
       final flow = FlowFixture();
       await flow.mount(tester);
       final old = flow.engine;
-      await old.setRate(1.5);
+      tester.widget<AnimePlayerControls>(find.byType(AnimePlayerControls)).onRate(1.5);
       old.move(position);
       await tester.pump();
       final next = CinemaEngineKind.values.firstWhere((kind) => kind != old.kind);
@@ -936,7 +1189,7 @@ void registerFlowTests() {
       expect(old.disposed, isTrue);
       expect(flow.engine.kind, next);
       expect(flow.workspace.settings.readDefault(AnimeDefault.playbackEngine), next.index);
-      expect(flow.workspace.settings.readDefault(AnimeDefault.playbackSpeed), 1);
+      expect(flow.workspace.settings.readDefault(AnimeDefault.playbackSpeed), 1.5);
       expect(flow.confirmed, ['a']);
       expect(flow.engine.state.rate, 1.5);
       expect(flow.engine.start, position);

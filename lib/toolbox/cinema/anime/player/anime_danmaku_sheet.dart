@@ -17,6 +17,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/toolbox/cinema/anime/danmaku/anime_danmaku_engine.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_overlays.dart';
 import 'package:uuid/uuid.dart';
 
 Future<List<AnimeDanmakuItem>> _decode(Uint8List bytes) async {
@@ -29,6 +30,8 @@ String _pattern(AnimeShieldRule rule) => rule.regex ? '/${rule.pattern}/' : rule
 void _log(String action, Object error, StackTrace stack) {
   campusLog('[AnimeDanmaku] action=$action errorType=${error.runtimeType}\n$stack');
 }
+
+enum _ReadState { pending, ready, failed }
 
 /// 每次播放一个分集持有一份。媒体时钟只联动独立画布，面板不参与逐帧重绘。
 class AnimeDanmakuSession extends ChangeNotifier {
@@ -74,7 +77,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
   late final Future<void> _ready = _preferences();
   AnimeDanmakuMap? _mapping;
   int? _temporaryId;
-  bool _mappingRead = false;
+  _ReadState _mappingState = _ReadState.pending, _shieldState = _ReadState.pending;
   List<AnimeShieldRule> _rules = [];
   AnimeDanmakuShield _shield = AnimeDanmakuShield(const []);
   List<AnimeDanmakuItem> _items = const [];
@@ -87,15 +90,23 @@ class AnimeDanmakuSession extends ChangeNotifier {
   String? _error;
   bool _canRetry = false;
 
+  bool get _active => !_disposed && canSave?.call() != false;
+  bool get _mappingReady => _mappingState == _ReadState.ready;
+  String? get _preferencesError {
+    if (_mappingState == _ReadState.failed) return '弹幕映射读取失败';
+    if (_shieldState == _ReadState.failed) return '屏蔽词读取失败';
+    return null;
+  }
+
   bool get enabled => controller.visible;
   int get count => _items.length + _sent.length;
   int get offsetMs => _mapping?.offsetMs.clamp(-180000, 180000) ?? _settings.readDefault(AnimeDefault.offsetSec) * 1000;
-  String? get error => _error;
+  String? get error => _preferencesError ?? _error;
   int? get mappedId => _mapping?.danDanEpisodeId ?? _temporaryId;
 
   AnimeGatewayPort? get _gateway {
     final port = workspace;
-    if (offline || _disposed || port is! AnimeGatewayPort || !port.danDanConfigured) return null;
+    if (offline || !_active || port is! AnimeGatewayPort || !port.danDanConfigured) return null;
     return port;
   }
 
@@ -130,7 +141,10 @@ class AnimeDanmakuSession extends ChangeNotifier {
   );
 
   void _style() {
-    if (!_disposed) controller.config = _config;
+    if (_disposed) return;
+    final noSpace = controller.noSpace;
+    controller.config = _config;
+    if (controller.noSpace != noSpace) _refresh();
   }
 
   void _refresh() {
@@ -165,21 +179,53 @@ class AnimeDanmakuSession extends ChangeNotifier {
     _shield = AnimeDanmakuShield(_rules.where((rule) => rule.enabled).map(_pattern));
   }
 
+  // 映射与屏蔽词分别记录读取结果。只有成功读到空映射，偏移才可新建 local 记录。
   Future<void> _preferences() async {
-    try {
-      final mapping = await workspace.loadDanmakuMap(episode.subjectId, episode.episodeId);
-      if (_disposed) return;
-      _mapping = mapping;
-      _mappingRead = true;
-      _style();
-      _rules = List.of(await workspace.listShieldRules());
-      _compileShield();
-    } catch (e, stack) {
-      _log('preferences', e, stack);
-      _error = '弹幕设置读取失败';
+    if (!_active) return;
+    if (!_mappingReady) {
+      try {
+        final mapping = await workspace.loadDanmakuMap(episode.subjectId, episode.episodeId);
+        if (!_active) return;
+        _mapping = mapping;
+        _mappingState = _ReadState.ready;
+        _style();
+      } catch (error, stack) {
+        if (!_active) return;
+        _log('read_map', error, stack);
+        _mappingState = _ReadState.failed;
+      }
     }
-    if (_loaded || _sent.isNotEmpty) _publish();
-    _refresh();
+    if (_shieldState != _ReadState.ready) {
+      try {
+        final rules = await workspace.listShieldRules();
+        if (!_active) return;
+        _rules = List.of(rules);
+        _shieldState = _ReadState.ready;
+        _compileShield();
+      } catch (error, stack) {
+        if (!_active) return;
+        _log('read_shield', error, stack);
+        _shieldState = _ReadState.failed;
+      }
+    }
+    if (_loaded || _sent.isNotEmpty) {
+      _publish();
+    } else {
+      _refresh();
+    }
+  }
+
+  Future<void> _retryPreferences() async {
+    final retryMap = !_mappingReady;
+    await _writes.synchronized(_preferences);
+    if (!retryMap || !_active || !_mappingReady) return;
+    // 初次读错时可能已退到线路弹幕。重读出原分集后切回该映射，保留用户导入和离线副本。
+    if (mappedId != null && !_imported && _gateway != null &&
+        _sources.contains(AnimeDanmakuSource.danDan) && danmakuAutoAllowed?.call() != false) {
+      if (_sidecarCancel != null) _invalidate();
+      if (_loadedSidecar != null) _loaded = false;
+    }
+    await initialize();
   }
 
   /// 新媒体打开成功后、激活前调用。跨集不复用时间轴，换内核也不能让迟到的请求覆盖本机导入。
@@ -213,16 +259,16 @@ class AnimeDanmakuSession extends ChangeNotifier {
       _sources.contains(AnimeDanmakuSource.gamer);
 
   Future<void> initialize({bool automatic = true}) async {
-    if (!enabled || _disposed) return;
+    if (!enabled || !_active) return;
     await _ready;
-    if (_disposed || !enabled) return;
+    if (!_active || !enabled) return;
     if (!offline && (!_onlineSources || automatic && danmakuAutoAllowed?.call() == false)) return;
     await _load(automatic: automatic);
   }
 
   Future<List<AnimeDanmakuItem>?> _loadSidecar(int generation, {required bool automatic}) async {
     final read = sidecar?.call();
-    if (read == null || offline || _disposed || !enabled || !_onlineSources || generation != _generation) return null;
+    if (read == null || offline || !_active || !enabled || !_onlineSources || generation != _generation) return null;
     final stop = _sidecarCancel = Completer<void>();
     try {
       final bytes = await read(stop.future, automatic: automatic);
@@ -238,7 +284,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
   }
 
   Future<List<AnimeDanmakuItem>?> _loadOnline(int generation, {required bool automatic}) async {
-    bool current() => !_disposed && generation == _generation && enabled && !offline;
+    bool current() => _active && generation == _generation && enabled && !offline;
     bool mayMatch() => current() && _sources.contains(AnimeDanmakuSource.danDan) && danmakuAutoAllowed?.call() == true;
     final gateway = _gateway;
     if (gateway != null && _sources.contains(AnimeDanmakuSource.danDan)) {
@@ -247,7 +293,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
         final match = matchDanDan;
         if (match != null &&
             mappedId == null &&
-            _mappingRead &&
+            _mappingReady &&
             (_mapping == null || _mapping?.provider == 'local') &&
             mayMatch()) {
           final id = await match(episode, mayMatch);
@@ -256,10 +302,15 @@ class AnimeDanmakuSession extends ChangeNotifier {
           if (id != null && id > 0) await _saveMap(id: id, autoAllowed: mayMatch);
         }
         if (!current() || automatic && danmakuAutoAllowed?.call() == false) return null;
-        if (mappedId case final id?) return await gateway.fetchDanmaku(id);
+        if (mappedId case final id?) {
+          final items = await gateway.fetchDanmaku(id);
+          if (!current()) return null;
+          _loadedSidecar = null;
+          return items;
+        }
       } catch (error, stack) {
         if (!current() || automatic && danmakuAutoAllowed?.call() == false) return null;
-        final fallback = await _loadSidecar(generation, automatic: automatic);
+        final fallback = _loadedSidecar == null ? await _loadSidecar(generation, automatic: automatic) : _items;
         if (fallback == null) rethrow;
         _log('danDan', error, stack);
         return fallback;
@@ -270,7 +321,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
 
   // [人工决策-2026-12-23 19:05:06] D7 关闭时不预取，离线只查下载副本。
   Future<void> _load({bool automatic = false, bool sidecarOnly = false}) async {
-    if (!enabled || _disposed || _loading || _loaded && !sidecarOnly) return;
+    if (!enabled || !_active || _loading || _loaded && !sidecarOnly) return;
     final generation = ++_generation;
     _loading = true;
     if (_canRetry || sidecarOnly) {
@@ -290,13 +341,13 @@ class AnimeDanmakuSession extends ChangeNotifier {
         if (online == null) return;
         result = online;
       }
-      if (_disposed || generation != _generation) return;
+      if (!_active || generation != _generation) return;
       _items = result;
       _filtered = null;
       _loaded = true;
       _publish();
     } catch (e, stack) {
-      if (_disposed || generation != _generation) return;
+      if (!_active || generation != _generation) return;
       _log('load', e, stack);
       _error = cachePath != null ? '离线弹幕读取失败' : '弹幕加载失败';
       _canRetry = !sidecarOnly;
@@ -352,7 +403,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
   }
 
   Future<void> setEnabled(bool value) async {
-    if (_disposed || enabled == value) return;
+    if (!_active || enabled == value) return;
     _settings = _settings.copyWith(danmakuEnabled: value);
     controller.visible = value;
     if (!value) _invalidate();
@@ -361,10 +412,11 @@ class AnimeDanmakuSession extends ChangeNotifier {
     if (value) await initialize(automatic: false);
   }
 
-  Future<void> _saveMap({int? id, int? offset, bool Function()? autoAllowed}) async {
-    await _ready;
-    await _writes.synchronized(() async {
-      if (_disposed || autoAllowed != null && (!autoAllowed() || mappedId != null)) return;
+  Future<void> _saveMap({int? id, int? offset, bool Function()? autoAllowed}) {
+    return _writes.synchronized(() async {
+      if (!_active) return;
+      await _ready;
+      if (!_active || !_mappingReady || autoAllowed != null && (!autoAllowed() || mappedId != null)) return;
       // 无痕播放中的自动命中不能通过映射或同步快照留下观看记录。
       if (autoAllowed != null &&
           (_settings.incognito ||
@@ -382,7 +434,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
         updatedAt: DateTime.now().toUtc(),
       );
       await workspace.saveDanmakuMap(next);
-      if (_disposed) return;
+      if (!_active) return;
       _mapping = next;
       if (id != null && autoAllowed == null) {
         _temporaryId = null;
@@ -403,15 +455,16 @@ class AnimeDanmakuSession extends ChangeNotifier {
   Future<void> mapEpisode(int id) async {
     if (id <= 0) throw const FormatException();
     await _saveMap(id: id);
-    await _load();
+    if (_active && _mappingReady && mappedId == id) await _load();
   }
 
   Future<void> setOffset(int ms) => _saveMap(offset: ms.clamp(-180000, 180000));
 
   Future<void> importFile(Uint8List bytes) async {
     await _ready;
+    if (!_active) return;
     final items = await _decode(bytes);
-    if (_disposed) return;
+    if (!_active) return;
     if (items.isEmpty) throw const FormatException('没有可用弹幕');
     _invalidate();
     _loadedSidecar = null;
@@ -424,22 +477,26 @@ class AnimeDanmakuSession extends ChangeNotifier {
     _publish();
   }
 
-  Future<void> addShield(String input, {AnimeShieldRule? replace}) async {
+  Future<void> addShield(String input, {AnimeShieldRule? replace}) => _writes.synchronized(() async {
+    if (!_active) return;
     await _ready;
+    if (!_active || _shieldState != _ReadState.ready) return;
     final text = input.trim();
     final regex = text.length >= 2 && text.startsWith('/') && text.endsWith('/');
     if (AnimeDanmakuShield([text]).errors.isNotEmpty ||
-        replace == null && _rules.length >= AnimeDanmakuShield.maxRules) {
+        replace == null && _rules.length >= AnimeDanmakuShield.maxRules ||
+        replace != null && !_rules.contains(replace)) {
       throw const FormatException('屏蔽规则无效或已达上限');
     }
     final rule = AnimeShieldRule(
       ruleId: replace?.ruleId ?? const Uuid().v4(),
       pattern: regex ? text.substring(1, text.length - 1) : text,
       regex: regex,
+      enabled: replace?.enabled ?? true,
       updatedAt: DateTime.now().toUtc(),
     );
     await workspace.saveShieldRule(rule);
-    if (_disposed) return;
+    if (!_active) return;
     if (replace == null) {
       _rules.add(rule);
     } else {
@@ -447,26 +504,28 @@ class AnimeDanmakuSession extends ChangeNotifier {
     }
     _compileShield();
     _publish();
-  }
+  });
 
-  Future<void> _removeShield(AnimeShieldRule rule) async {
+  Future<void> _removeShield(AnimeShieldRule rule) => _writes.synchronized(() async {
+    if (!_active || _shieldState != _ReadState.ready || !_rules.contains(rule)) return;
     await workspace.deleteShieldRule(rule.ruleId);
+    if (!_active) return;
     _rules.remove(rule);
     _compileShield();
     _publish();
-  }
+  });
 
   Future<void> send(String text, {required bool room}) async {
     final message = text.trim();
     if (message.isEmpty || message.length > AnimeDanmakuParser.maxTextLength) throw const FormatException();
     if (room) {
       final callback = sendChat;
-      if (callback == null || offline || _disposed) throw StateError('房间未连接');
+      if (callback == null || offline || !_active) throw StateError('房间未连接');
       await callback(message);
       return;
     }
     await _ready;
-    if (_disposed) return;
+    if (!_active) return;
     // 仅留本集最近 200 条。为重新排轨预留少许时间，避免插入的弹幕刚好早于读头。
     if (_sent.length >= 200) _sent.removeAt(0);
     _sent.add(
@@ -483,7 +542,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
 
   Widget panel() => _DanmakuPanel(key: ObjectKey(this), session: this);
 
-  Future<void> show(BuildContext context) => showCampusSheet<void>(
+  Future<void> show(BuildContext context) => showAnimePlayerSheet<void>(
     context: context,
     builder: (_) => CampusSheetPanel(child: panel()),
   );
@@ -529,15 +588,52 @@ class _DanmakuPanel extends StatefulWidget {
 
 class _DanmakuPanelState extends State<_DanmakuPanel> {
   AnimeDanmakuSession get session => widget.session;
+  late final bool Function() _currentSession = AnimePlayerOverlays.capture(context);
+  bool get _active => mounted && _currentSession() && session._active;
   final _message = TextEditingController();
   final _mapping = TextEditingController();
   final _patternInput = TextEditingController();
   final _search = TextEditingController();
+  BuildContext? _focusedField;
+  double _keyboard = 0;
   AnimeShieldRule? _editing;
   String? _busy;
   List<AnimeDanDanShow> _matches = const [];
   AnimeDanDanShow? _selected;
   List<AnimeDanDanChoice> _episodes = const [];
+
+  // 抽屉和底部弹层分别收缩自己的滚动窗口。等新窗口完成布局后滚动整行，发送键随输入框一起露出。
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    if (_keyboard == keyboard) return;
+    _keyboard = keyboard;
+    if (_keyboard > 0) _revealField();
+  }
+
+  void _revealField() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final field = _focusedField;
+      if (!_active || field == null || !field.mounted) return;
+      unawaited(Scrollable.ensureVisible(field, alignment: .5));
+    });
+  }
+
+  Widget _field(Widget child) => Builder(
+    builder: (field) => Focus(
+      canRequestFocus: false,
+      onFocusChange: (focused) {
+        if (focused) {
+          _focusedField = field;
+          if (_keyboard > 0) _revealField();
+        } else if (_focusedField == field) {
+          _focusedField = null;
+        }
+      },
+      child: child,
+    ),
+  );
 
   @override
   void dispose() {
@@ -549,37 +645,42 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
   }
 
   Future<void> _run(String action, Future<void> Function() task, {String? success, String? failure}) async {
-    if (_busy != null || session._disposed) return;
+    if (_busy != null || !_active) return;
     setState(() => _busy = action);
     try {
       await task();
-      if (mounted && success != null) showCampusToast(context, success);
+      if (mounted && _active && success != null) showCampusToast(context, success);
     } catch (e, stack) {
       _log(action, e, stack);
-      if (mounted) showCampusToast(context, failure ?? '修改未保存，请重试');
+      if (mounted && _active) showCampusToast(context, failure ?? '修改未保存，请重试');
     } finally {
       if (mounted) setState(() => _busy = null);
     }
   }
 
   Future<void> _toggle(bool value) async {
+    if (!_active) return;
     try {
       await session.setEnabled(value);
     } catch (e, stack) {
       _log('toggle', e, stack);
-      if (mounted) showCampusToast(context, '弹幕开关未保存');
+      if (mounted && _active) showCampusToast(context, '弹幕开关未保存');
     }
   }
 
   Future<void> _pick() async {
     final bytes = await pickAnimeSidecar(AnimeDanmakuParser.maxBytes);
-    if (bytes == null || !mounted || session._disposed) return;
+    if (bytes == null || !mounted || !_active) return;
     await session.importFile(bytes);
-    if (mounted) showCampusToast(context, '已导入 ${session._items.length} 条弹幕');
+    if (mounted && _active) showCampusToast(context, '已导入 ${session._items.length} 条弹幕');
   }
 
   bool get _canMap =>
-      session.enabled && session._gateway != null && session._sources.contains(AnimeDanmakuSource.danDan);
+      _active &&
+      session.enabled &&
+      session._mappingReady &&
+      session._gateway != null &&
+      session._sources.contains(AnimeDanmakuSource.danDan);
 
   Future<void> _searchShows() async {
     final keyword = _search.text.trim();
@@ -610,9 +711,9 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
       return;
     }
     // [人工决策-2026-12-24 17:20:00] 选择分集即切换映射。
-    if (!_canMap || session._disposed) return;
+    if (!_canMap) return;
     await session.mapEpisode(id);
-    if (mounted) {
+    if (_active) {
       _matches = const [];
       _selected = null;
       _episodes = const [];
@@ -621,30 +722,30 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
   }
 
   Future<void> _manage(BuildContext anchor, AnimeShieldRule rule) async {
-    final remove = await showCampusMenu(
+    final remove = await showAnimePlayerMenu(
       anchor,
       items: const [
         CampusMenuItem(value: false, label: '编辑', icon: CampusIcons.edit),
         CampusMenuItem(value: true, label: '删除', icon: CampusIcons.delete, destructive: true),
       ],
     );
-    if (remove == null || !mounted || session._disposed) return;
+    if (remove == null || !mounted || !_active) return;
     if (!remove) {
       _patternInput.text = _pattern(rule);
       setState(() => _editing = rule);
       return;
     }
-    final ok = await showCampusConfirm(
+    final ok = await showAnimePlayerConfirm(
       context,
       title: '删除屏蔽词？',
       message: '将不再屏蔽「${rule.pattern}」。',
       action: '删除',
       destructive: true,
     );
-    if (!ok || !mounted) return;
+    if (!ok || !mounted || !_active) return;
     await _run('delete', () async {
       await session._removeShield(rule);
-      if (mounted && _editing == rule) _clearEditor();
+      if (_active && _editing == rule) _clearEditor();
     });
   }
 
@@ -657,7 +758,7 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
     'send',
     () async {
       await session.send(_message.text, room: room);
-      if (mounted) _message.clear();
+      if (_active) _message.clear();
     },
     success: room ? '已发送到房间' : '已加入本机弹幕',
     failure: room ? '发送失败，请检查房间连接' : '请输入弹幕内容',
@@ -665,7 +766,7 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
 
   Future<void> _addShield() async {
     await session.addShield(_patternInput.text, replace: _editing);
-    if (mounted) _clearEditor();
+    if (_active) _clearEditor();
   }
 
   Widget _input(
@@ -676,22 +777,26 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
     VoidCallback submit, {
     bool number = false,
     int limit = 100,
-  }) => TextField(
-    controller: input,
-    enabled: _busy == null,
-    maxLength: limit,
-    keyboardType: number ? TextInputType.number : TextInputType.text,
-    textInputAction: TextInputAction.done,
-    decoration: InputDecoration(
-      hintText: hint,
-      counterText: '',
-      suffixIcon: IconButton(tooltip: action, icon: CampusIcon(icon), onPressed: _busy == null ? submit : null),
+  }) => _field(
+    TextField(
+      controller: input,
+      enabled: _busy == null,
+      maxLength: limit,
+      keyboardType: number ? TextInputType.number : TextInputType.text,
+      textInputAction: TextInputAction.done,
+      scrollPadding: const EdgeInsets.symmetric(vertical: CampusGap.small),
+      decoration: InputDecoration(
+        hintText: hint,
+        counterText: '',
+        contentPadding: const EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.small),
+        suffixIcon: IconButton(tooltip: action, icon: CampusIcon(icon), onPressed: _busy == null ? submit : null),
+      ),
+      onSubmitted: (_) => submit(),
     ),
-    onSubmitted: (_) => submit(),
   );
 
   void _setFlag(AnimeDefault<bool> key, bool value) {
-    if (session._disposed) return;
+    if (!_active) return;
     AnimeSettings change(AnimeSettings settings) => settings.withDefault(key, value);
     session._settings = change(session._settings);
     session._style();
@@ -717,36 +822,49 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
       await write;
     } catch (e, stack) {
       _log('style', e, stack);
-      if (mounted) showCampusToast(context, '样式未保存');
+      if (mounted && _active) showCampusToast(context, '样式未保存');
     }
   }
 
   void _flushStyle() => unawaited(_persistStyle(session._commitSliders()));
 
-  Widget _slider(String name, double value, double min, double max, int steps, _StyleSlider slider) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      Text(name, style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
-      CampusSlider(
-        label: name,
-        value: (value.clamp(min, max) - min) / (max - min),
-        onChanged: (fraction) {
-          if (session._disposed) return;
-          final step = (fraction * steps).round();
-          // 不透明度和设置页共用 5% 档位，整数换算确保满档精确回到 1。
-          final next = slider == _StyleSlider.opacity ? (step + 2) / 20 : min + (max - min) * step / steps;
-          if ((session._pendingSliders[slider] ?? value) == next) return;
-          session._settings = slider.apply(session._settings, next);
-          session._style();
-          session._refresh();
-          session._pendingSliders[slider] = next;
-          session._saveStyleTimer?.cancel();
-          session._saveStyleTimer = Timer(const Duration(milliseconds: 300), _flushStyle);
-        },
-        onChangeEnd: (_) => _flushStyle(),
-      ),
-    ],
-  );
+  Widget _slider(String name, double value, double min, double max, int steps, _StyleSlider slider) {
+    const style = TextStyle(fontFeatures: [FontFeature.tabularFigures()]);
+    final label = Text(name, style: style);
+    final control = CampusSlider(
+      label: name,
+      value: (value.clamp(min, max) - min) / (max - min),
+      onChanged: (fraction) {
+        if (!_active) return;
+        final step = (fraction * steps).round();
+        // 不透明度和设置页共用 5% 档位，整数换算确保满档精确回到 1。
+        final next = slider == _StyleSlider.opacity ? (step + 2) / 20 : min + (max - min) * step / steps;
+        if ((session._pendingSliders[slider] ?? value) == next) return;
+        session._settings = slider.apply(session._settings, next);
+        session._style();
+        session._refresh();
+        session._pendingSliders[slider] = next;
+        session._saveStyleTimer?.cancel();
+        session._saveStyleTimer = Timer(const Duration(milliseconds: 300), _flushStyle);
+      },
+      onChangeEnd: (_) => _flushStyle(),
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth * .45;
+        final stacked = campusTextWidth(context, name, style: style) > width;
+        // 数值位数变化可能引起换行，保留同一滑杆，避免在手势中途卸载。
+        return Wrap(
+          runSpacing: CampusGap.tight,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            SizedBox(width: stacked ? constraints.maxWidth : width, child: label),
+            SizedBox(width: stacked ? constraints.maxWidth : constraints.maxWidth - width, child: control),
+          ],
+        );
+      },
+    );
+  }
 
   List<Widget> _preview() {
     final style = session.controller.config;
@@ -756,7 +874,7 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
       _slider('不透明度 ${(style.opacity * 100).round()}%', style.opacity, .1, 1, 18, _StyleSlider.opacity),
       _slider('显示区域 ${(style.area * 100).round()}%', style.area, .125, 1, 7, _StyleSlider.area),
       _slider('速度 ${speed.toStringAsFixed(2)}×', speed, .5, 4, 14, _StyleSlider.speed),
-      _offset(),
+      if (session._mappingReady) _offset(),
     ];
   }
 
@@ -819,29 +937,37 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
         _slider('描边 ${style.strokeWidth.toStringAsFixed(1)}', style.strokeWidth, 0, 3, 6, _StyleSlider.strokeWidth),
         _slider('同屏最多 ${style.maxOnScreen} 条', style.maxOnScreen.toDouble(), 10, 500, 49, _StyleSlider.maxOnScreen),
         _slider('每秒最多 ${style.maxPerSecond} 条', style.maxPerSecond.toDouble(), 1, 100, 99, _StyleSlider.maxPerSecond),
-        _shields(),
-        TextField(
-          controller: _message,
-          maxLength: 200,
-          decoration: const InputDecoration(hintText: '写点什么', counterText: ''),
-        ),
-        Wrap(
-          alignment: WrapAlignment.end,
-          spacing: CampusGap.small,
-          runSpacing: CampusGap.small,
-          children: [
-            FilledButton.tonalIcon(
-              onPressed: _busy == null ? () => _send(false) : null,
-              label: const Text('本机弹幕'),
-              icon: const CampusIcon(CampusIcons.send),
-            ),
-            if (!session.offline && session.sendChat != null)
-              OutlinedButton.icon(
-                onPressed: _busy == null ? () => _send(true) : null,
-                label: const Text('房间聊天'),
-                icon: const CampusIcon(CampusIcons.messagesSelected),
+        if (session._shieldState == _ReadState.ready) _shields(),
+        _field(
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _message,
+                  maxLength: 200,
+                  scrollPadding: const EdgeInsets.symmetric(vertical: CampusGap.small),
+                  decoration: const InputDecoration(
+                    hintText: '写点什么',
+                    counterText: '',
+                    constraints: BoxConstraints(minHeight: kMinInteractiveDimension),
+                    contentPadding: EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.small),
+                  ),
+                ),
               ),
-          ],
+              const SizedBox(width: CampusGap.small),
+              IconButton(
+                tooltip: '本机弹幕',
+                onPressed: _busy == null ? () => _send(false) : null,
+                icon: const CampusIcon(CampusIcons.send),
+              ),
+              if (!session.offline && session.sendChat != null)
+                IconButton(
+                  tooltip: '房间聊天',
+                  onPressed: _busy == null ? () => _send(true) : null,
+                  icon: const CampusIcon(CampusIcons.messagesSelected),
+                ),
+            ],
+          ),
         ),
       ],
     );
@@ -989,6 +1115,7 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
   }
 
   String? get _status {
+    if (session.enabled && session.controller.noSpace) return '字幕占满画面，暂时无法显示弹幕';
     if (session._loading) return '正在加载弹幕';
     if (!session.enabled) return null;
     if (session._items.isEmpty && session._sent.isNotEmpty) return '本机弹幕 ${session._sent.length} 条';
@@ -1048,7 +1175,21 @@ class _DanmakuPanelState extends State<_DanmakuPanel> {
             value: session.enabled,
             onChanged: _toggle,
           ),
-          if (session.error case final error?)
+          if (session._preferencesError case final error?)
+            Wrap(
+              spacing: CampusGap.small,
+              runSpacing: CampusGap.small,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(error),
+                TextButton.icon(
+                  icon: const CampusIcon(CampusIcons.sync),
+                  label: const Text('重试读取设置'),
+                  onPressed: _busy == null ? () => _run('preferences', session._retryPreferences) : null,
+                ),
+              ],
+            ),
+          if (session._error case final error?)
             Wrap(
               spacing: CampusGap.small,
               runSpacing: CampusGap.small,
