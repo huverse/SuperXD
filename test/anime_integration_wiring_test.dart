@@ -6,6 +6,8 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart' show ChangeNotifier, TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/services.dart' show MethodCall, MethodChannel, PlatformException;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:path/path.dart' as path;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -14,18 +16,25 @@ import 'package:superxd/device/anime_signed_verifier.dart';
 import 'package:superxd/device/signed_content.dart';
 import 'package:superxd/domain/anime_media_resolve.dart';
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_plugin_models.dart' show AnimeExtensionTrust, AnimePluginRepo;
 import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_download_queue.dart';
+import 'package:superxd/gateway/anime/anime_extension_service.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
 import 'package:superxd/gateway/anime/anime_source_router.dart';
 import 'package:superxd/gateway/anime/anime_syncplay_client.dart';
+import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/local/anime_offline_store.dart';
+import 'package:superxd/local/anime_plugin_package.dart';
+import 'package:superxd/local/anime_plugin_store.dart';
 import 'package:superxd/local/anime_sync_vault.dart';
 import 'package:superxd/local/anime_tracker_vault.dart';
 
+import 'anime_extension_router_test.dart' show animeManifest;
 import 'content_signing_support.dart';
 
 class _Policy extends ChangeNotifier implements NetworkPolicy {
@@ -147,6 +156,39 @@ void main() {
     addTearDown(workspace.close);
     return workspace;
   }
+
+  test('同目录句柄共用线路作用域，清除和最后释放换代，撤权立即终止签名分发', () async {
+    final hub = EndpointRouteHub();
+    addTearDown(hub.dispose);
+    final sent = Completer<void>(), blocked = Completer<http.Response>();
+    http.Client client() => MockClient((_) async {
+      sent.complete();
+      return blocked.future;
+    });
+    Future<AnimeGatewayWorkspace> handle() async {
+      final workspace = await openAnimeGatewayWorkspace(root, network: policy, createClient: client, routeHub: hub);
+      addTearDown(workspace.close);
+      return workspace;
+    }
+    final first = await handle(), second = await handle();
+    expect(first.endpointRoutes, same(hub));
+    expect(second.endpointRoutes, same(hub));
+    int generation() => hub.workspaceGeneration(EndpointScope.animeBangumi, root.absolute.path);
+    final initial = generation();
+    await first.close();
+    expect(generation(), initial);
+    final fetch = second.extensions.fetchRepository('demo', Uri.parse('https://repo.example.test/catalog'));
+    final result = expectLater(fetch, _cancelled);
+    await sent.future.timeout(_deadline);
+    policy.deny(NetworkService.animeExtensions);
+    await result.timeout(_deadline);
+    blocked.complete(http.Response('', 200));
+    await second.clearAll();
+    expect(generation(), greaterThan(initial));
+    final cleared = generation();
+    await second.close();
+    expect(generation(), greaterThan(cleared));
+  });
 
   // 只拦一次对下载目录的本机查询，让首屏与写入测试不依赖机器快慢。
   Future<void> duringReconcile(Future<void> Function(AnimeGatewayWorkspace, Completer<void>) run) {
@@ -419,6 +461,40 @@ void main() {
     final hit = await workspace.router.retrySource(id, '合成', workspace.extensionSearch.source(id));
     expect(hit.status, AnimeSearchStatus.denied);
     expect(policy.checks.last, NetworkService.animeBrowse);
+  });
+
+  test('已登记仓库须同时核对 SQLite 公钥和签名注册表 keyId，任一不符都不交付目录', () async {
+    final signing = await TestSigning.create();
+    final workspace = await open(verifier: DeviceAnimeSignedVerifier(keys: signing.keys));
+    final bytes = packAnimePlugin(manifest: animeManifest(), script: 'defineAnimeSource({});', license: 'MIT');
+    final catalog = await signing.seal({
+      'format': 1, 'version': 1, 'repoId': 'demo', 'publishedAt': '2025-01-01T00:00:00Z',
+      'plugins': [{'id': 'sample', 'version': 1, 'url': 'https://repo.example.test/1.sxdanime',
+          'size': bytes.length, 'sha256': parseAnimePluginPackage(bytes).sha256}],
+    }, SignedContent.animePlugin, [signing.offline]);
+    final pin = signing.keys.singleWhere((key) => key.keyId == 'offline-test');
+    final repo = AnimePluginRepo(repoId: 'demo', url: Uri.parse('https://repo.example.test/catalog'),
+        name: '合成仓库', updatedAt: DateTime.now().toUtc(), trust: AnimeExtensionTrust.thirdPartyPinned,
+        pinnedPublicKey: pin.publicKey, enabled: true);
+    await workspace.extensions.refreshRepository('demo', utf8.encode(jsonEncode(catalog)),
+        pinnedKey: AnimeRepoKey(keyId: pin.keyId, publicKey: pin.publicKey), registration: repo);
+    await workspace.extensions.install('demo', 'sample', bytes: bytes);
+    final store = AnimePluginStore(root);
+    final registry = await store.readRegistry();
+    registry['repos']['demo'].remove('registered'); // 旧版没有来源标记，仍须核对 SQLite。
+    await store.writeRegistry(registry);
+    await workspace.extensions.requireEnabled('sample');
+    Future<void> rejected() async {
+      await expectLater(workspace.extensions.catalog('demo'), throwsFormatException);
+      await expectLater(workspace.extensions.requireEnabled('sample'), throwsFormatException);
+      await expectLater(workspace.extensions.setEnabled('sample', true), throwsStateError);
+    }
+    await workspace.savePluginRepo(AnimePluginRepo.fromJson({...repo.toJson(), 'pinnedPublicKey': signing.keys.first.publicKey}));
+    await rejected();
+    await workspace.savePluginRepo(repo);
+    registry['repos']['demo']['pin']['keyId'] = 'other';
+    await store.writeRegistry(registry);
+    await rejected();
   });
 
   test('扩展目录通过设备验签，官方与固定公钥都拒绝同一把钥签的漫画或影院信封', () async {

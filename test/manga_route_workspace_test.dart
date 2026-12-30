@@ -11,6 +11,7 @@ import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:superxd/device/manga_signed_verifier.dart';
 import 'package:superxd/device/signed_content.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
@@ -18,6 +19,7 @@ import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_route_probe.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/local/manga_source_vault.dart';
@@ -62,7 +64,6 @@ final _manifest = MangaPluginManifest.decode({
             for (final line in _lines)
               {
                 'value': line, 'probeUri': 'https://$line.example.org/api/ping', 'purpose': 'metadata',
-                if (line == 'backup') 'method': 'HEAD',
               },
           ],
         },
@@ -131,6 +132,7 @@ void main() {
   });
 
   late Directory root;
+  late EndpointRouteHub hub;
   late _Policy policy;
   late MemoryMangaRemoteVault vault;
   late MemoryMangaSourceVault sourceVault;
@@ -141,7 +143,7 @@ void main() {
 
   Future<void> open({bool background = false}) async {
     workspace = await openMangaGatewayWorkspace(
-      root, network: policy, vault: vault, sourceVault: sourceVault,
+      root, network: policy, routeHub: hub, vault: vault, sourceVault: sourceVault,
       background: background, isForeground: () => foreground,
       envelopeVerifier: DeviceMangaSignedVerifier(keys: keys.keys),
       client: MockClient((request) async {
@@ -151,7 +153,7 @@ void main() {
         probes.add(request);
         await onRequest?.call(request.url);
         if (request.url == _server) return http.Response('', 200);
-        return http.Response('', request.url.host == 'backup.example.org' ? 200 : 502);
+        return http.Response('{"items":[]}', request.url.host == 'backup.example.org' ? 200 : 502);
       }),
     );
     addTearDown(workspace.close);
@@ -160,6 +162,8 @@ void main() {
   setUp(() async {
     root = await Directory.systemTemp.createTemp('manga-routes-');
     addTearDown(() => root.delete(recursive: true));
+    hub = EndpointRouteHub();
+    addTearDown(hub.dispose);
     policy = _Policy();
     addTearDown(policy.dispose);
     vault = MemoryMangaRemoteVault();
@@ -201,6 +205,7 @@ void main() {
   }
 
   test('手动测速默认只推荐，开启后切换重建连接器，重开库保留线路且可切回', () async {
+    expect((workspace as EndpointRouteProvider).endpointRoutes, same(hub));
     final routes = await workspace.sourceRoutes(_id);
     expect(routes.groups.single.prefId, 'api');
     expect(routes.values, {'api': 'primary', 'variant': '简体'});
@@ -211,7 +216,7 @@ void main() {
     expect(preview.groups.single.recommendedValue, 'backup');
     expect(preview.groups.single.switchedToValue, isNull);
     expect(probes.map((r) => (r.method, r.url)), unorderedEquals([
-      for (final line in _lines) (line == 'backup' ? 'HEAD' : 'GET', Uri.https('$line.example.org', '/api/ping')),
+      for (final line in _lines) ('GET', Uri.https('$line.example.org', '/api/ping')),
     ]));
     checkAnonymous();
     Future<String> catalogRoute() async => (await workspace.browseSource(_id)).items.single.title;
@@ -246,12 +251,22 @@ void main() {
 
   test('前台故障转移只在换线时回报，过期切回不覆盖后来的人工选择', () async {
     await enableAuto();
+    final switched = hub.selections.first;
     final report = await workspace.tryAutoFailoverRoute(_id);
     expect(report?.groups.single.switchedToValue, 'backup');
+    final event = await switched;
+    expect((event.previousCandidateId, event.candidateId, event.origin, event.selectionRevision),
+        ('primary', 'backup', EndpointSelectionOrigin.autoSwitched, report!.selectionRevision));
     expect(await workspace.tryAutoFailoverRoute(_id), isNull);
     await workspace.saveSourcePreferences(_id, {'api': 'spare'});
-    await expectLater(workspace.revertSourceRoutes(report!), _error(MangaErrorCode.conflict));
-    expect((await workspace.sourceRoutes(_id)).values['api'], 'spare');
+    await expectLater(workspace.revertSourceRoutes(report), _error(MangaErrorCode.conflict));
+    await workspace.close();
+    await open();
+    final manual = hub.selections.first;
+    await workspace.saveSourcePreferences(_id, {'api': 'backup'});
+    expect((await manual).selectionRevision, event.selectionRevision + 2);
+    await expectLater(workspace.revertSourceRoutes(report), _error(MangaErrorCode.conflict));
+    expect((await workspace.sourceRoutes(_id)).values['api'], 'backup');
   });
 
   test('图源体检逐个交付，只探测当前线路与授权私服，不带令牌且不自动换线', () async {

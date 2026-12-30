@@ -300,7 +300,7 @@ Future<AnimeHttpResponse> readAnimeResponse(
   );
 }
 
-Uri? _resolveRedirect(Uri from, String? location, bool allowHttp) {
+Uri? resolveAnimeRedirect(Uri from, String? location, bool allowHttp) {
   if (location == null ||
       location.isEmpty ||
       location.length > 8192 ||
@@ -440,7 +440,7 @@ final class AnimeGatewayHttp {
         final head = response.head;
         final status = head.statusCode;
         if (followRedirects && animeRedirectStatuses.contains(status)) {
-          final next = _resolveRedirect(
+          final next = resolveAnimeRedirect(
             uri,
             animeHeader(head.headers, 'location'),
             allowHttp,

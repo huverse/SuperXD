@@ -47,7 +47,7 @@
 - 图源菜单返回时复核服务、活动分栏、当前路由、前台解锁和锁屏与扩展修订。会话仅在回读等待时沿用旧值，读取失败和移除图源时淘汰。
 - 图源栏监听 extensionRevision，立即停止旧体检并清除脚本图源结果。操作中或离栏时的变更合并到下一次回读。分栏拖动遵循正文禁拖状态，见 manga_parts.dart。
 - 体检重测期间上轮结果逐项让位，本轮结束或停止只保留已完成项。浏览和迁移入口保存图源偏好或切换线路时只清除对应图源的结果，取消批量菜单不清除。
-- manga_route_sheet.dart 提供选线、测速、自动切换与切回。manga_catalog.dart 只在前台目录临时失败时尝试一次换线和重读。交互见 manga_route_sheet_test.dart。
+- manga_route_sheet.dart 提供选线、测速、自动切换与切回。可达慢线路按 EndpointCandidateSnapshot 的阈值使用提醒色。manga_catalog.dart 只在前台目录临时失败时尝试一次换线和重读。交互见 manga_route_sheet_test.dart。
 - manga_server_editor.dart 按类型配置自托管实例，开启私网后支持局域网 HTTP，点击连接并保存才请求。manga_catalog.dart 管目录网格与列表、热门与最新切换、游标翻页、筛选和会话清除确认，与全局搜源共用目录下钻、封面及入架状态。两处仅打开筛选时读取动态定义，退场取消，缓存见 lib/gateway/CLAUDE.md。
 - manga_downloads_page.dart 展示章节队列、页进度和配额，支持整队或单章暂停和继续、取消、重试、置顶、置底、逐项调序和清空终态。可设置离线配额、CBZ 和读后删除。
 - 详情、单章按钮与队列按服务和 restoreRevision 隔离快照、订阅和操作，详情另核对书目编号。切换后旧确认失效，普通书库刷新不重置选择，离线删除经 beginOfflineDelete/endOfflineDelete 与首页下载监听合并刷新。锁屏或非前台路由退场后删除与首页读取异常只记脱敏日志。

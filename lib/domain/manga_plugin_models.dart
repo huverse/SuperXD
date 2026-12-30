@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:superxd/domain/campus_crypto.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
@@ -1127,7 +1128,7 @@ final class MangaExtensionCatalog {
   final Map<String, MangaCatalogPlugin> current;
 
   bool withdrawn(String id, MangaPluginVersion version) =>
-      plugins.any((p) => p.id == id && p.version == version && p.withdrawn);
+      plugins.any((p) => p.id == id && p.withdrawn && p.version.compareTo(version) == 0);
 
   factory MangaExtensionCatalog.decode(Object? input) {
     final data = _payload(input, 1 << 20);
@@ -1290,6 +1291,7 @@ DateTime _time(Object? value) {
 
 Uri _publicUri(Object? value, {bool image = false}) {
   final input = _text(value, 2048);
+  checkPluginHubRawUrl(input);
   try {
     final uri = parseMangaRemoteOrigin(
       input, allowPrivateNetwork: false, preserveDirectory: true, allowPublicHttpImage: image,

@@ -40,6 +40,8 @@ const _settings = MangaModuleSettings(
   defaultSourceLanguages: {'zh', 'ja'},
   globalSearchConcurrency: 1,
   autoSwitchFastestRoute: true,
+  coverRelayEnabled: true,
+  coverRelayConsentGiven: true,
   secureScreenMode: MangaSecureScreenMode.always,
   lockTimeoutMinutes: 30,
 );
@@ -64,6 +66,24 @@ void main() {
     expect(MangaModuleSettings.fromJson(standard.toJson()).defaultCategoryId, 0);
     final ask = standard.copyWith(defaultCategoryId: null);
     expect(MangaModuleSettings.fromJson(ask.toJson()).defaultCategoryId, isNull);
+  });
+
+  test('漫画中继默认关闭，仅本机明确同意后读取开关，关闭保留同意', () {
+    const defaults = MangaModuleSettings();
+    expect((defaults.coverRelayEnabled, defaults.coverRelayConsentGiven), (false, false));
+    for (final badConsent in [null, 'true', 1, false]) {
+      expect(MangaModuleSettings.fromJson({
+        'coverRelayEnabled': true, 'coverRelayConsentGiven': badConsent,
+      }), defaults);
+    }
+    final restored = MangaModuleSettings.fromJson(jsonDecode(jsonEncode(_settings.toJson())));
+    expect(restored, _settings);
+    expect(restored.hashCode, _settings.hashCode);
+    final off = restored.copyWith(coverRelayEnabled: false);
+    expect(off, isNot(restored));
+    expect(off.coverRelayConsentGiven, isTrue);
+    expect(MangaModuleSettings.fromJson(off.toJson()), off);
+    expect(off.copyWith(coverRelayConsentGiven: false), isNot(off));
   });
 
   test('章节下载和全局搜源并发数均可保存一到八路', () {

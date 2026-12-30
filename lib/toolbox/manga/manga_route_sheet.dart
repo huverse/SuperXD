@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/display_orientation.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -91,8 +92,7 @@ class MangaRouteHealthBadge extends StatelessWidget {
     final palette = CampusPalette.of(context);
     final tone = switch (health) {
       MangaRouteHealth.available => switch (rttMs ?? 0) {
-        > 900 => palette.danger,
-        >= 300 => palette.attentionText,
+        >= EndpointCandidateSnapshot.slowThresholdMs => palette.attentionText,
         _ => palette.tagColors[2],
       },
       MangaRouteHealth.challengeRequired || MangaRouteHealth.rateLimited => palette.attentionText,
@@ -455,7 +455,10 @@ class _RouteRow extends StatelessWidget {
         if (option.probeUri == null)
           Text('手动', style: text.bodyMedium)
         else if (result case final probe?)
-          MangaRouteHealthBadge(health: probe.health, rttMs: probe.rttMs, statusCode: probe.statusCode),
+          if (probe.failureClass == EndpointFailureClass.localQueueExhausted)
+            const Text('未测完')
+          else
+            MangaRouteHealthBadge(health: probe.health, rttMs: probe.rttMs, statusCode: probe.statusCode),
       ],
     );
   }

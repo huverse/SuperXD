@@ -13,6 +13,7 @@ import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_sidecar_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/local/manga_auto_backup.dart';
@@ -814,6 +815,47 @@ void main() {
       }
       await restored.savePluginSources(manifest, repoId: 'catalog', enabled: true, revoked: false);
       await expectLater(restored.remoteManga((await restored.library()).single.id), throwsStateError);
+    });
+
+    test('恢复标准包与侧车保留本机签名水位、待办和中继同意，不接受备份覆盖', () async {
+      const identity = 'local-only-key';
+      const now = '2026-12-01T00:00:00Z';
+      const settings = MangaModuleSettings(coverRelayEnabled: true, coverRelayConsentGiven: true);
+      await db.saveModuleSettings(settings);
+      await db.raw.insert('manga_repo_watermark', {
+        'repo_identity_key': identity, 'canonical_url_hash': 'url', 'signature_domain': 'manga',
+        'key_id': 'key', 'public_key_hex': 'ab', 'max_catalog_version': 7, 'updated_at': now,
+      });
+      await db.raw.insert('manga_plugin_watermark', {
+        'repo_identity_key': identity, 'plugin_id': 'plugin', 'max_semver': '2.0.0',
+        'package_sha256': 'sha', 'withdrawn': 1, 'withdrawn_version': '2.0.0', 'updated_at': now,
+      });
+      await db.raw.insert('manga_plugin_journal', {
+        'op_id': 'op', 'repo_identity_key': identity, 'op_kind': 'withdraw', 'plugin_id': 'plugin',
+        'payload_json': '{}', 'created_at': now,
+      });
+      final service = MangaBackupService(db, base, cache);
+      final before = {
+        for (final table in ['manga_repo_watermark', 'manga_plugin_watermark', 'manga_plugin_journal'])
+          table: await db.raw.query(table),
+      };
+      final plan = await service.inspectBackup(await write(_original()));
+      await service.restoreBackup(plan, preferRemote: true, sidecar: MangaSidecarPayload.fromJson({
+        ...const MangaSidecarPayload().toJson(),
+        'coverRelayEnabled': false, 'coverRelayConsentGiven': false,
+        for (final table in before.keys) table: <Object?>[],
+      }));
+      expect(await db.moduleSettings(), settings);
+      for (final entry in before.entries) {
+        expect(await db.raw.query(entry.key), entry.value);
+      }
+      final output = await service.exportBackup(const MangaExportOptions());
+      final encoded = utf8.decode(gzip.decode(await output.readAsBytes()), allowMalformed: true);
+      final sidecar = jsonEncode((await db.extractSidecarPayload()).toJson());
+      for (final deviceOnly in [identity, 'coverRelayEnabled', 'coverRelayConsentGiven']) {
+        expect(encoded, isNot(contains(deviceOnly)));
+        expect(sidecar, isNot(contains(deviceOnly)));
+      }
     });
 
     test('影子恢复保留本机下载偏好和授权，外来同源书章不继承授权', () async {

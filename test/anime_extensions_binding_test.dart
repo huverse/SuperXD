@@ -18,6 +18,7 @@ import 'package:superxd/domain/anime_rule_origins.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
+import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/local/anime_plugin_package.dart';
 import 'package:superxd/local/anime_plugin_store.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
@@ -109,6 +110,7 @@ void main() {
   late Directory root;
   late _Transport transport;
   late AnimeGatewayWorkspace workspace;
+  late EndpointRouteHub routes;
   late AnimeExtensionBinding binding;
   final changed = throwsA(isA<AnimeSourceChanged>());
   final denied = throwsA(isA<AnimeGatewayException>().having((e) => e.code, 'code', AnimeGatewayError.denied));
@@ -122,6 +124,7 @@ void main() {
     workspace = await openAnimeGatewayWorkspace(
       root,
       network: transport,
+      routeHub: routes,
       appBuild: 1,
       createClient: transport.createClient,
       envelopeVerifier: const DeviceAnimeSignedVerifier(keys: []).verify,
@@ -134,6 +137,8 @@ void main() {
     root = await Directory.systemTemp.createTemp('anime-extension-binding-');
     addTearDown(() => root.delete(recursive: true));
     transport = _Transport();
+    routes = EndpointRouteHub();
+    addTearDown(routes.dispose);
     await open();
   });
 
@@ -159,6 +164,8 @@ void main() {
     final offer = (await port.catalog(repo.repoId)).single;
     expect((offer.name, offer.summary, offer.changelog), ('合成星河', '合成目录摘要', '新增线路'));
     expect(offer.iconUrl, Uri.parse('$_origin/icon.png'));
+    expect(ports.endpointRoutes, same(routes));
+    expect(await ports.pluginIcons!.resolvePluginIcon(repo.repoId, offer.id, offer.sha256), isNull);
     expect(transport.requests, [repo.url]);
     expect((await workspace.listPluginRepos()).single.pinnedPublicKey, repo.pinnedPublicKey);
   });

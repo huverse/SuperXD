@@ -2,7 +2,8 @@ part of 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 
 mixin _RouteWorkspace on _Maintenance {
   late final _routeProbes = MangaRouteProbeService(
-    _http, now: _clock, isForeground: () => !_closed && !_background && (_isForeground?.call() ?? true),
+    _http, now: _clock, hub: _routeHub, workspaceId: _db.dbPath,
+    isForeground: () => !_closed && !_background && (_isForeground?.call() ?? true),
   );
 
   final _healthChecks = <Completer<void>>{};
@@ -45,11 +46,14 @@ mixin _RouteWorkspace on _Maintenance {
     if (stop.isCompleted) throw _cancelled;
     final binding = await _binding(id);
     final script = binding.connector as _ScriptConnector;
+    final revision = await _gate(() async => (await _db.pluginPreferenceSnapshot(id)).revision);
     return binding.use((signal) {
       _Binding._forward(signal, WeakReference(stop));
       return _routeProbes.probe(
         script.package.manifest, script.source, script.preferences,
         autoSwitch: auto, failover: failover, cancel: stop.future,
+        packageRevision: script.package.sha256, configurationRevision: _configuration(script),
+        authGeneration: _distributionGeneration, selectionRevision: revision,
         save: (changes) => _gate(() async {
           // 只进存储锁。扩展升级可能正持有变更锁等待当前租约释放。
           void check() {
@@ -59,7 +63,7 @@ mixin _RouteWorkspace on _Maintenance {
           }
           check();
           if (!(await _db.moduleSettings()).autoSwitchFastestRoute) throw _cancelled;
-          await _saveRoutes(script.source, changes, check: check);
+          await _saveRoutes(script.package, script.source, changes, check: check, expectedRevision: revision);
         }, write: true),
       );
     }, cancel: stop.future);
@@ -69,7 +73,10 @@ mixin _RouteWorkspace on _Maintenance {
   Future<void> revertSourceRoutes(MangaSourceRouteProbeReport report) => _changeExtension(() => _gate(() async {
     final id = report.instanceId;
     final (package, source) = await _source(id, running: true);
-    if (!report.autoSwitched || package.manifest.version != report.version) throw _changed;
+    if (!report.autoSwitched || package.manifest.version != report.version || package.sha256 != report.packageRevision ||
+        report.selectionRevision == null) {
+      throw _changed;
+    }
     final values = await _values(source, includeSensitive: false);
     final groups = mangaSourceRouteChoices(package.manifest, source);
     final changes = <String, String>{};
@@ -84,7 +91,7 @@ mixin _RouteWorkspace on _Maintenance {
       changes[key] = previous;
     }
     if (changes.isEmpty) throw _changed;
-    await _saveRoutes(source, changes);
+    await _saveRoutes(package, source, changes, expectedRevision: report.selectionRevision);
   }, write: true));
 
   @override
@@ -97,6 +104,7 @@ mixin _RouteWorkspace on _Maintenance {
       _healthChecks.add(stop);
       try {
         if (stopped()) return;
+        final round = Stopwatch()..start();
         final online = _routeProbes.allowed;
         final sources = (await allSources()).where((s) => s.enabled && s.kind != MangaRuntimeKind.local).toList();
         await _parallel(sources.length, MangaRemoteHttp.globalLimit, (index) async {
@@ -117,8 +125,10 @@ mixin _RouteWorkspace on _Maintenance {
             final connector = binding.connector;
             final script = connector is _ScriptConnector ? connector : null;
             final summary = await binding.use((signal) => _routeProbes.inspect(
-              item, source: script?.source, manifest: script?.package.manifest,
+              item, source: script?.source, manifest: script?.package.manifest, budget: MangaRemoteHttp.probeTimeout - round.elapsed,
               values: script?.preferences ?? const {}, server: binding.config, cancel: signal,
+              packageRevision: script?.package.sha256 ?? '', configurationRevision: _configuration(connector),
+              authGeneration: _distributionGeneration,
             ), cancel: stop.future);
             if (!stopped() && binding.connector == connector) output.add(summary);
           } catch (error, stack) {

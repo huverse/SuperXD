@@ -54,6 +54,10 @@ class AnimeExtensionItem {
   bool get canEnable => !revoked && compatible && rule?.requiresNewerEngine != true;
 }
 
+abstract interface class AnimePluginIconPort {
+  Future<Uint8List?> resolvePluginIcon(String repoId, String pluginId, String expectedPackageSha, {Future<void>? cancel});
+}
+
 typedef AnimeExtensionOffer = ({
   String id,
   int version,

@@ -18,6 +18,7 @@ import 'package:superxd/domain/campus_crypto.dart';
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_chapter_recognition.dart';
 import 'package:superxd/domain/manga_library_models.dart';
@@ -36,12 +37,14 @@ import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_widget.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/gateway/maintenance_network.dart';
 import 'package:superxd/gateway/manga/manga_download_queue.dart';
 import 'package:superxd/gateway/manga/manga_remote_connectors.dart';
 import 'package:superxd/gateway/manga/manga_remote_http.dart';
 import 'package:superxd/gateway/manga/manga_route_probe_service.dart';
 import 'package:superxd/gateway/manga/manga_script_arbiter.dart';
+import 'package:superxd/gateway/plugin_hub_distribution.dart';
 import 'package:superxd/local/manga_auto_backup.dart';
 import 'package:superxd/local/manga_backup_service.dart';
 import 'package:superxd/local/manga_cover_cache.dart';
@@ -89,6 +92,7 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
   bool Function()? isForeground,
   MangaSignedEnvelopeVerifier? envelopeVerifier,
   int appBuild = 1,
+  EndpointRouteHub? routeHub,
   http.Client? client,
 }) {
   final credentials = vault ?? SecureMangaRemoteVault();
@@ -138,6 +142,7 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
         preferences,
         envelopeVerifier,
         appBuild,
+        routeHub,
         trackers,
         client == null ? CampusHttp.publicOnly('manga_tracker') : CampusHttp('manga_tracker', client: client),
         now ?? DateTime.now,
@@ -155,6 +160,8 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
         client,
       );
       try {
+        // 先重放已提交的撤回和注册，再让队列或脚本读取安装槽。
+        await gateway._changeExtension(gateway._seedLegacyCatalogs);
         // 无界面维护只在确需下载新章节时对账离线文件。
         if (!background) {
           await gateway._queue.start(deferExternalCleanup: externalStorage != null);
@@ -266,7 +273,10 @@ final class _CoverLoad {
 
 final class _RemoteWorkspace extends _ExtensionService
     with _SearchMigration, _TrackerService, _EnhancedTracker, _Maintenance, _RouteWorkspace
-    implements MangaWorkspaceRemote {
+    implements MangaWorkspaceRemote, EndpointRouteProvider {
+  @override
+  EndpointRoutePort? get endpointRoutes => _routeHub;
+
   _RemoteWorkspace(
     super.db,
     super.gate,
@@ -281,6 +291,7 @@ final class _RemoteWorkspace extends _ExtensionService
     super.preferences,
     super.verifier,
     super.appBuild,
+    super.routeHub,
     this._trackerVault,
     this._trackerHttp,
     this._clock,
@@ -411,6 +422,18 @@ final class _RemoteWorkspace extends _ExtensionService
   @override
   void _networkChanged() {
     super._networkChanged();
+    if (!_http.network.allows(NetworkService.mangaExtensions)) {
+      _distributionGeneration++;
+      _stop.complete();
+      _stop = Completer<void>();
+      for (final check in _checkingRepos.values) {
+        if (!check.isCompleted) check.complete();
+      }
+      _checkingRepos.clear();
+      for (final repo in _iconScopes.keys.toList()) {
+        _invalidateIcons(repo);
+      }
+    }
     if (!_http.allowsProbe) _cancelRouteProbes();
     if (!_http.network.allows(NetworkService.mangaBrowse)) cancelCovers();
   }
@@ -448,7 +471,21 @@ final class _RemoteWorkspace extends _ExtensionService
             offline: policy.offline,
             fetch: (url, stop) {
               if (stopped()) throw _cancelled;
-              return _http.pluginIcon(url, stop);
+              if (plugin.iconSha256 == null) {
+                if (grant!.distribution.isOfficial) throw _invalid;
+                return _http.pluginIcon(url, stop);
+              }
+              return grant!.distribution.run(url.toString(), sha256: plugin.iconSha256, classify: _classify,
+                authGeneration: _distributionGeneration, timeout: const Duration(seconds: 15),
+                fetch: (candidate, remaining) {
+                  if (stopped()) throw _cancelled;
+                  return _http.pluginIcon(candidate, stop, timeout: remaining);
+                },
+                verify: (bytes) {
+                  if (stopped()) throw _cancelled;
+                  return bytes;
+                },
+              );
             },
           );
           return stopped() ? null : path;
@@ -570,7 +607,7 @@ final class _RemoteWorkspace extends _ExtensionService
   @override
   Future<_Binding> _binding(String instanceId) async {
     void check() {
-      if (_closed || _revoking.contains(instanceId)) throw _cancelled;
+      if (_closed || _revoking.contains(instanceId) || _withdrawing.contains(instanceId)) throw _cancelled;
     }
 
     check();
@@ -925,6 +962,7 @@ final class _RemoteWorkspace extends _ExtensionService
   @override
   Future<void> close() async {
     _closed = true;
+    _routeHub?.bumpWorkspaceGeneration(EndpointScope.mangaSource, _db.dbPath);
     if (!_background) {
       if (_http.network case final Listenable changes) changes.removeListener(_networkChanged);
     }

@@ -1,3 +1,4 @@
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 
@@ -141,6 +142,8 @@ final class MangaRouteProbeResult {
     this.reason = '',
     this.isCurrent = false,
     this.isRecommended = false,
+    this.evidence = EndpointEvidenceLevel.none,
+    this.failureClass = EndpointFailureClass.none,
     required this.checkedAt,
   });
 
@@ -153,6 +156,8 @@ final class MangaRouteProbeResult {
   final String reason;
   final bool isCurrent;
   final bool isRecommended;
+  final EndpointEvidenceLevel evidence;
+  final EndpointFailureClass failureClass;
   final DateTime checkedAt;
 
   MangaRouteProbeResult copyWith({bool? isCurrent, bool? isRecommended}) => MangaRouteProbeResult(
@@ -165,6 +170,8 @@ final class MangaRouteProbeResult {
     reason: reason,
     isCurrent: isCurrent ?? this.isCurrent,
     isRecommended: isRecommended ?? this.isRecommended,
+    evidence: evidence,
+    failureClass: failureClass,
     checkedAt: checkedAt,
   );
 }
@@ -195,6 +202,8 @@ final class MangaSourceRouteProbeReport {
     required this.checkedAt,
     this.autoSwitched = false,
     this.version,
+    this.packageRevision,
+    this.selectionRevision,
   });
 
   final String instanceId;
@@ -203,6 +212,8 @@ final class MangaSourceRouteProbeReport {
   final DateTime checkedAt;
   final bool autoSwitched;
   final MangaPluginVersion? version;
+  final String? packageRevision;
+  final int? selectionRevision;
 }
 
 final class MangaSourceHealthSummary {

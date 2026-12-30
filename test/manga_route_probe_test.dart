@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -214,7 +215,7 @@ void main() {
   });
 
   group('前台测速', () {
-    test('不同主机并发十六路，按可用 RTT 推荐，重定向只看首跳，默认不写偏好', () async {
+    test('不同主机最多四路，HEAD 和重定向仅证明连通，默认不写偏好', () async {
       final manifest = _api(
         options: List.generate(18, (i) => String.fromCharCode(97 + i)),
         first: {'method': 'HEAD', 'headers': {'Platform': 'app'}},
@@ -226,7 +227,7 @@ void main() {
         requests.add(request);
         active++;
         if (active > peak) peak = active;
-        if (active == 16 && !ready.isCompleted) ready.complete();
+        if (active == 4 && !ready.isCompleted) ready.complete();
         try {
           await ready.future.timeout(const Duration(seconds: 2));
           if (request.url.host == 'a.example.org') {
@@ -243,17 +244,19 @@ void main() {
       }));
       final report = await service.probe(manifest, manifest.sources.single, const {}, save: (_) async => fail('开关默认关闭'));
       final group = report.groups.single;
-      expect(peak, 16);
+      expect(peak, 4);
       expect(requests, hasLength(18));
       expect(requests.every((r) => !r.followRedirects && r.bodyBytes.isEmpty), isTrue);
       final head = requests.singleWhere((r) => r.method == 'HEAD');
       expect(head.headers['platform'], 'app');
       expect(group.currentValue, 'a');
-      expect(group.recommendedValue, 'b');
+      expect(group.recommendedValue, isNull);
       expect(group.switchedToValue, isNull);
       expect(report.autoSwitched, isFalse);
       final current = group.results.singleWhere((r) => r.isCurrent);
-      final best = group.results.singleWhere((r) => r.isRecommended);
+      final best = group.results.singleWhere((r) => r.statusCode == 302);
+      expect(group.results.any((r) => r.isRecommended), isFalse);
+      expect(best.evidence, EndpointEvidenceLevel.connectivity);
       expect(current.optionLabel, '线路甲');
       expect(best.statusCode, 302);
       expect(best.optionValue, 'b');
@@ -362,7 +365,8 @@ void main() {
       final manifest = image('/img/probe.jpg');
       final service = _service(MockClient((_) async => http.Response('', 404)));
       final report = await service.probe(manifest, manifest.sources.single, const {});
-      expect(report.groups.single.recommendedValue, 'a');
+      expect(report.groups.single.recommendedValue, isNull);
+      expect(report.groups.single.results.first.evidence, EndpointEvidenceLevel.connectivity);
       expect(report.groups.single.results.last.health, MangaRouteHealth.unavailable);
     });
 
@@ -385,7 +389,8 @@ void main() {
         return http.Response('', 204);
       }));
       final report = await service.probe(manifest, manifest.sources.single, const {});
-      expect(report.groups.single.recommendedValue, 'a');
+      expect(report.groups.single.recommendedValue, isNull);
+      expect(report.groups.single.results.first.evidence, EndpointEvidenceLevel.connectivity);
     });
 
     test('体检以声明的当前阅读线路为准，不回退至无关目录主机', () async {
@@ -473,12 +478,36 @@ void main() {
       ]);
     });
 
+    test('体检与整组共用当前候选，取消体检不终止整组探测', () async {
+      final manifest = _api(), source = manifest.sources.single;
+      final gate = Completer<void>(), started = Completer<void>(), cancel = Completer<void>();
+      final hosts = <String>[];
+      final service = _service(MockClient((request) async {
+        hosts.add(request.url.host);
+        if (!started.isCompleted) started.complete();
+        await gate.future;
+        return http.Response('{"items":[1]}', 200);
+      }));
+      final descriptor = MangaSourceDescriptor(instanceId: source.instanceId, sourceId: source.sourceId,
+          name: source.name, kind: MangaRuntimeKind.javascript);
+      final single = service.inspect(descriptor, manifest: manifest, source: source, cancel: cancel.future);
+      await started.future;
+      final group = service.probe(manifest, source, const {});
+      cancel.complete();
+      await expectLater(single, throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.cancelled)));
+      gate.complete();
+      expect((await group).groups.single.results.first.evidence, EndpointEvidenceLevel.protocolValid);
+      expect(hosts, unorderedEquals(['a.example.org', 'b.example.org']));
+      expect((await service.inspect(descriptor, manifest: manifest, source: source, budget: Duration.zero)).summary, '未测完');
+      expect(hosts, hasLength(2));
+    });
+
     test('取消终止在途和排队请求，不保存部分结果', () async {
       final manifest = _api(options: List.generate(18, (i) => String.fromCharCode(97 + i)));
       final cancel = Completer<void>(), started = Completer<void>(), release = Completer<void>();
       var requests = 0;
       final service = _service(MockClient((_) async {
-        if (++requests == 16) started.complete();
+        if (++requests == 4) started.complete();
         await release.future;
         return http.Response('', 200);
       }));
@@ -488,7 +517,7 @@ void main() {
         await started.future.timeout(const Duration(seconds: 2));
         cancel.complete();
         await expectLater(pending, throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.cancelled)));
-        expect(requests, 16);
+        expect(requests, 4);
       } finally {
         release.complete();
       }
@@ -514,7 +543,7 @@ void main() {
       final seen = <String>[];
       final service = _service(MockClient((request) async {
         seen.add(request.url.path);
-        return http.Response('', request.url.host.endsWith('a.example.org') ? 502 : 200);
+        return http.Response('{"items":[]}', request.url.host.endsWith('a.example.org') ? 502 : 200);
       }));
       final writes = <Map<String, String>>[];
       for (final failover in [false, true]) {
@@ -525,15 +554,30 @@ void main() {
         expect(report.autoSwitched, isTrue);
         expect(writes.single, {
           'apiHost': 'b.example.org',
-          if (!failover) ...{'readerHost': 'reader-b.example.org', 'coverHost': 'b.example.org'},
+          if (!failover) 'readerHost': 'reader-b.example.org',
         });
         expect(seen, unorderedEquals(['/v1', '/v1', if (!failover) ...['/pages', '/pages', '/images', '/images']]));
       }
     });
 
+    test('空正文、错误 JSON 不能推荐，限流、挑战和拒绝授权不能触发换线', () async {
+      final manifest = _api();
+      for (final status in [200, 401, 403, 429, 503]) {
+        final service = _service(MockClient((request) async {
+          if (request.url.host == 'b.example.org') return http.Response('{"items":[]}', 200);
+          return http.Response(status == 503 ? '<title>Just a moment' : '', status);
+        }));
+        final report = await service.probe(manifest, manifest.sources.single, const {},
+            autoSwitch: true, save: (_) async => fail('不应触发故障换线'));
+        expect(report.groups.single.recommendedValue, 'b');
+      }
+      final invalid = _service(MockClient((_) async => http.Response('{"error":"invalid"}', 200)));
+      expect((await invalid.probe(manifest, manifest.sources.single, const {})).groups.single.recommendedValue, isNull);
+    });
+
     test('故障时只保存变化的偏好，记录可撤销的前后值', () async {
       final manifest = _api();
-      final service = _service(MockClient((request) async => http.Response('', request.url.host == 'a.example.org' ? 200 : 502)));
+      final service = _service(MockClient((request) async => http.Response('{"items":[]}', request.url.host == 'a.example.org' ? 200 : 502)));
       final writes = <Map<String, String>>[];
       final preview = await service.probe(manifest, manifest.sources.single, const {'apiHost': 'b'},
         save: (changes) async => writes.add(changes));
@@ -561,7 +605,8 @@ void main() {
         autoSwitch: true, save: (_) async => fail('本机排队不应影响线路'));
       final current = report.groups.single.results.last;
       expect(current.isCurrent, isTrue);
-      expect(current.health, MangaRouteHealth.rateLimited);
+      expect(current.failureClass, EndpointFailureClass.localQueueExhausted);
+      expect(current.reason, '未测完');
       expect(current.statusCode, isNull);
       expect(report.autoSwitched, isFalse);
     });
@@ -569,7 +614,7 @@ void main() {
     test('可用线路须同时快至少 20% 和 80 毫秒才切换', () {
       MangaRouteProbeResult result(String key, int ms) => MangaRouteProbeResult(
         prefId: 'apiHost', optionValue: key, optionLabel: key, health: MangaRouteHealth.available,
-        rttMs: ms, checkedAt: DateTime.utc(2026),
+        rttMs: ms, evidence: EndpointEvidenceLevel.protocolValid, checkedAt: DateTime.utc(2026),
       );
       bool switchTo(int current, int best) => MangaRouteProbeService.shouldSwitch(result('a', current), result('b', best));
       expect(switchTo(400, 320), isTrue);

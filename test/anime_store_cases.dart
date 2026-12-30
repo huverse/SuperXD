@@ -28,6 +28,21 @@ void animeStoreTests() {
       store = AnimePluginStore(base);
     });
 
+    test('写完暂存文件后撤权，注册表和安装槽都保留原版', () async {
+      await install(1);
+      await store.writeRegistry({'serial': 1});
+      final temp = File('${directory.path}/.writing');
+      void revoked() {
+        expect(temp.lengthSync(), greaterThan(0));
+        throw StateError('撤权');
+      }
+      await expectLater(store.install(build(2), repoId: repo, beforeCommit: revoked), throwsStateError);
+      await expectLater(store.writeRegistry({'serial': 2}, beforeCommit: revoked), throwsStateError);
+      expect(await temp.exists(), isFalse);
+      expect((await read()).current.manifest.version, 1);
+      expect(await store.readRegistry(), {'serial': 1});
+    });
+
     test('安装默认启用，重新打开仍由同仓库持有', () async {
       await install(1);
       expect(await store.list(), [id]);

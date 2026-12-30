@@ -143,7 +143,7 @@ final class MangaRemoteException implements Exception {
   final bool hasPost;
 
   bool get canFailoverRoute => !hasPost && switch (code) {
-    MangaErrorCode.timeout || MangaErrorCode.rateLimited => true,
+    MangaErrorCode.timeout => true,
     MangaErrorCode.network => statusCode == null || statusCode == 408 || statusCode! >= 500,
     _ => false,
   };

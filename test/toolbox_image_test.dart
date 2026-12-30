@@ -34,7 +34,7 @@ void main() {
 
   setUp(() => PaintingBinding.instance.imageCache.clear());
 
-  testWidgets('海报、头图和角色图只给 Bangumi 公网图片附加图床，且不转发原查询串', (tester) async {
+  testWidgets('海报、头图和角色图未获同意不经中继，原图、备选和重定向均受限', (tester) async {
     late BuildContext context;
     await tester.pumpWidget(MediaQuery(
       data: const MediaQueryData(devicePixelRatio: 2),
@@ -46,18 +46,28 @@ void main() {
     const origin = 'https://lain.bgm.tv';
     const cover = AnimePosterImage(url: '$origin/pic/m/1.jpg?tag=x#y', fallbackUrl: '$origin/pic/l/1.jpg');
     final poster = cover.provider(context, 32, 48);
-    expect(poster.fallbackUrls, [
-      'https://wsrv.nl/?url=lain.bgm.tv/pic/m/1.jpg',
-      'https://images.weserv.nl/?url=lain.bgm.tv/pic/m/1.jpg',
-      'https://wsrv.nl/?url=lain.bgm.tv/pic/l/1.jpg',
-      'https://images.weserv.nl/?url=lain.bgm.tv/pic/l/1.jpg',
-    ]);
+    expect(poster.fallbackUrls, isEmpty);
+    expect(poster.fallbackUrl, '$origin/pic/l/1.jpg');
+    final calls = <Uri>[];
+    for (final host in ['wsrv.nl', 'images.weserv.nl.']) {
+      final relay = 'https://$host/?url=example.test';
+      final result = await load(ToolboxRemoteImage(
+        relay, module: 'Anime', side: 32, publicOnly: true, allowTarget: poster.allowTarget,
+        fallbackUrl: '$origin/pic/native.jpg', fallbackUrls: ['$relay&size=2'],
+        client: () => MockClient((request) async {
+          calls.add(request.url);
+          return http.Response('', 302, headers: {'location': relay}, isRedirect: true);
+        }),
+      ));
+      expect(result, isA<FormatException>());
+    }
+    expect(calls.map((url) => url.host), ['lain.bgm.tv', 'lain.bgm.tv']);
     expect((poster.publicOnly, poster.allowHttp, poster.canRequest!()), (true, false, false));
     expect((poster.targetWidth, poster.targetHeight), (64, 96));
-    expect(poster.routes, isNotNull);
+    expect(poster.routes, isNull);
     ToolboxRemoteImage image(String url) => animePosterProvider(context, url: url, width: 40, height: 60);
     final character = image('$origin/pic/crt/a.jpg');
-    expect(character.fallbackUrls, hasLength(2));
+    expect(character.fallbackUrls, isEmpty);
     expect(character.routes, same(poster.routes));
     for (final other in [
       'http://lain.bgm.tv/pic/x', 'https://cdn.example.test/pic/x', '$origin.example.test/pic/x',
@@ -95,7 +105,7 @@ void main() {
   });
 
   test('24 张图片排队时共享最近的图床，连续传输失败才切换，另一个会话从头探测', () async {
-    const hosts = ['lain.bgm.tv', 'wsrv.nl', 'images.weserv.nl'];
+    const hosts = ['first.example.test', 'second.example.test', 'third.example.test'];
     final routes = ToolboxImageRoutes(hosts);
     final full = Completer<void>();
     final release = Completer<void>();
@@ -167,7 +177,7 @@ void main() {
   });
 
   testWidgets('连续两次原站和第一图床无响应，后续图片直接请求第二图床', (tester) async {
-    const hosts = ['lain.bgm.tv', 'wsrv.nl', 'images.weserv.nl'];
+    const hosts = ['first.example.test', 'second.example.test', 'third.example.test'];
     final routes = ToolboxImageRoutes(hosts);
     final calls = <String>[];
     Future<Object> poster(int id) => load(ToolboxRemoteImage(

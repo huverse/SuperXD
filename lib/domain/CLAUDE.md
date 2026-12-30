@@ -5,6 +5,7 @@
 
 # 文件职责
 
+- endpoint_route.dart 定义工作区线路键、健康与验证证据、选择事件、共享镜像端口和插件中心规范身份。目录签名域独立，原文路径在规范化前核对。
 - anime_ohos_media_port.dart 定义单路播放会话，setRate 返回生效倍速。anime_cast_port.dart 定义外播、投屏和播放状态。anime_export.dart 仅按任务键和文件种类授权导出。
 - anime_offline_playlist.dart 为回环播放和 ZIP 导出共用 HLS 标签与属性白名单，重建本地引用并去掉分片标题。导出拒绝含密钥的清单。
 - anime_maintenance_models.dart 定义默认关闭的追番检查、允许的间隔和后台需求。AnimeNoticeResult 区分未发送、结果未知和已发送。

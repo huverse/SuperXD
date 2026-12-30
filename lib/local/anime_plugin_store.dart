@@ -233,13 +233,14 @@ final class AnimePluginStore {
     return temp;
   }
 
-  Future<void> _write(File file, Uint8List bytes) async {
+  Future<void> _write(File file, Uint8List bytes, [void Function()? beforeCommit]) async {
     final type = await _type(file.path);
     if (type != FileSystemEntityType.notFound && type != FileSystemEntityType.file) throw _invalid;
     final temp = await _cleanStage();
     await temp.create(exclusive: true);
     try {
       await temp.writeAsBytes(bytes, flush: true);
+      beforeCommit?.call();
       await temp.rename(file.path);
     } catch (_) {
       await _cleanStage();
@@ -259,10 +260,10 @@ final class AnimePluginStore {
     }
   });
 
-  Future<void> writeRegistry(Map<String, dynamic> data) => _serialize(() {
+  Future<void> writeRegistry(Map<String, dynamic> data, {void Function()? beforeCommit}) => _serialize(() {
     final bytes = utf8.encode(jsonEncode(data));
     if (bytes.length > _registryLimit) throw _invalid;
-    return _write(_registry, bytes);
+    return _write(_registry, bytes, beforeCommit);
   });
 
   Future<AnimePluginState?> read(String id) => _serialize(() => _load(id));
@@ -272,11 +273,13 @@ final class AnimePluginStore {
     return bytes == null ? null : AnimePluginState._decode(id, bytes);
   }
 
-  Future<void> _save(AnimePluginState state) => _write(_file(state.current.manifest.id), state._encode());
+  Future<void> _save(AnimePluginState state, [void Function()? beforeCommit]) =>
+      _write(_file(state.current.manifest.id), state._encode(), beforeCommit);
 
   Future<AnimePluginState> _require(String id) async => await _load(id) ?? (throw StateError('动漫扩展未安装'));
 
-  Future<void> install(AnimePluginPackage package, {required String repoId}) => _serialize(() async {
+  Future<void> install(AnimePluginPackage package, {required String repoId, void Function()? beforeCommit}) =>
+      _serialize(() async {
     if (!validAnimePluginId(repoId)) throw _invalid;
     final id = package.manifest.id;
     final old = await _load(id);
@@ -290,7 +293,7 @@ final class AnimePluginStore {
         enabled: true,
         highest: version,
         digest: package.sha256,
-      ));
+      ), beforeCommit);
     }
     if (old.repoId != repoId || version < old._highest || version == old._highest && package.sha256 != old._digest) {
       throw StateError('扩展来源或版本不符');
@@ -307,10 +310,10 @@ final class AnimePluginStore {
           revoked: old.revoked,
           highest: version,
           digest: package.sha256,
-        ),
+        ), beforeCommit,
       );
     }
-    await _save(old._activate(package));
+    await _save(old._activate(package), beforeCommit);
   });
 
   Future<void> approvePending(String id, {required String expectedSha256}) => _serialize(() async {

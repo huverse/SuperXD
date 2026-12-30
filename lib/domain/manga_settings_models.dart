@@ -26,6 +26,8 @@ final class MangaModuleSettings {
     this.defaultSourceLanguages = const {},
     this.globalSearchConcurrency = 4,
     this.autoSwitchFastestRoute = false,
+    this.coverRelayEnabled = false,
+    this.coverRelayConsentGiven = false,
     this.secureScreenMode = MangaSecureScreenMode.incognito,
     this.lockTimeoutMinutes = 0,
   });
@@ -56,6 +58,9 @@ final class MangaModuleSettings {
   final Set<String> defaultSourceLanguages;
   final int globalSearchConcurrency;
   final bool autoSwitchFastestRoute;
+  // [人工决策-2026-12-30 14:11:11] 漫画公开封面仅可选用 wsrv.nl，默认关闭，首次单独确认。开关和同意记录只留本机。
+  final bool coverRelayEnabled;
+  final bool coverRelayConsentGiven;
   final MangaSecureScreenMode secureScreenMode;
   final int lockTimeoutMinutes;
 
@@ -79,6 +84,8 @@ final class MangaModuleSettings {
     Set<String>? defaultSourceLanguages,
     int? globalSearchConcurrency,
     bool? autoSwitchFastestRoute,
+    bool? coverRelayEnabled,
+    bool? coverRelayConsentGiven,
     MangaSecureScreenMode? secureScreenMode,
     int? lockTimeoutMinutes,
   }) => MangaModuleSettings(
@@ -101,9 +108,31 @@ final class MangaModuleSettings {
     defaultSourceLanguages: defaultSourceLanguages ?? this.defaultSourceLanguages,
     globalSearchConcurrency: globalSearchConcurrency ?? this.globalSearchConcurrency,
     autoSwitchFastestRoute: autoSwitchFastestRoute ?? this.autoSwitchFastestRoute,
+    coverRelayEnabled: coverRelayEnabled ?? this.coverRelayEnabled,
+    coverRelayConsentGiven: coverRelayConsentGiven ?? this.coverRelayConsentGiven,
     secureScreenMode: secureScreenMode ?? this.secureScreenMode,
     lockTimeoutMinutes: lockTimeoutMinutes ?? this.lockTimeoutMinutes,
   );
+
+  Record get _options => (
+    portraitColumns, landscapeColumns, showUnreadBadge, showDownloadedBadge, showLocalBadge,
+    showLanguageBadge, showContinueButton, showCategoryTabs, showLibraryCount, defaultCategoryId,
+    downloadConcurrency, downloadRetries, downloadWifiOnly, pageCacheLimitMb, deleteReadDelayHours,
+    globalSearchConcurrency, autoSwitchFastestRoute, coverRelayEnabled, coverRelayConsentGiven,
+    secureScreenMode, lockTimeoutMinutes,
+  );
+
+  @override
+  bool operator ==(Object other) => identical(this, other) || other is MangaModuleSettings &&
+      _options == other._options &&
+      autoDownloadExcludedCategories.length == other.autoDownloadExcludedCategories.length &&
+      autoDownloadExcludedCategories.containsAll(other.autoDownloadExcludedCategories) &&
+      defaultSourceLanguages.length == other.defaultSourceLanguages.length &&
+      defaultSourceLanguages.containsAll(other.defaultSourceLanguages);
+
+  @override
+  int get hashCode => Object.hash(_options, Object.hashAllUnordered(autoDownloadExcludedCategories),
+      Object.hashAllUnordered(defaultSourceLanguages));
 
   Map<String, Object> toJson() => {
     'portraitColumns': portraitColumns,
@@ -125,6 +154,8 @@ final class MangaModuleSettings {
     'defaultSourceLanguages': defaultSourceLanguages.toList()..sort(),
     'globalSearchConcurrency': globalSearchConcurrency,
     'autoSwitchFastestRoute': autoSwitchFastestRoute,
+    'coverRelayEnabled': coverRelayEnabled,
+    'coverRelayConsentGiven': coverRelayConsentGiven,
     'secureScreenMode': secureScreenMode.name,
     'lockTimeoutMinutes': lockTimeoutMinutes,
   };
@@ -149,6 +180,7 @@ final class MangaModuleSettings {
       _ => Iterable<T>.empty(),
     };
 
+    final consent = flag('coverRelayConsentGiven', false);
     return MangaModuleSettings(
       portraitColumns: choice('portraitColumns', const {0, 2, 3, 4, 5, 6}, defaults.portraitColumns),
       landscapeColumns: choice('landscapeColumns', const {0, 3, 4, 5, 6, 7}, defaults.landscapeColumns),
@@ -176,6 +208,8 @@ final class MangaModuleSettings {
       ),
       globalSearchConcurrency: concurrency('globalSearchConcurrency', defaults.globalSearchConcurrency),
       autoSwitchFastestRoute: flag('autoSwitchFastestRoute', defaults.autoSwitchFastestRoute),
+      coverRelayEnabled: consent && flag('coverRelayEnabled', false),
+      coverRelayConsentGiven: consent,
       secureScreenMode: MangaSecureScreenMode.values.firstWhere(
         (mode) => mode.name == json['secureScreenMode'],
         orElse: () => defaults.secureScreenMode,

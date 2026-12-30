@@ -91,6 +91,7 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
     this.publicOnly = false,
     this.allowHttp = false,
     this.canRequest,
+    this.allowTarget,
   }) : assert(side != null || (targetWidth != null && targetHeight != null)),
        targetWidth = targetWidth ?? side ?? 0,
        targetHeight = targetHeight ?? side ?? 0,
@@ -114,6 +115,7 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
   final bool allowHttp;
   // 图片键会进入 Flutter 缓存。回调须避免强持有页面，排队结束和跳转时重查授权。
   final bool Function()? canRequest;
+  final bool Function(Uri)? allowTarget;
 
   static const timeout = Duration(seconds: 15);
   // [人工决策-2026-12-24 17:20:00] 扩大单张和共享磁盘上限，仍在超过任一限额时回收到低水位。
@@ -380,6 +382,7 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       var uri = target;
       for (var hop = 0; hop < 5; hop++) {
         _checkAccess();
+        if (allowTarget?.call(uri) == false) throw const FormatException('未授权的图片地址');
         final response = await transport.send('GET', uri, timeout: deadline - watch.elapsed, limit: limit, followRedirects: false);
         if (response.isRedirect) {
           final location = response.headers['location'];
@@ -416,12 +419,13 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       other.publicOnly == publicOnly &&
       other.allowHttp == allowHttp &&
       other.canRequest == canRequest &&
+      other.allowTarget == allowTarget &&
       other.targetWidth == targetWidth &&
       other.targetHeight == targetHeight;
 
   @override
   int get hashCode => Object.hash(
-    url, fallbackUrl, Object.hashAll(fallbackUrls), routes, module, targetWidth, targetHeight, publicOnly, allowHttp, canRequest,
+    url, fallbackUrl, Object.hashAll(fallbackUrls), routes, module, targetWidth, targetHeight, publicOnly, allowHttp, canRequest, allowTarget,
   );
 }
 

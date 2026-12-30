@@ -15,6 +15,7 @@ import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_bangumi_client.dart' as catalog;
 import 'package:superxd/gateway/anime/anime_bangumi_sync.dart';
@@ -59,7 +60,9 @@ AnimeUiPorts bindAnimeGatewayUi(
     images: catalog,
     sources: sources,
     extensions: extensions,
-    officialCenter: Uri.parse('https://huverse.github.io/superxd-plugins-hub/anime/catalog.json'),
+    officialCenter: Uri.parse(kOfficialPluginHubAnimeCatalogUrl),
+    pluginIcons: extensions,
+    endpointRoutes: port.endpointRoutes,
     ruleTest: extensions,
     runRuleSample: runAnimeParser,
     downloads: AnimeDownloadBinding(port, sources),
@@ -615,7 +618,7 @@ final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, Ani
 }
 
 /// 将扩展包映射为授权摘要。脚本和归档不会交给页面，确认的版本在服务持锁期间复查。
-final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestPort, AnimeKazumiShopPort {
+final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestPort, AnimeKazumiShopPort, AnimePluginIconPort {
   const AnimeExtensionBinding(this.workspace);
   final AnimeGatewayWorkspace workspace;
 
@@ -638,6 +641,10 @@ final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestP
   @override
   Future<AnimeExtensionRepoPreview> inspectExtensionRepo(Uri url, {String? expectedFingerprint}) =>
       workspace.extensions.inspectExtensionRepo(url, expectedFingerprint: expectedFingerprint);
+
+  @override
+  Future<Uint8List?> resolvePluginIcon(String repoId, String pluginId, String expectedPackageSha, {Future<void>? cancel}) =>
+      workspace.extensions.resolvePluginIcon(repoId, pluginId, expectedPackageSha, cancel: cancel);
 
   AnimeExtensionVersion? _version(AnimePluginPackage? package) {
     if (package == null) return null;

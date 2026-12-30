@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:html/parser.dart' as html;
 import 'package:http/http.dart' as http;
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/domain/manga_challenge.dart';
@@ -113,7 +114,7 @@ final class MangaRemoteHttp {
   static final _logPage = Uri(path: '/manga/page');
   static final _logProbe = Uri(path: '/manga/probe');
   static final _logExtension = Uri(path: '/manga/extensions');
-  static const _probeTimeout = Duration(seconds: 6);
+  static const probeTimeout = Duration(seconds: 6);
   static const _probePrefix = 32 << 10;
 
   final NetworkPolicy network;
@@ -156,20 +157,20 @@ final class MangaRemoteHttp {
 
   /// [人工决策-2026-12-24 17:20:00] 仓库分发允许跳转至公网 HTTPS CDN。首跳由目录约束，
   /// 后续允许签名查询串，全程不读取图源会话、不携带凭据。
-  Future<Uint8List> extensionFile(Uri uri, int limit, Future<void> cancel, {bool automatic = false}) =>
-      _distribution(uri, _Payload.extension, limit, cancel, automatic: automatic);
+  Future<Uint8List> extensionFile(Uri uri, int limit, Future<void> cancel, {bool automatic = false, Duration? timeout}) =>
+      _distribution(uri, _Payload.extension, limit, cancel, automatic: automatic, timeout: timeout);
 
-  Future<Uint8List> pluginIcon(Uri uri, Future<void>? cancel) =>
-      _distribution(uri, _Payload.icon, mangaPluginIconByteLimit, cancel);
+  Future<Uint8List> pluginIcon(Uri uri, Future<void>? cancel, {Duration? timeout}) =>
+      _distribution(uri, _Payload.icon, mangaPluginIconByteLimit, cancel, timeout: timeout);
 
   Future<Uint8List> _distribution(
     Uri uri, _Payload payload, int limit, Future<void>? cancel, {
-    bool automatic = false,
+    bool automatic = false, Duration? timeout,
   }) async {
     mangaHttpsOrigin(uri.toString());
     final response = await _request(
       null, uri, payload, 'GET', const {}, null, automatic ? MangaPurpose.maintenance : MangaPurpose.browse, cancel, false,
-      distributionLimit: limit, followRedirects: true,
+      distributionLimit: limit, distributionTimeout: timeout, followRedirects: true,
     );
     return response.bytes;
   }
@@ -244,13 +245,15 @@ final class MangaRemoteHttp {
 
   /// 只测用户当前选定的扩展线路或已同意的自托管入口。无认证、验证会话、缓存或跳转。
   /// 排队和限频等待计入总超时，RTT 从实际发送计至收到响应头。
-  Future<({int statusCode, int rttMs, bool challenge})> probe({
+  Future<({int statusCode, int rttMs, bool challenge, bool protocolValid, DateTime? retryAfter})> probe({
     MangaPluginManifest? manifest,
     MangaPluginRouteOptionDef? option,
     MangaRemoteServerConfig? server,
     required Future<void> cancel,
     required bool Function() active,
     bool reserveReload = false,
+    Duration timeout = probeTimeout,
+    void Function()? onSend,
   }) async {
     // [人工决策-2026-12-24 17:20:00] 手动测速和封面与前台目录使用同一联网策略。
     void check() {
@@ -281,11 +284,11 @@ final class MangaRemoteHttp {
         // 不同主机是独立线路。同主机仍与阅读和下载共享并发上限。
         final slot = _Slot('probe:${uri.host}', uri.host, MangaPurpose.browse, cancel);
         try {
-          await _acquire(slot, _probeTimeout - elapsed.elapsed);
+          await _acquire(slot, timeout - elapsed.elapsed);
           if (slot.stop.isCompleted) throw _cancelled;
           check();
           _checkCooldown(uri.host);
-          final remaining = _probeTimeout - elapsed.elapsed;
+          final remaining = timeout - elapsed.elapsed;
           if (remaining <= Duration.zero) throw TimeoutException('图源请求超时');
           final now = _now().toUtc();
           final wait = manifest == null ? null : reservePluginRequest(
@@ -296,7 +299,9 @@ final class MangaRemoteHttp {
             if (slot.stop.isCompleted) throw _cancelled;
             continue;
           }
-          final result = await _probeOnce(transport, uri, method, headers, remaining, slot.stop.future);
+          onSend?.call();
+          final result = await _probeOnce(transport, uri, method, headers, remaining, slot.stop.future,
+              metadata: option?.purpose == 'metadata');
           if (slot.stop.isCompleted) throw _cancelled;
           check();
           return result;
@@ -311,15 +316,18 @@ final class MangaRemoteHttp {
     }
   }
 
-  Future<({int statusCode, int rttMs, bool challenge})> _probeOnce(
+  Future<({int statusCode, int rttMs, bool challenge, bool protocolValid, DateTime? retryAfter})> _probeOnce(
     CampusHttp transport,
     Uri uri,
     String method,
     Map<String, String> headers,
     Duration timeout,
-    Future<void> cancel,
-  ) async {
+    Future<void> cancel, {
+    required bool metadata,
+  }) async {
     late CampusHttpStreamHead head;
+    DateTime? retryAfter;
+    final body = BytesBuilder(copy: false);
     var challenge = false;
     var remaining = _probePrefix;
     var tail = '';
@@ -339,15 +347,16 @@ final class MangaRemoteHttp {
           rtt.stop();
           head = response;
           final status = head.statusCode;
-          if (status == 429) _recordCooldown(uri.host, head.headers['retry-after']);
+          if (status == 429) retryAfter = _recordCooldown(uri.host, head.headers['retry-after']);
           challenge = _challengeHeader(status, head.headers);
-          return method == 'GET' && (status == 403 || status == 503 || status == 200 && _html(head.headers)) && !challenge &&
+          return method == 'GET' && (status == 403 || status == 503 || status == 200 && (metadata || _html(head.headers))) && !challenge &&
               (head.contentLength ?? 0) <= metadataLimit
               ? CampusHttpStreamDecision.accept
               : CampusHttpStreamDecision.reject;
         },
         onChunk: (chunk) {
           final take = chunk.length.clamp(0, remaining);
+          if (metadata && head.statusCode == 200) body.add(chunk.sublist(0, take));
           final text = tail + String.fromCharCodes(chunk, 0, take).toLowerCase();
           remaining -= take;
           challenge = _challengeMarker(text, error: head.statusCode != 200);
@@ -359,7 +368,28 @@ final class MangaRemoteHttp {
     } on _ErrorPrefixRead {
       // sendStream 已中止正文传输并回收连接。
     }
-    return (statusCode: head.statusCode, rttMs: rtt.elapsedMilliseconds, challenge: challenge);
+    // 只认完整且有结构的轻量 GET。重定向、HEAD、空正文和图片探针仅作连通性证据。
+    var valid = false;
+    if (!challenge && remaining > 0 && body.isNotEmpty &&
+        (head.contentLength == null || head.contentLength == body.length)) {
+      try {
+        final text = utf8.decode(body.takeBytes());
+        if (_html(head.headers)) {
+          valid = text.trimRight().toLowerCase().endsWith('</html>') &&
+              html.parse(text).body?.querySelector('a[href], img[src], article, main') != null;
+        } else {
+          valid = switch (jsonDecode(text)) {
+            Map<String, Object?> map => map.isNotEmpty && map['error'] == null && map['success'] != false,
+            List<Object?> list => list.isNotEmpty,
+            _ => false,
+          };
+        }
+      } on FormatException {
+        // 非结构化内容不能作为自动切换的依据。
+      }
+    }
+    return (statusCode: head.statusCode, rttMs: rtt.elapsedMilliseconds, challenge: challenge,
+        protocolValid: valid, retryAfter: retryAfter);
   }
 
   bool get allowsProbe => _allows(MangaPurpose.browse, _Payload.metadata);
@@ -415,6 +445,7 @@ final class MangaRemoteHttp {
     return result;
   }
 
+  static const distributionQueueTimeout = MangaRemoteException('扩展请求排队超时', code: MangaErrorCode.budgetExceeded);
   static const _unsafe = MangaRemoteException('图源请求地址或跳转不安全', code: MangaErrorCode.restricted);
   static const _invalid = MangaRemoteException('图源返回的内容不完整或格式异常', code: MangaErrorCode.corrupt);
   static const _cancelled = MangaRemoteException('请求已取消', code: MangaErrorCode.cancelled);
@@ -466,6 +497,7 @@ final class MangaRemoteHttp {
     bool sameOriginOnly = false,
     bool followRedirects = true,
     int? distributionLimit,
+    Duration? distributionTimeout,
     _Script? script,
     MangaImageDecryptSpec? decrypt,
   }) async {
@@ -485,7 +517,7 @@ final class MangaRemoteHttp {
       if (script != null && body != null && (method != 'POST' || utf8.encode(body).length > 65536)) {
         throw _unsafe;
       }
-      final budget = script?.timeout ?? switch (payload) {
+      final budget = distributionTimeout ?? script?.timeout ?? switch (payload) {
         _Payload.extension => const Duration(seconds: 30),
         _Payload.metadata || _Payload.icon => const Duration(seconds: 15),
         _ => const Duration(seconds: 60),
@@ -574,12 +606,20 @@ final class MangaRemoteHttp {
         final slot = _Slot(source, uri.host, cover || payload == _Payload.icon ? MangaPurpose.prefetch : purpose, cancel);
         final MangaRemoteResponse response;
         try {
-          await _acquire(slot, budget - elapsed.elapsed);
+          try {
+            await _acquire(slot, budget - elapsed.elapsed);
+          } on TimeoutException {
+            if (distribution) throw distributionQueueTimeout;
+            rethrow;
+          }
           if (_closed || slot.stop.isCompleted) throw _cancelled;
           _checkPolicy(purpose, payload);
           _checkCooldown(uri.host);
           final remaining = budget - elapsed.elapsed;
-          if (remaining <= Duration.zero) throw TimeoutException('图源请求超时');
+          if (remaining <= Duration.zero) {
+            if (distribution) throw distributionQueueTimeout;
+            throw TimeoutException('图源请求超时');
+          }
           final now = _now().toUtc();
           final wait = script?.authorize(uri, method, now);
           if (wait != null) {
@@ -652,7 +692,11 @@ final class MangaRemoteHttp {
           }
           if (response.statusCode == 429) _limited(_recordCooldown(uri.host, response.headers['retry-after']));
           if (!_redirects.contains(response.statusCode)) {
-            if (!distribution && _needsInteraction(response, payload, script != null)) {
+            if (_needsInteraction(response, payload, script != null)) {
+              if (distribution) {
+                throw MangaRemoteException('扩展分发需要验证', code: MangaErrorCode.challengeRequired,
+                    statusCode: response.statusCode);
+              }
               MangaChallengeRequest? challenge;
               if (declared && uri.scheme == 'https' && MangaChallengeRequest.allowsPolicy(network) &&
                   (purpose == MangaPurpose.browse || purpose == MangaPurpose.read)) {

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
@@ -30,7 +31,6 @@ import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
-import 'package:superxd/toolbox/toolbox_image.dart';
 
 class AnimeExtensionsPage extends StatefulWidget {
   const AnimeExtensionsPage({
@@ -56,6 +56,45 @@ enum _Action { permissions, edit, copy, rollback, uninstall, pin, moveUp, moveDo
 enum _Batch { select, all, enable, disable, done, enableAll, sort }
 
 typedef _Update = ({String repoId, AnimeExtensionOffer offer});
+
+// 按仓库和目录条目保留读取任务。换版或离屏即取消，失败时只画首字。
+class _VerifiedIcon extends StatefulWidget {
+  const _VerifiedIcon({super.key, required this.port, required this.request, required this.fallback});
+  final AnimePluginIconPort port;
+  final _Update request;
+  final Widget fallback;
+
+  @override
+  State<_VerifiedIcon> createState() => _VerifiedIconState();
+}
+
+class _VerifiedIconState extends State<_VerifiedIcon> {
+  final _cancel = Completer<void>();
+  late final _future = _load();
+
+  Future<Uint8List?> _load() async {
+    final offer = widget.request.offer;
+    try {
+      return await widget.port.resolvePluginIcon(widget.request.repoId, offer.id, offer.sha256, cancel: _cancel.future);
+    } catch (error, stack) {
+      if (!_cancel.isCompleted) campusLog('[AnimeExtensions] action=icon errorType=${error.runtimeType}\n$stack');
+      return null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _cancel.complete();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder(
+    future: _future,
+    builder: (_, snapshot) => snapshot.data == null ? widget.fallback :
+        Image.memory(snapshot.data!, fit: BoxFit.contain, cacheWidth: 96, errorBuilder: (_, _, _) => widget.fallback),
+  );
+}
 
 class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
   late AnimeExtensionsTab _tab = widget.initialTab;
@@ -874,7 +913,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
     );
   }
 
-  Widget _avatar(String name, [AnimeExtensionItem? item, Uri? iconUrl]) {
+  Widget _avatar(String name, [AnimeExtensionItem? item, _Update? request]) {
     final palette = CampusPalette.of(context);
     final color = palette.tagColors[name.hashCode % palette.tagColors.length];
     final fallback = DecoratedBox(
@@ -882,16 +921,16 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
       child: Center(child: Text(name.characters.first, style: Theme.of(context).textTheme.titleMedium)),
     );
     final bytes = item?.icon;
+    final port = widget.service.ports.pluginIcons;
     return ExcludeSemantics(
       child: SizedBox.square(
         dimension: 40,
         child: ClipRRect(
           borderRadius: BorderRadius.circular(CampusGap.medium),
-          child: iconUrl != null
-              ? Image(
-                  image: ToolboxRemoteImage(iconUrl.toString(), module: 'Anime', publicOnly: true, side: 96),
-                  fit: BoxFit.contain,
-                  errorBuilder: (_, _, _) => fallback,
+          child: request != null && port != null
+              ? _VerifiedIcon(
+                  key: ValueKey((port, _catalogs[request.repoId], request, item?.current?.sha256)),
+                  port: port, request: request, fallback: fallback,
                 )
               : bytes == null
               ? fallback
@@ -1273,7 +1312,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
           Row(
             spacing: CampusGap.medium,
             children: [
-              _avatar(name, sameRepo ? prior : null, offer.iconUrl),
+              _avatar(name, sameRepo ? prior : null, (repoId: repoId, offer: offer)),
               Expanded(child: Text(name, style: Theme.of(context).textTheme.titleMedium)),
             ],
           ),

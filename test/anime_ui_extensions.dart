@@ -312,6 +312,18 @@ class _DiskWorkspace extends FakeAnimeWorkspace implements AnimeExtensionsPort {
   Future<void> close() async => engine.close();
 }
 
+class _IconWorkspace extends _Workspace implements AnimePluginIconPort {
+  final calls = <(String, String, String)>[];
+  int cancelled = 0;
+  @override
+  Future<Uint8List?> resolvePluginIcon(String repoId, String pluginId, String expectedPackageSha, {Future<void>? cancel}) async {
+    calls.add((repoId, pluginId, expectedPackageSha));
+    await cancel;
+    cancelled++;
+    return null;
+  }
+}
+
 class _Scene {
   _Scene(this.tester, {_Workspace? workspace}) : workspace = workspace ?? _Workspace();
 
@@ -418,6 +430,24 @@ void extensionsTests() {
     await scene.tap('SuperXD 插件中心');
     expect(scene.workspace.fetched, hasLength(1));
     expect(find.text('收起目录'), findsOneWidget);
+  });
+
+  testWidgets('扩展图标按仓库和包摘要读取，刷新同版目录时取消旧请求并重验', (tester) async {
+    final workspace = _IconWorkspace();
+    final scene = _Scene(tester, workspace: workspace);
+    workspace.repos.add(AnimePluginRepo(
+      repoId: 'sample', url: Uri.https('catalog.example.test', '/anime'), name: '示例仓库',
+      trust: AnimeExtensionTrust.thirdPartyPinned, pinnedPublicKey: _publicKey,
+      enabled: true, updatedAt: DateTime.utc(2026),
+    ));
+    await scene.open();
+    await scene.tap('仓库');
+    await scene.tap('浏览目录');
+    const target = ('sample', 'alpha', 'digest-2');
+    expect(workspace.calls.where((call) => call == target), hasLength(1));
+    await scene.tap('刷新示例仓库', tooltip: true);
+    expect(workspace.calls.where((call) => call == target), hasLength(2));
+    expect(workspace.cancelled, greaterThan(0));
   });
 
   testWidgets('外部链接无法替换插件中心指纹，拒绝时不能提交', (tester) async {

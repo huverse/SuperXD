@@ -43,9 +43,11 @@ import 'package:superxd/domain/nearby_radio.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/schedule_store.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
+import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/cinema_mode_store.dart';
 import 'package:superxd/local/display_settings.dart';
+import 'package:superxd/local/plugin_hub_preference.dart';
 import 'package:superxd/page/app_update_dialog.dart';
 import 'package:superxd/page/developer_notes_page.dart';
 import 'package:superxd/page/edu_plugins_page.dart';
@@ -146,6 +148,8 @@ class SuperXdApp extends StatefulWidget {
 class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   late final _playground = widget.services.playground ?? PlaygroundStore.inSupportDirectory();
   final _mangaWidget = campusIsOhos ? const MangaWidgetPublisher() : null;
+  final _mirror = PluginHubPreference(getApplicationSupportDirectory);
+  EndpointRouteHub? _routeHub;
   late final ToolboxRuntime _toolbox = widget.services.toolbox ?? ToolboxRuntime(
     network: widget.services.network,
     mangaWidget: _mangaWidget,
@@ -201,6 +205,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
       return openAnimeGatewayWorkspace(
         await getApplicationSupportDirectory(),
         network: network,
+        routeHub: _routeHub,
         appBuild: int.tryParse((await PackageInfo.fromPlatform()).buildNumber) ?? 0,
         envelopeVerifier: const DeviceAnimeSignedVerifier().verify,
         mediaResolver: DeviceAnimeMediaResolver(
@@ -213,6 +218,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     },
     openMangaWorkspace: (base, {cacheDirectory}) async => openMangaGatewayWorkspace(
       base,
+      routeHub: _routeHub,
       externalStorage: DeviceMangaExternalStorage(baseDirectory: base),
       cacheDirectory: cacheDirectory,
       network: widget.services.network,
@@ -329,6 +335,10 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
   @override
   void initState() {
     super.initState();
+    if (widget.services.toolbox == null) {
+      final hub = _routeHub = EndpointRouteHub(readMirror: _mirror.read, writeMirror: _mirror.write);
+      widget.services.network?.addListener(hub.onNetworkChanged);
+    }
     WidgetsBinding.instance.addObserver(this);
     nativeSurfaceWake.addListener(_onSurfaceWake);
     _listenOAuth();
@@ -521,6 +531,7 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
       return;
     }
     if (state != AppLifecycleState.resumed) return;
+    _routeHub?.onForegroundResumed();
     _animeWidgets.resume();
     // 熄屏解锁或切回前台时立即下发强制帧，避免 paused→resumed 边界上的帧门控竞态把首帧推迟到系统超时。
     SchedulerBinding.instance.scheduleForcedFrame();
@@ -845,10 +856,11 @@ class _SuperXdAppState extends State<SuperXdApp> with WidgetsBindingObserver, Si
     _primingSurface.dispose();
     _shortcuts?.pending.removeListener(_onShortcutLaunch);
     _shortcuts?.dispose();
-    if (widget.services.toolbox == null) {
-      _toolbox.close().catchError((Object error, StackTrace stack) {
+    if (_routeHub case final hub?) {
+      widget.services.network?.removeListener(hub.onNetworkChanged);
+      unawaited(_toolbox.close().whenComplete(hub.dispose).catchError((Object error, StackTrace stack) {
         campusLog('[Toolbox] action=close errorType=${error.runtimeType}\n$stack');
-      });
+      }));
     }
     super.dispose();
   }

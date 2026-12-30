@@ -13,6 +13,7 @@ import 'package:superxd/domain/anime_plugin_models.dart';
 import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_remote_models.dart' show MangaRemoteException, mangaHttpsOrigin;
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/share_card.dart';
@@ -31,6 +32,7 @@ import 'package:superxd/gateway/anime/anime_source_router.dart';
 import 'package:superxd/gateway/anime/anime_syncplay_client.dart';
 import 'package:superxd/gateway/anime/anime_trace_moe_client.dart';
 import 'package:superxd/gateway/anime/anime_webdav_sync.dart';
+import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/local/anime_offline_store.dart';
 import 'package:superxd/local/anime_plugin_store.dart';
 import 'package:superxd/local/anime_sync_vault.dart';
@@ -46,6 +48,7 @@ Future<AnimeGatewayWorkspace> openAnimeGatewayWorkspace(
   required NetworkPolicy network,
   AnimeMediaResolvePort? mediaResolver,
   AnimeEnvelopeVerifier? envelopeVerifier,
+  EndpointRouteHub? routeHub,
   int appBuild = 0,
   AnimeTrackerVault? trackerVault,
   AnimeSyncCredentialVault? syncCredentialVault,
@@ -62,6 +65,7 @@ Future<AnimeGatewayWorkspace> openAnimeGatewayWorkspace(
         root: Directory(path),
         local: local,
         network: network,
+        routeHub: routeHub,
         createClient: createClient,
         appBuild: appBuild,
         verify: envelopeVerifier,
@@ -76,6 +80,7 @@ Future<AnimeGatewayWorkspace> openAnimeGatewayWorkspace(
       rethrow;
     }
   } else if (!identical(network, device.network) ||
+      routeHub != null && !identical(device.routeHub, routeHub) ||
       createClient != device.createClient ||
       appBuild != device.appBuild ||
       envelopeVerifier != device.verify ||
@@ -94,6 +99,7 @@ final class _DeviceWorkspace {
     required this.root,
     required this.local,
     required this.network,
+    required this.routeHub,
     required this.createClient,
     required this.appBuild,
     required this.verify,
@@ -105,6 +111,7 @@ final class _DeviceWorkspace {
   final Directory root;
   final AnimeWorkspace local;
   final NetworkPolicy network;
+  final EndpointRouteHub? routeHub;
   final http.Client Function()? createClient;
   final settingLock = Lock();
   final int appBuild;
@@ -165,7 +172,10 @@ final class _DeviceWorkspace {
       engines.bangumi.cancelPending();
       engines.traceMoe.cancelPending();
     }
-    if (!network.allows(NetworkService.animeExtensions)) engines.kazumiCatalog.cancelPending();
+    if (!network.allows(NetworkService.animeExtensions)) {
+      engines.kazumiCatalog.cancelPending();
+      engines.extensions.cancelPending();
+    }
     engines.media.cancelDeniedSidecars();
     if (!network.allows(NetworkService.animeDanmaku)) engines.downloads.cancelDanmaku();
     if (!network.allows(NetworkService.animeDownload)) _track(engines.downloads.pauseAll());
@@ -188,6 +198,7 @@ final class _DeviceWorkspace {
 
   Future<void> clear(AnimeGatewayWorkspace owner) async {
     clearing = true;
+    routeHub?.bumpWorkspaceGeneration(EndpointScope.animeBangumi, root.path);
     for (final handle in handles) {
       if (handle != owner) handle._externalClears.add(null);
     }
@@ -216,6 +227,7 @@ final class _DeviceWorkspace {
       return;
     }
     _devices.remove(root.path);
+    routeHub?.bumpWorkspaceGeneration(EndpointScope.animeBangumi, root.path);
     if (network case final Listenable changes) changes.removeListener(_networkChanged);
     credentials.removeListener(_invalidateSync);
     keys.removeListener(_invalidateSync);
@@ -262,6 +274,7 @@ final class _Engines {
       cookieJar: cookies,
       store: plugins,
       repositoryIndex: device.local,
+      routeHub: device.routeHub,
       client: createClient?.call(),
       appBuild: device.appBuild,
       verify: device.verify ?? (_, {pinnedPublicKeyBase64}) async => throw const FormatException('未配置动漫验签'),
@@ -382,7 +395,7 @@ final class _Engines {
 }
 
 /// 工作区开关和本机操作均不联网，不受设备联网偏好变更影响。
-final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpdater, AnimeWorkspaceResets, AnimeWatchListPort, AnimeUndoPort {
+final class AnimeGatewayWorkspace implements EndpointRouteProvider, AnimeGatewayPort, AnimeSettingsUpdater, AnimeWorkspaceResets, AnimeWatchListPort, AnimeUndoPort {
   AnimeGatewayWorkspace._(this._device, this._resolver);
 
   final _DeviceWorkspace _device;
@@ -404,6 +417,9 @@ final class AnimeGatewayWorkspace implements AnimeGatewayPort, AnimeSettingsUpda
     final engines = _engines;
     return () => _closing == null && !_device.clearing && identical(engines, _device.engines);
   }
+
+  @override
+  EndpointRoutePort? get endpointRoutes => _active.routeHub;
 
   AnimeWorkspace get _local => _active.local;
   _Engines get _engines => _active.engines;

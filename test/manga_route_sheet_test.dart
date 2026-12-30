@@ -635,13 +635,13 @@ void main() {
     await tester.see(find.byType(MangaRouteSheet));
   });
 
-  testWidgets('限流后切换再失败不循环探测', (tester) async {
+  testWidgets('限流后保留原线路，不自动探测或重读', (tester) async {
     workspace.settings = workspace.settings.copyWith(autoSwitchFastestRoute: true);
-    workspace.failures.addAll([MangaErrorCode.rateLimited, MangaErrorCode.network]);
+    workspace.failures.add(MangaErrorCode.rateLimited);
     await open(tester);
     expect(find.text('重试'), findsOneWidget);
-    expect(workspace.reads, [_primary, _backup]);
-    expect(workspace.failovers, 1);
+    expect(workspace.reads, [_primary]);
+    expect(workspace.failovers, 0);
   });
 
   testWidgets('开启自动切换也不因认证失败自动测速', (tester) async {
@@ -719,7 +719,7 @@ void main() {
         299: palette.tagColors[2],
         300: palette.attentionText,
         900: palette.attentionText,
-        901: palette.danger,
+        901: palette.attentionText,
       };
       for (final high in [false, true]) {
         await tester.pumpWidget(MaterialApp(

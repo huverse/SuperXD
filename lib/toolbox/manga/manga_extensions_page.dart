@@ -1,11 +1,12 @@
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_route_probe.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
 import 'package:superxd/theme/campus_batch_bar.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
@@ -29,10 +30,10 @@ import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 // [人工决策-2026-12-24 17:20:00] 插件中心只固定这一个目录与公钥，其他仓库不继承信任。
-final _hubUrl = Uri.parse('https://huverse.github.io/superxd-plugins-hub/catalog.json');
+final _hubUrl = Uri.parse(kOfficialPluginHubMangaCatalogUrl);
 final _hubKey = MangaRepoSigningKey(
-  keyId: 'superxd-community',
-  publicKey: 'Rz30NFUGnOG-ST3GVoIUroxaAcTOUdfHuFMNsx8pHuY',
+  keyId: kOfficialPluginHubKeyId,
+  publicKey: kOfficialPluginHubPublicKey,
 );
 
 class MangaExtensionsPage extends StatefulWidget {
@@ -985,7 +986,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
                         label: repo.name ?? repo.url.host,
                         icon: repo.official ? CampusIcons.privacy : CampusIcons.lock,
                         subtitle: [
-                          repo.official || repo.url == _hubUrl && repo.signingKey == _hubKey ? '官方' : '第三方',
+                          repo.official ? '官方' : repo.url == _hubUrl && repo.signingKey == _hubKey ? '插件中心' : '第三方',
                           'v${repo.version}',
                           if (repo.signingKey?.fingerprint case final fp?) '指纹 ${fp.substring(0, 4)}…${fp.substring(60)}',
                         ].join(' · '),
@@ -1355,14 +1356,17 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
     if (!_ready) return;
     FocusScope.of(context).unfocus();
     final address = _address.trim();
+    final Uri url;
     try {
       mangaHttpsOrigin(address);
+      url = parsePluginCatalogUrl(address);
+    } on FormatException {
+      showCampusToast(context, '请核对插件中心地址');
+      return;
     } on MangaRemoteException {
       showCampusToast(context, '请填写不含凭据或查询参数的公网 HTTPS 地址');
       return;
     }
-    // 仓库按完整地址绑定，不能用图源地址去掉尾斜杠后的路径。
-    final url = Uri.parse(address);
     final expected = _fingerprint.trim();
     setState(() => _busy = 'inspect');
     try {
@@ -1431,8 +1435,12 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
         if (!mounted || _stale || ModalRoute.of(context)?.isCurrent != true) return;
         final result = await showMangaSourceForm(context, source.name, source.preferences, prefs);
         if (result == null || !mounted || _stale || ModalRoute.of(context)?.isCurrent != true) return;
-        if (mapEquals(prefs, result)) return;
-        await workspace.saveSourcePreferences(source.instanceId, result, expectedVersion: version);
+        final changes = Map.of(result)..removeWhere((key, value) => prefs[key] == value);
+        if (changes.isEmpty) return;
+        final routes = mangaSourceRouteChoices(current.manifest, source).map((route) => route.prefId).toSet();
+        await workspace.saveSourcePreferences(
+          source.instanceId, routes.containsAll(changes.keys) ? changes : result, expectedVersion: version,
+        );
         onRouteChanged?.call(source.instanceId);
         if (mounted) showCampusToast(context, '图源偏好已保存');
       } finally {

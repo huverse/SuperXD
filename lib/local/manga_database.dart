@@ -10,6 +10,7 @@ import 'package:sqflite/sqflite.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
@@ -237,7 +238,7 @@ final class MangaDatabase {
   MangaDatabase(this.dbPath, {String? baseDirectory})
     : baseDirectory = baseDirectory ?? p.dirname(dbPath);
 
-  static const schemaVersion = 12;
+  static const schemaVersion = 13;
   final String dbPath;
   final String baseDirectory;
   Database? _database;
@@ -269,6 +270,7 @@ final class MangaDatabase {
         onCreate: (database, version) async {
           if (mustExist) throw StateError('漫画库未初始化');
           await _install(database, _schema);
+          await _installPluginTrust(database);
           await database.update(
             'source',
             {'search_name': mangaSearchIndexText([_localSourceName])},
@@ -299,9 +301,34 @@ final class MangaDatabase {
           if (from < 10) await _addColumns(database, 'manga_plugin_repo', _repoColumns);
           if (from < 11) await _addColumns(database, 'offline_chapter', const [_externalPathColumn]);
           if (from < 12) await database.execute(_mediaIndex);
+          if (from < 13) await _installPluginTrust(database);
         },
       ),
     );
+  }
+
+  // 水位独立于可移除的仓库和安装槽。旧库的信封摘要须由网关重新验签后填入。
+  static Future<void> _installPluginTrust(Database db) async {
+    await _addColumns(db, 'manga_plugin_pref', const ['selection_revision INTEGER NOT NULL DEFAULT 0']);
+    for (final table in ['manga_plugin_repo', 'manga_plugin_source']) {
+      await _addColumns(db, table, const ['repo_identity_key TEXT']);
+    }
+    await _install(db, const [
+      '''CREATE TABLE IF NOT EXISTS manga_repo_watermark(
+        repo_identity_key TEXT PRIMARY KEY NOT NULL, canonical_url_hash TEXT NOT NULL,
+        signature_domain TEXT NOT NULL, key_id TEXT NOT NULL, public_key_hex TEXT NOT NULL,
+        max_catalog_version INTEGER NOT NULL, envelope_sha256 TEXT, updated_at TEXT NOT NULL
+      )''',
+      '''CREATE TABLE IF NOT EXISTS manga_plugin_watermark(
+        repo_identity_key TEXT NOT NULL, plugin_id TEXT NOT NULL, max_semver TEXT NOT NULL,
+        package_sha256 TEXT NOT NULL, withdrawn INTEGER NOT NULL DEFAULT 0, withdrawn_version TEXT,
+        updated_at TEXT NOT NULL, PRIMARY KEY(repo_identity_key,plugin_id)
+      )''',
+      '''CREATE TABLE IF NOT EXISTS manga_plugin_journal(
+        op_id TEXT PRIMARY KEY NOT NULL, repo_identity_key TEXT NOT NULL, plugin_id TEXT,
+        op_kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL
+      )''',
+    ]);
   }
 
   static Future<void> _install(Database db, List<String> schema) async {

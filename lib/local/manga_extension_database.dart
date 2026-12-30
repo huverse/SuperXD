@@ -205,7 +205,7 @@ extension MangaExtensionDatabase on MangaDatabase {
     for (final row in await raw.query('manga_plugin_repo', orderBy: 'rowid'))
       MangaExtensionRepoSummary(
         id: row['id'] as String,
-        url: Uri.parse(row['url'] as String),
+        url: parsePluginCatalogUrl(row['url'] as String),
         name: row['name'] as String?,
         signingKey: _repoKey(row),
         version: row['version'] as int,
@@ -213,7 +213,149 @@ extension MangaExtensionDatabase on MangaDatabase {
       ),
   ];
 
-  Future<void> savePluginRepo(MangaExtensionRepoSummary repo) => raw.transaction((tx) async {
+  // 固定钥按授权的签名者隔离。内置验签组没有外部 pin，另存实际验过的签名者。
+  static String _urlHash(Uri url) => sha256.convert(utf8.encode((url.path.isEmpty ? url.replace(path: '/') : url).toString())).toString();
+
+  static String _identity(MangaExtensionRepoSummary repo, String domain) =>
+      sha256.convert(utf8.encode(jsonEncode([_urlHash(repo.url), domain, repo.signingKey?.keyId, repo.signingKey?.fingerprint]))).toString();
+
+  Future<Set<String>> unboundPluginRepos() async => {
+    for (final row in await raw.query('manga_plugin_repo', columns: ['id'], where: 'repo_identity_key IS NULL'))
+      row['id'] as String,
+  };
+
+  Future<bool> hasPluginDigest(String id) async => (await raw.rawQuery('''
+      SELECT 1 FROM manga_plugin_repo JOIN manga_repo_watermark USING(repo_identity_key)
+      WHERE id=? AND envelope_sha256 IS NOT NULL''', [id])).isNotEmpty;
+
+  // 完整信封编码后可能超过安卓单行窗口。只对未完成的提交分片回读，重放后删除。
+  Future<({String id, String envelope})?> pendingPluginCatalog() async {
+    final ops = await raw.rawQuery('''
+      SELECT j.op_id,j.op_kind,length(j.payload_json) AS n,r.repo_identity_key AS matched
+      FROM manga_plugin_journal j LEFT JOIN manga_plugin_repo r
+      ON r.id=j.op_id AND r.repo_identity_key=j.repo_identity_key LIMIT 2''');
+    if (ops.isEmpty) return null;
+    final op = ops.single;
+    final length = op['n'] as int;
+    if (op['op_kind'] != 'catalog' || op['matched'] == null || length > 3 << 20) throw const FormatException('扩展待办损坏');
+    final payload = StringBuffer();
+    const step = 256 << 10;
+    for (var i = 1; i <= length; i += step) {
+      final chunk = await raw.rawQuery('SELECT substr(payload_json,?,?) AS part FROM manga_plugin_journal', [i, step]);
+      payload.write(chunk.single['part']);
+    }
+    return (id: op['op_id'] as String, envelope: jsonDecode(payload.toString()) as String);
+  }
+
+  // 返回 false 仅表示可信旧目录，可继续查同一身份的其他镜像。其余完整性错误绝不重试。
+  Future<bool> acceptPluginCatalog(
+    MangaExtensionRepoSummary repo, String domain, MangaRepoSigningKey? signer, MangaExtensionCatalog? catalog,
+    List<int>? envelope, {
+    bool commit = false, bool cached = false, bool replay = false,
+    List<({String id, MangaPluginVersion version, String digest, bool withdrawn})>? legacy,
+    void Function()? authorized,
+  }) => raw.transaction((tx) async {
+    const conflict = MangaRemoteException('目录或扩展低于可信版本，或同版本内容已改变', code: MangaErrorCode.conflict);
+    const capacity = MangaRemoteException('可信仓库或扩展记录已达上限', code: MangaErrorCode.budgetExceeded);
+    final identity = _identity(repo, domain);
+    final previous = (await tx.query('manga_repo_watermark', where: 'repo_identity_key=?', whereArgs: [identity])).firstOrNull;
+    final version = catalog?.version ?? repo.version;
+    final digest = envelope == null ? null : sha256.convert(envelope).toString();
+    final trusted = previous?['max_catalog_version'] as int? ?? 0;
+    if (cached && (trusted != version || previous?['envelope_sha256'] != digest)) throw conflict;
+    if (previous != null && previous['key_id'] != '' &&
+        (signer?.keyId != previous['key_id'] || signer?.fingerprint != previous['public_key_hex'])) {
+      throw MangaRepoErrors.keyConflict;
+    }
+    if (version < max(trusted, repo.version)) return false;
+    if (version == trusted && previous?['envelope_sha256'] != null && previous?['envelope_sha256'] != digest) throw conflict;
+
+    // 老库可能已有高于最后目录的安装包。重放只完成撤回，不能据此启用低版本。
+    if (replay && cached) return true;
+    final ids = {...?catalog?.plugins.map((p) => p.id), ...?legacy?.map((p) => p.id)};
+    final old = <String, Map<String, Object?>>{
+      if (ids.isNotEmpty)
+        for (final row in await tx.query('manga_plugin_watermark',
+            where: 'repo_identity_key=? AND plugin_id IN (${mangaSlots(ids.length)})', whereArgs: [identity, ...ids]))
+          row['plugin_id'] as String: row,
+    };
+    final now = DateTime.now().toUtc().toIso8601String();
+    final writes = <String, Map<String, Object?>>{};
+    void advance(String id, MangaPluginVersion version, String digest, bool withdrawn) {
+      final last = writes[id] ?? old[id];
+      final high = last == null ? null : MangaPluginVersion.parse(last['max_semver']);
+      final order = high == null ? 1 : version.compareTo(high);
+      final prior = last?['withdrawn_version'];
+      final revoked = prior == null ? null : MangaPluginVersion.parse(prior);
+      if (legacy == null && !withdrawn && (order < 0 || order == 0 && last!['package_sha256'] != digest ||
+          revoked != null && version.compareTo(revoked) <= 0)) {
+        throw conflict;
+      }
+      // 撤回行只撤销相同优先级的版本，不能用它替换曾登记的包摘要。
+      final nextRevoked = withdrawn && (revoked == null || version.compareTo(revoked) > 0) ? version : revoked;
+      final next = order > 0 ? version : high!;
+      writes[id] = {
+        'repo_identity_key': identity, 'plugin_id': id, 'max_semver': next.toString(),
+        'package_sha256': order > 0 ? digest : last!['package_sha256'],
+        'withdrawn': nextRevoked?.compareTo(next) == 0 ? 1 : 0, 'withdrawn_version': nextRevoked?.toString(),
+        'updated_at': now,
+      };
+    }
+    if (legacy != null) {
+      for (final item in legacy) {
+        advance(item.id, item.version, item.digest, item.withdrawn);
+      }
+    }
+    if (catalog != null) {
+      for (final item in catalog.plugins.where((p) => p.withdrawn)) {
+        advance(item.id, item.version, item.sha256, true);
+      }
+      for (final item in catalog.current.values) {
+        advance(item.id, item.version, item.sha256, false);
+      }
+    }
+    if (!commit) return true;
+
+    if (legacy == null && (await tx.query('manga_plugin_source', columns: ['plugin_id'],
+        where: 'repo_id=? AND (repo_identity_key IS NULL OR repo_identity_key<>?)',
+        whereArgs: [repo.id, identity], limit: 1)).isNotEmpty) {
+      throw const MangaRemoteException('该地址仍有关联其他签名者的扩展', code: MangaErrorCode.conflict);
+    }
+    Future<int> count(String table) async => Sqflite.firstIntValue(await tx.rawQuery('SELECT COUNT(*) FROM $table'))!;
+    if (previous == null && await count('manga_repo_watermark') >= 512 ||
+        ids.length > old.length && await count('manga_plugin_watermark') + ids.length - old.length > 4096) {
+      throw capacity;
+    }
+    authorized?.call();
+    await _savePluginRepo(tx, repo, identity);
+    final batch = tx.batch();
+    batch.insert('manga_repo_watermark', {
+      'repo_identity_key': identity, 'canonical_url_hash': _urlHash(repo.url), 'signature_domain': domain,
+      'key_id': signer?.keyId ?? '', 'public_key_hex': signer?.fingerprint ?? '',
+      'max_catalog_version': version, 'envelope_sha256': digest, 'updated_at': now,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    for (final item in writes.values) {
+      batch.insert('manga_plugin_watermark', item, conflictAlgorithm: ConflictAlgorithm.replace);
+    }
+    if (legacy != null) {
+      batch.update('manga_plugin_source', {'repo_identity_key': identity},
+          where: 'repo_id=? AND repo_identity_key IS NULL', whereArgs: [repo.id]);
+    }
+    if (envelope != null) {
+      // 水位和注册同事务提交。最多一个未完成操作，撤回及磁盘替换成功后才移除重放依据。
+      batch.insert('manga_plugin_journal', {
+        'op_id': repo.id, 'repo_identity_key': identity, 'op_kind': 'catalog',
+        'payload_json': jsonEncode(base64Encode(envelope)), 'created_at': now,
+      });
+    }
+    await batch.commit(noResult: true);
+    authorized?.call();
+    return true;
+  });
+
+  Future<void> savePluginRepo(MangaExtensionRepoSummary repo) => raw.transaction((tx) => _savePluginRepo(tx, repo, null));
+
+  Future<void> _savePluginRepo(Transaction tx, MangaExtensionRepoSummary repo, String? identity) async {
     final rows = await tx.query('manga_plugin_repo', columns: ['id', 'url', 'version', 'signing_key_id', 'signing_public_key']);
     final old = rows.where((r) => r['id'] == repo.id).firstOrNull;
     if (repo.url.scheme != 'https' ||
@@ -231,15 +373,16 @@ extension MangaExtensionDatabase on MangaDatabase {
     if (old != null && _repoKey(old) != repo.signingKey) throw StateError('扩展仓库签名公钥冲突');
     await tx.execute(
       '''
-      INSERT INTO manga_plugin_repo(id,url,version,expires_at,name,signing_key_id,signing_public_key)
-      VALUES(?,?,?,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET version=excluded.version,expires_at=excluded.expires_at,name=excluded.name''',
+      INSERT INTO manga_plugin_repo(id,url,version,expires_at,name,signing_key_id,signing_public_key,repo_identity_key)
+      VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET version=excluded.version,expires_at=excluded.expires_at,name=excluded.name,
+      repo_identity_key=COALESCE(excluded.repo_identity_key,repo_identity_key)''',
       [
         repo.id, repo.url.toString(), repo.version, repo.expiresAt?.toUtc().toIso8601String(),
-        repo.name, repo.signingKey?.keyId, repo.signingKey?.publicKey,
+        repo.name, repo.signingKey?.keyId, repo.signingKey?.publicKey, identity,
       ],
     );
-  });
+  }
 
   Future<void> removePluginRepo(String id) async {
     await raw.delete('manga_plugin_repo', where: 'id=?', whereArgs: [id]);
@@ -271,6 +414,8 @@ extension MangaExtensionDatabase on MangaDatabase {
     final id = manifest.id;
     final previous = await tx.query('manga_plugin_source', where: 'plugin_id=?', whereArgs: [id]);
     if (previous.any((r) => r['repo_id'] != repoId)) throw StateError('图源已关联其他仓库');
+    final identity = previous.isNotEmpty ? previous.first['repo_identity_key'] :
+        (await tx.query('manga_plugin_repo', columns: ['repo_identity_key'], where: 'id=?', whereArgs: [repoId])).firstOrNull?['repo_identity_key'];
     final ids = [for (final source in manifest.sources) source.sourceId.decimal];
     if ((await tx.query(
       'remote_source',
@@ -289,7 +434,7 @@ extension MangaExtensionDatabase on MangaDatabase {
         'plugin_id': id,
         'instance_id': source.instanceId,
         'source_id': key,
-        'repo_id': repoId,
+        'repo_id': repoId, 'repo_identity_key': identity,
         'enabled': enabled && !revoked ? 1 : 0,
         'revoked': revoked ? 1 : 0,
         'sha256': sha256,
@@ -348,20 +493,27 @@ extension MangaExtensionDatabase on MangaDatabase {
 
   Future<void> removePluginSources(String pluginId) => raw.transaction((tx) => _detachSources(tx, pluginId));
 
-  Future<Map<String, String>> pluginPreferences(String instanceId) async {
+  Future<Map<String, String>> pluginPreferences(String instanceId) async =>
+      (await pluginPreferenceSnapshot(instanceId)).values;
+
+  Future<({Map<String, String> values, int revision})> pluginPreferenceSnapshot(String instanceId) async {
     final rows = await raw.query('manga_plugin_pref', where: 'instance_id=?', whereArgs: [instanceId]);
-    if (rows.isEmpty) return {};
+    if (rows.isEmpty) return (values: <String, String>{}, revision: 0);
     try {
-      return Map<String, String>.from(jsonDecode(rows.single['prefs'] as String) as Map<String, Object?>);
+      return (values: Map<String, String>.from(jsonDecode(rows.single['prefs'] as String) as Map<String, Object?>),
+          revision: rows.single['selection_revision'] as int);
     } catch (_) {
       throw const MangaRemoteException('漫画图源偏好损坏', code: MangaErrorCode.corrupt);
     }
   }
 
-  Future<void> savePluginPreferences(String instanceId, Map<String, String> values) async {
+  Future<void> savePluginPreferences(String instanceId, Map<String, String> values, {bool routeSelection = false}) async {
     final row = {'instance_id': instanceId, 'prefs': jsonEncode(values)};
     checkMangaRow(row);
-    await raw.insert('manga_plugin_pref', row, conflictAlgorithm: ConflictAlgorithm.replace);
+    await raw.execute('''
+      INSERT INTO manga_plugin_pref(instance_id,prefs,selection_revision) VALUES(?,?,?)
+      ON CONFLICT(instance_id) DO UPDATE SET prefs=excluded.prefs,
+      selection_revision=selection_revision+excluded.selection_revision''', [instanceId, row['prefs'], routeSelection ? 1 : 0]);
   }
 
   Future<int> syncPluginManga(

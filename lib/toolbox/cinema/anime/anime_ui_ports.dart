@@ -1,5 +1,6 @@
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_downloads_port.dart';
@@ -33,6 +34,8 @@ final class AnimeUiPorts {
     this.sources,
     this.extensions,
     this.officialCenter,
+    this.pluginIcons,
+    this.endpointRoutes,
     this.ruleTest,
     this.runRuleSample,
     this.downloads,
@@ -51,6 +54,8 @@ final class AnimeUiPorts {
   final AnimeSourcePort? sources;
   final AnimeExtensionsPort? extensions;
   final Uri? officialCenter;
+  final AnimePluginIconPort? pluginIcons;
+  final EndpointRoutePort? endpointRoutes;
   final AnimeRuleTestPort? ruleTest;
   final AnimeRuleSampleRunner? runRuleSample;
   final AnimeDownloadsPort? downloads;
@@ -70,6 +75,8 @@ final class AnimeUiPorts {
       images: read<AnimeImagePort>(),
       sources: read<AnimeSourcePort>(),
       extensions: read<AnimeExtensionsPort>(),
+      pluginIcons: read<AnimePluginIconPort>(),
+      endpointRoutes: read<EndpointRouteProvider>()?.endpointRoutes,
       ruleTest: read<AnimeRuleTestPort>(),
       downloads: read<AnimeDownloadsPort>(),
       tracking: read<AnimeTrackingPort>(),

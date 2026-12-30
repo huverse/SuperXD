@@ -21,7 +21,7 @@ import 'text_fit_support.dart';
 
 void main() {
   test('修订 27 仅推进已读记录，保留首次同意版本', () async {
-    expect(legalUpdated, '2026 年 12 月 28 日');
+    expect(legalUpdated, '2026 年 12 月 30 日');
     expect(legalRevision, 27);
     final memory = LegalNoticeMemory.memory(agreedRevision: 26, seenRevision: 26);
     addTearDown(memory.dispose);
@@ -214,6 +214,7 @@ void main() {
       ('附录一 第三方 SDK 与服务', '胖乖生活（qiekj.com）和它的饮水机合作方 apwork.cn'),
       ('附录一 第三方 SDK 与服务', '手写文档服务（开发者自建的 Panache 开源服务'),
       ('附录一 第三方 SDK 与服务', '第三方签名扩展仓库及已授权的公网 HTTPS 图源'),
+      ('附录一 第三方 SDK 与服务', 'testingcf.jsdelivr.net、cdn.jsdelivr.net'),
       ('附录一 第三方 SDK 与服务', 'Bangumi（bgm.tv、api.bgm.tv、next.bgm.tv）'),
       ('附录一 第三方 SDK 与服务', 'trace.moe（api.trace.moe）、弹弹play（api.dandanplay.net）'),
       ('附录一 第三方 SDK 与服务', 'SyncPlay 和 WebDAV 服务器'),

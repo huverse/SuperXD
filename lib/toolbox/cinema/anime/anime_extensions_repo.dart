@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:superxd/domain/anime_plugin_models.dart';
 import 'package:superxd/domain/campus_crypto.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
@@ -18,7 +19,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 
 // [人工决策-2026-12-24 17:20:00] 所有插件中心入口共用固定指纹。系统链接不得改写内置的签名身份。
-const _centerFingerprint = 'C97F8C8463F85B16F5D86CB8D7A22B1D6361DA253246F3D2E3176FE91E5ABA6E';
+const _centerFingerprint = kOfficialPluginHubPinnedKeyHex;
 
 Future<AnimeExtensionRepoPreview> inspectAnimeRepository(AnimeService service, AnimeAddRepoLink link) {
   final center = link.url == service.ports.officialCenter;

@@ -11,6 +11,7 @@ import 'package:uuid/uuid.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
@@ -189,7 +190,7 @@ Future<void> _prepareDirectory(Directory directory, {bool reset = false}) async 
   await directory.create(recursive: true);
 }
 
-final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspacePort,
+final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspacePort, EndpointRouteProvider,
     MangaDownloadReceiptPort, MangaExtensionUpdatePort {
   _LocalWorkspace(
     this._base,
@@ -217,6 +218,13 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
 
   final Future<void> Function()? _clearRemote;
   MangaWorkspaceRemote? _remote;
+
+  @override
+  EndpointRoutePort? get endpointRoutes => switch (_remote) {
+    EndpointRouteProvider provider when _closing == null => provider.endpointRoutes,
+    _ => null,
+  };
+
   (Object, StackTrace)? _remoteError;
   final _readers = <int, int>{};
   final _completed = <int>{};

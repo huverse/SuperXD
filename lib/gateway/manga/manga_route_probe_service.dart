@@ -1,27 +1,31 @@
 import 'dart:async';
 
-import 'package:pool/pool.dart';
-
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_route_probe.dart';
+import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/gateway/manga/manga_remote_http.dart';
 
 const _cancelled = MangaRemoteException('测速已停止', code: MangaErrorCode.cancelled);
 
 /// 只测清单可推导的目标。调用方持有图源租约，切换时再核对该租约和偏好快照。
 final class MangaRouteProbeService {
-  MangaRouteProbeService(this._http, {this._isForeground, DateTime Function()? now})
-    : _now = now ?? DateTime.now;
+  MangaRouteProbeService(this._http, {this._isForeground, DateTime Function()? now,
+    EndpointRouteHub? hub, this._workspaceId = '',
+  }) : _now = now ?? DateTime.now, _hub = hub ?? EndpointRouteHub(clock: now), _ownsHub = hub == null;
 
   final MangaRemoteHttp _http;
   final bool Function()? _isForeground;
   final DateTime Function() _now;
-  final _pool = Pool(MangaRemoteHttp.globalLimit);
+  final EndpointRouteHub _hub;
+  final String _workspaceId;
+  final bool _ownsHub;
+  bool _closed = false;
   final _running = <Completer<void>>{};
 
-  bool get allowed => !_pool.isClosed && (_isForeground?.call() ?? true) && _http.allowsProbe;
+  bool get allowed => !_closed && (_isForeground?.call() ?? true) && _http.allowsProbe;
 
   void cancelAll() {
     for (final stop in _running) {
@@ -30,12 +34,13 @@ final class MangaRouteProbeService {
   }
 
   Future<void> close() async {
+    _closed = true;
     cancelAll();
-    await _pool.close();
+    if (_ownsHub) _hub.dispose();
   }
 
   Future<T> _run<T>(Future<void>? cancel, Future<T> Function(Completer<void>, bool) action) async {
-    if (_pool.isClosed) throw _cancelled;
+    if (_closed) throw _cancelled;
     final stop = Completer<void>();
     _running.add(stop);
     if (cancel != null) {
@@ -52,48 +57,50 @@ final class MangaRouteProbeService {
   }
 
   static bool shouldSwitch(MangaRouteProbeResult current, MangaRouteProbeResult fastest) {
-    if (fastest.health != MangaRouteHealth.available || fastest.rttMs == null ||
+    if (fastest.evidence.index < EndpointEvidenceLevel.protocolValid.index ||
+        fastest.health != MangaRouteHealth.available || fastest.rttMs == null ||
         current.optionValue == fastest.optionValue || current.health == MangaRouteHealth.blocked) {
       return false;
     }
-    // 本机清单窗口没有余量时请求尚未发出，只有主机返回的限流才是线路故障。
-    if (current.health == MangaRouteHealth.rateLimited && current.statusCode == null) return false;
-    if (current.health != MangaRouteHealth.available) return true;
+    if (current.health != MangaRouteHealth.available) return current.failureClass.transient;
     final before = current.rttMs;
     if (before == null) return false;
-    final gain = before - fastest.rttMs!;
-    return gain >= 80 && gain * 5 >= before;
+    return EndpointRouteHub.faster(before, fastest.rttMs!);
   }
 
   Future<MangaSourceRouteProbeReport> probe(
     MangaPluginManifest manifest,
     MangaPluginSourceDef source,
     Map<String, String> values, {
+    String packageRevision = '', int configurationRevision = 0, int authGeneration = 0,
+    int selectionRevision = 0,
     bool autoSwitch = false,
     bool failover = false,
     Future<void> Function(Map<String, String> changes)? save,
     Future<void>? cancel,
   }) => _run(cancel, (stop, online) async {
     if (!manifest.sources.contains(source)) throw const MangaRemoteException('未知图源', code: MangaErrorCode.restricted);
+    final clock = Stopwatch()..start();
     final groups = deriveMangaSourceRouteGroups(manifest, source);
     final changes = <String, String>{};
     Future<MangaRouteGroupReport> measure(MangaPluginRouteGroupDef group) async {
       final field = source.preferences.firstWhere((p) => p.id == group.prefId);
       final current = values[field.id] ?? field.defaultValue;
-      final results = await Future.wait([
+      final measurements = await Future.wait([
         for (final option in group.options)
           if (option.probeUri != null && (!failover || option.purpose == 'metadata'))
-            _measure(stop, online, manifest: manifest, option: option, field: field,
+            _measure(stop, online, source.instanceId, manifest: manifest, option: option, field: field,
+                budget: MangaRemoteHttp.probeTimeout - clock.elapsed, packageRevision: packageRevision,
+                configurationRevision: configurationRevision, authGeneration: authGeneration,
                 isCurrent: option.value == current, reserveReload: autoSwitch),
       ]);
-      MangaRouteProbeResult? best;
-      for (final result in results) {
-        if (result.health != MangaRouteHealth.available) continue;
-        if (best == null || result.rttMs! < best.rttMs! || result.rttMs == best.rttMs && result.isCurrent) {
-          best = result;
-        }
-      }
+      final results = measurements.map((m) => m.result);
       final active = results.where((r) => r.isCurrent).firstOrNull;
+      final key = measurements.where((m) => m.result.isCurrent).firstOrNull?.key ?? measurements.firstOrNull?.key;
+      // 本轮没发出的候选可以保留旧读数，但不得据此改线。
+      final recommended = key == null ? null : _hub.snapshot(key).candidates.where((r) => r.isRecommended).firstOrNull;
+      final best = results.where((r) => r.optionValue == recommended?.candidateId &&
+          r.health == MangaRouteHealth.available && r.evidence.index >= EndpointEvidenceLevel.protocolValid.index).firstOrNull;
       // 没有测试地址的当前项无法判定为故障，保留用户选择。
       final change = autoSwitch && save != null && active != null && best != null && shouldSwitch(active, best);
       if (change) changes[field.id] = best.optionValue;
@@ -119,6 +126,8 @@ final class MangaRouteProbeService {
       instanceId: source.instanceId,
       sourceName: source.name,
       version: manifest.version,
+      packageRevision: packageRevision,
+      selectionRevision: changes.isEmpty ? selectionRevision : selectionRevision + 1,
       groups: List.unmodifiable(reports),
       checkedAt: _now().toUtc(),
       autoSwitched: changes.isNotEmpty,
@@ -132,6 +141,8 @@ final class MangaRouteProbeService {
   /// 体检只测一个当前入口。优先目录组，再选阅读或图片组，无线路的包取授权前缀。
   Future<MangaSourceHealthSummary> inspect(
     MangaSourceDescriptor descriptor, {
+    Duration budget = MangaRemoteHttp.probeTimeout,
+    String packageRevision = '', int configurationRevision = 0, int authGeneration = 0,
     MangaPluginManifest? manifest,
     MangaPluginSourceDef? source,
     Map<String, String> values = const {},
@@ -139,6 +150,7 @@ final class MangaRouteProbeService {
     Future<void>? cancel,
   }) => _run(cancel, (stop, online) async {
     MangaPluginRouteOptionDef? option;
+    MangaPluginPreferenceDef? selected;
     if (manifest != null && source != null && manifest.sources.contains(source)) {
       final groups = deriveMangaSourceRouteGroups(manifest, source);
       for (final group in groups) {
@@ -148,9 +160,11 @@ final class MangaRouteProbeService {
         if (route == null) continue;
         if (_catalogGroup(group) && route.purpose == 'metadata') {
           option = route;
+          selected = field;
           break;
         }
         option ??= route;
+        selected ??= field;
       }
       if (option == null && !groups.any((g) => g.options.any((o) => o.probeUri != null))) {
         final rules = manifest.network.where((r) => r.methods.contains('GET'));
@@ -162,7 +176,9 @@ final class MangaRouteProbeService {
         }
       }
     }
-    final result = await _measure(stop, online, manifest: manifest, option: option, server: server);
+    final (:result, key: _) = await _measure(stop, online, descriptor.instanceId, field: selected, budget: budget,
+        manifest: manifest, option: option, server: server, packageRevision: packageRevision,
+        configurationRevision: configurationRevision, authGeneration: authGeneration);
     if (stop.isCompleted || online && !allowed) throw _cancelled;
     final available = result.health == MangaRouteHealth.available;
     return MangaSourceHealthSummary(
@@ -177,57 +193,91 @@ final class MangaRouteProbeService {
     );
   });
 
-  Future<MangaRouteProbeResult> _measure(
+  Future<({MangaRouteProbeResult result, EndpointRouteKey key})> _measure(
     Completer<void> stop,
-    bool online, {
+    bool online,
+    String source, {
+    required String packageRevision, required int configurationRevision, required int authGeneration,
+    Duration budget = MangaRemoteHttp.probeTimeout,
     MangaPluginManifest? manifest,
     MangaPluginRouteOptionDef? option,
     MangaPluginPreferenceDef? field,
     MangaRemoteServerConfig? server,
     bool isCurrent = false,
     bool reserveReload = false,
-  }) => _pool.withResource(() async {
+  }) async {
     if (stop.isCompleted || online && !allowed) throw _cancelled;
-    int? status, ms;
-    var health = online ? MangaRouteHealth.unavailable : MangaRouteHealth.blocked;
-    if (online && (option != null || server != null)) {
+    var sent = false;
+    Future<EndpointObservation> run(Duration remaining, Future<void> cancel) async {
       try {
         final response = await _http.probe(
           manifest: manifest, option: option, server: server, reserveReload: reserveReload,
-          active: () => allowed && !stop.isCompleted, cancel: stop.future,
+          active: () => allowed, cancel: cancel, timeout: remaining, onSend: () => sent = true,
         );
-        status = response.statusCode;
-        ms = response.rttMs;
+        final status = response.statusCode;
         final expected = option?.expectedStatuses;
-        final accepted = expected == null || expected.isEmpty
-            ? status >= 200 && status < 400
-            : expected.contains(status);
-        health = switch (status) {
-          429 => MangaRouteHealth.rateLimited,
-          _ when response.challenge => MangaRouteHealth.challengeRequired,
-          _ => accepted ? MangaRouteHealth.available : MangaRouteHealth.unavailable,
+        final accepted = expected == null || expected.isEmpty ? status >= 200 && status < 400 : expected.contains(status);
+        final failure = switch (status) {
+          429 => EndpointFailureClass.rateLimited,
+          _ when response.challenge => EndpointFailureClass.challengeRequired,
+          401 || 403 => EndpointFailureClass.authRejected,
+          408 || 500 || 502 || 503 || 504 => EndpointFailureClass.serverTransient,
+          _ when accepted => EndpointFailureClass.none,
+          _ => EndpointFailureClass.notFound,
         };
+        return EndpointObservation(statusCode: status, rttMs: response.rttMs, failureClass: failure,
+            retryAfter: response.retryAfter, evidence: response.protocolValid
+                ? EndpointEvidenceLevel.protocolValid : EndpointEvidenceLevel.connectivity);
       } on MangaRemoteException catch (error) {
-        status = error.statusCode;
-        health = switch (error.code) {
-          MangaErrorCode.cancelled => throw _cancelled,
-          MangaErrorCode.timeout => MangaRouteHealth.timeout,
-          MangaErrorCode.rateLimited => MangaRouteHealth.rateLimited,
-          MangaErrorCode.restricted => MangaRouteHealth.blocked,
-          _ => MangaRouteHealth.unavailable,
+        final failure = switch (error.code) {
+          MangaErrorCode.cancelled => EndpointFailureClass.cancelled,
+          MangaErrorCode.timeout => sent ? EndpointFailureClass.timeout : EndpointFailureClass.localQueueExhausted,
+          MangaErrorCode.rateLimited => error.statusCode == null
+              ? EndpointFailureClass.localQueueExhausted : EndpointFailureClass.rateLimited,
+          MangaErrorCode.restricted => EndpointFailureClass.policyDenied,
+          MangaErrorCode.network => EndpointFailureClass.transportError,
+          _ => EndpointFailureClass.corruptContent,
         };
+        return EndpointObservation(statusCode: error.statusCode, failureClass: failure, retryAfter: error.retryAt);
       }
     }
-    return MangaRouteProbeResult(
+
+    final uri = server?.origin ?? option?.probeUri;
+    final key = EndpointRouteKey(
+      scope: EndpointScope.mangaSource, serviceId: source, workspaceId: _workspaceId,
+      workspaceGeneration: _hub.workspaceGeneration(EndpointScope.mangaSource, _workspaceId),
+      operation: option?.purpose ?? 'server', protocol: uri?.scheme ?? '', groupId: field?.id ?? 'entry',
+      candidateId: field == null ? uri?.host ?? 'entry' : option!.value,
+      packageRevision: packageRevision, configurationRevision: configurationRevision,
+      authGeneration: authGeneration, networkGeneration: _hub.networkGeneration,
+    );
+    final result = switch (uri) {
+      _ when !online => const EndpointObservation(failureClass: EndpointFailureClass.policyDenied),
+      null => const EndpointObservation(failureClass: EndpointFailureClass.notFound),
+      _ when budget <= Duration.zero => const EndpointObservation(failureClass: EndpointFailureClass.localQueueExhausted),
+      _ => await _hub.probe(key, host: uri.host, budget: budget, cancel: stop.future, sent: () => sent, run: run),
+    };
+    final health = switch (result.failureClass) {
+      EndpointFailureClass.cancelled => throw _cancelled,
+      EndpointFailureClass.none => MangaRouteHealth.available,
+      EndpointFailureClass.timeout => MangaRouteHealth.timeout,
+      EndpointFailureClass.rateLimited => MangaRouteHealth.rateLimited,
+      EndpointFailureClass.challengeRequired => MangaRouteHealth.challengeRequired,
+      EndpointFailureClass.policyDenied || EndpointFailureClass.localQueueExhausted => MangaRouteHealth.blocked,
+      _ => MangaRouteHealth.unavailable,
+    };
+    return (key: key, result: MangaRouteProbeResult(
       prefId: field?.id ?? '',
       optionValue: option?.value ?? '',
       optionLabel: field == null ? '' : field.labelOf(option!.value),
       isCurrent: isCurrent,
-      statusCode: status,
-      rttMs: ms,
+      statusCode: result.statusCode,
+      rttMs: result.rttMs,
       health: health,
-      reason: health.label,
+      evidence: result.evidence,
+      failureClass: result.failureClass,
+      reason: result.failureClass == EndpointFailureClass.localQueueExhausted ? '未测完' : health.label,
       checkedAt: _now().toUtc(),
-    );
-  });
+    ));
+  }
 }
