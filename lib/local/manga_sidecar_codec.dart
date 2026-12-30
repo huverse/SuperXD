@@ -176,7 +176,8 @@ final class MangaSidecarCodec {
           createdAt: date,
         ),
         backupSha256Matches: expectedBackupSha256 == null || expectedBackupSha256.toLowerCase() == hash,
-        bookSettingCount: payload.bookReaderSettings.length,
+        bookSettingCount: payload.bookReaderSettings.length +
+            payload.chapterFilterOverrides.keys.where((key) => !payload.bookReaderSettings.containsKey(key)).length,
         anchorCount: payload.chapterAnchors.length,
         readingDayCount: payload.readingDaily.length,
         keyMode: syncKey == null ? MangaSidecarKeyMode.passphrase : MangaSidecarKeyMode.recoveryKey,

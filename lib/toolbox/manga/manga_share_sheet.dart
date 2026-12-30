@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -6,13 +8,14 @@ import 'package:flutter/services.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/share_card.dart';
+import 'package:superxd/theme/campus_empty.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
-import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/download/channel_file_publisher.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
@@ -31,30 +34,61 @@ class MangaShareListSheet extends StatefulWidget {
 }
 
 class _ShareState extends State<MangaShareListSheet> {
-  final _selection = <int>{};
-  MangaReadingListShare? _card;
-  int _bytes = 0;
+  final _query = TextEditingController();
+  Set<int> _selection = const {};
+  ({Set<int> ids, MangaReadingListShare card, String text, int bytes})? _verified;
+  int _validationSeq = 0;
+  bool _validating = false;
   bool _busy = false;
+  late int _restore;
+  bool get _staleBook => widget.mangaId != null && _restore != widget.service.restoreRevision;
 
   @override
   void initState() {
     super.initState();
-    if (widget.mangaId case final id?) _toggle(id);
+    _bind();
   }
 
-  Future<void> _run(Future<void> Function() action) async {
-    if (_busy) return;
-    setState(() => _busy = true);
-    try {
-      await action();
-    } catch (error, stack) {
-      if (mounted) showMangaError(context, error, stack, message: error is ShareCardException ? error.message : '书单操作失败');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
+  @override
+  void didUpdateWidget(MangaShareListSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.service == oldWidget.service && widget.mangaId == oldWidget.mangaId) return;
+    oldWidget.service.removeListener(_checkRestore);
+    _bind();
   }
 
-  Future<void> _toggle(int id) => _run(() async {
+  void _bind() {
+    _restore = widget.service.restoreRevision;
+    widget.service.addListener(_checkRestore);
+    _reset();
+    if (widget.mangaId case final id?) unawaited(_toggle(id));
+  }
+
+  void _reset() {
+    _validationSeq++;
+    _validating = false;
+    _busy = false;
+    _selection = const {};
+    _verified = null;
+  }
+
+  void _checkRestore() {
+    if (_restore == widget.service.restoreRevision) return;
+    // 详情传入的书号只属于打开弹层时的书库。恢复后不能把同号新书当作原书重试。
+    if (widget.mangaId == null) _restore = widget.service.restoreRevision;
+    setState(_reset);
+  }
+
+  @override
+  void dispose() {
+    widget.service.removeListener(_checkRestore);
+    _query.dispose();
+    super.dispose();
+  }
+
+  // 选择立即显示，所有通道只使用同一次验证完成的快照。取消最后一本也作废在途校验。
+  Future<void> _toggle(int id) async {
+    if (_busy || _staleBook) return;
     final next = {..._selection};
     if (!next.remove(id)) {
       if (next.length >= MangaReadingListShare.maxItems) {
@@ -63,117 +97,193 @@ class _ShareState extends State<MangaShareListSheet> {
       }
       next.add(id);
     }
-    // 只有通过完整卡片校验才替换选区和所有分享通道的载荷。
-    final card = next.isEmpty ? null : await widget.service.workspace.buildPublicReadingList(next);
-    if (!mounted) return;
-    _card = card;
-    _bytes = card == null ? 0 : utf8.encode(jsonEncode(encodeShareCard(card))).length;
-    _selection
-      ..clear()
-      ..addAll(next);
-  });
+    if (next.isEmpty) return setState(_reset);
+    final sequence = ++_validationSeq;
+    setState(() {
+      _selection = next;
+      _validating = true;
+    });
+    try {
+      final card = await widget.service.workspace.buildPublicReadingList(next);
+      if (!mounted || sequence != _validationSeq) return;
+      final text = card.toPublicShareText();
+      final bytes = utf8.encode(jsonEncode(encodeShareCard(card))).length;
+      setState(() {
+        _verified = (ids: next, card: card, text: text, bytes: bytes);
+        _validating = false;
+      });
+    } catch (error, stack) {
+      if (!mounted || sequence != _validationSeq) return;
+      setState(() {
+        _selection = _verified?.ids ?? const {};
+        _validating = false;
+      });
+      showMangaError(context, error, stack, message: error is ShareCardException ? error.message : '书单校验失败');
+    }
+  }
 
-  Widget _preview(MangaReadingListShare card) => MangaSheet(
+  Widget _preview(String text) => MangaSheet(
     title: '公开内容预览',
-    child: SingleChildScrollView(padding: const EdgeInsets.all(CampusGap.large), child: Text(card.toPublicShareText())),
+    child: SingleChildScrollView(padding: const EdgeInsets.all(CampusGap.large), child: Text(text)),
   );
 
-  Widget _actions(MangaReadingListShare? card) {
-    final runtime = widget.runtime;
-    final text = card?.toPublicShareText() ?? '';
-    Widget action(String label, IconData icon, Future<void> Function() run) =>
-        mangaAction(label, icon, card == null || _busy ? null : () => _run(run));
+  Widget _actions() {
+    final snapshot = _verified;
+    final card = snapshot?.card;
+    final text = snapshot?.text ?? '';
+    final share = widget.runtime.shareCard;
+    final supportsSystem = campusIsOhos || campusIsAndroid || campusIsIos;
+    final actions = <(String, IconData, Future<void> Function()?)>[
+      ('发给好友', CampusIcons.send, share == null ? null : () => share(context, card!)),
+      (campusIsOhos ? '碰一碰' : '系统分享', CampusIcons.share, !supportsSystem ? null : () async {
+        final ok = await ChannelFilePublisher.shareText(title: card!.listTitle, text: text);
+        if (!ok && mounted && card == _verified?.card) showCampusToast(context, '系统分享未完成');
+      }),
+      ('复制文字', CampusIcons.copy, () async {
+        await Clipboard.setData(ClipboardData(text: text));
+        if (mounted && card == _verified?.card) showCampusToast(context, '已复制公开书单');
+      }),
+      if (widget.mangaId == null)
+        ('预览', CampusIcons.open, () => showCampusSheet<void>(context: context, builder: (_) => _preview(text))),
+    ];
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
+        spacing: CampusGap.tight,
         children: [
-          if (widget.mangaId == null)
-            DotSeparatedText('已选 ${_selection.length} / 20 · ${(_bytes / 1024).toStringAsFixed(2)} / 16 KiB'),
-          const SizedBox(height: CampusGap.tight),
-          Wrap(
-            spacing: CampusGap.small,
-            runSpacing: CampusGap.tight,
-            children: [
-              if (widget.mangaId == null)
-                action('预览', CampusIcons.open, () => showCampusSheet<void>(context: context, builder: (_) => _preview(card!))),
-              if (runtime.shareCard case final share?) action('面对面蓝牙 / 好友分享', CampusIcons.send, () => share(context, card!)),
-              if (campusIsOhos || campusIsAndroid || campusIsIos)
-                action(campusIsOhos ? '碰一碰 / 系统分享' : '系统分享', CampusIcons.share, () async {
-                  final ok = await ChannelFilePublisher.shareText(title: card!.listTitle, text: text);
-                  if (!ok && mounted) showCampusToast(context, '系统分享未完成');
-                }),
-              action('复制书单', CampusIcons.copy, () async {
-                await Clipboard.setData(ClipboardData(text: text));
-                if (mounted) showCampusToast(context, '已复制公开书单');
-              }),
-            ],
+          if (widget.mangaId == null) ...[
+            Text('已选 ${_selection.length} / ${MangaReadingListShare.maxItems} 本'),
+            if (!_validating && snapshot != null && snapshot.bytes * 5 > MangaReadingListShare.maxBytes * 4)
+              const Text('内容接近上限'),
+          ],
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final button = OutlinedButtonTheme.of(context).style;
+              final style = button?.textStyle?.resolve({});
+              final iconSize = button?.iconSize?.resolve({}) ?? 18;
+              final half = (constraints.maxWidth - CampusGap.small) / 2;
+              // 主题内边距、图标和最大图文间隔固定，按最长的实际按钮文字决定是否分列。
+              final fits = actions.every((item) => campusTextWidth(context, item.$1, style: style) +
+                  2 * CampusGap.medium + iconSize + CampusGap.small <= half);
+              return Wrap(
+                spacing: CampusGap.small,
+                runSpacing: CampusGap.tight,
+                children: [
+                  for (final (label, icon, run) in actions)
+                    SizedBox(
+                      width: fits ? half : constraints.maxWidth,
+                      child: mangaAction(
+                        label, icon, card == null || _busy || _validating || run == null ? null : () => _run(card, run),
+                      ),
+                    ),
+                ],
+              );
+            },
           ),
         ],
       ),
     );
   }
 
+  Future<void> _run(MangaReadingListShare card, Future<void> Function() action) async {
+    if (_busy || _validating || card != _verified?.card) return;
+    setState(() => _busy = true);
+    try {
+      await action();
+    } catch (error, stack) {
+      if (mounted && card == _verified?.card) {
+        showMangaError(context, error, stack, message: error is ShareCardException ? error.message : '书单操作失败');
+      }
+    } finally {
+      if (mounted && card == _verified?.card) setState(() => _busy = false);
+    }
+  }
+
+  Widget _books() => ValueListenableBuilder(
+    valueListenable: _query,
+    builder: (context, value, _) => MangaPagedList<MangaLibraryEntry>(
+      service: widget.service,
+      shrinkWrap: true,
+      searching: true,
+      showSearchField: false,
+      externalQuery: value.text,
+      hint: '搜索书架',
+      load: (q, offset, limit) => widget.service.workspace.library(query: q, offset: offset, limit: limit),
+      emptyBuilder: (context, query) => CampusActivityEmpty(
+        icon: CampusIcons.library,
+        title: query.isEmpty ? '书架暂无漫画' : '书架里没有找到',
+        action: query.isEmpty
+            ? mangaAction('返回', CampusIcons.back, () => Navigator.maybePop(context))
+            : mangaAction('清空搜索', CampusIcons.close, _query.clear),
+      ),
+      sliverBuilder: (_, items) => SliverList.builder(
+        itemCount: items.length,
+        itemBuilder: (context, index) {
+          final item = items[index];
+          final checked = _selection.contains(item.id);
+          return ListTile(
+            key: ValueKey(item.id),
+            title: BalancedText(item.title),
+            trailing: CampusIcon(checked ? CampusIcons.check : CampusIcons.add),
+            selected: checked,
+            onTap: _busy ? null : () => _toggle(item.id),
+          );
+        },
+      ),
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
-    final card = _card;
+    final snapshot = _verified;
     return CampusKnockShareScope(
-      enabled: card != null,
-      payloadKey: card,
-      onActivate: () => CampusOhosShare.setKnockText(title: card!.listTitle, text: card.toPublicShareText()),
+      enabled: snapshot != null && !_validating && !_busy,
+      payloadKey: snapshot?.card,
+      onActivate: () => CampusOhosShare.setKnockText(title: snapshot!.card.listTitle, text: snapshot.text),
       child: MangaSheet(
         title: widget.mangaId == null ? '公开书单分享' : '分享本书',
-        child: LayoutBuilder(
+        child: _staleBook ? CampusActivityEmpty(
+          icon: CampusIcons.library,
+          title: '书库已恢复，请返回重新选择',
+          action: mangaAction('返回', CampusIcons.back, () => Navigator.maybePop(context)),
+        ) : LayoutBuilder(
           builder: (context, constraints) => Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               if (widget.mangaId case final id?)
                 Flexible(
-                  child: card == null
-                      ? _busy
+                  child: snapshot == null
+                      ? _validating
                           ? const CampusLoading(label: '读取中')
                           : CampusLoadError(message: '无法生成分享内容', onRetry: () => _toggle(id))
                       : SingleChildScrollView(
                           padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
-                          child: Text(card.toPublicShareText()),
+                          child: Text(snapshot.text),
                         ),
                 )
-              else
-                Flexible(
-                  child: MangaPagedList<MangaLibraryEntry>(
-                    service: widget.service,
-                    shrinkWrap: true,
-                    searching: false,
-                    hint: '搜索书架',
-                    load: (q, offset, limit) => widget.service.workspace.library(query: q, offset: offset, limit: limit),
-                    emptyBuilder: (context, _) => Column(
-                      mainAxisSize: MainAxisSize.min,
-                      spacing: CampusGap.small,
-                      children: [
-                        const CampusIcon(CampusIcons.library),
-                        Text('书架暂无漫画', style: Theme.of(context).textTheme.bodyMedium),
-                      ],
-                    ),
-                    sliverBuilder: (_, items) => SliverList.builder(
-                      itemCount: items.length,
-                      itemBuilder: (context, index) {
-                        final item = items[index];
-                        final checked = _selection.contains(item.id);
-                        return ListTile(
-                          key: ValueKey(item.id),
-                          title: BalancedText(item.title),
-                          trailing: CampusIcon(checked ? CampusIcons.check : CampusIcons.add),
-                          selected: checked,
-                          onTap: _busy ? null : () => _toggle(item.id),
-                        );
-                      },
+              else ...[
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
+                    child: CampusSearchField(
+                      controller: _query,
+                      hint: '搜索书架',
+                      enableIMEPersonalizedLearning: !widget.service.confirmedIncognito,
                     ),
                   ),
                 ),
+                Flexible(child: _books()),
+              ],
               ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: constraints.maxHeight * .56),
-                child: CampusScrollFade(child: SingleChildScrollView(child: _actions(card))),
+                // 预留搜索和一行书目，窄屏单列操作尽量完整展示，键盘升起时可独立滚动。
+                constraints: BoxConstraints(maxHeight: math.max(
+                  constraints.maxHeight * .4,
+                  constraints.maxHeight - 2 * kMinInteractiveDimension - CampusGap.small,
+                )),
+                child: CampusScrollFade(child: SingleChildScrollView(child: _actions())),
               ),
             ],
           ),

@@ -17,6 +17,7 @@ import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/manga/manga_catalog.dart';
+import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_server_editor.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -217,11 +218,12 @@ void main() {
     final runtime = MangaTestRuntime(service);
     if (global) {
       unawaited(Navigator.push(context, CampusPageRoute<void>(builder: (_) =>
-          MangaGlobalSearchPage(service: service, runtime: runtime, initialQuery: '样本'))));
+          MangaGlobalSearchPage(detailBuilder: MangaDetailPage.new, service: service, runtime: runtime, initialQuery: '样本'))));
     } else {
       final server = workspace is _Opds ? workspace.config.summary : null;
       unawaited(openMangaCatalog(context, service, runtime,
           server?.instanceId ?? _source.instanceId, server?.displayName ?? _source.name,
+          detailBuilder: MangaDetailPage.new,
           source: server == null ? source ?? _source : null, server: server, remember: false));
     }
     await tester.pumpAndSettle();

@@ -424,7 +424,7 @@ void main() {
       final service = await _open(tester, workspace);
       await _tap(tester, find.byTooltip('历史记录操作'));
       await _tap(tester, find.text('加入书架'));
-      await _tap(tester, find.text('新建分类'));
+      await _tap(tester, find.text('新建'));
       await tester.enterText(find.byType(TextFormField), '合成新分类');
       await _tap(tester, find.text('创建'));
       expect(find.text('合成新分类'), findsOneWidget);
@@ -432,7 +432,7 @@ void main() {
       if (change == '锁屏再解锁') _relock(service);
       if (change == '恢复备份') service.refresh(restored: true);
       await tester.pumpAndSettle();
-      await _tap(tester, find.text('加入书架'));
+      await _tap(tester, find.widgetWithText(FilledButton, '加入书架'));
       if (change == '普通刷新') {
         expect(workspace.added, [{1}]);
         expect(workspace.assigned, {42});

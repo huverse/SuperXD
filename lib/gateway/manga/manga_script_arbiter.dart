@@ -1089,9 +1089,9 @@ const _readerBook = (
 
 // 只在实际取得的阅读页中找同书回链与正文，绝不从推荐封面或脚本返回的第一页推导归属。
 Future<String> _readerDirectory(String body, String mangaKey, String chapterKey) => Isolate.run(() {
-  final numeric = RegExp(r'^[1-9]\d{0,18}$');
+  final positiveId = RegExp(r'^[1-9]\d{0,18}$');
   if (body.length > MangaRemoteHttp.metadataLimit || '<'.allMatches(body).skip(16384).isNotEmpty ||
-      !numeric.hasMatch(chapterKey)) {
+      !positiveId.hasMatch(chapterKey)) {
     throw _invalidResult;
   }
   final root = html.parse(body);
@@ -1106,18 +1106,32 @@ Future<String> _readerDirectory(String body, String mangaKey, String chapterKey)
   String digest(String value) => sha256.convert(utf8.encode(value)).toString();
   bool known(String value) {
     final hash = digest(value);
-    return hash == _readerBook.id || hash == _readerBook.key;
+    return hash == _readerBook.id || hash == _readerBook.key || hash == _readerBook.slug;
   }
   final pinned = known(mangaKey);
   if (pinned != known(back)) throw _invalidResult;
-  // 未绑定的数字回链只能佐证章节。必须有明确章号，且只接受与请求书键完全相同的目录。
-  if (!pinned && back != mangaKey && (numeric.hasMatch(mangaKey) || !numeric.hasMatch(back) || chapter == null)) {
-    throw _invalidResult;
-  }
   final cover = RegExp(r'^https://static-tw\.baozimh\.com/cover/([\w-]+)\.(?:jpg|jpeg|webp|png)(?:\?[^#]*)?$');
-  final covers = link.querySelectorAll('img');
-  final coverUrl = back == mangaKey && covers.length == 1 ? covers.single.attributes['src'] ?? '' : '';
-  final alias = coverUrl.length <= 2048 ? cover.firstMatch(coverUrl)?.group(1) : null;
+  String? alias;
+  if (!pinned) {
+    // 数字同键也须核对章号。跨键仅接受非数字书键到规范数字 ID 的回链。
+    final digits = RegExp(r'^\d+$');
+    if (digits.hasMatch(back) && chapter != chapterKey) throw _invalidResult;
+    if (back != mangaKey && (digits.hasMatch(mangaKey) || !positiveId.hasMatch(back))) throw _invalidResult;
+    // 跨键和多图仍须逐一排除冒用已绑定作品的封面。只有同键的唯一封面能佐证目录别名。
+    final covers = link.querySelectorAll('img');
+    final coverQuery = RegExp(r'^w=\d{1,4}&h=\d{1,4}&q=\d{1,3}$');
+    for (final image in covers) {
+      final url = image.attributes['src'] ?? '';
+      final slug = url.length <= 2048 ? cover.firstMatch(url)?.group(1) : null;
+      if (slug == null) continue;
+      if (known(slug)) throw _invalidResult;
+      final query = url.indexOf('?');
+      if (back == mangaKey && covers.length == 1 &&
+          (query < 0 || coverQuery.hasMatch(url.substring(query + 1)))) {
+        alias = slug;
+      }
+    }
+  }
   final cdn = RegExp(r'^https://s[12]\.bzcdn\.net(/.*)$');
   String? directory;
   for (final image in reader.querySelectorAll('img.manga-img')) {

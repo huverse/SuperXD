@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -11,9 +12,11 @@ import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
@@ -39,38 +42,72 @@ Future<T?> withMangaSelection<T>(
 }
 
 enum MangaImportKind {
-  archive('导入归档', CampusIcons.exportLogs),
-  directory('导入文件夹', CampusIcons.folder),
-  images('导入图片', CampusIcons.images);
+  archive('导入归档', CampusIcons.exportLogs, '归档文件', 'CBZ、ZIP、EPUB 等，多选会合为一本'),
+  directory('导入文件夹', CampusIcons.folder, '文件夹', '可按子文件夹分成多本'),
+  images('导入图片', CampusIcons.images, '图片', '多张图片合为一章');
 
-  const MangaImportKind(this.label, this.icon);
+  const MangaImportKind(this.label, this.icon, this.title, this.description);
   final String label;
   final IconData icon;
+  final String title;
+  final String description;
 
   String failure(Object error) => this == directory && error is UnsupportedError
       ? '此设备不支持选择文件夹，请改选归档或图片'
       : '导入失败，请检查文件和章节名';
 }
 
+class _ImportOption extends StatelessWidget {
+  const _ImportOption(this.kind);
+
+  final MangaImportKind kind;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CampusPalette.of(context);
+    final text = Theme.of(context).textTheme;
+    return Semantics(
+      button: true,
+      child: InkWell(
+        onTap: () => Navigator.pop(context, kind),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 64),
+          child: Row(
+            children: [
+              CampusIcon(kind.icon, size: 24, color: palette.primary),
+              const SizedBox(width: CampusGap.medium),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(kind.title, style: text.bodyLarge),
+                    BalancedText(kind.description, style: text.bodyMedium),
+                  ],
+                ),
+              ),
+              const SizedBox(width: CampusGap.small),
+              CampusIcon(CampusIcons.next, size: 20, color: palette.onSurfaceVariant),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 // [人工决策-2026-12-19 18:49:45] 书架空态直接选归档或图片，与更多里的导入共用文件选择、校验和临时副本回收。
 Future<String?> importLocalManga(BuildContext context, MangaService service) async {
   final kind = await showCampusSheet<MangaImportKind>(
     context: context,
-    builder: (sheet) => MangaSheet(
+    builder: (_) => MangaSheet(
       title: '导入本地漫画',
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: CampusGap.small,
-          children: [
-            for (final option in MangaImportKind.values)
-              FilledButton.icon(
-                onPressed: () => Navigator.pop(sheet, option),
-                icon: CampusIcon(option.icon),
-                label: Text(option.label),
-              ),
-          ],
+          children: [for (final option in MangaImportKind.values) _ImportOption(option)],
         ),
       ),
     ),
@@ -138,7 +175,28 @@ Future<String?> importMangaFiles(
       }
     }
 
-    // 即使上层路由被移除，也要等写入结束才能归还选择器副本。
+    // 选择器只列一页收藏。预检和实际写入均使用目录键，自动分书按子目录逐一核对。
+    Future<int?> check(String? title) async {
+      try {
+        final keys = title == null
+            ? await workspace.existingLocalBookKeys(const [], autoDirectory: directory!.directory)
+            : await workspace.existingLocalBookKeys([title]);
+        return keys.length;
+      } catch (error, stack) {
+        campusLog('[Manga] action=checkImport errorType=${error.runtimeType}\n$stack');
+        return null;
+      }
+    }
+
+    // 即使上层路由被移除，也要等目录预检和写入结束才能归还选择器副本。
+    Future<int?>? scanning;
+    Future<int?> preflight(String? title) {
+      if (title != null) return check(title);
+      return scanning ??= check(null).whenComplete(() {
+        scanning = null;
+      });
+    }
+
     Future<MangaImportResult?>? pending;
     ModalRoute<Object?>? route;
     await showCampusSheet<void>(
@@ -147,12 +205,14 @@ Future<String?> importMangaFiles(
         route = ModalRoute.of(sheet);
         return _ImportSheet(
           kind: kind, fileNames: fileNames, directory: directory, titles: titles,
+          preflight: preflight,
           onImport: (title, chapter) => pending = commit(sheet, title, chapter),
         );
       },
     );
     // 等确认面板彻底离场，底层列表显现后再交回选择器副本并显示完成提示。
     await route?.completed;
+    await scanning;
     return pending;
   }
 
@@ -182,12 +242,20 @@ Future<String?> importMangaFiles(
 }
 
 class _ImportSheet extends StatefulWidget {
-  const _ImportSheet({required this.kind, required this.fileNames, required this.directory, required this.titles, required this.onImport});
+  const _ImportSheet({
+    required this.kind,
+    required this.fileNames,
+    required this.directory,
+    required this.titles,
+    required this.preflight,
+    required this.onImport,
+  });
 
   final MangaImportKind kind;
   final List<String> fileNames;
   final MangaPickedDirectory? directory;
   final List<String> titles;
+  final Future<int?> Function(String? title) preflight;
   final Future<MangaImportResult?> Function(String? title, String chapter) onImport;
 
   @override
@@ -200,6 +268,12 @@ class _ImportSheetState extends State<_ImportSheet> {
   String? _chapter;
   bool _auto = false;
   bool _importing = false;
+  Timer? _debounce;
+  int _checkSeq = 0;
+  bool _checking = false;
+  int? _matches;
+
+  String? get _target => _auto ? null : _title.text.trim();
 
   @override
   void initState() {
@@ -219,12 +293,39 @@ class _ImportSheetState extends State<_ImportSheet> {
       case MangaImportKind.images:
         _chapter = '第1话';
     }
+    _checkTitle();
   }
 
   @override
   void dispose() {
+    _debounce?.cancel();
     _title.dispose();
     super.dispose();
+  }
+
+  // 手输、推断、选择已有书和自动分书共用同一代次。核对结束前键盘提交也不能跳过提示。
+  void _checkTitle({bool typing = false}) {
+    _debounce?.cancel();
+    final seq = ++_checkSeq;
+    final title = _target;
+    _checking = title == null || _validate(title) == null;
+    _matches = _checking ? null : 0;
+    if (!_checking) return;
+
+    Future<void> load() async {
+      final count = await widget.preflight(title);
+      if (!mounted || seq != _checkSeq) return;
+      setState(() {
+        _checking = false;
+        _matches = count;
+      });
+    }
+
+    if (typing) {
+      _debounce = Timer(const Duration(milliseconds: 150), load);
+    } else {
+      unawaited(load());
+    }
   }
 
   Future<void> _chooseTitle() async {
@@ -252,6 +353,7 @@ class _ImportSheetState extends State<_ImportSheet> {
     setState(() {
       _title.text = title;
       _auto = false;
+      _checkTitle();
     });
   }
 
@@ -265,16 +367,19 @@ class _ImportSheetState extends State<_ImportSheet> {
   }
 
   Future<void> _save() async {
-    if (_importing || ModalRoute.isCurrentOf(context) != true) return;
+    if (_importing || _checking || _matches == null || ModalRoute.isCurrentOf(context) != true) return;
     final form = _form.currentState!;
     if (!form.validate()) return;
     form.save();
     FocusScope.of(context).unfocus();
     setState(() => _importing = true);
-    final result = await widget.onImport(_auto ? null : _title.text.trim(), _chapter ?? '');
+    final result = await widget.onImport(_target, _chapter ?? '');
     if (!mounted) return;
     if (result == null) {
-      setState(() => _importing = false);
+      setState(() {
+        _importing = false;
+        _checkTitle();
+      });
       return;
     }
     final route = ModalRoute.of(context)!;
@@ -299,9 +404,21 @@ class _ImportSheetState extends State<_ImportSheet> {
 
   Widget _panel() {
     final count = widget.fileNames.length;
+    final retry = !_checking && _matches == null;
+    final label = switch (_matches) {
+      null => _checking ? '核对书名中' : '重新核对',
+      0 => '导入',
+      _ => '追加导入',
+    };
+    final notice = switch (_matches) {
+      null => _checking ? null : '无法核对本地书目',
+      0 => null,
+      1 => '将追加到已有的这本书',
+      final n => '将追加到已有的 $n 本书',
+    };
     final summary = switch (widget.kind) {
       MangaImportKind.archive when count == 1 => widget.fileNames.single,
-      MangaImportKind.archive => '已选 $count 个归档，将按章节顺序导入',
+      MangaImportKind.archive => '$count 个归档将合为一本',
       MangaImportKind.directory => '${widget.directory!.name}（${widget.directory!.fileCount} 个文件）',
       MangaImportKind.images => '按选择顺序将 $count 张图片导入同一章',
     };
@@ -316,6 +433,12 @@ class _ImportSheetState extends State<_ImportSheet> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(summary, maxLines: 2, overflow: TextOverflow.ellipsis),
+              if (widget.kind == MangaImportKind.archive && count > 1) ...[
+                const SizedBox(height: CampusGap.tight),
+                for (final name in widget.fileNames.take(3))
+                  Text(name, style: Theme.of(context).textTheme.bodyMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
+                if (count > 3) Text('另有 ${count - 3} 个', style: Theme.of(context).textTheme.bodyMedium),
+              ],
               SizedBox(height: campusFieldGap(context)),
               TextFormField(
                 controller: _title,
@@ -330,12 +453,21 @@ class _ImportSheetState extends State<_ImportSheet> {
                           onPressed: _chooseTitle,
                         ),
                 ),
-                validator: _auto ? null : _validate,
-                onChanged: (_) {
-                  if (_auto) setState(() => _auto = false);
-                },
+                validator: (value) => _auto ? null : _validate(value),
+                onChanged: (_) => setState(() {
+                  _auto = false;
+                  _checkTitle(typing: true);
+                }),
                 onFieldSubmitted: _chapter == null ? (_) => _save() : null,
               ),
+              if (notice != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: CampusGap.small),
+                  child: Semantics(
+                    liveRegion: true,
+                    child: BalancedText(notice, style: Theme.of(context).textTheme.bodyMedium),
+                  ),
+                ),
               if (widget.directory case final directory?)
                 CampusSwitchTile(
                   contentPadding: EdgeInsets.zero,
@@ -345,6 +477,7 @@ class _ImportSheetState extends State<_ImportSheet> {
                   onChanged: (value) => setState(() {
                     _auto = value;
                     if (value) _title.text = directory.name;
+                    _checkTitle();
                   }),
                 ),
               if (_chapter != null) ...[
@@ -361,11 +494,11 @@ class _ImportSheetState extends State<_ImportSheet> {
               const SizedBox(height: CampusGap.large),
               FilledButton(
                 style: campusProminent,
-                onPressed: _importing ? null : _save,
+                onPressed: _importing || _checking ? null : retry ? () => setState(_checkTitle) : _save,
                 child: CampusBusyContent(
                   busy: _importing,
-                  icon: const CampusIcon(CampusIcons.installFile),
-                  label: '导入',
+                  icon: CampusIcon(retry ? CampusIcons.sync : CampusIcons.installFile),
+                  label: label,
                   busyLabel: '正在导入...',
                 ),
               ),

@@ -14,6 +14,7 @@ import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_migration_view.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -48,6 +49,17 @@ class _Workspace extends Fake implements MangaWorkspacePort, MangaMigrationSessi
   bool Function()? current;
   Completer<void>? waiting;
   final confirmed = Completer<void>();
+
+  @override
+  Future<MangaRecord> manga(int mangaId) async => MangaRecord(
+    id: mangaId,
+    data: BackupManga(source: _source.sourceId, url: 'book', title: '迁移后的目标'),
+  );
+
+  @override
+  Future<List<MangaChapterRecord>> chapters(
+    int mangaId, {int offset = 0, int limit = 100, MangaChapterFilter filter = const MangaChapterFilter()}
+  ) async => const [];
 
   @override
   Future<List<MangaSourceDescriptor>> allSources() async => [_source, _slow];
@@ -177,6 +189,7 @@ void main() {
       )))),
       routes: {
         '/migration': (_) => MangaMigrationPage(
+          detailBuilder: MangaDetailPage.new,
           runtime: MangaTestRuntime(service), service: service, incognito: true,
           book: MangaRecord(
             id: 7,
@@ -307,6 +320,13 @@ void main() {
     expect(workspace.commits.single.notes && workspace.commits.single.cover, isTrue);
     expect(find.text('已迁移到《详情标题》'), findsOneWidget);
     expect(find.text('打开目标书'), findsOneWidget);
+    await tap(tester, '打开目标书');
+    final target = tester.widget<MangaDetailPage>(find.byType(MangaDetailPage));
+    expect(target.mangaId, _receipt.targetId);
+    expect(target.service, same(service));
+    expect(find.text('迁移后的目标'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
     expect(find.text('完成'), findsOneWidget);
     await tap(tester, '撤销');
     await tap(tester, '确认撤销');

@@ -73,7 +73,7 @@
 - manga_route_workspace.dart 通过当前绑定提供只读快照。单项复测与图源体检都不改选线。首次绑定恢复选择，切线在提交前复核工作区、网络、授权与偏好，撤销核对包摘要、版本、现值与持久选择修订。manga_extension_service.dart 对单纯换线只替换连接器，保留下载队列。
 - manga_route_probe_service.dart 只推荐通过格式校验的线路，未派发的探测单列为未测完。manga_remote_http.dart 的 probe 与脚本共用请求窗口和冷却，限时及验证页前缀见 probeTimeout、_probePrefix。前台探测检查 mangaBrowse 和 mangaRemote。
 - manga_route_probe_test.dart 守护并发、限流、脱敏、取消和切换阈值。manga_route_workspace_test.dart 覆盖授权、存储、故障转移、体检与前后台门禁。
-- manga_script_arbiter.dart 对漫画之家按实际章节响应核实书籍别名和正文目录。包子按书键与卷章槽位校验。清单、动态解析和逐跳请求共用同一归属。manga_download_queue.dart 对受影响的暂存页隔离守卫版本，保留已发布的章节和阅读锚点。
+- manga_script_arbiter.dart 对漫画之家按实际章节响应核实书籍别名和正文目录（覆盖完整 slug 反向归属、未绑定纯数字回链统一要求同章号、禁止未绑定冒用已知书别名与多图/跨键封面核验及查询参数白名单）。包子按书键与卷章槽位校验。清单、动态解析和逐跳请求共用同一归属。manga_download_queue.dart 对受影响的暂存页隔离守卫版本，保留已发布的章节和阅读锚点。
 - manga_script_arbiter.dart 每次只持有一个纯计算步骤的漫画优先级租约，交还后由 MangaScriptExecutor 与 manga_remote_http.dart 共用请求队列和主机冷却。_Budget 区分章节和普通入口的累计时限、步数和请求次数。教务抢占只重算本步，见 manga_script_arbiter_test.dart。
 - manga_extension_service.dart 的 snapshot 仅在同一本书的一次同步内复用成功 GET，退出即清理。manga_remote_http.dart 的 MangaSnapshotCache 按地址、实际请求头与编码区分，单次上限同 metadataLimit，响应体合计最多 16 MiB。
 - manga_extension_service.dart 的 _FilterCache 按实例与普通偏好指纹保留最近 32 项。打开筛选时按需执行，成功缓存 6 小时，失败沿用旧值或清单，30 秒或限流冷却后再试。

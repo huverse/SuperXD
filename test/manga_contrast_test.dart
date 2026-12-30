@@ -19,6 +19,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_catalog.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
+import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
@@ -361,7 +362,7 @@ void main() {
         data: MediaQuery.of(context).copyWith(textScaler: const TextScaler.linear(2)),
         child: child!,
       ),
-      home: MangaGlobalSearchPage(runtime: MangaTestRuntime(service), service: service),
+      home: MangaGlobalSearchPage(detailBuilder: MangaDetailPage.new, runtime: MangaTestRuntime(service), service: service),
     ));
     await tester.pumpAndSettle();
 
@@ -408,7 +409,7 @@ void main() {
     addTearDown(service.dispose);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
-    final search = MangaGlobalSearchPage(runtime: runtime, service: service, initialQuery: '星');
+    final search = MangaGlobalSearchPage(detailBuilder: MangaDetailPage.new, runtime: runtime, service: service, initialQuery: '星');
     const palettes = [...CampusPalette.values, ...CampusPalette.darkValues];
     expect(palettes, hasLength(8));
 
@@ -440,7 +441,9 @@ void main() {
     }
 
     await checkPage('全局搜源');
-    unawaited(openMangaCatalog(tester.element(find.byWidget(search)), service, runtime, 'local', '目录', remember: false));
+    unawaited(openMangaCatalog(
+      tester.element(find.byWidget(search)), service, runtime, 'local', '目录', detailBuilder: MangaDetailPage.new, remember: false,
+    ));
     await tester.pumpAndSettle();
     await checkPage('目录网格', grid: true);
     // 以实际标签反推三列临界宽度，捕捉测宽多算或少算几像素的回归。

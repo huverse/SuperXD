@@ -8,6 +8,7 @@ import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/toolbox/manga/manga_categories_page.dart';
 import 'package:superxd/toolbox/manga/manga_chapter_download.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
@@ -23,8 +24,11 @@ class _CategoryAccess {
   bool allowed(BuildContext context, {int? lockRevision}) =>
       _isCurrent() && mangaCanAct(context, service, _restore, lockRevision: lockRevision);
 
-  void failed(BuildContext? context, Object error, StackTrace stack, {String message = '操作失败，请重试'}) {
-    if (context != null && allowed(context)) {
+  void failed(BuildContext? context, Object error, StackTrace stack, {
+    String message = '操作失败，请重试',
+    int? lockRevision,
+  }) {
+    if (context != null && allowed(context, lockRevision: lockRevision)) {
       showMangaError(context, error, stack, message: message);
     } else {
       campusLog('[Manga] action=categoryPicker errorType=${error.runtimeType}\n$stack');
@@ -33,9 +37,16 @@ class _CategoryAccess {
 }
 
 /// 详情与图源共用。选择分类前不改收藏，取消弹层时保持原样。
-Future<bool> addMangaToLibrary(BuildContext context, MangaService service, MangaRecord book, {bool Function()? isCurrent}) async {
+Future<bool> addMangaToLibrary(
+  BuildContext context,
+  MangaService service,
+  MangaRecord book, {
+  bool Function()? isCurrent,
+  ValueChanged<int>? onCategoryDeleted,
+}) async {
   final access = _CategoryAccess(service, isCurrent ?? () => context.mounted);
-  if (!access.allowed(context)) return false;
+  final lock = service.lockRevision;
+  if (!access.allowed(context, lockRevision: lock)) return false;
   if (book.favorite) {
     showCampusToast(context, '已加入书架');
     return true;
@@ -43,8 +54,9 @@ Future<bool> addMangaToLibrary(BuildContext context, MangaService service, Manga
   try {
     final workspace = service.workspace;
     final target = (await workspace.moduleSettings()).defaultCategoryId;
+    if (!context.mounted || !access.allowed(context, lockRevision: lock)) return false;
     final categories = target == 0 ? const <MangaCategory>[] : await workspace.categories();
-    if (!context.mounted || !access.allowed(context)) return false;
+    if (!context.mounted || !access.allowed(context, lockRevision: lock)) return false;
     final editable = categories.where((category) => !category.isDefault).toList();
     // 指定分类已删除时按「每次询问」处理，避免写入无效分类。
     final selected = editable.where((category) => category.id == target).firstOrNull;
@@ -56,6 +68,7 @@ Future<bool> addMangaToLibrary(BuildContext context, MangaService service, Manga
               mangaIds: {book.id},
               categories: categories,
               counts: {for (final id in book.categoryIds) id: 1},
+              onCategoryDeleted: onCategoryDeleted,
               addToLibrary: true,
             ),
           ) ??
@@ -64,10 +77,10 @@ Future<bool> addMangaToLibrary(BuildContext context, MangaService service, Manga
     // 移出书架和批量分配后可能已有分类，自动入架仅为尚未分类的书补默认值。
     await workspace.setFavorite({book.id}, true, categoryIds: book.categoryIds.isEmpty ? {if (selected != null) selected.id} : null);
     service.refresh();
-    if (context.mounted && access.allowed(context)) showCampusToast(context, '已加入书架');
+    if (context.mounted && access.allowed(context, lockRevision: lock)) showCampusToast(context, '已加入书架');
     return true;
   } catch (error, stack) {
-    access.failed(context.mounted ? context : null, error, stack, message: '加入书架失败');
+    access.failed(context.mounted ? context : null, error, stack, message: '加入书架失败', lockRevision: lock);
     return false;
   }
 }
@@ -79,12 +92,14 @@ Future<bool> pickMangaCategories(
   Map<int, Set<int>> categoriesByManga, {
   bool addToLibrary = false,
   bool Function()? isCurrent,
+  ValueChanged<int>? onCategoryDeleted,
 }) async {
   final access = _CategoryAccess(service, isCurrent ?? () => context.mounted);
-  if (categoriesByManga.isEmpty || !access.allowed(context)) return false;
+  final lock = service.lockRevision;
+  if (categoriesByManga.isEmpty || !access.allowed(context, lockRevision: lock)) return false;
   try {
     final categories = await service.workspace.categories();
-    if (!context.mounted || !access.allowed(context)) return false;
+    if (!context.mounted || !access.allowed(context, lockRevision: lock)) return false;
     final counts = <int, int>{};
     for (final ids in categoriesByManga.values) {
       for (final id in ids) {
@@ -99,12 +114,13 @@ Future<bool> pickMangaCategories(
             mangaIds: selected,
             categories: categories,
             counts: counts,
+            onCategoryDeleted: onCategoryDeleted,
             addToLibrary: addToLibrary,
           ),
         ) ??
         false;
   } catch (error, stack) {
-    access.failed(context.mounted ? context : null, error, stack);
+    access.failed(context.mounted ? context : null, error, stack, lockRevision: lock);
     return false;
   }
 }
@@ -115,6 +131,7 @@ class _CategoryPicker extends StatefulWidget {
     required this.mangaIds,
     required this.categories,
     required this.counts,
+    this.onCategoryDeleted,
     this.addToLibrary = false,
   });
 
@@ -122,6 +139,7 @@ class _CategoryPicker extends StatefulWidget {
   final Set<int> mangaIds;
   final List<MangaCategory> categories;
   final Map<int, int> counts;
+  final ValueChanged<int>? onCategoryDeleted;
   final bool addToLibrary;
 
   @override
@@ -130,15 +148,84 @@ class _CategoryPicker extends StatefulWidget {
 
 class _CategoryPickerState extends State<_CategoryPicker> {
   late final _categories = widget.categories.where((c) => !c.isDefault).toList();
+  late final _counts = Map.of(widget.counts);
+  late final _draftNames = {for (final row in _categories) row.id: row.name};
   final _changes = <int, bool>{};
   final _name = GlobalKey<FormFieldState<String>>();
   bool _creating = false;
   bool _saving = false;
+  bool _reloading = false;
+  bool _loadFailed = false;
+
+  bool get _blocked => _saving || _reloading || _loadFailed;
+
+  // 拖动保持编号和名称。只有本次管理页确认改名时，才允许新名称沿用草稿。
+  void _edited(MangaCategory category, String? name) {
+    if (!mounted || !_draftNames.containsKey(category.id)) return;
+    if (name == null || _draftNames[category.id] != category.name) {
+      _draftNames.remove(category.id);
+      // 取消弹层不会撤销管理页已完成的删除，也要作废调用方保留的跨窗分类快照。
+      final access = widget.access;
+      if (access._isCurrent() && access._restore == access.service.restoreRevision) {
+        widget.onCategoryDeleted?.call(category.id);
+      }
+    } else {
+      _draftNames[category.id] = name;
+    }
+  }
+
+  Future<void> _manage() async {
+    final access = widget.access;
+    if (_blocked || !access.allowed(context)) return;
+    await Navigator.push(
+      context,
+      CampusPageRoute<void>(
+        builder: (_) => MangaCategoriesPage(service: access.service, onEdited: _edited),
+      ),
+    );
+    if (mounted) await _reload();
+  }
+
+  Future<void> _reload() async {
+    final access = widget.access;
+    final lock = access.service.lockRevision;
+    if (_saving || _reloading) return;
+    if (!access.allowed(context, lockRevision: lock)) {
+      setState(() => _loadFailed = true);
+      return;
+    }
+    setState(() {
+      _reloading = true;
+      _loadFailed = false;
+    });
+    try {
+      final rows = await access.service.workspace.categories();
+      if (!mounted) return;
+      if (!access.allowed(context, lockRevision: lock)) {
+        _loadFailed = true;
+        return;
+      }
+      final retained = {for (final row in rows) if (!row.isDefault && _draftNames[row.id] == row.name) row.id};
+      _changes.removeWhere((id, _) => !retained.contains(id));
+      _counts.removeWhere((id, _) => !retained.contains(id));
+      _categories
+        ..clear()
+        ..addAll(rows.where((row) => !row.isDefault));
+      _draftNames
+        ..clear()
+        ..addEntries(_categories.map((row) => MapEntry(row.id, row.name)));
+    } catch (error, stack) {
+      _loadFailed = true;
+      campusLog('[Manga] action=reloadCategories errorType=${error.runtimeType}\n$stack');
+    } finally {
+      if (mounted) setState(() => _reloading = false);
+    }
+  }
 
   Future<void> _create() async {
     final field = _name.currentState;
     final access = widget.access;
-    if (_saving || field == null || !access.allowed(context) || !field.validate()) return;
+    if (_blocked || field == null || !access.allowed(context) || !field.validate()) return;
     final name = field.value!.trim();
     setState(() => _saving = true);
     final service = access.service;
@@ -147,6 +234,8 @@ class _CategoryPickerState extends State<_CategoryPicker> {
       service.refresh();
       if (!mounted) return;
       setState(() {
+        _counts.remove(id);
+        _draftNames[id] = name;
         _categories.insert(0, MangaCategory(id: id, name: name, order: _categories.length + 1));
         _changes[id] = true;
         _creating = false;
@@ -159,7 +248,7 @@ class _CategoryPickerState extends State<_CategoryPicker> {
   }
 
   bool? _initial(int id) {
-    final count = widget.counts[id] ?? 0;
+    final count = _counts[id] ?? 0;
     if (count == 0) return false;
     return count == widget.mangaIds.length ? true : null;
   }
@@ -185,7 +274,7 @@ class _CategoryPickerState extends State<_CategoryPicker> {
     final access = widget.access;
     final service = access.service;
     final lock = service.lockRevision;
-    if (_saving || !access.allowed(context, lockRevision: lock)) return;
+    if (_blocked || !access.allowed(context, lockRevision: lock)) return;
     setState(() => _saving = true);
     try {
       if (widget.addToLibrary) {
@@ -222,42 +311,55 @@ class _CategoryPickerState extends State<_CategoryPicker> {
   Widget build(BuildContext context) => PopScope(
     canPop: !_saving,
     child: MangaSheet(
-      title: _creating ? '新建分类' : '分配分类',
+      title: _creating ? '新建分类' : widget.addToLibrary ? '加入书架' : '分配分类',
       child: _creating ? _editor() : Padding(
         padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            mangaAction('新建分类', CampusIcons.add, _saving ? null : () => setState(() => _creating = true)),
-            Flexible(
-              child: ListView.builder(
-                shrinkWrap: true,
-                itemCount: _categories.length,
-                itemBuilder: (context, index) {
-                  final category = _categories[index];
-                  final id = category.id;
-                  final value = _changes[id] ?? _initial(id);
-                  return Material(
-                    type: MaterialType.transparency,
-                    child: CheckboxListTile(
-                      controlAffinity: ListTileControlAffinity.leading,
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(category.name),
-                      subtitle: value == null ? const Text('部分已选，保持原样') : null,
-                      tristate: true,
-                      value: value,
-                      onChanged: _saving ? null : (_) => _toggle(id),
-                    ),
-                  );
-                },
+            Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 312),
+                child: Row(
+                  spacing: CampusGap.small,
+                  children: [
+                    Expanded(child: mangaAction('新建', CampusIcons.add, _blocked ? null : () => setState(() => _creating = true))),
+                    Expanded(child: mangaAction('管理', CampusIcons.tags, _blocked ? null : _manage, busy: _reloading)),
+                  ],
+                ),
               ),
+            ),
+            Flexible(
+              child: _loadFailed
+                  ? CampusLoadError(message: '无法读取分类', onRetry: _reload)
+                  : ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: _categories.length,
+                      itemBuilder: (context, index) {
+                        final category = _categories[index];
+                        final id = category.id;
+                        final value = _changes[id] ?? _initial(id);
+                        return Material(
+                          type: MaterialType.transparency,
+                          child: CheckboxListTile(
+                            controlAffinity: ListTileControlAffinity.leading,
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(category.name),
+                            subtitle: value == null ? const Text('部分已选，保持原样') : null,
+                            tristate: true,
+                            value: value,
+                            onChanged: _blocked ? null : (_) => _toggle(id),
+                          ),
+                        );
+                      },
+                    ),
             ),
             const SizedBox(height: CampusGap.small),
             CampusToastAnchor(
               child: FilledButton(
                 style: campusProminent,
-                onPressed: _saving || (!widget.addToLibrary && _changes.isEmpty) ? null : _save,
+                onPressed: _blocked || (!widget.addToLibrary && _changes.isEmpty) ? null : _save,
                 child: CampusBusyContent(
                   busy: _saving,
                   icon: const CampusIcon(CampusIcons.check),

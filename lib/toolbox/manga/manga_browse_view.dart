@@ -25,6 +25,7 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_brand_icons.dart';
 import 'package:superxd/toolbox/manga/manga_catalog.dart';
+import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_migration_view.dart';
@@ -394,7 +395,9 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     _stopHealth();
     await Navigator.push(
       context,
-      CampusPageRoute<void>(builder: (_) => MangaGlobalSearchPage(service: _service, runtime: widget.runtime)),
+      CampusPageRoute<void>(builder: (_) => MangaGlobalSearchPage(
+        service: _service, runtime: widget.runtime, detailBuilder: MangaDetailPage.new,
+      )),
     );
     if (!mounted || owner != _owner || !widget.active || !mangaRouteForeground(_service) ||
         ModalRoute.isCurrentOf(context) != true) {
@@ -670,6 +673,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     if (!_current(owner)) return;
     await openMangaCatalog(
       context, _service, widget.runtime, item.id, item.name, server: item.server,
+      detailBuilder: MangaDetailPage.new,
       source: item.source, latest: latest, verify: verify, remember: !widget.incognito,
       hasRoutes: item.routes.isNotEmpty, onRouteChanged: () => _routeChanged(item.id),
     );
@@ -1110,6 +1114,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
       )),
       _BrowsePanel(child: MangaExtensionsPage(
         key: _extensionsPage,
+        detailBuilder: MangaDetailPage.new,
         host: widget.host,
         runtime: widget.runtime, service: _service, controller: _extensions, active: widget.active && _tab == 1,
         incognito: widget.incognito, onSources: () => _select(0),

@@ -100,6 +100,8 @@ bool isPublicMangaUrl(String raw) {
     return false;
   } on FormatException {
     return false;
+  } on ArgumentError {
+    return false;
   }
 }
 

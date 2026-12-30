@@ -9,7 +9,9 @@ import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
@@ -595,6 +597,66 @@ void main() {
     expect((await workspace.syncWebDav(pullOnly: true)).status, MangaSyncStatus.keyMismatch);
   });
 
+  test('两端主键不同，只有章节偏好变化也能往返图源零值、获取时间和显式复位', () async {
+    final otherBase = Directory('${base.path}/other');
+    final other = await openMangaGatewayWorkspace(
+      otherBase,
+      network: policy,
+      vault: MemoryMangaRemoteVault(),
+      client: MockClient(server.respond),
+    );
+    addTearDown(other.close);
+    await other.importSyncKey(key.recoveryCode);
+    await other.saveWebDavConfig(_config);
+
+    Future<int> scan(MangaWorkspacePort device, Directory root, String title) async {
+      final dir = await Directory('${root.path}/local/$title/第1话').create(recursive: true);
+      await File('test/fixtures/manga_native/page.png').copy('${dir.path}/1.png');
+      await device.scanLocal();
+      return (await device.library()).single.id;
+    }
+
+    Future<void> merge(MangaWorkspacePort device, MangaSyncResolution resolution) async {
+      final preview = await device.syncWebDav();
+      expect(preview.status, MangaSyncStatus.conflict, reason: preview.message);
+      final result = await device.syncWebDav(resolution: resolution, confirmedConflict: preview.conflict!);
+      expect(result.status, MangaSyncStatus.downloaded, reason: result.message);
+    }
+
+    final id = await scan(workspace, base, '同步样本');
+    final otherOnly = await scan(other, otherBase, '独有样本');
+    // 图源降序与未设置的标准交换位都为零。普通同步须感知仅侧车改变。
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.uploaded);
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.upToDate);
+    const sourceOrder = MangaChapterFilter(sort: MangaChapterSort.sourceOrder);
+    await workspace.saveMangaChapterFilter(id, sourceOrder);
+    expect((await workspace.manga(id))!.data.chapterFlags, 0);
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.uploaded);
+    await merge(other, MangaSyncResolution.applyRemoteMerge);
+    final otherId = (await other.library()).singleWhere((book) => book.title == '同步样本').id;
+    expect(otherId, isNot(id));
+    final saved = (await other.manga(otherId))!;
+    expect(saved.chapterFilterOverride, MangaChapterFilterCodec.encode(sourceOrder));
+    expect(saved.savedChapterFilter!.sort, MangaChapterSort.sourceOrder);
+    expect(saved.savedChapterFilter!.descending, isFalse);
+    expect((await other.manga(otherOnly))!.savedChapterFilter, isNull);
+
+    const fetched = MangaChapterFilter(sort: MangaChapterSort.fetchDate, descending: true);
+    await other.saveMangaChapterFilter(otherId, fetched);
+    expect((await other.syncWebDav()).status, MangaSyncStatus.uploaded);
+    await merge(workspace, MangaSyncResolution.useRemote);
+    final restored = (await workspace.manga(id))!;
+    expect(restored.data.chapterFlags, 0);
+    expect(restored.savedChapterFilter!.sort, MangaChapterSort.fetchDate);
+    expect(restored.savedChapterFilter!.descending, isTrue);
+
+    await workspace.saveMangaChapterFilter(id, null);
+    expect((await workspace.syncWebDav()).status, MangaSyncStatus.uploaded);
+    await merge(other, MangaSyncResolution.applyRemoteMerge);
+    expect((await other.manga(otherId))!.chapterFilterOverride, isNull);
+    expect(server.puts, hasLength(4));
+  });
+
   test('确认使用远端按同书章恢复笔记、收藏和进度，保留本机独有资料', () async {
     final dir = await Directory('${base.path}/local/合成书/第1话').create(recursive: true);
     await File('test/fixtures/manga_native/page.png').copy('${dir.path}/1.png');
@@ -602,8 +664,16 @@ void main() {
     final book = (await workspace.library()).single;
     final chapter = (await workspace.chapters(book.id)).single;
     await workspace.setNotes(book.id, '远端笔记');
+    const filter = MangaChapterFilter(
+      sort: MangaChapterSort.fetchDate,
+      unread: MangaFilter.include,
+      bookmarked: MangaFilter.exclude,
+    );
+    await workspace.saveMangaChapterFilter(book.id, filter);
     expect((await workspace.syncWebDav()).status, MangaSyncStatus.uploaded);
     await workspace.setNotes(book.id, '本机笔记');
+    await workspace.saveMangaChapterFilter(book.id, const MangaChapterFilter(sort: MangaChapterSort.number));
+    await workspace.saveBookReaderSettings(book.id, const MangaBookReaderSettings(doublePageShift: true));
     await workspace.setChapter(chapter.id, read: true, bookmark: true);
     await workspace.setFavorite({book.id}, false);
     await workspace.createCategory('本机分类');
@@ -613,6 +683,9 @@ void main() {
     expect(result.status, MangaSyncStatus.downloaded, reason: result.message);
     final restored = (await workspace.manga(book.id))!;
     expect(restored.notes, '远端笔记');
+    expect(restored.chapterFilterOverride, MangaChapterFilterCodec.encode(filter));
+    expect(restored.data.chapterFlags & 0x066, 0x042);
+    expect((await workspace.bookReaderSettings(book.id)).doublePageShift, isTrue);
     expect(restored.favorite, isTrue);
     expect((await workspace.chapters(book.id)).single.read, isFalse);
     expect((await workspace.chapters(book.id)).single.bookmark, isFalse);

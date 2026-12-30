@@ -18,7 +18,7 @@ import 'package:superxd/toolbox/manga/manga_library_view.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 
 import 'form_layout_support.dart' show loadCampusFonts;
-import 'manga_detail_checks.dart' show checkMangaBatchButtons, mangaDetailPolishChecks;
+import 'manga_detail_checks.dart' show checkMangaBatchBar, mangaDetailPolishChecks;
 import 'manga_library_checks.dart' show mangaPagedInteractionChecks, mangaShelfBehaviorChecks;
 import 'manga_shelf_feed_checks.dart';
 import 'manga_ui_support.dart' show MangaWidgetTest;
@@ -75,7 +75,7 @@ void main() {
       for (final width in [304.0, 320.0]) {
         tester.view.physicalSize = Size(width, 720);
         await tester.pumpAndSettle();
-        checkMangaBatchButtons(tester, ['分配分类', '标记已读', '标记未读', '下载未读', '移出书架']);
+        checkMangaBatchBar(tester, ['下载未读', '标记已读', '标记未读', '分配分类', '移出书架']);
       }
       tester.semantics.tap(find.semantics.byLabel('标记已读'));
       await tester.pumpAndSettle();

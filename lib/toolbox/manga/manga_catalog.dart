@@ -28,7 +28,6 @@ import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_category_picker.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
-import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_import.dart';
 import 'package:superxd/toolbox/manga/manga_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_server_editor.dart';
@@ -36,12 +35,20 @@ import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
+// 目录和迁移都可以回到详情。由入口提供构造函数，沿目录下钻透传，避免反向引用详情页。
+typedef MangaDetailBuilder = Widget Function({
+  required ToolboxRuntime runtime,
+  required MangaService service,
+  required int mangaId,
+});
+
 Future<void> openMangaCatalog(
   BuildContext context,
   MangaService service,
   ToolboxRuntime runtime,
   String instanceId,
   String title, {
+  required MangaDetailBuilder detailBuilder,
   MangaPluginSourceDef? source,
   MangaRemoteServerSummary? server,
   bool? hasRoutes,
@@ -58,6 +65,7 @@ Future<void> openMangaCatalog(
     context,
     CampusPageRoute<void>(
       builder: (_) => MangaCatalogPage(
+        detailBuilder: detailBuilder,
         service: service, runtime: runtime, instanceId: instanceId, title: title,
         initialQuery: initialQuery, initialFilters: initialFilters, initialDefinitions: initialDefinitions, dynamicFilters: dynamicFilters,
         source: source, server: server, hasRoutes: hasRoutes, onRouteChanged: onRouteChanged, latest: latest, verify: verify,
@@ -149,8 +157,9 @@ class MangaRefreshBanner extends StatelessWidget {
 
 /// 自托管目录、扩展与全局搜源共享下钻、入架与详情。
 abstract class MangaCatalogView extends StatefulWidget {
-  const MangaCatalogView({super.key, required this.service, required this.runtime, this.depth = 0});
+  const MangaCatalogView({super.key, required this.service, required this.runtime, required this.detailBuilder, this.depth = 0});
 
+  final MangaDetailBuilder detailBuilder;
   final MangaService service;
   final ToolboxRuntime runtime;
   final int depth;
@@ -229,7 +238,7 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
       await Navigator.push(
         context,
         CampusPageRoute<void>(
-          builder: (_) => MangaDetailPage(service: widget.service, runtime: widget.runtime, mangaId: id),
+          builder: (_) => widget.detailBuilder(service: widget.service, runtime: widget.runtime, mangaId: id),
         ),
       );
       if (!current()) return;
@@ -277,6 +286,7 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
       context,
       CampusPageRoute<MangaRemoteServerSummary>(
         builder: (_) => MangaCatalogPage(
+          detailBuilder: widget.detailBuilder,
           service: widget.service,
           runtime: widget.runtime,
           instanceId: instanceId,
@@ -518,6 +528,7 @@ class MangaCatalogPage extends MangaCatalogView {
   const MangaCatalogPage({
     required super.service,
     required super.runtime,
+    required super.detailBuilder,
     required this.instanceId,
     required this.title,
     this.source,

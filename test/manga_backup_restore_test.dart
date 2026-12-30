@@ -243,6 +243,92 @@ void main() {
       await expectClean();
     });
 
+    test('分类重排冻结入队快照并作废预检，导出按新顺位，恢复按名称关联', () async {
+      await restore(_original());
+      final other = await workspace.createCategory('短篇');
+      final before = [
+        for (final category in await workspace.categories())
+          if (!category.isDefault) (id: category.id, name: category.name),
+      ];
+      final target = [before[1].id, other, before[0].id];
+      final stale = await workspace.inspectBackup(await write(_incoming()));
+      final pending = workspace.reorderCategories(before, target);
+      before.clear();
+      target.clear();
+      await pending;
+      await expectLater(workspace.restoreBackup(stale), throwsStateError);
+      await workspace.discardBackup(stale);
+
+      final output = await export();
+      expect(output.metadata.backupCategories.map((c) => (c.order, c.name)), [(1, '连载'), (2, '短篇'), (3, '收藏集')]);
+      expect(output.books.single.categories, unorderedEquals([1, 3]));
+      final next = await openLocalMangaWorkspace(Directory(p.join(root.path, 'reordered')));
+      addTearDown(next.close);
+      await next.createCategory('短篇');
+      final file = await workspace.exportBackup(const MangaExportOptions());
+      final plan = await next.inspectBackup(file);
+      await file.delete();
+      await next.restoreBackup(plan);
+      await next.discardBackup(plan);
+      final categories = (await next.categories()).where((c) => !c.isDefault);
+      expect(categories.map((c) => c.name), ['短篇', '连载', '收藏集']);
+      final ids = (await next.library()).single.categoryIds;
+      expect(ids, categories.where((c) => c.name != '短篇').map((c) => c.id).toSet());
+      await expectClean();
+    });
+
+    test('新书仅从标准包有效章节位初始化，字母排序不映射为获取时间，原值可再导出', () async {
+      const preserved = -0x80000000 | 0x300008;
+      const flags = <String, int?>{
+        '/missing': null,
+        '/zero': 0,
+        '/unknown': preserved,
+        '/invalid': 0x066,
+        '/letters': 0x300,
+        '/letters-bookmarked': 0x320,
+        '/number-reserved': 0x166,
+        '/source': 0x001,
+        '/number': 0x100,
+        '/upload': preserved | 0x243,
+      };
+      await restore(
+        Backup(backupManga: [
+          for (final item in flags.entries)
+            BackupManga(source: _source, url: item.key, title: item.key, chapterFlags: item.value),
+        ]),
+      );
+      final filters = {
+        for (final entry in await workspace.library()) entry.url: (await workspace.manga(entry.id))!.savedChapterFilter,
+      };
+      expect(filters.keys, unorderedEquals(flags.keys));
+      for (final key in ['/missing', '/zero', '/unknown', '/invalid', '/letters']) {
+        expect(filters[key], isNull, reason: key);
+      }
+      final fallback = filters['/letters-bookmarked']!;
+      expect((fallback.sort, fallback.descending, fallback.bookmarked), (MangaChapterSort.number, false, MangaFilter.include));
+      final source = filters['/source']!;
+      expect((source.sort, source.descending), (MangaChapterSort.sourceOrder, true));
+      final number = filters['/number']!;
+      expect((number.sort, number.descending), (MangaChapterSort.number, true));
+      final upload = filters['/upload']!;
+      expect((upload.sort, upload.descending), (MangaChapterSort.uploadDate, false));
+      expect((upload.unread, upload.bookmarked), (MangaFilter.include, MangaFilter.exclude));
+      // 同一本书回放配对侧车，不能把降级后的本机排序反写到标准包。
+      final standard = await workspace.exportBackup(const MangaExportOptions());
+      const passphrase = 'sample-backup-passphrase';
+      final sidecar = await workspace.exportSidecar(standard, passphrase: passphrase);
+      try {
+        await workspace.restoreSidecar(sidecar, passphrase: passphrase);
+      } finally {
+        await standard.delete();
+        await sidecar.delete();
+      }
+      expect(
+        {for (final book in (await export()).books) book.url: book.chapterFlags},
+        {for (final item in flags.entries) item.key: item.value ?? 0},
+      );
+    });
+
     test('按来源与地址合并，已初始化资料、笔记、标志和同名 memo 取本地', () async {
       await restore(_original());
       final before = (await workspace.library()).single;
@@ -254,7 +340,9 @@ void main() {
       expect(entry.author, '作者甲');
       expect(entry.categoryIds, before.categoryIds);
       expect(entry.favoriteAt, 1600000000000);
-      final book = (await workspace.manga(entry.id))!.data;
+      final detail = (await workspace.manga(entry.id))!;
+      expect(detail.savedChapterFilter, isNull);
+      final book = detail.data;
       expect(book.notes, '修改过的笔记');
       expect(book.effectiveViewerFlags, 1028);
       expect(book.chapterFlags, -2147483648);
@@ -283,6 +371,9 @@ void main() {
           backupManga: [BackupManga(source: _source, url: _book, title: '占位', viewer: 2, notes: '早期笔记')],
         ),
       );
+      final id = (await workspace.library()).single.id;
+      const filter = MangaChapterFilter(sort: MangaChapterSort.fetchDate, descending: true, unread: MangaFilter.include);
+      await workspace.saveMangaChapterFilter(id, filter);
       await restore(_original());
       final entry = (await workspace.library()).single;
       expect(entry.title, '甲');
@@ -290,6 +381,9 @@ void main() {
       final detail = (await workspace.manga(entry.id))!;
       expect(detail.data.initialized, isTrue);
       expect(detail.data.effectiveViewerFlags, 2);
+      expect(detail.chapterFilterOverride, MangaChapterFilterCodec.encode(filter));
+      expect(detail.data.chapterFlags, 0x002);
+      expect((await export()).books.single.chapterFlags, 0x002);
       expect(detail.notes, '早期笔记');
       expect((await workspace.library(query: 'author:作者甲')).single.id, entry.id);
     });
@@ -688,6 +782,21 @@ void main() {
       await expectClean();
     }
 
+    test('使用远端时旧侧车缺章节偏好，同书标准位不能覆盖本机筛选', () async {
+      final service = MangaBackupService(db, base, cache);
+      await apply(service, _original());
+      final id = (await db.library()).single.id;
+      const filter = MangaChapterFilter(sort: MangaChapterSort.fetchDate, bookmarked: MangaFilter.exclude);
+      await db.saveMangaChapterFilter(id, filter);
+      final plan = await service.inspectBackup(await write(_incoming()));
+      await service.restoreBackup(plan, preferRemote: true, sidecar: const MangaSidecarPayload());
+      final merged = (await db.manga(id))!;
+      expect(merged.notes, '外部笔记');
+      expect(merged.data.chapterFlags, -0x80000000 | 0x040);
+      expect(merged.chapterFilterOverride, MangaChapterFilterCodec.encode(filter));
+      await expectClean();
+    });
+
     test('侧车写入失败时标准包也在影子事务内回滚', () async {
       await db.raw.execute('''
         CREATE TRIGGER reject_sidecar BEFORE INSERT ON manga_reading_daily
@@ -760,6 +869,7 @@ void main() {
     test('旧库升级保留已有书章授权，不为旧绑定追认迁移回执', () async {
       final path = p.join(root.path, 'legacy-binding.db');
       final legacy = await openDatabase(path, version: 13, onCreate: (db, _) async {
+        await db.execute('CREATE TABLE manga(id INTEGER PRIMARY KEY)');
         await db.execute('''CREATE TABLE remote_binding(
           manga_id INTEGER NOT NULL, chapter_id INTEGER NOT NULL, PRIMARY KEY(manga_id,chapter_id))''');
         await db.execute('INSERT INTO remote_binding VALUES(1,0),(1,2)');

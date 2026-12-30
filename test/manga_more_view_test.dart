@@ -53,8 +53,13 @@ class _Workspace extends Fake implements MangaWorkspacePort {
 
   @override
   Future<List<MangaCategory>> categories() async => const [
+    MangaCategory(id: 0, name: '默认', order: 0),
     MangaCategory(id: 1, name: _title, order: 1),
   ];
+
+  @override
+  Future<MangaModuleOverview> overview() async =>
+      const MangaModuleOverview(totalCount: 12, categoryCounts: {1: 12});
 
   int? calendarDays;
 
@@ -367,8 +372,15 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text(_title), findsOneWidget);
       tester.checkMangaLayout('${page.runtimeType} 长标题');
+      if (page is MangaCategoriesPage) {
+        expect(find.text('12本'), findsOneWidget);
+        expect(find.byType(ReorderableDragStartListener), findsOneWidget);
+        await tester.checkMangaTarget(find.ancestor(of: find.byTooltip('分类操作'), matching: find.byType(IconButton)));
+      }
       if (page is MangaSharedListPage) {
-        await tester.checkMangaTarget(mangaActionButton('在全局搜源中查找'));
+        final search = find.ancestor(of: find.text('星图'), matching: find.byType(InkWell));
+        expect((await tester.checkMangaTarget(search)).height, greaterThanOrEqualTo(64));
+        expect(find.byTooltip('在全局搜源中查找'), findsOneWidget);
         tester.checkMangaLayout('书单操作');
       }
     }
@@ -446,8 +458,8 @@ void main() {
             await tester.pumpAndSettle();
             await tester.tapWhenReady(find.text('星图'));
             await tester.pumpAndSettle();
-            expect(find.textContaining('已选 1 / 20'), findsOneWidget);
-            await tester.checkMangaTarget(mangaActionButton('复制书单'));
+            expect(find.text('已选 1 / 20 本'), findsOneWidget);
+            await tester.checkMangaTarget(mangaActionButton('复制文字'));
             final preview = mangaActionButton('预览');
             await tester.checkMangaTarget(preview);
             tester.checkMangaLayout('$reason 选书');

@@ -54,6 +54,13 @@ typedef MangaReaderLocation = ({
   String? firstPageName,
 });
 
+const _chapterFilterColumn = 'chapter_filter_override INTEGER';
+// 旧书与复位都是 NULL。仅显式复位的书需要在侧车同步清除意图，每书至多一条。
+const _chapterFilterSchema = [
+  'CREATE TABLE IF NOT EXISTS manga_chapter_filter_reset(manga_id INTEGER PRIMARY KEY)',
+  'CREATE INDEX IF NOT EXISTS manga_filtered_books ON manga(id) WHERE chapter_filter_override IS NOT NULL',
+];
+
 final _schema = [
   '''CREATE TABLE source (
     id TEXT PRIMARY KEY NOT NULL,
@@ -80,6 +87,7 @@ final _schema = [
     genre TEXT NOT NULL DEFAULT '[]', status INTEGER NOT NULL DEFAULT 0,
     thumbnail_url TEXT, favorite_at INTEGER, viewer INTEGER NOT NULL DEFAULT 0,
     favorite INTEGER NOT NULL DEFAULT 1, chapter_flags INTEGER NOT NULL DEFAULT 0,
+    $_chapterFilterColumn,
     viewer_flags INTEGER, update_strategy INTEGER NOT NULL DEFAULT 0,
     favorite_modified_at INTEGER, notes TEXT NOT NULL DEFAULT '',
     initialized INTEGER NOT NULL DEFAULT 0, memo BLOB, next_update INTEGER NOT NULL DEFAULT 0,
@@ -95,6 +103,7 @@ final _schema = [
     UNIQUE(source_id, remote_url)
   )''',
   'CREATE INDEX manga_shelf ON manga(favorite, title COLLATE NOCASE, id)',
+  ..._chapterFilterSchema,
   '''CREATE TABLE manga_category (
     manga_id INTEGER NOT NULL, category_id INTEGER NOT NULL CHECK(category_id > 0),
     PRIMARY KEY(manga_id,category_id)
@@ -238,7 +247,7 @@ final class MangaDatabase {
   MangaDatabase(this.dbPath, {String? baseDirectory})
     : baseDirectory = baseDirectory ?? p.dirname(dbPath);
 
-  static const schemaVersion = 14;
+  static const schemaVersion = 15;
   final String dbPath;
   final String baseDirectory;
   Database? _database;
@@ -305,6 +314,10 @@ final class MangaDatabase {
           if (from < 14) {
             await _addColumns(database, 'remote_binding', const [_bindingOwner]);
             await database.execute(_pendingLinkSchema);
+          }
+          if (from < 15) {
+            await _addColumns(database, 'manga', const [_chapterFilterColumn]);
+            await _install(database, _chapterFilterSchema);
           }
         },
       ),
@@ -531,6 +544,15 @@ final class MangaDatabase {
     return rows.single['id'] as int?;
   }
 
+  Future<int?> findExactFavoriteByTitle(String title, {required int excludeMangaId}) async {
+    // NOCASE 只缩小 manga_shelf 候选，原始书名按 BINARY 区分大小写和空格。
+    final rows = await raw.rawQuery('''
+      SELECT id FROM manga
+      WHERE favorite=1 AND title=? COLLATE NOCASE AND title=? COLLATE BINARY AND id<>?
+      ORDER BY id LIMIT 1''', [title, title, excludeMangaId]);
+    return rows.firstOrNull?['id'] as int?;
+  }
+
   Future<List<MangaLibraryEntry>> library({
     MangaLibraryPreferences preferences = const MangaLibraryPreferences(),
     MangaCatalogFilter catalog = const MangaCatalogFilter(),
@@ -644,6 +666,7 @@ final class MangaDatabase {
     );
     return MangaRecord(
       id: mangaId,
+      chapterFilterOverride: row['chapter_filter_override'] as int?,
       data: mangaFromRow(
         row,
         excludedScanlators: excluded.map((r) => r['scanlator'] as String),
@@ -983,27 +1006,34 @@ final class MangaDatabase {
     await tx.update('manga', update, where: 'id=?', whereArgs: [mangaId]);
   });
 
-  Future<void> setExcludedScanlators(int mangaId, Set<String> scanlators) =>
-      raw.transaction((tx) async {
-        await _requireIds(tx, 'manga', [mangaId]);
-        await tx.delete(
-          'excluded_scanlator',
-          where: 'manga_id=?',
-          whereArgs: [mangaId],
-        );
-        for (final names in mangaChunks(scanlators)) {
-          final batch = tx.batch();
-          for (final name in names) {
-            checkMangaRow({'scanlator': name});
-            batch.insert('excluded_scanlator', {
-              'manga_id': mangaId,
-              'scanlator': name,
-            });
-          }
-          await batch.commit(noResult: true);
-        }
-        await recompute(tx, mangaId);
-      });
+  Future<void> saveMangaChapterFilter(
+    int mangaId,
+    MangaChapterFilter? filter, {
+    Set<String>? excludedScanlators,
+  }) => raw.transaction((tx) async {
+    final batch = tx.batch();
+    _writeChapterFilter(batch, filter == null ? null : MangaChapterFilterCodec.encode(filter), mangaId: mangaId);
+    if ((await batch.commit()).first != 1) throw StateError('漫画不存在');
+    if (excludedScanlators != null) await _replaceExcluded(tx, mangaId, excludedScanlators);
+  });
+
+  Future<void> setExcludedScanlators(int mangaId, Set<String> scanlators) => raw.transaction((tx) async {
+    await _requireIds(tx, 'manga', [mangaId]);
+    await _replaceExcluded(tx, mangaId, scanlators);
+  });
+
+  Future<void> _replaceExcluded(Transaction tx, int mangaId, Set<String> scanlators) async {
+    await tx.delete('excluded_scanlator', where: 'manga_id=?', whereArgs: [mangaId]);
+    for (final names in mangaChunks(scanlators)) {
+      final batch = tx.batch();
+      for (final name in names) {
+        checkMangaRow({'scanlator': name});
+        batch.insert('excluded_scanlator', {'manga_id': mangaId, 'scanlator': name});
+      }
+      await batch.commit(noResult: true);
+    }
+    await recompute(tx, mangaId);
+  }
 
   Future<Map<String, Object?>> _chapter(
     DatabaseExecutor tx,
@@ -1150,6 +1180,32 @@ final class MangaDatabase {
         WHERE id IN (?,?)''',
         [id, target['sort_order'], target['old_order'], id, target['id']],
       );
+    });
+  }
+
+  Future<void> reorderCategories(List<({int id, String name})> expectedOrder, List<int> orderedIds) {
+    final expected = List.of(expectedOrder);
+    final target = List.of(orderedIds);
+    return raw.transaction((tx) async {
+      final current = await tx.query('category', columns: ['id', 'name'], where: 'id>0', orderBy: 'sort_order, id');
+      final remaining = target.toSet();
+      if (expected.length != current.length || target.length != current.length ||
+          remaining.length != target.length || remaining.any((id) => id <= 0)) {
+        throw StateError('分类顺序无效');
+      }
+      for (final (index, row) in current.indexed) {
+        final category = expected[index];
+        if (category.id != row['id'] || category.name != row['name'] || !remaining.remove(category.id)) {
+          throw StateError('分类已变化，请重新排序');
+        }
+      }
+      for (final group in mangaChunks(target.indexed)) {
+        final batch = tx.batch();
+        for (final (index, id) in group) {
+          batch.update('category', {'sort_order': index + 1}, where: 'id=? AND id>0', whereArgs: [id]);
+        }
+        if ((await batch.commit()).any((count) => count != 1)) throw StateError('分类更新失败');
+      }
     });
   }
 
@@ -1363,6 +1419,28 @@ final class MangaDatabase {
       where: id == null ? null : 'id=?',
       whereArgs: id == null ? null : [id],
     );
+  }
+}
+
+// 本机按主键写，侧车只匹配已有的稳定书键。首条更新的影响行数用于核实本机写入。
+void _writeChapterFilter(Batch batch, int? value, {int? mangaId, List<String>? bookKey}) {
+  assert((mangaId == null) != (bookKey == null));
+  final filter = value == null ? null : MangaChapterFilterCodec.decode(value);
+  final where = mangaId == null ? 'source_id=? AND remote_url=?' : 'id=?';
+  final args = bookKey ?? <Object>[mangaId!];
+  // 新书从标准包降级的字母排序等可能无法反向还原。回放相同偏好时保留原始交换位。
+  final skipIfUnchanged = bookKey != null && value != null;
+  batch.rawUpdate('''
+    UPDATE manga SET chapter_filter_override=?, chapter_flags=(chapter_flags & ~?) | ?
+    WHERE $where ${skipIfUnchanged ? 'AND chapter_filter_override IS NOT ?' : ''}''', [
+    value, MangaChapterFilterCodec.mihonMask(filter), MangaChapterFilterCodec.mihonBits(filter),
+    ...args, if (skipIfUnchanged) value,
+  ]);
+  final select = 'SELECT id FROM manga WHERE $where';
+  if (value == null) {
+    batch.execute('INSERT OR IGNORE INTO manga_chapter_filter_reset(manga_id) $select', args);
+  } else {
+    batch.delete('manga_chapter_filter_reset', where: 'manga_id=($select)', whereArgs: args);
   }
 }
 

@@ -2,6 +2,11 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:superxd/device/manga_external_storage.dart';
+import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/manga_chapter_recognition.dart';
+import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/local/manga_workspace.dart';
 import 'package:superxd_manga_native/superxd_manga_native.dart';
@@ -35,6 +40,70 @@ void main() {
       await copy.delete();
     }
   }
+
+  test('续导预检分批按本地目录键找书，含未收藏和选择器首 500 本之外的书目', () async {
+    final keys = List.generate(501, (index) => '书${index.toString().padLeft(3, '0')}');
+    final writer = await openDatabase('${base.path}/manga.db', singleInstance: false);
+    try {
+      final batch = writer.batch();
+      for (final key in keys) {
+        batch.insert('manga', {'source_id': '0', 'remote_url': key, 'title': '书名$key'});
+      }
+      batch.insert('manga', {'source_id': '0', 'remote_url': 'Light Ａ', 'title': '显示名', 'favorite': 0});
+      batch.insert('manga', {'source_id': '1', 'remote_url': '远端', 'title': 'Light'});
+      await batch.commit(noResult: true);
+    } finally {
+      await writer.close();
+    }
+    final choices = await workspace.localMangaTitles();
+    expect(choices, keys.take(500));
+    expect(await workspace.existingLocalBookKeys(keys), keys.toSet());
+    final titles = [choices.first, 'Light Ａ', 'light Ａ', 'Light A', 'Light Ａ ', '显示名', '远端', 'Light'];
+    final pending = workspace.existingLocalBookKeys(titles);
+    titles.clear();
+    expect(await pending, {keys.first, 'Light Ａ'});
+    expect(Directory('${base.path}/local').listSync(), isEmpty);
+  });
+
+  test('续导预检识别手输和推断出的未扫描目录，不跟随链接或把文件当书', () async {
+    final local = Directory('${base.path}/local');
+    await Directory('${local.path}/星河').create();
+    await Directory('${local.path}/星图').create();
+    await Link('${local.path}/链接').create(temp.path);
+    await File('${local.path}/文件').create();
+    final inferred = inferCommonMangaTitle(['[甲] 《星河》第1话.zip', '星河_002.cbz']);
+    final single = splitMangaFileName('《星图》第1话.zip').title;
+    expect(await workspace.existingLocalBookKeys(['星河', inferred, single, '链接', '文件', '空']), {'星河', '星图'});
+    for (final name in ['', '../星河', '星河/卷一', '.隐藏']) {
+      await expectLater(workspace.existingLocalBookKeys([name]), throwsFormatException);
+    }
+    await expectLater(
+      workspace.existingLocalBookKeys(List.generate(mangaPickFileLimit + 1, (index) => '书$index')),
+      throwsFormatException,
+    );
+    expect(await workspace.library(), isEmpty);
+  });
+
+  test('绑定外部目录时单本与多本预检都查外部和私有目录，授权失效时拒绝预检', () async {
+    final root = await Directory('${temp.path}/外部').create();
+    final private = Directory('${temp.path}/本机');
+    final storage = DeviceMangaExternalStorage(
+      baseDirectory: private,
+      os: CampusOs.other,
+      directoryPicker: () async => root.path,
+    );
+    final bound = await openLocalMangaWorkspace(private, externalStorage: storage);
+    addTearDown(bound.close);
+    await bound.pickExternalStorage();
+    await Directory('${private.path}/local/书甲').create();
+    await Directory('${root.path}/local/书乙').create();
+    await File('${root.path}/local/文件').create();
+    expect(await bound.existingLocalBookKeys(['书乙']), {'书乙'});
+    expect(await bound.existingLocalBookKeys(['书甲', '书乙', '书丙', '文件']), {'书甲', '书乙'});
+    expect(await bound.library(), isEmpty);
+    await root.rename('${temp.path}/已移走');
+    await expectLater(bound.existingLocalBookKeys(['书甲']), throwsA(isA<MangaException>()));
+  });
 
   test('乱序归档合为一本，跳过重名和坏包后继续导入，不覆盖原章或书签', () async {
     final first = await workspace.importArchives([
@@ -146,6 +215,10 @@ void main() {
     final archive = await _fixture('page.zip').copy('${source.path}/第1话.zip');
     final link = await Link('${temp.path}/入口').create(source.parent.path);
     await expectLater(
+      workspace.existingLocalBookKeys(const [], autoDirectory: Directory('${link.path}/星海')),
+      throwsA(isA<FileSystemException>()),
+    );
+    await expectLater(
       workspace.importDirectory(Directory('${link.path}/星海')),
       throwsA(isA<FileSystemException>()),
     );
@@ -191,6 +264,7 @@ void main() {
     final entry = (await workspace.library()).single;
     expect(entry.title, '星海');
     expect((await workspace.chapters(entry.id)).map((c) => c.chapterNumber), [66, 65]);
+    expect(await workspace.existingLocalBookKeys(const [], autoDirectory: book), {'星海'});
   });
 
   test('多书父目录按子目录分书，元数据改显示名后仍按原目录续导', () async {
@@ -201,11 +275,16 @@ void main() {
     final b = await Directory('${root.path}/书乙/第1话').create(recursive: true);
     await _fixture('page.jpg').copy('${b.path}/1.jpg');
 
+    await Directory('${base.path}/local/书甲').create();
+    await Directory('${base.path}/local/本地漫画').create();
+    expect(await workspace.existingLocalBookKeys(const [], autoDirectory: root), {'书甲'});
+    expect(await workspace.existingLocalBookKeys(['本地漫画']), {'本地漫画'});
     final result = await workspace.importDirectory(root);
     expect((result.mangaCount, result.chapterCount, result.skipped), (2, 2, 0));
     expect(await workspace.localMangaTitles(), unorderedEquals(['书甲', '书乙']));
     final books = await workspace.library();
     expect(books.map((book) => book.title), unorderedEquals(['星海', '书乙']));
+    expect(await workspace.existingLocalBookKeys(['星海', '书甲'], autoDirectory: root), {'书甲', '书乙'});
     for (final book in books) {
       final chapter = (await workspace.chapters(book.id)).single;
       expect(chapter.chapterNumber, 1);

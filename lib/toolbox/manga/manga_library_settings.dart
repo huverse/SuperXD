@@ -17,6 +17,14 @@ import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 
+// 仅限已下载由设备模式控制，覆盖期间不把「已离线」算作生效的书架筛选。
+bool hasMangaFilters(MangaLibraryPreferences value) =>
+    value.unread != MangaFilter.any ||
+    value.started != MangaFilter.any ||
+    (!value.downloadedOnly && value.downloaded != MangaFilter.any) ||
+    value.bookmarked != MangaFilter.any ||
+    value.completed != MangaFilter.any;
+
 MangaLibraryPreferences clearMangaFilters(MangaLibraryPreferences current, {bool resetSorting = false}) =>
     MangaLibraryPreferences(
       view: current.view,
@@ -42,6 +50,8 @@ class MangaFilterPanel extends StatelessWidget {
     required this.onSelected,
     required this.onReset,
     required this.child,
+    this.resetLabel = '重置',
+    this.showReset = true,
     this.saving = false,
     this.fixedHeight = false,
     this.footer,
@@ -52,6 +62,8 @@ class MangaFilterPanel extends StatelessWidget {
   final ValueChanged<int> onSelected;
   final VoidCallback? onReset;
   final Widget child;
+  final String resetLabel;
+  final bool showReset;
   final bool saving;
   final bool fixedHeight;
   final Widget? footer;
@@ -68,10 +80,20 @@ class MangaFilterPanel extends StatelessWidget {
           Row(
             children: [
               Expanded(child: BalancedText('筛选与排序', style: Theme.of(context).textTheme.titleLarge)),
-              TextButton.icon(
-                onPressed: onReset,
-                icon: saving ? const CampusLoader(size: 18) : const CampusIcon(CampusIcons.restore, size: 18),
-                label: const Text('重置'),
+              Visibility(
+                visible: showReset,
+                maintainSize: true,
+                maintainAnimation: true,
+                maintainState: true,
+                child: TextButton.icon(
+                  style: fixedHeight ? TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: CampusGap.small, vertical: CampusGap.tight),
+                    textStyle: Theme.of(context).textTheme.bodyMedium,
+                  ) : null,
+                  onPressed: onReset,
+                  icon: showReset && saving ? const CampusLoader(size: 18) : const CampusIcon(CampusIcons.restore, size: 18),
+                  label: Text(resetLabel),
+                ),
               ),
             ],
           ),
@@ -365,50 +387,64 @@ class _MangaLibrarySettingsState extends State<MangaLibrarySettings> {
       children: [
         const MangaDateHeader('布局模式'),
         for (var i = 0; i < mangaLibraryLayouts.length; i += 2) ...[
-          Row(
-            spacing: CampusGap.small,
-            children: [
-              for (final item in mangaLibraryLayouts.skip(i).take(2))
-                Expanded(
-                  child: CampusGlassChip(
-                    label: item.label,
-                    leading: CampusIcon(item.icon!, size: 16),
-                    selected: item.value == _value.view,
-                    onSelected: (_) {
-                      if (item.value != _value.view) _update(_value.copyWith(view: item.value));
-                    },
+          FilledButtonTheme(
+            // 窄屏两列给四字布局名留整行，触区沿用主题的 padded。
+            data: FilledButtonThemeData(
+              style: FilledButtonTheme.of(context).style?.copyWith(
+                padding: const WidgetStatePropertyAll(EdgeInsets.symmetric(
+                  horizontal: CampusGap.small, vertical: CampusGap.tight,
+                )),
+              ),
+            ),
+            child: Row(
+              spacing: CampusGap.small,
+              children: [
+                for (final item in mangaLibraryLayouts.skip(i).take(2))
+                  Expanded(
+                    child: CampusGlassChip(
+                      label: item.label,
+                      leading: CampusIcon(item.icon!, size: 16),
+                      selected: item.value == _value.view,
+                      onSelected: (_) {
+                        if (item.value != _value.view) _update(_value.copyWith(view: item.value));
+                      },
+                    ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
           const SizedBox(height: CampusGap.small),
         ],
-        Row(
-          children: [
-            const SizedBox(width: CampusGap.small),
-            Expanded(child: Text(landscape ? '横屏列数' : '竖屏列数', style: Theme.of(context).textTheme.bodyLarge)),
-            IconButton(
-              tooltip: '减少列数',
-              icon: const CampusIcon(CampusIcons.operatorSubtract),
-              onPressed: index > 0 ? () => step(-1) : null,
-            ),
-            SizedBox(
-              width: max(kMinInteractiveDimension, campusTextWidth(context, '自动', style: Theme.of(context).textTheme.bodyLarge)),
-              child: Text(count == 0 ? '自动' : '$count', textAlign: TextAlign.center),
-            ),
-            IconButton(
-              tooltip: '增加列数',
-              icon: const CampusIcon(CampusIcons.add),
-              onPressed: index < choices.length - 1 ? () => step(1) : null,
-            ),
-          ],
-        ),
+        if (_value.view != MangaViewMode.list)
+          Row(
+            children: [
+              const SizedBox(width: CampusGap.small),
+              Expanded(child: Text(landscape ? '横屏列数' : '竖屏列数', style: Theme.of(context).textTheme.bodyLarge)),
+              IconButton(
+                tooltip: '减少列数',
+                icon: const CampusIcon(CampusIcons.operatorSubtract),
+                onPressed: index > 0 ? () => step(-1) : null,
+              ),
+              SizedBox(
+                width: max(kMinInteractiveDimension, campusTextWidth(context, '自动', style: Theme.of(context).textTheme.bodyLarge)),
+                child: Text(count == 0 ? '自动' : '$count', textAlign: TextAlign.center),
+              ),
+              IconButton(
+                tooltip: '增加列数',
+                icon: const CampusIcon(CampusIcons.add),
+                onPressed: index < choices.length - 1 ? () => step(1) : null,
+              ),
+            ],
+          ),
         const MangaDateHeader('角标与快捷操作'),
         toggle('未读角标', s.showUnreadBadge, (v) => change(s.copyWith(showUnreadBadge: v))),
         toggle('已离线角标', s.showDownloadedBadge, (v) => change(s.copyWith(showDownloadedBadge: v))),
         toggle('本地角标', s.showLocalBadge, (v) => change(s.copyWith(showLocalBadge: v))),
         toggle('语言角标', s.showLanguageBadge, (v) => change(s.copyWith(showLanguageBadge: v))),
         toggle('快捷续读按钮', s.showContinueButton, (v) => change(s.copyWith(showContinueButton: v))),
+        const MangaDateHeader('分类栏'),
+        toggle('分类标签栏', s.showCategoryTabs, (v) => change(s.copyWith(showCategoryTabs: v))),
+        toggle('数量', s.showLibraryCount, (v) => change(s.copyWith(showLibraryCount: v))),
       ],
     );
   }
@@ -420,7 +456,11 @@ class _MangaLibrarySettingsState extends State<MangaLibrarySettings> {
     selected: _tab,
     onSelected: (tab) => setState(() => _tab = tab),
     saving: _saving,
-    onReset: _saving ? null : () => _update(clearMangaFilters(_value), favorite: true),
+    resetLabel: '清除筛选',
+    showReset: _tab == 0,
+    onReset: _tab == 0 && !_saving && (!_favorite || hasMangaFilters(_value))
+        ? () => _update(clearMangaFilters(_value), favorite: true)
+        : null,
     child: SingleChildScrollView(
       key: ValueKey(_tab),
       child: switch (_tab) { 0 => _filters(), 1 => _sorting(), _ => _display() },

@@ -23,6 +23,7 @@ import 'package:superxd/local/manga_local_files.dart';
 import 'package:superxd/local/manga_local_metadata.dart';
 import 'package:superxd/local/manga_local_store.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
+import 'package:superxd/local/manga_rows.dart';
 import 'package:superxd_manga_native/superxd_manga_native.dart';
 
 part 'package:superxd/local/manga_external_local.dart';
@@ -234,6 +235,56 @@ final class MangaLocalSource {
     return titles;
   }
 
+  /// 续导按目录原名合并，元数据里的显示名、收藏状态和选择器页数均不参与判断。
+  Future<Set<String>> existingLocalBookKeys(Iterable<String> titles, {Directory? autoDirectory}) async {
+    final keys = <String>{};
+    void add(String name) {
+      checkLocalName(name);
+      keys.add(name);
+      if (keys.length > mangaPickFileLimit) throw const FormatException('漫画书目过多');
+    }
+
+    for (final title in titles) {
+      add(title);
+    }
+    if (autoDirectory != null) {
+      for (final folder in await _Scan(_cache).importFolders(autoDirectory, auto: true)) {
+        add(folder.name);
+      }
+    }
+    if (keys.isEmpty) return const <String>{};
+    await _checkRoot();
+    final existing = <String>{};
+    Future<void> checkPrivate(String key) async {
+      if (await localType(p.join(_local.path, key)) == FileSystemEntityType.directory) existing.add(key);
+    }
+
+    // 备份可能只有书目，用户也可能只放入了目录，还没有重扫。两边有一处就会续导。
+    for (final page in mangaChunks(keys)) {
+      final rows = await _database.raw.query(
+        'manga',
+        columns: ['remote_url'],
+        where: 'source_id=? AND remote_url IN (${mangaSlots(page.length)})',
+        whereArgs: [MihonSourceId.local.decimal, ...page],
+      );
+      existing.addAll(rows.map((row) => row['remote_url'] as String));
+      await Future.wait([for (final key in page) if (!existing.contains(key)) checkPrivate(key)]);
+    }
+    final external = _external;
+    if (external != null && await external.available(importing: true)) {
+      final missing = keys.difference(existing);
+      if (missing.length == 1) {
+        final entry = await external.storage.lookupEntry(['local', missing.single]);
+        if (entry?.isDirectory == true) existing.add(missing.single);
+      } else if (missing.isNotEmpty) {
+        for (final entry in await external.entries(const ['local'])) {
+          if (entry.isDirectory && missing.contains(entry.name)) existing.add(entry.name);
+        }
+      }
+    }
+    return existing;
+  }
+
   Future<MangaImportResult> importArchive(File file, {required String title, required String fileName}) =>
       _import(title, [_ImportChapter.archive(fileName, file)], MangaImportBudget());
 
@@ -257,15 +308,11 @@ final class MangaLocalSource {
 
   Future<MangaImportResult> importDirectory(Directory directory, {String? title}) async {
     if (title != null) checkLocalName(title);
-    await checkMangaSelection(directory);
     final scan = _Scan(_cache);
-    final root = await scan.folder(directory);
+    final folders = await scan.importFolders(directory, auto: title == null);
     final budget = MangaImportBudget();
-    // 直接放图片的子目录是章节。若子目录内还有归档或下一级图册，则按书划分。
-    final multiple = title == null && root.archives.isEmpty && root.images.isEmpty &&
-        root.children.any((child) => child.archives.isNotEmpty || child.children.isNotEmpty);
     var books = 0, chapters = 0, skipped = scan.skipped;
-    for (final folder in multiple ? root.children : [root]) {
+    for (final folder in folders) {
       final result = await _import(
         title ?? folder.name,
         folder.chapters(),
@@ -602,6 +649,15 @@ final class _Scan {
 
   int _fileCount = 0;
   int _directoryCount = 0;
+
+  Future<List<_ImportFolder>> importFolders(Directory directory, {required bool auto}) async {
+    await checkMangaSelection(directory);
+    final root = await folder(directory);
+    // 直接放图片的子目录是章节。若子目录内还有归档或下一级图册，则按书划分。
+    final multiple = auto && root.archives.isEmpty && root.images.isEmpty &&
+        root.children.any((child) => child.archives.isNotEmpty || child.children.isNotEmpty);
+    return multiple ? root.children : [root];
+  }
 
   Future<_ImportFolder> folder(Directory directory, {int depth = 0}) async {
     final result = _ImportFolder(_name(directory));

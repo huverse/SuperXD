@@ -43,6 +43,7 @@ import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_backup_page.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
 import 'package:superxd/toolbox/manga/manga_categories_page.dart';
+import 'package:superxd/toolbox/manga/manga_category_picker.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
@@ -931,6 +932,47 @@ class _BatchExtensions extends _Extensions {
   }
 }
 
+class _CategoryWorkspace extends _Workspace {
+  static const names = {0: '默认', 8: '星图', 3: '林海', 9: '云端'};
+  var order = [8, 3, 9];
+  final saving = Completer<void>();
+  final reorders = <({List<({int id, String name})> before, List<int> after})>[];
+  int reads = 0;
+  int summaries = 0;
+  Completer<void>? pendingRead;
+  _RetryRead? pickerRead;
+  final assignments = <({Set<int> ids, Set<int> add, Set<int> remove})>[];
+
+  @override
+  Future<List<MangaCategory>> categories() async {
+    reads++;
+    await pendingRead?.future;
+    await pickerRead?.read();
+    return [
+      for (final (index, id) in [0, ...order].indexed)
+        MangaCategory(id: id, name: names[id]!, order: index),
+    ];
+  }
+
+  @override
+  Future<MangaModuleOverview> overview() async {
+    summaries++;
+    return const MangaModuleOverview(totalCount: 14, categoryCounts: {0: 2, 8: 12});
+  }
+
+  @override
+  Future<void> reorderCategories(List<({int id, String name})> expectedOrder, List<int> orderedIds) async {
+    reorders.add((before: List.of(expectedOrder), after: List.of(orderedIds)));
+    await saving.future;
+    order = List.of(orderedIds);
+  }
+
+  @override
+  Future<void> assignCategories(Set<int> mangaIds, {Set<int> add = const {}, Set<int> remove = const {}}) async {
+    assignments.add((ids: mangaIds, add: add, remove: remove));
+  }
+}
+
 class _QueueWorkspace extends Fake implements MangaWorkspacePort {
   final events = StreamController<List<MangaDownloadTask>>();
   final tasks = [
@@ -1285,6 +1327,152 @@ void main() {
       expect(find.text('无法读取更新设置'), findsOneWidget);
       await retry(tester, categories, '智能更新');
     });
+  });
+
+  Future<TestGesture> dragCategory(WidgetTester tester) async {
+    final handles = find.byType(ReorderableDragStartListener);
+    final first = tester.getCenter(handles.first);
+    final step = (tester.getCenter(handles.last) - first) / 2;
+    expect(step.dy, closeTo(56 + 8, .1));
+    final gesture = await tester.startGesture(first);
+    await tester.pump(const Duration(milliseconds: 100));
+    // 连续跨过每行中点，让拖动代理和插入空位逐帧更新。直接跳到下一行正中会命中它前面的插槽。
+    for (var i = 0; i < 16; i++) {
+      await gesture.moveBy(step / 8);
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    return gesture;
+  }
+
+  for (final conflict in [false, true]) {
+    testWidgets('分类仅把手可拖，松手只提交一次，${conflict ? "冲突后按最新顺序恢复" : "可跨两行移动"}', (tester) async {
+      final categories = _CategoryWorkspace();
+      final service = MangaService(workspace: categories, publisher: _Publisher());
+      addTearDown(service.dispose);
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaCategoriesPage(service: service)));
+      await tester.pumpAndSettle();
+      final handles = find.byType(ReorderableDragStartListener);
+      void checkOrder(List<int> ids) {
+        expect(handles, findsNWidgets(ids.length));
+        for (final (index, id) in ids.indexed) {
+          expect(tester.getCenter(find.text(_CategoryWorkspace.names[id]!)).dy,
+              closeTo(tester.getCenter(handles.at(index)).dy, 1));
+        }
+      }
+      checkOrder([8, 3, 9]);
+      expect(find.text('12本'), findsOneWidget);
+      expect(categories.summaries, 1);
+      final first = tester.getCenter(handles.first);
+      expect(tester.getSize(handles.first).shortestSide, greaterThanOrEqualTo(48));
+      expect(tester.getCenter(find.text('默认')).dy, lessThan(first.dy));
+      await tester.drag(find.text('星图'), tester.getCenter(handles.last) - first);
+      await tester.pumpAndSettle();
+      expect(categories.reorders, isEmpty);
+      final gesture = await dragCategory(tester);
+      expect(categories.reorders, isEmpty);
+      await gesture.up();
+      await tester.until(() => categories.reorders.isNotEmpty, '等待分类拖动回落');
+      await tester.pump();
+      expect(categories.reorders.single.before, [
+        (id: 8, name: '星图'), (id: 3, name: '林海'), (id: 9, name: '云端'),
+      ]);
+      expect(categories.reorders.single.after, [3, 9, 8]);
+      checkOrder([3, 9, 8]);
+      expect(tester.widgetList<ReorderableDragStartListener>(handles).any((handle) => handle.enabled), isFalse);
+      final actions = find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '分类操作');
+      expect(actions, findsNWidgets(3));
+      expect(tester.widgetList<IconButton>(actions).any((button) => button.onPressed != null), isFalse);
+      if (conflict) {
+        // 另一入口已经提交了不同顺序，既不能沿用拖动前快照，也不能覆盖它。
+        categories.order = [9, 8, 3];
+        final pendingRead = categories.pendingRead = Completer<void>();
+        categories.saving.completeError(StateError('顺序已变化'));
+        await tester.pump();
+        await tester.pump();
+        checkOrder([8, 3, 9]);
+        expect(handles.hitTestable(), findsNothing);
+        expect(find.byTooltip('分类操作').hitTestable(), findsNothing);
+        expect(find.text('分类未保存，请重试'), findsOneWidget);
+        pendingRead.complete();
+      } else {
+        categories.saving.complete();
+      }
+      await tester.pumpAndSettle();
+      expect(categories.reads, 2);
+      expect(categories.summaries, 2);
+      expect(categories.reorders, hasLength(1));
+      final expected = conflict ? [9, 8, 3] : [3, 9, 8];
+      expect(categories.order, expected);
+      checkOrder(expected);
+      expect(tester.widgetList<ReorderableDragStartListener>(handles).every((handle) => handle.enabled), isTrue);
+      await tester.tap(find.byTooltip('分类操作').at(1));
+      await tester.pumpAndSettle();
+      expect(find.text('上移').hitTestable(), findsOneWidget);
+      expect(find.text('下移').hitTestable(), findsOneWidget);
+    });
+  }
+
+  testWidgets('分类拖动跨锁屏后立即解锁，旧指针松手不能提交', (tester) async {
+    final categories = _CategoryWorkspace();
+    categories.saving.complete();
+    final service = MangaService(workspace: categories, publisher: _Publisher())..mangaPinEnabled = true;
+    addTearDown(service.dispose);
+    final owner = Object();
+    service.reportAccess(owner, unlocked: true);
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaCategoriesPage(service: service)));
+    await tester.pumpAndSettle();
+    final handles = find.byType(ReorderableDragStartListener);
+    final gesture = await dragCategory(tester);
+    service.reportAccess(owner, unlocked: false);
+    service.reportAccess(owner, unlocked: true);
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(categories.reorders, isEmpty);
+    expect(categories.order, [8, 3, 9]);
+    expect(tester.widgetList<ReorderableDragStartListener>(handles).every((handle) => handle.enabled), isTrue);
+  });
+
+  testWidgets('管理返回回读分类失败禁用旧草稿，重试成功保留三态且只提交主动变更', (tester) async {
+    final categories = _CategoryWorkspace();
+    final service = MangaService(workspace: categories, publisher: _Publisher());
+    addTearDown(service.dispose);
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(body: Builder(
+        builder: (context) => TextButton(
+          onPressed: () => pickMangaCategories(context, service, {
+            11: {8, 3}, 12: {3},
+          }),
+          child: const Text('选择分类'),
+        ),
+      )),
+    ));
+    await tap(tester, '选择分类');
+    await tap(tester, '林海');
+    await tap(tester, '云端');
+    await tap(tester, '管理');
+    expect(find.byType(MangaCategoriesPage), findsOneWidget);
+    final retry = categories.pickerRead = _RetryRead();
+    await tap(tester, '返回', tooltip: true);
+    expect(find.text('无法读取分类'), findsOneWidget);
+    final save = mangaActionButton('保存');
+    expect(tester.widget<ButtonStyleButton>(save).enabled, isFalse);
+    await tester.tap(find.text('重试'));
+    await tester.pump();
+    expect(retry.attempts, 2);
+    expect(tester.widget<ButtonStyleButton>(save).enabled, isFalse);
+    expect(tester.widgetList<CheckboxListTile>(find.byType(CheckboxListTile)).every((tile) => tile.onChanged == null), isTrue);
+    expect(categories.assignments, isEmpty);
+    retry.pending.complete();
+    await tester.pumpAndSettle();
+    bool? checked(String name) => tester.widget<CheckboxListTile>(find.widgetWithText(CheckboxListTile, name)).value;
+    expect(checked('星图'), isNull);
+    expect(checked('林海'), isFalse);
+    expect(checked('云端'), isTrue);
+    await tap(tester, '保存');
+    expect(categories.assignments.single.ids, {11, 12});
+    expect(categories.assignments.single.add, {9});
+    expect(categories.assignments.single.remove, {3});
   });
 
   const address = 'https://repo.example.com/catalog.json';
@@ -3435,6 +3623,63 @@ void main() {
     await tap(tester, '浏览');
     expect(workspace.updateCancelled, isTrue);
   });
+
+  testWidgets('书架菜单发起的检查也响应撤权，撤权后只保留本地重扫', (tester) async {
+    final network = _ShelfPolicy();
+    addTearDown(network.dispose);
+    runtime = MangaTestRuntime(runtime.manga, network: network);
+    await open(tester);
+    await tap(tester, '书架操作', tooltip: true);
+    await tester.tap(find.text('检查更新'));
+    await tester.see(find.byTooltip('停止'));
+    expect(workspace.checks, 1);
+    expect(workspace.updateCancelled, isFalse);
+    network.revokeAuto();
+    await tester.pumpAndSettle();
+    expect(workspace.updateCancelled, isTrue);
+    await tap(tester, '书架操作', tooltip: true);
+    expect(find.text('检查更新'), findsNothing);
+    await tap(tester, '重扫本地漫画');
+    expect(workspace.scans, 1);
+    expect(workspace.checks, 1);
+  });
+
+  for (final menu in [true, false]) {
+    testWidgets('书架${menu ? "操作菜单" : "读取收藏来源"}跨锁屏解锁后，只有重新发起的检查可以联网', (tester) async {
+      workspace.completeUpdate = true;
+      await open(tester);
+      final service = runtime.manga..mangaPinEnabled = true;
+      final lock = service.lockRevision;
+      final pending = menu ? null : (workspace.pendingSources = Completer<List<MangaSourceGroup>>());
+      if (menu) {
+        await tap(tester, '书架操作', tooltip: true);
+        expect(find.text('检查更新').hitTestable(), findsOneWidget);
+      } else {
+        await pullLibrary(tester);
+        await tester.until(() => workspace.pendingSources == null, '等待读取收藏来源');
+      }
+
+      // 全程保留前台路由，单独验证锁定代次，防止后台取消掩盖迟到的操作。
+      service.reportAccess(workspace, unlocked: false);
+      expect(service.mangaUnlocked, isFalse);
+      service.reportAccess(workspace, unlocked: true);
+      expect(service.mangaUnlocked, isTrue);
+      expect(service.lockRevision, lock + 1);
+      if (pending == null) {
+        await tester.tap(find.text('检查更新'));
+      } else {
+        pending.complete(await workspace.librarySources());
+      }
+      await tester.pumpAndSettle();
+      expect(workspace.checks, 0);
+      expect(workspace.scans, 0);
+      expect(find.byTooltip('停止'), findsNothing);
+      await tap(tester, '书架操作', tooltip: true);
+      await tap(tester, '检查更新');
+      expect(workspace.checks, 1);
+      expect(workspace.scans, 0);
+    });
+  }
 
   testWidgets('书架下拉等待读取收藏来源时退到后台，回到前台后也不发起远端检查', (tester) async {
     await open(tester);

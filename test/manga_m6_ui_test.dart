@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -6,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/device/manga_file_picker.dart';
+import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
@@ -19,9 +21,12 @@ import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/share_card.dart';
+import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/manga/manga_backup_page.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_pin_lock.dart';
@@ -35,6 +40,8 @@ import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_layout.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
+
+import 'manga_ui_support.dart';
 
 class _Display extends Fake implements DisplayOrientationPort {
   final guards = <bool>[];
@@ -55,6 +62,17 @@ class _Network extends ChangeNotifier implements NetworkPolicy {
 }
 
 class _Publisher extends Fake implements ToolboxFilePublisher {}
+
+class _Receiver extends MangaTestRuntime {
+  _Receiver(super.manga, {super.displayOrientation});
+
+  int opens = 0;
+
+  @override
+  Future<void> initialize() async {
+    opens++;
+  }
+}
 
 class _Library extends Fake implements MangaWorkspacePort {
   final resolutions = <MangaSyncResolution?>[];
@@ -136,6 +154,11 @@ class _Library extends Fake implements MangaWorkspacePort {
     );
   }
 
+  final queries = <String>[];
+  Future<void> Function(List<int>)? validate;
+  String titlePrefix = '合成书';
+  String author = '';
+
   @override
   Future<List<MangaLibraryEntry>> library({
     MangaLibraryPreferences preferences = const MangaLibraryPreferences(),
@@ -146,17 +169,25 @@ class _Library extends Fake implements MangaWorkspacePort {
     int? categoryId,
     int offset = 0,
     int limit = 100,
-  }) async => [
-    for (var i = 1; i <= 21; i++) MangaLibraryEntry(id: i, title: '合成书 $i', notes: '本地私密笔记', url: 'http://localhost/$i'),
-  ];
+  }) async {
+    queries.add(query);
+    return [
+      for (var i = 1; i <= 21; i++)
+        if ('合成书 $i'.contains(query))
+          MangaLibraryEntry(id: i, title: '合成书 $i', notes: '本地私密笔记', url: 'http://localhost/$i'),
+    ].skip(offset).take(limit).toList();
+  }
 
   @override
-  Future<MangaReadingListShare> buildPublicReadingList(Iterable<int> mangaIds, {String listTitle = '我的漫画书单'}) async =>
-      MangaReadingListShare(
-        listTitle: listTitle,
-        createdAt: DateTime.utc(2026),
-        items: [for (final id in mangaIds) MangaReadingListItem(title: '合成书 $id', chapterCount: 1)],
-      );
+  Future<MangaReadingListShare> buildPublicReadingList(Iterable<int> mangaIds, {String listTitle = '我的漫画书单'}) async {
+    final ids = mangaIds.toList();
+    await validate?.call(ids);
+    return MangaReadingListShare(
+      listTitle: listTitle,
+      createdAt: DateTime.utc(2026),
+      items: [for (final id in ids) MangaReadingListItem(title: '$titlePrefix $id', author: author, chapterCount: 1)],
+    );
+  }
 
   @override
   Future<List<MangaTrackerAccountSummary>> trackerAccounts() async => [];
@@ -651,7 +682,7 @@ void main() {
     expect(library.saved, isNull);
   });
 
-  testWidgets('公开分享选区不超过 20 本，预览与实际发送都只用脱敏卡片', (tester) async {
+  Future<void> openShare(WidgetTester tester, {int? mangaId}) async {
     await open(
       tester,
       Scaffold(
@@ -659,7 +690,7 @@ void main() {
           builder: (context) => TextButton(
             onPressed: () => showCampusSheet<void>(
               context: context,
-              builder: (_) => MangaShareListSheet(runtime: runtime, service: service),
+              builder: (_) => MangaShareListSheet(runtime: runtime, service: service, mangaId: mangaId),
             ),
             child: const Text('打开'),
           ),
@@ -667,10 +698,16 @@ void main() {
       ),
     );
     await tap(tester, '打开');
+  }
+
+  testWidgets('公开分享选区不超过 20 本，预览与实际发送都只用脱敏卡片', (tester) async {
+    await openShare(tester);
     for (var i = 1; i <= 21; i++) {
       await tap(tester, '合成书 $i');
     }
-    expect(find.textContaining('已选 20 / 20'), findsOneWidget);
+    expect(find.text('已选 20 / 20 本'), findsOneWidget);
+    expect(find.textContaining('KiB'), findsNothing);
+    expect(find.text('内容接近上限'), findsNothing);
     expect(find.textContaining('最多选择 20 本'), findsOneWidget);
     await tester.pump(const Duration(seconds: 5));
     await tester.pumpAndSettle();
@@ -680,41 +717,262 @@ void main() {
     expect(find.textContaining('localhost'), findsNothing);
     await tester.tap(find.byTooltip('关闭').last);
     await tester.pumpAndSettle();
-    await tap(tester, '面对面蓝牙 / 好友分享');
+    await tap(tester, '发给好友');
     expect(shared!.items, hasLength(20));
+    expect(shared!.toPublicShareText(), isNot(contains('私密笔记')));
+    expect(shared!.toPublicShareText(), isNot(contains('localhost')));
+  });
+
+  testWidgets('书单打开不弹键盘，筛选与清空搜索保留原选择', (tester) async {
+    await openShare(tester);
+    expect(find.text('搜索书架'), findsOneWidget);
+    expect(tester.testTextInput.isVisible, isFalse);
+    await tap(tester, '合成书 1');
+    await tester.enterText(find.byType(TextField), '合成书 21');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    expect(library.queries.last, '合成书 21');
+    expect(find.byType(ListTile), findsOneWidget);
+    await tester.tap(find.byType(ListTile));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('清空搜索'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    expect(library.queries.last, isEmpty);
+    expect(tester.widget<ListTile>(find.widgetWithText(ListTile, '合成书 1')).selected, isTrue);
+    await tap(tester, '发给好友');
+    expect(shared!.items.map((item) => item.title), ['合成书 1', '合成书 21']);
+  });
+
+  List<MethodCall> watchKnock(WidgetTester tester) {
+    const channel = MethodChannel('superxd/share_kit');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    debugCampusOsOverride = CampusOs.ohos;
+    debugCampusOhosOverride = true;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return call.method == 'clearKnockPayload' ? null : true;
+    });
+    addTearDown(() {
+      debugCampusOsOverride = null;
+      debugCampusOhosOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    return calls;
+  }
+
+  testWidgets('书单连选立即勾选，校验时撤下碰一碰并禁用所有分享，迟到响应不再覆盖', (tester) async {
+    final calls = watchKnock(tester);
+    await openShare(tester);
+    await tap(tester, '合成书 1');
+    final send = await tester.checkMangaTarget(mangaActionButton('发给好友'));
+    final knock = await tester.checkMangaTarget(mangaActionButton('碰一碰'));
+    final copy = await tester.checkMangaTarget(mangaActionButton('复制文字'));
+    final preview = await tester.checkMangaTarget(mangaActionButton('预览'));
+    expect(send.top, knock.top);
+    expect(copy.top, preview.top);
+    expect(send.right, lessThan(knock.left));
+    expect(send.bottom, lessThan(copy.top));
+    expect(copy.right, lessThan(preview.left));
+    expect(calls.single.method, 'setKnockPayload');
+    final attempts = <List<int>>[];
+    final checks = <Completer<void>>[];
+    library.validate = (ids) {
+      attempts.add(ids);
+      final check = Completer<void>();
+      checks.add(check);
+      return check.future;
+    };
+    void expectEnabled(bool enabled) {
+      final scope = tester.widget<CampusKnockShareScope>(find.byType(CampusKnockShareScope));
+      expect(scope.enabled, enabled);
+      for (final label in ['发给好友', '碰一碰', '复制文字', '预览']) {
+        expect(tester.widget<ButtonStyleButton>(mangaActionButton(label)).enabled, enabled, reason: label);
+      }
+    }
+
+    expectEnabled(true);
+    for (var id = 2; id <= 4; id++) {
+      await tester.tap(find.text('合成书 $id'));
+      await tester.pump();
+      expect(tester.widget<ListTile>(find.widgetWithText(ListTile, '合成书 $id')).selected, isTrue);
+      expect(find.text('已选 $id / 20 本'), findsOneWidget);
+      expectEnabled(false);
+    }
+    expect(attempts, [
+      [1, 2], [1, 2, 3], [1, 2, 3, 4],
+    ]);
+    expect(calls.last.method, 'clearKnockPayload');
+    expect(shared, isNull);
+    checks.last.complete();
+    await tester.pumpAndSettle();
+    expectEnabled(true);
+    final payload = calls.last.arguments as Map<Object?, Object?>;
+    expect(payload['content'], contains('合成书 4'));
+    checks[1].completeError(const ShareCardException('旧候选已过期'));
+    checks.first.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('旧候选已过期'), findsNothing);
+    expect(find.text('已选 4 / 20 本'), findsOneWidget);
+    expect(calls.map((call) => call.method), ['setKnockPayload', 'clearKnockPayload', 'setKnockPayload']);
+    await tap(tester, '发给好友');
+    expect(shared!.toPublicShareText(), payload['content']);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(calls.last.method, 'clearKnockPayload');
+  });
+
+  testWidgets('书单超过八成才提醒，超出字节上限回到上次有效的勾选、提示与卡片', (tester) async {
+    library.author = '甲' * 500;
+    await openShare(tester);
+    for (var i = 1; i <= 8; i++) {
+      await tap(tester, '合成书 $i');
+    }
+    expect(find.textContaining('内容接近上限'), findsNothing);
+    await tap(tester, '合成书 9');
+    expect(find.textContaining('内容接近上限'), findsOneWidget);
+    await tap(tester, '合成书 10');
+    expect(find.textContaining('已选 10 / 20 本'), findsOneWidget);
+    await tap(tester, '合成书 11');
+    expect(find.textContaining('书单超过 16 KiB'), findsOneWidget);
+    expect(find.textContaining('已选 10 / 20 本'), findsOneWidget);
+    expect(find.textContaining('内容接近上限'), findsOneWidget);
+    expect(tester.widget<ListTile>(find.widgetWithText(ListTile, '合成书 11')).selected, isFalse);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await tester.drag(find.text('合成书 11'), const Offset(0, 100));
+    await tester.pumpAndSettle();
+    expect(tester.widget<ListTile>(find.widgetWithText(ListTile, '合成书 10')).selected, isTrue);
+    await tap(tester, '发给好友');
+    expect(shared!.items, hasLength(10));
+    expect(shared!.items.last.title, '合成书 10');
+  });
+
+  testWidgets('取消最后一本或恢复书库后，旧校验成功也不能重新开放分享', (tester) async {
+    await openShare(tester);
+    for (final restore in [false, true]) {
+      final pending = Completer<void>();
+      library.validate = (_) => pending.future;
+      final first = find.widgetWithText(ListTile, '合成书 1');
+      await tester.tap(first);
+      await tester.pump();
+      expect(tester.widget<ListTile>(first).selected, isTrue);
+      if (restore) {
+        service.refresh(restored: true);
+      } else {
+        await tester.tap(first);
+      }
+      await tester.pump();
+      pending.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('已选 0 / 20 本'), findsOneWidget);
+      expect(tester.widget<ListTile>(first).selected, isFalse);
+      expect(tester.widget<CampusKnockShareScope>(find.byType(CampusKnockShareScope)).enabled, isFalse);
+      expect(tester.widget<ButtonStyleButton>(mangaActionButton('发给好友')).enabled, isFalse);
+    }
   });
 
   testWidgets('详情分享只预览本书，不提供再次选书的入口', (tester) async {
-    await open(
-      tester,
-      Scaffold(
-        body: Builder(
-          builder: (context) => TextButton(
-            onPressed: () => showCampusSheet<void>(
-              context: context,
-              builder: (_) => MangaShareListSheet(runtime: runtime, service: service, mangaId: 7),
-            ),
-            child: const Text('分享'),
-          ),
-        ),
-      ),
-    );
-    await tap(tester, '分享');
+    await openShare(tester, mangaId: 7);
     expect(find.text('分享本书'), findsOneWidget);
     expect(find.textContaining('合成书 7'), findsOneWidget);
     expect(find.text('合成书 1'), findsNothing);
     expect(find.textContaining('已选'), findsNothing);
     expect(find.textContaining('私密笔记'), findsNothing);
     expect(find.textContaining('localhost'), findsNothing);
-    await tap(tester, '面对面蓝牙 / 好友分享');
+    await tap(tester, '发给好友');
     expect(shared!.items.single.title, '合成书 7');
   });
 
-  testWidgets('收到的书单只显示公开字段，不自动加载图片或访问图源', (tester) async {
-    await open(tester, MangaSharedListPage(runtime: runtime, card: await library.buildPublicReadingList([1])));
+  testWidgets('单书分享出卡后恢复书库，撤下碰一碰且旧面板不能重试同号新书', (tester) async {
+    final calls = watchKnock(tester);
+    final reads = <List<int>>[];
+    library.validate = (ids) async => reads.add(ids);
+    await openShare(tester, mangaId: 7);
+    expect(calls.single.method, 'setKnockPayload');
+    expect(calls.single.arguments['content'], contains('合成书 7'));
+    final oldSend = tester.widget<ButtonStyleButton>(mangaActionButton('发给好友')).onPressed!;
+    library.titlePrefix = '恢复书';
+    service.refresh(restored: true);
+    oldSend();
+    await tester.pumpAndSettle();
+    expect(shared, isNull);
+    expect(find.text('书库已恢复，请返回重新选择'), findsOneWidget);
+    expect(find.textContaining('重试'), findsNothing);
+    expect(find.textContaining('合成书 7'), findsNothing);
+    expect(find.textContaining('恢复书 7'), findsNothing);
+    expect(find.text('发给好友'), findsNothing);
+    expect(find.text('复制文字'), findsNothing);
+    expect(find.text('碰一碰'), findsNothing);
+    expect(tester.widget<CampusKnockShareScope>(find.byType(CampusKnockShareScope)).enabled, isFalse);
+    expect(calls.map((call) => call.method), ['setKnockPayload', 'clearKnockPayload']);
+    expect(reads, [[7]]);
+    await tap(tester, '返回');
+    expect(find.byType(MangaShareListSheet), findsNothing);
+    await tap(tester, '打开');
+    expect(reads, [[7], [7]]);
+    expect(find.textContaining('恢复书 7'), findsOneWidget);
+    expect(calls.last.method, 'setKnockPayload');
+    expect(calls.last.arguments['content'], contains('恢复书 7'));
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(calls.last.method, 'clearKnockPayload');
+  });
+
+  testWidgets('收到的书单只显示公开字段，不自动加载图片或访问图源，复制链接不触发搜源', (tester) async {
+    final receiver = _Receiver(service, displayOrientation: display);
+    const link = 'https://books.example.org/comic/1?chapter=8';
+    final card = MangaReadingListShare(
+      listTitle: '公开书单',
+      createdAt: DateTime.utc(2026),
+      items: const [
+        MangaReadingListItem(title: '合成书 1', author: '合成作者', status: 1, chapterCount: 68, referenceUrl: link),
+        MangaReadingListItem(title: '合成书 2'),
+      ],
+    );
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final copied = <String>[];
+    final launched = <String>[];
+    const urlLauncher = MethodChannel('plugins.flutter.io/url_launcher');
+    messenger.setMockMethodCallHandler(urlLauncher, (call) async {
+      launched.add(call.method);
+      return true;
+    });
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied.add(call.arguments['text'] as String);
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(urlLauncher, null);
+      messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+    });
+    await open(tester, MangaSharedListPage(runtime: receiver, card: card));
     expect(find.text('合成书 1'), findsOneWidget);
     expect(find.byType(Image), findsNothing);
-    expect(find.text('在全局搜源中查找'), findsOneWidget);
+    expect(find.byTooltip('在全局搜源中查找'), findsNWidgets(2));
+    expect(find.byWidgetPredicate((w) => w is CampusIcon && w.icon == CampusIcons.back), findsOneWidget);
+    expect(tester.widget<DotSeparatedText>(find.byType(DotSeparatedText)).text, '合成作者 · 连载中 · 68章');
+    expect(find.text('books.example.org'), findsOneWidget);
+    expect(find.textContaining('/comic/1'), findsNothing);
+    final search = await tester.checkMangaTarget(find.ancestor(of: find.text('合成书 1'), matching: find.byType(InkWell)));
+    final menu = await tester.checkMangaTarget(find.ancestor(of: find.byTooltip('链接操作'), matching: find.byType(IconButton)));
+    expect(search.height, greaterThanOrEqualTo(64));
+    expect(search.overlaps(menu), isFalse);
+    expect(copied, isEmpty);
+    expect(receiver.opens, 0);
+    await tester.tap(find.byTooltip('链接操作'));
+    await tester.pumpAndSettle();
+    await tap(tester, '复制链接');
+    expect(copied, [link]);
+    expect(receiver.opens, 0);
+    expect(display.guards, isEmpty);
+    await tap(tester, '合成书 1');
+    expect(receiver.opens, 1);
+    expect(find.byType(MangaPinLockView), findsOneWidget);
+    expect(service.mangaUnlocked, isFalse);
+    expect(display.guards, [true]);
+    expect(launched, isEmpty);
   });
 
   testWidgets('十二家追踪服务按实际能力分组', (tester) async {

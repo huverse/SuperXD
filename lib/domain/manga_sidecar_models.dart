@@ -81,6 +81,7 @@ final class MangaSidecarPayload {
     this.libraryPref,
     this.readerPref,
     this.bookReaderSettings = const {},
+    this.chapterFilterOverrides = const {},
     this.chapterAnchors = const {},
     this.readingDaily = const [],
     this.safeMaintenancePref,
@@ -89,6 +90,9 @@ final class MangaSidecarPayload {
   final MangaLibraryPreferences? libraryPref;
   final MangaReaderPreferences? readerPref;
   final Map<String, MangaBookReaderSettings> bookReaderSettings;
+
+  /// 独立于阅读器设置。缺少书键时保留本机偏好，null 表示明确复位，整数包括显式零。
+  final Map<String, int?> chapterFilterOverrides;
   final Map<String, MangaChapterAnchor> chapterAnchors;
   final List<MangaReadingDay> readingDaily;
   final MangaSafeMaintenancePreferences? safeMaintenancePref;
@@ -104,6 +108,8 @@ final class MangaSidecarPayload {
           'autoScrollSeconds': entry.value.autoScrollSeconds,
         },
     },
+    // 没有筛选改动时保持旧版同步摘要。
+    if (chapterFilterOverrides.isNotEmpty) 'chapterFilterOverride': chapterFilterOverrides,
     'chapterAnchors': {
       for (final entry in chapterAnchors.entries)
         entry.key: {
@@ -149,6 +155,19 @@ final class MangaSidecarPayload {
         });
       }
 
+      Map<String, int?> chapterFilters() {
+        if (!json.containsKey('chapterFilterOverride')) return const {};
+        final data = json['chapterFilterOverride'] as Map<String, Object?>;
+        return data.map((key, item) {
+          final separator = key.indexOf('::');
+          if (separator < 1 || key.contains('\u0000') || key.contains('::', separator + 2)) throw invalid;
+          MihonSourceId.parse(key.substring(0, separator));
+          final value = item as int?;
+          if (value != null) MangaChapterFilterCodec.decode(value);
+          return MapEntry(key, value);
+        });
+      }
+
       final daily = json['readingDaily'] as List<Object?>;
       if (daily.length > 366) throw invalid;
       final safe = json['safeMaintenancePref'] as Map<String, Object?>?;
@@ -168,6 +187,7 @@ final class MangaSidecarPayload {
             autoScrollSeconds: seconds,
           );
         }),
+        chapterFilterOverrides: chapterFilters(),
         chapterAnchors: entries('chapterAnchors', (item) {
           final revision = item['revision'] as String;
           if (revision.isEmpty || revision.length > 4096 || revision.contains('\u0000')) throw invalid;
