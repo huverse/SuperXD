@@ -487,6 +487,110 @@ test('超分开关拒绝后，终止错误码与状态回调异步到达的两�
   }
 });
 
+test('超分重建期间播放又退后台，旧播放不能在重建后执行', async () => {
+  const rebuild = Promise.withResolvers();
+  let plays = 0;
+  const bridge = setup({ configure(player, order) {
+    if (order !== 2) return;
+    player.prepare = async () => {
+      await rebuild.promise;
+      player.change('prepared');
+    };
+    player.play = async () => {
+      plays++;
+      player.change('playing');
+    };
+  } });
+  await bridge.create();
+  await bridge.call('play');
+  const [first] = bridge.players;
+  first.setSuperResolution = async () => { throw failure(5410003); };
+  await bridge.call('setSuperResolution', { enabled: true });
+  first.change('error');
+  first.emit('error', failure(5410003));
+  await ready();
+  assert.equal(bridge.players.length, 2);
+  const play = bridge.call('play');
+  const pause = bridge.call('pause');
+  rebuild.resolve();
+  await Promise.all([play, pause]);
+  assert.equal(plays, 0);
+  assert.equal(bridge.players[1].state, 'prepared');
+  assert.equal(bridge.events.at(-1).playing, false);
+  await bridge.detach();
+  bridge.check();
+});
+
+test('播放回执超时后退后台，迟到的原生起播立即暂停', async () => {
+  const bridge = setup();
+  await bridge.create();
+  const [player] = bridge.players;
+  const receipt = Promise.withResolvers();
+  player.play = async () => {
+    await receipt.promise;
+    player.state = 'playing';
+  };
+  const play = bridge.call('play');
+  assert.equal(await Promise.race([play, ready().then(() => 'timeout')]), 'timeout');
+  await bridge.call('pause');
+  receipt.resolve();
+  await play;
+  assert.equal(player.state, 'paused');
+  assert.equal(bridge.events.at(-1).playing, false);
+  await bridge.detach();
+  bridge.check();
+});
+
+test('先收到播放回执再暂停，异步 playing 不得恢复播放或广播起播', async () => {
+  const bridge = setup();
+  const metadata = await bridge.create();
+  assert.equal(metadata.renderedFrame, false);
+  const [player] = bridge.players;
+  player.emit('startRenderFrame');
+  assert.equal(bridge.events.at(-1).renderedFrame, true);
+  player.play = async () => {};
+  await bridge.call('play');
+  await bridge.call('pause');
+  player.change('playing');
+  await ready();
+  assert.equal(player.state, 'paused');
+  assert.equal(bridge.events.at(-1).playing, false);
+  assert.ok(!bridge.events.some(event => event.playing));
+  await bridge.detach();
+  bridge.check();
+});
+
+test('准备阶段送显片头后非零跳转，带位置戳区分迟到旧帧与目标首帧', async () => {
+  const bridge = setup({ configure(player) {
+    const prepare = player.prepare.bind(player);
+    player.prepare = async () => {
+      await prepare();
+      player.emit('startRenderFrame');
+    };
+    player.seek = () => {};
+  } });
+  const metadata = await bridge.create();
+  assert.equal(metadata.renderedFrame, true);
+  assert.equal(metadata.renderedPosition, 0);
+  const [player] = bridge.players;
+  await bridge.call('seek', { position: 45000 });
+  assert.equal(bridge.events.at(-1).renderedFrame, false);
+  assert.equal(bridge.events.at(-1).renderedPosition, null);
+  // 极端乱序 1：seekDone 落在 100ms 后收到迟到片头帧，位置戳记录为 100ms 而非后续 45000ms。
+  player.currentTime = 100;
+  player.emit('seekDone', 45000);
+  player.emit('startRenderFrame');
+  assert.equal(bridge.events.at(-1).renderedFrame, true);
+  assert.equal(bridge.events.at(-1).renderedPosition, 100);
+  // 极端乱序 2：timeUpdate(45000) 早于 seekDone 到达并触发新首帧，立即记录 45000ms 不吞帧。
+  player.emit('timeUpdate', 45000);
+  player.emit('startRenderFrame');
+  assert.equal(bridge.events.at(-1).renderedFrame, true);
+  assert.equal(bridge.events.at(-1).renderedPosition, 45000);
+  await bridge.detach();
+  bridge.check();
+});
+
 test('超分失效等待错误码时暂停，普通播放器重建后保持暂停', async () => {
   const bridge = setup();
   await bridge.create();

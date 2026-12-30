@@ -21,25 +21,44 @@ class _ResolutionPort implements AnimeOhosMediaPort {
   final bool supportedAtCreate;
   final updates = StreamController<Map<Object?, Object?>>.broadcast();
   final requests = <bool>[];
+  final commands = <String>[];
+  double volume = 1;
+  int position = 0;
+  Completer<void>? preparing;
 
   @override
   Stream<Map<Object?, Object?>> get events => updates.stream;
 
   @override
-  Future<Map<Object?, Object?>> create(String url) async => {
-    'textureId': 37,
-    'width': 1280,
-    'height': 720,
-    'duration': 90000,
-    'superResolutionSupported': supportedAtCreate,
-  };
+  Future<Map<Object?, Object?>> create(String url) async {
+    commands.add('create');
+    await preparing?.future;
+    return {
+      'textureId': 37,
+      'width': 1280,
+      'height': 720,
+      'duration': 90000,
+      'superResolutionSupported': supportedAtCreate,
+    };
+  }
 
   @override
   Future<double> setRate(double rate) async => rate;
 
   @override
   Future<void> command(String method, [Map<String, Object> arguments = const {}]) async {
+    commands.add(method);
+    if (method == 'setVolume') volume = (arguments['volume'] as num).toDouble();
     if (method == 'setSuperResolution') requests.add(arguments['enabled'] as bool);
+    if (method == 'seek') {
+      position = arguments['position'] as int;
+      updates.add({'position': position});
+    }
+    // 纹理尺寸来自 create。首帧另由时钟越过本次续播起点证明。
+    if (method == 'play') {
+      position += 350;
+      updates.add({'playing': true, 'position': position});
+    }
   }
 
   @override
@@ -152,6 +171,43 @@ Future<void> _setTimer(WidgetTester tester, String label) async {
 
 void registerLifecycleTests() {
   group('动漫播放器生命周期', () {
+    testWidgets('鸿蒙内核在后台准备完成，返回前台仍等待用户播放', (tester) async {
+      final flow = FlowFixture();
+      final port = _ResolutionPort(false);
+      final pending = port.preparing = Completer<void>();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: campusTheme(),
+          home: AnimePlayerPage(
+            args: flow.args(),
+            workspace: flow.workspace,
+            createEngine: (_) => AnimeOhosMediaEngine(port),
+            setAwake: flow.setAwake,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(port.commands, contains('create'));
+      await _background(tester);
+      try {
+        pending.complete();
+        await tester.pump();
+        expect(port.commands, isNot(contains('play')));
+        expect(flow.awake.last, isFalse);
+      } finally {
+        await _foreground(tester);
+      }
+      await tester.pumpAndSettle();
+      expect(port.commands, isNot(contains('play')));
+      expect(flow.awake.last, isFalse);
+      await tester.tap(find.byTooltip('播放'));
+      await tester.pump();
+      expect(port.commands.where((action) => action == 'play'), hasLength(1));
+      expect(port.volume, 1);
+      await flow.close(tester);
+    });
+
     testWidgets('鸿蒙超分记住手动选择，迟报支持时只申请一次，画面状态以系统回执为准', (tester) async {
       final original = debugCampusOsOverride;
       debugCampusOsOverride = CampusOs.ohos;
@@ -179,6 +235,8 @@ void registerLifecycleTests() {
       final enable = find.widgetWithText(CampusGlassChip, '开启');
       final first = await open();
       expect(first.requests, isEmpty);
+      await tester.ensureVisible(enable);
+      await tester.pumpAndSettle();
       await tester.tap(enable);
       await tester.pumpAndSettle();
       expect(first.requests, [true]);
@@ -207,7 +265,10 @@ void registerLifecycleTests() {
       expect(next.requests, [true]);
       next.updates.add({'superResolutionEnabled': true});
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(CampusGlassChip, '关闭'));
+      final disable = find.widgetWithText(CampusGlassChip, '关闭');
+      await tester.ensureVisible(disable);
+      await tester.pumpAndSettle();
+      await tester.tap(disable);
       await tester.pumpAndSettle();
       next.updates.add({'superResolutionEnabled': false});
       await tester.pumpAndSettle();
@@ -223,8 +284,7 @@ void registerLifecycleTests() {
     testWidgets('编辑弹幕时切到后台，回前台后收起面板仍保持暂停', (tester) async {
       final flow = FlowFixture();
       await flow.mount(tester, size: const Size(390, 844));
-      await tester.tap(find.byTooltip('弹幕'));
-      await tester.pumpAndSettle();
+      await openPortraitDanmakuSettings(tester);
       expect(flow.engine.state.playing, isFalse);
       await _background(tester);
       await _foreground(tester);
@@ -251,6 +311,50 @@ void registerLifecycleTests() {
       expect(flow.engine.toggles, 1);
       await flow.close(tester);
     });
+
+    testWidgets('用户暂停后切回前台，插件迟报自动续播只补停一次', (tester) async {
+      final flow = FlowFixture();
+      await flow.mount(tester);
+      await tester.tap(find.byTooltip('暂停'));
+      await tester.pumpAndSettle();
+      await _background(tester);
+      await _foreground(tester);
+      flow.engine.reportPlaying(true);
+      await tester.pumpAndSettle();
+      expect(flow.engine.state.playing, isFalse);
+      expect(flow.engine.toggles, 2);
+      expect(flow.awake.last, isFalse);
+      await tester.tap(find.byTooltip('播放'));
+      await tester.pump();
+      expect(flow.engine.state.playing, isTrue);
+      await flow.close(tester);
+    });
+
+    for (final drawer in [true, false]) {
+      testWidgets('先打开${drawer ? '选集抽屉' : '倍速弹层'}再完播，不启动被遮住的连播倒数', (tester) async {
+        final flow = FlowFixture();
+        await flow.mount(
+          tester,
+          args: flow.args(canAutoNext: true),
+          size: drawer ? const Size(800, 360) : const Size(360, 800),
+        );
+        await tester.tap(find.byTooltip(drawer ? '选集' : '倍速'));
+        await tester.pumpAndSettle();
+        flow.engine.completed.add(true);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 9));
+        expect(flow.resolved, ['a/ep1']);
+        if (drawer) {
+          await _closeDrawer(tester);
+        } else {
+          Navigator.pop(tester.element(find.text('1.5×')));
+          await tester.pumpAndSettle();
+        }
+        await tester.pump(const Duration(seconds: 9));
+        expect(flow.resolved, ['a/ep1']);
+        await flow.close(tester);
+      });
+    }
 
     testWidgets('继续播放的回执在退后台后到达，串行补一次暂停', (tester) async {
       final flow = FlowFixture();
@@ -321,7 +425,7 @@ void registerLifecycleTests() {
       await tester.tap(find.byTooltip('暂停'));
       await tester.pumpAndSettle();
       final pending = flow.engine.waitForSeek = Completer<void>();
-      await tester.tapAt(tester.getCenter(find.byType(Slider)));
+      await tester.tap(find.byKey(const ValueKey('player-progress')));
       await tester.pump();
       expect(flow.engine.seeks, hasLength(1));
       await tester.tap(find.byTooltip('播放'));
@@ -393,8 +497,9 @@ void registerLifecycleTests() {
       await room.enter(tester, flow);
       await tester.tap(find.byTooltip('倍速'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('2×'));
+      await tester.tap(find.text('2×').hitTestable());
       await tester.pumpAndSettle();
+      await _closeDrawer(tester);
       expect(flow.engine.state.rate, 2);
       expect(room.published, [false]);
       expect(room.clock.last, (rate: 2.0, buffering: false));
@@ -415,6 +520,25 @@ void registerLifecycleTests() {
       expect(room.published, [false]);
       expect(flow.engine.state.rate, 2);
       expect(flow.workspace.settings.readDefault(AnimeDefault.playbackSpeed), 2);
+      await flow.close(tester);
+    });
+
+    testWidgets('一起看纠偏中切集，候选从未接收上一集的临时倍率', (tester) async {
+      final flow = FlowFixture();
+      flow.workspace.settings = flow.workspace.settings.withDefault(AnimeDefault.playbackSpeed, 1.25);
+      final room = _Room();
+      await room.enter(tester, flow);
+      room.events.add(
+        AnimeRoomEvent(AnimeRoomSignal.playback, identity: room.current, positionMs: 6100, paused: false, speed: .95),
+      );
+      await tester.pump();
+      expect(flow.engine.state.rate, .95);
+      await tester.tap(find.byTooltip('下一集'));
+      await tester.pumpAndSettle();
+      expect(flow.resolved, ['a/ep1', 'a/ep2']);
+      expect(flow.engine.rates, isNot(contains(.95)));
+      expect(flow.engine.state.rate, 1.25);
+      expect(flow.workspace.settings.readDefault(AnimeDefault.playbackSpeed), 1.25);
       await flow.close(tester);
     });
 

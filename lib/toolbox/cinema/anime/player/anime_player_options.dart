@@ -17,9 +17,10 @@ import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart' show AnimeConten
 import 'package:superxd/toolbox/cinema/anime/player/anime_ohos_media_engine.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart' show AnimePlayerRequest;
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_controls.dart' show AnimePlayerGestures;
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_overlays.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_shader_assets.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
-import 'package:superxd/toolbox/cinema/cinema_player_controls.dart' show CinemaFit, cinemaSpeedLabel, cinemaSpeeds;
+import 'package:superxd/toolbox/cinema/cinema_player_controls.dart' show cinemaSpeedLabel;
 import 'package:superxd/toolbox/cinema/cinema_poster.dart';
 
 /// 只从类型确定的字段组装诊断。尤其不能复制内核原文、媒体地址、轨道名称或来源标识。
@@ -98,16 +99,14 @@ Future<void> showAnimePlayerOptions(
   VoidCallback? onReload,
   bool? autoNext,
   Future<bool> Function(bool)? onAutoNext,
-  CinemaFit? fit,
-  ValueChanged<CinemaFit>? onFit,
-  Future<void> Function(double)? onRate,
+  bool Function()? isCurrent,
   bool? mirrored,
   ValueChanged<bool>? onMirror,
   Future<void> Function()? onExternal,
   Future<void> Function()? onCast,
   Future<bool> Function(Uint8List png)? savePng,
 }) async {
-  final action = await showCampusSheet<VoidCallback>(
+  final action = await showAnimePlayerSheet<VoidCallback>(
     context: context,
     builder: (sheet) => CampusSheetPanel(
       child: AnimePlayerOptionsPanel(
@@ -128,9 +127,7 @@ Future<void> showAnimePlayerOptions(
         onReload: onReload == null ? null : () => Navigator.pop(sheet, onReload),
         autoNext: autoNext,
         onAutoNext: onAutoNext,
-        fit: fit,
-        onFit: onFit,
-        onRate: onRate,
+        isCurrent: isCurrent,
         mirrored: mirrored,
         onMirror: onMirror,
         onExternal: onExternal,
@@ -139,7 +136,7 @@ Future<void> showAnimePlayerOptions(
       ),
     ),
   );
-  if (context.mounted) action?.call();
+  if (context.mounted && isCurrent?.call() != false) action?.call();
 }
 
 /// 竖屏弹层和全屏抽屉共用。面板只转交操作，不负责收起承载它的路由。
@@ -163,9 +160,7 @@ class AnimePlayerOptionsPanel extends StatefulWidget {
     this.onAutoNext,
     this.filterHlsAds,
     this.onFilterHlsAds,
-    this.fit,
-    this.onFit,
-    this.onRate,
+    this.isCurrent,
     this.mirrored,
     this.onMirror,
     this.gestures,
@@ -197,9 +192,7 @@ class AnimePlayerOptionsPanel extends StatefulWidget {
   final VoidCallback? onSleepAtEnd, onSyncplay, onOpEd, onReload;
   final bool? autoNext, mirrored, filterHlsAds;
   final Future<bool> Function(bool)? onAutoNext, onFilterHlsAds;
-  final CinemaFit? fit;
-  final ValueChanged<CinemaFit>? onFit;
-  final Future<void> Function(double)? onRate;
+  final bool Function()? isCurrent;
   final ValueChanged<bool>? onMirror;
   final Future<void> Function()? onExternal, onCast;
   final Future<bool> Function(Uint8List png)? savePng;
@@ -210,43 +203,179 @@ class AnimePlayerOptionsPanel extends StatefulWidget {
 
 enum _Action {
   preset,
-  audio,
-  video,
   capture,
   save,
   external,
   copy,
   autoNext,
   filterAds,
-  rate,
   rotation,
-  holdSpeed,
-  doubleTap,
-  volumeOnLeft,
+  gestures,
 }
 
-class _OptionsState extends State<AnimePlayerOptionsPanel> {
+// 原生调用的超时只限制本次回执，不重发命令。关闭面板时立即结束等待和超时计时。
+mixin AnimePlayerPanelWait<T extends StatefulWidget> on State<T> {
+  final _pending = <Completer<void>>{};
+
+  Future<R?> waitForNative<R>(Future<R> call, {Duration limit = const Duration(seconds: 5)}) async {
+    final stop = Completer<void>();
+    _pending.add(stop);
+    try {
+      return await Future.any<R?>([call, stop.future.then<R?>((_) => null)]).timeout(limit);
+    } finally {
+      _pending.remove(stop);
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final stop in _pending) {
+      stop.complete();
+    }
+    super.dispose();
+  }
+}
+
+/// 每一类轨道独立读写，字幕和设置面板共用音轨的选择与回读。
+class AnimePlayerTracks extends StatefulWidget {
+  const AnimePlayerTracks({
+    super.key,
+    required this.player,
+    required this.audio,
+    this.multipleOnly = false,
+    this.isCurrent,
+  });
+
+  final CinemaEngine player;
+  final bool audio, multipleOnly;
+  final bool Function()? isCurrent;
+
+  @override
+  State<AnimePlayerTracks> createState() => _TracksState();
+}
+
+class _TracksState extends State<AnimePlayerTracks> with AnimePlayerPanelWait {
+  List<CinemaTrack>? _tracks;
+  bool _busy = false;
+  bool get _current => mounted && widget.isCurrent?.call() != false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_refresh());
+  }
+
+  @override
+  void didUpdateWidget(AnimePlayerTracks oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.audio == widget.audio && identical(oldWidget.player, widget.player)) return;
+    _tracks = null;
+    _busy = false;
+    unawaited(_refresh());
+  }
+
+  Future<void> _refresh({bool select = false, String? id}) async {
+    if (_busy || !_current) return;
+    final player = widget.player;
+    final audio = widget.audio;
+    final kind = audio ? 'audio' : 'video';
+    bool current() => _current && identical(widget.player, player) && audio == widget.audio;
+    setState(() => _busy = true);
+    if (select) {
+      try {
+        await waitForNative<void>(audio ? player.selectAudioTrack(id!) : player.selectVideoTrack(id));
+      } catch (error, stack) {
+        campusLog('[AnimePlayer] action=select_$kind errorType=${error.runtimeType}\n$stack');
+      }
+    }
+    if (!current()) return;
+    // 包含选轨超时。只信内核回读，回读也失败时展示重新读取入口。
+    List<CinemaTrack>? items;
+    try {
+      items = await waitForNative(audio ? player.audioTracks() : player.videoTracks());
+    } catch (error, stack) {
+      campusLog('[AnimePlayer] action=read_$kind errorType=${error.runtimeType}\n$stack');
+    }
+    if (!mounted || !current()) return;
+    setState(() {
+      _tracks = items;
+      _busy = false;
+    });
+    if (select && items != null && items.where((item) => item.selected).firstOrNull?.id != id) {
+      showCampusToast(context, '未确认切换，请核对当前轨道');
+    }
+  }
+
+  Widget _choice(String label, String? id, bool selected) => CampusGlassChip(
+    label: label,
+    selected: selected,
+    onSelected: _busy || !_current
+        ? null
+        : (next) {
+            if (next && ModalRoute.isCurrentOf(context) == true) unawaited(_refresh(select: true, id: id));
+          },
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final tracks = _tracks;
+    if (widget.multipleOnly && tracks != null && tracks.length < 2) return const SizedBox.shrink();
+    return _section(context, widget.audio ? '音轨' : '清晰度', [
+      if (tracks == null && !_busy)
+        CampusGlassChip(
+          label: '重新读取',
+          leading: const CampusIcon(CampusIcons.sync, size: 18),
+          selected: false,
+          onSelected: !_current ? null : (_) => _refresh(),
+        )
+      else if (tracks != null && tracks.isEmpty)
+        Text(widget.audio ? '默认' : '自动')
+      else if (tracks != null) ...[
+        if (!widget.audio) _choice('自动', null, !tracks.any((track) => track.selected)),
+        for (final track in tracks)
+          _choice(track.label.characters.take(64).toString(), track.id, track.selected),
+      ],
+    ], busy: _busy);
+  }
+}
+
+Widget _section(BuildContext context, String title, List<Widget> children, {bool busy = false}) => Padding(
+  padding: const EdgeInsets.only(top: CampusGap.medium),
+  child: Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    spacing: CampusGap.tight,
+    children: [
+      Row(
+        children: [
+          Expanded(child: Text(title, style: Theme.of(context).textTheme.titleMedium)),
+          if (busy) const CampusLoader(size: 18),
+        ],
+      ),
+      Wrap(spacing: CampusGap.small, runSpacing: CampusGap.tight, children: children),
+    ],
+  ),
+);
+
+class _OptionsState extends State<AnimePlayerOptionsPanel> with AnimePlayerPanelWait {
+  bool get _current => mounted && widget.isCurrent?.call() != false;
+
   CinemaEngine get _player => widget.player;
   late AnimeShaderPreset _preset = widget.preset;
   late bool? _autoNext = widget.autoNext, _mirrored = widget.mirrored;
   late bool? _filterHlsAds = widget.filterHlsAds;
-  late CinemaFit? _fit = widget.fit;
   bool? _hardwareDecoding;
-  final _tracks = <_Action, List<CinemaTrack>?>{};
   final _ticks = ValueNotifier(0);
   late final Timer _clock;
-  _Action? _busy;
+  final _busy = <_Action>{};
   MemoryImage? _preview;
   bool _saved = false;
+  bool _saveUnknown = false;
 
   @override
   void initState() {
     super.initState();
     _clock = Timer.periodic(const Duration(seconds: 1), (timer) => _ticks.value = timer.tick);
-    final supports = _player.capabilities;
-    if (supports.audioTracks) unawaited(_read(_Action.audio));
-    if (supports.videoTracks) unawaited(_read(_Action.video));
-    if (_player.kind == CinemaEngineKind.mpv && _player is CinemaMpvEngine) unawaited(_readDecoder());
+    if (_current && _player.kind == CinemaEngineKind.mpv && _player is CinemaMpvEngine) unawaited(_readDecoder());
   }
 
   @override
@@ -255,14 +384,15 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
     if (oldWidget.autoNext != widget.autoNext) _autoNext = widget.autoNext;
     if (oldWidget.filterHlsAds != widget.filterHlsAds) _filterHlsAds = widget.filterHlsAds;
     if (oldWidget.mirrored != widget.mirrored) _mirrored = widget.mirrored;
-    if (oldWidget.fit != widget.fit) _fit = widget.fit;
   }
 
   Future<void> _readDecoder() async {
     try {
-      final description = await _player.describe().timeout(const Duration(seconds: 2));
+      final player = _player;
+      final description = await waitForNative(player.describe(), limit: const Duration(seconds: 2));
+      if (!_current || description == null || !identical(player, _player)) return;
       final value = AnimePlayerDiagnostics.hardwareDecoding(description);
-      if (mounted && value != null) setState(() => _hardwareDecoding = value);
+      if (value != null) setState(() => _hardwareDecoding = value);
     } catch (error, stack) {
       campusLog('[AnimePlayer] action=decoder errorType=${error.runtimeType}\n$stack');
     }
@@ -280,36 +410,28 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
     final preview = _preview;
     _preview = null;
     _saved = false;
+    _saveUnknown = false;
     // 退出预览时同步移除 Flutter 图片缓存里的截图。
     if (preview != null) imageCache.evict(preview);
   }
 
-  Future<void> _read(_Action kind) async {
-    List<CinemaTrack>? items;
-    try {
-      items = await (kind == _Action.video ? _player.videoTracks() : _player.audioTracks());
-    } catch (error, stack) {
-      campusLog('[AnimePlayer] action=read_${kind.name} errorType=${error.runtimeType}\n$stack');
-    }
-    if (mounted) setState(() => _tracks[kind] = items);
-  }
-
   Future<void> _run(_Action action, Future<void> Function() operation) async {
-    if (_busy != null) return;
-    setState(() => _busy = action);
+    if (!_current || _busy.contains(action)) return;
+    setState(() => _busy.add(action));
     try {
       await operation();
     } catch (error, stack) {
       campusLog('[AnimePlayer] action=${action.name} errorType=${error.runtimeType}\n$stack');
-      if (mounted) showCampusToast(context, '操作失败，请重试');
+      if (mounted && _current) showCampusToast(context, '操作失败，请重试');
     } finally {
-      if (mounted) setState(() => _busy = null);
+      if (mounted) setState(() => _busy.remove(action));
     }
   }
 
   Future<void> _capture() => _run(_Action.capture, () async {
-    final bytes = await _player.capturePng();
-    if (!mounted) return;
+    final player = _player;
+    final bytes = await waitForNative(player.capturePng());
+    if (!mounted || !_current || !identical(player, _player) || ModalRoute.isCurrentOf(context) != true) return;
     if (bytes == null || bytes.isEmpty) {
       showCampusToast(context, '未能截取画面');
       return;
@@ -318,43 +440,43 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
   });
 
   Future<void> _save() => _run(_Action.save, () async {
-    final saved = await widget.savePng!(_preview!.bytes);
-    if (!mounted) return;
-    setState(() => _saved = saved);
-    if (!saved) showCampusToast(context, '截图保存失败');
+    final preview = _preview!;
+    try {
+      final saved = await waitForNative(widget.savePng!(preview.bytes), limit: const Duration(seconds: 15));
+      if (!mounted || !_current || !identical(preview, _preview) || saved == null) return;
+      setState(() => _saved = saved);
+      if (!saved) showCampusToast(context, '截图保存失败');
+    } on TimeoutException catch (error, stack) {
+      campusLog('[AnimePlayer] action=save errorType=${error.runtimeType}\n$stack');
+      if (!mounted || !_current || !identical(preview, _preview)) return;
+      setState(() => _saveUnknown = true);
+      showCampusToast(context, '保存结果未知，请查看相册');
+    }
   });
 
   Future<void> _changePreset(AnimeShaderPreset preset) => _run(_Action.preset, () async {
     final applied = await widget.onPreset(preset);
-    if (mounted && widget.activePreset == null) _preset = applied ? preset : AnimeShaderPreset.off;
+    if (_current && widget.activePreset == null) _preset = applied ? preset : AnimeShaderPreset.off;
   });
 
   // mpv 可能在命令成功后才报告编译错误。已接入状态时以播放页回退后的档位为准。
-  Widget _shaderSection(AnimeShaderPreset active) => _section('Anime4K', [
+  Widget _shaderSection(AnimeShaderPreset active) => _section(context, 'Anime4K', [
     for (final preset in AnimeShaderPreset.values)
-      _button(preset.label, () => _changePreset(preset), selected: active == preset),
-  ], action: _Action.preset);
-
-  void _selectTrack(_Action kind, String? id) {
-    unawaited(
-      _run(kind, () async {
-        if (kind == _Action.video) {
-          await _player.selectVideoTrack(id);
-        } else {
-          await _player.selectAudioTrack(id!);
-        }
-        if (mounted) await _read(kind);
-      }),
-    );
-  }
+      _button(
+        preset.label,
+        () => _changePreset(preset),
+        selected: active == preset,
+        disabled: _busy.contains(_Action.preset),
+      ),
+  ], busy: _busy.contains(_Action.preset));
 
   Future<void> _customSleep() async {
     final field = GlobalKey<FormFieldState<String>>();
-    final minutes = await showCampusDialog<int>(
+    final minutes = await showAnimePlayerDialog<int>(
       context: context,
       builder: (dialog) {
         void submit() {
-          if (ModalRoute.isCurrentOf(dialog) != true || !field.currentState!.validate()) return;
+          if (!_current || ModalRoute.isCurrentOf(dialog) != true || !field.currentState!.validate()) return;
           Navigator.pop(dialog, int.parse(field.currentState!.value!));
         }
 
@@ -388,12 +510,19 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
         );
       },
     );
-    if (minutes != null && mounted && ModalRoute.isCurrentOf(context) == true) {
+    if (minutes != null && mounted && _current && ModalRoute.isCurrentOf(context) == true) {
       widget.onSleep(Duration(minutes: minutes));
     }
   }
 
-  Widget _button(String label, VoidCallback? tap, {IconData? icon, bool selected = false, bool loading = false}) =>
+  Widget _button(
+    String label,
+    VoidCallback? tap, {
+    IconData? icon,
+    bool selected = false,
+    bool loading = false,
+    bool disabled = false,
+  }) =>
       CampusGlassChip(
         label: label,
         selected: selected,
@@ -402,51 +531,12 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
             : icon == null
             ? null
             : CampusIcon(icon, size: 18),
-        onSelected: _busy == null && tap != null
+        onSelected: !loading && !disabled && _current && tap != null
             ? (select) {
-                if (select && _busy == null && ModalRoute.isCurrentOf(context) == true) tap();
+                if (select && _current && ModalRoute.isCurrentOf(context) == true) tap();
               }
             : null,
       );
-
-  Widget _section(String title, List<Widget> children, {_Action? action}) => Padding(
-    padding: const EdgeInsets.only(top: CampusGap.medium),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: CampusGap.tight,
-      children: [
-        Row(
-          children: [
-            Expanded(child: Text(title, style: Theme.of(context).textTheme.titleMedium)),
-            if (action != null && action == _busy) const CampusLoader(size: 18),
-          ],
-        ),
-        Wrap(spacing: CampusGap.small, runSpacing: CampusGap.tight, children: children),
-      ],
-    ),
-  );
-
-  Widget _trackSection(_Action kind) {
-    final video = kind == _Action.video;
-    final tracks = _tracks[kind];
-    return _section(video ? '清晰度' : '音轨', [
-      if (!_tracks.containsKey(kind))
-        const CampusLoader(size: 24)
-      else if (tracks == null)
-        _button('重新读取', () => _run(kind, () => _read(kind)), icon: CampusIcons.sync)
-      else if (tracks.isEmpty)
-        Text(video ? '自动' : '默认')
-      else ...[
-        if (video) _button('自动', () => _selectTrack(kind, null), selected: !tracks.any((track) => track.selected)),
-        for (final track in tracks)
-          _button(
-            track.label.characters.take(64).toString(),
-            () => _selectTrack(kind, track.id),
-            selected: track.selected,
-          ),
-      ],
-    ], action: kind);
-  }
 
   Widget _details() {
     final diagnostics = AnimePlayerDiagnostics.capture(
@@ -455,16 +545,16 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
       request: widget.lastRequest?.call(),
       hardwareDecoding: _hardwareDecoding,
     );
-    return _section('视频信息', [
+    return _section(context, '视频信息', [
       CampusFieldTable(rows: diagnostics._rows),
       _button(
         '复制诊断',
         () => _run(_Action.copy, () async {
           await Clipboard.setData(ClipboardData(text: diagnostics.text));
-          if (mounted) showCampusToast(context, '已复制诊断');
+          if (mounted && _current) showCampusToast(context, '已复制诊断');
         }),
         icon: CampusIcons.copy,
-        loading: _busy == _Action.copy,
+        loading: _busy.contains(_Action.copy),
       ),
       if (widget.onReload case final reload?) _button('重新载入', reload, icon: CampusIcons.sync),
     ]);
@@ -474,7 +564,7 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
     final remaining = widget.sleepUntil?.difference(DateTime.now().toUtc());
     final timed = remaining != null && remaining > Duration.zero;
     final active = timed || widget.sleepAtEnd;
-    return _section(timed ? '定时关闭（剩余 ${formatCinemaDuration(remaining)}）' : '定时关闭', [
+    return _section(context, timed ? '定时关闭（剩余 ${formatCinemaDuration(remaining)}）' : '定时关闭', [
       _button(active ? '取消定时' : '关', () => widget.onSleep(null), icon: CampusIcons.close, selected: !active),
       for (final minutes in [15, 30, 60]) _button('$minutes 分钟', () => widget.onSleep(Duration(minutes: minutes))),
       if (widget.onSleepAtEnd case final end?)
@@ -484,51 +574,63 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
   }
 
   Widget _switch(String label, IconData icon, bool value, ValueChanged<bool> onChanged, {bool busy = false}) =>
-      CampusSwitchTile(
-        contentPadding: EdgeInsets.zero,
-        leading: busy ? const CampusLoader(size: 18) : CampusIcon(icon),
-        title: Text(label),
-        value: value,
-        onChanged: (next) {
-          if (_busy == null && ModalRoute.isCurrentOf(context) == true) onChanged(next);
-        },
-      );
+      busy || !_current
+          ? Semantics(
+              enabled: false,
+              toggled: value,
+              child: ListTile(
+                enabled: false,
+                contentPadding: EdgeInsets.zero,
+                leading: busy ? const CampusLoader(size: 18) : CampusIcon(icon),
+                title: Text(label),
+                trailing: Switch(value: value, onChanged: null),
+              ),
+            )
+          : CampusSwitchTile(
+              contentPadding: EdgeInsets.zero,
+              leading: CampusIcon(icon),
+              title: Text(label),
+              value: value,
+              onChanged: (next) {
+                if (_current && ModalRoute.isCurrentOf(context) == true) onChanged(next);
+              },
+            );
 
   Widget _gestureOptions(ValueListenable<AnimePlayerGestures> settings) => ValueListenableBuilder(
     valueListenable: settings,
     builder: (context, value, _) => Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _section('长按倍速', [
+        _section(context, '长按倍速', [
           for (final speed in AnimeDefault.holdSpeeds)
             _button(speed == 0 ? '关' : cinemaSpeedLabel(speed), () {
-              _changeGestures(_Action.holdSpeed, (
+              _changeGestures((
                 volumeOnLeft: value.volumeOnLeft,
                 doubleTapPlayback: value.doubleTapPlayback,
                 holdSpeed: speed,
               ));
-            }, selected: speed == value.holdSpeed),
-        ], action: _Action.holdSpeed),
+            }, selected: speed == value.holdSpeed, disabled: _busy.contains(_Action.gestures)),
+        ], busy: _busy.contains(_Action.gestures)),
         _switch('双击播放或暂停', CampusIcons.resume, value.doubleTapPlayback, (enabled) {
-          _changeGestures(_Action.doubleTap, (
+          _changeGestures((
             volumeOnLeft: value.volumeOnLeft,
             doubleTapPlayback: enabled,
             holdSpeed: value.holdSpeed,
           ));
-        }, busy: _busy == _Action.doubleTap),
+        }, busy: _busy.contains(_Action.gestures)),
         _switch('左侧音量，右侧亮度', CampusIcons.volume, value.volumeOnLeft, (left) {
-          _changeGestures(_Action.volumeOnLeft, (
+          _changeGestures((
             volumeOnLeft: left,
             doubleTapPlayback: value.doubleTapPlayback,
             holdSpeed: value.holdSpeed,
           ));
-        }, busy: _busy == _Action.volumeOnLeft),
+        }, busy: _busy.contains(_Action.gestures)),
       ],
     ),
   );
 
-  void _changeGestures(_Action action, AnimePlayerGestures gestures) {
-    unawaited(_run(action, () => widget.onGestures!(gestures)));
+  void _changeGestures(AnimePlayerGestures gestures) {
+    unawaited(_run(_Action.gestures, () => widget.onGestures!(gestures)));
   }
 
   Widget _options() {
@@ -537,39 +639,52 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (widget.showTitle) Text('播放设置', style: Theme.of(context).textTheme.titleLarge),
-        if (widget.onCast case final cast?)
-          _section('设备', [
-            _button(
-              '投屏 / 外播',
-              () => _run(_Action.external, cast),
-              icon: CampusIcons.swapDevice,
-              loading: _busy == _Action.external,
-            ),
+        if (widget.onAutoNext case final save? when _autoNext != null)
+          _switch('自动播放下一集', CampusIcons.skipNext, _autoNext!, (next) {
+            unawaited(
+              _run(_Action.autoNext, () async {
+                if (await save(next) && _current) _autoNext = next;
+              }),
+            );
+          }, busy: _busy.contains(_Action.autoNext)),
+        if (widget.sleepUntil == null) _timer() else ListenableBuilder(listenable: _ticks, builder: (_, _) => _timer()),
+        if (widget.onOpEd != null || widget.onSyncplay != null)
+          _section(context, '播放', [
+            if (widget.onOpEd case final edit?) _button('片头片尾', edit, icon: CampusIcons.skipIntro),
+            if (widget.onSyncplay case final room?) _button('一起看', room, icon: CampusIcons.switchAccount),
           ]),
-        if (_player case final AnimeOhosMediaEngine engine)
-          ValueListenableBuilder<AnimeResolutionState>(
-            valueListenable: engine.resolution,
-            builder: (_, state, _) => !state.supported
-                ? const SizedBox.shrink()
-                : _section('系统硬件超分', [
-                    for (final enabled in [true, false])
-                      _button(
-                        enabled ? '开启' : '关闭',
-                        () => _run(
-                          _Action.preset,
-                          () => (widget.onSuperResolution ?? engine.setSuperResolution)(enabled),
-                        ),
-                        selected: state.enabled == enabled,
-                      ),
-                  ], action: _Action.preset),
-          ),
+        if (widget.onFilterHlsAds case final save? when _filterHlsAds != null)
+          _switch('过滤 HLS 插播广告', CampusIcons.filter, _filterHlsAds!, (next) {
+            unawaited(
+              _run(_Action.filterAds, () async {
+                final saved = await save(next);
+                if (!mounted || !_current) return;
+                if (saved) _filterHlsAds = next;
+                showCampusToast(context, saved ? '下次载入时生效' : '过滤设置未保存');
+              }),
+            );
+          }, busy: _busy.contains(_Action.filterAds)),
+        if (capabilities.videoTracks)
+          AnimePlayerTracks(player: _player, audio: false, isCurrent: widget.isCurrent),
+        if (capabilities.audioTracks)
+          AnimePlayerTracks(player: _player, audio: true, isCurrent: widget.isCurrent),
+        if (widget.gestures case final gestures? when widget.onGestures != null) _gestureOptions(gestures),
+        if (widget.onMirror case final mirror? when _mirrored != null)
+          _switch('画面镜像', CampusIcons.mirror, _mirrored!, (next) {
+            mirror(next);
+            setState(() => _mirrored = next);
+          }),
+        if (widget.onRotationLock case final lock?)
+          _switch('锁定全屏方向', CampusIcons.lock, widget.rotationLocked, (enabled) {
+            unawaited(_run(_Action.rotation, () => lock(enabled)));
+          }, busy: _busy.contains(_Action.rotation)),
         if (cinemaSupportsMpv) ...[
-          _section('播放内核', [
+          _section(context, '播放内核', [
             for (final kind in cinemaAvailableEngines)
               _button(kind.label, () => widget.onEngine(kind), selected: kind == _player.kind),
           ]),
           if (_player.kind != CinemaEngineKind.mpv)
-            _section('Anime4K', [
+            _section(context, 'Anime4K', [
               _button('切至 mpv 启用超分', () => widget.onEngine(CinemaEngineKind.mpv), icon: CampusIcons.parse),
             ])
           else if (capabilities.shaders)
@@ -581,59 +696,33 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
             else
               _shaderSection(_preset),
         ],
-        if (widget.onRate case final setRate?)
-          _section('倍速', [
-            for (final rate in cinemaSpeeds)
-              _button(
-                cinemaSpeedLabel(rate),
-                () => _run(_Action.rate, () => setRate(rate)),
-                selected: rate == _player.state.rate,
-              ),
-          ], action: _Action.rate),
-        if (widget.onAutoNext case final save? when _autoNext != null)
-          _switch('自动播放下一集', CampusIcons.skipNext, _autoNext!, (next) {
-            unawaited(
-              _run(_Action.autoNext, () async {
-                if (await save(next) && mounted) _autoNext = next;
-              }),
-            );
-          }, busy: _busy == _Action.autoNext),
-        if (widget.onFilterHlsAds case final save? when _filterHlsAds != null)
-          _switch('过滤 HLS 插播广告', CampusIcons.filter, _filterHlsAds!, (next) {
-            unawaited(
-              _run(_Action.filterAds, () async {
-                final saved = await save(next);
-                if (!mounted) return;
-                if (saved) _filterHlsAds = next;
-                showCampusToast(context, saved ? '下次载入时生效' : '过滤设置未保存');
-              }),
-            );
-          }, busy: _busy == _Action.filterAds),
-        if (widget.onOpEd != null || widget.onSyncplay != null)
-          _section('播放', [
-            if (widget.onOpEd case final edit?) _button('片头片尾', edit, icon: CampusIcons.skipIntro),
-            if (widget.onSyncplay case final room?) _button('一起看', room, icon: CampusIcons.switchAccount),
+        if (_player case final AnimeOhosMediaEngine engine)
+          ValueListenableBuilder<AnimeResolutionState>(
+            valueListenable: engine.resolution,
+            builder: (_, state, _) => !state.supported
+                ? const SizedBox.shrink()
+                : _section(context, '系统硬件超分', [
+                    for (final enabled in [true, false])
+                      _button(
+                        enabled ? '开启' : '关闭',
+                        () => _run(
+                          _Action.preset,
+                          () => (widget.onSuperResolution ?? engine.setSuperResolution)(enabled),
+                        ),
+                        selected: state.enabled == enabled,
+                        disabled: _busy.contains(_Action.preset),
+                      ),
+                  ], busy: _busy.contains(_Action.preset)),
+          ),
+        if (widget.onCast case final cast?)
+          _section(context, '设备', [
+            _button(
+              '投屏 / 外播',
+              () => _run(_Action.external, cast),
+              icon: CampusIcons.swapDevice,
+              loading: _busy.contains(_Action.external),
+            ),
           ]),
-        if (widget.sleepUntil == null) _timer() else ListenableBuilder(listenable: _ticks, builder: (_, _) => _timer()),
-        if (widget.onFit case final setFit? when _fit != null)
-          _section('画面比例', [
-            for (final fit in CinemaFit.values)
-              _button(fit.label, () {
-                setFit(fit);
-                setState(() => _fit = fit);
-              }, selected: _fit == fit),
-          ]),
-        if (widget.onMirror case final mirror? when _mirrored != null)
-          _switch('画面镜像', CampusIcons.mirror, _mirrored!, (next) {
-            mirror(next);
-            setState(() => _mirrored = next);
-          }),
-        if (widget.onRotationLock case final lock?)
-          _switch('锁定全屏方向', CampusIcons.lock, widget.rotationLocked, (enabled) {
-            unawaited(_run(_Action.rotation, () => lock(enabled)));
-          }, busy: _busy == _Action.rotation),
-        if (capabilities.videoTracks) _trackSection(_Action.video),
-        if (capabilities.audioTracks) _trackSection(_Action.audio),
         if (capabilities.capture || widget.onExternal != null)
           Padding(
             padding: const EdgeInsets.only(top: CampusGap.large),
@@ -642,18 +731,17 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
               runSpacing: CampusGap.tight,
               children: [
                 if (capabilities.capture)
-                  _button('截图', _capture, icon: CampusIcons.camera, loading: _busy == _Action.capture),
+                  _button('截图', _capture, icon: CampusIcons.camera, loading: _busy.contains(_Action.capture)),
                 if (widget.onExternal case final open?)
                   _button(
                     '外部播放',
                     () => _run(_Action.external, open),
                     icon: CampusIcons.open,
-                    loading: _busy == _Action.external,
+                    loading: _busy.contains(_Action.external),
                   ),
               ],
             ),
           ),
-        if (widget.gestures case final gestures? when widget.onGestures != null) _gestureOptions(gestures),
         ListenableBuilder(listenable: _ticks, builder: (_, _) => _details()),
       ],
     );
@@ -676,11 +764,11 @@ class _OptionsState extends State<AnimePlayerOptionsPanel> {
           _button('返回设置', () => setState(_clearPreview), icon: CampusIcons.back),
           if (widget.savePng != null)
             _button(
-              _saved ? '已保存' : '保存截图',
-              _saved ? null : _save,
+              _saved ? '已保存' : _saveUnknown ? '保存结果未知' : '保存截图',
+              _saved || _saveUnknown ? null : _save,
               icon: CampusIcons.download,
               selected: _saved,
-              loading: _busy == _Action.save,
+              loading: _busy.contains(_Action.save),
             ),
         ],
       ),

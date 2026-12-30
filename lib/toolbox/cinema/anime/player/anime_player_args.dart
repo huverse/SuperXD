@@ -185,9 +185,12 @@ final class AnimePlayerGateway<T> {
   }
 }
 
-// 与下载任务一样只保留稳定摘要。中文线路名或带分隔符的本机编号不会直接进入剪辑同步键。
-String animePlayerCutKey(String sourceId, String roadKey, Duration duration) =>
-    'cut:${sha256.convert(utf8.encode(jsonEncode([sourceId, roadKey, duration.inMilliseconds])))}';
+// 旧校准记录没有条目摘要，不能凭同线路、同片长推断它属于哪个版本。
+// 仅无摘要的旧来源沿用原键，带摘要的条目不从旧键自动认领。
+String animePlayerCutKey(String sourceId, String roadKey, Duration duration, {String? sourceDigest}) {
+  final identity = [sourceId, roadKey, duration.inMilliseconds, ?sourceDigest];
+  return 'cut:${sha256.convert(utf8.encode(jsonEncode(identity)))}';
+}
 
 typedef AnimePlayerHealth = AnimeRouteHealth;
 
@@ -212,6 +215,7 @@ final class AnimePlayerSource {
     this.rank,
     this.cutKey,
     this.canAutoNext = false,
+    this.isAuthorized,
     this.canAutoPlay,
     this.resolveAuto,
     this.onFirstFrame,
@@ -229,10 +233,12 @@ final class AnimePlayerSource {
   final String? cutKey;
   // 混合线路逐集复核授权，离线时逐集复核成品代次。
   final bool canAutoNext;
+  final bool Function()? isAuthorized;
   final bool Function(AnimeEpisode)? canAutoPlay;
   // 自动续集的在线租约要在每次取流时另外核对自动联网权限。
   final AnimePlayerResolve? resolveAuto;
-  bool canAutoPlayEpisode(AnimeEpisode episode) => canAutoPlay?.call(episode) ?? canAutoNext;
+  bool canAutoPlayEpisode(AnimeEpisode episode) =>
+      isAuthorized?.call() != false && (canAutoPlay?.call(episode) ?? canAutoNext);
 
   // 取到回环地址不代表成功。交接成功才确认所选条目，失败的候选只上报测速结果。
   final Future<void> Function()? onFirstFrame;
@@ -305,6 +311,7 @@ final class AnimePlayerArgs {
     required List<AnimePlayerSource> sources,
     required AnimePlayerSource current,
     this.start,
+    this.resumeProgress,
   }) : sources = List.unmodifiable(sources),
        current = current,
        _downloads = const {},
@@ -315,6 +322,7 @@ final class AnimePlayerArgs {
         sources.any((s) => s.episodes.any((e) => e.subjectId != subject.subjectId))) {
       throw ArgumentError('片源与剧集不符');
     }
+    _checkResume();
   }
 
   factory AnimePlayerArgs.offline({
@@ -323,6 +331,7 @@ final class AnimePlayerArgs {
     required AnimePlayerDownload download,
     Map<AnimeEpisode, AnimePlayerDownload> otherDownloads = const {},
     Duration? start,
+    AnimeWatchProgress? resumeProgress,
   }) {
     final files = <(String, String), AnimePlayerDownload>{};
     final episodes = <AnimeEpisode>[];
@@ -362,7 +371,7 @@ final class AnimePlayerArgs {
       },
       resolve: (_, _) => throw StateError('离线任务不能在线解析'),
     );
-    return AnimePlayerArgs._offline(subject, episode, download, source, files, start);
+    return AnimePlayerArgs._offline(subject, episode, download, source, files, start, resumeProgress);
   }
 
   AnimePlayerArgs._offline(
@@ -372,8 +381,22 @@ final class AnimePlayerArgs {
     AnimePlayerSource source,
     this._downloads,
     this.start,
+    this.resumeProgress,
   ) : current = source,
-      sources = List.unmodifiable([source]);
+      sources = List.unmodifiable([source]) {
+    _checkResume();
+  }
+
+  // 同一集可以手动换剪辑，旧片长和来源始终属于原始快照。
+  void _checkResume() {
+    final row = resumeProgress;
+    if (row != null &&
+        (row.subjectId != subject.subjectId ||
+            row.episodeId != episode.episodeId ||
+            row.seasonId != null && row.seasonId != episode.seasonId)) {
+      throw ArgumentError('续播进度与剧集不符');
+    }
+  }
 
   final Map<(String, String), AnimePlayerDownload> _downloads;
 
@@ -399,6 +422,7 @@ final class AnimePlayerArgs {
   final AnimePlayerDownload? offline;
   // 省略时仅查这一集的进度，显式零表示从头播放。
   final Duration? start;
+  final AnimeWatchProgress? resumeProgress;
 
   /// directory 必须来自离线队列的 readable(taskKey)，只识别已发布的文件名。
   static Future<AnimePlayerArgs> fromDownload({
@@ -413,11 +437,13 @@ final class AnimePlayerArgs {
     Future<void> Function()? verify,
     String? cutKey,
     Duration? start,
+    AnimeWatchProgress? resumeProgress,
   }) async {
     return AnimePlayerArgs.offline(
       subject: subject,
       episode: episode,
       start: start,
+      resumeProgress: resumeProgress,
       download: await AnimePlayerDownload.locate(
         directory: directory,
         taskKey: taskKey,

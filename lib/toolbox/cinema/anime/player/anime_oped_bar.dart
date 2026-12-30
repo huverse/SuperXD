@@ -11,6 +11,7 @@ import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_overlays.dart';
 import 'package:superxd/toolbox/cinema/cinema_poster.dart';
 
 /// 工具栏展开时将 OP 紧贴快进钮。撤销和片尾提示留在画面上，不挤占工具栏。
@@ -245,25 +246,32 @@ class AnimeOpEdController extends ChangeNotifier {
     },
   );
 
-  Future<void> _save(BuildContext context, Future<void> Function() write) async {
+  Future<void> _save(BuildContext context, Future<void> Function(bool Function() current) write) async {
     if (_disposed || _writing) return;
+    final valid = AnimePlayerOverlays.capture(context);
+    bool current() => !_disposed && valid();
+    if (!current()) return;
     _writing = true;
     notifyListeners();
     try {
-      await write();
+      await write(current);
     } catch (error, stack) {
       campusLog('[AnimeOpEd] action=save errorType=${error.runtimeType}\n$stack');
-      if (!_disposed && context.mounted) showCampusToast(context, '未能保存，请核对片头片尾设置');
+      if (current() && context.mounted) showCampusToast(context, '未能保存，请核对片头片尾设置');
     } finally {
       _writing = false;
-      if (!_disposed) _evaluate(refresh: true);
+      if (current()) _evaluate(refresh: true);
     }
   }
 
   Future<void> _select(BuildContext context, AnimeSkipMode mode) async {
     if (mode == _mode) return;
-    await _save(context, () async {
-      await updateAnimePlayerSettings(workspace, (settings) => settings.copyWith(skipMode: mode));
+    await _save(context, (current) async {
+      await updateAnimePlayerSettings(workspace, (settings) {
+        if (!current()) throw StateError('播放会话已结束');
+        return settings.copyWith(skipMode: mode);
+      });
+      if (!current()) return;
       _mode = mode;
       _forgetUndo();
     });
@@ -294,8 +302,9 @@ class AnimeOpEdController extends ChangeNotifier {
       showCampusToast(context, '片头与片尾不能重叠');
       return;
     }
-    await _save(context, () async {
+    await _save(context, (current) async {
       await workspace.saveSegment(next);
+      if (!current()) return;
       _segment = next;
       _handled.remove(part);
       _forgetUndo();
@@ -320,9 +329,10 @@ class AnimeOpEdController extends ChangeNotifier {
 
   Future<void> show(BuildContext context) async {
     if (_editing || _disposed) return;
+    final valid = AnimePlayerOverlays.capture(context);
     _editing = true;
     try {
-      await showCampusSheet<void>(
+      await showAnimePlayerSheet<void>(
         context: context,
         builder: (context) => CampusSheetPanel(
           child: SingleChildScrollView(
@@ -380,7 +390,7 @@ class AnimeOpEdController extends ChangeNotifier {
       );
     } finally {
       _editing = false;
-      if (!_disposed) _evaluate();
+      if (!_disposed && valid()) _evaluate();
     }
   }
 

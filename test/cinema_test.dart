@@ -29,6 +29,7 @@ import 'package:superxd/theme/campus_module_bar.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_collection.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_season_picker.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_catalog.dart';
 import 'package:superxd/toolbox/cinema/cinema_detail_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
@@ -55,6 +56,7 @@ import 'package:superxd/toolbox/toolbox_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
+import 'anime_player_flow.dart' show FlowFixture;
 import 'anime_ui_support.dart';
 import 'text_fit_support.dart';
 import 'toolbox_test_support.dart';
@@ -194,7 +196,29 @@ Future<void> settleUntil(WidgetTester tester, bool Function() done) async {
   }
 }
 
+Future<void> _backgroundPlayer(WidgetTester tester) async {
+  tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+  tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+  tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+  await tester.pump();
+}
+
+Future<void> _foregroundPlayer(WidgetTester tester) async {
+  tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+  tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+  tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+  await tester.pump();
+}
+
 void main() {
+  // 全部页面测试都隔离常亮平台。避免前一例中平台调用悬在旧的假时钟里，挡住下一例的常亮变更。
+  late _FakeWakelock awake;
+  void fakeWakelock() {
+    final original = wakelockPlusPlatformInstance;
+    wakelockPlusPlatformInstance = awake = _FakeWakelock();
+    addTearDown(() => wakelockPlusPlatformInstance = original);
+  }
+
   group('规则包', () {
     // 人工决策见 cinema_rule.dart 的 CinemaRule.forward（11-21 国内连不上的源走境外转发）。
     test('境外转发：规则写 forward 要规则包有 https 的转发地址、只支持 GET，按规则区分转发与直连', () {
@@ -455,6 +479,7 @@ void main() {
       expect(cinemaLogSafe('Failed to open http://127.0.0.1:44129/W9Rvh/p?s=0&u=https%3A%2F%2Fmedia.example.com%2F86.m3u8.'), 'Failed to open <地址>');
       expect(cinemaLogSafe('connect 203.0.113.10:8443 or [2001:db8::1]:8443 failed'), 'connect <地址> or <地址> failed');
       expect(cinemaLogSafe('tcp: Failed to resolve hostname seg.invalid'), 'tcp: Failed to resolve hostname seg.invalid');
+      expect(cinemaLogSafe('GET /clip.mp4?s=external-marker&token=hidden HTTP 403'), 'GET /clip.mp4<参数> HTTP 403');
       expect(cinemaLogSafe('x' * 200), hasLength(120));
     });
 
@@ -1347,6 +1372,21 @@ void main() {
       expect(directory.existsSync(), isFalse);
     });
 
+    test('直链的外部参数 s 即使碰巧等于代理流编号，交回直链也不能释放本机流', () async {
+      final client = MockClient((_) async => reply('#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n', 200));
+      final service = await open(() async => packageBytes(), client: client);
+      addTearDown(service.close);
+      final local = await service.playable('https://cdn.example.com/index.m3u8');
+      final id = local.proxyStreamId;
+      expect(id, isNotNull);
+      final direct = await service.playable('https://cdn.example.com/film.mp4?s=$id');
+      expect(direct.proxyStreamId, isNull);
+      service.release(direct);
+      expect((await getLocal(local.uri)).$1, 200);
+      service.release(local);
+      expect((await getLocal(local.uri)).$1, 404);
+    });
+
     test('旧规则包写着 adBlocker 也不删分片：经本机代理拿到的清单一个分片不少', () async {
       final segments = [for (var index = 0; index < 30; index++) '#EXTINF:10,\nmain$index.ts'].join('\n');
       final playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:5,\nad0.ts\n#EXT-X-DISCONTINUITY\n$segments\n#EXT-X-ENDLIST\n';
@@ -1656,6 +1696,8 @@ void main() {
 
   // 人工决策见 cinema_page.dart 的 _onQuery 与 _historySlivers、cinema_episodes.dart、cinema_detail_page.dart 的 _onScroll（11-20 只留找片后的界面优化）。
   group('页面', () {
+    setUp(fakeWakelock);
+
     testWidgets('普通影院与动漫模式共用胶囊尺寸和菜单边距', (tester) async {
       final runtime = _RetryCinemaRuntime();
       tester.view.devicePixelRatio = 1;
@@ -1883,6 +1925,525 @@ void main() {
         if (pages.evaluate().isNotEmpty && ModalRoute.of(tester.element(pages))!.animation!.isCompleted) return;
       }
       fail('播放页未完成转场');
+    }
+
+    const sampleRoads = [
+      CinemaRoad(name: '线路', episodes: [
+        CinemaEpisode(name: '第01集', url: 'https://media.example.com/first.mp4?s=external-marker'),
+        CinemaEpisode(name: '第02集', url: 'https://media.example.com/second.mp4'),
+      ]),
+    ];
+
+    Future<(_SwitchService, _FakeEngine)> showPlayer(
+      WidgetTester tester, {
+      Duration start = Duration.zero,
+      bool loadRoads = false,
+      Completer<void>? hold,
+    }) async {
+      tester.view.physicalSize = const Size(400, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final service = _SwitchService();
+      final engine = _FakeEngine(CinemaEngineKind.mpv)..hold = hold;
+      service.enginePreference = engine.kind.name;
+      debugCinemaEngineFactory = (_) => engine;
+      addTearDown(() => debugCinemaEngineFactory = null);
+      final title = CinemaTitle(key: 'sample', name: '合成剧', year: '', cover: '', remarks: '')
+        ..addSource(const CinemaSourceRef(ruleId: 'alpha', source: '1', name: '合成剧', remarks: ''))
+        ..addSource(const CinemaSourceRef(ruleId: 'beta', source: '2', name: '合成剧', remarks: ''));
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: CinemaPlayerPage.title(
+          service: service, title: title, source: title.sources.first,
+          start: start, road: 0, episode: 0, roads: loadRoads ? null : sampleRoads,
+        ),
+      ));
+      await tester.pump();
+      return (service, engine);
+    }
+
+    for (final anime in [false, true]) {
+      testWidgets('${anime ? '动漫' : '影院'}再缓冲期间退后台，网络恢复前撤销原生 playWhenReady', (tester) async {
+        final previous = VideoPlayerPlatform.instance;
+        final platform = _FakeVideoPlatform();
+        VideoPlayerPlatform.instance = platform;
+        addTearDown(() => VideoPlayerPlatform.instance = previous);
+        final engine = CinemaSystemEngine();
+        final flow = FlowFixture();
+        final title = CinemaTitle(key: 'sample', name: '合成剧', year: '', cover: '', remarks: '')
+          ..addSource(const CinemaSourceRef(ruleId: 'alpha', source: '1', name: '合成剧', remarks: ''));
+        debugCinemaEngineFactory = (_) => engine;
+        addTearDown(() => debugCinemaEngineFactory = null);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await tester.pumpWidget(MaterialApp(
+          theme: campusTheme(),
+          home: anime
+              ? AnimePlayerPage(
+                  args: flow.args(), workspace: flow.workspace, createEngine: (_) => engine, setAwake: flow.setAwake,
+                )
+              : CinemaPlayerPage.title(
+                  service: _SwitchService()..enginePreference = 'system', title: title, source: title.sources.first,
+                  start: Duration.zero, road: 0, episode: 0, roads: sampleRoads,
+                ),
+        ));
+        await tester.pump();
+        platform._positions[0] = const Duration(seconds: 1);
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
+        expect(platform.isPlaying, isTrue);
+        if (anime) expect(flow.confirmed, ['a']);
+        platform.network(0, ready: false);
+        await tester.pump();
+        expect(engine.state.playing, isFalse);
+        expect(platform.playWhenReady, isTrue);
+        final pauses = platform.pauses;
+        await _backgroundPlayer(tester);
+        try {
+          expect(platform.pauses, greaterThan(pauses));
+          expect(platform.playWhenReady, isFalse);
+          platform.network(0, ready: true);
+          expect(platform.isPlaying, isFalse);
+          await tester.pump();
+          expect(engine.state.playing, isFalse);
+        } finally {
+          await _foregroundPlayer(tester);
+          await tester.pumpWidget(const SizedBox());
+          await tester.pump();
+        }
+      });
+    }
+
+    testWidgets('换源等选集期间，旧媒体帧和错误不能解除加载或认作新媒体的结果', (tester) async {
+      final logs = captureDiagnostics();
+      final (service, engine) = await showPlayer(tester);
+      engine.frame(const Duration(minutes: 4));
+      await tester.pump();
+      await tester.pump();
+      expect(logs.any((line) => line.contains('action=open ')), isTrue);
+      expect(logs.join(), isNot(contains('external-marker')), reason: '直链查询参数不能当作本机流编号写入诊断');
+      CinemaSettingRow<CinemaSourceRef> menu() => tester.widget(find.byType(CinemaSettingRow<CinemaSourceRef>));
+      menu().onChanged!(menu().items.last.value);
+      await tester.pump();
+      expect(service.requests, ['beta']);
+      expect(menu().onChanged, isNull);
+      engine.frame(const Duration(minutes: 4, seconds: 1));
+      engine.fail('旧源错误');
+      await tester.pump();
+      await tester.pump();
+      expect(menu().onChanged, isNull);
+      expect(find.textContaining('播放出错'), findsNothing);
+      expect(service.playbacks, [('alpha', true)]);
+      service.finish(0, '第01集');
+      await tester.pump();
+      expect(engine.opens.last.$1, endsWith('/0.mp4'));
+      engine.frame(const Duration(minutes: 4, seconds: 3));
+      await tester.pump();
+      await tester.pump();
+      expect(menu().selected.ruleId, 'beta');
+      expect(menu().onChanged, isNotNull);
+      expect(service.playbacks, [('alpha', true), ('beta', true)]);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('选集乱序返回时只提交最新结果，旧回复不覆盖当前分集和后续保存', (tester) async {
+      final (service, engine) = await showPlayer(tester, loadRoads: true);
+      expect(service.requests, ['alpha']);
+      await tester.tap(find.text('重新载入'));
+      await tester.pump();
+      expect(service.requests, ['alpha', 'alpha']);
+      expect(service.cancelled, ['alpha']);
+      service.finish(1, '当前集');
+      await tester.pump();
+      service.finish(0, '过期集');
+      engine.frame(const Duration(minutes: 2));
+      await tester.pump();
+      await tester.pump();
+      expect(engine.opens.single.$1, endsWith('/1.mp4'));
+      expect(tester.widget<CinemaEpisodeGrid>(find.byType(CinemaEpisodeGrid)).episodes.single.name, '当前集');
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      expect(service.store.saved?.episodeName, '当前集');
+    });
+
+    testWidgets('切集等待保存时退出，迟到的保存回执不再重开或重复取消', (tester) async {
+      final (service, engine) = await showPlayer(tester);
+      engine.frame(const Duration(minutes: 5));
+      await tester.pump();
+      await tester.pump();
+      final gate = service.store.gate = Completer<void>();
+      await tester.tap(find.byTooltip('下一集'));
+      await tester.pump();
+      expect(service.store.saves, 1);
+      await tester.pumpWidget(const SizedBox());
+      gate.complete();
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(engine.opens, hasLength(1));
+      expect(engine.disposed, isTrue);
+    });
+
+    testWidgets('续播选集首读失败后手动重试仍从原起点打开，不采用内核初始零值', (tester) async {
+      const start = Duration(minutes: 18);
+      final (service, engine) = await showPlayer(tester, loadRoads: true, start: start);
+      service.responses.single.completeError(const CinemaRuleException('选集读取失败'));
+      await tester.pump();
+      await tester.pump();
+      expect(engine.opens, isEmpty);
+      await tester.tap(find.text('重新载入').last);
+      await tester.pump();
+      service.finish(1, '第01集');
+      await tester.pump();
+      expect(engine.opens.single.$2, start);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('出首帧后从头播放只跳转一次，不再重开媒体', (tester) async {
+      final (_, engine) = await showPlayer(tester, start: const Duration(minutes: 12));
+      engine.frame(const Duration(minutes: 12, seconds: 1));
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.text('从头播放'));
+      await tester.pump();
+      expect(engine.opens, hasLength(1));
+      expect(engine.seeks, [Duration.zero]);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('切集首帧前失败重试保持本集零起点，不能写入上一集残留的时间', (tester) async {
+      final (service, engine) = await showPlayer(tester);
+      const previous = Duration(minutes: 11);
+      engine.frame(previous);
+      await tester.pump();
+      await tester.pump();
+      engine.failOpen = true;
+      await tester.tap(find.byTooltip('下一集'));
+      await tester.pump();
+      await tester.pump();
+      expect(engine.opens.last, (sampleRoads.single.episodes.last.url, Duration.zero));
+      expect(engine.state.position, previous, reason: '原生内核未切换成功，仍报旧位置');
+      engine.failOpen = false;
+      final retry = find.descendant(of: find.byType(CinemaPlayerControls), matching: find.text('重新载入'));
+      await tester.tap(retry);
+      await tester.pump();
+      service.responses.single.complete(sampleRoads);
+      await tester.pump();
+      expect(engine.opens, hasLength(3));
+      expect(engine.opens.last, (sampleRoads.single.episodes.last.url, Duration.zero));
+      expect(service.store.saved?.episodeName, '第01集');
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('点击下一集后取流失败，旧媒体立即停播并保存到自己的分集', (tester) async {
+      final (service, engine) = await showPlayer(tester);
+      const previous = Duration(minutes: 8);
+      engine.frame(previous);
+      await tester.pump();
+      await tester.pump();
+      expect(engine.state.playing, isTrue);
+      service.failPlayable = true;
+      await tester.tap(find.byTooltip('下一集'));
+      await tester.pump();
+      await tester.pump();
+      expect(engine.opens, hasLength(1));
+      expect(engine.state.playing, isFalse, reason: '取流失败后仍停在报错卡片，旧集不能在背后出声');
+      expect(service.store.saved?.episodeName, '第01集');
+      expect(service.store.saved?.position, previous);
+      expect(awake.on, isFalse);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    for (final fullscreen in [false, true]) {
+      testWidgets('首帧前慢缓冲可停止、换源或手动重试，等待本身不重试（全屏 $fullscreen）', (tester) async {
+        final (service, engine) = await showPlayer(tester, loadRoads: true);
+        if (fullscreen) {
+          await tester.tap(find.byTooltip('全屏'));
+          await tester.pump();
+        }
+        await tester.pump(const Duration(seconds: 14));
+        expect(find.byTooltip('停止'), findsNothing);
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump();
+        expect(service.requests, ['alpha']);
+        expect(find.byTooltip('停止').hitTestable(), findsOneWidget);
+        expect(find.byTooltip('换源').hitTestable(), findsOneWidget);
+        expect(find.byTooltip('重试').hitTestable(), findsOneWidget);
+        await tester.tap(find.byTooltip('重试'));
+        await tester.pump();
+        expect(service.requests, ['alpha', 'alpha']);
+        expect(service.cancelled, ['alpha']);
+        await tester.pump(const Duration(seconds: 16));
+        await tester.pump();
+        await tester.tap(find.byTooltip('停止'));
+        await tester.pump();
+        expect(service.cancelled, ['alpha', 'alpha']);
+        service.finish(0, '迟到甲');
+        service.finish(1, '迟到乙');
+        await tester.pump();
+        expect(engine.opens, isEmpty, reason: '停止后两个旧读取都不能打开媒体');
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('旧源已报错时换源，等待中的新源仍有慢提示和独立重试', (tester) async {
+      final (service, engine) = await showPlayer(tester, loadRoads: true);
+      service.responses.single.completeError(const CinemaRuleException('选集读取失败'));
+      await tester.pump();
+      await tester.pump();
+      final menu = tester.widget<CinemaSettingRow<CinemaSourceRef>>(find.byType(CinemaSettingRow<CinemaSourceRef>));
+      menu.onChanged!(menu.items.last.value);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 16));
+      await tester.pump();
+      expect(find.byTooltip('停止').hitTestable(), findsOneWidget);
+      await tester.tap(find.byTooltip('重试'));
+      await tester.pump();
+      expect(service.requests, ['alpha', 'beta', 'beta']);
+      service.finish(1, '过期片源');
+      service.finish(2, '新片源');
+      await tester.pump();
+      expect(engine.opens.single.$1, endsWith('/2.mp4'));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('全屏慢缓冲直接选另一片源，原选集回包不抢走新媒体', (tester) async {
+      const start = Duration(minutes: 7);
+      final (service, engine) = await showPlayer(tester, start: start, loadRoads: true);
+      await tester.tap(find.byTooltip('全屏'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 16));
+      await tester.tap(find.byTooltip('换源'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(find.textContaining('另一资源').last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(service.requests, ['alpha', 'beta']);
+      service.finish(1, '新片源');
+      await tester.pump();
+      service.finish(0, '旧片源');
+      await tester.pump();
+      expect(engine.opens.single, ('https://media.example.com/1.mp4', start));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('起播回执在后台返回时保持暂停、释放常亮，也不触发下一集', (tester) async {
+      final hold = Completer<void>();
+      final (_, engine) = await showPlayer(tester, hold: hold);
+      expect(awake.on, isTrue);
+      await _backgroundPlayer(tester);
+      try {
+        expect(awake.on, isFalse);
+        hold.complete();
+        await tester.pump();
+        expect(engine.state.playing, isFalse);
+        engine.complete(true);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 6));
+        expect(engine.opens, hasLength(1));
+        expect(awake.on, isFalse);
+      } finally {
+        await _foregroundPlayer(tester);
+        await tester.pumpWidget(const SizedBox());
+      }
+    });
+
+    testWidgets('打开中退后台再回来，前台明确点击播放可在准备结束后起播', (tester) async {
+      final hold = Completer<void>();
+      final (_, engine) = await showPlayer(tester, hold: hold);
+      await _backgroundPlayer(tester);
+      await _foregroundPlayer(tester);
+      await tester.pump();
+      expect(awake.on, isFalse);
+      await tester.tap(find.byTooltip('播放').last);
+      await tester.pump();
+      expect(engine.state.playing, isFalse);
+      hold.complete();
+      await tester.pump();
+      expect(engine.state.playing, isTrue);
+      expect(awake.on, isTrue);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('主动暂停后回到前台，迟到的自动播放事件不能覆盖暂停意图', (tester) async {
+      final (_, engine) = await showPlayer(tester);
+      engine.frame(const Duration(seconds: 1));
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.byTooltip('暂停'));
+      await tester.pump();
+      expect(engine.state.playing, isFalse);
+      await _backgroundPlayer(tester);
+      await _foregroundPlayer(tester);
+      engine.play(true);
+      await tester.pump();
+      expect(engine.state.playing, isFalse);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('前台未交互时倒数到期，只切换一次且下一集从零开始', (tester) async {
+      final (_, engine) = await showPlayer(tester);
+      engine.frame(const Duration(minutes: 40));
+      engine.play(false);
+      await tester.pump();
+      engine.complete(true);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 4));
+      expect(engine.opens, hasLength(1));
+      await tester.pump(const Duration(seconds: 2));
+      expect(engine.opens, hasLength(2));
+      expect(engine.opens.last, (sampleRoads.single.episodes.last.url, Duration.zero));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('连播倒数到点后仍要等保存，期间锁定则放弃切集', (tester) async {
+      final (service, engine) = await showPlayer(tester);
+      engine.frame(const Duration(minutes: 40));
+      engine.play(false);
+      await tester.pump();
+      await tester.tap(find.byTooltip('全屏'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 2));
+      final saved = service.store.saves;
+      final gate = service.store.gate = Completer<void>();
+      engine.complete(true);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pump();
+      expect(service.store.saves, greaterThan(saved));
+      await tester.tap(find.byTooltip('锁定'));
+      await tester.pump();
+      gate.complete();
+      await tester.pump();
+      expect(engine.opens, hasLength(1));
+      expect(find.byTooltip('解锁').hitTestable(), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    for (final action in ['弹层', '抽屉', '拖动', '锁定', '后台', '路由被遮挡']) {
+      testWidgets('播完时有$action，不能从遮挡后或用户操作中自动切集', (tester) async {
+        final (_, engine) = await showPlayer(tester);
+        engine.frame(const Duration(minutes: 40));
+        engine.play(false);
+        await tester.pump();
+        await tester.pump();
+        if (action == '抽屉' || action == '锁定') {
+          await tester.tap(find.byTooltip('全屏'));
+          await tester.pump();
+        }
+        TestGesture? finger;
+        final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+        switch (action) {
+          case '弹层':
+          case '抽屉':
+            await tester.tap(find.byTooltip('倍速'));
+            await tester.pumpAndSettle();
+            expect(find.text('1.25×'), findsOneWidget);
+          case '拖动':
+            finger = await tester.startGesture(tester.getCenter(find.byKey(const ValueKey('player-progress'))));
+            await finger.moveBy(const Offset(-32, 0));
+          case '锁定':
+            await tester.tap(find.byTooltip('锁定'));
+          case '后台':
+            await _backgroundPlayer(tester);
+          case '路由被遮挡':
+            unawaited(navigator.push<void>(MaterialPageRoute(builder: (_) => const Scaffold())));
+            await tester.pumpAndSettle();
+        }
+        await tester.pump();
+        engine.complete(true);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 6));
+        if (action == '后台') await _foregroundPlayer(tester);
+        if (action == '路由被遮挡' || action == '弹层') navigator.pop();
+        await finger?.cancel();
+        await tester.pump();
+        expect(engine.opens, hasLength(1));
+        expect(engine.seeks, isEmpty);
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('锁定后返回先亮解锁键，超过两秒重新计时，再按才解除锁定并回到竖屏', (tester) async {
+      final (_, engine) = await showPlayer(tester);
+      engine.frame(const Duration(seconds: 2));
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.byTooltip('全屏'));
+      await tester.pump();
+      await tester.tap(find.byTooltip('锁定'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byTooltip('解锁').hitTestable(), findsNothing);
+      Future<void> back() async {
+        await tester.binding.handlePopRoute();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+      }
+      await back();
+      expect(find.text('再按一次退出全屏'), findsOneWidget);
+      expect(find.byTooltip('解锁').hitTestable(), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      await back();
+      expect(find.byTooltip('解锁').hitTestable(), findsOneWidget);
+      await back();
+      expect(find.byTooltip('解锁'), findsNothing);
+      expect(find.byTooltip('全屏').hitTestable(), findsOneWidget);
+      await tester.tap(find.byTooltip('全屏'));
+      await tester.pump();
+      expect(find.byTooltip('锁定').hitTestable(), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    for (final origin in ['详情', '看过的']) {
+      testWidgets('返回$origin等待播放器末次历史保存，读到更新后的集名和进度', (tester) async {
+        final players = recordPlayers();
+        final _SwitchService service;
+        if (origin == '详情') {
+          service = await showSources(tester);
+          service.finish(0, '新集');
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('接着看 旧集'));
+          await enterPlayer(tester);
+        } else {
+          service = _SwitchService();
+          await tester.pumpWidget(MaterialApp(
+            theme: campusTheme(),
+            home: CinemaScope(
+              service: service,
+              history: await service.store.history(DateTime.utc(2026)),
+              busy: (_, _) {},
+              child: const Scaffold(body: CustomScrollView(slivers: [CinemaSearchSection()])),
+            ),
+          ));
+          await tester.tap(find.byType(CinemaHistoryCard));
+          await enterPlayer(tester);
+          service.finish(0, '新集');
+          await tester.pump();
+        }
+        const position = Duration(minutes: 9);
+        players.single.frame(position);
+        await tester.pump();
+        await tester.pump();
+        final gate = service.store.gate = Completer<void>();
+        final before = service.store.reads;
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(service.store.saves, greaterThan(0));
+        expect(service.store.reads, before, reason: '历史写入尚未完成，不能先读旧值');
+        gate.complete();
+        await tester.pumpAndSettle();
+        expect(service.store.reads, before + 1);
+        expect(service.store.saved?.position, position);
+        if (origin == '详情') {
+          expect(find.text('接着看 新集'), findsOneWidget);
+        } else {
+          final card = tester.widget<CinemaHistoryCard>(find.byType(CinemaHistoryCard));
+          expect(card.episode, '新集');
+          expect(card.progress, 9 / 40);
+        }
+        await tester.pumpWidget(const SizedBox());
+      });
     }
 
     testWidgets('历史先到，点接着看后统计将另一源排首位，播放页按历史源取选集', (tester) async {
@@ -2289,12 +2850,10 @@ void main() {
     });
 
     // 11-21 Codex 指出：进度条画的时候左右各缩进 10，点按却按整宽换算，点画出来的起点不是 0、终点到不了片尾（轨道越窄、片子越长差得越多）。
-    testWidgets('进度条：点画出来的起点跳到 0、终点跳到片尾，拖到起点松手也是 0', (tester) async {
+    testWidgets('进度条：起点对应 0，点击和拖动共用整条轨道，到终点松手才跳到片尾', (tester) async {
       final platform = _SeekRecorder()..state = PlayerState(duration: const Duration(seconds: 10417));
       final player = Player(platformPlayer: platform);
       final seeked = <Duration>[];
-      // onSeek 要在命令交给播放器之前（播放页从这一刻开始计跳转用时）：回调里播放器还停在上一次的目标。
-      final before = <Duration?>[];
       await tester.pumpWidget(MaterialApp(
         theme: campusTheme(),
         home: Scaffold(
@@ -2302,28 +2861,26 @@ void main() {
             child: SizedBox(
               width: 360,
               height: 220,
-              child: CinemaPlayerControls(player: CinemaMpvEngine.wrap(player), title: '合成', subtitle: '', fullscreen: false, busy: false, fit: CinemaFit.automatic, onFit: (_) {}, onBack: () {}, onFullscreen: () {}, onSeek: (target) {
-                seeked.add(target);
-                before.add(platform.target);
-              }),
+              child: CinemaPlayerControls(player: CinemaMpvEngine.wrap(player), title: '合成', subtitle: '', fullscreen: false, busy: false, fit: CinemaFit.automatic, onFit: (_) {}, onBack: () {}, onFullscreen: () {}, onSeek: seeked.add),
             ),
           ),
         ),
       ));
       await tester.pump();
-      final bar = tester.getRect(find.byWidgetPredicate((widget) => widget is CustomPaint && widget.painter.runtimeType.toString() == '_ProgressPainter'));
-      // 两次点按隔开双击的时限，免得算成双击暂停。
-      await tester.tapAt(Offset(bar.left + 10, bar.center.dy));
+      final bar = tester.getRect(find.byKey(const ValueKey('player-progress')));
+      expect(bar.size, const Size(312, 48));
+      await tester.tapAt(bar.centerLeft);
       await tester.pump(const Duration(milliseconds: 500));
-      expect(platform.target, Duration.zero);
-      await tester.tapAt(Offset(bar.right - 10, bar.center.dy));
+      await tester.tapAt(bar.center);
       await tester.pump(const Duration(milliseconds: 500));
-      expect(platform.target, const Duration(seconds: 10417));
-      await tester.dragFrom(bar.center, Offset(-(bar.width / 2 - 10), 0));
+      final drag = await tester.startGesture(bar.center);
+      await drag.moveTo(bar.centerRight);
+      expect(seeked, [Duration.zero, const Duration(milliseconds: 5208500)]);
+      await drag.up();
+      await tester.dragFrom(bar.center, Offset(-bar.width / 2, 0));
       await tester.pump();
-      expect(platform.target, Duration.zero);
-      expect(seeked, [Duration.zero, const Duration(seconds: 10417), Duration.zero], reason: '每次跳转都告诉播放页（记看到哪、诊断用时）');
-      expect(before, [null, Duration.zero, const Duration(seconds: 10417)], reason: '先告诉播放页、再交给播放器');
+      expect(seeked, [Duration.zero, const Duration(milliseconds: 5208500), const Duration(seconds: 10417), Duration.zero]);
+      expect(platform.target, isNull, reason: '页面决定重开还是跳转，控件不能再额外发一次命令');
       await tester.pumpWidget(const SizedBox());
       await player.dispose();
     });
@@ -2398,6 +2955,7 @@ void main() {
       final empty = truth.begin(const Duration(seconds: 40));
       truth.reset();
       expect(((await empty).cached, (await empty).result), (false, 'cancelled'), reason: '换了媒体不再算');
+      expect(truth.seekable.value, isNull, reason: '新媒体尚未报告实际缓存段');
     });
 
     test('进度条的已缓冲：按真实的几段画；播放器明确说没有就不画；读不到时只画当前位置到缓存末端，不从零画起；片长不知道时不画', () {
@@ -2409,10 +2967,14 @@ void main() {
       expect(cinemaCachedSpans([(Duration.zero, const Duration(minutes: 6))], duration: Duration.zero, position: Duration.zero, bufferEnd: Duration.zero), isEmpty);
     });
 
-    testWidgets('鸿蒙全屏锁定与解锁跟手，双手恢复左侧', (tester) async {
+    testWidgets('鸿蒙锁定与解锁固定在左侧，换手和双手握持不移动也不订阅握姿', (tester) async {
       debugCampusOhosOverride = true;
       const events = MethodChannel('superxd/smart_reach_events');
-      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(events, (_) async => null);
+      final subscriptions = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(events, (call) async {
+        subscriptions.add(call.method);
+        return null;
+      });
       addTearDown(() {
         tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(events, null);
         CampusSmartReach.resetForTest();
@@ -2424,15 +2986,25 @@ void main() {
         fit: CinemaFit.automatic, onFit: (_) {}, onBack: () {}, onFullscreen: () {},
       ))));
       final lock = find.byTooltip('锁定');
-      final left = tester.getCenter(lock);
-      CampusSmartReach.hand.value = SmartReachHand.right;
-      await tester.pumpAndSettle();
-      expect(tester.getCenter(lock).dx, greaterThan(left.dx));
+      final left = tester.getRect(lock);
+      expect(left.left, 24);
+      expect(left.size, const Size.square(48));
+      expect(find.byType(CampusSmartReachAnchor), findsNothing);
+      Future<void> checkHands(Finder button) async {
+        for (final hand in [SmartReachHand.left, SmartReachHand.right, SmartReachHand.both, SmartReachHand.unknown]) {
+          CampusSmartReach.hand.value = hand;
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 90));
+          expect(tester.getRect(button), left, reason: '握姿切换中也不移动');
+          await tester.pump(const Duration(milliseconds: 350));
+          expect(tester.getRect(button), left);
+        }
+      }
+      await checkHands(lock);
       await tester.tap(lock);
       await tester.pump();
-      CampusSmartReach.hand.value = SmartReachHand.both;
-      await tester.pumpAndSettle();
-      expect(tester.getCenter(find.byTooltip('解锁')), left);
+      await checkHands(find.byTooltip('解锁'));
+      expect(subscriptions, isEmpty);
       await tester.pumpWidget(const SizedBox());
       await player.dispose();
     });
@@ -2447,6 +3019,8 @@ void main() {
       await tester.pump();
       expect(find.text('合成'), findsOneWidget, reason: '控件显示着');
       expect(find.textContaining('片头'), findsNothing);
+      expect(find.textContaining('+80'), findsNothing);
+      expect(find.byTooltip('快进80秒'), findsNothing);
       await tester.pumpWidget(const SizedBox());
       await player.dispose();
     });
@@ -2465,27 +3039,69 @@ void main() {
       }
 
       const length = Duration(minutes: 95);
+      final center = find.byKey(const ValueKey('player-center-play'));
       await show(const PlayerState(duration: length));
-      expect((find.byTooltip('播放').evaluate().length, find.byTooltip('暂停').evaluate().length), (2, 0));
+      expect(tester.getSemantics(center).label, '播放');
+      expect(find.byTooltip('播放'), findsOneWidget);
       await show(const PlayerState(duration: length, playing: true));
-      expect((find.byTooltip('播放').evaluate().length, find.byTooltip('暂停').evaluate().length), (0, 2));
+      expect(tester.getSemantics(center).label, '暂停');
+      expect(find.byTooltip('暂停'), findsOneWidget);
       await show(const PlayerState(duration: length, playing: true), busy: true);
+      expect(center, findsNothing);
       expect(find.byTooltip('暂停'), findsOneWidget, reason: '打开中中间是加载动画');
       await show(const PlayerState(duration: length), error: '这个源暂不可用（HTTP 404），换一个源试试');
+      expect(center, findsNothing);
       expect(find.byTooltip('播放'), findsOneWidget, reason: '出错时中间是报错卡片');
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 10));
     });
 
-    testWidgets('片长还不知道（打开中）时进度两边写「--:--」，不写「00:00」', (tester) async {
+    testWidgets('全屏从头播放避开侧边挖孔、锁键和底部安全区上方的进度触区', (tester) async {
+      tester.view.physicalSize = const Size(800, 360);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final engine = _FakeEngine(CinemaEngineKind.system)..frame(const Duration(minutes: 5));
+      for (final left in [true, false]) {
+        final padding = EdgeInsets.only(bottom: 34, left: left ? 44 : 0, right: left ? 0 : 44);
+        await tester.pumpWidget(MaterialApp(
+          theme: campusTheme(),
+          home: Material(
+            child: MediaQuery(
+              data: MediaQueryData(size: const Size(800, 360), padding: padding, viewPadding: padding),
+              child: CinemaPlayerControls(
+                player: engine, title: '合成', subtitle: '', fullscreen: true, busy: false,
+                fit: CinemaFit.automatic, onFit: (_) {}, onBack: () {}, onFullscreen: () {},
+                resumedFrom: const Duration(minutes: 5),
+              ),
+            ),
+          ),
+        ));
+        final rail = tester.getRect(find.byKey(const ValueKey('player-progress')));
+        final lock = tester.getRect(find.byTooltip('锁定'));
+        final restart = find.ancestor(of: find.text('从头播放'), matching: find.bySubtype<TextButton>()).first;
+        expect(rail.bottom, 360 - 34 - 4 - 48);
+        for (final button in [restart, find.byTooltip('关闭')]) {
+          expect(button.hitTestable(), findsOneWidget);
+          final rect = tester.getRect(button);
+          expect(rect.shortestSide, greaterThanOrEqualTo(48));
+          expect(rect.left, greaterThanOrEqualTo(44));
+          expect(rect.right, lessThanOrEqualTo(800 - 44));
+          expect(rect.bottom, lessThanOrEqualTo(rail.top));
+          expect(rect.overlaps(lock), isFalse);
+        }
+      }
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('片长未知时底栏写「--:--」，不写「00:00」', (tester) async {
       final player = Player(platformPlayer: _SeekRecorder()..state = const PlayerState());
       await tester.pumpWidget(MaterialApp(
         theme: campusTheme(),
         home: Scaffold(body: SizedBox(width: 360, height: 220, child: CinemaPlayerControls(player: CinemaMpvEngine.wrap(player), title: '合成', subtitle: '', fullscreen: false, busy: true, fit: CinemaFit.automatic, onFit: (_) {}, onBack: () {}, onFullscreen: () {}, resumedFrom: const Duration(hours: 2, minutes: 13, seconds: 42)))),
       ));
       await tester.pump();
-      expect(find.text('--:--'), findsNWidgets(2));
-      expect(find.text('00:00'), findsNothing);
+      expect(find.textContaining('--:--'), findsOneWidget);
+      expect(find.textContaining('00:00'), findsNothing);
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 10));
       await player.dispose();
@@ -2547,18 +3163,23 @@ void main() {
       expect(hint, findsNothing, reason: '停满就自己收起');
 
       await show();
+      final center = find.byKey(const ValueKey('player-center-play'));
+      expect(center, findsNothing);
       expect(find.byTooltip('暂停'), findsOneWidget, reason: '竖屏画面矮，它在时中间不放播放暂停，只留下栏那颗');
       await tester.tap(find.byTooltip('关闭'));
       await tester.pump();
-      expect((hint.evaluate().isEmpty, find.byTooltip('暂停').evaluate().length), (true, 2));
+      expect(hint, findsNothing);
+      expect(center, findsOneWidget);
+      expect(find.byTooltip('暂停'), findsOneWidget);
 
       await show();
-      await tester.tapAt(const Offset(200, 72));
+      final stage = tester.getRect(find.byType(CinemaPlayerControls));
+      await tester.tapAt(stage.topLeft + const Offset(32, 72));
       await tester.pump(const Duration(milliseconds: 400));
       expect(hint, findsNothing, reason: '点画面收起控件时一并收起');
 
       await show();
-      await tester.dragFrom(const Offset(300, 100), const Offset(-120, 0));
+      await tester.dragFrom(stage.topRight + const Offset(-32, 100), const Offset(-120, 0));
       await tester.pump();
       expect((seeks.length, hint.evaluate().isEmpty), (1, true), reason: '自己挑了位置');
 
@@ -2573,6 +3194,8 @@ void main() {
 
   // 人工决策见 cinema_engine.dart 文件头（11-21 真机对照后用户选安卓默认 ExoPlayer，允许自己换，打不开的退回 mpv）。
   group('播放内核', () {
+    setUp(fakeWakelock);
+
     test('没选过时安卓默认系统播放器（菜单写 ExoPlayer）、iOS 默认 mpv；记下的选择优先，认不出的用默认', () {
       try {
         debugDefaultTargetPlatformOverride = TargetPlatform.android;
@@ -2677,15 +3300,16 @@ void main() {
         home: Scaffold(body: Align(alignment: Alignment.topCenter, child: SizedBox(width: 400, height: 225, child: CinemaPlayerControls(player: engine, title: '合成', subtitle: '第01集', fullscreen: false, busy: false, fit: CinemaFit.automatic, onFit: (_) {}, onBack: () {}, onFullscreen: () {})))),
       ));
       await tester.pump();
-      await tester.tap(find.byTooltip('暂停').first);
+      await tester.tap(find.byKey(const ValueKey('player-center-play')));
       await tester.pump(const Duration(milliseconds: 400));
       expect(engine.toggles, 1);
-      double opacity() => tester.widget<AnimatedOpacity>(find.ancestor(of: find.text('第01集'), matching: find.byType(AnimatedOpacity)).first).opacity;
-      expect(opacity(), 1);
-      await tester.tapAt(const Offset(200, 72));
+      final title = find.text('合成 · 第01集');
+      expect(title, findsOneWidget);
+      final stage = tester.getRect(find.byType(CinemaPlayerControls));
+      await tester.tapAt(stage.topLeft + const Offset(32, 72));
       await tester.pump(const Duration(milliseconds: 400));
       await tester.pump(const Duration(milliseconds: 300));
-      expect(opacity(), 0, reason: '点在上栏渐变里的空白处也能收起');
+      expect(find.byTooltip('全屏').hitTestable(), findsNothing, reason: '点在上栏渐变里的空白处也能收起');
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 4));
     });
@@ -2709,20 +3333,24 @@ void main() {
       await tester.tap(find.textContaining('从头播放'));
       await settleUntil(tester, () => created.single.opens.length == 2);
       expect(created.single.opens.last.$2, Duration.zero, reason: '在目标位置重开');
+      expect(created.single.seeks, isEmpty, reason: '重开时原内核不能再收到一次跳转');
       created.single.frame(const Duration(milliseconds: 400));
       await tester.pump();
       expect(find.byType(CampusLoader), findsNothing, reason: '出画了');
       expect(tester.widget<CinemaSettingRow<CinemaEngineKind>>(find.byType(CinemaSettingRow<CinemaEngineKind>)).onChanged, isNotNull);
+      final page = tester.widget<CinemaPlayerPage>(find.byType(CinemaPlayerPage));
       await tester.pumpWidget(const SizedBox());
+      var flushed = false;
+      unawaited(page.flushHistory().then((_) => flushed = true));
+      await settleUntil(tester, () => flushed);
+      expect(flushed, isTrue);
+      final saved = await tester.runAsync(() => service.store.historyOf('film', DateTime.now()));
+      expect(saved?.position, const Duration(milliseconds: 400));
       await tester.pump(const Duration(seconds: 11));
     });
 
     // 人工决策见 cinema_player_page.dart 的 _syncAwake（用户报看片时按系统的屏幕超时熄屏：安卓默认的系统播放器不像 mpv 的 Video 自带常亮）。
     testWidgets('播放页：打开中与播放中屏幕常亮（两个内核一样），暂停、出错与离开放开', (tester) async {
-      final awake = _FakeWakelock();
-      final original = wakelockPlusPlatformInstance;
-      wakelockPlusPlatformInstance = awake;
-      addTearDown(() => wakelockPlusPlatformInstance = original);
       final created = <_FakeEngine>[];
       debugCinemaEngineFactory = (kind) {
         final engine = _FakeEngine(kind);
@@ -2868,17 +3496,157 @@ void main() {
       await frames();
       expect(countdown, findsNothing, reason: '又播起来了');
       await finish();
-      final bar = tester.getRect(find.byWidgetPredicate((widget) => widget is CustomPaint && widget.painter.runtimeType.toString() == '_ProgressPainter'));
+      final bar = tester.getRect(find.byKey(const ValueKey('player-progress')));
       await tester.tapAt(Offset(bar.left + bar.width / 4, bar.center.dy));
       await frames();
       expect(countdown, findsNothing, reason: '跳转了');
       await tester.pump(const Duration(seconds: 6));
       expect(nexts, 0);
       await finish();
+      await tester.tap(find.byTooltip('倍速'));
+      await tester.pumpAndSettle();
+      expect(find.text('1.25×'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 6));
+      expect(nexts, 0, reason: '即使面板很快关闭，原有倒数也已撤销');
+      await finish();
       await tester.pump(const Duration(seconds: 6));
       expect(nexts, 1, reason: '放着不动照样连播');
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 4));
+    });
+
+    testWidgets('系统播放器只在显式起播后播放，后台暂停后插件不得在恢复时自行起播', (tester) async {
+      final previous = VideoPlayerPlatform.instance;
+      final platform = _FakeVideoPlatform();
+      VideoPlayerPlatform.instance = platform;
+      addTearDown(() => VideoPlayerPlatform.instance = previous);
+      final engine = CinemaSystemEngine();
+      await engine.prepareMedia('https://media.example.com/1.mp4', const {});
+      expect(engine.state.width, 1920);
+      expect(platform.preventsSleep, isFalse, reason: '常亮只由播放页管理');
+      expect(engine.state.playing, isFalse, reason: '媒体尺寸不足以触发起播');
+      expect(platform.plays, 0);
+      await engine.setPlaying(true);
+      expect(platform.plays, 1);
+      await _backgroundPlayer(tester);
+      await engine.setPlaying(false);
+      await _foregroundPlayer(tester);
+      expect(platform.plays, 1);
+      expect(engine.state.playing, isFalse);
+      await engine.dispose();
+      await tester.pump();
+    });
+
+    for (final action in ['松手', '取消', '旋转', '换集']) {
+      testWidgets('长按加速再缓冲时$action，恢复后原生只补发一次基础倍速', (tester) async {
+        final previous = VideoPlayerPlatform.instance;
+        final platform = _FakeVideoPlatform();
+        VideoPlayerPlatform.instance = platform;
+        addTearDown(() => VideoPlayerPlatform.instance = previous);
+        final engine = CinemaSystemEngine();
+        await engine.setRate(1.25);
+        await engine.open('https://media.example.com/1.mp4', const {});
+        expect(platform.speeds.last, (0, 1.25));
+        Future<void> mount(bool full) => tester.pumpWidget(MaterialApp(
+          theme: campusTheme(),
+          home: Scaffold(body: CinemaPlayerControls(
+            player: engine, title: '合成剧', subtitle: '第01集', fullscreen: full, busy: false,
+            fit: CinemaFit.automatic, onFit: (_) {}, onBack: () {}, onFullscreen: () {},
+          )),
+        ));
+        await mount(true);
+        final hold = await tester.startGesture(const Offset(220, 128));
+        await tester.pump(const Duration(milliseconds: 600));
+        expect(platform.speeds.last, (0, 2.0));
+        platform.network(0, ready: false);
+        await tester.pump();
+        if (action == '旋转') await mount(false);
+        if (action == '松手') {
+          await hold.up();
+        } else {
+          await hold.cancel();
+        }
+        await tester.pump();
+        expect(engine.state.rate, 1.25);
+        expect(platform.speeds.last, (0, 2.0));
+        final count = platform.speeds.length;
+        if (action == '换集') {
+          await engine.prepareMedia('https://media.example.com/2.mp4', const {});
+          await engine.setPlaying(true);
+          expect(platform.speeds.last, (1, 1.25));
+        } else {
+          platform.network(0, ready: true);
+          await tester.pump();
+          expect(platform.plays, 1);
+          expect(platform.speeds.last, (0, 1.25));
+          platform.network(0, ready: true);
+          await tester.pump();
+        }
+        expect(platform.speeds, hasLength(count + 1));
+        await tester.pumpWidget(const SizedBox());
+        await engine.dispose();
+        await tester.pump();
+      });
+    }
+
+    testWidgets('系统播放器旧控制器的迟到跳转回执不能覆盖新媒体的位置', (tester) async {
+      final previous = VideoPlayerPlatform.instance;
+      final platform = _FakeVideoPlatform();
+      VideoPlayerPlatform.instance = platform;
+      addTearDown(() => VideoPlayerPlatform.instance = previous);
+      final engine = CinemaSystemEngine();
+      await engine.prepareMedia('https://media.example.com/1.mp4', const {});
+      final gate = platform.seekGate = Completer<void>();
+      final seek = engine.seek(const Duration(minutes: 20));
+      await tester.pump();
+      platform.seekGate = null;
+      const start = Duration(minutes: 3);
+      await engine.prepareMedia('https://media.example.com/2.mp4', const {}, start: start);
+      expect(engine.state.position, start);
+      gate.complete();
+      await seek;
+      expect(engine.state.position, start);
+      // 同一路媒体连续跳两次，第一条命令迟到也不能盖掉第二条。
+      final completed = <bool>[];
+      final sub = engine.stream.completed.listen(completed.add);
+      addTearDown(sub.cancel);
+      final late = platform.seekGate = Completer<void>();
+      final first = engine.seek(engine.state.duration);
+      await tester.pump();
+      platform.seekGate = null;
+      const latest = Duration(minutes: 11);
+      await engine.seek(latest);
+      late.complete();
+      await first;
+      await tester.pump();
+      expect(engine.state.position, latest);
+      expect(completed, isNot(contains(true)), reason: '旧命令在片尾返回不会触发下一集');
+      final count = platform.seeks.length;
+      await engine.setPlaying(true);
+      expect(engine.state.position, latest, reason: '恢复时不能把旧回执当成片尾而从头播放');
+      expect(platform.seeks, hasLength(count), reason: '恢复播放不重复下发跳转');
+      await engine.dispose();
+      await tester.pump();
+    });
+
+    testWidgets('系统内核从原生回读跳转结果，不把已发送的目标当成已生效的位置', (tester) async {
+      final previous = VideoPlayerPlatform.instance;
+      final platform = _FakeVideoPlatform();
+      VideoPlayerPlatform.instance = platform;
+      addTearDown(() => VideoPlayerPlatform.instance = previous);
+      final engine = CinemaSystemEngine();
+      const start = Duration(minutes: 3);
+      await engine.prepareMedia('https://media.example.com/1.mp4', const {}, start: start);
+      platform.applySeek = false;
+      await engine.seek(engine.state.duration);
+      expect(engine.state.position, start);
+      await engine.setPlaying(true);
+      expect(engine.state.position, start);
+      expect(platform.seeks, [start, engine.state.duration]);
+      await engine.dispose();
+      await tester.pump();
     });
 
     // 11-22 Codex 复核：video_player（2.14.1）的 play 还没回来就 dispose，回来后照样起每 100 毫秒的定时器、永远不取消（控制器留在内存里、一直唤醒）。
@@ -3233,9 +4001,33 @@ class _PendingSearch extends Fake implements CinemaService {
 }
 
 class _SwitchHistory extends Fake implements CinemaStore {
+  Completer<void>? gate;
+  CinemaHistory? saved;
+  int saves = 0;
+  int reads = 0;
+
   @override
-  Future<CinemaHistory?> historyOf(String key, DateTime now) async =>
-      CinemaHistory(key: key, name: '合成剧', cover: '', ruleId: 'alpha', source: '1', road: 0, episode: 0, episodeName: '旧集', position: const Duration(minutes: 1), duration: const Duration(minutes: 30), updatedAt: now.toUtc());
+  Future<CinemaHistory?> historyOf(String key, DateTime now) async {
+    reads++;
+    return saved ?? CinemaHistory(key: key, name: '合成剧', cover: '', ruleId: 'alpha', source: '1', road: 0, episode: 0, episodeName: '旧集', position: const Duration(minutes: 1), duration: const Duration(minutes: 30), updatedAt: now.toUtc());
+  }
+
+  @override
+  Future<List<CinemaHistory>> history(DateTime now, {int limit = cinemaHistoryLimit}) async =>
+      [?await historyOf('sample', now)];
+
+  @override
+  Future<List<CinemaSourceRef>> titleSources(String key) async => const [];
+
+  @override
+  Future<void> saveHistory(CinemaHistory entry) async {
+    saves++;
+    await gate?.future;
+    saved = entry;
+  }
+
+  @override
+  Future<void> saveTitleSources(String key, List<CinemaSourceRef> sources) async {}
 }
 
 // 单独控制统计和各次选集回复的顺序。收到取消后仍允许回包，验证页面自行丢弃旧结果。
@@ -3246,16 +4038,20 @@ class _SwitchService extends Fake implements CinemaService {
   final responses = <Completer<List<CinemaRoad>>>[];
   final cancelled = <String>[];
   final warmed = <String>[];
+  final playbacks = <(String, bool)>[];
+  bool failPlayable = false;
 
   @override
-  final store = _SwitchHistory();
+  final _SwitchHistory store = _SwitchHistory();
 
   @override
   String? enginePreference;
 
   @override
-  Future<CinemaPlayable> playable(String url, {CinemaRule? rule, bool playlist = false, bool fresh = false, Future<void>? cancel}) async =>
-      CinemaPlayable(uri: Uri.parse(url), headers: const {});
+  Future<CinemaPlayable> playable(String url, {CinemaRule? rule, bool fresh = false, Future<void>? cancel}) async {
+    if (failPlayable) throw const CinemaHttpException('取流失败');
+    return CinemaPlayable(uri: Uri.parse(url), headers: const {});
+  }
 
   @override
   void release(CinemaPlayable playable) {}
@@ -3268,6 +4064,9 @@ class _SwitchService extends Fake implements CinemaService {
 
   @override
   Future<Map<String, CinemaSourceStat>> sourceStats() => stats.future;
+
+  @override
+  Future<void> recordPlayback(String ruleId, {required bool ok, Duration? firstFrame}) async => playbacks.add((ruleId, ok));
 
   @override
   Future<List<CinemaRoad>> chapters(CinemaRule rule, String source, {bool fresh = false, Future<void>? cancel, (DateTime, List<CinemaRoad>)? carried}) {
@@ -3317,8 +4116,9 @@ class _FakeEngine implements CinemaEngine {
   _FakeEngine(this.kind, {this.failOpen = false});
   @override
   final CinemaEngineKind kind;
-  final bool failOpen;
+  bool failOpen;
   final opens = <(String, Duration)>[];
+  final seeks = <Duration>[];
   var disposed = false;
   var toggles = 0;
   // 不为空时下一次打开等它完成才返回（模拟原生回调晚到）。
@@ -3360,6 +4160,7 @@ class _FakeEngine implements CinemaEngine {
     if (gate != null) await gate.future;
     if (latest != opens.length) return;
     _state = CinemaEngineState(position: start, duration: const Duration(minutes: 40), playing: true);
+    _playings.add(true);
   }
 
   // 报出画面尺寸（宽高比）。
@@ -3389,10 +4190,13 @@ class _FakeEngine implements CinemaEngine {
   }
 
   @override
-  Future<void> seek(Duration target) async {}
+  Future<void> seek(Duration target) async => seeks.add(target);
 
   @override
-  Future<void> playOrPause() async => toggles++;
+  Future<void> playOrPause() async {
+    toggles++;
+    play(!_state.playing);
+  }
 
   @override
   Future<void> setRate(double rate) async {}
@@ -3429,8 +4233,24 @@ class _FakeWakelock extends WakelockPlusPlatformInterface {
 // 假的系统播放器平台（video_player 的平台接口）：打开即给出已初始化，play 等 playGate 才回来，记下 dispose 了哪些。
 class _FakeVideoPlatform extends VideoPlayerPlatform {
   Completer<void>? playGate;
+  Completer<void>? seekGate;
+  bool applySeek = true;
+  final seeks = <Duration>[];
+  final _positions = <int, Duration>{};
+  bool? preventsSleep;
   final disposed = <int>[];
-  var plays = 0;
+  var plays = 0, pauses = 0;
+  bool isPlaying = false, playWhenReady = false;
+  final speeds = <(int, double)>[];
+
+  void network(int id, {required bool ready}) {
+    isPlaying = ready && playWhenReady;
+    _events[id]!.add(VideoEvent(eventType: VideoEventType.isPlayingStateUpdate, isPlaying: isPlaying));
+  }
+
+  @override
+  Widget buildViewWithOptions(VideoViewOptions options) => const SizedBox.expand();
+
   var _next = 0;
   final _events = <int, StreamController<VideoEvent>>{};
 
@@ -3439,6 +4259,7 @@ class _FakeVideoPlatform extends VideoPlayerPlatform {
 
   @override
   Future<int?> createWithOptions(VideoCreationOptions options) async {
+    preventsSleep = options.videoPlayerOptions?.preventsDisplaySleepDuringVideoPlayback;
     final id = _next++;
     _events[id] = StreamController<VideoEvent>()..add(VideoEvent(eventType: VideoEventType.initialized, duration: const Duration(minutes: 40), size: const Size(1920, 1080)));
     return id;
@@ -3450,11 +4271,15 @@ class _FakeVideoPlatform extends VideoPlayerPlatform {
   @override
   Future<void> play(int playerId) {
     plays++;
+    isPlaying = playWhenReady = true;
     return playGate?.future ?? Future<void>.value();
   }
 
   @override
-  Future<void> pause(int playerId) async {}
+  Future<void> pause(int playerId) async {
+    pauses++;
+    isPlaying = playWhenReady = false;
+  }
 
   @override
   Future<void> setLooping(int playerId, bool looping) async {}
@@ -3463,13 +4288,17 @@ class _FakeVideoPlatform extends VideoPlayerPlatform {
   Future<void> setVolume(int playerId, double volume) async {}
 
   @override
-  Future<void> setPlaybackSpeed(int playerId, double speed) async {}
+  Future<void> setPlaybackSpeed(int playerId, double speed) async => speeds.add((playerId, speed));
 
   @override
-  Future<void> seekTo(int playerId, Duration position) async {}
+  Future<void> seekTo(int playerId, Duration position) {
+    seeks.add(position);
+    if (applySeek) _positions[playerId] = position;
+    return seekGate?.future ?? Future<void>.value();
+  }
 
   @override
-  Future<Duration> getPosition(int playerId) async => Duration.zero;
+  Future<Duration> getPosition(int playerId) async => _positions[playerId] ?? Duration.zero;
 
   @override
   Future<void> setMixWithOthers(bool mixWithOthers) async {}

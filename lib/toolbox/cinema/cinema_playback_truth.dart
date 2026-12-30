@@ -53,7 +53,12 @@ class CinemaPlaybackTruth {
   }
 
   // 换了媒体（换集、换源、重新载入）：还在等的跳转不再算。
-  void reset() => _pending?.finish('cancelled');
+  void reset() {
+    _pending?.finish('cancelled');
+    _pending = null;
+    inputRate = null;
+    _ranges(null);
+  }
 
   void _seeking(String value) {
     final pending = _pending;
@@ -78,7 +83,7 @@ class CinemaPlaybackTruth {
   void _cacheState(String raw) {
     final state = _decodeCacheState(raw);
     final rate = state is Map ? state['raw-input-rate'] : null;
-    inputRate = rate is num && rate >= 0 ? rate.round() : null;
+    inputRate = rate is num && rate.isFinite && rate >= 0 ? rate.round() : null;
     _ranges(_seekableRangesOf(state));
   }
 
@@ -162,11 +167,17 @@ Object? _decodeCacheState(String raw) {
 List<(Duration, Duration)>? _seekableRangesOf(Object? state) {
   final list = state is Map ? state['seekable-ranges'] : null;
   if (list is! List) return null;
+  // Duration 以有符号微秒存储。舍入、裁去负起点后还须保留真实长度。
+  const maxSeconds = 0x7fffffffffffffff ~/ Duration.microsecondsPerSecond;
   Duration at(num seconds) => Duration(milliseconds: (seconds * 10).round() * 100);
-  final ranges = [
-    for (final item in list)
-      if (item is Map && item['start'] is num && item['end'] is num && (item['end'] as num) > (item['start'] as num))
-        (at(((item['start'] as num) < 0 ? 0 : item['start'] as num)), at(item['end'] as num)),
-  ]..sort((a, b) => a.$1.compareTo(b.$1));
+  final ranges = <(Duration, Duration)>[];
+  for (final item in list) {
+    if (item case {'start': num start, 'end': num end}) {
+      if (!start.isFinite || !end.isFinite || end <= 0 || end > maxSeconds || start >= end) continue;
+      final first = at(start < 0 ? 0 : start), last = at(end);
+      if (last > first) ranges.add((first, last));
+    }
+  }
+  ranges.sort((a, b) => a.$1.compareTo(b.$1));
   return ranges.isEmpty && list.isNotEmpty ? null : ranges;
 }

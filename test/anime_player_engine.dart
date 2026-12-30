@@ -62,6 +62,7 @@ void registerEngineTests() {
         expect(platform.source?.uri, local.uri.toString());
         expect(engine.currentUri, local.uri.toString());
         expect(platform.start, start);
+        expect(engine.state.position, start);
         expect(engine.capabilities.audioTracks, isTrue);
         expect((await engine.audioTracks()).single.label, '日语 · ja');
         expect((await engine.videoTracks()).single.label, '720p');
@@ -329,6 +330,8 @@ class _SystemPlatform extends VideoPlayerPlatform {
   Future<void> setPlaybackSpeed(int playerId, double speed) async {}
   @override
   Future<void> seekTo(int playerId, Duration position) async => start = position;
+  @override
+  Future<Duration> getPosition(int playerId) async => start ?? Duration.zero;
   @override
   bool isAudioTrackSupportAvailable() => true;
   @override

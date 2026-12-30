@@ -92,6 +92,42 @@ void main() {
       await store.commit(key);
     }
 
+    test('离线续播带回原剪辑片长与已看状态，切换工作区后旧成品不得提交', () async {
+      await publish(_id(1));
+      await publish(_id(2));
+      await workspace.close();
+      await open();
+      final progress = AnimeWatchProgress(
+        subjectId: flowSubject.subjectId,
+        episodeId: _id(1).episodeId,
+        seasonId: 'season',
+        sourceId: 'source',
+        roadKey: 'main',
+        sourceDigest: _original,
+        positionMs: 1080000,
+        durationMs: 1500000,
+        cutDurationMs: 1440000,
+        completed: true,
+        playbackCompleted: false,
+        updatedAt: DateTime.utc(2026),
+      );
+      final request = AnimePlayLaunchRequest(subject: flowSubject, sourceId: progress.sourceId, progress: progress);
+      final args = (await downloads.offlineArgs(request)).args;
+      expect(args.start, const Duration(minutes: 18));
+      expect(args.resumeProgress, same(progress));
+      expect(args.episode.seasonId, progress.seasonId);
+      final second = args.current!.episodes.firstWhere((entry) => entry.episodeId == _id(2).episodeId);
+      expect(args.current!.canAutoPlayEpisode(second), isTrue);
+      await workspace.close();
+      await open();
+      expect(args.offline!.isCurrent!(), isFalse);
+      expect(args.current!.canAutoPlayEpisode(second), isFalse);
+      await workspace.saveSettings(workspace.currentSettings.copyWith(incognito: true));
+      final private = (await downloads.offlineArgs(request)).args;
+      expect(private.resumeProgress, isNull);
+      expect(private.start, isNull);
+    });
+
     test('重启即续播，隔离其他番和损坏成品，同集原版优先，按集号排序并随集重签 HLS 租约', () async {
       await publish(_id(10));
       await publish(_id(1));

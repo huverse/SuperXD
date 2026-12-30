@@ -147,8 +147,8 @@ class AnimeDanmakuConfig {
 
   // 强制单行，防碰撞时至少保留一个字高和两侧描边。
   double get _padding => math.max(1, strokeWidth);
-  double get _rowHeight =>
-      math.max(fontSize * lineHeight, fontSize.ceilToDouble() + 2 * _padding);
+  double get _glyphHeight => fontSize.ceilToDouble() + 2 * _padding;
+  double get _rowHeight => math.max(fontSize * lineHeight, _glyphHeight);
   int get _duration => (durationSec * _second).round();
   int get _offset => (offsetSec * _second).round();
 }
@@ -277,6 +277,8 @@ class AnimeDanmakuController extends ChangeNotifier {
   int get activeCount => _active.length;
   int get cachedTextCount => _cache.length;
 
+  bool get noSpace => _owner != null && !_size.isEmpty && _height < config._glyphHeight;
+
   List<AnimeDanmakuSnapshot> get snapshot => [
     for (final entry in _active)
       (
@@ -361,8 +363,11 @@ class AnimeDanmakuController extends ChangeNotifier {
     return lo;
   }
 
-  double get _height =>
-      _size.height * math.min(config.area, 1 - config.avoidBottomFraction);
+  // 面积偏好至少容纳一行。字幕避让是硬边界，必要时只缩行间距，不裁字或盖住字幕。
+  double get _height => math.min(
+    _size.height * (1 - config.avoidBottomFraction),
+    math.max(_size.height * config.area, config._rowHeight),
+  );
 
   void _attach(TickerProvider owner, Size size, bool enabled) {
     if (_disposed) return;
@@ -427,9 +432,11 @@ class AnimeDanmakuController extends ChangeNotifier {
     if (_enabled &&
         visible &&
         !_size.isEmpty &&
+        !noSpace &&
         config.maxOnScreen > 0 &&
         config.maxPerSecond > 0) {
-      _lanes = List.filled((_height / config._rowHeight).floor(), null);
+      final laneCount = math.max(1, (_height / config._rowHeight).floor());
+      _lanes = List.filled(laneCount, null);
       // 屏幕旋转或调整外观只重排在屏项。保留行程比例和限流窗口，暂停时也能预览。
       if (_lanes.isNotEmpty && reflow) {
         final sample = clock._sample();
@@ -526,7 +533,8 @@ class AnimeDanmakuController extends ChangeNotifier {
     final lane = _chooseLane(item.mode, glyph.width, start);
     if (lane == null) return false;
     glyph.pins++;
-    final y = lane * config._rowHeight + (config._rowHeight - glyph.height) / 2;
+    final rowHeight = math.min(_height, config._rowHeight);
+    final y = lane * rowHeight + (rowHeight - glyph.height) / 2;
     final entry = _Active(item, glyph, lane, start, y);
     _lanes[lane] = entry;
     _active.add(entry);

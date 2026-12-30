@@ -110,8 +110,24 @@ class AnimeService extends ChangeNotifier {
         settings.bangumiHostMode != AnimeBangumiHostMode.official;
   }
 
+  // 清除工作区时只撤回播放器的弹层，保留正在发起清除的设置页。
+  final _playerOverlays = <VoidCallback>{};
+
+  VoidCallback watchPlayerReset(VoidCallback dismiss) {
+    _playerOverlays.add(dismiss);
+    return () => _playerOverlays.remove(dismiss);
+  }
+
+  void _dismissPlayers() {
+    for (final dismiss in _playerOverlays.toList()) {
+      dismiss();
+    }
+    _playerOverlays.clear();
+  }
+
   void dismissPages() {
     cancelPreparation();
+    _dismissPlayers();
     for (final route in _pages.toList().reversed) {
       if (route.isActive) route.navigator?.removeRoute(route);
     }
@@ -969,6 +985,7 @@ class AnimeService extends ChangeNotifier {
 
   Future<bool> clearAll() => _run('clear_all', () async {
     _dataGeneration++;
+    _dismissPlayers();
     final onCleared = ports.onCleared;
     try {
       await Future.wait([
@@ -1015,6 +1032,7 @@ class AnimeService extends ChangeNotifier {
   void dispose() {
     if (_closing != null) return;
     _dataGeneration++;
+    _dismissPlayers();
     cancelPreparation();
     _onlyDownloaded = false;
     _removedFollows = const {};

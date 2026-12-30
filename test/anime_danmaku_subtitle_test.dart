@@ -884,6 +884,29 @@ void _overlayTests() {
       expect(c.snapshot.first.bounds.overlaps(c.snapshot.last.bounds), isFalse);
     });
 
+    testWidgets('最小显示区域仍保留一轨，避让字幕只能压缩行距', (tester) async {
+      final c = await _playDanmaku(
+        tester,
+        [line('甲', 0, top), line('乙', 0, top)],
+        config: AnimeDanmakuConfig(area: .125, fontSize: 48),
+      );
+      expect(c.snapshot.single.lane, 0);
+      expect(c.snapshot.single.bounds.bottom, lessThanOrEqualTo(48 * 1.6));
+      c.config = AnimeDanmakuConfig(area: .125, fontSize: 48, avoidBottomFraction: .84);
+      final remaining = c.snapshot.single.bounds;
+      expect(remaining.top, isNonNegative);
+      expect(remaining.bottom, lessThanOrEqualTo(360 * .16));
+      for (final avoid in [.9, 1.0]) {
+        c.config = AnimeDanmakuConfig(area: .125, fontSize: 48, avoidBottomFraction: avoid);
+        expect(c.noSpace, isTrue);
+        expect(c.snapshot, isEmpty);
+        _expectNoTicker(tester, c);
+      }
+      c.config = AnimeDanmakuConfig(area: .125, fontSize: 48);
+      expect(c.noSpace, isFalse);
+      expect(c.snapshot.single.lane, 0);
+    });
+
     testWidgets('只有一轨时，同速且留足距离的两条滚动能安全复用', (tester) async {
       final c = await _playDanmaku(tester, [
         line('甲'),
