@@ -178,20 +178,42 @@ void main() {
       await _fixture('page.png').copy(p.join(chapter.path, '0.png'));
     }
     await workspace.scanLocal();
-    final chapters = await workspace.chapters(first.mangaId);
+    // 离线索引只作展示快照，邻章筛选后重新批查，不改变跳章的复验条件。
+    final id = first.mangaId;
+    await workspace.close();
+    final db = MangaDatabase(p.join(base.path, 'manga.db'));
+    await db.open();
+    try {
+      await db.raw.execute('''
+        INSERT INTO offline_chapter(chapter_id,manga_id,page_count,bytes,as_cbz,pinned,published_at)
+        SELECT id,manga_id,1,100,1,0,'2026-01-01T00:00:00Z' FROM chapter WHERE chapter_number IN (1,5,7)''');
+    } finally {
+      await db.close();
+    }
+    await open();
+    final chapters = await workspace.chapters(id);
     final current = chapters.singleWhere((c) => c.chapterNumber == 5);
     final next = chapters.singleWhere((c) => c.chapterNumber == 7);
-    final session = await workspace.openChapter(current.id);
+    const byNumber = MangaChapterFilter(sort: MangaChapterSort.number);
+    expect(await workspace.chapterRank(id, current.id, filter: byNumber), (rank: 2, total: 4));
+    final session = await workspace.openChapter(current.id, prefetch: true);
+    expect(session.offlineChapterIds, {current.id, next.id});
+    expect(session.next!.offline, isFalse);
+    expect(await workspace.canReuseReaderPrefetch(session), isTrue);
     expect((session.previous!.chapterNumber, session.next!.chapterNumber), (2, 7));
     expect((session.missingBefore, session.missingAfter), (2, 1));
     expect((await workspace.openChapter(first.id)).previous, isNull);
     expect((await workspace.openChapter(next.id)).next, isNull);
     await workspace.setChapter(first.id, bookmark: true);
     await workspace.setChapter(next.id, bookmark: true);
-    final filtered = await workspace.openChapter(
-      current.id,
-      filter: const MangaChapterFilter(sort: MangaChapterSort.number, bookmarked: MangaFilter.include),
+    final filtered = await workspace.refreshReaderNeighbors(
+      session,
+      const MangaChapterFilter(sort: MangaChapterSort.number, bookmarked: MangaFilter.include),
     );
+    expect(filtered.offlineChapterIds, {first.id, current.id, next.id});
+    expect(session.offlineChapterIds, {current.id, next.id});
+    expect(await workspace.canReuseReaderPrefetch(session), isFalse);
+    expect(await workspace.canReuseReaderPrefetch(filtered), isTrue);
     expect((filtered.previous!.id, filtered.next!.id), (first.id, next.id));
     expect((filtered.missingBefore, filtered.missingAfter), (0, 0));
   });

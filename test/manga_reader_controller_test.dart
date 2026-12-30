@@ -558,6 +558,26 @@ void main() {
     await reader.close();
   });
 
+  testWidgets('调速入口只记录本章实际启动，暂停和失败留章保留，成功切章重置', (tester) async {
+    setupReader();
+    reader.toggleAutoScroll();
+    expect(reader.autoScrollUsed, isFalse);
+    await reader.load();
+    reader.toggleAutoScroll();
+    reader.pauseAutoScroll();
+    expect(reader.autoScrollUsed, isTrue);
+    workspace.indexedDownloads.add(3);
+    workspace.movedDownloads.add(3);
+    await reader.changeChapter(true);
+    expect(reader.session!.chapter.id, 2);
+    expect(reader.autoScrollUsed, isTrue);
+    workspace.movedDownloads.clear();
+    await reader.changeChapter(true);
+    expect(reader.session!.chapter.id, 3);
+    expect(reader.autoScrollUsed, isFalse);
+    await reader.close();
+  });
+
   testWidgets('自动翻页采用本书间隔，读到末章最后一页即停止', (tester) async {
     setupReader();
     workspace.lastChapter = true;

@@ -572,6 +572,7 @@ final class MangaReaderChapterSession {
     this.anchor,
     this.previous,
     this.next,
+    this.offlineChapterIds = const {},
     this.missingBefore = 0,
     this.missingAfter = 0,
     this.onClose,
@@ -583,6 +584,9 @@ final class MangaReaderChapterSession {
   final MangaChapterAnchor? anchor;
   final MangaChapterRecord? previous;
   final MangaChapterRecord? next;
+
+  /// 当前章和相邻章的离线图标快照。切章仍须核对最新下载索引和文件。
+  final Set<int> offlineChapterIds;
   final int missingBefore;
   final int missingAfter;
 

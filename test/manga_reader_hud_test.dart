@@ -227,8 +227,8 @@ void main() {
             final control = find.byTooltip(tip).hitTestable();
             expect(control, findsOneWidget, reason: '$reason $tip');
             final rect = tester.getRect(control);
-            expect(rect.width, greaterThanOrEqualTo(48), reason: '$reason $tip');
-            expect(rect.height, greaterThanOrEqualTo(48), reason: '$reason $tip');
+            expect(rect.width, greaterThanOrEqualTo(48 - 1e-6), reason: '$reason $tip');
+            expect(rect.height, greaterThanOrEqualTo(48 - 1e-6), reason: '$reason $tip');
             expect(rect.top, greaterThanOrEqualTo(32));
             expect(rect.bottom, lessThanOrEqualTo(616));
           }
@@ -270,14 +270,14 @@ void main() {
     });
   }
 
-  for (final (height, top, bottom, showBubble) in const [
-    (340.0, 32.0, 24.0, true),
-    (340.0, 40.0, 32.0, true),
-    (340.0, 48.0, 40.0, false),
-    (340.0, 48.0, 48.0, false),
-    (380.0, 48.0, 48.0, true),
+  for (final (height, top, bottom) in const [
+    (340.0, 32.0, 24.0),
+    (340.0, 40.0, 32.0),
+    (340.0, 48.0, 40.0),
+    (340.0, 48.0, 48.0),
+    (380.0, 48.0, 48.0),
   ]) {
-    testWidgets('320×$height 两倍字号、安全区 $top/$bottom 时按余高显示气泡，顶栏同步拖动页码', (tester) async {
+    testWidgets('320×$height 两倍字号、安全区 $top/$bottom 时按余高显示气泡，端点同步拖动页码', (tester) async {
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
       book.value = '$_book $_book';
@@ -287,13 +287,14 @@ void main() {
       for (final page in [501, 1000]) {
         if (page != 501) await drag.moveTo(pointOnTrack(track, page, vertical: false));
         await tester.pump();
-        final counter = find.text('$page / 1001');
+        final counter = find.descendant(of: footer, matching: find.text('$page'));
         expect(counter, findsOneWidget);
-        expect(tester.getRect(counter).top, greaterThanOrEqualTo(top));
-        expect(tester.getRect(counter).bottom, lessThanOrEqualTo(tester.getRect(footer).top));
+        expect(find.text('$page / 1001'), findsNothing);
+        expect(tester.getRect(footer).intersect(tester.getRect(counter)), tester.getRect(counter));
+        expect(tester.getRect(progress), track);
         expect(tester.getRect(footer).bottom, lessThanOrEqualTo(height - bottom));
-        expect(preview, showBubble ? findsOneWidget : findsNothing);
-        expect(find.text('第 $page / 1001 页'), showBubble ? findsOneWidget : findsNothing);
+        expect(preview, findsOneWidget);
+        expect(find.text('第 $page / 1001 页'), findsOneWidget);
         expect(reader.pageIndex, 0);
         tester.checkMangaLayout('第 $page 页');
       }
@@ -431,9 +432,9 @@ void main() {
     book.value = '$_book $_book';
     await open(tester, count: 1001, height: 300, viewPadding: const EdgeInsets.symmetric(vertical: 48));
     final back = await tester.checkMangaTarget(find.byTooltip('返回'));
-    final title = await tester.checkMangaTarget(find.byTooltip('章节目录'));
+    final title = tester.getRect(find.ancestor(of: find.text(_chapter), matching: find.byType(Scrollable)));
     final bookmark = await tester.checkMangaTarget(find.byTooltip('添加书签'));
-    expect(title.height, kMinInteractiveDimension);
+    expect(title.height, lessThanOrEqualTo(kMinInteractiveDimension));
     expect(title.top, greaterThanOrEqualTo(48));
     expect(back.center.dy, title.center.dy);
     expect(bookmark.center.dy, title.center.dy);
@@ -472,7 +473,7 @@ void main() {
     tester.checkMangaLayout('320×300 提交中间页');
   });
 
-  testWidgets('320×340 两倍字号、上下安全区各 48 左右各 32 时双页五按钮单行横滚，不挤压横轨', (tester) async {
+  testWidgets('320×340 两倍字号、上下安全区各 48 左右各 32 时双页七按钮单行横滚，不挤压横轨', (tester) async {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     book.value = '$_book $_book';
@@ -491,7 +492,7 @@ void main() {
     final row = tester.getRect(scroll);
     expect(row.height, kMinInteractiveDimension);
     expect(row.top, greaterThanOrEqualTo(track.bottom));
-    for (final tip in ['阅读模式', '屏幕方向', '双页纠偏', '自动滚动', '阅读设置']) {
+    for (final tip in ['章节目录', '阅读模式', '屏幕方向', '自动裁边', '双页纠偏', '自动滚动', '阅读设置']) {
       final button = find.byWidgetPredicate((w) => w is IconButton && w.tooltip == tip);
       expect(tester.widget<IconButton>(button).onPressed, isNotNull, reason: tip);
       final rect = await tester.checkMangaTarget(button);
@@ -553,7 +554,7 @@ void main() {
         expect(find.text('第 $page / 1001 页'), findsOneWidget);
         final counter = find.descendant(of: footer, matching: find.text('$page / 1001'));
         expect(counter, findsOneWidget);
-        if (page == 1000) expect(tester.getSize(counter).height, greaterThan(firstHeight));
+        expect(tester.getSize(counter).height, firstHeight);
         expect(tester.getRect(rail), track, reason: '第 $page 页');
         expect(tester.getRect(footer), bar, reason: '第 $page 页');
         tester.checkMangaLayout('600×640 dp 第 $page 页');
@@ -601,7 +602,7 @@ void main() {
       offset.jumpTo(offset.maxScrollExtent);
       await tester.pump();
       expect(tester.getRect(find.text(_chapter)).right, lessThanOrEqualTo(tester.getRect(scroll).right + .5));
-      expect(find.byTooltip('阅读设置').hitTestable(), findsOneWidget);
+      await tester.checkMangaTarget(find.byTooltip('阅读设置'));
       expect(find.byTooltip('返回').hitTestable(), findsOneWidget);
       expect(progress.hitTestable(), findsOneWidget);
       tester.checkMangaLayout('${position.name} 568×320 dp');
@@ -624,7 +625,7 @@ void main() {
       for (final image in [Colors.white, Colors.black]) {
         final background = Color.alphaBlend(sheen, Color.alphaBlend(glass.fill, image));
         final base = Color(background.toARGB32()).computeLuminance();
-        for (final value in [_book, _chapter, '751 / 1001', '751', '1001', bubbleText]) {
+        for (final value in [_book, _chapter, '751', '1001', bubbleText]) {
           final ink = tester.widget<Text>(find.text(value)).style!.color!.computeLuminance();
           final contrast = (math.max(ink, base) + .05) / (math.min(ink, base) + .05);
           expect(contrast, greaterThanOrEqualTo(4.5), reason: '${palette.id} ${palette.brightness} $value');

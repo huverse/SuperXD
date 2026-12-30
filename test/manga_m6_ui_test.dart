@@ -295,6 +295,8 @@ class _Reader extends Fake implements MangaReaderController {
   MangaReaderPageProbe? probe(int index) => MangaReaderPageProbe(width: index == 0 ? 500 : 720, height: 900);
   @override
   Rect? crop(int index) => null;
+  @override
+  bool pageFailed(int index) => false;
 }
 
 void main() {

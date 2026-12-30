@@ -51,6 +51,7 @@
 - manga_remote_models.dart 的 MangaDownloadTask 以 instanceId 标识所属图源实例。MangaDownloadFailureReason 区分认证、交互验证、限流、内容及存储故障，兼容旧任务的固定错误提示。
 - MangaRemoteCoverRef 与 MangaRemotePageItem 按实例、地址、规范化请求头及可选解密声明（算法、IV 布局和密钥）生成缓存键。manga_workspace_port.dart 的 resolveRemoteCover 仅返回已核验的本机路径。
 - manga_reader_models.dart 定义阅读偏好（含双击缩放与缩放后先平移）、单漫设置、章节会话、原图锚点、进度提交和瓦片契约。新增偏好为默认值时省略，保持旧侧车摘要。读图与验图共用 MangaReaderPageProbe.maxWorkingBytes。会话的 onClose 在页面句柄归还后释放阅读租约。写 viewer_flags 只替换模式或方向对应的位。
+- manga_workspace_port.dart 的 chapterRank 与 chapters 共用排序与过滤，返回零基排位和总数，未命中时排位为空。manga_reader_models.dart 的 offlineChapterIds 仅供过渡卡展示，不作为开章凭据。
 - manga_workspace_port.dart 的 canReuseReaderPrefetch 核对预读交接。openChapter 的 requireDownload 强制下载复验，verifyIndexedDownload 让邻章按当前离线索引核对文件。
 - MangaImageDescrambleSpec 在 manga_reader_models.dart 校验几何、置换、种子和变换，块数上限见 maxBlocks。manga_plugin_models.dart 的 decodePage 同时校验图片权限和声明。
 - manga_reader_geometry.dart 管 EXIF 坐标变换、整页底图与瓦片规划、拆页和双页配对、裁边、翻页热区与预取窗口。底图预算见 planReaderBaseTile，巨图仅取瓦片。MangaByteLruCache 按字节预留、修正和淘汰，缩容时在用条目保留至归还。缓存上限见 standardBytes 与 lowMemoryBytes。
