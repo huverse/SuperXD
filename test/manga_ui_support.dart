@@ -6,6 +6,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/display_orientation.dart';
+import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
@@ -25,6 +26,19 @@ Finder mangaActionButton(String label) => find.ancestor(
 
 // 让单章失败可重复地落在批次边界，核对详情与更新页只重试尚未提交的部分。
 mixin MangaBatchWrites implements MangaWorkspacePort {
+  final chapterFilterOverrides = <int, int?>{};
+  final favoriteTitles = <int, String>{};
+
+  @override
+  Future<void> saveMangaChapterFilter(int mangaId, MangaChapterFilter? filter, {Set<String>? excludedScanlators}) async {
+    if (excludedScanlators != null) await setExcludedScanlators(mangaId, Set.of(excludedScanlators));
+    chapterFilterOverrides[mangaId] = filter == null ? null : MangaChapterFilterCodec.encode(filter);
+  }
+
+  @override
+  Future<int?> findExactFavoriteByTitle(String title, {required int excludeMangaId}) async =>
+      favoriteTitles.entries.where((e) => e.key != excludeMangaId && e.value == title).firstOrNull?.key;
+
   @override
   Future<void> setChapters(
     Set<int> chapterIds, {

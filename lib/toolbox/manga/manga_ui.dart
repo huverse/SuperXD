@@ -765,6 +765,15 @@ String mangaLanguageLabel(String language) => switch (mangaLanguageCode(language
   _ => language,
 };
 
+String mangaShortLanguageLabel(String language) => switch (mangaLanguageCode(language)) {
+  'zh' => '中',
+  'zh-hant' || 'zh-hk' => '繁',
+  'en' => '英',
+  'ja' => '日',
+  'ko' => '韩',
+  _ => language.toUpperCase(),
+};
+
 String mangaStatusLabel(MangaStatus status) => switch (status) {
   MangaStatus.unknown => '未知',
   MangaStatus.ongoing => '连载中',

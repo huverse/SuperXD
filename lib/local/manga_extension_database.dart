@@ -868,6 +868,7 @@ extension MangaExtensionDatabase on MangaDatabase {
       chapters: chapters,
       book: MangaRecord(
         id: id,
+        chapterFilterOverride: row['chapter_filter_override'] as int?,
         data: mangaFromRow(row, excludedScanlators: excluded.map((e) => e['scanlator'] as String)),
         coverPath: preview ? await mangaCoverPath(baseDirectory, row) : null,
         customCover: row['custom_cover_path'] != null,

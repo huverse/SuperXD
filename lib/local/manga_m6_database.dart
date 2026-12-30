@@ -195,6 +195,7 @@ extension MangaM6Database on MangaDatabase {
 
   Future<MangaSidecarPayload> extractSidecarPayload() async {
     final settings = <String, MangaBookReaderSettings>{};
+    final filters = <String, int?>{};
     final anchors = <String, MangaChapterAnchor>{};
     var budget = 16 << 20;
     Future<void> collect(String sql, {required bool anchor}) async {
@@ -205,9 +206,9 @@ extension MangaM6Database on MangaDatabase {
         for (final row in rows) {
           final book = _component(row['book'] as String);
           final key = [row['source_id'], book, if (anchor) _component(row['chapter'] as String)].join('::');
-          budget -= utf8.encode(key).length + (anchor ? 64 + utf8.encode(row['revision'] as String).length : 48);
-          if (budget < 0) throw const MangaException(MangaErrorCode.budgetExceeded, '漫画侧车超过限额');
+          final keyBytes = utf8.encode(key).length;
           if (anchor) {
+            budget -= keyBytes + 64 + utf8.encode(row['revision'] as String).length;
             anchors[key] = MangaChapterAnchor(
               pageIndex: row['page_index'] as int,
               revision: row['revision'] as String,
@@ -216,13 +217,20 @@ extension MangaM6Database on MangaDatabase {
               y: (row['y'] as num).toDouble(),
               half: row['half'] == null ? null : PageHalf.values.byName(row['half'] as String),
             );
+          } else if (row.containsKey('chapter_filter_override')) {
+            budget -= keyBytes + 8;
+            final value = row['chapter_filter_override'] as int?;
+            if (value != null) MangaChapterFilterCodec.decode(value);
+            filters[key] = value;
           } else {
+            budget -= keyBytes + 48;
             settings[key] = MangaBookReaderSettings(
               viewerFlags: row['flags'] as int,
               doublePageShift: row['double_page_shift'] == 1,
               autoScrollSeconds: row['auto_scroll_seconds'] as int?,
             );
           }
+          if (budget < 0) throw const MangaException(MangaErrorCode.budgetExceeded, '漫画侧车超过限额');
         }
         cursor = rows.last['cursor'] as int;
       }
@@ -233,6 +241,14 @@ extension MangaM6Database on MangaDatabase {
         p.double_page_shift,p.auto_scroll_seconds
       FROM manga_book_reader_pref p JOIN manga m ON m.id=p.manga_id
       WHERE p.manga_id>? ORDER BY p.manga_id LIMIT 64''', anchor: false);
+    // 章节筛选和明确复位各走自己的稀疏索引，未改阅读器偏好的书也能单独导出。
+    await collect('''
+      SELECT id AS cursor,source_id,remote_url AS book,chapter_filter_override
+      FROM manga WHERE id>? AND chapter_filter_override IS NOT NULL ORDER BY id LIMIT 64''', anchor: false);
+    await collect('''
+      SELECT r.manga_id AS cursor,m.source_id,m.remote_url AS book,NULL AS chapter_filter_override
+      FROM manga_chapter_filter_reset r JOIN manga m ON m.id=r.manga_id
+      WHERE r.manga_id>? ORDER BY r.manga_id LIMIT 64''', anchor: false);
     await collect('''
       SELECT a.chapter_id AS cursor,m.source_id,m.remote_url AS book,c.remote_url AS chapter,
         a.page_index,a.revision,a.sequence,a.x,a.y,a.half
@@ -243,6 +259,7 @@ extension MangaM6Database on MangaDatabase {
       libraryPref: (await preferences()).copyWith(downloadedOnly: false),
       readerPref: await readerPreferences(),
       bookReaderSettings: settings,
+      chapterFilterOverrides: filters,
       chapterAnchors: anchors,
       readingDaily: [
         for (final row in daily)
@@ -316,6 +333,13 @@ extension MangaM6Database on MangaDatabase {
           SELECT id,?,? FROM manga WHERE source_id=? AND remote_url=?''',
           [pref.doublePageShift ? 1 : 0, pref.autoScrollSeconds, ...parts],
         );
+      }
+      await batch.commit(noResult: true);
+    }
+    for (final group in mangaChunks(payload.chapterFilterOverrides.entries)) {
+      final batch = tx.batch();
+      for (final item in group) {
+        _writeChapterFilter(batch, item.value, bookKey: _keyParts(item.key, 2));
       }
       await batch.commit(noResult: true);
     }

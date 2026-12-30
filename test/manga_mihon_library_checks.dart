@@ -104,7 +104,7 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
       id: 8, title: '星图', totalCount: 13, unreadCount: 11, offlineCount: 2, language: 'zh',
       recentChapterName: '第66话', lastPageRead: 1,
     );
-    const enabled = MangaModuleSettings(showLanguageBadge: true, showContinueButton: true);
+    const enabled = MangaModuleSettings(portraitColumns: 2, showLanguageBadge: true, showContinueButton: true);
     MangaLibraryEntry? resumed;
     Future<void> show(MangaModuleSettings settings, {bool list = false, bool selecting = false}) async {
       await tester.pumpWidget(MaterialApp(
@@ -129,7 +129,7 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
       await tester.pumpAndSettle();
     }
 
-    final badges = [find.text('11'), find.byIcon(CampusIcons.download), find.byIcon(CampusIcons.folder), find.text('zh')];
+    final badges = [find.text('11'), find.byIcon(CampusIcons.download), find.byIcon(CampusIcons.folder), find.text('中')];
     final switches = [
       enabled.copyWith(showUnreadBadge: false),
       enabled.copyWith(showDownloadedBadge: false),
@@ -157,7 +157,7 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     expect(find.byTooltip('继续阅读'), findsNothing);
   });
 
-  testWidgets('未读与本地各有独立角标，极窄列只横向滚动角标', (tester) async {
+  testWidgets('未读与本地各有独立角标，极窄列从末尾整枚省略并保留读屏', (tester) async {
     Future<void> show(double width) async {
       await tester.pumpWidget(MaterialApp(
         theme: campusTheme(),
@@ -179,7 +179,10 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     expect((tester.widget<Container>(folder).decoration! as BoxDecoration).color, Colors.black.withValues(alpha: .68));
     await show(42);
     final scroll = find.descendant(of: cover, matching: find.byType(SingleChildScrollView));
-    expect(tester.widget<SingleChildScrollView>(scroll).scrollDirection, Axis.horizontal);
+    expect(scroll, findsNothing);
+    expect(number, findsOneWidget);
+    expect(find.byIcon(CampusIcons.folder), findsNothing);
+    expect(find.bySemanticsLabel('未读 1，本地'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

@@ -250,6 +250,134 @@ final class MangaChapterFilter {
   final bool skipDuplicates;
 }
 
+/// Mihon 的 chapter_flags 只用于交换。未实现的过滤、显示选项及未知位原样保留。
+abstract final class MihonChapterFlags {
+  static const direction = 0x001;
+  static const descending = 0;
+  static const ascending = 0x001;
+  static const readMask = 0x006;
+  static const unread = 0x002;
+  static const read = 0x004;
+  static const downloadMask = 0x018;
+  static const downloaded = 0x008;
+  static const notDownloaded = 0x010;
+  static const bookmarkMask = 0x060;
+  static const bookmarked = 0x020;
+  static const notBookmarked = 0x040;
+  static const sortMask = 0x300;
+  static const sourceOrder = 0;
+  static const number = 0x100;
+  static const uploadDate = 0x200;
+  static const alphabetical = 0x300;
+  static const display = 0x100000;
+  static const thumbnail = 0x200000;
+  static const filters = readMask | bookmarkMask;
+  static const supported = filters | direction | sortMask;
+}
+
+/// 本机与加密侧车共用固定编码。空值表示未设置，0 是显式的图源顺序。
+/// 只保存详情选择，阅读时的跳过策略和临时显示已排除组不参与交换。
+abstract final class MangaChapterFilterCodec {
+  static int encode(MangaChapterFilter filter) {
+    final sort = switch (filter.sort) {
+      MangaChapterSort.sourceOrder => 0,
+      MangaChapterSort.number => 1,
+      MangaChapterSort.uploadDate => 2,
+      MangaChapterSort.fetchDate => 3,
+    };
+    return sort | (filter.descending ? 4 : 0) | (_state(filter.unread) << 3) | (_state(filter.bookmarked) << 5);
+  }
+
+  static int _state(MangaFilter filter) => switch (filter) {
+    MangaFilter.any => 0,
+    MangaFilter.include => 1,
+    MangaFilter.exclude => 2,
+  };
+
+  static MangaChapterFilter decode(int value) {
+    const invalid = FormatException('章节筛选设置无效');
+    if (value < 0 || value > 0x7f) throw invalid;
+    MangaFilter state(int bits) => switch (bits & 3) {
+      0 => MangaFilter.any,
+      1 => MangaFilter.include,
+      2 => MangaFilter.exclude,
+      _ => throw invalid,
+    };
+    return MangaChapterFilter(
+      sort: switch (value & 3) {
+        0 => MangaChapterSort.sourceOrder,
+        1 => MangaChapterSort.number,
+        2 => MangaChapterSort.uploadDate,
+        _ => MangaChapterSort.fetchDate,
+      },
+      descending: value & 4 != 0,
+      unread: state(value >> 3),
+      bookmarked: state(value >> 5),
+    );
+  }
+
+  /// 只用于标准包新书。旧库不会从原始交换位推断用户选择。
+  static MangaChapterFilter? fromMihon(int? chapterFlagsInFile) {
+    if (chapterFlagsInFile == null) return null;
+    final flags = chapterFlagsInFile & MihonChapterFlags.supported;
+    final unread = switch (flags & MihonChapterFlags.readMask) {
+      MihonChapterFlags.unread => MangaFilter.include,
+      MihonChapterFlags.read => MangaFilter.exclude,
+      _ => MangaFilter.any,
+    };
+    final bookmarked = switch (flags & MihonChapterFlags.bookmarkMask) {
+      MihonChapterFlags.bookmarked => MangaFilter.include,
+      MihonChapterFlags.notBookmarked => MangaFilter.exclude,
+      _ => MangaFilter.any,
+    };
+    final sort = switch (flags & MihonChapterFlags.sortMask) {
+      MihonChapterFlags.sourceOrder => MangaChapterSort.sourceOrder,
+      MihonChapterFlags.number => MangaChapterSort.number,
+      MihonChapterFlags.uploadDate => MangaChapterSort.uploadDate,
+      _ => null, // 字母排序没有对应项，不能解释成获取时间。
+    };
+    final ascending = flags & MihonChapterFlags.direction == MihonChapterFlags.ascending;
+    if ((sort == null || sort == MangaChapterSort.sourceOrder && !ascending) &&
+        unread == MangaFilter.any && bookmarked == MangaFilter.any) {
+      return null;
+    }
+    // Mihon 的图源降序对应 SQL source_order ASC。目录和邻章均直接使用 SQL 方向。
+    return MangaChapterFilter(
+      sort: sort ?? MangaChapterSort.number,
+      descending: sort != null && (sort == MangaChapterSort.sourceOrder ? ascending : !ascending),
+      unread: unread,
+      bookmarked: bookmarked,
+    );
+  }
+
+  /// 获取时间只在本机和侧车表达，不改写标准包原有的排序和方向。
+  static int mihonMask(MangaChapterFilter? filter) =>
+      filter?.sort == MangaChapterSort.fetchDate ? MihonChapterFlags.filters : MihonChapterFlags.supported;
+
+  static int mihonBits(MangaChapterFilter? filter) {
+    if (filter == null) return 0;
+    final unread = switch (filter.unread) {
+      MangaFilter.any => 0,
+      MangaFilter.include => MihonChapterFlags.unread,
+      MangaFilter.exclude => MihonChapterFlags.read,
+    };
+    final bookmarked = switch (filter.bookmarked) {
+      MangaFilter.any => 0,
+      MangaFilter.include => MihonChapterFlags.bookmarked,
+      MangaFilter.exclude => MihonChapterFlags.notBookmarked,
+    };
+    final sort = switch (filter.sort) {
+      MangaChapterSort.sourceOrder => MihonChapterFlags.sourceOrder,
+      MangaChapterSort.number => MihonChapterFlags.number,
+      MangaChapterSort.uploadDate => MihonChapterFlags.uploadDate,
+      MangaChapterSort.fetchDate => null,
+    };
+    if (sort == null) return unread | bookmarked;
+    final ascending = filter.sort == MangaChapterSort.sourceOrder ? filter.descending : !filter.descending;
+    return unread | bookmarked | sort | (ascending ? MihonChapterFlags.ascending : MihonChapterFlags.descending);
+  }
+}
+
 final class MangaLibraryEntry {
   const MangaLibraryEntry({
     required this.id,
@@ -375,6 +503,7 @@ final class MangaRecord {
   const MangaRecord({
     required this.id,
     required this.data,
+    this.chapterFilterOverride,
     this.sourceName = '本地',
     this.remoteInstanceId,
     this.coverPath,
@@ -395,6 +524,9 @@ final class MangaRecord {
 
   /// 只含漫画自身字段与排除列表。章节和历史另行分页查询。
   final BackupManga data;
+  final int? chapterFilterOverride;
+  MangaChapterFilter? get savedChapterFilter =>
+      chapterFilterOverride == null ? null : MangaChapterFilterCodec.decode(chapterFilterOverride!);
   final String sourceName;
 
   /// 本机同步后才有实例。空串表示图源已移除、仍有离线章，null 表示本地书或未绑定的备份。

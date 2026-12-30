@@ -274,6 +274,10 @@ final class MangaBackupMerge {
     );
     final values = mangaRow(book)..['language'] = language;
     if (rows.isEmpty) {
+      // 只有首次建书才从标准位推断偏好。旧书补齐资料时，未设置或已复位也以本机为准。
+      if (MangaChapterFilterCodec.fromMihon(book.chapterFlagsInFile) case final filter?) {
+        values['chapter_filter_override'] = MangaChapterFilterCodec.encode(filter);
+      }
       checkMangaRow(values, book: true);
       return _db.insert('manga', values);
     }
@@ -288,7 +292,10 @@ final class MangaBackupMerge {
     final update = <String, Object?>{};
     if (old['initialized'] == 0 && book.initialized) {
       update.addAll(values);
-      for (final key in ['viewer', 'viewer_flags', 'chapter_flags', 'notes', 'search_notes', 'favorite_modified_at']) {
+      for (final key in [
+        'viewer', 'viewer_flags', 'chapter_flags', 'chapter_filter_override',
+        'notes', 'search_notes', 'favorite_modified_at',
+      ]) {
         update.remove(key);
       }
     }

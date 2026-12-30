@@ -403,6 +403,8 @@ abstract interface class MangaWorkspacePort
   Future<MangaRecord?> manga(int mangaId);
   /// 仅查当前书架。优先按 Bangumi 书籍编号，其次按完整书名查找。
   Future<int?> findLibraryManga(String title, {int? bangumiBookId});
+  /// [人工决策-2026-12-30 21:04:24] 入架只提示书名完全一致的收藏。保留大小写和空格，排除当前书。
+  Future<int?> findExactFavoriteByTitle(String title, {required int excludeMangaId});
   Future<List<MangaChapterRecord>> chapters(
     int mangaId, {
     MangaChapterFilter filter = const MangaChapterFilter(),
@@ -414,6 +416,9 @@ abstract interface class MangaWorkspacePort
   Future<void> setNotes(int mangaId, String notes);
   Future<void> setCover(int mangaId, File? file);
   Future<void> setExcludedScanlators(int mangaId, Set<String> scanlators);
+  /// [人工决策-2026-12-30 21:04:24] 章节筛选和排序按书记忆。
+  /// null 重置本书章节偏好。未传排除组时保留原值，传空集合时清空。
+  Future<void> saveMangaChapterFilter(int mangaId, MangaChapterFilter? filter, {Set<String>? excludedScanlators});
   Future<void> setChapter(int chapterId, {bool? read, bool? bookmark});
   /// 每批提交后通知已生效的章节。后续批次失败时仅重试剩余项。
   Future<void> setChapters(
@@ -429,6 +434,9 @@ abstract interface class MangaWorkspacePort
   Future<int> createCategory(String name);
   Future<void> renameCategory(int id, String name);
   Future<void> moveCategory(int id, int delta);
+  /// [人工决策-2026-12-30 21:04:24] 用户分类支持拖动排序，保留读屏上移和下移。
+  /// 按拖动前有序快照校验整组身份，两份列表均不含默认分类。
+  Future<void> reorderCategories(List<({int id, String name})> expectedOrder, List<int> orderedIds);
   Future<void> deleteCategory(int id);
 
   /// 未指定的分类保持不变。默认分类由未分配任何用户分类推导。
@@ -461,6 +469,9 @@ abstract interface class MangaWorkspacePort
 
   /// 返回书架上本地图源的目录名。元数据中的显示名可能与落盘身份不同。
   Future<List<String>> localMangaTitles();
+
+  /// 按导入使用的目录键核对本地书目与实际目录。自动分书时传入待扫描目录。
+  Future<Set<String>> existingLocalBookKeys(Iterable<String> titles, {Directory? autoDirectory});
   Future<MangaImportResult> importImages(
     List<File> files, {
     required String title,

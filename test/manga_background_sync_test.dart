@@ -14,6 +14,7 @@ import 'package:superxd/application/auto_sync.dart';
 import 'package:superxd/application/network_preference.dart';
 import 'package:superxd/domain/auto_sync.dart';
 import 'package:superxd/domain/background_task.dart';
+import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
@@ -57,6 +58,22 @@ class _PausedWorkspace implements MangaWorkspacePort {
   final cancelled = Completer<void>();
   int releases = 0;
   bool? stillCurrent;
+
+  @override
+  Future<void> saveMangaChapterFilter(int mangaId, MangaChapterFilter? filter, {Set<String>? excludedScanlators}) =>
+      workspace.saveMangaChapterFilter(mangaId, filter, excludedScanlators: excludedScanlators);
+
+  @override
+  Future<void> reorderCategories(List<({int id, String name})> expectedOrder, List<int> orderedIds) =>
+      workspace.reorderCategories(expectedOrder, orderedIds);
+
+  @override
+  Future<int?> findExactFavoriteByTitle(String title, {required int excludeMangaId}) =>
+      workspace.findExactFavoriteByTitle(title, excludeMangaId: excludeMangaId);
+
+  @override
+  Future<Set<String>> existingLocalBookKeys(Iterable<String> titles, {Directory? autoDirectory}) =>
+      workspace.existingLocalBookKeys(titles, autoDirectory: autoDirectory);
 
   @override
   Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing}) async {

@@ -671,7 +671,7 @@ defineMangaSource({getPageList:() => ({type:'Done', value:[
     }
   });
 
-  test('漫画之家仅采信实际章节 GET 的书章、同书回链别名与正文目录，拒绝脚本首图自证', () async {
+  group('漫画之家', () {
     const origin = 'https://www.manhuazhijia.cc';
     const cdn = 'https://s2.bzcdn.net';
     const page = '$cdn/scomic/tide-demo/0/0-abc/10.jpg';
@@ -679,12 +679,16 @@ defineMangaSource({getPageList:() => ({type:'Done', value:[
     const cover = '<img src="https://static-tw.baozimh.com/cover/tide-demo.jpg">';
     const valid = '<a href="/comic/tide-1">$cover</a>'
         '<div id="reader-container"><img class="manga-img" data-src="$page"></div>';
-    var body = valid;
-    final executor = MangaScriptExecutor(
-      network: const OnlineNetworkPolicy(),
-      client: MockClient((request) async => http.Response(body, 200)),
-    );
-    addTearDown(executor.close);
+    late String body;
+    late MangaScriptExecutor executor;
+    setUp(() {
+      body = valid;
+      executor = MangaScriptExecutor(
+        network: const OnlineNetworkPolicy(),
+        client: MockClient((request) async => http.Response(body, 200)),
+      );
+      addTearDown(executor.close);
+    });
     MangaPluginPackage plugin(String address, {String chapter = '1'}) => _package(
       pluginId: 'community.zh.manhuazhijia',
       stableId: 'manhuazhijia',
@@ -703,44 +707,112 @@ defineMangaSource({
     );
     Future<List<MangaRemotePageItem>> load(MangaPluginPackage package, {String book = 'tide-1', String chapter = '1'}) =>
         executor.pages(mangaLocalRequest(MangaPurpose.read), package, package.manifest.sources.single, book, chapter);
-    final package = plugin(page);
-    final manifest = package.manifest;
-    final source = manifest.sources.single;
-    final verified = (await load(package)).single;
-    expect(verified.uri.toString(), page);
-    await expectLater(executor.resolveImage(mangaLocalRequest(MangaPurpose.read), package, source, verified),
-        _error(MangaErrorCode.corrupt));
-    expect(() => decodeMangaScriptPages(manifest, [page], source: source, mangaKey: 'tide-1', chapterKey: '1'),
-        _error(MangaErrorCode.corrupt));
-    await expectLater(load(plugin(other)), _error(MangaErrorCode.corrupt));
-    await expectLater(load(plugin(page, chapter: '2')), _error(MangaErrorCode.corrupt));
-    for (final invalid in [
-      valid.replaceFirst(cover, '') + cover,
-      valid.replaceFirst('/comic/tide-1', '/comic/other'),
-      valid.replaceFirst('id="reader-container"', 'id="reader-container" data-chapter-id="2"'),
-      valid.replaceFirst('tide-demo.jpg', 'tide.jpg'),
-      valid.replaceFirst('</div>', '<img class="manga-img" src="$other"></div>'),
-    ]) {
-      body = invalid;
-      await expectLater(load(package), _error(MangaErrorCode.corrupt));
+
+    test('仅采信实际章节 GET 的书章、同书回链别名与正文目录，拒绝脚本首图自证', () async {
+      final package = plugin(page);
+      final manifest = package.manifest;
+      final source = manifest.sources.single;
+      final verified = (await load(package)).single;
+      expect(verified.uri.toString(), page);
+      body = valid.replaceFirst('tide-demo.jpg', 'tide-demo.jpg?w=180&h=270&q=90');
+      expect((await load(package)).single.uri.toString(), page);
+      await expectLater(executor.resolveImage(mangaLocalRequest(MangaPurpose.read), package, source, verified),
+          _error(MangaErrorCode.corrupt));
+      expect(() => decodeMangaScriptPages(manifest, [page], source: source, mangaKey: 'tide-1', chapterKey: '1'),
+          _error(MangaErrorCode.corrupt));
+      await expectLater(load(plugin(other)), _error(MangaErrorCode.corrupt));
+      await expectLater(load(plugin(page, chapter: '2')), _error(MangaErrorCode.corrupt));
+      for (final invalid in [
+        valid.replaceFirst(cover, '') + cover,
+        valid.replaceFirst('/comic/tide-1', '/comic/other'),
+        valid.replaceFirst('id="reader-container"', 'id="reader-container" data-chapter-id="2"'),
+        valid.replaceFirst('tide-demo.jpg', 'tide.jpg'),
+        valid.replaceFirst('tide-demo.jpg', 'tide-demo.jpg?bogus=1'),
+        valid.replaceFirst('tide-demo.jpg', 'tide-demo.jpg?w=180&h=270&q=9999'),
+        valid.replaceFirst('</div>', '<img class="manga-img" src="$other"></div>'),
+      ]) {
+        body = invalid;
+        await expectLater(load(package), _error(MangaErrorCode.corrupt));
+      }
+
+      const exact = '$cdn/scomic/light/0/6-demo/1.jpg';
+      const numeric = '<a href="/comic/42"></a><div id="reader-container" data-chapter-id="59">'
+          '<img class="manga-img" src="$exact"></div>';
+      Future<List<MangaRemotePageItem>> read(String address) =>
+          load(plugin(address, chapter: '59'), book: 'light', chapter: '59');
+      body = numeric;
+      expect((await read(exact)).single.uri.toString(), exact);
+      for (final invalid in [
+        numeric.replaceFirst('/comic/42', '/comic/166026'),
+        numeric.replaceFirst('data-chapter-id="59"', ''),
+        numeric.replaceFirst('/light/', '/light-unknown/'),
+      ]) {
+        body = invalid;
+        final address = invalid.contains('light-unknown') ? exact.replaceFirst('/light/', '/light-unknown/') : exact;
+        await expectLater(read(address), _error(MangaErrorCode.corrupt));
+      }
+    });
+
+    Future<void> checkReader(
+      String book,
+      String back, {
+      String? chapter = '59',
+      List<String> covers = const [],
+      String? directory,
+      required bool accepted,
+    }) async {
+      final address = '$cdn/scomic/${directory ?? book}/0/6-demo/1.jpg';
+      final images = covers.map((slug) => '<img src="https://static-tw.baozimh.com/cover/$slug.jpg">').join();
+      final attribute = chapter == null ? '' : ' data-chapter-id="$chapter"';
+      body = '<a href="/comic/$back">$images</a><div id="reader-container"$attribute>'
+          '<img class="manga-img" src="$address"></div>';
+      final result = load(plugin(address, chapter: '59'), book: book, chapter: '59');
+      final reason = 'book=$book back=$back chapter=$chapter covers=$covers directory=$directory';
+      if (accepted) {
+        expect((await result).single.uri.toString(), address, reason: reason);
+      } else {
+        await expectLater(result, _error(MangaErrorCode.corrupt), reason: reason);
+      }
     }
 
-    const exact = '$cdn/scomic/light/0/6-demo/1.jpg';
-    const numeric = '<a href="/comic/42"></a><div id="reader-container" data-chapter-id="59">'
-        '<img class="manga-img" src="$exact"></div>';
-    Future<List<MangaRemotePageItem>> read(String address) =>
-        load(plugin(address, chapter: '59'), book: 'light', chapter: '59');
-    body = numeric;
-    expect((await read(exact)).single.uri.toString(), exact);
-    for (final invalid in [
-      numeric.replaceFirst('/comic/42', '/comic/166026'),
-      numeric.replaceFirst('data-chapter-id="59"', ''),
-      numeric.replaceFirst('/light/', '/light-unknown/'),
-    ]) {
-      body = invalid;
-      final address = invalid.contains('light-unknown') ? exact.replaceFirst('/light/', '/light-unknown/') : exact;
-      await expectLater(read(address), _error(MangaErrorCode.corrupt));
-    }
+    test('未绑定的纯数字同键都须同章，跨键只接受非数字书键到规范正整数回链', () async {
+      for (final digits in ['42', '0', '0042', '12345678901234567890']) {
+        await checkReader(digits, digits, chapter: null, accepted: false);
+        await checkReader(digits, digits, accepted: true);
+        await checkReader(digits, '7', accepted: false);
+        if (digits != '42') await checkReader('light', digits, accepted: false);
+      }
+      await checkReader('light', '1234567890123456789', accepted: true);
+      await checkReader('light', '42', chapter: '60', accepted: false);
+      await checkReader('42', '42', chapter: null, covers: ['light'], directory: 'light', accepted: false);
+      await checkReader('42', '42', covers: ['light'], directory: 'light', accepted: true);
+      await checkReader('light', '42', covers: ['light-demo'], directory: 'light-demo', accepted: false);
+    });
+
+    const id = '166026';
+    const key = 'zaichaoshihoumenxiyandeerren';
+    const slug = '$key-dizhu';
+
+    test('已绑定的数字、书键和完整别名可相互回链，仍拒绝错章与其他目录', () async {
+      for (final (book, back, directory) in [(id, key, slug), (key, slug, key), (slug, id, key)]) {
+        await checkReader(book, back, chapter: null, covers: [slug], directory: directory, accepted: true);
+        await checkReader(book, back, chapter: '60', directory: directory, accepted: false);
+        await checkReader(book, back, directory: '$slug-other', accepted: false);
+      }
+      await checkReader(slug, '42', accepted: false);
+      await checkReader('light', slug, accepted: false);
+    });
+
+    test('未绑定书不能借已知作品的封面，跨键与多图也须检查回链内全部封面', () async {
+      for (final known in [id, key, slug]) {
+        await checkReader('42', '42', covers: [known], directory: known, accepted: false);
+        await checkReader('light', '42', covers: [known], accepted: false);
+        await checkReader('light', 'light', covers: [known, 'light'], accepted: false);
+        await checkReader('light', '42', covers: ['light', known], accepted: false);
+      }
+      await checkReader('light', '42', covers: ['light', 'demo'], accepted: true);
+      await checkReader('light', 'light', covers: ['demo', 'light'], directory: 'demo', accepted: false);
+    });
   });
 
   test('正文跳转串书或同书换章即拒绝，不缓存、不重试或发布离线章', () async {

@@ -1540,6 +1540,10 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
       _run(() => _db.findLibraryManga(title, bangumiBookId: bangumiBookId));
 
   @override
+  Future<int?> findExactFavoriteByTitle(String title, {required int excludeMangaId}) =>
+      _run(() => _db.findExactFavoriteByTitle(title, excludeMangaId: excludeMangaId));
+
+  @override
   Future<List<MangaChapterRecord>> chapters(
     int mangaId, {
     MangaChapterFilter filter = const MangaChapterFilter(),
@@ -1572,6 +1576,13 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
   Future<void> setExcludedScanlators(int mangaId, Set<String> scanlators) {
     final groups = Set.of(scanlators);
     return _writeReadingChange(() => _db.setExcludedScanlators(mangaId, groups));
+  }
+
+  @override
+  Future<void> saveMangaChapterFilter(int mangaId, MangaChapterFilter? filter, {Set<String>? excludedScanlators}) {
+    if (excludedScanlators == null) return _write(() => _db.saveMangaChapterFilter(mangaId, filter));
+    final groups = Set.of(excludedScanlators);
+    return _writeReadingChange(() => _db.saveMangaChapterFilter(mangaId, filter, excludedScanlators: groups));
   }
 
   @override
@@ -1620,6 +1631,13 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
 
   @override
   Future<void> moveCategory(int id, int delta) => _write(() => _db.moveCategory(id, delta));
+
+  @override
+  Future<void> reorderCategories(List<({int id, String name})> expectedOrder, List<int> orderedIds) {
+    final expected = List.of(expectedOrder);
+    final target = List.of(orderedIds);
+    return _write(() => _db.reorderCategories(expected, target));
+  }
 
   @override
   Future<void> deleteCategory(int id) => _write(() => _db.deleteCategory(id));
@@ -1685,6 +1703,13 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
 
   @override
   Future<List<String>> localMangaTitles() => _run(_source.localMangaTitles);
+
+  @override
+  Future<Set<String>> existingLocalBookKeys(Iterable<String> titles, {Directory? autoDirectory}) async {
+    final keys = titles.take(mangaPickFileLimit + 1).toList();
+    if (keys.length > mangaPickFileLimit) throw const FormatException('导入书目过多');
+    return _run(() => _source.existingLocalBookKeys(keys, autoDirectory: autoDirectory));
+  }
 
   @override
   Future<MangaImportResult> importImages(List<File> files, {required String title, required String chapterName}) {

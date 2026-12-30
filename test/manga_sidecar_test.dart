@@ -177,6 +177,98 @@ void main() {
     expect(incoming.toJson()['downloaded'], 'include');
   });
 
+  test('章节筛选缺省保留旧摘要，异常标识和无效编码拒绝整份侧车', () {
+    final legacy = _payload.toJson();
+    expect(legacy.containsKey('chapterFilterOverride'), isFalse);
+    expect(MangaSidecarPayload.fromJson(legacy).toJson(), legacy);
+    for (final invalid in [
+      null,
+      {'1::sample': false},
+      {'1::sample': 0x18},
+      {'1::sample': -1},
+      {'1::sample': 0x80},
+      {'no-key': null},
+      {'unknown::sample': null},
+      {'1::sample::chapter': null},
+      {'1::sample\u0000': null},
+    ]) {
+      expect(
+        () => MangaSidecarPayload.fromJson({...legacy, 'chapterFilterOverride': invalid}),
+        throwsFormatException,
+      );
+    }
+  });
+
+  test('仅改筛选也能随加密侧车往返，未设置、复位、显式零、获取时间互不混淆', () async {
+    final db = MangaDatabase(inMemoryDatabasePath);
+    addTearDown(db.close);
+    const retained = -0x80000000 | 0x300008;
+    Future<void> seed(int offset) async {
+      await db.open();
+      for (final id in [1, 2, 3, 4, 5]) {
+        await db.raw.insert('manga', {
+          'id': id + offset,
+          'source_id': '$id',
+          'remote_url': id == 2 ? 'sample::%' : 'sample',
+          'chapter_flags': retained,
+        });
+      }
+    }
+
+    await seed(0);
+    const fetch = MangaChapterFilter(
+      sort: MangaChapterSort.fetchDate,
+      descending: true,
+      unread: MangaFilter.exclude,
+      bookmarked: MangaFilter.include,
+    );
+    await db.saveMangaChapterFilter(1, fetch);
+    await db.saveMangaChapterFilter(2, const MangaChapterFilter());
+    await db.saveMangaChapterFilter(3, null);
+    await db.saveBookReaderSettings(3, const MangaBookReaderSettings(doublePageShift: true));
+    await db.saveBookReaderSettings(4, const MangaBookReaderSettings(autoScrollSeconds: 45));
+    final exported = await db.extractSidecarPayload();
+    expect(exported.bookReaderSettings.keys, ['3::sample', '4::sample']);
+    final bytes = await _codec.encode(exported, backupSha256: _hash, passphrase: _passphrase);
+    final decoded = await _codec.decode(bytes, passphrase: _passphrase);
+    expect(decoded.report.bookSettingCount, 4);
+    expect(decoded.payload.chapterFilterOverrides, {
+      '1::sample': MangaChapterFilterCodec.encode(fetch),
+      '2::sample%3A:%25': 0,
+      '3::sample': null,
+    });
+
+    // 收件端主键可以不同，已有阅读设置、未知高位以及未被选中的书各自保留。
+    await db.close();
+    await seed(10);
+    const number = MangaChapterFilter(sort: MangaChapterSort.number);
+    for (final id in [11, 12, 13, 14, 15]) {
+      await db.saveMangaChapterFilter(id, number);
+    }
+    await db.saveBookReaderSettings(11, const MangaBookReaderSettings(autoScrollSeconds: 17));
+    await db.applySidecarPayload(decoded.payload);
+    final fetched = (await db.manga(11))!;
+    expect(fetched.chapterFilterOverride, MangaChapterFilterCodec.encode(fetch));
+    expect(fetched.data.chapterFlags, retained | 0x101 | 0x024);
+    expect((await db.bookReaderSettings(11)).autoScrollSeconds, 17);
+    expect((await db.manga(12))!.chapterFilterOverride, 0);
+    expect((await db.manga(12))!.data.chapterFlags, retained);
+    expect((await db.manga(13))!.chapterFilterOverride, isNull);
+    expect((await db.manga(13))!.data.chapterFlags, retained);
+    expect((await db.bookReaderSettings(13)).doublePageShift, isTrue);
+    for (final id in [14, 15]) {
+      expect((await db.manga(id))!.savedChapterFilter!.sort, MangaChapterSort.number);
+    }
+    expect((await db.bookReaderSettings(14)).autoScrollSeconds, 45);
+    await db.applySidecarPayload(MangaSidecarPayload.fromJson(_payload.toJson()));
+    expect((await db.manga(11))!.chapterFilterOverride, fetched.chapterFilterOverride);
+    final again = await db.extractSidecarPayload();
+    expect(again.chapterFilterOverrides, containsPair('3::sample', null));
+    await db.saveMangaChapterFilter(13, number);
+    await db.applySidecarPayload(const MangaSidecarPayload(chapterFilterOverrides: {'6::missing': null}));
+    expect(await db.raw.query('manga_chapter_filter_reset'), isEmpty);
+  });
+
   test('按书章稳定标识合并，阅读日逐项取最大值，不恢复自动授权，不关闭本机隐身', () async {
     final db = MangaDatabase(inMemoryDatabasePath);
     await db.open();
@@ -228,12 +320,14 @@ void main() {
       db.applySidecarPayload(
         const MangaSidecarPayload(
           libraryPref: MangaLibraryPreferences(),
+          chapterFilterOverrides: {'1::sample': 0, '2::sample': null},
           chapterAnchors: {'invalid': MangaChapterAnchor(pageIndex: 1, sequence: 1, revision: 'v1')},
         ),
       ),
       throwsFormatException,
     );
     expect((await db.preferences()).view, MangaViewMode.list);
+    expect((await db.extractSidecarPayload()).chapterFilterOverrides, isEmpty);
   });
 
   test('侧车恢复后系统排程失败，设置仍已合并并返回独立警告', () async {
