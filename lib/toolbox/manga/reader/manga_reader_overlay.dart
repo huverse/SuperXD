@@ -289,7 +289,7 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
   Future<void> _showChapters() async {
     final reader = _reader;
     final chapter = reader.session?.chapter;
-    if (chapter == null || reader.loading || ModalRoute.isCurrentOf(context) != true) return;
+    if (chapter == null || reader.expired || reader.loading || ModalRoute.isCurrentOf(context) != true) return;
     reader.pauseAutoScroll();
     final service = widget.service;
     final selection = await showCampusSheet<({MangaChapterRecord chapter, int revision})>(
@@ -299,7 +299,7 @@ class _MangaReaderOverlayState extends State<MangaReaderOverlay> {
         child: MangaReaderChapters(service: service, current: chapter),
       ),
     );
-    if (mounted && reader == _reader && service == widget.service && selection != null &&
+    if (mounted && reader == _reader && !reader.expired && service == widget.service && selection != null &&
         selection.revision == service.restoreRevision && reader.session?.chapter.id == chapter.id) {
       await reader.openDirectoryChapter(selection.chapter);
     }
@@ -873,35 +873,44 @@ class _BarLayout {
     // 玻璃两端各空出 1dp 描边，实际滑杆仍保留 120dp（窄窗至少 96dp）。
     glassSlider = !campusIos && ready && CampusGlassScope.tierOf(context, ready: ready) != CampusGlassTier.solid;
     final glassSpace = glassSlider ? 2.0 : 0.0;
-    final fixed = inner.horizontal + chapters + 2 * endpointWidth + glassSpace;
-    final remaining = row - fixed - shortcuts - 120;
-    single = hinge == null && (compact ? available >= 520 : remaining >= 2 * CampusGap.tight);
-    final room = single ? remaining : (split ? leftWidth : available) - fixed - 2 * button;
-    spacing = compact || room < 2 * gap ? CampusGap.tight : gap;
-    width = single ? row : available;
-    actionsWidth = single ? (row - fixed - 2 * spacing - 120).clamp(button, shortcuts) : 0;
-    final center = (split ? leftWidth : width) - inner.horizontal - chapters - actionsWidth;
-
     speed = !compact && reader.autoScrollUsed && reader.overlayVisible;
     final text = Theme.of(context).textTheme;
     final title = campusTextHeight(context, '书', style: text.bodySmall!.copyWith(height: 1.25)) +
         campusTextHeight(context, '章', style: text.titleMedium!.copyWith(height: 1.25));
     final header = math.max(button, title) + inner.vertical;
-    final footer = (single || split ? button : 2 * button) + inner.vertical;
-    final free = height - header - footer - (speed ? button + inner.vertical + gap : 0);
+    final body = height - header - inner.vertical - (speed ? button + inner.vertical + gap : 0);
+    final base = inner.horizontal + chapters;
+    // 先按竖轨配套页码实测，余高不足再切回横轨。宽屏优先让快捷项横滚。
+    bool oneRow(double requiredWidth) =>
+        hinge == null && (available >= (compact ? 520 : 640) || !compact && row >= requiredWidth);
     final preferVertical = reader.preferences.progressPosition != MangaProgressPosition.horizontal;
-    var counterGrowth = 0.0;
+    var counterWidth = 0.0;
+    var verticalSingle = false;
+    var fitsVertical = false;
     if (preferVertical) {
-      final counter = campusTextPainter(
-        context, '$count / $count',
-        style: digits,
-        maxWidth: math.max(1, center - 2 * gap),
-      );
-      counterGrowth = math.max(0.0, counter.height + CampusGap.tight * 2 - button);
+      final label = '$count / $count';
+      counterWidth = campusTextWidth(context, label, style: digits).ceilToDouble() + 2 * gap;
+      verticalSingle = oneRow(base + shortcuts + counterWidth);
+      final center = verticalSingle
+          ? math.min(row - base - button, math.max(counterWidth, row - base - shortcuts))
+          : (split ? leftWidth : available) - base;
+      final counter = campusTextPainter(context, label, style: digits, maxWidth: math.max(1, center - 2 * gap));
+      final growth = math.max(0.0, counter.height + CampusGap.tight * 2 - button);
       counter.dispose();
+      final footer = verticalSingle || split ? button : 2 * button;
+      fitsVertical = body - footer - growth - 2 * gap >= 2 * button;
     }
-    // 余高不足时只临时改用横轨，设置仍保留原来的竖轨位置。
-    vertical = preferVertical && free - counterGrowth - 2 * gap >= 2 * button;
+    vertical = fitsVertical;
+    final fixed = base + 2 * endpointWidth + glassSpace;
+    final remaining = row - fixed - shortcuts - 120;
+    single = vertical ? verticalSingle : oneRow(fixed + shortcuts + 120 + 2 * CampusGap.tight);
+    final room = single ? remaining : (split ? leftWidth : available) - fixed - 2 * button;
+    spacing = compact || room < 2 * gap ? CampusGap.tight : gap;
+    width = single ? row : available;
+    final reserved = vertical ? base + counterWidth : fixed + 2 * spacing + 120;
+    actionsWidth = single ? (row - reserved).clamp(button, shortcuts) : 0;
+    final center = (split ? leftWidth : width) - base - actionsWidth;
+    final free = body - (single || split ? button : 2 * button);
     foldEndpoints = !vertical && 2 * (endpointWidth + spacing) + 2 * button + glassSpace > center;
     stackedEndpoints = foldEndpoints && 2 * endpointWidth + spacing > center;
     final extra = foldEndpoints ? campusTextHeight(context, '$count', style: digits) * (stackedEndpoints ? 2 : 1) : 0.0;

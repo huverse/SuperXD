@@ -82,6 +82,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
   bool _pinching = false;
   bool _cancelled = false;
   bool _gestureExpired = false;
+  (int, int)? _tapGeneration;
   bool _animatePages = false;
   MangaReadingMode? _gestureMode;
   bool _dragged = false;
@@ -321,6 +322,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
   }
 
   void _invalidateGesture() {
+    _tapGeneration = null;
     _clearFollow();
     if (_pointers > 0) _gestureExpired = true;
   }
@@ -332,10 +334,11 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
 
   void _syncReader() {
     // 改模式或跳页和抬手可以发生在同一帧，不能等到下一次排版才使旧手势失效。
-    if ((_pointers > 0 || _following) &&
+    if ((_pointers > 0 || _following || _tapGeneration != null) &&
         (_reader.loading || _generation != _reader.jumpGeneration || _gestureMode != _reader.mode ||
             (_animatePages && !_prefs.pageTransitions))) {
       _invalidateGesture();
+      if (_reader.loading) _resetPull();
     }
     if (_reader.continuousAutoScroll == _autoTicker.isActive) return;
     if (_reader.continuousAutoScroll) {
@@ -362,10 +365,25 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
     if (distance < desired) _reader.pauseAutoScroll();
   }
 
+  // 按键或读屏接管后抬手不再回弹。先用真实边界判断能否跨章。
+  void _resetPull() {
+    if (!_layout.continuous || _layout.overscrollBeyondInline == 0) return;
+    setState(() {
+      _layout.setOverscroll(0);
+      _layout.layout(
+        _layout.size,
+        MediaQuery.devicePixelRatioOf(context),
+        hingeWidth: widget.hinge?.width ?? 0,
+        hingeLeft: widget.hinge?.left,
+      );
+    });
+  }
+
   void _step(bool forward, {bool edgeSwipe = false}) {
     _reader.hideOverlay();
-    if (_pointers > 0) _gestureExpired = true;
+    _invalidateGesture();
     _stopMotion();
+    _resetPull();
     if (_edge == forward) {
       _reader.pauseAutoScroll();
       unawaited(_reader.changeChapter(forward));
@@ -413,6 +431,9 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
   bool get _consumeTap => _stoppedFlingOnDown || _consumedAutoScrollTap;
 
   void _tap(TapUpDetails details) {
+    // 双击识别窗口内即使已经抬手，跳页、换章或重排也要作废这次单击。
+    if (_tapGeneration != (_reader.jumpGeneration, _layout.generation)) return;
+    _tapGeneration = null;
     if (!_gestureExpired && !_dragged && !_quickCandidate && !_consumeTap) _tapZone(details.localPosition);
   }
 
@@ -459,6 +480,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
     }
     _down = event.localPosition;
     _gestureMode = _reader.mode;
+    _tapGeneration = (_reader.jumpGeneration, _layout.generation);
     _gestureExpired = _reader.loading || _generation != _reader.jumpGeneration;
     _dragged = false;
     _cancelled = false;

@@ -228,9 +228,9 @@ void main() {
     }
 
     await end(false);
-    expect(workspace.windows.last, (739, 60, false));
+    expect(workspace.windows.last, (738, 61, false));
     await end(true);
-    expect(workspace.windows.last, (619, 60, false));
+    expect(workspace.windows.last, (619, 61, false));
     for (var i = 0; i < 16 && workspace.windows.last.$1 > 0; i++) {
       await end(true);
     }
@@ -242,7 +242,7 @@ void main() {
       await end(false);
     }
     expect(workspace.windows.length, greaterThan(reads));
-    expect(workspace.windows.every((w) => w.$2 <= 60), isTrue);
+    expect(workspace.windows.every((w) => w.$2 <= 61), isTrue);
     await _tap(tester, find.byTooltip('回到当前'));
     checkCurrent();
     final pending = workspace.rankGate = Completer<void>();
@@ -258,7 +258,7 @@ void main() {
     await close(tester);
   });
 
-  testWidgets('首尾夹紧，错位重定位，旧排位和恢复前的迟到窗口不能覆盖当前目录', (tester) async {
+  testWidgets('首尾夹紧，错位重定位，旧排位不能覆盖当前目录', (tester) async {
     thousand();
     workspace.staleWindow = true;
     await open(tester, chapter: 11000);
@@ -272,25 +272,147 @@ void main() {
     rank.complete();
     await settleReader(tester);
     expect(workspace.windows.last, (940, 60, false));
-    final window = workspace.windowGate = Completer<void>();
-    await tester.tap(find.byTooltip('回到当前'));
-    await tester.pump();
-    final restore = workspace.rankGate = Completer<void>();
-    service.refresh(restored: true);
-    await tester.pump();
-    expect(_row(1000), findsNothing);
-    window.complete();
-    await tester.pump();
-    expect(_row(1000), findsNothing);
-    restore.complete();
-    await settleReader(tester);
-    expect(_row(1000).hitTestable(), findsOneWidget);
     await _tap(tester, find.byTooltip('倒序'));
     expect(workspace.windows.last, (0, 60, true));
     expect(_row(1000).hitTestable(), findsOneWidget);
     await _tap(tester, _row(999));
     expect(reader.session!.chapter.id, 10999);
     await close(tester);
+  });
+
+  testWidgets('恢复换代关闭旧目录，迟到窗口、裁边防抖与旧锚点均失效', (tester) async {
+    thousand();
+    await open(tester, chapter: 11000);
+    await _tap(tester, find.byTooltip('章节目录'));
+    expect(_row(999).hitTestable(), findsOneWidget);
+    final window = workspace.windowGate = Completer<void>();
+    await tester.tap(find.byTooltip('回到当前'));
+    await tester.pump();
+    await reader.updatePreferences(reader.preferences.copyWith(cropBorders: true));
+    final restored = workspace.prefs = workspace.prefs.copyWith(grayscale: true);
+    final writes = workspace.commits.length;
+    service.refresh(restored: true);
+    await tester.pump();
+    window.complete();
+    await settleReader(tester);
+    expect(_panel, findsNothing);
+    expect(_viewport, findsNothing);
+    expect(_row(999), findsNothing);
+    await reader.updatePreferences(reader.preferences.copyWith(cropBorders: true));
+    await reader.openChapter(10999);
+    await tester.pump(const Duration(seconds: 3));
+    expect(workspace.opened, [11000]);
+    expect(workspace.prefs, same(restored));
+    expect(workspace.commits, hasLength(writes));
+    await close(tester);
+  });
+
+  testWidgets('选章交接期间恢复，迟到章节只归还且新会话按恢复偏好写进度', (tester) async {
+    thousand();
+    await open(tester, chapter: 11000);
+    await _tap(tester, find.byTooltip('章节目录'));
+    final check = workspace.chapterChecks[10999] = Completer<void>();
+    await tester.tap(_row(999));
+    await tester.pump();
+    expect(workspace.opened.last, 10999);
+    workspace.prefs = workspace.prefs.copyWith(grayscale: true);
+    service.refresh(restored: true);
+    check.complete();
+    await settleReader(tester);
+    await close(tester);
+    expect(workspace.releasedChapters, unorderedEquals([11000, 10999]));
+    expect(workspace.commits.any((c) => c.chapterId == 10999), isFalse);
+    await open(tester, chapter: 10999);
+    expect(reader.preferences.grayscale, isTrue);
+    reader.jumpToPage(3);
+    await settleReader(tester);
+    await reader.flushProgress();
+    expect(workspace.commits.last.chapterId, 10999);
+    expect(workspace.commits.last.anchor.pageIndex, 3);
+    await close(tester);
+  });
+
+  testWidgets('千章倒序插入第 1001 话，向前补页重排可见章且不漏第 721 话', (tester) async {
+    thousand();
+    await open(tester, chapter: 10700);
+    await _tap(tester, find.byTooltip('章节目录'));
+    await _tap(tester, find.byTooltip('倒序'));
+    expect(workspace.windows.last, (280, 60, true));
+    workspace.chapterCount++;
+    service.refresh();
+    final list = find.descendant(of: _panel, matching: find.byType(CustomScrollView));
+    final scroll = find.descendant(of: list, matching: find.byType(Scrollable));
+    final pos = tester.state<ScrollableState>(scroll).position;
+    pos.jumpTo(pos.minScrollExtent);
+    await tester.pumpAndSettle();
+    expect(workspace.windows, contains((220, 61, true)));
+    expect(workspace.ranks.last.$1, inInclusiveRange(10715, 10720));
+    pos.jumpTo(pos.pixels - tester.getSize(_row(720)).height * 2.5);
+    await tester.pumpAndSettle();
+    for (final n in [720, 721, 722]) {
+      expect(_row(n).hitTestable(), findsOneWidget);
+    }
+    expect(tester.getCenter(_row(721)).dy, lessThan(tester.getCenter(_row(720)).dy));
+    await close(tester);
+  });
+
+  for (final side in [MangaProgressPosition.verticalLeft, MangaProgressPosition.verticalRight]) {
+    testWidgets('${side.name} 宽屏双页四位页码 1.3 倍字号仍保持 640dp 单行', (tester) async {
+      workspace
+        ..pageCount = 1234
+        ..prefs = workspace.prefs.copyWith(doublePageMode: MangaDoublePageMode.always, progressPosition: side);
+      await open(tester, size: _wide, scale: 1.3);
+      expect(_rail, findsOneWidget);
+      expect(find.byTooltip('双页纠偏'), findsOneWidget);
+      expect(tester.getSize(_key('footer')), const Size(640, 52));
+      await close(tester);
+    });
+  }
+
+  testWidgets('画布单击延迟派发前滑轨跳到第六页，不再额外翻页', (tester) async {
+    await open(tester);
+    final rail = tester.getRect(_key('progress'));
+    await tester.tapAt(const Offset(330, 400));
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tapAt(Offset(rail.left + 24 + (rail.width - 48) * 5 / 6, rail.center.dy));
+    await tester.pump();
+    expect(reader.pageIndex, 5);
+    await tester.pump(kDoubleTapTimeout);
+    await settleReader(tester);
+    expect(reader.pageIndex, 5);
+    expect(workspace.commits.where((c) => c.completed), isEmpty);
+    await close(tester);
+  });
+
+  testWidgets('360×20000 条漫续读瓦片失败，保留原图锚点原地重试且不完读', (tester) async {
+    workspace
+      ..prefs = workspace.prefs.copyWith(mode: MangaReadingMode.webtoon)
+      ..pageCount = 2
+      ..probe = const MangaReaderPageProbe(width: 360, height: 20000)
+      ..delayedPartner = Future.value(const MangaReaderPageProbe(width: 360, height: 900))
+      ..anchor = const MangaChapterAnchor(pageIndex: 0, revision: 'revision-1', sequence: 1, y: .07)
+      ..decodeFailures.add(0);
+    await open(tester);
+    void checkPosition() {
+      expect(reader.pageIndex, 0);
+      final page = _painter(tester).pages.first;
+      expect(page.bounds.top, closeTo(-1000, .01));
+      expect(page.bounds.height, 20000);
+      expect(workspace.commits.where((c) => c.completed), isEmpty);
+    }
+    checkPosition();
+    expect(find.text('重新加载').hitTestable(), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+    checkPosition();
+    workspace.decodeFailures.clear();
+    await tester.tap(find.text('重新加载'));
+    await tester.pump(kDoubleTapTimeout);
+    await settleReader(tester);
+    checkPosition();
+    expect(reader.pageFailed(0), isFalse);
+    await close(tester);
+    expect(workspace.commits.last.anchor.y, closeTo(.07, .0001));
+    expect(workspace.commits.where((c) => c.completed), isEmpty);
   });
 
   for (final (size, safe) in const [

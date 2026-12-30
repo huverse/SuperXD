@@ -88,6 +88,9 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   Future<MangaBookReaderSettings> bookReaderSettings(int mangaId) async => book;
 
   @override
+  Future<void> saveBookReaderSettings(int mangaId, MangaBookReaderSettings value) async => book = value;
+
+  @override
   bool canReuseReaderPrefetch(MangaReaderChapterSession session) => !indexedDownloads.contains(session.chapter.id);
 
   @override
@@ -743,6 +746,26 @@ void main() {
     expect((await tester.resolve(db.history())).single.readDuration, greaterThan(0));
     expect(errors, isEmpty);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('恢复撤销在途邻章预读和排队的本书设置', (tester) async {
+    setupReader();
+    await reader.load();
+    workspace.blockedChapter = 3;
+    final pending = workspace.waitingForProgress = Completer<void>();
+    reader.reportAnchor(_anchor(4));
+    final progress = reader.flushProgress();
+    await reader.updateBook(reader.book.copyWith(autoScrollSeconds: 9));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(workspace.prefetched, [3]);
+    service.refresh(restored: true);
+    await tester.pump();
+    expect(workspace.canceledChapter, 3);
+    pending.complete();
+    await progress;
+    await reader.close();
+    expect(workspace.book.autoScrollSeconds, isNull);
+    expect(workspace.released, [2]);
   });
 
   for (final restore in [true, false]) {

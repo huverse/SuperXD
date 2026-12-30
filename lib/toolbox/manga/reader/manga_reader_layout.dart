@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:ui';
 
+import 'package:flutter/material.dart' show kMinInteractiveDimension;
 import 'package:flutter/widgets.dart' show Matrix4, MatrixUtils, MediaQueryData;
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
@@ -282,8 +283,8 @@ class MangaReaderLayout {
 
   _Slice _slice(int index, {PageHalf? half}) {
     final p = reader.probe(index);
-    // 探图成功后瓦片仍可能失败，超长图适屏后连重试触区都放不下。与开页失败共用占位。
-    if (p == null || reader.pageFailed(index)) {
+    // 分页适屏后可能放不下重试按钮。连续模式须保留探图尺寸，否则长图的负位移会直接跨页。
+    if (p == null || !continuous && reader.pageFailed(index)) {
       return _Slice(index, null, half, 1, const Rect.fromLTWH(0, 0, 1, 1), size);
     }
     var exif = p.exifOrientation >= 1 && p.exifOrientation <= 8 ? p.exifOrientation : 1;
@@ -309,7 +310,11 @@ class MangaReaderLayout {
       final parts = splitReaderPage(dim.width, dim.height);
       crop = crop.intersect(_rect(half == PageHalf.left ? parts.left : parts.right));
     }
-    return _Slice(index, p, half, exif, crop, crop.size);
+    final slice = _Slice(index, p, half, exif, crop, crop.size);
+    if (continuous && reader.pageFailed(index) && _fit(slice, 1).height < kMinInteractiveDimension) {
+      return _Slice(index, null, half, 1, const Rect.fromLTWH(0, 0, 1, 1), size);
+    }
+    return slice;
   }
 
   Size _fit(_Slice slice, int columns, {double? paneWidth}) {
@@ -317,7 +322,7 @@ class MangaReaderLayout {
     final width = continuous
         ? size.width * (1 - 2 * _prefs.webtoonSidePadding / 100)
         : paneWidth ?? size.width / columns;
-    // 探测、失败和重试共享一屏高的占位，保留两侧留白和按钮触区。
+    // 未探明尺寸或放不下重试触区时用一屏高的占位，保留两侧留白和按钮触区。
     if (continuous && slice.probe == null) return Size(width, size.height);
     final w = width / image.width;
     final h = size.height / image.height;
@@ -569,6 +574,11 @@ class MangaReaderLayout {
     var slice = _stripSlice(_index, half: _half);
     var extent = _fit(slice, 1);
     var origin = _offset ?? Offset(_start(extent.width), 0);
+    // 重试会暂时清空探图。等待期间把占位留在屏内，不能用占位高度夹紧原图锚点。
+    if (slice.probe == null && origin.dy < 0 && pages.isNotEmpty && focus.index == slice.index && focus.probe != null) {
+      _restore = focus.anchor(reader.session!.revision, anchorCenter);
+    }
+    if (slice.probe == null && _restore != null) origin = Offset.zero;
     final restoring = _restore != null;
     if (restoring && !pending(slice)) {
       if (slice.probe != null) origin = size.center(Offset.zero) - slice.place(Offset.zero & extent).project(_restore!);

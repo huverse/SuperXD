@@ -49,7 +49,7 @@ class _MangaReaderChaptersState extends State<MangaReaderChapters> {
   bool _extending = false;
   bool _failed = false;
   int _generation = 0;
-  late int _restore;
+  late final _restore = widget.service.restoreRevision;
 
   MangaChapterFilter get _filter => MangaChapterFilter(
     sort: MangaChapterSort.number,
@@ -60,29 +60,11 @@ class _MangaReaderChaptersState extends State<MangaReaderChapters> {
   @override
   void initState() {
     super.initState();
-    widget.service.addListener(_changed);
-    _locate(clear: true);
-  }
-
-  @override
-  void didUpdateWidget(MangaReaderChapters oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.service != widget.service) {
-      oldWidget.service.removeListener(_changed);
-      widget.service.addListener(_changed);
-    }
-    if (oldWidget.service != widget.service || oldWidget.current.id != widget.current.id) {
-      _locate(clear: true);
-    }
-  }
-
-  void _changed() {
-    if (_restore != widget.service.restoreRevision) _locate(clear: true);
+    _locate();
   }
 
   @override
   void dispose() {
-    widget.service.removeListener(_changed);
     _scroll.dispose();
     super.dispose();
   }
@@ -90,38 +72,34 @@ class _MangaReaderChaptersState extends State<MangaReaderChapters> {
   bool _valid(int generation) =>
       mounted && _generation == generation && _restore == widget.service.restoreRevision;
 
-  void _locate({bool clear = false, bool reverse = false}) {
+  void _locate({bool reverse = false, ({int id, double pixels})? visible}) {
+    if (_restore != widget.service.restoreRevision) return;
     setState(() {
-      _restore = widget.service.restoreRevision;
       _generation++;
       if (reverse) _descending = !_descending;
-      if (clear) {
-        _rows.clear();
-        _height = null;
-        _correction = null;
-      }
       _failed = false;
       _replacing = true;
       _extending = false;
     });
-    unawaited(_firstWindow(_generation));
+    unawaited(_firstWindow(_generation, visible));
   }
 
-  Future<void> _firstWindow(int generation) async {
+  Future<void> _firstWindow(int generation, ({int id, double pixels})? visible) async {
     final current = widget.current;
+    final target = visible?.id ?? current.id;
     final workspace = widget.service.workspace;
     final filter = _filter;
     try {
       // 排位和首窗之间可能同步了目录。错位时再核对一次，绝不把相邻章当作当前章。
       for (var attempt = 0; attempt < 2; attempt++) {
-        final (:rank, :total) = await workspace.chapterRank(current.mangaId, current.id, filter: filter);
+        final (:rank, :total) = await workspace.chapterRank(current.mangaId, target, filter: filter);
         if (!_valid(generation)) return;
         if (rank == null) break;
         final start = (rank - _page ~/ 3).clamp(0, math.max(0, total - _page)).toInt();
         final limit = math.min(total - start, _page);
         final rows = await workspace.chapters(current.mangaId, filter: filter, offset: start, limit: limit);
         if (!_valid(generation)) return;
-        if (rows.length != limit || rows[rank - start].id != current.id ||
+        if (rows.length != limit || rows[rank - start].id != target ||
             rows.any((row) => row.mangaId != current.mangaId)) {
           continue;
         }
@@ -132,7 +110,7 @@ class _MangaReaderChaptersState extends State<MangaReaderChapters> {
             ..clear()
             ..addAll(rows);
           _replacing = false;
-          _recenter(rank);
+          _recenter(rank, pixels: visible?.pixels);
         });
         return;
       }
@@ -172,18 +150,25 @@ class _MangaReaderChaptersState extends State<MangaReaderChapters> {
     final start = before ? math.max(0, _start - _page) : _end;
     final end = before ? _start : math.min(_total, _end + _page);
     try {
-      final batch = await widget.service.workspace.chapters(
+      // 书架更新不一定推进恢复代次。多读一行，核对章号和同号时的排序主键。
+      final boundary = before ? _rows.first : _rows.last;
+      final rows = await widget.service.workspace.chapters(
         widget.current.mangaId,
         filter: _filter,
-        offset: start,
-        limit: end - start,
+        offset: before ? start : start - 1,
+        limit: end - start + 1,
       );
       if (!_valid(generation)) return;
-      final ids = {for (final row in _rows) row.id};
-      if (batch.length != end - start ||
-          batch.any((row) => row.mangaId != widget.current.mangaId || !ids.add(row.id))) {
-        throw StateError('目录已变化');
+      final overlap = before ? rows.lastOrNull : rows.firstOrNull;
+      final ids = {for (final row in _rows) row.id}..remove(boundary.id);
+      if (rows.length != end - start + 1 || overlap?.id != boundary.id ||
+          overlap?.chapterNumber != boundary.chapterNumber ||
+          rows.any((row) => row.mangaId != widget.current.mangaId || !ids.add(row.id))) {
+        await WidgetsBinding.instance.endOfFrame;
+        if (_valid(generation)) _locate(visible: _visibleRow());
+        return;
       }
+      final batch = before ? rows.sublist(0, rows.length - 1) : rows.sublist(1);
       final trim = _rows.length + batch.length > _window;
       if (trim) {
         // 查询可能先于本次滚动的排版返回，等可见行的坐标更新再记录锚点。
@@ -231,7 +216,7 @@ class _MangaReaderChaptersState extends State<MangaReaderChapters> {
     }
   }
 
-  // 仅在淘汰远页时查看实际布局的行。章名和汉化组可换行，行号不能换算像素。
+  // 换窗或边界错位时查看实际布局的行。章名和汉化组可换行，行号不能换算像素。
   ({int id, double pixels})? _visibleRow() {
     ({int id, double pixels})? nearest;
     for (final key in [_before, _after]) {

@@ -52,7 +52,10 @@ class MangaReaderController extends ChangeNotifier {
   bool overlayVisible = true;
   bool _foreground = true;
   bool _changingBookmark = false;
-  bool _closed = false;
+  bool _finished = false;
+  bool _listening = false;
+  bool get expired => _readerRevision != _service.readerRevision;
+  bool get _closed => _finished || expired;
   bool get incognito => preferences.incognito;
   bool get requiresPrivacy => incognito && _service.secureScreenMode != MangaSecureScreenMode.off;
   int get pageCount => session?.pages.length ?? 0;
@@ -90,7 +93,7 @@ class MangaReaderController extends ChangeNotifier {
   Future<void>? _resetting;
   bool _preferencesChanged = false;
   int? _readerRevision;
-  bool get _currentMode => _readerRevision == _service.readerRevision && !_service.applyingPrivacy;
+  bool get _currentMode => !expired && !_service.applyingPrivacy;
   bool _bookChanged = false;
   final _readingTime = Stopwatch();
   MangaChapterAnchor? _anchor;
@@ -161,6 +164,10 @@ class MangaReaderController extends ChangeNotifier {
 
   Future<void> load({bool recheckOffline = false}) {
     if (_closed) return Future.value();
+    if (!_listening) {
+      _listening = true;
+      _service.addListener(_checkRevision);
+    }
     return _opening ??= _open(recheckOffline: recheckOffline).whenComplete(() => _opening = null);
   }
 
@@ -205,10 +212,15 @@ class MangaReaderController extends ChangeNotifier {
         if (_closed) return;
       }
       await _resetting;
+      if (_closed) return;
       await _textures?.close();
       if (_closed) return;
       await _release(session);
-      if (_closed) return;
+      if (_closed) {
+        // 交接期间恢复了书库。旧章已经归还，候选章由 finally 归还。
+        session = null;
+        return;
+      }
       _activate(next);
     } catch (error, stack) {
       if (_closed) return;
@@ -644,6 +656,7 @@ class MangaReaderController extends ChangeNotifier {
 
   Future<void> _save(String action, String message, Future<void> Function() write) {
     return _writes = _writes.then((_) async {
+      if (expired) return;
       try {
         await write();
       } catch (error, stack) {
@@ -675,7 +688,6 @@ class MangaReaderController extends ChangeNotifier {
     if (_closed) return;
     final switching = value.incognito != incognito;
     if (switching) {
-      if (_readerRevision != _service.readerRevision) return;
       // 在切入隐身前截取正常会话末次可见锚点，后续隐身期间不再产生进度。
       if (!incognito) unawaited(flushProgress());
       _textures?.setIncognito(value.incognito);
@@ -739,7 +751,8 @@ class MangaReaderController extends ChangeNotifier {
       await _releaseNeighbors();
       final current = session;
       if (_closed || current == null) return;
-      session = await _workspace.refreshReaderNeighbors(current, _chapterFilter);
+      final refreshed = await _workspace.refreshReaderNeighbors(current, _chapterFilter);
+      if (!_closed && session == current) session = refreshed;
     } catch (error, stack) {
       _error('refresh_neighbors', error, stack, '章节筛选刷新失败');
     }
@@ -772,6 +785,7 @@ class MangaReaderController extends ChangeNotifier {
 
   void _flushSettings({bool changeMode = false}) {
     _settingsTimer?.cancel();
+    if (expired) return;
     final id = session?.chapter.mangaId;
     if (_preferencesChanged) {
       _preferencesChanged = false;
@@ -807,7 +821,17 @@ class MangaReaderController extends ChangeNotifier {
   }
 
   // 路由元素被复用时，旧控制器仍须归还资源，但不能再向原工作区提交。
-  void detachService() => _readerRevision = null;
+  void detachService() {
+    _readerRevision = null;
+    _checkRevision();
+  }
+
+  // 恢复可能复用全部书号与章号。立即撤下旧画布和弹层，不能把旧会话升级到新代次。
+  void _checkRevision() {
+    if (!expired || _finished) return;
+    notifyListeners();
+    unawaited(close());
+  }
 
   Future<void> close() => _closing ??= _finish();
 
@@ -820,7 +844,8 @@ class MangaReaderController extends ChangeNotifier {
   }
 
   Future<void> _finish() async {
-    _closed = true;
+    _finished = true;
+    if (_listening) _service.removeListener(_checkRevision);
     _tapZoneTimer?.cancel();
     _cancelOpen?.complete();
     _stopPrefetch();
@@ -832,8 +857,10 @@ class MangaReaderController extends ChangeNotifier {
     await _release(session);
     session = null;
     _textures = null;
-    unawaited(_pruneCaches());
-    _service.refresh();
+    if (!expired) {
+      unawaited(_pruneCaches());
+      _service.refresh();
+    }
     super.dispose();
   }
 }

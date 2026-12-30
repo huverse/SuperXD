@@ -86,7 +86,7 @@
 
 - manga_reader_page.dart 协调生命周期、按键、亮度、常亮与单页操作，沉浸模式按工具栏切换系统栏。退场开始即归还 DisplayOrientationPort 的方向和系统栏租约，隐身保护独立保留到退场结束，鸿蒙等待系统确认后显示，由 CampusPrivacyGuard 防窥。窗口折痕统一交给画布和操作栏。退场进度保存异常仅提示仍在前台的调用页。
 - manga_reader_controller.dart 管目录离线限制、跳章规则、当前章与相邻两章的预取和取消、进度提交、前台计时、阅读设置和分页自动翻页。autoScrollUsed 仅在本章实际启动后置位。邻章预读和切换按同一索引复验，失败保留原章。无痕跳过进度、历史和时长，退出归还会话后异步清理过期读图页。
-- manga_service.dart 用 navigationRevision 作废在途导航，已打开的阅读器按 readerRevision 核对工作区、恢复与无痕切换。安全设置短暂回读失败后，同一会话可继续提交。
+- manga_service.dart 用 navigationRevision 作废在途导航，已打开的阅读器按 readerRevision 核对工作区、恢复与无痕切换。恢复换代关闭旧会话并撤销预读与待写设置。安全设置短暂回读失败后，同一会话可继续提交。
 - manga_reader_textures.dart 优先调度可见底图和细节瓦片，按速度和拖动预览预取，处理裁边、取消和句柄复用。并发和句柄上限见 _maxJobs、_maxPrefetchJobs 和 _maxOpenHandles，纹理按 MangaByteLruCache 记账。挂起和退出回收句柄与纹理。
 - 临近章末仅预热下一章首页底图，计入现有预算。连续短页按同屏页数分摊底图预算。手动重试清除该页纹理、探图和裁边，强制重取在线页。
 - manga_reader_viewport.dart 管边缘翻页、单手缩放、逐帧自动滚动、轻触暂停、工具栏收起、负亮度遮罩与墨水屏刷新。连续模式在画布首尾显示换章入口，分页保留过渡卡。读屏激活独立切换菜单。完读要核对末组实际显示，屏外预取、跟手和回弹不能触发。
@@ -94,8 +94,8 @@
 - 连续和双页阅读保留屏内读屏目标，自动滚动按实际可用平移、页组与过渡卡判断。连续换章先收回弹性位移。见 manga_reader_ui_test.dart。
 - manga_reader_painter.dart 在固定分屏裁剪内绘制分页拖动偏移，在整页底图上用细节瓦片替换相应区域，避免半透明像素重复合成。无底图时与视口共用 paintFallback 复用其他采样档的瓦片，按需应用灰阶、反色和颜色混合。
 - manga_reader_overlay.dart 按实际画布与两侧净宽排布玻璃栏。目录、裁边、双页纠偏与调速走底栏，进度滑杆按控件轨道描边，拖动预取与触感、取消、松手提交和读屏分开处理。
-- manga_reader_chapters.dart 按 chapterRank 直达当前章，临时正倒序和双向补页保留可见行锚点。页长与驻留上限见 _page 和 _window，恢复换代作废旧窗。
-- manga_reader_sheet.dart 保护根导航器上的目录、设置与单页弹层并避让零宽折痕。快捷菜单和设置菜单的分屏与防窥见 manga_reader_settings_sheet.dart 的 MangaReaderMenuScope。
+- manga_reader_chapters.dart 按 chapterRank 直达当前章，临时正倒序和双向补页保留可见行锚点。补页核对重叠行章号与编号，错位时重查可见章排位。页长与驻留上限见 _page 和 _window，恢复换代作废旧窗。
+- manga_reader_sheet.dart 保护根导航器上的目录、设置与单页弹层并避让零宽折痕。单页确认和等待框经 MangaReaderDialogScope 复用保护。快捷菜单和设置菜单的分屏与防窥见 manga_reader_settings_sheet.dart 的 MangaReaderMenuScope。
 - manga_reader_settings_sheet.dart 区分本书与全局设置，按有效模式筛选阅读器选项。滤镜半高预览隐藏工具栏。方向菜单合并旧值的显示，见 mangaReaderOrientationChoice 的人工决策。
 
 # 测试

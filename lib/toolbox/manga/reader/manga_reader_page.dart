@@ -189,7 +189,12 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
   }
 
   void _changed() {
-    if (_leaving || _last == _state) return;
+    if (_leaving) return;
+    if (_reader.expired) {
+      setState(_leave);
+      return;
+    }
+    if (_last == _state) return;
     if (_reader.overlayVisible != _hud.isForwardOrCompleted) {
       if (_reduceMotion) {
         _hud.value = _reader.overlayVisible ? 1 : 0;
@@ -430,6 +435,9 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
     _reader.pauseAutoScroll();
     _busy = true;
     final session = _reader.session!;
+    final hide = CampusPrivacyGuard.hideRevision;
+    bool valid() => mounted && !_leaving && !_reader.expired && session == _reader.session &&
+        (!_requiresPrivacy || hide == CampusPrivacyGuard.hideRevision && !CampusPrivacyGuard.isPeeping);
     try {
       final choice = await showCampusSheet<_PageAction>(
         context: context,
@@ -464,26 +472,28 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
           ),
         ),
       );
-      if (choice == null || !mounted || _leaving || session != _reader.session) return;
+      final canvas = _viewportKey.currentContext;
+      if (choice == null || canvas == null || !canvas.mounted || !valid()) return;
       if (choice == _PageAction.cover) {
-        final confirm = await showCampusConfirm(context, title: '将第 ${index + 1} 页设为封面？', message: '此操作会替换本书当前封面。', action: '设置');
-        if (!confirm || !mounted || _leaving || session != _reader.session) return;
-        await showCampusWaiting<void>(context, label: '设置封面', operation: () => _reader.setCover(index));
-        if (mounted) _toast('已设为封面');
+        final confirm = await showCampusConfirm(canvas,
+            title: '将第 ${index + 1} 页设为封面？', message: '此操作会替换本书当前封面。', action: '设置');
+        if (!confirm || !canvas.mounted || !valid()) return;
+        await showCampusWaiting<void>(canvas, label: '设置封面', operation: () => _reader.setCover(index));
+        if (valid()) _toast('已设为封面');
       } else if (choice == _PageAction.share) {
         final shared = await showCampusWaiting<bool>(
-          context,
+          canvas,
           label: '准备分享',
           operation: () => widget.service.shareReaderPage(session.chapter.id, index),
         );
-        if (mounted && !shared) _toast('未分享图片');
+        if (valid() && !shared) _toast('未分享图片');
       } else {
-        final saved = await showCampusWaiting<Uri?>(context, label: '保存图片', operation: () => _reader.savePage(index));
-        if (mounted) _toast(saved == null ? '未保存图片' : '图片已保存');
+        final saved = await showCampusWaiting<Uri?>(canvas, label: '保存图片', operation: () => _reader.savePage(index));
+        if (valid()) _toast(saved == null ? '未保存图片' : '图片已保存');
       }
     } catch (error, stack) {
-      if (mounted) {
-        showMangaError(context, error, stack);
+      if (mounted && valid()) {
+        showMangaError(_toastKey.currentContext ?? context, error, stack);
       } else {
         _log('page_action', error, stack);
       }
@@ -593,34 +603,46 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
     final pane = mangaReaderPane(_canvasSize, hinge);
     return Padding(
       padding: insets,
-      child: MangaReaderViewport(
-        key: _viewportKey,
+      child: MangaReaderDialogScope(
         controller: _reader,
-        onToggleOverlay: _reader.toggleOverlay,
-        onPageActions: _pageActions,
-        onVerify: widget.service.challengeBridge == null ? null : _verify,
-        hinge: hinge,
-        infoBar: _ready && _showInfo
-            ? FadeTransition(
-                opacity: ReverseAnimation(_hud),
-                child: Padding(
-                  padding: EdgeInsets.only(left: pane.left, right: _canvasSize.width - pane.right),
-                  child: MediaQuery.removeViewPadding(
-                    context: context,
-                    removeLeft: insets.left > 0 || pane.left > 0,
-                    removeRight: insets.right > 0 || pane.right < _canvasSize.width,
-                    removeBottom: insets.bottom > 0,
-                    child: _InfoBar(page: _reader.pageIndex + 1, total: _reader.pageCount),
+        child: MangaReaderViewport(
+          key: _viewportKey,
+          controller: _reader,
+          onToggleOverlay: _reader.toggleOverlay,
+          onPageActions: _pageActions,
+          onVerify: widget.service.challengeBridge == null ? null : _verify,
+          hinge: hinge,
+          infoBar: _ready && _showInfo
+              ? FadeTransition(
+                  opacity: ReverseAnimation(_hud),
+                  child: Padding(
+                    padding: EdgeInsets.only(left: pane.left, right: _canvasSize.width - pane.right),
+                    child: MediaQuery.removeViewPadding(
+                      context: context,
+                      removeLeft: insets.left > 0 || pane.left > 0,
+                      removeRight: insets.right > 0 || pane.right < _canvasSize.width,
+                      removeBottom: insets.bottom > 0,
+                      child: _InfoBar(page: _reader.pageIndex + 1, total: _reader.pageCount),
+                    ),
                   ),
-                ),
-              )
-            : null,
+                )
+              : null,
+        ),
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_reader.expired) {
+      // 只退出自己的路由。根导航器上的弹层先自行收尾，退回本页时再核对。
+      if (ModalRoute.isCurrentOf(context) == true) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && ModalRoute.isCurrentOf(context) == true) unawaited(Navigator.maybePop(context));
+        });
+      }
+      return const Material(child: Center(child: Text('阅读会话已失效，请重新打开')));
+    }
     final media = MediaQuery.of(context);
     // 归还租约后系统栏已恢复，仍在退场的画布和工具栏沿用最后一帧的安全区。
     if (!_leaving || _readerMedia?.size != media.size) {
