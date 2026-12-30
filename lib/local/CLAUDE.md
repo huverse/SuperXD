@@ -53,7 +53,7 @@
 - manga_m6_database.dart 维护单行 manga_sync_state，升级保留旧强 ETag，新增兼容授权、校验类型、修改时间、密文摘要和长度。提取并按稳定标识合并侧车，逐日取阅读统计最大值，桌面卡共用 MangaResume 决策。手动标记、离线开关及当前书发布或删除离线章节时刷新续读。恢复只接纳白名单偏好。
 - manga_sidecar_codec.dart 用 SXDS1 绑定标准包摘要，口令或同步密钥独立派生，认证后限量解压。manga_sidecar_test.dart 守护往返、篡改、限额与合并。
 - manga_sync_vault.dart 将 WebDAV 配置存入 superxd_manga_sync，主密钥存入 superxd_manga_keys 的 record，损坏时报错，恢复码校验见 domain 的 MangaSyncKey。移除 WebDAV 配置保留密钥。
-- 漫画密码的加盐摘要仅存于 superxd_manga_keys 的 manga_pin。重置同步密钥只删 record，关闭密码锁只删 manga_pin，清除工具数据时一起清除。
+- 漫画密码的加盐摘要仅存于 superxd_manga_keys 的 manga_pin。重置同步密钥只删 record，关闭密码锁只删 manga_pin。安全库或续读卡返回时授权已失效则恢复原记录并撤下续读卡。清除工具数据时一起清除。
 - manga_m5_database.dart 读取追踪记录时规范化旧 MangaBaka 地址，保留备份原值。维护 manga_maintenance_pref 单行偏好与更新游标，manga_track_intent 按书和服务合并待同步进度，回读失败时移至队尾，解绑或更换作品时清除。以上数据和授权均不随标准包交换。
 - manga_reading_daily 按校园日界保留最近 366 个阅读日，随清空历史清除。旧历史按章将时长与页码计入末次阅读日。日增量和完成时的追踪意向与进度同事务，隐身不写入。
 - manga_source_vault.dart 用 superxd_manga_source 按实例保存一份敏感偏好，读取失败保留原件。撤销安装清理对应实例，工具清除时连同扩展目录与远端凭据一起清理。

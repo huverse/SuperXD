@@ -33,6 +33,7 @@ class _Queue extends Fake implements MangaWorkspacePort, MangaDownloadReceiptPor
   bool scheduleFailed = false;
   Completer<void>? pending;
   Completer<void>? challenge;
+  Completer<void>? checkingSources;
   final sessionWrites = <String>[];
 
   @override
@@ -65,14 +66,17 @@ class _Queue extends Fake implements MangaWorkspacePort, MangaDownloadReceiptPor
   Future<void> retryDownload(int chapterId) async => retries.add(chapterId);
 
   @override
-  Future<List<MangaSourceDescriptor>> allSources() async => const [
-    MangaSourceDescriptor(
-      instanceId: 'first', sourceId: MihonSourceId(71), kind: MangaRuntimeKind.https, name: '合成书库甲',
-    ),
-    MangaSourceDescriptor(
-      instanceId: 'second', sourceId: MihonSourceId(71), kind: MangaRuntimeKind.https, name: '合成书库乙',
-    ),
-  ];
+  Future<List<MangaSourceDescriptor>> allSources() async {
+    await checkingSources?.future;
+    return const [
+      MangaSourceDescriptor(
+        instanceId: 'first', sourceId: MihonSourceId(71), kind: MangaRuntimeKind.https, name: '合成书库甲',
+      ),
+      MangaSourceDescriptor(
+        instanceId: 'second', sourceId: MihonSourceId(71), kind: MangaRuntimeKind.https, name: '合成书库乙',
+      ),
+    ];
+  }
 
   @override
   Future<MangaRemoteServerConfig?> editRemoteServer(String instanceId) async {
@@ -247,6 +251,58 @@ void main() {
     });
   }
 
+  testWidgets('核对图源时重新锁定并解锁，旧下载操作不再打开验证窗口', (tester) async {
+    await open(tester);
+    final owner = Object();
+    service
+      ..mangaPinEnabled = true
+      ..reportAccess(owner, unlocked: true);
+    workspace
+      ..checkingSources = Completer<void>()
+      ..report(MangaDownloadStatus.failed, reason: MangaDownloadFailureReason.challengeRequired);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('验证图源'));
+    await tester.pump(const Duration(milliseconds: 600));
+    service
+      ..reportAccess(owner, unlocked: false)
+      ..reportAccess(owner, unlocked: true);
+    workspace.checkingSources!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('进行验证'), findsNothing);
+    expect(service.needsVerification('second'), isFalse);
+    expect(workspace.instances, isEmpty);
+    expect(workspace.retries, isEmpty);
+  });
+
+  testWidgets('验证返回后等候图源回读时再次锁定，重新解锁也不写会话或重放', (tester) async {
+    await open(tester);
+    final owner = Object();
+    service
+      ..mangaPinEnabled = true
+      ..reportAccess(owner, unlocked: true);
+    workspace
+      ..challenge = Completer<void>()
+      ..report(MangaDownloadStatus.failed, reason: MangaDownloadFailureReason.challengeRequired);
+    await tester.pumpAndSettle();
+    await tap(tester, find.byTooltip('验证图源'));
+    await tester.tap(find.text('进行验证'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(workspace.instances, ['second', 'second']);
+    workspace.checkingSources = Completer<void>();
+    workspace.challenge!.complete();
+    await tester.pump();
+    service
+      ..reportAccess(owner, unlocked: false)
+      ..reportAccess(owner, unlocked: true);
+    workspace.checkingSources!.complete();
+    await tester.pumpAndSettle();
+    expect(workspace.instances, ['second', 'second']);
+    expect(workspace.sessionWrites, isEmpty);
+    expect(workspace.retries, isEmpty);
+    expect(find.text('重试下载？'), findsNothing);
+  });
+
   testWidgets('验证与重放只发给任务所属图源实例，验证完成后仍需明确重试', (tester) async {
     await open(tester);
     service.reportAccess(Object(), unlocked: true);
@@ -337,6 +393,7 @@ void main() {
 
   testWidgets('自托管保存认证回读后，更新行按新代次重试，不重复打开编辑器', (tester) async {
     await open(tester, paged: true);
+    service.reportAccess(Object(), unlocked: true);
     workspace
       ..editable = true
       ..report(MangaDownloadStatus.authRequired);

@@ -388,7 +388,7 @@ void mangaShelfFeedChecks() {
       }
     }
 
-    // [人工决策-2026-12-29] 不可下载时保留五格，禁用第一格，避免误触相邻操作。
+    // [人工决策-2026-12-29 21:46:00] 不可下载时保留五格，禁用第一格，避免误触相邻操作。
     void expectDownload(WidgetTester tester, {required bool enabled}) {
       final actions = tester.widget<CampusBatchBar>(find.byType(CampusBatchBar)).actions;
       expect(actions, hasLength(5));

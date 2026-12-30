@@ -155,21 +155,62 @@ void showMangaError(
   if (context.mounted) showCampusToast(context, _withHttpStatus(error, message));
 }
 
+/// 绑定发起请求时的工作区和图源。只有验证窗口返回后允许在原页面重新解锁一次。
+final class MangaInteraction {
+  MangaInteraction(this._serviceOf, this.instanceId, {this.matches, this.source, this.newServer = false})
+      : service = _serviceOf() {
+    _restore = service.restoreRevision;
+    _extension = service.extensionRevision;
+    _lock = service.lockRevision;
+  }
+
+  final MangaService Function() _serviceOf;
+  final MangaService service;
+  final String instanceId;
+  final MangaSourceDescriptor? source;
+  final bool newServer;
+  final bool Function()? matches;
+  late final int _restore;
+  late final int _extension;
+  late int _lock;
+
+  bool _sameOwner(BuildContext context) => context.mounted && identical(service, _serviceOf()) &&
+      service.restoreRevision == _restore && service.extensionRevision == _extension &&
+      ModalRoute.isCurrentOf(context) == true && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+
+  bool current(BuildContext context) => _sameOwner(context) && service.lockRevision == _lock &&
+      service.mangaUnlocked && !service.applyingPrivacy && (matches?.call() ?? true);
+
+  Future<MangaSourceDescriptor?> _source() async {
+    final sources = await service.workspace.allSources();
+    return sources.where((s) => s.instanceId == instanceId).firstOrNull;
+  }
+}
+
 /// 只供用户正在操作的前台页面调用。完成后保存白名单域名会话并立即清理隔离窗口。
 Future<bool> confirmMangaInteraction(
   BuildContext context,
-  MangaChallengeBridgePort? bridge,
+  MangaInteraction access,
   DisplayOrientationPort? display,
   MangaChallengeRequest request, {
-  Future<bool> Function()? beforeReplay,
-  Future<void> Function(String sourceId, MangaChallengeSession session)? saveSession,
+  VoidCallback? onUnlocked,
+  VoidCallback? onSessionSaved,
 }) async {
-  bool current() => context.mounted && ModalRoute.of(context)?.isCurrent == true &&
-      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
-  if (bridge == null || !current()) return false;
+  final service = access.service;
+  final bridge = service.challengeBridge;
+  bool current() => access.current(context);
+  if (bridge == null || request.sourceId != access.instanceId || !current()) return false;
   final owner = Object();
   var protected = false;
   try {
+    // 新建自托管服务还没有目录记录，只允许本次生成的未占用编号。
+    final source = access.source ?? await access._source();
+    if (!current()) return false;
+    if (access.newServer) {
+      if (source != null) return false;
+    } else if (source == null || !source.enabled || source.sourceId.isLocal || source.instanceId != access.instanceId) {
+      return false;
+    }
     // [人工决策-2026-12-24 17:20:00] 前台直接打开验证页，由用户在窗口内完成。宿主不支持防截屏也可继续。
     if (display != null) {
       try {
@@ -194,14 +235,38 @@ Future<bool> confirmMangaInteraction(
         listener.dispose();
       }
     }
-    if (!current()) return false;
-    if (beforeReplay != null && (!await beforeReplay() || !current())) return false;
-    if (outcome.session case final session? when saveSession != null) {
-      await saveSession(request.sourceId, session);
+    if (!context.mounted || !access._sameOwner(context)) return false;
+    final lock = service.lockRevision;
+    if (!service.mangaUnlocked || lock != access._lock) {
+      if (!await service.waitForChallengeUnlock() || !context.mounted || !access._sameOwner(context) ||
+          !service.mangaUnlocked || service.lockRevision != lock) {
+        return false;
+      }
+      access._lock = lock;
+      // 让根遮罩先退场，阅读器的 TickerMode 和在屏列表也随之恢复。
+      await WidgetsBinding.instance.endOfFrame;
     }
-    return current();
+    if (!context.mounted || !access._sameOwner(context) || !service.mangaUnlocked ||
+        service.lockRevision != access._lock) {
+      return false;
+    }
+    onUnlocked?.call();
+    if (!current()) return false;
+    final latest = await access._source();
+    if (!current() || latest?.enabled != source?.enabled || latest?.sourceId != source?.sourceId ||
+        latest?.kind != source?.kind || latest?.pluginId != source?.pluginId || latest?.remoteKind != source?.remoteKind) {
+      return false;
+    }
+    if (outcome.session case final session?) {
+      await service.workspace.saveSourceSession(access.instanceId, session);
+      onSessionSaved?.call();
+    }
   } catch (error, stack) {
-    if (context.mounted && current()) showMangaError(context, error, stack, message: mangaRemoteError(error, '无法打开验证页'));
+    if (context.mounted && current()) {
+      showMangaError(context, error, stack, message: mangaRemoteError(error, '无法打开验证页'));
+    } else {
+      campusLog('[Manga] action=challenge errorType=${error.runtimeType}\n$stack');
+    }
     return false;
   } finally {
     try {
@@ -210,15 +275,16 @@ Future<bool> confirmMangaInteraction(
       campusLog('[Manga] action=releasePrivacy errorType=${error.runtimeType}\n$stack');
     }
   }
+  return current();
 }
 
 Future<T> mangaManualRead<T>(
   BuildContext context,
-  MangaChallengeBridgePort? bridge,
+  MangaInteraction access,
   DisplayOrientationPort? display,
   Future<T> Function() read, {
-  Future<bool> Function()? beforeReplay,
-  Future<void> Function(String sourceId, MangaChallengeSession session)? saveSession,
+  VoidCallback? onUnlocked,
+  VoidCallback? onSessionSaved,
 }) async {
   try {
     return await read();
@@ -227,8 +293,8 @@ Future<T> mangaManualRead<T>(
     if (request == null ||
         !context.mounted ||
         !await confirmMangaInteraction(
-          context, bridge, display, request, beforeReplay: beforeReplay, saveSession: saveSession,
-        )) {
+          context, access, display, request, onUnlocked: onUnlocked, onSessionSaved: onSessionSaved,
+        ) || !context.mounted || !access.current(context)) {
       rethrow;
     }
     return request.retry(read);

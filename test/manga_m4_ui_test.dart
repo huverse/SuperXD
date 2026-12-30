@@ -480,7 +480,12 @@ class _Workspace extends Fake with MangaBatchWrites {
   @override
   Future<List<MangaSourceDescriptor>> allSources() async => [
     _local,
-    if (dynamicFilters != null)
+    if (challengeSource case final instance?)
+      MangaSourceDescriptor(
+        name: '合成书库', instanceId: instance, kind: MangaRuntimeKind.javascript,
+        sourceId: _manifest(1).sources.single.sourceId,
+      )
+    else if (dynamicFilters != null)
       const MangaSourceDescriptor(
         name: '星图书库', instanceId: 'js_99', kind: MangaRuntimeKind.javascript,
         sourceId: MihonSourceId(99), dynamicFilters: true,
@@ -3236,7 +3241,7 @@ void main() {
       await tester.longPress(find.text('第 1 话'));
       await tester.pumpAndSettle();
       expect(find.text('已选 1 章'), findsOneWidget);
-      // [人工决策-2026-12-29] 五格固定，只有可下载项才激活下载格。
+      // [人工决策-2026-12-29 21:46:00] 五格固定，只有可下载项才激活下载格。
       expect(tester.widget<CampusBatchBar>(find.byType(CampusBatchBar)).actions.map((button) => button.label),
           ['下载', '标已读', '标未读', '书签', '删除离线']);
       expect(batchAction(tester, '下载').onTap, isNull);
@@ -3338,7 +3343,7 @@ void main() {
     expect(find.text('第 1 话'), findsOneWidget);
     expect(find.text('第 2 话'), findsNothing);
     expect(find.text('第 3 话'), findsNothing);
-    // [人工决策-2026-12-29] 折叠组长按选整组，取消全部选择包含折叠项。
+    // [人工决策-2026-12-29 21:46:00] 折叠组长按选整组，取消全部选择包含折叠项。
     await tester.longPress(find.text('星图').first);
     await tester.pumpAndSettle();
     expect(find.text('已选 2 章'), findsOneWidget);

@@ -115,7 +115,7 @@
 - app_pr7_polish_test.dart 检查原地回读、菜单锚点、刷新互斥、原生符号与搜索框空态高度和清空触区。
 - navigation_drag_test.dart 覆盖底栏拖动、跨栏图文复用、光随指动、弹性回位、栏目数变化与同一面板内的操作条切换。campus_glass_test.dart 检查悬浮栏双影、各配色对比度及自绘头图切换渐隐时保留滚动位置。
 - campus_smart_reach_test.dart：握姿订阅、动画、嵌套分享、动态启用与页面载荷和临时文件生命周期。
-- campus_smart_reach.dart 的 CampusPrivacyGuard 共用防窥事件订阅和窗口租约，保持内容元素，收到遮罩信号即取消在途指针，遮罩期间隔离指针、焦点与读屏。嵌套与焦点恢复见 campus_privacy_guard_test.dart。
+- campus_smart_reach.dart 的 CampusPrivacyGuard 共用防窥事件订阅和窗口租约，保持内容元素，每次遮罩信号推进 hideRevision 并取消在途指针，遮罩期间隔离指针、焦点与读屏。嵌套与焦点恢复见 campus_privacy_guard_test.dart。
 - campus_activity_theme_test.dart 检查未读点和选中日数量胶囊的合成对比度、输入法学习切换与外壳接管返回。
 - campus_glass_button_state_test.dart 检查圆钮与行内进度的弧线、读屏、合成对比度、动画收尾和浮层采样。
 - 玻璃与按钮：campus_glass_test.dart（含关闭档实色与显示自检、暂不可用的选择标签）、campus_glass_button_test.dart、campus_glass_menu_test.dart（锚点、限高、危险操作分隔、高对比度与下拉交互）。native_glass_test.dart 覆盖鸿蒙菜单和弹窗自绘、日期与外观通道，test_native_ui.mjs 覆盖原生日期颜色与回调、外观和材质能力。iOS 的系统组件分支也在 native_glass_test.dart（按 iOS 跑：系统弹窗、菜单的参数，开关滑杆与磨砂档、不建平台视图，系统底栏随推入与浮层交给原生的位置与显隐；原生长什么样只能在 iPhone 上看）。

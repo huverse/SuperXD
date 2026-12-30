@@ -220,7 +220,7 @@ class MangaCoverTile extends StatelessWidget {
               child: _badge(context, badgeStyle, badgeHeight),
             ),
           ),
-        // [人工决策-2026-12-29] 更新折叠组整组选取，封面右上角用减号区分半选。
+        // [人工决策-2026-12-29 21:46:00] 更新折叠组整组选取，封面右上角用减号区分半选。
         if (selecting)
           PositionedDirectional(
             end: useSeal ? CampusGap.hairline : _inset,

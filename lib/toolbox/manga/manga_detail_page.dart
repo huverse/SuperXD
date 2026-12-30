@@ -529,9 +529,8 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       await _save(
         () async {
           await mangaManualRead(
-            context, widget.service.challengeBridge, widget.runtime.displayOrientation,
-            () => service.workspace.refreshRemoteManga(book.id),
-            saveSession: _workspace.saveSourceSession,
+            context, MangaInteraction(() => widget.service, book.remoteInstanceId!, matches: current),
+            widget.runtime.displayOrientation, () => service.workspace.refreshRemoteManga(book.id),
           );
           service.setNeedsVerification(book.remoteInstanceId!, false);
         },

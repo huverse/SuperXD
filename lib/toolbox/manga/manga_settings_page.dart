@@ -280,25 +280,42 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
   String? _busy;
   bool get saving => _busy != null;
 
+  @override
+  void didUpdateWidget(W oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (identical(oldWidget.service, widget.service)) return;
+    _initial = null;
+    _current = null;
+    _busy = null;
+  }
+
+  bool Function() _guardSettings(MangaService service) {
+    final restore = service.restoreRevision;
+    final lock = service.lockRevision;
+    return () => mounted && identical(widget.service, service) && service.mangaUnlocked &&
+        mangaCanAct(context, service, restore, lockRevision: lock);
+  }
+
   // 先等写入，再取回工作区确认的设置。保留当前列表和滚动位置，失败时回读权威值。
   Future<void> run(Future<void> Function() task, {String? label, bool notify = true}) async {
     if (_busy != null || !mounted) return;
     final service = widget.service;
+    bool sameService() => identical(service, widget.service);
     setState(() => _busy = label ?? '');
     try {
       await task();
-      if (notify) service.refresh();
+      if (notify && mounted && sameService()) service.refresh();
     } on MangaProtectionSaved catch (error, stack) {
       campusLog('[Manga] action=settingsCleanup errorType=${error.cause.runtimeType}\n$stack');
-      if (mounted) showCampusToast(context, '防截屏策略已保存，缓存或队列调整失败');
+      if (mounted && sameService()) showCampusToast(context, '防截屏策略已保存，缓存或队列调整失败');
     } on MangaScheduleException catch (error, stack) {
-      if (mounted) {
+      if (mounted && sameService()) {
         showMangaError(context, error.cause, stack, message: '设置已保存，排程更新失败');
       } else {
         campusLog('[Manga] action=settings_schedule errorType=${error.cause.runtimeType}\n$stack');
       }
     } catch (error, stack) {
-      if (mounted && !service.applyingPrivacy) {
+      if (mounted && sameService() && !service.applyingPrivacy) {
         showMangaError(context, error, stack, message: mangaRemoteError(error, '操作未完成，请核对当前设置'));
       } else {
         campusLog('[Manga] action=settings errorType=${error.runtimeType}\n$stack');
@@ -306,15 +323,18 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
     } finally {
       // 失败期间由根遮罩统一重试，避免设置页提前读出尚未受保护的策略或缓存同一次错误。
       if (service.privacyRecovery case final recovery?) await recovery;
-      if (mounted && widget.service == service) {
+      if (mounted && sameService()) {
         try {
-          _current = await load();
+          final data = await load();
+          if (mounted && sameService()) _current = data;
         } catch (error, stack) {
           campusLog('[Manga] action=reloadSettings errorType=${error.runtimeType}\n$stack');
-          _current = null;
-          _initial = null;
+          if (mounted && sameService()) {
+            _current = null;
+            _initial = null;
+          }
         }
-        if (mounted) setState(() => _busy = null);
+        if (mounted && sameService()) setState(() => _busy = null);
       }
     }
   }

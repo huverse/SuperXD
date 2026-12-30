@@ -24,7 +24,7 @@ class MangaReaderController extends ChangeNotifier {
     bool? incognito,
     this._restart = false,
     this._onError,
-  }) : _navigation = _service.navigationRevision,
+  }) : _readerRevision = _service.readerRevision,
        _target = chapterId,
        _initialIncognito = incognito,
        preferences = MangaReaderPreferences(incognito: incognito ?? false);
@@ -87,8 +87,8 @@ class MangaReaderController extends ChangeNotifier {
   Future<void>? _reloading;
   Future<void>? _resetting;
   bool _preferencesChanged = false;
-  int _navigation;
-  bool get _currentMode => _navigation == _service.navigationRevision && !_service.applyingPrivacy;
+  int? _readerRevision;
+  bool get _currentMode => _readerRevision == _service.readerRevision && !_service.applyingPrivacy;
   bool _bookChanged = false;
   final _readingTime = Stopwatch();
   MangaChapterAnchor? _anchor;
@@ -613,7 +613,10 @@ class MangaReaderController extends ChangeNotifier {
     );
     return _writes = _writes.then((_) async {
       // 排队期间其他入口可能已切换无痕或恢复书库。只保留本阅读器切换前已截取的锚点。
-      if (_navigation != _service.navigationRevision) return;
+      if (_readerRevision != _service.readerRevision || _service.privacyRecovery != null ||
+          _service.applyingPrivacy && !incognito) {
+        return;
+      }
       var outcome = MangaWriteOutcome.unknown;
       try {
         outcome = await _workspace.commitReadingProgress(commit);
@@ -664,7 +667,7 @@ class MangaReaderController extends ChangeNotifier {
     if (_closed) return;
     final switching = value.incognito != incognito;
     if (switching) {
-      if (_navigation != _service.navigationRevision) return;
+      if (_readerRevision != _service.readerRevision) return;
       // 在切入隐身前截取正常会话末次可见锚点，后续隐身期间不再产生进度。
       if (!incognito) unawaited(flushProgress());
       _textures?.setIncognito(value.incognito);
@@ -691,7 +694,7 @@ class MangaReaderController extends ChangeNotifier {
     _preferencesChanged = true;
     if (switching) {
       _flushSettings(changeMode: true);
-      _navigation = _service.navigationRevision;
+      _readerRevision = _service.readerRevision;
     } else {
       _scheduleSettings();
     }
@@ -794,6 +797,9 @@ class MangaReaderController extends ChangeNotifier {
       _changed();
     }
   }
+
+  // 路由元素被复用时，旧控制器仍须归还资源，但不能再向原工作区提交。
+  void detachService() => _readerRevision = null;
 
   Future<void> close() => _closing ??= _finish();
 

@@ -26,7 +26,7 @@ import 'manga_ui_support.dart';
 
 class _Service extends Fake implements MangaService {
   @override
-  int get navigationRevision => 0;
+  int get readerRevision => 0;
 }
 
 class _Reader extends MangaReaderController {

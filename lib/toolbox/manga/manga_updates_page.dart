@@ -381,7 +381,7 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     });
   }
 
-  // [人工决策-2026-12-29] 长按折叠组选择同书同日全部章节，沿用首屏时间和本地筛选，跨窗按章节主键选择。
+  // [人工决策-2026-12-29 21:46:00] 长按折叠组选择同书同日全部章节，沿用首屏时间和本地筛选，跨窗按章节主键选择。
   Future<void> _toggleGroup(List<MangaUpdateEntry> entries) async {
     if (!_canSelect) return;
     final service = widget.service;
@@ -422,7 +422,7 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     }
   }
 
-  // [人工决策-2026-12-29] 全选和反选作用于当前已加载范围，取消全部选择直接清空所有窗口。
+  // [人工决策-2026-12-29 21:46:00] 全选和反选作用于当前已加载范围，取消全部选择直接清空所有窗口。
   void _selectLoaded({bool invert = false}) {
     if (!_canSelect || !selecting) return;
     _changeSelection(() {
@@ -659,7 +659,7 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
     }
   }
 
-  // [人工决策-2026-12-29] 五格顺序固定，禁用项保留位置，下载与删除离线分居两端。
+  // [人工决策-2026-12-29 21:46:00] 五格顺序固定，禁用项保留位置，下载与删除离线分居两端。
   Widget _selectionBar() {
     final unmark = _allBookmarked;
     CampusBatchButton button(_Action action, String label, String compact, IconData icon, bool enabled) => CampusBatchButton(

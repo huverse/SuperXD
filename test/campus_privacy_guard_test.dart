@@ -132,8 +132,10 @@ void main() {
     await tester.pump();
     expect(find.text('继续查看'), findsNothing);
     expect(campusPrivacyMaskDepth.value, 0);
+    final previous = CampusPrivacyGuard.hideRevision;
     await send(tester, 'hide');
     await send(tester, 'hide');
+    expect(CampusPrivacyGuard.hideRevision, previous + 2);
     expect(campusPrivacyMaskDepth.value, 2);
     await tester.pumpWidget(tree());
     expect(campusPrivacyMaskDepth.value, 1);

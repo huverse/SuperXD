@@ -11,6 +11,7 @@ import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
@@ -39,6 +40,11 @@ class _Publisher extends Fake implements ToolboxFilePublisher {}
 
 class _Workspace extends Fake with MangaBatchWrites implements MangaChallengeBridgePort {
   final verification = <String>[];
+
+  @override
+  Future<List<MangaSourceDescriptor>> allSources() async => const [
+    MangaSourceDescriptor(instanceId: 'test', sourceId: MihonSourceId(42), kind: MangaRuntimeKind.https, name: '合成书库'),
+  ];
 
   @override
   Future<void> refreshRemoteManga(int mangaId, {bool automatic = false}) async {
@@ -3150,6 +3156,7 @@ void main() {
   testWidgets('详情刷新章节直接打开验证，保存会话后仅重读一次', (tester) async {
     await open(tester, connected: true);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    detailPage.value.service.reportAccess(workspace, unlocked: true);
     await tester.tap(find.byTooltip('刷新章节'));
     await tester.pumpAndSettle();
     expect(find.text('图源需要验证'), findsNothing);

@@ -34,7 +34,7 @@
 - manga_library_models.dart 的 isMangaImportFile 统一目录筛选，图片格式见 mangaImageExtensions，选择器上限见 mangaPickFileLimit、mangaPickDepthLimit 和 mangaPickByteLimit。
 - manga_library_models.dart 的 MangaHistoryRecord 区分最近章读态、收藏与整书离线可读性。MangaUpdateEntry 带章节进度、书签、图源及下载资格。MangaUpdatesPageResult 保留上界与 MangaUpdateCursor。
 - manga_settings_models.dart 定义设备级漫画设置、存储明细和目录筛选。defaultCategoryId 为空时有自定义分类才询问，零表示默认分类。MangaModuleSettings 的读图缓存档位见 pageCacheLimitsMb，设备偏好不参与侧车和 WebDAV 交换。
-- manga_workspace_port.dart 经 MangaWorkspacePort 提供批量归档、目录导入、已有本地书名查询、按 Bangumi 编号或书名找收藏、设置、密码锁与存储维护。整队暂停与继续只操作对应状态的任务，撤销迁源返回保留的追踪绑定数。读图、封面清理和数据库回收分别返回释放字节，重建和会话清理返回处理条数。
+- manga_workspace_port.dart 经 MangaWorkspacePort 提供批量归档、目录导入、已有本地书名查询、按 Bangumi 编号或书名找收藏、设置、密码锁与存储维护。关闭密码锁经 current 复核发起时的授权。整队暂停与继续只操作对应状态的任务，撤销迁源返回保留的追踪绑定数。读图、封面清理和数据库回收分别返回释放字节，重建和会话清理返回处理条数。
 - manga_workspace_port.dart 的 MangaShelfInsightPort 查询藏书总览、更新流、图源分组与迁移历史，记录置顶、最近使用及手动导出。对应模型见 manga_library_models.dart，downloadedOnly 只在本机生效。
 - manga_workspace_port.dart 的可选 MangaActivityWorkspacePort 支持按 MangaUpdateFilter 翻页与整组查询、预计日历、批量重置历史和重发续读卡。MangaHistoryWidgetSyncException 表示清空已提交。
 - manga_sidecar_models.dart 定义侧车的增强字段、绑定校验摘要与安全维护偏好。恢复后的排程告警见 MangaSidecarInspectReport。只按稳定书章标识匹配，自动开关不参与交换。

@@ -386,7 +386,7 @@ class MangaHistoryViewState extends State<MangaHistoryView> {
     return true;
   }
 
-  // [人工决策-2026-12-29] D2 长按进入整书多选，不拦截系统边缘返回做滑动删除。
+  // [人工决策-2026-12-29 21:46:00] D2 长按进入整书多选，不拦截系统边缘返回做滑动删除。
   void _select([MangaHistoryRecord? row]) {
     if (_busy || !_ready) return;
     if (!selecting) {
@@ -528,7 +528,7 @@ class MangaHistoryViewState extends State<MangaHistoryView> {
     )));
   }
 
-  // [人工决策-2026-12-29] D1 以单个行菜单取代续读圆钮和直删。移除前明确选择范围，不默认删除整书。
+  // [人工决策-2026-12-29 21:46:00] D1 以单个行菜单取代续读圆钮和直删。移除前明确选择范围，不默认删除整书。
   Future<void> _rowMenu(BuildContext anchor, MangaHistoryRecord row) async {
     if (_busy || selecting || !_ready) return;
     final current = _guard();

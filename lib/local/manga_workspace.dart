@@ -276,11 +276,12 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
   @override
   Future<void> syncReadingWidget() => _run(() => _publishWidget(strict: true));
 
-  Future<void> _publishWidget({bool clear = false, bool strict = false}) async {
+  Future<void> _publishWidget({bool clear = false, bool strict = false, bool Function()? current}) async {
     final publish = _onWidgetChanged;
     if (publish == null) return;
     try {
-      await publish(clear ? const MangaWidgetSnapshot(hasReading: false) : await _widgetSnapshot());
+      final snapshot = clear ? const MangaWidgetSnapshot(hasReading: false) : await _widgetSnapshot();
+      if (current?.call() != false) await publish(snapshot);
     } catch (error, stack) {
       // 阅读已落库时卡片刷新失败只记日志。清除和主动同步必须回报失败。
       if (clear || strict) rethrow;
@@ -1047,9 +1048,10 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
   Future<bool> verifyMangaPin(String pin) => _run(() => _pinVault.verifyMangaPin(pin));
 
   @override
-  Future<void> clearMangaPin() => _run(() async {
-    await _pinVault.clearMangaPin();
-    await _publishWidget();
+  Future<void> clearMangaPin({bool Function()? current}) => _run(() async {
+    if (current?.call() == false) return;
+    await _pinVault.clearMangaPin(current: current, onCleared: () => _publishWidget(current: current));
+    if (current?.call() == false) await _publishWidget(clear: true);
   });
 
   @override

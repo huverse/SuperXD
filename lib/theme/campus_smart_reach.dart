@@ -196,7 +196,12 @@ class CampusPrivacyGuard extends StatefulWidget {
   static StreamSubscription<Object?>? _sub;
   static Future<bool>? _window;
   static int _refs = 0;
-  static int _hideRevision = 0;
+  static final _hideRevision = ValueNotifier(0);
+
+  // 每次 hide 都让在途提交失效，即使异步结果返回前已收到 pass。
+  static int get hideRevision => _hideRevision.value;
+  static Listenable get hideChanges => _hideRevision;
+  static bool get isPeeping => _peeping.value;
 
   // 原生只保留一个事件接收者。嵌套页面共用订阅和窗口租约，独立于页面主动申请的防截屏。
   static void _retain() {
@@ -211,8 +216,8 @@ class CampusPrivacyGuard extends StatefulWidget {
     _sub = _events.receiveBroadcastStream().listen(
       (event) {
         if (event == 'hide') {
-          _hideRevision++;
           _peeping.value = true;
+          _hideRevision.value++;
         } else if (event == 'pass') {
           _peeping.value = false;
         }
@@ -335,9 +340,9 @@ class _CampusPrivacyGuardState extends State<CampusPrivacyGuard> {
   }
 
   Future<void> _dismissMask() async {
-    final revision = CampusPrivacyGuard._hideRevision;
+    final revision = CampusPrivacyGuard.hideRevision;
     await CampusPrivacyGuard._send('passAntiPeep');
-    if (_active && revision == CampusPrivacyGuard._hideRevision) CampusPrivacyGuard._peeping.value = false;
+    if (_active && revision == CampusPrivacyGuard.hideRevision) CampusPrivacyGuard._peeping.value = false;
   }
 
   @override

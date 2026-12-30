@@ -390,7 +390,7 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
       });
       if (!mounted || revision != _revision) return false;
       service.secureScreenMode = settings.secureScreenMode;
-      service.confirmedIncognito = reader.incognito;
+      service.confirmReaderMode(reader.incognito);
       if (initial) service.mangaPinEnabled = pin;
       service.reportPrivacy(_owner, confirmed: true);
       setState(() {

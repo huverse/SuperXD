@@ -175,7 +175,16 @@ abstract base class MangaSyncKeyVault extends _Vault<MangaSyncKey> {
     throw _badPin;
   }
 
-  Future<void> clearMangaPin() => _remove(_pinId);
+  // 工作区串行执行。安全库或续读卡返回时若已锁定，保留原密码供重新解锁，不覆盖新记录。
+  Future<void> clearMangaPin({bool Function()? current, Future<void> Function()? onCleared}) async {
+    final previous = current == null ? null : await _readPin();
+    if (current?.call() == false) return;
+    await _remove(_pinId);
+    if (current?.call() != false) await onCleared?.call();
+    if (previous != null && current?.call() == false && await _readPin() == null) {
+      await _put(_pinId, previous);
+    }
+  }
 
   @override
   MangaSyncKey _decode(Map<String, Object?> data) {

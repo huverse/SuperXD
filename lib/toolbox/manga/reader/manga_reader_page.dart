@@ -145,6 +145,12 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
     unawaited(_reader.load());
   }
 
+  @override
+  void didUpdateWidget(MangaReaderPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.service, widget.service)) _reader.detachService();
+  }
+
   void _lifecycleChanged(AppLifecycleState state) {
     _resumed = state == AppLifecycleState.resumed;
     _syncForeground();
@@ -472,18 +478,18 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
   Future<void> _verify([int? page]) async {
     final request = page == null ? _reader.chapterChallenge : _reader.pageChallenge(page);
     if (request == null || _leaving || !_foreground) return;
-    final done = await confirmMangaInteraction(
-      context,
-      widget.service.challengeBridge,
-      _display,
-      request,
-      saveSession: widget.service.workspace.saveSourceSession,
+    final chapter = widget.chapterId;
+    final access = MangaInteraction(
+      () => widget.service, request.sourceId,
+      matches: () => !_leaving && _foreground && chapter == widget.chapterId &&
+          request == (page == null ? _reader.chapterChallenge : _reader.pageChallenge(page)),
     );
-    if (!done || !mounted || _leaving || !_foreground) return;
+    final done = await confirmMangaInteraction(context, access, _display, request);
+    if (!done || !mounted || !access.current(context)) return;
     widget.service.setNeedsVerification(request.sourceId, false);
-    if (page == null && request == _reader.chapterChallenge) {
+    if (page == null) {
       await request.retry(_reader.load);
-    } else if (page != null && request == _reader.pageChallenge(page)) {
+    } else {
       request.retry(() => _reader.retryPage(page));
     }
   }

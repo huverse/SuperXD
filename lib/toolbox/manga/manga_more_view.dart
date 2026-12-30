@@ -263,8 +263,14 @@ class MangaMoreViewState extends State<MangaMoreView> {
       return;
     }
     if (origin != null) {
+      final lock = service.lockRevision;
+      final restore = service.restoreRevision;
       final home = ModalRoute.of(context);
       Navigator.popUntil(context, (route) => route == home);
+      if (!mounted || home?.isCurrent != true || !service.mangaUnlocked || service.lockRevision != lock ||
+          service.restoreRevision != restore || !identical(widget.service, service)) {
+        return;
+      }
     }
     setState(() {
       _clearing = true;

@@ -85,6 +85,12 @@ class _MangaPinLockViewState extends State<MangaPinLockView> with SingleTickerPr
   void initState() {
     super.initState();
     _lifecycle = AppLifecycleListener(onHide: _reset);
+    CampusPrivacyGuard.hideChanges.addListener(_cancelSubmit);
+  }
+
+  void _cancelSubmit() {
+    _attempt++;
+    if (_busy) setState(() => _busy = false);
   }
 
   Future<void> _protect() async {
@@ -108,6 +114,7 @@ class _MangaPinLockViewState extends State<MangaPinLockView> with SingleTickerPr
 
   @override
   void dispose() {
+    CampusPrivacyGuard.hideChanges.removeListener(_cancelSubmit);
     _lifecycle.dispose();
     _shake.dispose();
     unawaited(widget.display?.setPrivacyCaptureSuppressed(_owner, false).catchError((Object error, StackTrace stack) {
@@ -156,7 +163,8 @@ class _MangaPinLockViewState extends State<MangaPinLockView> with SingleTickerPr
   }
 
   Future<void> _submit() async {
-    if (_busy || _digits.length < 4) return;
+    if (_busy || _digits.length < 4 || CampusPrivacyGuard.isPeeping) return;
+    final hideRevision = CampusPrivacyGuard.hideRevision;
     final attempt = ++_attempt;
     final pin = _digits;
     setState(() => _busy = true);
@@ -171,7 +179,10 @@ class _MangaPinLockViewState extends State<MangaPinLockView> with SingleTickerPr
       campusLog('[Manga] action=verifyPin errorType=${error.runtimeType}\n$stack');
       message = _failure;
     }
-    if (!mounted || attempt != _attempt) return;
+    if (!mounted || attempt != _attempt || CampusPrivacyGuard.isPeeping ||
+        hideRevision != CampusPrivacyGuard.hideRevision) {
+      return;
+    }
     if (message == null) {
       _haptic(HapticFeedback.lightImpact());
       widget.onAccepted(pin);

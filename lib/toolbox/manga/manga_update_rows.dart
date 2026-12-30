@@ -189,7 +189,7 @@ extension _UpdateRows on MangaUpdatesPageState {
                       ),
                     ),
                   ),
-                // [人工决策-2026-12-29] 未读标记在固定沟槽内淡换，不影响书名和尾槽的坐标。
+                // [人工决策-2026-12-29 21:46:00] 未读标记在固定沟槽内淡换，不影响书名和尾槽的坐标。
                 SizedBox(
                   width: CampusGap.large,
                   child: Center(

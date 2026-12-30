@@ -301,7 +301,7 @@ abstract interface class MangaWorkspacePort
   Future<bool> hasMangaPin();
   Future<void> setMangaPin(String pin);
   Future<bool> verifyMangaPin(String pin);
-  Future<void> clearMangaPin();
+  Future<void> clearMangaPin({bool Function()? current});
 
   Future<MangaReaderPreferences> readerPreferences();
   Future<void> saveReaderPreferences(MangaReaderPreferences preferences);

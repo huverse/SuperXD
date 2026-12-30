@@ -406,8 +406,8 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
     final workspace = service.workspace;
     final instance = task.instanceId;
     final revision = service.extensionRevision;
-    final restore = service.restoreRevision;
-    bool valid() => current() && revision == service.extensionRevision;
+    var lock = service.lockRevision;
+    bool valid() => current() && revision == service.extensionRevision && service.lockRevision == lock;
     final runtime = _owner.widget.runtime;
     if (runtime == null || verify && service.challengeBridge == null) {
       if (verify) service.setNeedsVerification(instance, true);
@@ -477,37 +477,19 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
       // 任务不持久化验证地址。由用户前台打开对应实例的目录获取最新验证请求。
       setState(() => _busy = true);
       await mangaManualRead(
-        context, service.challengeBridge, runtime.displayOrientation,
+        context,
+        MangaInteraction(
+          () => _owner.widget.service, instance, source: source, matches: () => valid() && progress.value?.instanceId == instance,
+        ),
+        runtime.displayOrientation,
         () async {
           if (!valid()) throw const MangaException(MangaErrorCode.cancelled, '操作已取消');
-          try {
-            await workspace.browseSource(instance);
-          } on MangaRemoteException catch (error) {
-            if (!valid() || error.challenge != null && error.challenge!.sourceId != instance) {
-              throw const MangaException(MangaErrorCode.cancelled, '操作已取消');
-            }
-            rethrow;
-          }
+          await workspace.browseSource(instance);
         },
-        beforeReplay: () async {
-          // 独立 Activity 会让宿主进入后台。只给原验证结果重新授权，后续下载仍须另行确认。
-          if (!await service.waitForChallengeUnlock() || !mounted || !service.mangaUnlocked ||
-              !_owner._current(service, restore) || service.extensionRevision != revision ||
-              progress.value?.instanceId != instance) {
-            return false;
-          }
+        onUnlocked: () {
+          // 仅原验证结果可以重新授权，后续下载仍须另行确认。
+          lock = service.lockRevision;
           unlocked();
-          if (!valid()) return false;
-          final latest = await workspace.allSources();
-          return valid() && service.mangaUnlocked && latest.any((item) =>
-              item.enabled && item.instanceId == instance && item.sourceId == source.sourceId &&
-              item.kind == source.kind && item.pluginId == source.pluginId);
-        },
-        saveSession: (id, session) async {
-          if (id != instance || !service.mangaUnlocked || !valid()) {
-            throw const MangaException(MangaErrorCode.cancelled, '操作已取消');
-          }
-          await workspace.saveSourceSession(instance, session);
         },
       );
       if (!mounted || !valid()) return false;

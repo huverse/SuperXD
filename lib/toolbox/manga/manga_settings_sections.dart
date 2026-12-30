@@ -333,9 +333,8 @@ class _SecurityState extends _SettingsState<MangaSecuritySettingsPage, _Security
 
   Future<void> _pin({required bool enabled, bool disable = false}) async {
     final service = widget.service;
-    final restore = service.restoreRevision;
-    final lock = service.lockRevision;
-    bool current() => mounted && widget.service == service && mangaCanAct(context, service, restore, lockRevision: lock);
+    final current = _guardSettings(service);
+    if (!current()) return;
     if (enabled) {
       final value = await _ask('验证当前密码', verify: true);
       if (!mounted || !current() || value == null) return;
@@ -343,16 +342,19 @@ class _SecurityState extends _SettingsState<MangaSecuritySettingsPage, _Security
     if (disable) {
       final agreed = await showCampusConfirm(context, title: '关闭漫画密码锁？', message: '下次打开漫画时无需验证密码。', action: '关闭', destructive: true);
       if (!agreed || !current()) return;
-      await workspace.clearMangaPin();
+      await service.workspace.clearMangaPin(current: current);
+      if (!current()) return;
+      service.mangaPinEnabled = false;
     } else {
       final next = await _ask('设置新密码');
       if (!current() || next == null) return;
       final confirmed = await _ask('再次输入新密码', confirm: next);
       if (!current() || confirmed == null) return;
-      await workspace.setMangaPin(confirmed);
+      await service.workspace.setMangaPin(confirmed);
+      // 设置成功即收紧保护，即使写入期间已切入后台。
+      service.mangaPinEnabled = true;
     }
-    service.mangaPinEnabled = !disable;
-    if (!mounted) return;
+    if (!mounted || !current()) return;
     showCampusToast(context, disable ? '漫画密码锁已关闭' : enabled ? '漫画密码已修改' : '漫画密码锁已开启');
   }
 
@@ -436,11 +438,14 @@ class _AdvancedState extends _SettingsState<MangaAdvancedSettingsPage, MangaLibr
   @override
   Future<MangaLibraryPreferences> load() => workspace.preferences();
 
-  Future<void> _confirm(String label, String detail, Future<String> Function() task) async {
+  Future<void> _confirm(String label, String detail, Future<String> Function(MangaService) task) async {
+    final service = widget.service;
+    final current = _guardSettings(service);
+    if (!current()) return;
     final ok = await showCampusConfirm(context, title: '$label？', message: detail, action: '确认', destructive: true);
-    if (!mounted || !ok) return;
-    final result = await task();
-    if (mounted) showCampusToast(context, result);
+    if (!ok || !current()) return;
+    final result = await task(service);
+    if (mounted && current()) showCampusToast(context, result);
   }
 
   Future<void> _clear() {
@@ -460,12 +465,11 @@ class _AdvancedState extends _SettingsState<MangaAdvancedSettingsPage, MangaLibr
   @override
   List<Widget> sections(MangaLibraryPreferences p) => [
     group('会话与书架', [
-      action('清除全部图源验证会话', CampusIcons.erase, () => _confirm('清除全部验证会话', '下次访问图源时可能需要重新验证。', () async {
-        final count = await workspace.clearAllSourceSessions();
+      action('清除全部图源验证会话', CampusIcons.erase, () => _confirm('清除全部验证会话', '下次访问图源时可能需要重新验证。', (service) async {
+        final count = await service.workspace.clearAllSourceSessions();
         return '已清除 $count 个验证会话';
       })),
-      action('重置书架筛选与排序', CampusIcons.restore, () => _confirm('重置书架筛选与排序', '保留封面布局和仅限已下载设置。', () async {
-        final service = widget.service;
+      action('重置书架筛选与排序', CampusIcons.restore, () => _confirm('重置书架筛选与排序', '保留封面布局和仅限已下载设置。', (service) async {
         await service.editLibraryPreferences((latest) => clearMangaFilters(latest, resetSorting: true));
         service.resetLibraryFilters();
         return '已重置书架筛选与排序';

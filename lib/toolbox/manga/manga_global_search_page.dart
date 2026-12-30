@@ -231,11 +231,11 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
               if (hit?.challenge case final request? when widget.service.challengeBridge != null)
                 TextButton.icon(
                   onPressed: _request != null || syncing ? null : () async {
-                    final done = await confirmMangaInteraction(
-                      context, widget.service.challengeBridge, widget.runtime.displayOrientation, request,
-                      saveSession: widget.service.workspace.saveSourceSession,
+                    final access = MangaInteraction(
+                      () => widget.service, source.instanceId, source: source, matches: () => _groups[source.instanceId] == hit,
                     );
-                    if (done && mounted && _groups[source.instanceId] == hit) {
+                    final done = await confirmMangaInteraction(context, access, widget.runtime.displayOrientation, request);
+                    if (done && mounted && access.current(context)) {
                       await request.retry(() => _search(source.instanceId));
                     }
                   },

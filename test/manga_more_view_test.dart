@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
@@ -17,6 +20,7 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_categories_page.dart';
 import 'package:superxd/toolbox/manga/manga_more_view.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_settings_page.dart';
 import 'package:superxd/toolbox/manga/manga_shared_list_page.dart';
 import 'package:superxd/toolbox/manga/manga_upcoming_page.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
@@ -96,6 +100,40 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   );
 }
 
+class _SettingsWorkspace extends _Workspace {
+  Completer<void>? pending;
+  int attempts = 0;
+  int pins = 0;
+  int sessions = 0;
+
+  @override
+  Future<bool> hasMangaPin() async => pins == 0;
+
+  @override
+  Future<bool> verifyMangaPin(String pin) async => pin == '3297';
+
+  @override
+  Future<void> clearMangaPin({bool Function()? current}) async {
+    attempts++;
+    await pending?.future;
+    if (current?.call() ?? true) pins++;
+  }
+
+  @override
+  Future<int> clearAllSourceSessions() async => ++sessions;
+}
+
+class _LockOnPop extends NavigatorObserver {
+  _LockOnPop(this.lock);
+
+  final VoidCallback lock;
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (route is PageRoute) lock();
+  }
+}
+
 class _ClearRuntime extends MangaTestRuntime {
   _ClearRuntime(super.manga);
 
@@ -114,8 +152,119 @@ class _ClearRuntime extends MangaTestRuntime {
 }
 
 void main() {
+  for (final pin in [true, false]) {
+    final label = pin ? '关闭密码锁' : '清除全部图源验证会话';
+    for (final change in ['锁定', '锁定后解锁', '恢复备份', '切换服务', '失焦', '路由被覆盖']) {
+      testWidgets('$label${pin ? '等待安全库' : '等待原生确认'}期间$change，重试仅提交一次', (tester) async {
+        final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+        lifecycle(AppLifecycleState.resumed);
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(420, 990);
+        addTearDown(tester.view.reset);
+        final owner = Object();
+        MangaService fresh() {
+          final service = MangaService(workspace: _SettingsWorkspace(), publisher: FakePublisher())
+            ..mangaPinEnabled = true
+            ..reportAccess(owner, unlocked: true);
+          addTearDown(service.dispose);
+          return service;
+        }
+
+        final original = fresh();
+        final old = original.workspace as _SettingsWorkspace;
+        final state = ValueNotifier(original);
+        addTearDown(state.dispose);
+        final nav = GlobalKey<NavigatorState>();
+        const channel = MethodChannel('superxd/native_ui');
+        final messenger = tester.binding.defaultBinaryMessenger;
+        final confirm = Completer<int>();
+        var dialogs = 0;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method != 'alert') return null;
+          dialogs++;
+          return confirm.future;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        await tester.pumpWidget(MaterialApp(
+          navigatorKey: nav, theme: campusTheme(),
+          home: ValueListenableBuilder(
+            valueListenable: state,
+            builder: (_, service, _) => pin
+                ? MangaSecuritySettingsPage(runtime: MangaTestRuntime(service), service: service)
+                : MangaAdvancedSettingsPage(runtime: MangaTestRuntime(service), service: service, onClearData: (_) async {}),
+          ),
+        ));
+
+        Future<void> submit() async {
+          await tester.tapWhenReady(find.text(label));
+          if (pin) {
+            await tester.see(find.text('验证当前密码'));
+            for (final digit in '3297'.split('')) {
+              await tester.tap(find.text(digit));
+              await tester.pump();
+            }
+            await tester.tapWhenReady(find.text('解锁'));
+            await tester.pump(const Duration(seconds: 1));
+          }
+          await tester.pump();
+        }
+
+        if (pin) {
+          confirm.complete(1);
+          old.pending = Completer<void>();
+        }
+        await submit();
+        expect(dialogs, 1);
+        expect(old.attempts, pin ? 1 : 0);
+        switch (change) {
+          case '锁定':
+            original.reportAccess(owner, unlocked: false);
+          case '锁定后解锁':
+            original.reportAccess(owner, unlocked: false);
+            original.reportAccess(owner, unlocked: true);
+          case '恢复备份':
+            original.refresh(restored: true);
+          case '切换服务':
+            state.value = fresh();
+          case '失焦':
+            lifecycle(AppLifecycleState.inactive);
+          case '路由被覆盖':
+            unawaited(nav.currentState!.push(MaterialPageRoute<void>(builder: (_) => const SizedBox())));
+        }
+        await tester.pump();
+        if (pin) {
+          old.pending!.complete();
+        } else {
+          confirm.complete(1);
+        }
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(original.mangaPinEnabled, isTrue);
+        expect(state.value.mangaPinEnabled, isTrue);
+        final current = state.value.workspace as _SettingsWorkspace;
+        for (final workspace in {old, current}) {
+          expect(workspace.pins, 0);
+          expect(workspace.sessions, 0);
+        }
+        expect(find.text('漫画密码锁已关闭'), findsNothing);
+        expect(find.textContaining('个验证会话'), findsNothing);
+        if (change == '路由被覆盖') nav.currentState!.pop();
+        if (change == '失焦') lifecycle(AppLifecycleState.resumed);
+        if (change == '锁定') original.reportAccess(owner, unlocked: true);
+        await tester.pumpAndSettle();
+        await submit();
+        expect(dialogs, 2);
+        expect(current.pins, pin ? 1 : 0);
+        expect(current.sessions, pin ? 0 : 1);
+        expect(state.value.mangaPinEnabled, !pin);
+        await tester.see(find.text(pin ? '漫画密码锁已关闭' : '已清除 1 个验证会话'));
+        await tester.pumpWidget(const SizedBox.shrink());
+      }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+    }
+  }
+
   for (final advanced in [false, true]) {
-    for (final change in ['锁定', '锁定后解锁', '恢复备份', '切换服务', '离开栏目', '仍然有效']) {
+    for (final change in ['锁定', '锁定后解锁', '恢复备份', '切换服务', '离开栏目', if (advanced) '退出子页时重锁', '仍然有效']) {
       testWidgets('${advanced ? "高级设置" : "更多"}清除漫画数据，确认期间$change', (tester) async {
         tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
         tester.view.devicePixelRatio = 1;
@@ -137,6 +286,12 @@ void main() {
         addTearDown(state.dispose);
         await tester.pumpWidget(MaterialApp(
           theme: campusTheme(),
+          navigatorObservers: [
+            if (change == '退出子页时重锁') _LockOnPop(() {
+              service.reportAccess(owner, unlocked: false);
+              service.reportAccess(owner, unlocked: true);
+            }),
+          ],
           home: ValueListenableBuilder(
             valueListenable: state,
             builder: (_, value, _) => runtime.clears > 0 ? const SizedBox.shrink() : MangaMoreView(
@@ -181,6 +336,7 @@ void main() {
         await tester.tap(find.text('清除'));
         await tester.pumpAndSettle();
         expect(find.text('清除漫画数据？'), findsNothing);
+        if (change == '退出子页时重锁') expect(service.lockRevision, greaterThan(0));
         expect(runtime.clears, change == '仍然有效' ? 1 : 0);
       });
     }

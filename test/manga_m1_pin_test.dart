@@ -5,14 +5,19 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/display_orientation.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/native_glass.dart';
+import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_pin_lock.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 
+import 'manga_ui_support.dart';
 import 'text_fit_support.dart';
 import 'toolbox_test_support.dart';
 
@@ -20,6 +25,15 @@ class _Pins extends Fake implements MangaWorkspacePort {
   final attempts = <String>[];
   final accepted = <String>[];
   Completer<bool>? pending;
+
+  @override
+  Future<MangaModuleSettings> moduleSettings() async => const MangaModuleSettings();
+
+  @override
+  Future<MangaReaderPreferences> readerPreferences() async => const MangaReaderPreferences();
+
+  @override
+  Future<bool> hasMangaPin() async => true;
 
   @override
   Future<bool> verifyMangaPin(String pin) {
@@ -71,6 +85,73 @@ Finder _button(String label) => find.ancestor(of: find.text(label), matching: fi
 Finder _lock() => find.byWidgetPredicate((w) => w is CampusIcon && w.icon == CampusIcons.lock);
 
 void main() {
+  for (final keyboard in [false, true]) {
+    testWidgets('${keyboard ? '实体 Enter' : '点击松手'}校验期间防窥，解除后必须重新提交才能进入书架', (tester) async {
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const events = MethodChannel('superxd/anti_peep_events');
+      debugCampusOhosOverride = true;
+      addTearDown(() => debugCampusOhosOverride = null);
+      for (final channel in [const MethodChannel('superxd/anti_peep'), events]) {
+        messenger.setMockMethodCallHandler(channel, (_) async => true);
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      }
+      Future<void> emit(String event) async {
+        await messenger.handlePlatformMessage(events.name, const StandardMethodCodec().encodeSuccessEnvelope(event), (_) {});
+        await tester.pump();
+      }
+
+      Future<void> submit() async {
+        if (keyboard) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        } else {
+          await tester.tap(_button('解锁'));
+        }
+        await tester.pump();
+      }
+
+      final pins = _Pins()..pending = Completer<bool>();
+      final service = MangaService(workspace: pins, publisher: FakePublisher());
+      addTearDown(service.dispose);
+      var entered = 0;
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: MangaAccessGuard(
+          runtime: MangaTestRuntime(service, displayOrientation: _Display()..ready.complete()),
+          service: service,
+          onLeave: () {},
+          onEnter: () => entered++,
+          builder: (_) => const Text('书架'),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      for (final key in [LogicalKeyboardKey.digit6, LogicalKeyboardKey.digit7, LogicalKeyboardKey.digit8, LogicalKeyboardKey.digit9]) {
+        await tester.sendKeyEvent(key);
+        await tester.pump();
+      }
+      await submit();
+      expect(pins.attempts, ['6789']);
+      await emit('hide');
+      pins.pending!.complete(true);
+      await tester.pumpAndSettle();
+      expect(service.mangaUnlocked, isFalse);
+      expect(entered, 0);
+      expect(find.text('书架', skipOffstage: false), findsNothing);
+      expect(find.text('已开启防窥遮罩'), findsOneWidget);
+      await emit('pass');
+      await tester.pumpAndSettle();
+      expect(service.mangaUnlocked, isFalse);
+      expect(find.text('书架', skipOffstage: false), findsNothing);
+      pins.pending = null;
+      await submit();
+      await tester.pumpAndSettle();
+      expect(pins.attempts, ['6789', '6789']);
+      expect(service.mangaUnlocked, isTrue);
+      expect(entered, 1);
+      expect(find.text('书架'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
   for (final (size, diameter, dark) in const [
     (Size(360, 730), 72.0, false),
     (Size(360, 656), 72.0, true),
