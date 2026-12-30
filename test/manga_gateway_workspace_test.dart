@@ -15,6 +15,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:superxd/device/manga_signed_verifier.dart';
 import 'package:superxd/device/signed_content.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
@@ -38,6 +39,32 @@ import 'content_signing_support.dart';
 const _instance = 'opds-test';
 const _origin = 'books.example.org';
 const _secret = 'synthetic-reader-token';
+
+class _TruncatedChallenge extends http.Response {
+  _TruncatedChallenge() : super('partial', 200, headers: const {'cf-mitigated': 'challenge'});
+
+  @override
+  int get contentLength => 9999;
+}
+
+// 公网插件中心私钥不进测试。固定公钥入口仍需传入中心公钥，合成信封用测试密钥核验。
+class _HubVerifier implements MangaSignedEnvelopeVerifier {
+  _HubVerifier(this.verifier);
+  final DeviceMangaSignedVerifier verifier;
+
+  @override
+  Future<Uint8List> verifyPinned(Object? envelope, MangaRepoSigningKey pinnedKey) {
+    expect(pinnedKey.keyId, kOfficialPluginHubKeyId);
+    expect(pinnedKey.fingerprint, kOfficialPluginHubPinnedKeyHex);
+    return verifier.verify(envelope);
+  }
+
+  @override
+  Future<Uint8List> verify(Object? envelope) => throw UnimplementedError();
+
+  @override
+  Future<MangaVerifiedEnvelope> inspect(Object? envelope) => throw UnimplementedError();
+}
 
 MangaRemoteServerConfig _config({
   String name = '图册',
@@ -317,8 +344,9 @@ void main() {
     const plugin = 'community.zh.komiic', host = 'public.komiic.cc', backup = 'public.komiic.com';
     const imagePath = '/comics/0123456789abcdef0123456789abcdef/cover.jpg';
     final native = Uri.https(host, imagePath), alternate = Uri.https(backup, imagePath);
-    final cover = MangaRemoteCoverRef(uri: native);
-    final manifest = MangaPluginManifest.decode({
+    late MangaRemoteCoverRef cover;
+    late MangaPluginManifest manifest;
+    final definition = MangaPluginManifest.decode({
       'id': plugin, 'name': '合成图源', 'version': '1.0.0', 'apiVersion': 1, 'license': 'MIT',
       'network': [
         for (final domain in [host, backup, 'cdn.example.org'])
@@ -332,10 +360,9 @@ void main() {
           'capabilities': ['popular', 'details', 'chapters']},
       ],
     });
-    final id = manifest.sources.single.instanceId;
-    final repo = Uri.https('repo.example.org', '/catalog.json');
+    final id = definition.sources.single.instanceId;
     final package = ZipEncoder().encode(Archive()
-      ..add(ArchiveFile.string('manifest.json', jsonEncode(manifest.toJson())))
+      ..add(ArchiveFile.string('manifest.json', jsonEncode(definition.toJson())))
       ..add(ArchiveFile.string('LICENSE', 'MIT'))
       ..add(ArchiveFile.string('index.js', '''
 const done = value => ({type:'Done', value});
@@ -354,31 +381,98 @@ defineMangaSource({
     Future<void> relay(bool enabled) => workspace.saveModuleSettings(
       MangaModuleSettings(coverRelayEnabled: enabled, coverRelayConsentGiven: true),
     );
-    setUp(() async {
+    Future<void> install({bool thirdParty = false, bool sameSigner = false}) async {
       await workspace.close();
       policy = _Policy();
       final keys = await TestSigning.create();
+      final verifier = DeviceMangaSignedVerifier(keys: keys.keys);
+      final center = !thirdParty || sameSigner;
+      final pin = center
+          ? MangaRepoSigningKey(keyId: kOfficialPluginHubKeyId, publicKey: kOfficialPluginHubPublicKey)
+          : MangaRepoSigningKey(keyId: keys.offline.trusted.keyId, publicKey: keys.offline.trusted.publicKey);
+      final repo = thirdParty ? Uri.https('repo.example.org', '/catalog.json') : Uri.parse(kOfficialPluginHubMangaCatalogUrl);
+      final digest = sha256.convert(package).toString();
       final catalog = await keys.seal({
-        'format': 1, 'version': 1, 'publishedAt': '2025-01-01T00:00:00Z',
+        'format': 1, 'version': kOfficialPluginHubMangaFloor, 'publishedAt': '2025-01-01T00:00:00Z',
         'plugins': [
-          {'id': plugin, 'version': '1.0.0', 'url': repo.resolve('sample.sxdmanga').toString(),
-            'sha256': sha256.convert(package).toString(), 'size': package.length},
+          {'id': plugin, 'version': '1.0.0', 'url': repo.resolve('plugins/$digest.sxdmanga').toString(),
+            'sha256': digest, 'size': package.length},
         ],
       }, SignedContent.mangaPlugin, [keys.offline]);
       respond = (_) async => http.Response('', 404);
       workspace = await openMangaGatewayWorkspace(root, network: policy, vault: vault,
-        envelopeVerifier: DeviceMangaSignedVerifier(keys: keys.keys), client: MockClient((request) async {
-          if (request.url == repo) return http.Response.bytes(utf8.encode(jsonEncode(catalog)), 200);
-          if (request.url.host == repo.host) return http.Response.bytes(package, 200);
+        envelopeVerifier: center ? _HubVerifier(verifier) : verifier, client: MockClient((request) async {
+          if (request.url.path.endsWith('/catalog.json')) return http.Response.bytes(utf8.encode(jsonEncode(catalog)), 200);
+          if (request.url.path.endsWith('/plugins/$digest.sxdmanga')) return http.Response.bytes(package, 200);
           requests.add(request);
           return respond(request.url);
         }));
       addTearDown(workspace.close);
-      await workspace.addExtensionRepo(repo, consent: true);
+      await workspace.addExtensionRepo(repo, consent: true, pinnedKey: pin);
       await workspace.installPlugin((await workspace.extensionRepos()).single.id, plugin);
+      manifest = (await workspace.installedPlugins()).single.manifest;
+      cover = manifest.decodeCover(native.toString())!;
+    }
+
+    for (final sameSigner in [false, true]) {
+      test('第三方仓库首次安装同 ID 同摘要的 komiic 不获得中继、开关或提示资格，同签名者=$sameSigner', () async {
+        await install(thirdParty: true, sameSigner: sameSigner);
+        expect((await workspace.sourceRoutes(id)).source.allowsCoverRelay, isFalse);
+        expect(manifest.sources.single.allowsCoverRelay, isFalse);
+        expect(manifest.allowsPublicCover(id, native), isFalse);
+        var prompts = 0;
+        for (final enabled in [false, true]) {
+          await relay(enabled);
+          expect(await workspace.resolveRemoteCover(id, cover, onRelayAvailable: () => prompts++), isNull);
+        }
+        expect(prompts, 0);
+        expect(requests.map((r) => r.url), [native, native]);
+      });
+    }
+
+    test('卸载第三方再安装同名同摘要的插件中心包，旧目录引用不得借用中继权限或合并提示', () async {
+      await install(thirdParty: true);
+      final old = (await workspace.browseSource(id)).items.single.cover!;
+      await workspace.uninstallPlugin(plugin);
+      await workspace.removeExtensionRepo((await workspace.extensionRepos()).single.id);
+      await install();
+      final current = (await workspace.browseSource(id)).items.single.cover!;
+      expect(current.uri, old.uri);
+      expect(current.cacheKey(id), isNot(old.cacheKey(id)));
+      await workspace.saveSourcePreferences(id, const {'coverHost': host});
+      var fresh = 0, stale = 0;
+      await Future.wait([
+        workspace.resolveRemoteCover(id, current, onRelayAvailable: () => fresh++),
+        workspace.resolveRemoteCover(id, old, onRelayAvailable: () => stale++),
+      ]);
+      expect(fresh, 1);
+      expect(stale, 0);
+      await relay(true);
+      requests.clear();
+      await workspace.resolveRemoteCover(id, old);
+      expect(requests.map((r) => r.url), [native, alternate]);
+      await workspace.resolveRemoteCover(id, current);
+      expect(requests.last.url.host, 'wsrv.nl');
+      expect(requests.last.url.queryParameters, {'url': native.toString()});
+    });
+
+    test('关闭中继时单张公开原图独享剩余的 45 秒，不预留第二个传输槽', () async {
+      await install();
+      final timers = <Duration>[];
+      await runZoned(() => workspace.resolveRemoteCover(id, cover), zoneSpecification: ZoneSpecification(
+        createTimer: (self, parent, zone, duration, callback) {
+          // 整组计时器为 45 秒，空闲超时为 10 秒。这里只观察扣除本机排队后的原图请求时限。
+          if (duration > const Duration(seconds: 10) && duration < MangaRemoteCoverRef.timeout) timers.add(duration);
+          return parent.createTimer(zone, duration, callback);
+        },
+      ));
+      expect(requests.single.url, native);
+      expect(timers, isNotEmpty);
+      expect(timers.last, greaterThan(const Duration(seconds: 30)));
     });
 
     test('备选逐一校验，只用于封面，原图损坏时优先原生备选', () async {
+      await install();
       final data = {'url': native.toString(), 'alternates': [alternate.toString()]};
       final ref = manifest.decodeCover(data)!;
       expect(ref.alternates.single.uri, alternate);
@@ -397,6 +491,7 @@ defineMangaSource({
     });
 
     test('切换图床后旧目录引用走新线路，授权拒绝或限流均不转发给中继', () async {
+      await install();
       await relay(true);
       respond = (_) => ok();
       expect(await workspace.resolveRemoteCover(id, cover), isNotNull);
@@ -408,7 +503,32 @@ defineMangaSource({
       expect(requests.map((r) => r.url), [native, alternate, alternate, alternate]);
     });
 
+    test('手选 B 后 B、C 均失败仍回到原图 A，备图使用原路径且不重复请求', () async {
+      await install();
+      await relay(true);
+      final b = Uri.https(backup, '/other.jpg'), c = Uri.https('cdn.example.org', '/third.jpg');
+      final ref = manifest.decodeCover({'url': native.toString(), 'alternates': [b.toString(), c.toString()]})!;
+      await workspace.saveSourcePreferences(id, const {'coverHost': backup});
+      respond = (uri) async => uri == native ? await ok() : http.Response('', 404);
+      expect(await workspace.resolveRemoteCover(id, ref), isNotNull);
+      expect(requests.map((r) => r.url), [b, c, native]);
+    });
+
+    test('200 挑战响应头后正文截断，禁止尝试备图、中继和提示', () async {
+      await install();
+      final ref = manifest.decodeCover({'url': native.toString(), 'alternates': [alternate.toString()]})!;
+      respond = (_) async => _TruncatedChallenge();
+      var prompts = 0;
+      for (final enabled in [false, true]) {
+        await relay(enabled);
+        expect(await workspace.resolveRemoteCover(id, ref, onRelayAvailable: () => prompts++), isNull);
+      }
+      expect(requests.map((r) => r.url), [native, native]);
+      expect(prompts, 0);
+    });
+
     test('详情 404 后复用同书搜索封面，手动刷新可修补遗失封面', () async {
+      await install();
       final book = (await workspace.browseSource(id)).items.single;
       respond = (uri) async => uri == alternate ? await ok() : http.Response('', 404);
       final manga = await workspace.syncSourceManga(id, book);
@@ -422,6 +542,11 @@ defineMangaSource({
     });
 
     test('默认关闭只提示，确认后只向 wsrv.nl 提交公开地址，不带凭据也不跟随跳转', () async {
+      await install();
+      expect((await workspace.sourceRoutes(id)).source.allowsCoverRelay, isTrue);
+      expect(manifest.allowsPublicCover(id, native), isTrue);
+      final fake = MangaPluginManifest.decode({...manifest.toJson(), 'verifiedPluginHubDigest': sha256.convert(package).toString()});
+      expect(fake.allowsPublicCover(id, native), isFalse);
       var prompts = 0;
       expect(await workspace.resolveRemoteCover(id, cover, onRelayAvailable: () => prompts++), isNull);
       expect(prompts, 1);
@@ -445,19 +570,23 @@ defineMangaSource({
     });
 
     test('私服、正文、非授权图床、带参数或凭据的图片、无痕和联网受限均不送中继', () async {
+      await install();
       await relay(true);
       await workspace.saveRemoteServer(_config(host: host));
       await workspace.resolveRemoteCover(_instance, cover);
+      MangaRemoteCoverRef bound(Uri uri, {Map<String, String> headers = const {}, MangaImageDecryptSpec? decrypt}) =>
+          MangaRemoteCoverRef(uri: uri, headers: headers, decrypt: decrypt, verifiedPluginHubDigest: cover.verifiedPluginHubDigest);
       for (final ref in [
-        MangaRemoteCoverRef(uri: native.replace(scheme: 'http')),
-        MangaRemoteCoverRef(uri: native.replace(userInfo: 'synthetic')),
-        MangaRemoteCoverRef(uri: native.replace(path: '/comics/page.jpg')),
-        MangaRemoteCoverRef(uri: native.replace(host: 'cdn.example.org')),
-        MangaRemoteCoverRef(uri: native.replace(query: 'size=1')),
-        MangaRemoteCoverRef(uri: native.replace(fragment: 'test')),
-        MangaRemoteCoverRef(uri: native, headers: const {'accept': 'image/jpeg'}),
-        MangaRemoteCoverRef(uri: native, headers: {'referer': 'https://$host/'}),
-        MangaRemoteCoverRef(uri: native, decrypt: MangaImageDecryptSpec.fromJson(
+        MangaRemoteCoverRef(uri: native),
+        bound(native.replace(scheme: 'http')),
+        bound(native.replace(userInfo: 'synthetic')),
+        bound(native.replace(path: '/comics/page.jpg')),
+        bound(native.replace(host: 'cdn.example.org')),
+        bound(native.replace(query: 'size=1')),
+        bound(native.replace(fragment: 'test')),
+        bound(native, headers: const {'accept': 'image/jpeg'}),
+        bound(native, headers: {'referer': 'https://$host/'}),
+        bound(native, decrypt: MangaImageDecryptSpec.fromJson(
           {'algorithm': 'aes-cbc', 'ivPrefixBytes': 16, 'key': 'fixture'},
         )),
       ]) {
@@ -485,6 +614,7 @@ defineMangaSource({
     });
 
     test('关闭中继再开启，迟到的一次响应仍不可发布', () async {
+      await install();
       await relay(true);
       final sent = Completer<void>(), done = Completer<void>();
       respond = (uri) async {

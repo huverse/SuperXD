@@ -84,21 +84,24 @@ mixin _SearchMigration on _ExtensionService {
   final _failovers = Expando<WeakReference<_ScriptConnector>>();
 
   Future<MangaRemoteCatalogPage> _browseScript(
-    _ScriptConnector script, String query, String? cursor, Map<String, String> filters, bool latest, Future<void> stop,
-  ) async {
+    _ScriptConnector script, String query, String? cursor, Map<String, String> filters, bool latest, Future<void> stop, {
+    required bool readOnlyReplay,
+  }) async {
     final hub = _routeHub;
     final auth = _distributionGeneration;
     final network = hub.networkGeneration;
     final workspace = hub.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath);
     final request = script._request(MangaPurpose.browse, stop);
-    final trace = _http.traceCatalog(request);
+    final trace = _http.traceCatalog(request, readOnlyReplay: readOnlyReplay);
     final source = script.source;
     final configuration = _configuration(script);
     EndpointRouteKey? route() {
       final origin = trace.origin;
+      // 单纯换线沿用配置代次。旧连接器仍能证明本次 GET 的来源，但不能凭它再次触发换线。
+      final current = _bindings[source.instanceId]?.connector;
       if (origin == null || auth != _distributionGeneration || network != hub.networkGeneration ||
           workspace != hub.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath) ||
-          _bindings[source.instanceId]?.connector != script || configuration != _configuration(script) || !_http.allowsProbe) {
+          current == null || configuration != _configuration(current) || !_http.allowsProbe) {
         return null;
       }
       final match = [
@@ -114,21 +117,24 @@ mixin _SearchMigration on _ExtensionService {
       }
       return _routeKey(hub, script.package, source.instanceId, group, option, script);
     }
-    MangaCatalogProvenance provenance() =>
-        MangaCatalogProvenance(script._catalogOperation(query, latest), script.package.sha256, configuration, route());
+    MangaCatalogProvenance provenance({bool transportFailure = false}) => MangaCatalogProvenance(
+      script._catalogOperation(query, latest), script.package.sha256, configuration, route(),
+      transportFailure: transportFailure,
+    );
     try {
       final page = await script.browse(query: query, cursor: cursor, filters: filters, latest: latest, catalogRequest: request);
       return MangaRemoteCatalogPage(items: page.items, nextCursor: page.nextCursor,
           provenance: provenance(), sendPhase: trace.phase, hasPost: request.hasPost);
     } on MangaRemoteException catch (error, stack) {
-      final proof = provenance();
       final origin = _http.failedCatalogOrigin(error);
+      final proof = provenance(transportFailure: !request.hasPost && origin != null && origin == trace.origin);
+      final current = !readOnlyReplay && _bindings[source.instanceId]?.connector == script;
       final failed = MangaRemoteException(
         error.message, code: error.code, statusCode: error.statusCode, retryAt: error.retryAt, challenge: error.challenge,
         provenance: proof, sendPhase: trace.phase, hasPost: request.hasPost,
-        failoverRoute: !request.hasPost && origin != null && origin == trace.origin ? proof.route : null,
+        failoverRoute: current && proof.transportFailure ? proof.route : null,
       );
-      if (failed.replayEligible) _failovers[failed] = WeakReference(script);
+      if (failed.canFailoverRoute) _failovers[failed] = WeakReference(script);
       Error.throwWithStackTrace(failed, stack);
     }
   }
@@ -140,6 +146,7 @@ mixin _SearchMigration on _ExtensionService {
     String? cursor,
     Map<String, String> filters = const {},
     bool latest = false,
+    bool readOnlyReplay = false,
     Future<void>? cancel,
   }) async {
     // 全局搜源也经过这里。网址只能交给声明了对应站点的扩展，不转发给自托管书库。
@@ -186,9 +193,10 @@ mixin _SearchMigration on _ExtensionService {
     }
     final binding = await _binding(instanceId);
     final connector = binding.connector;
+    if (readOnlyReplay && connector is! _ScriptConnector) throw _cancelled;
     return binding.use((stop) async {
       final page = connector is _ScriptConnector
-          ? await _browseScript(connector, query, cursor, filters, latest, stop)
+          ? await _browseScript(connector, query, cursor, filters, latest, stop, readOnlyReplay: readOnlyReplay)
           : await connector.browse(query: query, cursor: cursor, cancel: stop);
       final source = connector is _ScriptConnector ? connector.source.sourceId : binding.config!.summary.sourceId;
       return _gate(() => _catalogStatus(binding, source, page));

@@ -2,12 +2,40 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
+import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_settings_page.dart';
 
 import 'manga_ui_support.dart';
+import 'toolbox_test_support.dart';
+
+class _RelayWorkspace extends Fake implements MangaWorkspacePort {
+  _RelayWorkspace(this.storage, {this.trusted = true});
+  final MangaWorkspacePort storage;
+  final bool trusted;
+
+  @override
+  Future<MangaModuleSettings> moduleSettings() => storage.moduleSettings();
+  @override
+  Future<void> saveModuleSettings(MangaModuleSettings settings) => storage.saveModuleSettings(settings);
+  @override
+  Future<MangaUpdatePreferences> updatePreferences() => storage.updatePreferences();
+  @override
+  Future<List<MangaInstalledPluginSummary>> installedPlugins() async => [
+    MangaInstalledPluginSummary(enabled: true, manifest: MangaPluginManifest.decode({
+      'id': 'community.zh.komiic', 'name': '合成图源', 'apiVersion': 1, 'version': '1.0.0', 'license': 'MIT',
+      'network': <Object>[],
+      'sources': [
+        {'name': '合成图源', 'stableId': 'komiic', 'rating': 'everyone', 'language': 'zh', 'capabilities': ['popular']},
+      ],
+    }, verifiedPluginHubDigest: trusted ? 'a' * 64 : null)),
+  ];
+}
 
 void main() {
   setUpAll(() {
@@ -49,7 +77,9 @@ void main() {
 
   check('封面中继先确认再开启，锁屏使确认失效，关闭和再次开启都不重复询问', (tester, runtime) async {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-    final service = runtime.manga..mangaPinEnabled = true;
+    final service = MangaService(workspace: _RelayWorkspace(runtime.manga.workspace), publisher: FakePublisher())
+      ..mangaPinEnabled = true;
+    addTearDown(service.dispose);
     service.reportAccess(runtime, unlocked: true);
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaBrowseSettingsPage(runtime: runtime, service: service)));
     final label = find.text('封面大陆中继');
@@ -72,6 +102,39 @@ void main() {
       await tester.until(() => enabled() == expected, '直接切换');
       expect(find.text('开启封面大陆中继？'), findsNothing);
     }
+    expect(service.coverRelayRevision, 3);
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.hidden);
+    final latest = await tester.resolve(service.workspace.moduleSettings());
+    await tester.resolve(service.workspace.saveModuleSettings(latest.copyWith(coverRelayEnabled: false)));
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.resumed);
+    await tester.until(() => !enabled(), '回到设置页按已提交的值刷新');
+    expect(service.coverRelayRevision, 4);
+  });
+
+  check('第三方同名图源不能打开中继，曾开启的仍能撤回', (tester, runtime) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final service = MangaService(workspace: _RelayWorkspace(runtime.manga.workspace, trusted: false), publisher: FakePublisher());
+    addTearDown(service.dispose);
+    Future<void> open() async {
+      await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaBrowseSettingsPage(
+        key: UniqueKey(), runtime: runtime, service: service,
+      )));
+      await tester.see(find.text('自动切至最快线路'));
+    }
+    await open();
+    final label = find.text('封面大陆中继');
+    expect(label, findsNothing);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.resolve(service.workspace.saveModuleSettings(
+      const MangaModuleSettings(coverRelayEnabled: true, coverRelayConsentGiven: true),
+    ));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.tapWhenReady(label);
+    await tester.until(() => label.evaluate().isEmpty, '关闭后不再提供开启入口');
+    expect((await tester.resolve(service.workspace.moduleSettings())).coverRelayEnabled, isFalse);
   });
 
   check('新章自动下载联动书架更新，自动追踪独立生效，均无需二次确认', (tester, runtime) async {

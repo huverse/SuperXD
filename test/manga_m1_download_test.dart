@@ -101,6 +101,7 @@ class _Queue extends Fake implements MangaWorkspacePort, MangaDownloadReceiptPor
     String? cursor,
     Map<String, String> filters = const {},
     bool latest = false,
+    bool readOnlyReplay = false,
     Future<void>? cancel,
   }) async {
     instances.add(instanceId);

@@ -170,6 +170,25 @@ void main() {
     expect((await workspace.listPluginRepos()).single.pinnedPublicKey, repo.pinnedPublicKey);
   });
 
+  test('第三方动漫仓库同版本有效签名换摘要，保留原目录并区分普通回退', () async {
+    final signing = await TestSigning.create();
+    final repo = await transport.publish(signing, 2);
+    await addRepo(repo);
+    final before = (await binding.catalog(repo.repoId)).single;
+    transport.files['/catalog'] = utf8.encode(jsonEncode(await signing.seal({
+      'format': 1, 'version': 2, 'repoId': repo.repoId,
+      'publishedAt': '2025-01-01T00:00:00Z', 'plugins': <Object>[],
+    }, SignedContent.animePlugin, [signing.offline])));
+    transport.requests.clear();
+    Future<void> refresh() => binding.fetchRepository(repo, isCurrent: () => true);
+    await expectLater(refresh(), throwsA(allOf(isA<StateError>(), isA<AnimePluginDigestMismatch>())));
+    expect(transport.requests, [repo.url]);
+    expect((await binding.catalog(repo.repoId)).single, before);
+    expect((await binding.refreshAllRepos())[repo.repoId], AnimeRepoRefreshStatus.invalid);
+    await transport.publish(signing, 1);
+    await expectLater(refresh(), throwsA(allOf(isA<StateError>(), isNot(isA<AnimePluginDigestMismatch>()))));
+  });
+
   test('移除仓库撤销已装来源和待审包，保留当前版与防回退水位，重新添加需再次授权', () async {
     final signing = await TestSigning.create();
     final repo = await transport.publish(signing, 1);

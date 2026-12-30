@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
@@ -331,9 +332,11 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
           } else {
             final available = _health.values.where((row) => row.health == MangaRouteHealth.available).length;
             final unfinished = _health.values.where((row) => row.health == MangaRouteHealth.unfinished).length;
-            final completed = _health.length - unfinished;
+            final unprobed = _health.values.where((row) => row.health == MangaRouteHealth.unprobed).length;
+            final completed = _health.length - unfinished - unprobed;
             final summary = [
               if (completed > 0) '图源可用 $available/$completed',
+              if (unprobed > 0) '$unprobed 个未测速',
               if (unfinished > 0) '$unfinished 个未测完',
             ];
             showCampusToast(context, summary.join('，'));
@@ -427,18 +430,32 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
             Future<void> save(ContentRating value) async {
               if (saving || !_current(owner, sheet)) return;
               update(() => saving = true);
+              var submitted = false;
               try {
                 final latest = await workspace.updatePreferences();
                 if (!sheet.mounted || !_current(owner, sheet)) return;
-                await workspace.saveUpdatePreferences(latest.copyWith(maxContentRating: value));
-                if (!sheet.mounted || !_current(owner, sheet)) return;
+                // 保存与撤权收尾属于发起时的服务。弹层提前退出也要让列表按本机结果回读。
+                submitted = true;
+                await owner.$1.changeExtension(() => workspace.saveUpdatePreferences(latest.copyWith(maxContentRating: value)));
                 rating = value;
-                if (mounted) {
-                  _service.refresh();
-                  if (_tab == 0) _reload();
-                }
               } catch (error, stack) {
-                if (sheet.mounted && _current(owner, sheet)) showMangaError(sheet, error, stack, message: '无法保存内容分级上限');
+                var message = '无法保存内容分级上限';
+                if (submitted) {
+                  try {
+                    rating = (await workspace.updatePreferences()).maxContentRating;
+                    if (rating == value) message = '分级已保存，部分图源清理失败';
+                  } catch (readError, readStack) {
+                    campusLog('[Manga] action=readRating errorType=${readError.runtimeType}\n$readStack');
+                    message = '分级保存结果待核对';
+                  }
+                }
+                if (sheet.mounted && _current(owner, sheet)) {
+                  showMangaError(sheet, error, stack, message: message);
+                } else if (mounted && _current(owner)) {
+                  showMangaError(context, error, stack, message: message);
+                } else {
+                  campusLog('[Manga] action=saveRating errorType=${error.runtimeType}\n$stack');
+                }
               } finally {
                 if (sheet.mounted) update(() => saving = false);
               }
@@ -544,7 +561,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     _stopHealth();
     await showMangaRouteSheet(
       context, _service, item.id, item.name, source: item.source, server: item.server,
-      initial: reading, initialGroupId: group?.groupId,
+      initial: reading, initialKey: group?.currentKey,
       onEdit: () {
         if (!_current(owner)) return;
         if (item.server != null) {
@@ -738,31 +755,34 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     return _sessions[id] = read;
   }
 
-  // 当前入口的 Hub 读数优先。未发送、联网受限和未注入 Hub 的工作区才需本轮体检结果。
+  // 只显示本轮所测的同一入口，其他组的读数不能代替当前未测项。
   (EndpointCandidateSnapshot?, EndpointGroupSnapshot?) _reading(_Source item) {
     if (!item.remote) return (null, null);
     final fallback = _health[item.id] ?? _previousHealth?[item.id];
     if (_service.workspace case MangaEndpointPort port) {
       final groups = port.routeSnapshots(item.id);
-      final catalog = groups.where((group) => item.routes.any((route) =>
-          route.prefId == group.groupId && mangaCatalogProbeGroup(route, candidateId: group.currentCandidateId))).firstOrNull;
-      for (final group in [?catalog, ...groups.where((g) => g != catalog)]) {
-        final row = group.candidates.where((c) => c.candidateId == group.currentCandidateId).firstOrNull;
-        if (row == null || row.status == EndpointHealthStatus.unknown && !row.isProbing) continue;
-        if (fallback != null && (fallback.health == MangaRouteHealth.unfinished || fallback.health == MangaRouteHealth.blocked) &&
-            !row.isProbing && row.probedAt?.isBefore(fallback.checkedAt) == true) {
-          break;
-        }
-        return (row, group);
+      if (groups.isEmpty) return (null, null);
+      final target = mangaHealthGroup(item.routes, (id) => groups.where((g) => g.groupId == id).firstOrNull?.currentCandidateId);
+      final groupId = target?.prefId ?? mangaEntryGroup(item.routes);
+      final group = groups.where((g) => g.groupId == groupId).firstOrNull;
+      if (group == null) return (null, null);
+      final row = group.candidates.where((c) => c.candidateId == group.currentCandidateId).firstOrNull;
+      if (row == null) return (null, null);
+      if (row.isProbing) return (row, group);
+      if (fallback != null && fallback.routeKey != null && fallback.routeKey == group.currentKey &&
+          (row.probedAt == null || row.probedAt!.isBefore(fallback.checkedAt)) &&
+          (fallback.health == MangaRouteHealth.unfinished || fallback.health == MangaRouteHealth.unprobed)) {
+        return (mangaHealthSnapshot(fallback.health, checkedAt: fallback.checkedAt, id: row.candidateId,
+            host: row.host, label: row.label), group);
       }
-      // 会话、包或授权换代后，不能用上一代的成功体检数据填回空快照。
-      if (groups.isNotEmpty && fallback?.health == MangaRouteHealth.available) return (null, null);
+      return (row.status == EndpointHealthStatus.unknown ? null : row, group);
     }
     return (fallback == null ? null :
         mangaHealthSnapshot(fallback.health, checkedAt: fallback.checkedAt, rttMs: fallback.bestRttMs), null);
   }
 
-  Widget _row(_Source item, {required bool pinned, bool session = false, bool sessionFailed = false, bool readingSession = false}) {
+  Widget _row(_Source item, {required bool pinned, required double pillWidth,
+      bool session = false, bool sessionFailed = false, bool readingSession = false}) {
     const glyph = 40.0, slot = kMinInteractiveDimension;
     const latestLabel = '最新', verify = '需要网页验证', failed = '会话读取失败';
     final palette = CampusPalette.of(context);
@@ -772,27 +792,34 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     final latest = item.enabled && !challenge && item.source?.capabilities.contains(MangaPluginCapability.latest) == true;
     final latestColor = busy ? palette.onSurfaceVariant : palette.primary;
     final latestStyle = text.bodyMedium!.copyWith(color: latestColor);
+    final savedKey = Semantics(
+      label: '已保存会话', container: true,
+      child: CampusIcon(CampusIcons.key, size: 16, color: palette.onSurfaceVariant),
+    );
     return ListenableBuilder(
       listenable: _healthRevision,
       builder: (context, _) => LayoutBuilder(
         builder: (anchor, box) {
           final (health, group) = _reading(item);
           double measure(String value) => campusTextWidth(context, value, style: text.bodyMedium);
-          final latestWidth = math.max(slot, 16 + CampusGap.tight + measure(latestLabel) + CampusGap.small * 2);
           final available = box.maxWidth - CampusGap.large - CampusGap.tight - glyph - CampusGap.medium - slot;
+          // 只按最宽读数分配标题和「最新」的空间，重测不改变分行。窄屏先缩按钮留白，再将钥匙移到图标角上。
+          final reserved = item.remote ? pillWidth : 0.0;
+          final latestContent = 16 + CampusGap.tight + measure(latestLabel);
+          final latestWidth = math.max(slot, (available - reserved).clamp(
+              latestContent + CampusGap.tight, latestContent + CampusGap.small * 2));
           final withLatest = available - (latest ? latestWidth : 0);
+          final keyOnIcon = session && latest && withLatest < reserved + 16 + CampusGap.small;
           final mandatory = (challenge ? 20 + measure(verify) + CampusGap.small : 0.0) +
-              (sessionFailed ? measure(failed) + CampusGap.small : session ? 16 + CampusGap.small : 0.0);
+              (sessionFailed ? measure(failed) + CampusGap.small : session && !keyOnIcon ? 16 + CampusGap.small : 0.0);
           final width = health == null ? 0.0 : EndpointHealthPill.width(context, health);
-          // 先让出语言，再收起最新。会话异常等长提示预留普通延迟读数，避免体检时整行跳动。
-          final reserved = mandatory > 0 && item.remote
-              ? math.max(width, EndpointHealthPill.width(context, mangaHealthSnapshot(MangaRouteHealth.available, rttMs: 999)))
-              : width;
           final keepLabel = !item.enabled || width == 0 && mandatory == 0 ||
               mandatory + measure(item.subtitle) + (health == null ? 0 : CampusGap.small + width) <= withLatest;
           final inline = latest && withLatest >= math.max(mandatory + reserved,
               campusTextWidth(context, '图源标题字', style: text.titleMedium));
-          final wrap = reserved > 0 && mandatory + reserved > available;
+          final wrap = mandatory > 0 && reserved > 0 && mandatory + reserved > available;
+          // 验证和会话错误可能各自折行。让 Wrap 按实际文字高度排完，再为读数独占一行。
+          final separatePill = wrap && mandatory - CampusGap.small > available;
           final scaler = MediaQuery.textScalerOf(context);
           final detail = scaler.scale(CampusFontSize.secondary) * 20 / 14;
           final height = (28 + scaler.scale(CampusFontSize.body) * 1.5 + detail).ceilToDouble();
@@ -804,7 +831,16 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
             child: Padding(
               padding: const EdgeInsets.only(left: CampusGap.large, right: CampusGap.tight),
               child: Row(children: [
-                _glyph(item),
+                if (keyOnIcon)
+                  Stack(clipBehavior: Clip.none, children: [
+                    _glyph(item),
+                    Positioned(right: -4, bottom: -4, child: DecoratedBox(
+                      decoration: BoxDecoration(shape: BoxShape.circle, color: palette.surface),
+                      child: Padding(padding: const EdgeInsets.all(2), child: savedKey),
+                    )),
+                  ])
+                else
+                  _glyph(item),
                 const SizedBox(width: CampusGap.medium),
                 Expanded(
                   child: Column(
@@ -834,21 +870,22 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
                                 ]),
                               if (sessionFailed)
                                 DotSeparatedText(failed, style: text.bodyMedium)
-                              else if (session)
-                                Semantics(
-                                  label: '已保存会话', container: true,
-                                  child: CampusIcon(CampusIcons.key, size: 16, color: palette.onSurfaceVariant),
-                                ),
+                              else if (session && !keyOnIcon)
+                                savedKey,
                               if (keepLabel) DotSeparatedText(item.subtitle, style: text.bodyMedium),
                               // [人工决策-2026-12-30 16:08:20] 行内读数独立可点，打开共享线路快照，不主动测速。保存的会话用钥匙图标，保留读屏文案。
-                              if (health != null)
-                                EndpointHealthPill(
-                                  health,
-                                  semanticsLabel: [
-                                    item.name, if (group != null) group.label,
-                                    EndpointHealthPill.label(health).replaceAll('ms', '毫秒'), '查看线路与测速',
-                                  ].join('，'),
-                                  onTap: () => _routes(item),
+                              if (health != null || separatePill)
+                                Align(
+                                  alignment: Alignment.centerLeft,
+                                  widthFactor: separatePill ? null : 1,
+                                  child: health == null ? const SizedBox(height: slot) : EndpointHealthPill(
+                                    health,
+                                    semanticsLabel: [
+                                      item.name, if (group != null) group.label,
+                                      EndpointHealthPill.label(health).replaceAll('ms', '毫秒'), '查看线路与测速',
+                                    ].join('，'),
+                                    onTap: () => _routes(item),
+                                  ),
                                 ),
                             ],
                           ),
@@ -957,9 +994,10 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     final pins = data.overview.pinnedSourceIds;
     final filteredOut = visible.values.every((item) => item.source == null);
     final installed = data.items.any((item) => item.source != null);
+    final pillWidth = EndpointHealthPill.maxInlineWidth(context);
     Widget tile(_Source item, bool pinned) {
       // 分组列表会重建正在收起的旧行，不能为已移除的图源重新读取会话。
-      if (item.id == 'local' || !visible.containsKey(item.id)) return _row(item, pinned: pinned);
+      if (item.id == 'local' || !visible.containsKey(item.id)) return _row(item, pinned: pinned, pillWidth: pillWidth);
       return FutureBuilder<bool>(
         future: _session(item.id),
         builder: (_, status) {
@@ -970,6 +1008,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
             child: _row(
               item,
               pinned: pinned,
+              pillWidth: pillWidth,
               session: saved,
               readingSession: loading && !saved && !status.hasData,
               sessionFailed: !loading && status.hasError,

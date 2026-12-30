@@ -28,31 +28,32 @@ mixin _RouteWorkspace on _Maintenance implements MangaEndpointPort {
     }
     final connector = binding.connector;
     final script = connector is _ScriptConnector ? connector : null;
-    if (script != null) {
-      final groups = script.routes;
-      if (groups.isNotEmpty) {
-        return groups.map((group) {
-          final pref = script.source.preferences.firstWhere((f) => f.id == group.prefId);
-          final current = script.preferences[pref.id] ?? pref.defaultValue;
-          final option = group.options.firstWhere((o) => o.value == current);
-          final key = _routeKey(hub, script.package, instanceId, group, option, script);
-          return hub.snapshot(key, currentCandidateId: current, label: group.label,
-              declared: group.options.map((o) => (o.value, pref.labelOf(o.value), o.probeUri?.host ?? '')));
-        }).toList(growable: false);
-      }
-    }
+    final groups = script?.routes ?? const <MangaPluginRouteGroupDef>[];
+    final snapshots = groups.map((group) {
+      final pref = script!.source.preferences.firstWhere((f) => f.id == group.prefId);
+      final current = script.preferences[pref.id] ?? pref.defaultValue;
+      final option = group.options.firstWhere((o) => o.value == current);
+      final key = _routeKey(hub, script.package, instanceId, group, option, script);
+      return hub.snapshot(key, currentCandidateId: current, label: group.label,
+          declared: group.options.map((o) => (o.value, pref.labelOf(o.value), o.probeUri?.host ?? '')));
+    }).toList(growable: false);
+    if (script != null && mangaHealthGroup(groups, (id) => script.preferences[id]) != null) return snapshots;
+    // 纯手选组不拥有入口读数，单独保留诊断组和它的测速状态。
     final server = binding.config;
     final option = MangaRouteProbeService.entryOption(script?.package.manifest);
     final uri = server?.origin ?? option?.probeUri;
     final key = EndpointRouteKey(
       scope: EndpointScope.mangaSource, serviceId: instanceId, workspaceId: _db.dbPath,
       workspaceGeneration: hub.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath),
-      operation: option?.purpose ?? 'server', protocol: uri?.scheme ?? '', groupId: 'entry', candidateId: 'entry',
+      operation: option?.purpose ?? 'server', protocol: uri?.scheme ?? '', groupId: mangaEntryGroup(groups), candidateId: 'entry',
       packageRevision: script?.package.sha256 ?? '', configurationRevision: _configuration(connector),
       authGeneration: _distributionGeneration, networkGeneration: hub.networkGeneration,
     );
-    return [hub.snapshot(key, currentCandidateId: 'entry', label: server?.allowPrivateNetwork == true ? '局域网' : '公网',
-        declared: [('entry', server?.displayName ?? script!.source.name, uri?.host ?? '')])];
+    return [
+      hub.snapshot(key, currentCandidateId: 'entry', label: server?.allowPrivateNetwork == true ? '局域网' : '公网',
+          declared: [('entry', server?.displayName ?? script!.source.name, uri?.host ?? '')]),
+      ...snapshots,
+    ];
   }
 
   @override
@@ -64,7 +65,7 @@ mixin _RouteWorkspace on _Maintenance implements MangaEndpointPort {
     MangaPluginRouteOptionDef? option;
     if (script != null) {
       final groups = script.routes;
-      if (groups.isEmpty) {
+      if (groupId == mangaEntryGroup(groups) && mangaHealthGroup(groups, (id) => script.preferences[id]) == null) {
         option = MangaRouteProbeService.entryOption(script.package.manifest);
       } else {
         final group = groups.where((g) => g.prefId == groupId).firstOrNull;
@@ -73,8 +74,8 @@ mixin _RouteWorkspace on _Maintenance implements MangaEndpointPort {
         if (field == null || option?.probeUri == null) throw _invalid;
       }
     }
-    if (field == null && (groupId != 'entry' || candidateId != 'entry')) throw _invalid;
-    await binding.use((signal) => _routeProbes.probeOne(instanceId, cancel: signal, option: option,
+    if (field == null && (script == null && groupId != 'entry' || candidateId != 'entry')) throw _invalid;
+    await binding.use((signal) => _routeProbes.probeOne(instanceId, cancel: signal, option: option, entryGroup: groupId,
         field: field, server: binding.config, manifest: script?.package.manifest, packageRevision: script?.package.sha256 ?? '',
         configurationRevision: _configuration(connector), authGeneration: _distributionGeneration), cancel: cancel);
   }
@@ -219,10 +220,6 @@ mixin _RouteWorkspace on _Maintenance implements MangaEndpointPort {
             instanceId: id, sourceName: item.name, health: health, summary: health.label,
             availableRoutes: 0, totalRoutes: 0, checkedAt: _clock().toUtc(),
           ));
-          if (!online || !_routeProbes.allowed) {
-            unavailable(MangaRouteHealth.blocked);
-            return;
-          }
           try {
             final binding = await _binding(id);
             if (stopped()) return;
@@ -230,7 +227,7 @@ mixin _RouteWorkspace on _Maintenance implements MangaEndpointPort {
             final script = connector is _ScriptConnector ? connector : null;
             final summary = await binding.use((signal) => _routeProbes.inspect(
               item, source: script?.source, manifest: script?.package.manifest, budget: MangaRemoteHttp.probeTimeout - round.elapsed,
-              values: script?.preferences ?? const {}, server: binding.config, cancel: signal,
+              values: script?.preferences ?? const {}, server: binding.config, cancel: signal, allowNetwork: online,
               packageRevision: script?.package.sha256 ?? '', configurationRevision: _configuration(connector),
               authGeneration: _distributionGeneration,
             ), cancel: stop.future);

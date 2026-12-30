@@ -32,6 +32,7 @@ import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_theme.dart';
@@ -55,6 +56,7 @@ import 'package:superxd/toolbox/manga/manga_settings_page.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/manga_upcoming_page.dart';
 import 'package:superxd/toolbox/manga/manga_updates_page.dart';
+import 'package:superxd/toolbox/plugin_hub_sheet.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 
 import 'manga_ui_support.dart';
@@ -184,6 +186,8 @@ class _Workspace extends Fake with MangaBatchWrites implements EndpointRouteProv
   MangaExtensionRepoPreview? inspected;
   String installedRepo = 'catalog';
   int refreshed = 0;
+  Completer<void>? repoRefresh;
+  MangaRemoteException? repoRefreshError;
   bool completeUpdate = false;
   Completer<MangaLibraryUpdateResult>? pendingUpdate;
   bool localOnly = false;
@@ -378,7 +382,12 @@ class _Workspace extends Fake with MangaBatchWrites implements EndpointRouteProv
   ];
 
   @override
-  Future<void> refreshExtensionRepo(String repoId) async => refreshed++;
+  Future<void> refreshExtensionRepo(String repoId) async {
+    refreshed++;
+    await repoRefresh?.future;
+    if (repoRefreshError case final error?) throw error;
+    cached = true;
+  }
   @override
   Future<void> installPlugin(String repoId, String pluginId, {MangaPluginVersion? expectedVersion}) async {
     expect(repoId, 'catalog');
@@ -417,7 +426,13 @@ class _Workspace extends Fake with MangaBatchWrites implements EndpointRouteProv
   @override
   Future<MangaUpdatePreferences> updatePreferences() async => settings;
   @override
-  Future<void> saveUpdatePreferences(MangaUpdatePreferences preferences) async => settings = preferences;
+  Future<void> saveUpdatePreferences(MangaUpdatePreferences preferences) async {
+    await ratingWrite?.future;
+    settings = preferences;
+    if (failRatingCleanup) throw StateError('合成清理失败');
+  }
+  Completer<void>? ratingWrite;
+  bool failRatingCleanup = false;
   @override
   Future<List<MangaCategory>> categories() async => const [MangaCategory(id: 2, name: '科幻', order: 2)];
   @override
@@ -563,6 +578,7 @@ class _Workspace extends Fake with MangaBatchWrites implements EndpointRouteProv
     String? cursor,
     Map<String, String> filters = const {},
     bool latest = false,
+    bool readOnlyReplay = false,
     Future<void>? cancel,
   }) async {
     if (instanceId == challengeSource) {
@@ -2245,6 +2261,118 @@ void main() {
 
   const hubAddress = 'https://huverse.github.io/superxd-plugins-hub/catalog.json';
 
+  testWidgets('仓库详情刷新期间屏蔽关闭、返回、遮罩和下滑，成功后原位补齐已验签指纹', (tester) async {
+    workspace
+      ..cached = false
+      ..repos.add(Uri.parse('https://repo.example.com/catalog.json'));
+    await open(tester);
+    await tap(tester, '更多');
+    await tap(tester, '扩展仓库');
+    await tap(tester, 'repo.example.com');
+    await tap(tester, '公钥指纹');
+    expect(find.text('刷新仓库后可查看签名公钥'), findsOneWidget);
+    final pending = workspace.repoRefresh = Completer<void>();
+    final refresh = find.text('刷新目录');
+    await tester.ensureVisible(refresh);
+    await tester.tap(refresh);
+    await tester.pump();
+    expect(find.text('正在刷新'), findsOneWidget);
+    final close = find.ancestor(of: find.byTooltip('关闭'), matching: find.byType(IconButton));
+    expect(tester.widget<IconButton>(close).onPressed, isNull);
+    await tester.binding.handlePopRoute();
+    await tester.tapAt(const Offset(20, 35));
+    await tester.tap(find.byTooltip('关闭'), warnIfMissed: false);
+    final panel = find.byType(CampusSheetPanel);
+    await tester.flingFrom(tester.getRect(panel).topCenter + const Offset(0, 13), const Offset(0, 490), 1600);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.byType(PluginRepoSheet), findsOneWidget);
+    expect(workspace.refreshed, 1);
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('目录已刷新'), findsOneWidget);
+    expect(find.text(workspace.signer.formattedFingerprint), findsOneWidget);
+    expect(find.textContaining('密钥 ID  demo'), findsOneWidget);
+    expect(find.text('刷新仓库后可查看签名公钥'), findsNothing);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(PluginRepoSheet), findsNothing);
+  });
+
+  testWidgets('第三方仓库拒绝无效签名，保留可信指纹，下一次超时不沿用验签错误', (tester) async {
+    workspace
+      ..official = false
+      ..pinnedKey = workspace.signer
+      ..repos.add(Uri.parse('https://repo.example.com/catalog.json'))
+      ..repoRefreshError = MangaRepoErrors.invalidCatalog;
+    await open(tester);
+    await tap(tester, '更多');
+    await tap(tester, '扩展仓库');
+    await tap(tester, '合成仓库');
+    await tap(tester, '刷新目录');
+    final rejected = find.text('校验未通过，已拒绝新目录');
+    expect(rejected, findsOneWidget);
+    expect(tester.widget<Text>(rejected).style?.color, CampusPalette.of(tester.element(rejected)).danger);
+    expect(find.text('下载线路'), findsNothing);
+    await tap(tester, '刷新目录失败');
+    await tap(tester, '公钥指纹');
+    expect(find.text(workspace.signer.formattedFingerprint), findsOneWidget);
+    workspace.repoRefreshError = const MangaRemoteException('工作区已变化', code: MangaErrorCode.conflict);
+    await tap(tester, '刷新目录');
+    expect(rejected, findsNothing);
+    await tap(tester, '刷新目录失败');
+    workspace.repoRefreshError = const MangaPluginDigestMismatch();
+    await tap(tester, '刷新目录');
+    expect(tester.widget<Text>(rejected).style?.color, CampusPalette.of(tester.element(rejected)).danger);
+    await tap(tester, '刷新目录失败');
+    workspace.repoRefreshError = const MangaRemoteException('超时', code: MangaErrorCode.timeout);
+    await tap(tester, '刷新目录');
+    expect(rejected, findsNothing);
+    expect(find.text('本次刷新失败：连接超时，仍用已核验目录'), findsOneWidget);
+    await tap(tester, '刷新目录失败');
+    workspace.repoRefreshError = null;
+    await tap(tester, '刷新目录');
+    expect(find.textContaining('本次刷新失败'), findsNothing);
+    expect(find.text('目录已刷新'), findsOneWidget);
+  });
+
+  for (final mirrors in [false, true]) {
+    testWidgets('仓库详情锁屏撤销旧弹层，解锁后按新身份重新打开并可操作（镜像层 $mirrors）', (tester) async {
+      final plugins = await openPinExtensions(tester);
+      final hub = EndpointRouteHub();
+      addTearDown(hub.dispose);
+      plugins
+        ..useSampleRepo = false
+        ..endpointRoutes = hub
+        ..official = false
+        ..pinnedKey = MangaRepoSigningKey(keyId: kOfficialPluginHubKeyId, publicKey: kOfficialPluginHubPublicKey)
+        ..repos.add(Uri.parse(hubAddress));
+      runtime.manga.refreshExtensions();
+      await tester.pumpAndSettle();
+      await tap(tester, '合成仓库');
+      if (mirrors) await tap(tester, '下载线路');
+      final old = tester.widget<FilledButton>(find.ancestor(
+        of: find.text('刷新目录').hitTestable(), matching: find.bySubtype<FilledButton>(),
+      )).onPressed!;
+      plugins
+        ..pinnedKey = plugins.signer
+        ..repos[0] = Uri.parse('https://new.example.com/catalog.json');
+      await lockExtensions(tester);
+      await unlockExtensions(tester);
+      expect(find.byType(EndpointRouteSheet), findsNothing);
+      expect(find.byType(PluginRepoSheet), findsNothing);
+      old();
+      await tester.pumpAndSettle();
+      expect(plugins.refreshed, 0);
+      await tap(tester, '合成仓库');
+      expect(find.text('下载线路'), findsNothing);
+      await tap(tester, '公钥指纹');
+      expect(find.text(plugins.signer.formattedFingerprint), findsOneWidget);
+      await tap(tester, '刷新目录');
+      expect(find.text('目录已刷新'), findsOneWidget);
+      expect(plugins.refreshed, 1);
+    });
+  }
+
   testWidgets('手输插件中心地址时也核对内置公钥，异钥不可通过第三方确认加入', (tester) async {
     workspace.official = false;
     await open(tester);
@@ -2290,6 +2418,7 @@ void main() {
     await tap(tester, '刷新目录');
     expect(workspace.refreshed, 1);
     expect(find.text('下载线路'), findsOneWidget);
+    expect(find.text('校验未通过，已拒绝新目录'), findsNothing);
   });
 
   testWidgets('扩展空态一键添加插件中心，仅绑定内置指纹，不预览或自动安装', (tester) async {
@@ -2979,6 +3108,31 @@ void main() {
     expect(find.text('本机星图'), findsOneWidget);
     expect(find.text('重试'), findsNothing);
   });
+
+  for (final cleanupFails in [false, true]) {
+    testWidgets('分级写入时提前关闭筛选，提交后仍回读图源，清理失败=$cleanupFails', (tester) async {
+      workspace.enabled = true;
+      workspace.failRatingCleanup = cleanupFails;
+      final write = workspace.ratingWrite = Completer<void>();
+      await open(tester);
+      await tap(tester, '浏览');
+      expect(find.text('合成书库'), findsOneWidget);
+      await tap(tester, '图源筛选', tooltip: true);
+      await tap(tester, '青少年');
+      await tester.tap(find.text('全年龄'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('保存中'), findsOneWidget);
+      await tester.tap(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+      expect(find.text('合成书库'), findsOneWidget);
+      write.complete();
+      await tester.pumpAndSettle();
+      expect(workspace.settings.maxContentRating, ContentRating.everyone);
+      expect(find.text('合成书库'), findsNothing);
+      expect(find.text('没有符合筛选的图源'), findsOneWidget);
+    });
+  }
 
   testWidgets('分级收紧直接保存，离开前台更新页时取消在途请求', (tester) async {
     await open(tester, narrow: true);

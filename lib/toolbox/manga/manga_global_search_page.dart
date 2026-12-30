@@ -51,7 +51,8 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
       if (_filters.isEmpty) return;
       _filters = const {};
     } else {
-      final values = await showMangaSourceForm(context, '筛选', mangaFilterFields(filters), _filters, filters: true);
+      final values = await showMangaSourceForm(context, '筛选', mangaFilterFields(filters), _filters,
+          filters: true, incognito: widget.service.confirmedIncognito);
       if (values == null || !mounted) return;
       _filters = values;
     }
@@ -105,6 +106,22 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     _filters = const {};
   }
 
+  @override
+  void resetDirectory(MangaRemoteServerSummary server) {
+    final id = server.instanceId;
+    setState(() {
+      _groups.remove(id);
+      clearCatalogChanges(id);
+    });
+    unawaited(_openRoot(server));
+  }
+
+  Future<void> _openRoot(MangaRemoteServerSummary server) async {
+    if (!await directoryAccess() || !mounted) return;
+    await openMangaCatalog(context, widget.service, widget.runtime, server.instanceId, server.displayName,
+        server: server, remember: false);
+  }
+
   Future<void> _search([String? retry]) async {
     if (syncing) return;
     FocusScope.of(context).unfocus();
@@ -125,7 +142,7 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
       }
     });
     void report(MangaAggregateSearchHit hit) {
-      if (mounted && _request == request && ids.contains(hit.source.instanceId)) {
+      if (mounted && _request == request && ids.contains(hit.source.instanceId) && _groups.containsKey(hit.source.instanceId)) {
         if (hit.error == null || hit.error == MangaErrorCode.challengeRequired) {
           widget.service.setNeedsVerification(hit.source.instanceId, hit.error != null);
         }

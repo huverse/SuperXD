@@ -113,6 +113,7 @@ typedef MangaSavedPluginSource = ({
   String instanceId,
   String repoId,
   String? repoIdentityKey,
+  bool signedByPluginHub,
   bool enabled,
   bool revoked,
   String sha256,
@@ -280,13 +281,17 @@ extension MangaExtensionDatabase on MangaDatabase {
     final version = catalog?.version ?? repo.version;
     final digest = envelope == null ? null : sha256.convert(envelope).toString();
     final trusted = previous?['max_catalog_version'] as int? ?? 0;
-    if (cached && (trusted != version || previous?['envelope_sha256'] != digest)) throw conflict;
+    final priorDigest = previous?['envelope_sha256'];
+    if (cached && trusted != version) throw conflict;
     if (previous != null && previous['key_id'] != '' &&
         (signer?.keyId != previous['key_id'] || signer?.fingerprint != previous['public_key_hex'])) {
       throw MangaRepoErrors.keyConflict;
     }
     if (version < max(trusted, repo.version)) return false;
-    if (version == trusted && previous?['envelope_sha256'] != null && previous?['envelope_sha256'] != digest) throw conflict;
+    if (version == trusted && priorDigest != digest) {
+      if (priorDigest != null) throw const MangaPluginDigestMismatch();
+      if (cached) throw conflict;
+    }
 
     // 老库可能已有高于最后目录的安装包。重放只完成撤回，不能据此启用低版本。
     if (replay && cached) return true;
@@ -305,9 +310,9 @@ extension MangaExtensionDatabase on MangaDatabase {
       final order = high == null ? 1 : version.compareTo(high);
       final prior = last?['withdrawn_version'];
       final revoked = prior == null ? null : MangaPluginVersion.parse(prior);
-      if (legacy == null && !withdrawn && (order < 0 || order == 0 && last!['package_sha256'] != digest ||
-          revoked != null && version.compareTo(revoked) <= 0)) {
-        throw conflict;
+      if (legacy == null && !withdrawn) {
+        if (order < 0 || revoked != null && version.compareTo(revoked) <= 0) throw conflict;
+        if (order == 0 && last!['package_sha256'] != digest) throw const MangaPluginDigestMismatch();
       }
       // 撤回行只撤销相同优先级的版本，不能用它替换曾登记的包摘要。
       final nextRevoked = withdrawn && (revoked == null || version.compareTo(revoked) > 0) ? version : revoked;
@@ -415,6 +420,7 @@ extension MangaExtensionDatabase on MangaDatabase {
     pluginId: row['plugin_id'] as String,
     repoId: row['repo_id'] as String,
     repoIdentityKey: row['repo_identity_key'] as String?,
+    signedByPluginHub: row['key_id'] == kOfficialPluginHubKeyId && row['public_key_hex'] == kOfficialPluginHubPinnedKeyHex,
     instanceId: row['instance_id'] as String,
     enabled: row['enabled'] == 1,
     revoked: row['revoked'] == 1,
@@ -423,8 +429,14 @@ extension MangaExtensionDatabase on MangaDatabase {
     pendingSha256: row['pending_sha256'] as String?,
   );
 
-  Future<List<MangaSavedPluginSource>> pluginSources() async => [
-    for (final row in await raw.query('manga_plugin_source', orderBy: 'plugin_id,instance_id')) _pluginSource(row),
+  // 只取绑定到本次安装的验签水位。仓库被移除后已安装包仍可用，未认领的旧包不继承同址新仓的公钥。
+  Future<List<MangaSavedPluginSource>> pluginSources({String? instanceId}) async => [
+    for (final row in await raw.rawQuery('''
+      SELECT s.*, w.key_id, w.public_key_hex FROM manga_plugin_source s
+      LEFT JOIN manga_repo_watermark w ON w.repo_identity_key=s.repo_identity_key
+        AND w.canonical_url_hash=s.repo_id AND w.envelope_sha256 IS NOT NULL
+      ${instanceId == null ? 'ORDER BY s.plugin_id,s.instance_id' : 'WHERE s.instance_id=?'}''', [?instanceId]))
+      _pluginSource(row),
   ];
 
   Future<({MangaSavedPluginSource row, MangaPluginRegistration cleanup})?> pendingPluginRegistration() async {

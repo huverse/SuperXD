@@ -30,6 +30,7 @@ const _lines = ['primary', 'backup', 'spare'];
 final _repo = Uri.https('repo.example.org', '/catalog.json');
 final _package = _repo.resolve('routes.sxdmanga');
 final _plainPackage = _repo.resolve('plain.sxdmanga');
+final _manualPackage = _repo.resolve('manual.sxdmanga');
 final _server = Uri.https('shelf.example.org', '/opds/feed');
 final _plainManifest = MangaPluginManifest.decode({
   'id': 'org.example.plain', 'name': '无线路扩展', 'version': '1.0.0', 'apiVersion': 1, 'license': 'MIT',
@@ -39,6 +40,17 @@ final _plainManifest = MangaPluginManifest.decode({
   ],
   'sources': [
     {'stableId': 'feed', 'name': '无线路图源', 'language': 'zh', 'rating': 'teen', 'capabilities': ['popular']},
+  ],
+});
+final _manualManifest = MangaPluginManifest.decode({
+  ..._plainManifest.toJson(), 'id': 'org.example.manual',
+  'sources': [
+    {
+      ..._plainManifest.sources.single.toJson(),
+      'preferences': [
+        {'id': 'region', 'type': 'choice', 'label': '地区', 'options': ['a', 'b']},
+      ],
+    },
   ],
 });
 const _plainScript = 'defineMangaSource({popular:()=>({type:"Done",value:{items:[]}})});';
@@ -81,7 +93,8 @@ const post = {type:"NeedHttp",plan:{method:"POST",uri:"https://primary.example.o
   body:JSON.stringify({query:"query { list }"})},continuation:true};
 defineMangaSource({
   popular:input=>({type:"Done",value:{items:[{key:"book",title:input.preferences.api}]}}),
-  search:({query},state)=>{
+  search:({query,preferences},state)=>{
+    if (query==="changed") return state ? done : preferences.api==="primary" ? get("primary") : post;
     if (query==="fake" || state && query==="reported") return {type:"Fail",code:"network"};
     if (query==="mixed" || query==="graph") return state ? get("primary") : query==="mixed" ? get("backup") : post;
     return state ? done : get(query==="reported" ? "primary" : query);
@@ -120,6 +133,7 @@ void main() {
   late TestSigning keys;
   late List<int> package;
   late List<int> plainPackage;
+  late List<int> manualPackage;
   late List<int> catalog;
   setUpAll(() async {
     sqfliteFfiInit();
@@ -129,10 +143,12 @@ void main() {
       ..add(ArchiveFile.string('manifest.json', jsonEncode(_manifest.toJson())))
       ..add(ArchiveFile.string('index.js', _script))
       ..add(ArchiveFile.string('LICENSE', _manifest.license)));
-    plainPackage = ZipEncoder().encode(Archive()
-      ..add(ArchiveFile.string('manifest.json', jsonEncode(_plainManifest.toJson())))
+    List<int> pack(MangaPluginManifest manifest) => ZipEncoder().encode(Archive()
+      ..add(ArchiveFile.string('manifest.json', jsonEncode(manifest.toJson())))
       ..add(ArchiveFile.string('index.js', _plainScript))
-      ..add(ArchiveFile.string('LICENSE', _plainManifest.license)));
+      ..add(ArchiveFile.string('LICENSE', manifest.license)));
+    plainPackage = pack(_plainManifest);
+    manualPackage = pack(_manualManifest);
     catalog = utf8.encode(jsonEncode(await keys.seal({
       'format': 1, 'version': 1, 'publishedAt': '2025-01-01T00:00:00Z',
       'plugins': [
@@ -143,6 +159,10 @@ void main() {
         {
           'id': _plainManifest.id, 'version': _plainManifest.version.toString(), 'url': _plainPackage.toString(),
           'sha256': sha256.convert(plainPackage).toString(), 'size': plainPackage.length,
+        },
+        {
+          'id': _manualManifest.id, 'version': _manualManifest.version.toString(), 'url': _manualPackage.toString(),
+          'sha256': sha256.convert(manualPackage).toString(), 'size': manualPackage.length,
         },
       ],
     }, SignedContent.mangaPlugin, [keys.offline])));
@@ -181,6 +201,7 @@ void main() {
         if (request.url == _repo) return http.Response.bytes(catalog, 200);
         if (request.url == _package) return http.Response.bytes(package, 200);
         if (request.url == _plainPackage) return http.Response.bytes(plainPackage, 200);
+        if (request.url == _manualPackage) return http.Response.bytes(manualPackage, 200);
         probes.add(request);
         await onRequest?.call(request.url);
         if (onCatalog != null && request.url.path != '/api/ping') return onCatalog!(request);
@@ -323,6 +344,56 @@ void main() {
     } on MangaRemoteException catch (error) {
       return error;
     }
+  }
+
+  test('GET 故障换线后脚本改发 GraphQL，自动重读在派发前拒绝，仅手动重试允许 POST', () async {
+    await enableAuto();
+    final failure = await failedSearch('changed');
+    expect(failure.canFailoverRoute, isTrue);
+    final report = await workspace.tryAutoFailoverRoute(_id, failure: failure);
+    expect(report?.groups.single.switchedToValue, 'backup');
+    final before = probes.length;
+    await expectLater(workspace.browseSource(_id, query: 'changed', readOnlyReplay: true), throwsA(
+      isA<MangaRemoteException>().having((e) => e.hasPost, 'hasPost', isTrue)
+          .having((e) => e.code, 'code', MangaErrorCode.restricted)
+          .having((e) => e.canFailoverRoute, 'canFailoverRoute', isFalse),
+    ));
+    expect(probes, hasLength(before));
+    expect(probes.every((r) => r.method == 'GET'), isTrue);
+    onCatalog = (_) => http.Response('{}', 200);
+    expect((await workspace.browseSource(_id, query: 'changed')).hasPost, isTrue);
+    expect(probes.last.method, 'POST');
+  });
+
+  for (final status in [200, 502]) {
+    test('从备用切至第三条时，备用 GET 返回 $status 保留历史来源且不能再换线', () async {
+      await enableAuto();
+      await workspace.saveSourcePreferences(_id, {'api': 'backup'});
+      final sent = Completer<void>(), release = Completer<void>();
+      onRequest = (_) {
+        sent.complete();
+        return release.future;
+      };
+      onCatalog = (_) => http.Response('{}', status);
+      final reading = workspace.browseSource(_id, query: 'backup');
+      try {
+        await sent.future.timeout(const Duration(seconds: 5));
+        await workspace.saveSourcePreferences(_id, {'api': 'spare'});
+      } finally {
+        release.complete();
+      }
+      if (status == 200) {
+        final page = await reading;
+        expect(page.provenance?.candidateId, 'backup');
+        expect(page.replayEligible, isTrue);
+      } else {
+        await expectLater(reading, throwsA(isA<MangaRemoteException>()
+            .having((e) => e.provenance?.candidateId, 'candidate', 'backup')
+            .having((e) => e.replayEligible, 'replayEligible', isTrue)
+            .having((e) => e.canFailoverRoute, 'canFailoverRoute', isFalse)));
+      }
+      expect(probes, hasLength(1));
+    });
   }
 
   test('真实目录读取保留操作、包和线路，GraphQL 成功也不具备自动重放资格', () async {
@@ -597,6 +668,54 @@ void main() {
       Uri.https('backup.example.org', '/api/ping'), rule.origin.replace(path: rule.pathPrefix),
     ]));
     checkAnonymous();
+  });
+
+  test('纯手选组保留独立入口，体检与单测同一地址和快照', () async {
+    final port = workspace as MangaEndpointPort;
+    final id = _manualManifest.sources.single.instanceId;
+    await workspace.installPlugin((await workspace.extensionRepos()).single.id, _manualManifest.id);
+    await workspace.setPluginEnabled(_manifest.id, false);
+    onCatalog = (_) => http.Response('', 200);
+    final health = await workspace.probeEnabledSources().single;
+    final groups = port.routeSnapshots(id);
+    expect(groups.map((g) => g.groupId), ['entry', 'region']);
+    expect(groups.first.currentKey, health.routeKey);
+    expect(groups.first.candidates.single.status, EndpointHealthStatus.available);
+    expect(groups.last.candidates.every((c) => c.probedAt == null), isTrue);
+    await workspace.saveSourcePreferences(id, {'region': 'b'});
+    expect(port.routeSnapshots(id).last.currentCandidateId, 'b');
+    expect(port.routeSnapshots(id).first.candidates.single.status, EndpointHealthStatus.available);
+    await port.probeRouteCandidate(id, 'entry', 'entry');
+    expect(probes.map((r) => r.url), List.filled(2, Uri.https('plain.example.org', '/feed')));
+    checkAnonymous();
+  });
+
+  test('体检临时结果跟随会话、网络及手选换代，清除与保存会话立即通知面板', () async {
+    final port = workspace as MangaEndpointPort;
+    final key = (await workspace.probeEnabledSources().single).routeKey!;
+    EndpointRouteKey current() => port.routeSnapshots(_id).single.currentKey!;
+    expect(current(), key);
+    for (final clear in [true, false]) {
+      final before = current();
+      final change = hub.changes.firstWhere((_) => current() != before);
+      if (clear) {
+        await workspace.clearSourceSession(_id);
+      } else {
+        await workspace.saveSourceSession(_id, MangaChallengeSession.sanitize(
+          rawCookies: {'primary.example.org': 'fixture=next'},
+          allowedHosts: {'primary.example.org'}, rawUserAgent: 'fixture-browser',
+        )!);
+      }
+      await change.timeout(const Duration(seconds: 2));
+      expect(current().configurationRevision, greaterThan(before.configurationRevision));
+      expect(current().candidateId, key.candidateId);
+      expect(port.routeSnapshots(_id).single.candidates.first.status, EndpointHealthStatus.unknown);
+    }
+    hub.onNetworkChanged();
+    expect(current().networkGeneration, greaterThan(key.networkGeneration));
+    await workspace.saveSourcePreferences(_id, {'api': 'backup'});
+    expect(current().candidateId, 'backup');
+    expect(probes, hasLength(1));
   });
 
   test('仅本机模式下前台可以手动测速与体检，不附带登录或验证凭据', () async {

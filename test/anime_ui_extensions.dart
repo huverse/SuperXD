@@ -15,6 +15,7 @@ import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/gateway/anime/anime_extension_service.dart';
 import 'package:superxd/local/anime_plugin_store.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
@@ -99,7 +100,7 @@ class _Workspace extends FakeAnimeWorkspace
   final unavailable = <String>{};
   Completer<void>? refreshing;
   String? approved, rolledBack;
-  bool reject = false;
+  Object? reject;
   VoidCallback? atWrite;
   Completer<void>? fetching;
 
@@ -187,7 +188,7 @@ class _Workspace extends FakeAnimeWorkspace
     required bool Function() isCurrent,
   }) async {
     fetched.add((repo.repoId, keyId));
-    if (reject) throw const FormatException();
+    if (reject case final error?) throw error;
     await fetching?.future;
     if (!isCurrent()) throw const AnimeSourceChanged();
     if (adding) repos.add(repo);
@@ -464,6 +465,37 @@ void extensionsTests() {
     expect(find.byType(EndpointRouteSheet), findsNothing);
     expect(find.text('下载线路'), findsNothing);
     expect(find.text('目录已刷新'), findsNothing);
+  });
+
+  testWidgets('第三方动漫仓库验签失败在详情原位标红，刷新成功后清除错误', (tester) async {
+    final scene = _Scene(tester);
+    scene.workspace.repos.add(AnimePluginRepo(
+      repoId: 'sample', url: Uri.https('catalog.example.test', '/anime'), name: '示例仓库',
+      trust: AnimeExtensionTrust.thirdPartyPinned, pinnedPublicKey: _publicKey,
+      enabled: true, updatedAt: DateTime.utc(2026),
+    ));
+    await scene.open();
+    await scene.tap('仓库');
+    await scene.tap('示例仓库');
+    final rejected = find.text('校验未通过，已拒绝新目录');
+    for (final failure in [const FormatException(), AnimePluginDigestMismatch(), StateError('本机写入失败')]) {
+      scene.workspace.reject = failure;
+      await scene.tap('刷新目录');
+      if (failure is FormatException || failure is AnimePluginDigestMismatch) {
+        expect(tester.widget<Text>(rejected).style?.color, CampusPalette.of(tester.element(rejected)).danger);
+      } else {
+        expect(rejected, findsNothing);
+      }
+      expect(find.text('下载线路'), findsNothing);
+      await scene.tap('刷新目录失败');
+    }
+    scene.workspace.reject = null;
+    await scene.tap('刷新目录');
+    expect(rejected, findsNothing);
+    expect(find.text('目录已刷新'), findsOneWidget);
+    await scene.tap('目录已刷新');
+    await scene.tap('公钥指纹');
+    expect(find.text(_fingerprint), findsOneWidget);
   });
 
   testWidgets('扩展图标按仓库和包摘要读取，刷新同版目录时取消旧请求并重验', (tester) async {
@@ -959,7 +991,7 @@ void extensionsTests() {
 
   testWidgets('签名验证失败不记录仓库', (tester) async {
     final scene = _Scene(tester);
-    scene.workspace.reject = true;
+    scene.workspace.reject = const FormatException();
     await scene.open();
     await scene.repo();
     await scene.tap('确认添加');

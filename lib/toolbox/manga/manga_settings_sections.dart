@@ -204,16 +204,24 @@ class MangaBrowseSettingsPage extends _SettingsPage {
 
 typedef _BrowseData = (MangaModuleSettings, MangaUpdatePreferences, List<MangaInstalledPluginSummary>);
 
-class _BrowseSettingsState extends _SettingsState<MangaBrowseSettingsPage, _BrowseData> {
+class _BrowseSettingsState extends _SettingsState<MangaBrowseSettingsPage, _BrowseData> with MangaCoverRelayObserver<MangaBrowseSettingsPage> {
+  @override
+  MangaService get relayService => widget.service;
+
   @override
   String get title => '浏览与图源';
 
   @override
-  Future<_BrowseData> load() => (workspace.moduleSettings(), workspace.updatePreferences(), workspace.installedPlugins()).wait;
+  Future<_BrowseData> load() {
+    beginRelayEligibilityRead();
+    return (widget.service.readCoverSettings(), workspace.updatePreferences(), workspace.installedPlugins()).wait;
+  }
 
   @override
   List<Widget> sections(_BrowseData data) {
     final (s, update, plugins) = data;
+    final eligible = relayEligibilityCurrent && plugins.any((plugin) => plugin.enabled && !plugin.corrupted && !plugin.revoked &&
+        plugin.manifest.sources.any((source) => source.allowsCoverRelay && source.rating.index <= update.maxContentRating.index));
     final selected = s.defaultSourceLanguages.map(mangaLanguageCode).toSet();
     final languages = {
       'zh', 'zh-hant', 'ja', 'en', 'ko',
@@ -234,9 +242,10 @@ class _BrowseSettingsState extends _SettingsState<MangaBrowseSettingsPage, _Brow
           value: s.autoSwitchFastestRoute,
           onChanged: (v) => save(s.copyWith(autoSwitchFastestRoute: v)),
         ),
-        toggle('封面大陆中继', CampusIcons.image, s.coverRelayEnabled,
-            (v) => run(() => toggleMangaCoverRelay(context, widget.service, v), notify: false),
-            subtitle: '官方图床连不上时使用'),
+        // 卸载或停用最后一个合格图源后仍能撤回已有授权。
+        if (eligible || widget.service.coverRelay.value != false) relaySwitch(
+          (v) => run(() => toggleMangaCoverRelay(context, widget.service, v), notify: false), inSettings: true,
+        ),
         Padding(
           padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
           child: mangaRatingField(context, update.maxContentRating,

@@ -62,6 +62,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     String? cursor,
     Map<String, String> filters = const {},
     bool latest = false,
+    bool readOnlyReplay = false,
     Future<void>? cancel,
   }) async => const MangaRemoteCatalogPage(items: _books);
 }
@@ -240,6 +241,77 @@ void main() {
           await gesture.up();
         }
         await tester.pump();
+      }
+    }
+  });
+
+  testWidgets('八套配色的线路选中行在实际合成底色上，次信息、无底读数、单选圆环和复测图标达标', (tester) async {
+    await loadCampusFonts(tester);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(420, 960);
+    addTearDown(tester.view.reset);
+    const palettes = [...CampusPalette.values, ...CampusPalette.darkValues];
+    expect(palettes, hasLength(8));
+    const samples = {
+      'site': EndpointCandidateSnapshot(candidateId: 'a', label: '主站', host: 'site.test'),
+      'image': EndpointCandidateSnapshot(candidateId: 'a', label: '图床', host: 'image.test',
+          failureClass: EndpointFailureClass.localQueueExhausted),
+      'reader': EndpointCandidateSnapshot(candidateId: 'a', label: '阅读站', host: 'reader.test',
+          status: EndpointHealthStatus.challengeRequired),
+    };
+    final sheet = EndpointRouteSheet(
+      subtitle: '示例图源', onProbeOne: (_, _) {},
+      groups: [
+        for (final entry in samples.entries)
+          EndpointGroupSnapshot(scope: EndpointScope.mangaSource, serviceId: 'demo', groupId: entry.key,
+              label: '', currentCandidateId: 'a', selectionOrigin: EndpointSelectionOrigin.manual,
+              selectionRevision: 1, lastProbedAt: null, candidates: [entry.value]),
+      ],
+    );
+    for (final p in palettes) {
+      for (final high in [false, true]) {
+        await tester.pumpWidget(MaterialApp(
+          theme: campusTheme(palette: p), themeAnimationDuration: Duration.zero,
+          builder: (context, child) => MediaQuery(data: MediaQuery.of(context).copyWith(highContrast: high), child: child!),
+          home: Scaffold(body: sheet),
+        ));
+        await tester.pumpAndSettle();
+        for (final MapEntry(key: id, value: sample) in samples.entries) {
+          final scene = '${p.id} ${p.brightness.name} high=$high $id';
+          final row = find.byKey(ValueKey((id, sample.candidateId)));
+          Finder inside(Finder target) => find.descendant(of: row, matching: target);
+          Color ink(Finder target) => tester.renderObject<RenderParagraph>(
+              find.descendant(of: inside(target), matching: find.byType(RichText))).text.style!.color!;
+          final group = find.ancestor(of: row, matching: find.byType(Material)).first;
+          final fill = Color.alphaBlend(tester.widget<Material>(row).color!, tester.widget<Material>(group).color!);
+          expect(fill, Color.alphaBlend(p.selectedFill, p.surface), reason: scene);
+          void check(Color color, Color background, [double minimum = 4.5]) {
+            expect(_contrast(color, background), greaterThanOrEqualTo(minimum), reason: scene);
+          }
+          check(ink(find.text(sample.label)), fill);
+          check(ink(find.text(sample.host)), fill);
+          check(ink(find.byIcon(CampusIcons.sync)), fill, 3);
+          final circles = tester.widgetList<DecoratedBox>(inside(find.byType(DecoratedBox)))
+              .map((box) => box.decoration).whereType<BoxDecoration>().where((box) => box.shape == BoxShape.circle);
+          final ring = circles.singleWhere((box) => box.border != null).border!.top;
+          final dot = circles.singleWhere((box) => box.color != null).color!;
+          expect(ring.color, p.accentText, reason: scene);
+          expect(dot, ring.color, reason: scene);
+          check(ring.color, fill, 3);
+          check(dot, fill, 3);
+          final badge = inside(find.byType(EndpointHealthPill));
+          final boxes = find.descendant(of: badge, matching: find.byType(DecoratedBox));
+          if (sample.status == EndpointHealthStatus.unknown) {
+            expect(boxes, findsNothing);
+            check(ink(find.text(id == 'site' ? '未测速' : '未测完')), fill);
+          } else {
+            check(ink(find.text('需要网页验证')), fill);
+            final tint = (tester.widget<DecoratedBox>(boxes).decoration as ShapeDecoration).color!;
+            final actual = Color.alphaBlend(tint, fill);
+            check(ink(find.text('需验证')), actual);
+            check(ink(find.byIcon(CampusIcons.shieldAlert)), actual, 3);
+          }
+        }
       }
     }
   });

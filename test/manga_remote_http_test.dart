@@ -110,6 +110,78 @@ void main() {
     }
   });
 
+  test('图片 200 的挑战头优先于截断、挂起和拒收清理超时，仍交回验证入口', () async {
+    final server = _server('books.example.org');
+    for (final mode in ['truncated', 'stalled', 'cleanup']) {
+      var stopped = false;
+      final client = MangaRemoteHttp(network: _Policy(), client: MockClient.streaming((request, _) async {
+        final body = StreamController<List<int>>(onCancel: () async {
+          stopped = true;
+          if (mode == 'cleanup') throw TimeoutException('清理超时');
+        });
+        body.add(_page);
+        if (mode == 'truncated') unawaited(body.close());
+        return http.StreamedResponse(body.stream, 200, contentLength: 512, headers: {'cf-mitigated': 'challenge'});
+      }));
+      addTearDown(client.close);
+      await expectLater(client.page(server, server.origin, purpose: MangaPurpose.browse).timeout(const Duration(seconds: 2)),
+          throwsA(isA<MangaRemoteException>()
+            .having((e) => e.code, 'code', MangaErrorCode.challengeRequired)
+            .having((e) => e.statusCode, 'status', 200)
+            .having((e) => e.challenge?.targetUrl, '验证入口', server.origin)), reason: mode);
+      expect(stopped, isTrue, reason: mode);
+    }
+  });
+
+  test('明确挑战头优先于重定向和原图缺失，不跟随到其他站点', () async {
+    final server = _server('books.example.org');
+    for (final status in [302, 404]) {
+      var calls = 0;
+      final client = MangaRemoteHttp(network: _Policy(), client: MockClient((request) async {
+        calls++;
+        return http.Response('', status, headers: {'cf-mitigated': 'challenge', 'location': '/other'});
+      }));
+      addTearDown(client.close);
+      await expectLater(client.page(server, server.origin, purpose: MangaPurpose.browse),
+          throwsA(isA<MangaRemoteException>()
+            .having((e) => e.code, 'code', MangaErrorCode.challengeRequired)
+            .having((e) => e.statusCode, 'status', status)));
+      expect(calls, 1);
+    }
+  });
+
+  test('自动重读每一步派发前阻止 POST，手动刷新使用独立权限', () async {
+    final manifest = MangaPluginManifest.decode({
+      'id': 'example.routes', 'name': '线路', 'version': '1.0.0', 'apiVersion': 1, 'license': 'MIT',
+      'network': [
+        {'origin': 'https://a.example.org', 'pathPrefix': '/', 'methods': ['GET', 'POST'], 'purpose': 'metadata'},
+      ],
+      'sources': [
+        {'stableId': 'main', 'name': '书库', 'language': 'zh', 'rating': 'teen', 'capabilities': ['popular']},
+      ],
+    });
+    final methods = <String>[];
+    final client = MangaRemoteHttp(network: _Policy(), client: MockClient((request) async {
+      methods.add(request.method);
+      return http.Response('{}', 200);
+    }));
+    addTearDown(client.close);
+    Future<MangaRemoteResponse> send(MangaRequest request, String method) => client.script(
+      request, manifest, MangaHttpPlan(method: method, uri: Uri.https('a.example.org', '/graphql')),
+      image: false, timeout: const Duration(seconds: 2), authorize: (_, _, _) => null, challenge: (_, _) => null,
+    );
+    final replay = mangaLocalRequest(MangaPurpose.browse);
+    client.traceCatalog(replay, readOnlyReplay: true);
+    await send(replay, 'GET');
+    await expectLater(send(replay, 'POST'), _restricted);
+    expect(replay.hasPost, isTrue);
+    expect(methods, ['GET']);
+    final manual = mangaLocalRequest(MangaPurpose.browse);
+    client.traceCatalog(manual);
+    await send(manual, 'POST');
+    expect(methods, ['GET', 'POST']);
+  });
+
   test('私服图片首跳和跳转均不能借常规通道进入中继', () async {
     var calls = 0;
     final server = _server('books.example.org');

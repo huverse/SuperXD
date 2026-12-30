@@ -587,6 +587,7 @@ final class _RemoteWorkspace extends _ExtensionService
   }
 
   bool _canTryAnotherCover(Object error) => switch (error) {
+    MangaRemoteException(code: MangaErrorCode.challengeRequired) => false,
     MangaRemoteException(code: MangaErrorCode.corrupt) || FormatException() ||
         MangaNativeException(status: MangaNativeStatus.corrupt || MangaNativeStatus.unsupported) => true,
     MangaRemoteException(:final statusCode, :final sendPhase) =>
@@ -610,17 +611,20 @@ final class _RemoteWorkspace extends _ExtensionService
       // 私服换凭据后使用新的授权代次。脚本升级或验证会话改变后不复用旧预览。
       final scope = script == null ? '$id:${binding.cacheId}' :
           '$id:${script.package.sha256}:${session?.capturedAt.microsecondsSinceEpoch ?? 0}';
-      final candidates = <String, MangaRemoteCoverRef>{};
-      for (final raw in [...covers, for (final ref in covers) ...ref.alternates]) {
-        final ref = covers.contains(raw) && script != null ? script.coverRoute(raw) : raw;
-        candidates[ref.imageKey(scope)] = ref;
-      }
+      // 先排选中图床、其余备图和原图，再按实际请求去重。选 B 时仍能依次回退到 C 和 A。
+      final selected = [for (final ref in covers) script?.coverRoute(ref) ?? ref];
+      final candidates = <String, MangaRemoteCoverRef>{
+        for (final ref in [...selected, for (final item in covers) ...item.alternates, ...covers])
+          ref.imageKey(scope): ref,
+      };
       bool public(MangaRemoteCoverRef ref) => !policy.incognito && session == null &&
-          ref.headers.isEmpty && ref.decrypt == null && manifest?.allowsPublicCover(id, ref.uri) == true;
+          ref.headers.isEmpty && ref.decrypt == null && script != null &&
+          ref.verifiedPluginHubDigest == script.package.sha256 && manifest!.allowsPublicCover(id, ref.uri);
       final relay = candidates.values.where(public).firstOrNull;
       final relayKey = relay?.imageKey('relay:$scope');
       // [人工决策-2026-12-24 17:20:00] 用户浏览时可读封面。无痕不写缓存、访问时间或书库封面。
-      for (final key in [...candidates.keys, if (policy.relay) ?relayKey]) {
+      final switched = selected.first != covers.first && !policy.offline && _http.allowsProbe;
+      for (final key in switched ? [candidates.keys.first] : [...candidates.keys, if (policy.relay) ?relayKey]) {
         if (stopped()) return null;
         final path = await binding.use((_) => _covers.lookup(key, readOnly: policy.incognito));
         binding.check();
@@ -630,10 +634,16 @@ final class _RemoteWorkspace extends _ExtensionService
       if (!allowed()) return null;
       // 所有候选共用一份排队和取图截止时间、一个槽位。解码通过后才算成功。
       return await _coverPool.withResource(() => binding.use<String?>((stop) async {
-        var remaining = candidates.length + (relay == null ? 0 : 1);
+        var remaining = candidates.length + (policy.relay && relay != null ? 1 : 0);
         for (final entry in candidates.entries) {
           if (!allowed()) return null;
           try {
+            // 手选切换时，旧图缓存只能在新图床失败后补位。
+            if (switched && entry.key != candidates.keys.first) {
+              final cached = await _covers.lookup(entry.key, readOnly: policy.incognito);
+              if (!allowed()) return null;
+              if (cached != null) return cached;
+            }
             final budget = MangaRemoteCoverRef.requestBudget(load.elapsed.elapsed, remaining--);
             if (budget == Duration.zero) return null;
             final bytes = await (script?.cover(entry.value, cancel: stop, timeout: budget) ??
@@ -658,6 +668,11 @@ final class _RemoteWorkspace extends _ExtensionService
         }
         bool canRelay() => allowed() && policy.relay && public(relay) &&
             auth == _distributionGeneration && network == _routeHub.networkGeneration && workspace == generation();
+        if (switched) {
+          final cached = await _covers.lookup(relayKey, readOnly: policy.incognito);
+          if (!canRelay()) return null;
+          if (cached != null) return cached;
+        }
         final bytes = await _http.relayCover(relay.uri, sourceId: id, manifest: manifest,
             allowed: canRelay, timeout: MangaRemoteCoverRef.requestBudget(load.elapsed.elapsed, 1), cancel: stop);
         if (!canRelay() || await _preferences.hasSession(id, now: _clock())) return null;
@@ -768,12 +783,7 @@ final class _RemoteWorkspace extends _ExtensionService
         throw const MangaRemoteException('变更图源类型或地址请新增实例', code: MangaErrorCode.conflict);
       }
       // 账号变化时不能将上次授权下载的半章拼进新文件。
-      final reauthorize =
-          old == null ||
-          config == null ||
-          old.authKind != config.authKind ||
-          old.username != config.username ||
-          old.secret != config.secret;
+      final reauthorize = old == null || config == null || !old.sameCredentialsAs(config);
       if (reauthorize || old.allowPrivateNetwork != config.allowPrivateNetwork) {
         _revoking.add(id);
         _invalidateSourceCovers(id);
@@ -853,7 +863,7 @@ final class _RemoteWorkspace extends _ExtensionService
     final binding = await _binding(instanceId);
     final connector = binding.connector;
     return binding.use((stop) => connector is _ScriptConnector
-        ? _browseScript(connector, query, cursor, const {}, false, stop)
+        ? _browseScript(connector, query, cursor, const {}, false, stop, readOnlyReplay: false)
         : connector.browse(query: query, cursor: cursor, cancel: stop));
   }
 

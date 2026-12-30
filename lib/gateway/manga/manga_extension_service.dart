@@ -22,13 +22,22 @@ typedef _Installation = ({
   String repoId,
 });
 
-final class _CatalogCleanupFailure implements Exception {
-  _CatalogCleanupFailure(this.failures);
+final class _ExtensionCleanupFailure implements Exception {
+  _ExtensionCleanupFailure(this.failures);
 
   final List<AsyncError> failures;
 
   @override
-  String toString() => '有${failures.length} 个扩展未完成撤回清理';
+  String toString() => '有${failures.length} 项扩展清理未完成';
+
+  static void check(List<AsyncError> failures, String action) {
+    if (failures.isEmpty) return;
+    if (failures.length == 1) Error.throwWithStackTrace(failures.single.error, failures.single.stackTrace);
+    for (final failure in failures) {
+      campusLog('[Manga] action=$action errorType=${failure.error.runtimeType}\n${failure.stackTrace}');
+    }
+    throw _ExtensionCleanupFailure(failures);
+  }
 }
 
 /// 脚本由已授权的摘要定位。目录中的新包、待审包、仅存在磁盘上的包都不能直接执行。
@@ -147,6 +156,15 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
 
   String _repoIdentity(MangaExtensionRepoSummary repo) =>
       MangaExtensionDatabase.pluginRepoIdentity(repo, _distribution(repo).signatureDomain);
+
+  late final _pluginHubIdentity = _repoIdentity(MangaExtensionRepoSummary(
+    id: sha256.convert(utf8.encode(kOfficialPluginHubMangaCatalogUrl)).toString(),
+    url: Uri.parse(kOfficialPluginHubMangaCatalogUrl),
+    signingKey: MangaRepoSigningKey(keyId: kOfficialPluginHubKeyId, publicKey: kOfficialPluginHubPublicKey),
+  ));
+
+  bool _fromPluginHub(MangaSavedPluginSource row) =>
+      row.signedByPluginHub && row.repoIdentityKey == _pluginHubIdentity && !row.revoked && row.enabled;
 
   void _checkAccess(int generation, {bool automatic = false}) {
     if (_closed || generation != _distributionGeneration) throw _cancelled;
@@ -422,7 +440,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     });
     final distribution = _distribution(repo);
     await distribution.probeCatalog(mirror, cancel, authGeneration: generation, classify: _classify,
-      request: (uri, timeout, signal) async {
+      request: (uri, timeout, signal, progress) async {
         final stop = Completer<void>();
         _probingRepos[stop] = repoId;
         _Binding._forward(signal, WeakReference(stop));
@@ -433,7 +451,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
         }
         try {
           check();
-          final bytes = await _http.extensionFile(uri, 2 << 20, stop.future, timeout: timeout);
+          final bytes = await _http.extensionFile(uri, 2 << 20, stop.future, timeout: timeout, progress: progress);
           check();
           final catalog = await _verify(bytes, pinnedKey: repo.signingKey);
           check();
@@ -709,13 +727,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
         failures.add(AsyncError(error, stack));
       }
     }
-    if (failures.length == 1) Error.throwWithStackTrace(failures.single.error, failures.single.stackTrace);
-    if (failures.isNotEmpty) {
-      for (final failure in failures) {
-        campusLog('[Manga] action=withdrawExtension errorType=${failure.error.runtimeType}\n${failure.stackTrace}');
-      }
-      throw _CatalogCleanupFailure(failures);
-    }
+    _ExtensionCleanupFailure.check(failures, 'withdrawExtension');
     _invalidateIcons(repo.id);
     await _packages.writeCatalog(repo.id, bytes);
     await _gate(() => _db.raw.delete('manga_plugin_journal', where: 'op_id=?', whereArgs: [repo.id]), write: true);
@@ -723,30 +735,35 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     _pendingCommit = false;
   }
 
-  MangaPluginPackage _checked(Uint8List bytes, String id, {bool metadataOnly = false}) {
-    final package = parseMangaPluginPackage(bytes);
+  MangaPluginPackage _checked(Uint8List bytes, String id, {bool metadataOnly = false, bool verifiedPluginHub = false}) {
+    final package = parseMangaPluginPackage(bytes, verifiedPluginHub: verifiedPluginHub);
     final manifest = package.manifest;
     // 解析包时已校验 API 版本和许可声明。
     if (manifest.id != id || !metadataOnly && manifest.minAppBuild > _appBuild) throw _restricted;
     return package;
   }
 
-  Future<MangaPluginPackage?> _read(String id, String slot, String? digest, {bool metadataOnly = false}) async {
+  // 仅安装事务登记的当前包可使用仓库身份。先核对实际字节和安装摘要，同 ID 的其他仓库不能复用资格。
+  Future<MangaPluginPackage?> _read(String id, String slot, String? digest,
+      {bool metadataOnly = false, bool verifiedPluginHub = false}) async {
     if (digest == null) return null;
     final bytes = await _packages.read(id, slot: slot);
     if (bytes == null || sha256.convert(bytes).toString() != digest) {
       // 两次文件替换之间中断时，数据库仍指向旧版。
-      if (slot == 'current') return _read(id, 'previous', digest, metadataOnly: metadataOnly);
+      if (slot == 'current') {
+        return _read(id, 'previous', digest, metadataOnly: metadataOnly, verifiedPluginHub: verifiedPluginHub);
+      }
       return null;
     }
     // 同包提供多个源时复用已核对的脚本和字节，不按图源复制整个压缩包。
     for (final binding in _bindings.values) {
       if (binding.connector case _ScriptConnector(:final package)
-          when package.sha256 == digest && package.manifest.id == id) {
+          when package.sha256 == digest && package.manifest.id == id &&
+              package.manifest.verifiedPluginHub == verifiedPluginHub) {
         return package;
       }
     }
-    return _checked(bytes, id, metadataOnly: metadataOnly);
+    return _checked(bytes, id, metadataOnly: metadataOnly, verifiedPluginHub: verifiedPluginHub);
   }
 
   /// 升级清理已退役的内置参考源遗留记录，不隔离、不动书架书目与已离线章节。
@@ -932,7 +949,8 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
       final row = (rows ?? await _db.pluginSources()).where((s) => s.pluginId == id).firstOrNull;
       if (row == null) return null;
       // 后台开库可能没有构建号。列举、迁移与撤回只验包身份，不能把构建不兼容当作损坏。
-      Future<MangaPluginPackage?> read(String slot, String? digest) => _read(id, slot, digest, metadataOnly: rows != null);
+      Future<MangaPluginPackage?> read(String slot, String? digest) => _read(id, slot, digest,
+          metadataOnly: rows != null, verifiedPluginHub: slot == 'current' && _fromPluginHub(row));
       return (
         current: await read('current', row.sha256) ?? (throw _invalid),
         previous: await read('previous', row.previousSha256),
@@ -1006,29 +1024,47 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   }
 
   Future<void> _invalidate(Set<String> ids, Future<void> Function() change, {bool commitFirst = false}) async {
+    final detached = <String, _Binding>{};
+    void detach() {
+      _revoking.addAll(ids);
+      for (final id in ids) {
+        _invalidateSourceCovers(id);
+        if (_bindings.remove(id) case final binding?) {
+          detached[id] = binding;
+          binding.revoke();
+        }
+      }
+    }
+
     try {
       if (commitFirst) {
-        // 收紧分级落库后才可打断任务。锁内同步拒绝整批旧连接，锁外再等队列收尾。
+        // 收紧分级落库后才可打断任务。锁内同步摘除整批旧连接，锁外逐项收尾。
         await _gate(() async {
           await change();
-          _revoking.addAll(ids);
-          for (final id in ids) {
-            _bindings[id]?.revoke();
-          }
+          detach();
           if (ids.isNotEmpty) _queue.interruptServers(ids);
         }, write: true);
       } else {
-        _revoking.addAll(ids);
+        detach();
       }
+      final failures = <AsyncError>[];
       for (final id in ids) {
-        _invalidateSourceCovers(id);
-        await _bindings.remove(id)?.close();
-        if (_pendingCommit) {
-          await _queue.cancelServerPersisted(id);
-        } else {
-          await _queue.cancelServer(id);
+        try {
+          await detached[id]?.close();
+        } catch (error, stack) {
+          failures.add(AsyncError(error, stack));
+        }
+        try {
+          if (_pendingCommit) {
+            await _queue.cancelServerPersisted(id);
+          } else {
+            await _queue.cancelServer(id);
+          }
+        } catch (error, stack) {
+          failures.add(AsyncError(error, stack));
         }
       }
+      _ExtensionCleanupFailure.check(failures, 'invalidateSource');
       if (!commitFirst) await _gate(change, write: true);
     } finally {
       _revoking.removeAll(ids);
@@ -1311,11 +1347,12 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
 
   // 调用方已进入 _gate。禁用的包可以修改偏好，但不产生可联网的连接器。
   Future<(MangaPluginPackage, MangaPluginSourceDef)> _source(String id, {bool running = false}) async {
-    final row = (await _db.pluginSources()).where((s) => s.instanceId == id).firstOrNull;
+    final row = (await _db.pluginSources(instanceId: id)).singleOrNull;
     if (row == null || row.pluginId == _retiredBuiltinId) throw _missing;
     if (_registering.contains(id) || _withdrawing.contains(id)) throw _restricted;
     if (row.revoked || running && !row.enabled) throw _restricted;
-    final package = await _read(row.pluginId, 'current', row.sha256) ?? (throw _invalid);
+    final package = await _read(row.pluginId, 'current', row.sha256, verifiedPluginHub: _fromPluginHub(row)) ??
+        (throw _invalid);
     final source = package.manifest.sources.where((s) => s.instanceId == id).firstOrNull ?? (throw _missing);
     if (running && source.rating.index > (await _db.updatePreferences()).maxContentRating.index) throw _restricted;
     return (package, source);
@@ -1433,8 +1470,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
 
   EndpointRouteKey _routeKey(EndpointRouteHub hub, MangaPluginPackage package, String id, MangaPluginRouteGroupDef group,
       MangaPluginRouteOptionDef option, MangaRemoteConnector? connector, {int? auth}) {
-    // 纯手选项沿用同组探测协议，选择和读数才能落在同一组。
-    final target = option.probeUri != null ? option : group.options.where((o) => o.probeUri != null).firstOrNull ?? option;
+    final target = mangaRouteProtocol(group, option);
     return EndpointRouteKey(
       scope: EndpointScope.mangaSource, serviceId: id, workspaceId: _db.dbPath,
       workspaceGeneration: hub.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath),
@@ -1474,7 +1510,9 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
       if (connector is _ScriptConnector)
         for (final key in _selectionKeys(connector, auth: auth)) key.groupId: _routeHub.snapshot(key),
     };
+    // 配置和会话共用单调递增修订，切线保留它，清除或保存会话均换代。
     _configurations[connector] = ++_nextConfiguration;
+    _routeHub.onBindingsChanged();
     if (connector is! _ScriptConnector) return;
     for (final key in _selectionKeys(connector)) {
       final stored = previous[key.groupId]!;
@@ -1657,8 +1695,7 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
     MangaPurpose purpose = MangaPurpose.read,
     Future<void>? cancel,
   }) async {
-    final raw = await _run(_request(purpose, cancel), 'pages', {'mangaKey': mangaKey, 'chapterKey': chapterKey});
-    return decodeMangaScriptPages(package.manifest, raw, source: source, mangaKey: mangaKey, chapterKey: chapterKey);
+    return executor.pages(_request(purpose, cancel), package, source, mangaKey, chapterKey, preferences: preferences);
   }
 
   @override
@@ -1689,17 +1726,19 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
     return _image(request, resolved);
   }
 
-  // 切封面线路不重读目录。只替换清单已声明的同组图床，禁止跨主机转交请求头或签名参数。
+  // 先用图源为目标图床给出的完整引用。旧目录没有该候选时，只能为无凭据地址推导同组图床。
   MangaRemoteCoverRef coverRoute(MangaRemoteCoverRef ref) {
     final uri = ref.uri;
-    if (ref.headers.isNotEmpty || uri.scheme != 'https' || uri.hasQuery || uri.hasFragment || uri.hasPort) return ref;
     for (final group in routes) {
       if (!group.isCover || !group.options.any((o) => o.value == uri.host)) continue;
       final host = preferences[group.prefId];
       if (host == uri.host || host == null || !validMangaDnsHost(host)) return ref;
+      final selected = ref.alternates.where((item) => item.uri.host == host).firstOrNull;
+      if (selected != null) return selected;
+      if (ref.headers.isNotEmpty || uri.scheme != 'https' || uri.hasQuery || uri.hasFragment || uri.hasPort) return ref;
       final next = uri.replace(host: host);
       if (package.manifest.network.any((rule) => rule.allows(next, 'GET', 'image'))) {
-        return MangaRemoteCoverRef(uri: next, decrypt: ref.decrypt);
+        return MangaRemoteCoverRef(uri: next, decrypt: ref.decrypt, verifiedPluginHubDigest: ref.verifiedPluginHubDigest);
       }
     }
     return ref;

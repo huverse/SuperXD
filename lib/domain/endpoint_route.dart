@@ -104,12 +104,14 @@ final class EndpointGroupSnapshot {
     required this.scope, required this.serviceId, required this.groupId, required this.label,
     required this.currentCandidateId, required this.selectionOrigin, required this.selectionRevision,
     required this.lastProbedAt, required Iterable<EndpointCandidateSnapshot> candidates,
-    this.lastSuccessAt, this.activeMirrorId, this.lastFailureClass, this.lastFailureMirrorId,
+    this.lastSuccessAt, this.activeMirrorId, this.lastFailureClass, this.lastFailureMirrorId, this.currentKey,
   }) : candidates = List.unmodifiable(candidates);
 
   final EndpointScope scope;
   final String serviceId, groupId, label;
   final String? currentCandidateId;
+  /// 只在调用方所查候选仍是当前选择时提供，供临时读数核对配置、授权和网络代次。
+  final EndpointRouteKey? currentKey;
   final EndpointSelectionOrigin selectionOrigin;
   final int selectionRevision;
   final DateTime? lastProbedAt, lastSuccessAt;

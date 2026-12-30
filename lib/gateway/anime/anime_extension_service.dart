@@ -273,7 +273,7 @@ final class _Catalog {
       if (distribution?.isOfficial == true) throw PluginHubRollback(error);
       throw error;
     }
-    if (version == prior && previous?['digest'] != digest) throw StateError('扩展目录同版本内容变化');
+    if (version == prior && previous?['digest'] != digest) throw AnimePluginDigestMismatch();
   }
 
   // 每个曾出现的包只存最高版本和摘要。撤回最高版时以空摘要永久封住这一版。
@@ -291,9 +291,10 @@ final class _Catalog {
       if (old != null) {
         final row = _object(old);
         final latest = _integer(row['version']);
-        if (item.version < latest || item.version == latest && row['sha256'] != item.sha256) {
-          throw StateError('扩展版本回退、已吊销或内容变化');
+        if (item.version < latest || item.version == latest && row['sha256'] == '') {
+          throw StateError('扩展版本回退或已吊销');
         }
+        if (item.version == latest && row['sha256'] != item.sha256) throw AnimePluginDigestMismatch();
       }
       history[item.id] = {'version': item.version, 'sha256': item.sha256};
     }
@@ -525,13 +526,16 @@ final class AnimeExtensionService {
     _checkRequest(cancel);
   }
 
-  Future<Uint8List> _fetch(Uri uri, int limit, Completer<void> cancel, Duration timeout) async {
+  Future<Uint8List> _fetch(Uri uri, int limit, Completer<void> cancel, Duration timeout, {
+    EndpointProbeProgress? progress,
+  }) async {
     if (!animePublicHttps(uri)) throw _invalid;
     final elapsed = Stopwatch()..start();
     final visited = <Uri>{};
     try {
       // [人工决策-2026-12-24 17:20:00] 允许发行站转到包存储，实际连接仍由 publicOnly 核对。
       while (visited.length <= 5 && visited.add(uri)) {
+        progress?.queued();
         await _authorize(cancel, timeout - elapsed.elapsed);
         final remaining = timeout - elapsed.elapsed;
         if (remaining <= Duration.zero) throw const AnimeGatewayException(AnimeGatewayError.timeout);
@@ -543,6 +547,7 @@ final class AnimeExtensionService {
           limit: limit,
           cancel: cancel.future,
           logUri: Uri(path: '/anime/extensions'),
+          progress: progress,
           isChallenge: (head) => animeChallengeHeader(head.headers),
         );
         _checkRequest(cancel);
@@ -662,7 +667,7 @@ final class AnimeExtensionService {
         result[id] = switch (error) {
           AnimeGatewayException(code: AnimeGatewayError.denied) => AnimeRepoRefreshStatus.denied,
           AnimeGatewayException(code: AnimeGatewayError.cancelled) => AnimeRepoRefreshStatus.skipped,
-          FormatException() => AnimeRepoRefreshStatus.invalid,
+          FormatException() || AnimePluginDigestMismatch() => AnimeRepoRefreshStatus.invalid,
           _ => AnimeRepoRefreshStatus.failed,
         };
       }
@@ -1035,12 +1040,12 @@ final class AnimeExtensionService {
     final entry = await _store.withRegistry(() => _iconCatalog(repoId));
     if (entry == null) throw _invalid;
     await entry.distribution.probeCatalog(mirror, cancel, authGeneration: generation, classify: _classify,
-      request: (uri, timeout, signal) => _request(repoId, (stop) async {
+      request: (uri, timeout, signal, progress) => _request(repoId, (stop) async {
         unawaited(signal.then((_) { if (!stop.isCompleted) stop.complete(); }));
         if (generation != _authGeneration || !await _iconCurrent(repoId, entry)) {
           throw const AnimeGatewayException(AnimeGatewayError.cancelled);
         }
-        final bytes = await _fetch(uri, _maxEnvelope, stop, timeout);
+        final bytes = await _fetch(uri, _maxEnvelope, stop, timeout, progress: progress);
         await _run((registry) async {
           _checkRequest(stop);
           if (!await _iconCurrent(repoId, entry)) throw const AnimeGatewayException(AnimeGatewayError.cancelled);

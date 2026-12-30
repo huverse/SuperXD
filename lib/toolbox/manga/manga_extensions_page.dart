@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/endpoint_route.dart';
+import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
@@ -538,25 +539,56 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
   }
 
   Future<void> _repoDetails(MangaExtensionRepoSummary repo) async {
-    if (_changing || !_foreground(widget.service)) return;
+    if (!mounted || _changing || _catalogLoading || _shown?.repos.contains(repo) != true || !_foreground(widget.service)) return;
     final service = widget.service, workspace = service.workspace;
     var revision = _batchRevision;
-    bool active() => mounted && widget.active && widget.service == service &&
-        revision == _batchRevision && mangaRouteForeground(service);
-    final key = repo.signingKey ?? repo.verifiedSigner;
+    bool stale() => !mounted || !widget.active || widget.service != service || revision != _batchRevision;
+    bool active() => !stale() && mangaRouteForeground(service);
+    // PIN 遮罩不改变当前路由。只撤销本次打开的两层，解锁后须从重读的仓库重新进入。
+    final changes = Listenable.merge([service.lockChanges, service]);
+    Future<T?> showRepoSheet<T>(BuildContext owner, WidgetBuilder builder) => showCampusSheet<T>(
+      context: owner,
+      builder: (sheet) => ListenableBuilder(
+        listenable: changes,
+        child: Builder(builder: builder),
+        builder: (_, child) {
+          if (stale()) {
+            final route = ModalRoute.of(sheet)!;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (route.isActive && stale()) route.navigator?.removeRoute(route);
+            });
+          }
+          return child!;
+        },
+      ),
+    );
     final hub = repo.url == _hubUrl && repo.signingKey == _hubKey;
-    PluginCatalogInfo info(MangaExtensionRepoSummary r) =>
-        (version: r.version, count: r.verifiedSigner == null || hub && r.verifiedSigner != _hubKey ? null : r.plugins.length);
-    final remove = await showCampusSheet<bool>(
-      context: context,
-      builder: (_) => PluginRepoSheet(
+    PluginCatalogInfo info(MangaExtensionRepoSummary r) {
+      final key = r.signingKey ?? r.verifiedSigner;
+      return (
+        version: r.version, count: r.verifiedSigner == null || r.verifiedSigner != key ? null : r.plugins.length,
+        fingerprint: key?.formattedFingerprint, keyId: key?.keyId,
+      );
+    }
+    final remove = await showRepoSheet<bool>(
+      context,
+      (_) => PluginRepoSheet(
         repoId: repo.id, url: repo.url, name: hub ? 'SuperXD 插件中心' : repo.name ?? repo.url.host,
         trust: hub ? '已固定公钥' : repo.official ? '官方签名' : '第三方 · 已固定公钥',
-        fingerprint: key?.formattedFingerprint, keyId: key?.keyId, initial: info(repo),
+        initial: info(repo),
         service: service.lockChanges, active: active,
         routes: hub && workspace is EndpointRouteProvider ? (workspace as EndpointRouteProvider).endpointRoutes : null,
         probe: workspace is PluginCatalogProbe ? workspace as PluginCatalogProbe : null,
-        pushSheet: (sheet, builder) => showCampusSheet<void>(context: sheet, builder: builder),
+        pushSheet: showRepoSheet<void>,
+        classifyFailure: (error) => switch (error) {
+          MangaPluginDigestMismatch() || MangaRepoErrors.keyConflict || MangaRepoErrors.expired ||
+              MangaRemoteException(code: MangaErrorCode.corrupt) =>
+              EndpointFailureClass.signatureOrHashInvalid,
+          MangaRemoteException(code: MangaErrorCode.timeout) => EndpointFailureClass.timeout,
+          MangaRemoteException(code: MangaErrorCode.rateLimited) => EndpointFailureClass.rateLimited,
+          MangaRemoteException(code: MangaErrorCode.restricted) => EndpointFailureClass.policyDenied,
+          _ => EndpointFailureClass.transportError,
+        },
         refresh: (current) async {
           if (!current() || _changing) throw StateError('仓库已变化');
           try {
@@ -579,6 +611,8 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
         },
       ),
     );
+    if (!mounted || widget.service != service) return;
+    if (service.lockRevision != revision.$1) _reload();
     if (remove == true && active() && _foreground(service)) await _changeRepo(repo, _RepoAction.remove);
   }
 
@@ -1403,7 +1437,8 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
       await display?.setPrivacyCaptureSuppressed(owner, true);
       try {
         if (!mounted || _stale || ModalRoute.of(context)?.isCurrent != true) return;
-        final result = await showMangaSourceForm(context, source.name, source.preferences, prefs);
+        final result = await showMangaSourceForm(context, source.name, source.preferences, prefs,
+            incognito: widget.service.confirmedIncognito);
         if (result == null || !mounted || _stale || ModalRoute.of(context)?.isCurrent != true) return;
         final changes = Map.of(result)..removeWhere((key, value) => prefs[key] == value);
         if (changes.isEmpty) return;

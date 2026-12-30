@@ -20,11 +20,14 @@ import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 class MangaServerEditor extends StatefulWidget {
-  const MangaServerEditor({super.key, required this.service, required this.runtime, this.existing});
+  const MangaServerEditor({
+    super.key, required this.service, required this.runtime, this.existing, this.onAuthorizationChanged,
+  });
 
   final MangaService service;
   final ToolboxRuntime runtime;
   final MangaRemoteServerConfig? existing;
+  final ValueChanged<MangaRemoteServerSummary>? onAuthorizationChanged;
 
   @override
   State<MangaServerEditor> createState() => _EditorState();
@@ -128,6 +131,7 @@ class _EditorState extends State<MangaServerEditor> {
     }
     setState(() => _pending = true);
     final existing = widget.existing;
+    final onAuthorizationChanged = widget.onAuthorizationChanged;
     final isNew = existing == null;
     final access = MangaInteraction(
       () => widget.service, config.instanceId, newServer: isNew, matches: () => identical(widget.existing, existing),
@@ -145,6 +149,10 @@ class _EditorState extends State<MangaServerEditor> {
       tested = true;
       await workspace.saveRemoteServer(config);
       stagedSession = false;
+      if (existing != null &&
+          (!existing.sameCredentialsAs(config) || existing.allowPrivateNetwork != config.allowPrivateNetwork)) {
+        onAuthorizationChanged?.call(config.summary);
+      }
       service.setNeedsVerification(_instanceId, false);
       service.refresh();
       if (!mounted) return;

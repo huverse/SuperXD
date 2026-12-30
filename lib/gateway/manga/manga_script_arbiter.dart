@@ -692,6 +692,7 @@ final class MangaScriptExecutor {
     String entrypoint,
     Map<String, dynamic> input, {
     MangaSnapshotCache? cache,
+    void Function(MangaHttpPlan plan, MangaRemoteResponse response, String body)? onResponse,
   }) async {
     final manifest = package.manifest;
     if (!manifest.sources.contains(source) || !source.capabilities.any((item) => item.name == entrypoint)) {
@@ -774,6 +775,7 @@ final class MangaScriptExecutor {
               'base64' => base64Encode(response.bytes),
               _ => throw const FormatException(),
             };
+            onResponse?.call(plan, response, body);
             args['response'] = {
               'status': response.statusCode,
               'uri': response.uri.toString(),
@@ -791,6 +793,33 @@ final class MangaScriptExecutor {
       }
     }
     throw _limit;
+  }
+
+  Future<List<MangaRemotePageItem>> pages(
+    MangaRequest request,
+    MangaPluginPackage package,
+    MangaPluginSourceDef source,
+    String mangaKey,
+    String chapterKey, {
+    Map<String, String> preferences = const {},
+  }) async {
+    // 漫画之家返回的是纯地址。独立保留本次章节 GET 的证据，不接受脚本自报的映射。
+    final verifyReader = source.verifiedPluginHub && source.pluginId == 'community.zh.manhuazhijia';
+    String? reader;
+    void capture(MangaHttpPlan plan, MangaRemoteResponse response, String body) {
+      final target = Uri.https('www.manhuazhijia.cc', '/chapter/$chapterKey');
+      if (plan.method == 'GET' && plan.uri == target && response.statusCode == 200 &&
+          (response.uri == target || response.uri == target.replace(path: '${target.path}/'))) {
+        if (reader != null) throw _invalidResult;
+        reader = body;
+      }
+    }
+    final raw = await execute(request, package, source, 'pages', {
+      'mangaKey': mangaKey, 'chapterKey': chapterKey, 'preferences': preferences,
+    }, onResponse: verifyReader ? capture : null);
+    final directory = reader == null ? null : await _readerDirectory(reader!, mangaKey, chapterKey);
+    if (_closed) throw _cancelled;
+    return _decodePages(package.manifest, raw, source, mangaKey, chapterKey, directory);
   }
 
   Future<MangaRemotePageItem> resolveImage(
@@ -833,9 +862,9 @@ final class MangaScriptExecutor {
       throw _restricted;
     }
     final plan = MangaHttpPlan(method: 'GET', uri: uri, headers: headers, image: true);
-    final result = await _send(_Budget(request), package.manifest, source, plan, 'image', decrypt: decrypt);
-    if (result.uri != uri) owner?.check(result.uri);
-    checkMangaImageBytes(result.bytes, uri, stableId: source.stableId, finalUri: result.uri);
+    final result = await _send(_Budget(request), package.manifest, source, plan, 'image', decrypt: decrypt, owner: owner);
+    checkMangaImageBytes(result.bytes, uri, finalUri: result.uri,
+        verifiedBaoziSource: source.verifiedPluginHub && isBaoziSource(source.pluginId));
     return result.bytes;
   }
 
@@ -848,6 +877,7 @@ final class MangaScriptExecutor {
     MangaSnapshotCache? cache,
     bool waitForWindow = false,
     MangaImageDecryptSpec? decrypt,
+    MangaPageOwner? owner,
   }) =>
       _http.script(
         budget.request,
@@ -869,6 +899,7 @@ final class MangaScriptExecutor {
         },
         authorize: (uri, method, now) {
           if (_closed) throw _cancelled;
+          owner?.check(uri);
           if (budget.calls >= budget.maxCalls) throw _limit;
           // [人工决策-2026-12-24 17:20:00] 封面可用全部窗口。并发读图或下载只在发送前等候，不重试 429。
           final wait = _http.reservePluginRequest(
@@ -1009,9 +1040,75 @@ List<MangaRemoteChapterItem> decodeMangaScriptChapters(
 
 List<MangaRemotePageItem> decodeMangaScriptPages(MangaPluginManifest manifest, Object? raw, {
   required MangaPluginSourceDef source, required String mangaKey, required String chapterKey,
-}) {
-  if (raw is! List<Object?> || raw.isEmpty || raw.length >= mangaLocalEntries) throw _invalidResult;
-  final owner = MangaPageOwner(source.stableId, mangaKey, chapterKey, manifest.network
-      .where((rule) => rule.purpose == 'image' && rule.methods.contains('GET')).map((rule) => rule.origin));
+}) => _decodePages(manifest, raw, source, mangaKey, chapterKey, null);
+
+List<MangaRemotePageItem> _decodePages(MangaPluginManifest manifest, Object? raw, MangaPluginSourceDef source,
+    String mangaKey, String chapterKey, String? readerDirectory) {
+  if (!manifest.sources.contains(source) || raw is! List<Object?> || raw.isEmpty ||
+      raw.length >= mangaLocalEntries) {
+    throw _invalidResult;
+  }
+  final owner = MangaPageOwner(mangaKey, chapterKey, manifest.network
+      .where((rule) => rule.purpose == 'image' && rule.methods.contains('GET')).map((rule) => rule.origin),
+      verifiedPluginId: source.verifiedPluginHub ? source.pluginId : null, readerDirectory: readerDirectory);
   return raw.map((item) => manifest.decodePage(item, owner: owner)).toList(growable: false);
 }
+
+// 伴随图源仓 manhuazhijia/index.js 的 verifiedBooks。仅固定数字回链、书键与完整目录别名的摘要。
+const _readerBook = (
+  id: 'b4eb2340d5c02e1092176b7bd7654f65c3614c0c33a1e3aaec9ead4f8f2a526b',
+  key: '26dc0aaa0460fa846cc599bdb03822e39007be6649afc352e20b685947e3529b',
+  slug: '91a207767bd416c55f05baa0c9a66910beaee922e5724431adbb48d1292754e0',
+);
+
+// 只在实际取得的阅读页中找同书回链与正文，绝不从推荐封面或脚本返回的第一页推导归属。
+Future<String> _readerDirectory(String body, String mangaKey, String chapterKey) => Isolate.run(() {
+  final numeric = RegExp(r'^[1-9]\d{0,18}$');
+  if (body.length > MangaRemoteHttp.metadataLimit || '<'.allMatches(body).skip(16384).isNotEmpty ||
+      !numeric.hasMatch(chapterKey)) {
+    throw _invalidResult;
+  }
+  final root = html.parse(body);
+  final link = root.querySelector('a[href^="/comic/"]');
+  final readers = root.querySelectorAll('#reader-container');
+  if (link == null || readers.length != 1) throw _invalidResult;
+  final back = RegExp(r'^/comic/([\w-]{1,512})/?$').firstMatch(link.attributes['href']!)?[1];
+  if (back == null) throw _invalidResult;
+  final reader = readers.single;
+  final chapter = reader.attributes['data-chapter-id'];
+  if (chapter != null && chapter != chapterKey) throw _invalidResult;
+  String digest(String value) => sha256.convert(utf8.encode(value)).toString();
+  bool known(String value) {
+    final hash = digest(value);
+    return hash == _readerBook.id || hash == _readerBook.key;
+  }
+  final pinned = known(mangaKey);
+  if (pinned != known(back)) throw _invalidResult;
+  // 未绑定的数字回链只能佐证章节。必须有明确章号，且只接受与请求书键完全相同的目录。
+  if (!pinned && back != mangaKey && (numeric.hasMatch(mangaKey) || !numeric.hasMatch(back) || chapter == null)) {
+    throw _invalidResult;
+  }
+  final cover = RegExp(r'^https://static-tw\.baozimh\.com/cover/([\w-]+)\.(?:jpg|jpeg|webp|png)(?:\?[^#]*)?$');
+  final covers = link.querySelectorAll('img');
+  final coverUrl = back == mangaKey && covers.length == 1 ? covers.single.attributes['src'] ?? '' : '';
+  final alias = coverUrl.length <= 2048 ? cover.firstMatch(coverUrl)?.group(1) : null;
+  final cdn = RegExp(r'^https://s[12]\.bzcdn\.net(/.*)$');
+  String? directory;
+  for (final image in reader.querySelectorAll('img.manga-img')) {
+    final address = image.attributes['data-src'] ?? image.attributes['src'] ?? '';
+    if (address.length > 4096) throw _invalidResult;
+    if (cover.hasMatch(address) || address.startsWith('https://lain.bgm.tv/pic/cover/')) continue;
+    final path = cdn.firstMatch(address)?[1];
+    final page = path == null ? null : MangaPageOwner.pagePath(path);
+    if (page == null || directory != null && directory != page.directory) throw _invalidResult;
+    if (directory != null) continue;
+    if (pinned) {
+      final hash = digest(page.slug);
+      if (hash != _readerBook.key && hash != _readerBook.slug) throw _invalidResult;
+    } else if (page.slug != mangaKey && page.slug != alias) {
+      throw _invalidResult;
+    }
+    directory = page.directory;
+  }
+  return directory ?? (throw _invalidResult);
+});

@@ -643,9 +643,11 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
     String? cursor,
     Map<String, String> filters = const {},
     bool latest = false,
+    bool readOnlyReplay = false,
     Future<void>? cancel,
   }) =>
-      _gateway.browseSource(instanceId, query: query, cursor: cursor, filters: filters, latest: latest, cancel: cancel);
+      _gateway.browseSource(instanceId, query: query, cursor: cursor, filters: filters, latest: latest,
+          readOnlyReplay: readOnlyReplay, cancel: cancel);
 
   @override
   Future<List<MangaAggregateSearchHit>> aggregateSearch(

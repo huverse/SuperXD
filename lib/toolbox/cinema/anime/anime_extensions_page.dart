@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import 'package:superxd/domain/anime_catalog.dart';
 import 'package:superxd/domain/anime_kazumi_rule.dart';
 import 'package:superxd/domain/anime_plugin_models.dart';
 import 'package:superxd/domain/campus_log.dart';
@@ -725,18 +726,19 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
     if (!_canAdd() || _busy) return;
     final service = widget.service, workspace = service.workspace;
     final id = repo.repoId, key = repo.pinnedPublicKey;
+    final fingerprint = key == null ? null : animeRepoFingerprint(key);
     Future<PluginCatalogInfo> info() async {
       final count = _catalogs[id]?.length;
       final version = count != null && workspace is PluginCatalogVersion
           ? await (workspace as PluginCatalogVersion).verifiedCatalogVersion(id) : null;
-      return (version: version, count: count);
+      return (version: version, count: count, fingerprint: fingerprint, keyId: null);
     }
     PluginCatalogInfo initial;
     try {
       initial = await info();
     } catch (error, stack) {
       _log('catalogVersion', error, stack);
-      initial = (version: null, count: null);
+      initial = (version: null, count: null, fingerprint: fingerprint, keyId: null);
     }
     if (!mounted || !_canAdd() || _busy || !_repos.contains(repo) || ModalRoute.isCurrentOf(context) != true) return;
     // catalog() 成功才证明本机注册表的 keyId、固定公钥与签名域也已核对。
@@ -744,7 +746,13 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
     final remove = await service.pushSheet<bool>(context, (_) => PluginRepoSheet(
       repoId: id, url: repo.url, name: hub ? 'SuperXD 插件中心' : repo.name, initial: initial,
       trust: hub ? '已固定公钥' : key != null ? '第三方 · 已固定公钥' : '官方签名',
-      fingerprint: key == null ? null : animeRepoFingerprint(key),
+      classifyFailure: (error) => switch (error) {
+        FormatException() || AnimePluginDigestMismatch() => EndpointFailureClass.signatureOrHashInvalid,
+        AnimeCatalogFailure(code: AnimeGatewayError.timeout) => EndpointFailureClass.timeout,
+        AnimeCatalogFailure(code: AnimeGatewayError.rateLimited) => EndpointFailureClass.rateLimited,
+        AnimeCatalogFailure(code: AnimeGatewayError.denied) => EndpointFailureClass.policyDenied,
+        _ => EndpointFailureClass.transportError,
+      },
       active: _canAdd, service: service, pushSheet: service.pushSheet<void>,
       routes: hub ? service.ports.endpointRoutes : null,
       probe: workspace is PluginCatalogProbe ? workspace as PluginCatalogProbe : null,

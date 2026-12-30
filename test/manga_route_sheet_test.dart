@@ -83,6 +83,8 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   var settings = const MangaModuleSettings(globalSearchConcurrency: 2);
   String current = _primary;
   final reads = <String>[];
+  final replays = <bool>[];
+  bool backupUsesPost = false;
   final writes = <Map<String, String>>[];
   final failures = <MangaErrorCode>[];
   Completer<void>? holdRead, holdWrite;
@@ -143,10 +145,15 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     String? cursor,
     Map<String, String> filters = const {},
     bool latest = false,
+    bool readOnlyReplay = false,
     Future<void>? cancel,
   }) async {
     final candidate = current;
     reads.add(candidate);
+    replays.add(readOnlyReplay);
+    if (backupUsesPost && candidate == _backup && readOnlyReplay) {
+      throw const MangaRemoteException('只读重放', code: MangaErrorCode.restricted, hasPost: true);
+    }
     if (holdRead case final hold?) await hold.future;
     final key = EndpointRouteKey(
       scope: EndpointScope.mangaSource, serviceId: instanceId, operation: 'metadata', protocol: 'https',
@@ -250,16 +257,67 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   }
 }
 
+class _RelayWorkspace extends _Workspace {
+  _RelayWorkspace({required bool trusted}) : manifest = MangaPluginManifest.decode({
+    ..._manifest.toJson(), 'id': 'community.zh.komiic',
+    'sources': [{..._source.toJson(), 'stableId': 'komiic'}],
+  }, verifiedPluginHubDigest: trusted ? 'a' * 64 : null);
+  final MangaPluginManifest manifest;
+  bool failCleanup = true, failBeforeCommit = false;
+  int submissions = 0;
+  Completer<void>? cleanup;
+  final holds = <Completer<MangaModuleSettings>>[];
+
+  @override
+  Future<MangaModuleSettings> moduleSettings() => holds.isEmpty ? super.moduleSettings() : holds.removeAt(0).future;
+
+  @override
+  Future<MangaSourceRoutes> sourceRoutes(String instanceId) async {
+    final source = manifest.sources.single;
+    expect(instanceId, source.instanceId);
+    return MangaSourceRoutes(source: source, groups: source.routes, version: manifest.version, values: {'apiHost': current});
+  }
+
+  @override
+  Future<void> saveModuleSettings(MangaModuleSettings settings) async {
+    submissions++;
+    if (failBeforeCommit) throw StateError('模拟未写入');
+    this.settings = settings;
+    await cleanup?.future;
+    if (failCleanup) throw StateError('模拟页缓存驱逐失败');
+  }
+}
+
 class _LiveWorkspace extends _Workspace implements MangaEndpointPort {
   @override
   final EndpointRouteHub endpointRoutes = EndpointRouteHub();
   final singles = <(String, String)>[];
+  int configuration = 0;
+  MangaRouteHealth health = MangaRouteHealth.challengeRequired;
   static const server = MangaRemoteServerSummary(instanceId: 'server', kind: MangaRemoteKind.komga, displayName: '合成私服');
 
   EndpointRouteKey key(String id, String candidate) => EndpointRouteKey(
     scope: EndpointScope.mangaSource, serviceId: id, operation: 'metadata', protocol: 'https',
-    groupId: id == server.instanceId ? 'entry' : 'apiHost', candidateId: candidate, networkGeneration: 0,
+    groupId: id == server.instanceId ? 'entry' : 'apiHost', candidateId: candidate,
+    configurationRevision: configuration, networkGeneration: endpointRoutes.networkGeneration,
   );
+
+  @override
+  Stream<MangaSourceHealthSummary> probeEnabledSources({Future<void>? cancel}) async* {
+    checks++;
+    final routeKey = key(_source.instanceId, current);
+    final failure = switch (health) {
+      MangaRouteHealth.challengeRequired => EndpointFailureClass.challengeRequired,
+      MangaRouteHealth.rateLimited => EndpointFailureClass.rateLimited,
+      MangaRouteHealth.timeout => EndpointFailureClass.timeout,
+      _ => EndpointFailureClass.localQueueExhausted,
+    };
+    endpointRoutes.record(routeKey, rttMs: 120, failureClass: failure);
+    yield MangaSourceHealthSummary(
+      instanceId: _source.instanceId, sourceName: _source.name, health: health, routeKey: routeKey,
+      availableRoutes: 0, totalRoutes: 1, summary: health.label, checkedAt: _now,
+    );
+  }
 
   @override
   Future<void> prepareRouteSnapshots(String instanceId) async {}
@@ -279,6 +337,37 @@ class _LiveWorkspace extends _Workspace implements MangaEndpointPort {
   Future<void> probeRouteCandidate(String instanceId, String groupId, String candidateId, {Future<void>? cancel}) async {
     singles.add((groupId, candidateId));
     endpointRoutes.record(key(instanceId, candidateId), rttMs: 95, evidence: EndpointEvidenceLevel.protocolValid);
+  }
+}
+
+class _ManualWorkspace extends _LiveWorkspace {
+  String host = '';
+
+  EndpointRouteKey get entry => EndpointRouteKey(
+    scope: EndpointScope.mangaSource, serviceId: _source.instanceId, operation: 'metadata',
+    protocol: host.isEmpty ? '' : 'https', groupId: 'entry', candidateId: 'entry', networkGeneration: 0,
+  );
+
+  @override
+  Future<MangaSourceRoutes> sourceRoutes(String instanceId) async => MangaSourceRoutes(
+    source: _source, version: _manifest.version, values: {'apiHost': current},
+    groups: const [
+      MangaPluginRouteGroupDef(prefId: 'apiHost', label: '地区', kind: MangaPluginRouteKind.other, options: [
+        MangaPluginRouteOptionDef(value: _primary), MangaPluginRouteOptionDef(value: _backup),
+      ]),
+    ],
+  );
+
+  @override
+  List<EndpointGroupSnapshot> routeSnapshots(String instanceId) => [
+    endpointRoutes.snapshot(entry, label: '公网', currentCandidateId: 'entry', declared: [('entry', _source.name, host)]),
+    ...super.routeSnapshots(instanceId),
+  ];
+
+  @override
+  Future<void> probeRouteCandidate(String instanceId, String groupId, String candidateId, {Future<void>? cancel}) async {
+    singles.add((groupId, candidateId));
+    endpointRoutes.record(entry, rttMs: 95, evidence: EndpointEvidenceLevel.connectivity);
   }
 }
 
@@ -349,6 +438,53 @@ void main() {
     expect(live.reads, [_primary]);
   });
 
+  testWidgets('会话换代后浏览和已打开面板均不回填旧挑战、限流、超时或未测完', (tester) async {
+    final live = _LiveWorkspace();
+    workspace = live;
+    addTearDown(live.endpointRoutes.dispose);
+    await open(tester, catalog: false);
+    final row = find.byKey(ValueKey(_source.instanceId));
+    final sheet = find.byType(EndpointRouteSheet);
+    for (final health in [MangaRouteHealth.challengeRequired, MangaRouteHealth.rateLimited,
+        MangaRouteHealth.timeout, MangaRouteHealth.unfinished]) {
+      live.health = health;
+      await tester.tapWhenReady(find.byTooltip('图源体检'));
+      final label = find.text(health.label);
+      final pill = find.descendant(of: row, matching: label);
+      await tester.tapWhenReady(pill);
+      await tester.see(find.descendant(of: sheet, matching: label));
+      live.configuration++;
+      live.endpointRoutes.onBindingsChanged();
+      await tester.pumpAndSettle();
+      expect(find.descendant(of: sheet, matching: label), findsNothing);
+      expect(find.descendant(of: sheet, matching: find.text('未测速')), findsNWidgets(2));
+      await tester.tapWhenReady(find.byTooltip('关闭'));
+      await tester.pumpAndSettle();
+      expect(pill, findsNothing);
+    }
+    expect(live.singles, isEmpty);
+    expect(live.probes, 0);
+  });
+
+  testWidgets('手选偏好与独立入口分开，缺目标显示未测速，有目标仅复测入口', (tester) async {
+    final manual = _ManualWorkspace();
+    workspace = manual;
+    addTearDown(manual.endpointRoutes.dispose);
+    await open(tester);
+    await tester.tapWhenReady(find.byTooltip('线路与测速'));
+    await tester.see(find.text('未测速'));
+    expect(find.text('仅手动'), findsNWidgets(2));
+    expect(find.text('不可达'), findsNothing);
+    expect(find.text('重新测速'), findsNothing);
+    expect(manual.singles, isEmpty);
+    manual.host = 'books.example.org';
+    manual.endpointRoutes.onBindingsChanged();
+    await tester.tapWhenReady(find.text('重新测速'));
+    await tester.see(find.text('95ms'));
+    expect(manual.singles, [('entry', 'entry')]);
+    expect(manual.probes, 0);
+  });
+
   testWidgets('自托管使用单端点匿名诊断，编辑先关闭面板', (tester) async {
     final live = _LiveWorkspace();
     workspace = live;
@@ -372,6 +508,97 @@ void main() {
     await sheet;
     expect(edited, isTrue);
     expect(find.byType(EndpointRouteSheet), findsNothing);
+  });
+
+  Future<MangaService> relaySheet(WidgetTester tester, _RelayWorkspace relay, {bool wait = true}) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final service = MangaService(workspace: relay, publisher: FakePublisher());
+    addTearDown(service.dispose);
+    final source = relay.manifest.sources.single;
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold(body: SizedBox())));
+    unawaited(showMangaRouteSheet(tester.element(find.byType(Scaffold)), service, source.instanceId, source.name, source: source));
+    if (wait) await tester.see(find.text('自动切至最快线路'));
+    return service;
+  }
+
+  testWidgets('同包名的第三方图源在线路面板没有中继开关', (tester) async {
+    await relaySheet(tester, _RelayWorkspace(trusted: false));
+    expect(find.text('封面大陆中继'), findsNothing);
+  });
+
+  testWidgets('扩展变更后线路面板撤下旧包的中继开关，在途点击不能沿用原资格', (tester) async {
+    final relay = _RelayWorkspace(trusted: true)..settings = const MangaModuleSettings(coverRelayConsentGiven: true);
+    final service = await relaySheet(tester, relay);
+    final label = find.text('封面大陆中继');
+    final tile = tester.widget<CampusSwitchTile>(find.ancestor(of: label, matching: find.byType(CampusSwitchTile)));
+    service.refreshExtensions();
+    tile.onChanged(true);
+    await tester.pumpAndSettle();
+    expect(label, findsNothing);
+    expect(relay.submissions, 0);
+  });
+
+  testWidgets('面板初读与回前台回读交错，旧结果不生效，首次核对不推进修订', (tester) async {
+    final first = Completer<MangaModuleSettings>(), resumed = Completer<MangaModuleSettings>();
+    final relay = _RelayWorkspace(trusted: true)..holds.addAll([first, resumed]);
+    final service = await relaySheet(tester, relay, wait: false);
+    await tester.until(() => relay.holds.length == 1, '首次读取已开始');
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    expect(relay.holds, isEmpty);
+    first.complete(const MangaModuleSettings());
+    await tester.see(find.text('自动切至最快线路'));
+    expect(service.coverRelay.value, isNull);
+    resumed.complete(const MangaModuleSettings(coverRelayEnabled: true, coverRelayConsentGiven: true));
+    final label = find.text('封面大陆中继');
+    await tester.see(label);
+    final tile = find.ancestor(of: label, matching: find.byType(CampusSwitchTile));
+    expect((tester.widget<CampusSwitchTile>(tile).value, service.coverRelayRevision), (true, 0));
+  });
+
+  testWidgets('中继提交后清理报错按存储更新开关，未提交不推进修订，不重试写入', (tester) async {
+    final relay = _RelayWorkspace(trusted: true)..settings = const MangaModuleSettings(coverRelayConsentGiven: true);
+    final service = await relaySheet(tester, relay);
+    final label = find.text('封面大陆中继');
+    final tile = find.ancestor(of: label, matching: find.byType(CampusSwitchTile));
+    bool enabled() => tester.widget<CampusSwitchTile>(tile).value;
+    expect(enabled(), isFalse);
+    await tester.tapWhenReady(label);
+    await tester.pumpAndSettle();
+    expect((enabled(), relay.settings.coverRelayEnabled, service.coverRelayRevision, relay.submissions), (true, true, 1, 1));
+    relay.failBeforeCommit = true;
+    await tester.tapWhenReady(label);
+    await tester.pumpAndSettle();
+    expect((enabled(), relay.settings.coverRelayEnabled, service.coverRelayRevision, relay.submissions), (true, true, 1, 2));
+  });
+
+  testWidgets('中继保存期间退到后台，恢复按最新授权刷新，值相同时不重复推进修订', (tester) async {
+    final relay = _RelayWorkspace(trusted: true)
+      ..settings = const MangaModuleSettings(coverRelayConsentGiven: true)
+      ..failCleanup = false
+      ..cleanup = Completer<void>();
+    final service = await relaySheet(tester, relay);
+    final label = find.text('封面大陆中继');
+    final tile = find.ancestor(of: label, matching: find.byType(CampusSwitchTile));
+    bool enabled() => tester.widget<CampusSwitchTile>(tile).value;
+    await tester.tapWhenReady(label);
+    expect(relay.settings.coverRelayEnabled, isTrue);
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.hidden);
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump();
+    expect((enabled(), service.coverRelayRevision), (true, 1));
+    relay.cleanup!.complete();
+    await tester.pumpAndSettle();
+    expect((enabled(), service.coverRelayRevision), (true, 1));
+    lifecycle(AppLifecycleState.inactive);
+    relay.settings = relay.settings.copyWith(coverRelayEnabled: false);
+    lifecycle(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect((enabled(), service.coverRelayRevision, relay.submissions), (false, 2, 1));
   });
 
   testWidgets('保存中阻止整层下滑和系统返回，提交后才更新当前行', (tester) async {
@@ -775,6 +1002,19 @@ void main() {
     expect(workspace.reads, [_primary, _backup, _primary]);
     await tester.tapWhenReady(find.text('切线'));
     await tester.see(find.byType(EndpointRouteSheet));
+  });
+
+  testWidgets('GET 自动切到需 POST 的备站后提示手动刷新，点击重试才解除只读限制', (tester) async {
+    workspace.settings = workspace.settings.copyWith(autoSwitchFastestRoute: true);
+    workspace.failures.add(MangaErrorCode.timeout);
+    workspace.backupUsesPost = true;
+    await open(tester);
+    expect(workspace.replays, [false, true]);
+    expect(find.text('线路已更改，请手动刷新'), findsOneWidget);
+    await tester.tapWhenReady(find.text('重试'));
+    await tester.see(find.text('潮汐'));
+    expect(workspace.replays, [false, true, false]);
+    expect(workspace.failovers, 1);
   });
 
   testWidgets('限流后保留原线路，不自动探测或重读', (tester) async {

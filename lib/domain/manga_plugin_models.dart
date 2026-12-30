@@ -655,6 +655,7 @@ final class MangaPluginSourceDef {
   MangaPluginSourceDef({
     required this.pluginId,
     required this.stableId,
+    this.verifiedPluginHub = false,
     required this.name,
     required this.language,
     required this.rating,
@@ -667,6 +668,8 @@ final class MangaPluginSourceDef {
 
   final String pluginId;
   final String stableId;
+  final bool verifiedPluginHub;
+  bool get allowsCoverRelay => verifiedPluginHub && _publicCoverPlugins.contains(pluginId);
   final String name;
   final String language;
   final ContentRating rating;
@@ -847,11 +850,12 @@ final class MangaPluginPacingRule {
   final Duration window;
 }
 
-const mangaPublicCoverPlugins = {'community.zh.manhuazhijia', 'community.zh.komiic', 'community.zh.baozimanhua'};
+const _publicCoverPlugins = {'community.zh.manhuazhijia', 'community.zh.komiic', 'community.zh.baozimanhua'};
 
 final class MangaPluginManifest {
   MangaPluginManifest._({
     required this.id,
+    this.verifiedPluginHubDigest,
     required this.name,
     required this.version,
     required this.minAppBuild,
@@ -864,6 +868,9 @@ final class MangaPluginManifest {
     sources = List.unmodifiable([for (final raw in rawSources) _source(this, _object(raw), seen)]);
   }
 
+  // 只从宿主已验证的安装记录取得，脚本清单不能声明或导出此资格。
+  final String? verifiedPluginHubDigest;
+  bool get verifiedPluginHub => verifiedPluginHubDigest != null;
   final String id;
   final String name;
   final MangaPluginVersion version;
@@ -966,9 +973,9 @@ final class MangaPluginManifest {
 
   // 只接纳已确认的公开封面路径。图片权限本身也可能涵盖正文或需要会话的地址。
   bool allowsPublicCover(String instanceId, Uri uri) {
-    if (!mangaPublicCoverPlugins.contains(id) || uri.scheme != 'https' || uri.hasPort ||
+    if (!verifiedPluginHub || uri.scheme != 'https' || uri.hasPort ||
         uri.hasQuery || uri.hasFragment || uri.userInfo.isNotEmpty ||
-        !sources.any((s) => s.instanceId == instanceId && 'community.zh.${s.stableId}' == id) ||
+        !sources.any((s) => s.instanceId == instanceId && s.allowsCoverRelay) ||
         !network.any((rule) => rule.allows(uri, 'GET', 'image'))) {
       return false;
     }
@@ -987,7 +994,8 @@ final class MangaPluginManifest {
 
   MangaRemoteCoverRef? _imageRef(Object? value, {bool cover = false}) {
     if (value == null) return null;
-    if (value is String) return MangaRemoteCoverRef(uri: imageUri(value));
+    final digest = cover ? verifiedPluginHubDigest : null;
+    if (value is String) return MangaRemoteCoverRef(uri: imageUri(value), verifiedPluginHubDigest: digest);
     if (value is! Map<String, Object?> || value.containsKey('uri') == value.containsKey('url')) {
       throw const MangaRemoteException('扩展返回的图片引用无效', code: MangaErrorCode.corrupt);
     }
@@ -1012,10 +1020,13 @@ final class MangaPluginManifest {
       for (final address in raw) {
         final alternate = imageUri(address);
         if (alternate.scheme != 'https') throw invalid;
-        alternatives.add(MangaRemoteCoverRef(uri: alternate, headers: headersFor(alternate), decrypt: decrypt));
+        alternatives.add(MangaRemoteCoverRef(
+          uri: alternate, headers: headersFor(alternate), decrypt: decrypt, verifiedPluginHubDigest: digest,
+        ));
       }
     }
-    return MangaRemoteCoverRef(uri: uri, headers: headers, decrypt: decrypt, alternates: List.unmodifiable(alternatives));
+    return MangaRemoteCoverRef(uri: uri, headers: headers, decrypt: decrypt,
+        alternates: List.unmodifiable(alternatives), verifiedPluginHubDigest: digest);
   }
 
   MangaRemotePageItem decodePage(Object? value, {MangaPageOwner? owner}) {
@@ -1035,7 +1046,7 @@ final class MangaPluginManifest {
     }
   }
 
-  factory MangaPluginManifest.decode(Object? input, {int? appBuild}) {
+  factory MangaPluginManifest.decode(Object? input, {int? appBuild, String? verifiedPluginHubDigest}) {
     final data = _payload(input, 64 << 10);
     final id = _pluginId(data['id']);
     final build = _integer(data['minAppBuild'] ?? 0);
@@ -1045,6 +1056,7 @@ final class MangaPluginManifest {
     final pacing = _object(data['pacing'] ?? const <String, Object?>{});
     return MangaPluginManifest._(
       id: id,
+      verifiedPluginHubDigest: verifiedPluginHubDigest,
       name: _text(data['name'], 80),
       version: MangaPluginVersion.parse(data['version']),
       minAppBuild: build,
@@ -1474,9 +1486,11 @@ MangaPluginSourceDef _source(MangaPluginManifest manifest, Map<String, Object?> 
     if (!pref.accepts(pref.defaultValue)) _invalid();
     preferences.add(pref);
   }
+  final stableId = _unique(row['stableId'], seen, _stable);
   return MangaPluginSourceDef(
     pluginId: manifest.id,
-    stableId: _unique(row['stableId'], seen, _stable),
+    stableId: stableId,
+    verifiedPluginHub: manifest.verifiedPluginHub && manifest.id == 'community.zh.$stableId',
     name: _text(row['name'], 80),
     language: _text(row['language'], 24),
     rating: _enum(ContentRating.values, row['rating']),

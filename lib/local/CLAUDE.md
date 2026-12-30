@@ -60,7 +60,7 @@
 - manga_reading_daily 按校园日界保留最近 366 个阅读日，随清空历史清除。旧历史按章将时长与页码计入末次阅读日。日增量和完成时的追踪意向与进度同事务，隐身不写入。
 - manga_source_vault.dart 用 superxd_manga_source 按实例保存一份敏感偏好，读取失败保留原件。撤销安装清理对应实例，工具清除时连同扩展目录与远端凭据一起清理。
 - manga_extension_database.dart 管漫画库升级与检索回填。manga_search_overflow 只为升级时索引超长的旧字段保存按内容去重的固定副本，随工具清除。常规更新只写单行。
-- manga_plugin_repo 记录名称、目录版本与第三方固定公钥。旧仓库只认官方签名。移除仓库时清除目录，保留已安装扩展。manga_plugin_source 记录安装摘要及启用和撤回状态。
+- manga_plugin_repo 记录名称、目录版本与第三方固定公钥。旧仓库只认官方签名。移除仓库时清除目录，保留已安装扩展。manga_plugin_source 记录安装摘要及启用和撤回状态。pluginSources 按安装归属关联验签水位，manga_plugin_package.dart 仅由宿主传入已核验的插件中心身份。
 - manga_extension_database.dart 按规范仓库身份保存水位，目录与撤回、安装与清理分别同事务登记待办。最多保留 512 个仓库，插件上限见 mangaPluginWatermarkLimit，满额拒绝新增，清漫画数据时清除。升级和恢复见 manga_database_test.dart 与 manga_backup_restore_test.dart。
 - manga_plugin_pref 存每源一份非敏感偏好与选线修订，另保留一行工作区全局选线序号，卸载扩展时保留。manga_update_pref 存一份更新偏好、最近检查与导出时刻。仓库授权、安装和更新偏好均不参与标准备份。
 - 受信实例与书章绑定独立核对。syncPluginManga 和 syncRemoteManga 共用增量写入。manga_remote_database.dart 用 chapter_uploaded 按校园日采样有效上传，天数上限见 _uploadDayLimit。
@@ -69,7 +69,7 @@
 - manga_remote_vault.dart 通过 superxd_manga_remote 保存服务地址、凭据与 OPDS 完整链接，读取失败保留原数据，不回退到明文。删除实例清对应配置，清除工具数据时调用 deleteAll。
 - manga_offline_store.dart 按章将脱敏的 SuperXD-layout.json 写入离线目录或 CBZ，限额见 MangaPageLayouts.maxBytes，随章节回收。manga_reader_codec.dart 由页句柄把相同声明交给原生瓦片解码。
 - 动态解析的布局随暂存页一并校验，单页限额见 maxStagedLayoutBytes。发布时分离原图和布局，读回后继续使用在线页清单的锚点。
-- manga_offline_store.dart 管 staging 暂存、offline 已发布章节和 cache/pages 读图缓存。暂存和续传复用页摘要拒绝已知二维码，开库回收孤立文件。读图容量由 setPageCacheLimit 即时调整。初始化和退出阅读时依 _cacheMaxAge 回收过期页和临时文件，避让租约。条数见 _maxCacheEntries。隐身只用随租约释放的暂存。
+- manga_offline_store.dart 管 staging 暂存、offline 已发布章节和 cache/pages 读图缓存。缓存命中先筛长度，暂存和续传复用明文页摘要。缺少最终跳转地址的私服旧页同样拦截已知二维码，已发布章节不追溯。开库回收孤立文件。读图容量由 setPageCacheLimit 即时调整。初始化和退出阅读时依 _cacheMaxAge 回收过期页和临时文件，避让租约。条数见 _maxCacheEntries。隐身只用随租约释放的暂存。
 - 在线预检与阅读器使用同一常规图和巨图预算。手动重试只重取单页，校验后改名替换。旧图有在读租约时交付暂存副本，最后一位归还后回收旧图。
 - CBZ 用 writeCbz，超过 _nativeCbzBytes 时流式写入，避免整章常驻内存。ComicInfo.xml 只含页数，原生复检归档后同盘改名。关闭 CBZ 后按图片目录发布。外部绑定有效时将成品发布到 downloads，不保留私有成品。
 - openChapter 仅排队查询位置与建立会话。每次开章重新枚举，重扫、恢复或关库会取消枚举。最近三章以弱引用复用会话页清单，最后一个阅读租约释放后才能清理章节。

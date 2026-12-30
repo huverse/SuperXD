@@ -119,12 +119,15 @@ abstract interface class MangaExtensionWorkspacePort {
   Future<void> clearSourceSession(String sourceId);
   Future<bool> hasSourceSession(String sourceId);
   Future<List<MangaSourceDescriptor>> allSources();
+
+  /// 换线重读只能执行 GET，即使新线路上的脚本计划发生变化。
   Future<MangaRemoteCatalogPage> browseSource(
     String instanceId, {
     String query = '',
     String? cursor,
     Map<String, String> filters = const {},
     bool latest = false,
+    bool readOnlyReplay = false,
     Future<void>? cancel,
   });
   Future<List<MangaAggregateSearchHit>> aggregateSearch(

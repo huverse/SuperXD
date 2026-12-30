@@ -73,6 +73,7 @@ class _CatalogWorkspace extends Fake implements MangaWorkspacePort {
     String? cursor,
     Map<String, String> filters = const {},
     bool latest = false,
+    bool readOnlyReplay = false,
     Future<void>? cancel,
   }) async {
     expect(instanceId, manifest.sources.first.instanceId);

@@ -10,6 +10,11 @@ enum AnimeExtensionTrust { userImported, officialSigned, thirdPartyPinned }
 
 enum AnimeRepoRefreshStatus { refreshed, skipped, denied, invalid, failed }
 
+/// 与已有版本冲突同属 StateError，供仓库刷新区分摘要不符和目录回退。
+final class AnimePluginDigestMismatch extends StateError {
+  AnimePluginDigestMismatch() : super('同版本目录或扩展摘要已改变');
+}
+
 /// 插件中心的两种仓库共用公开地址和 SHA-256 指纹格式。链接本身不授予信任。
 typedef AnimeAddRepoLink = MangaAddRepoLink;
 

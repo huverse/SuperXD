@@ -242,6 +242,41 @@ class MangaService extends ChangeNotifier implements ToolboxService {
 
   int _coverRelayRevision = 0;
   int get coverRelayRevision => _coverRelayRevision;
+  int _relayRead = 0;
+  bool? _lastRelay;
+  final _relay = ValueNotifier<bool?>(null);
+  ValueListenable<bool?> get coverRelay => _relay;
+
+  void _confirmCoverRelay(bool enabled) {
+    final changed = _lastRelay != null && _lastRelay != enabled;
+    _lastRelay = enabled;
+    if (_shutdown == null) _relay.value = enabled;
+    if (changed) {
+      _coverRelayRevision++;
+      refresh();
+    }
+  }
+
+  // 恢复前台时数据库可能已经提交，不能等排程收尾才读。丢弃早于最新提交或回读的结果。
+  Future<MangaModuleSettings> readCoverSettings() async {
+    final read = ++_relayRead;
+    try {
+      final settings = await workspace.moduleSettings();
+      if (read == _relayRead) _confirmCoverRelay(settings.coverRelayEnabled);
+      return settings;
+    } catch (_) {
+      if (read == _relayRead && _shutdown == null) _relay.value = null;
+      rethrow;
+    }
+  }
+
+  Future<void> reloadCoverRelay() async {
+    try {
+      await readCoverSettings();
+    } catch (error, stack) {
+      campusLog('[Manga] action=readCoverRelay errorType=${error.runtimeType}\n$stack');
+    }
+  }
 
   Future<void> setCoverRelayEnabled(bool enabled, {bool consented = false}) =>
       _saveModuleSettings((latest) {
@@ -262,22 +297,23 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     MangaModuleSettings Function(MangaModuleSettings) edit, {
     bool privacy = false,
   }) => _edit((check) async {
-    final latest = await workspace.moduleSettings();
+    final latest = await readCoverSettings();
     check();
+    _lastRelay ??= latest.coverRelayEnabled;
     final next = edit(latest);
     if (privacy) _beforePrivacyWrite();
     try {
       await workspace.saveModuleSettings(next);
-      if (next.coverRelayEnabled != latest.coverRelayEnabled) {
-        _coverRelayRevision++;
-        refresh();
-      }
+      _relayRead++;
+      _confirmCoverRelay(next.coverRelayEnabled);
     } catch (error, stack) {
       // SQLite 提交后，缓存驱逐或队列调整仍可能失败。先按库中策略核对所有窗口，禁止重放写入。
       try {
-        await _confirmPrivacy();
-        // 确认后仍回读权威策略，附属清理失败不能让设置页沿用旧值。
-        secureScreenMode = (await workspace.moduleSettings()).secureScreenMode;
+        try {
+          secureScreenMode = (await readCoverSettings()).secureScreenMode;
+        } finally {
+          await _confirmPrivacy();
+        }
       } catch (_) {
         campusLog('[Manga] action=saveModuleSettings errorType=${error.runtimeType}\n$stack');
         rethrow;
@@ -799,6 +835,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
       }
     } finally {
       _lockRevision.dispose();
+      _relay.dispose();
       _checkingExtensions.dispose();
       _updatingAll.dispose();
       _togglingAll.dispose();

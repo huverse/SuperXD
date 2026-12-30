@@ -188,14 +188,82 @@ final class MangaInteraction {
   }
 }
 
+/// 两个入口共用工作区的授权状态。切回前台时即使旧操作已失去界面权限，也要按存储重新展示。
+mixin MangaCoverRelayObserver<W extends StatefulWidget> on State<W> {
+  MangaService get relayService;
+  late final AppLifecycleListener _lifecycle;
+  late MangaService _observed;
+  int? _extension;
+
+  void beginRelayEligibilityRead() => _extension = relayService.extensionRevision;
+  bool get relayEligibilityCurrent => _extension == relayService.extensionRevision;
+
+  @override
+  void initState() {
+    super.initState();
+    _observe();
+    _lifecycle = AppLifecycleListener(onResume: _reloadRelay);
+  }
+
+  void _observe() {
+    _observed = relayService;
+    _observed.coverRelay.addListener(_relayChanged);
+    _observed.addListener(_invalidateEligibility);
+  }
+
+  void _stopObserving() {
+    _observed.coverRelay.removeListener(_relayChanged);
+    _observed.removeListener(_invalidateEligibility);
+    _extension = null;
+  }
+
+  void _invalidateEligibility() {
+    if (_extension != null && !relayEligibilityCurrent) setState(() => _extension = null);
+  }
+
+  void _relayChanged() => setState(() {});
+
+  void _reloadRelay() => unawaited(_observed.reloadCoverRelay());
+
+  @override
+  void didUpdateWidget(W oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (identical(_observed, relayService)) return;
+    _stopObserving();
+    _observe();
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    _stopObserving();
+    super.dispose();
+  }
+
+  Widget relaySwitch(ValueChanged<bool> onChanged, {bool inSettings = false}) {
+    final enabled = _observed.coverRelay.value;
+    if (enabled == null) return CampusLoadError(message: '无法核对封面中继设置', onRetry: _reloadRelay);
+    return CampusSwitchTile(
+      title: inSettings ? const BalancedText('封面大陆中继') : Text('封面大陆中继', style: Theme.of(context).textTheme.bodyLarge),
+      leading: inSettings ? CampusIcon(CampusIcons.image, color: CampusPalette.of(context).primary) : null,
+      subtitle: inSettings ? const Text('官方图床连不上时使用') : null,
+      contentPadding: inSettings ? null : EdgeInsets.zero,
+      value: enabled, onChanged: (value) {
+        if (!value || relayEligibilityCurrent) onChanged(value);
+      },
+    );
+  }
+}
+
 Future<bool> toggleMangaCoverRelay(BuildContext context, MangaService service, bool enabled, {bool prompt = false}) async {
-  final lock = service.lockRevision, restore = service.restoreRevision;
+  final lock = service.lockRevision, restore = service.restoreRevision, extension = service.extensionRevision;
   bool current() => context.mounted && service.lockRevision == lock && service.restoreRevision == restore &&
+      (!enabled || extension == service.extensionRevision) &&
       !service.applyingPrivacy && (!service.mangaPinEnabled || service.mangaUnlocked) &&
       ModalRoute.isCurrentOf(context) == true && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
   try {
     var consented = false;
-    if (enabled && (prompt || !(await service.workspace.moduleSettings()).coverRelayConsentGiven)) {
+    if (enabled && (prompt || !(await service.readCoverSettings()).coverRelayConsentGiven)) {
       if (!context.mounted || !current()) return false;
       consented = await showCoverRelayConsentSheet(context);
       if (!consented) return false;
@@ -205,7 +273,9 @@ Future<bool> toggleMangaCoverRelay(BuildContext context, MangaService service, b
     return true;
   } catch (error, stack) {
     campusLog('[Manga] action=coverRelay errorType=${error.runtimeType}\n$stack');
-    if (context.mounted && current()) showCampusToast(context, '保存失败，请核对中继设置');
+    if (context.mounted && current()) {
+      showCampusToast(context, service.coverRelay.value == enabled ? '中继设置已保存，后续处理失败' : '保存失败，请核对中继设置');
+    }
     return false;
   }
 }
@@ -395,7 +465,7 @@ class MangaRemoteCover extends StatefulWidget {
     this.remote,
     this.cacheScope,
     this.revision,
-    this.onNativeFailure,
+    this.onRelayCandidateChanged,
     this.paused = false,
     this.builder,
   });
@@ -406,7 +476,7 @@ class MangaRemoteCover extends StatefulWidget {
   final MangaRemoteCoverRef? remote;
   final State<StatefulWidget>? cacheScope;
   final int? revision;
-  final VoidCallback? onNativeFailure;
+  final ValueChanged<bool>? onRelayCandidateChanged;
   final bool paused;
   final Widget Function(String? path, Uint8List? preview)? builder;
 
@@ -460,6 +530,8 @@ class _MangaRemoteCoverState extends State<MangaRemoteCover> {
   Future<void> _load() async {
     _cancel?.complete();
     _cancel = null;
+    // 离屏重建、换图或命中书库封面后，旧失败不再参与整页判断。
+    widget.onRelayCandidateChanged?.call(false);
     _path = widget.localPath;
     _preview = null;
     final remote = widget.remote;
@@ -485,7 +557,7 @@ class _MangaRemoteCoverState extends State<MangaRemoteCover> {
     if (cancel.isCompleted || !mounted) return;
     _cancel = null;
     if (key != _key()) return;
-    if (relayAvailable && path == null && preview == null) widget.onNativeFailure?.call();
+    if (relayAvailable && path == null && preview == null) widget.onRelayCandidateChanged?.call(true);
     paths.remove(key);
     if (path != null) {
       paths[key] = path;
@@ -807,6 +879,7 @@ Widget mangaSourceInput(
   Map<String, String> values,
   StateSetter update, {
   required bool filters,
+  required bool incognito,
 }) {
   final value = values[field.id] ?? '';
   void change(String next) {
@@ -854,6 +927,7 @@ Widget mangaSourceInput(
     MangaPluginPreferenceType.text => TextFormField(
       initialValue: value,
       obscureText: field.sensitive,
+      enableIMEPersonalizedLearning: !incognito && !field.sensitive,
       enableSuggestions: false,
       autocorrect: false,
       decoration: InputDecoration(labelText: label),
@@ -884,6 +958,7 @@ Future<Map<String, String>?> showMangaSourceForm(
   String name,
   List<MangaPluginPreferenceDef> fields,
   Map<String, String> initial, {
+  required bool incognito,
   bool filters = false,
 }) async {
   final values = <String, String>{};
@@ -912,7 +987,7 @@ Future<Map<String, String>?> showMangaSourceForm(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     for (final field in fields)
-                      mangaSourceInput(context, field, values, update, filters: filters),
+                      mangaSourceInput(context, field, values, update, filters: filters, incognito: incognito),
                     const SizedBox(height: CampusGap.medium),
                     if (!filters) const Text('普通偏好可供扩展读取。更改后会取消未完成的下载。'),
                     FilledButton.icon(

@@ -647,7 +647,7 @@ final class MangaDownloadQueue {
             await previous;
             job.check();
             await _store.stagePage(job.id, index, bytes,
-                guarded: page.guarded, descramble: page.descramble, persistLayout: resolver != null, cancel: cancel);
+                descramble: page.descramble, persistLayout: resolver != null, cancel: cancel);
           } finally {
             _release(reserve);
           }
@@ -712,9 +712,7 @@ final class MangaDownloadQueue {
           utf8.encode('${page.headers.isEmpty && page.decrypt == null ? page.uri : page.cacheKey(job.instance)}\n')))).single;
       final revision = '$addressHash${initial == null ? '' : ':${initial.digest}'}${resolver == null ? '' : ':resolve'}';
       final guard = pages.where((page) => page.guarded).firstOrNull;
-      // 脚本图片可跳转至未声明的公网 CDN。旧暂存只剩明文摘要，复核确切的包子占位图。
-      final count = await _store.resumePages(id, revision + (guard?.guardRevision ?? ''),
-          guarded: guard != null || pages.first.owner != null, cancel: job.signal.future);
+      final count = await _store.resumePages(id, revision + (guard?.guardRevision ?? ''), cancel: job.signal.future);
       if (count > pages.length) throw const FormatException('续传页数异常');
       await _progress(job, MangaDownloadStatus.downloading, completed: count, total: pages.length);
       await _downloadPages(job, source, resolver, purpose, pages, count);

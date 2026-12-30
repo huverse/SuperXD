@@ -156,12 +156,15 @@ enum _Open { details, add }
 abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
   (MangaRemoteMangaItem, _Open)? _syncing;
   Completer<void>? _filterRequest;
+  Completer<void>? _resumeDirectory;
   bool get loadingFilters => _filterRequest != null;
   bool get syncing => _syncing != null || loadingFilters;
 
   @override
   void dispose() {
     _filterRequest?.complete();
+    final resume = _resumeDirectory;
+    if (resume != null && !resume.isCompleted) resume.complete();
     super.dispose();
   }
 
@@ -236,14 +239,37 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
     }
   }
 
+  void resetDirectory(MangaRemoteServerSummary server);
+
+  // 编辑成功回执可能晚于锁屏。先撤掉旧目录，再等前台解锁，期间不发新请求。
+  Future<bool> directoryAccess() async {
+    final service = widget.service;
+    final restore = service.restoreRevision;
+    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      final resume = _resumeDirectory = Completer<void>();
+      final listener = AppLifecycleListener(onResume: () {
+        if (!resume.isCompleted) resume.complete();
+      });
+      try {
+        await resume.future;
+      } finally {
+        listener.dispose();
+        _resumeDirectory = null;
+      }
+    }
+    if (mounted && service.mangaPinEnabled && !service.mangaUnlocked) await service.waitForChallengeUnlock();
+    return mounted && identical(widget.service, service) && restore == service.restoreRevision &&
+        mangaRouteForeground(service) && !service.applyingPrivacy && ModalRoute.isCurrentOf(context) == true;
+  }
+
   Future<void> _openDirectory(String instanceId, MangaRemoteMangaItem item) async {
     if (widget.depth >= 16) {
       showCampusToast(context, '目录层级过深');
       return;
     }
-    await Navigator.push(
+    final reset = await Navigator.push(
       context,
-      CampusPageRoute<void>(
+      CampusPageRoute<MangaRemoteServerSummary>(
         builder: (_) => _Catalog(
           service: widget.service,
           runtime: widget.runtime,
@@ -255,6 +281,9 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
         ),
       ),
     );
+    if (reset != null && reset.instanceId == instanceId && mounted && ModalRoute.isCurrentOf(context) == true) {
+      resetDirectory(reset);
+    }
   }
 
   Widget catalogSearch(TextEditingController controller, VoidCallback? search, {VoidCallback? cancel, bool enabled = true}) {
@@ -305,7 +334,7 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
     bool grid = false,
     bool pauseCovers = false,
     bool Function()? isCurrent,
-    VoidCallback? onNativeFailure,
+    ValueChanged<bool>? onRelayCandidateChanged,
     int coverRevision = 0,
   }) {
     final directory = item.navigationCursor != null;
@@ -330,7 +359,7 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
       remote: item.cover,
       cacheScope: this,
       paused: pauseCovers,
-      onNativeFailure: onNativeFailure,
+      onRelayCandidateChanged: onRelayCandidateChanged,
       revision: coverRevision,
       builder: (path, preview) {
         final tile = grid
@@ -536,6 +565,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
   int _siteRevision = -1, _coverRevision = 0, _coverSelection = -1;
   late int _relayRevision;
   bool _pendingReload = false, _pendingCovers = false;
+  int _requestSiteRevision = -1;
   bool _inRoutes = false;
   Object? _failure;
   ({bool post, bool safe, String? group})? _proof;
@@ -631,12 +661,36 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
     try {
       final config = await access.service.workspace.editRemoteServer(access.instanceId);
       if (config == null || !mounted || !access.current(context)) return;
-      final changed = await pushMangaPrivate<bool>(context, widget.runtime.displayOrientation,
-          MangaServerEditor(service: access.service, runtime: widget.runtime, existing: config));
-      if (changed == true && mounted && access.current(context)) _browse();
+      MangaRemoteServerSummary? reset;
+      final restore = access.service.restoreRevision;
+      try {
+        final changed = await pushMangaPrivate<bool>(context, widget.runtime.displayOrientation,
+            MangaServerEditor(service: access.service, runtime: widget.runtime, existing: config,
+                onAuthorizationChanged: config.kind == MangaRemoteKind.opds ? (server) => reset = server : null));
+        if (reset == null && changed == true && mounted && access.current(context)) _browse();
+      } finally {
+        final server = reset;
+        if (server != null && mounted && identical(widget.service, access.service) && restore == access.service.restoreRevision &&
+            server.instanceId == widget.instanceId && ModalRoute.isCurrentOf(context) == true) {
+          resetDirectory(server);
+        }
+      }
     } catch (error, stack) {
       if (mounted && access.current(context)) showMangaError(context, error, stack, message: '无法编辑图源');
     }
+  }
+
+  @override
+  void resetDirectory(MangaRemoteServerSummary server) {
+    // OPDS 游标只属于原连接器。逐层退到本实例根页，不能把旧查询转给新账号。
+    if (widget.directory != null) {
+      Navigator.pop(context, server);
+      return;
+    }
+    _search.clear();
+    _query = '';
+    _filter = const MangaCatalogFilter();
+    _browse();
   }
 
   void _relayChanged() {
@@ -657,6 +711,8 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
     final revision = event.selectionRevision;
     if (group == null) return;
     if (event.origin != EndpointSelectionOrigin.autoSwitched) _switched = null;
+    // 恢复自动仍会通知选择模式的变化，实际候选没变时不重读。
+    if (event.previousCandidateId == event.candidateId) return;
     if (group.isCover) {
       if (revision <= _coverSelection) return;
       _coverSelection = revision;
@@ -713,7 +769,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
     }
     _pendingReload = false;
     setState(() {
-      _page = _load(allowFailover: false)..ignore();
+      _page = _load(allowFailover: false, readOnlyReplay: true)..ignore();
     });
   }
 
@@ -808,7 +864,8 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
                     Text('图源筛选', style: Theme.of(sheet).textTheme.titleMedium),
                     const Text('重新向图源查询'),
                     for (final field in fields)
-                      mangaSourceInput(sheet, field, selected, update, filters: true),
+                      mangaSourceInput(sheet, field, selected, update,
+                          filters: true, incognito: widget.service.confirmedIncognito),
                     const SizedBox(height: CampusGap.large),
                   ],
                   if (!_local) ...[
@@ -966,8 +1023,11 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
     }
   }
 
-  Future<MangaRemoteCatalogPage> _load({bool verify = false, bool allowFailover = true}) async {
+  Future<MangaRemoteCatalogPage> _load({
+    bool verify = false, bool allowFailover = true, bool readOnlyReplay = false,
+  }) async {
     _pendingReload = false;
+    _requestSiteRevision = _siteRevision;
     _proof = null;
     _cancelFailover();
     _reading?.complete();
@@ -987,10 +1047,15 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
       },
       cursor: _cursor,
       latest: _local ? _filter.sort == 'latest' : _latest && _query.isEmpty,
+      readOnlyReplay: readOnlyReplay,
       cancel: reading.future,
     );
     try {
       MangaRemoteCatalogPage page;
+      if (widget.server?.kind == MangaRemoteKind.opds && !mangaRouteForeground(service) &&
+          (!await directoryAccess() || !mounted || reading.isCompleted)) {
+        throw const MangaRemoteException('操作已取消', code: MangaErrorCode.cancelled);
+      }
       try {
         page = verify
             ? await mangaManualRead(
@@ -1002,18 +1067,21 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
       } on MangaRemoteException catch (error) {
         if (stop == null || !error.canFailoverRoute || !await _tryFailover(stop, error) || stop.isCompleted) rethrow;
         // 只重放这次浏览。切回或手动换线的回调也禁止再次故障转移。
+        readOnlyReplay = true;
+        _requestSiteRevision = _siteRevision;
         page = await read();
       }
       if (!reading.isCompleted) {
         _proof = (post: page.hasPost, safe: page.replayEligible, group: page.provenance?.uniqueRouteGroup);
         _staleRoute = _pendingReload && !page.replayEligible;
-        service.setNeedsVerification(id, false);
+        if (!_pendingReload) service.setNeedsVerification(id, false);
       }
       return page;
     } catch (error, stack) {
       if (!reading.isCompleted && error is MangaRemoteException) {
         _proof = (post: error.hasPost, safe: error.replayEligible, group: error.provenance?.uniqueRouteGroup);
-        if (error.code == MangaErrorCode.challengeRequired) service.setNeedsVerification(id, true);
+        _staleRoute = readOnlyReplay && error.hasPost;
+        if (!_pendingReload && error.code == MangaErrorCode.challengeRequired) service.setNeedsVerification(id, true);
       }
       campusLog('[Manga] action=browse errorType=${error.runtimeType}\n$stack');
       rethrow;
@@ -1022,7 +1090,9 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
         _reading = null;
         _failover = null;
         if (_pendingReload && mounted && !reading.isCompleted) {
+          // 只重读最新一次选择。待确认的旧请求即使成功，也不能替换已显示的目录。
           _pendingReload = _proof?.safe == true;
+          _staleRoute = !_pendingReload;
           _resumeRoutes();
         }
       }
@@ -1086,9 +1156,13 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
     final expected = _displayed!.page.items.where((item) => item.cover != null && item.coverPath == null).length;
     Widget tile(BuildContext context, int index) => catalogTile(
       widget.instanceId, items[index], grid: _grid, isCurrent: isCurrent, coverRevision: _coverRevision,
-      onNativeFailure: () {
-        if (_local || _prompted || !isCurrent() || !_failedCovers.add(items[index])) return;
-        if (_failedCovers.length == expected) unawaited(_offerRelay());
+      onRelayCandidateChanged: (failed) {
+        if (_local || !isCurrent()) return;
+        if (!failed) {
+          _failedCovers.remove(items[index]);
+        } else if (_failedCovers.add(items[index]) && _failedCovers.length == expected && !_prompted) {
+          unawaited(_offerRelay(expected));
+        }
       },
     );
     if (!_grid) return SliverList.builder(itemCount: items.length, itemBuilder: tile);
@@ -1112,11 +1186,13 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
   }
 
   // [人工决策-2026-12-30 16:10:46] 同页原生封面全失败才提示一次，未开启时不向中继发请求。
-  Future<void> _offerRelay() async {
+  Future<void> _offerRelay(int expected) async {
     final page = _page;
     final service = widget.service;
     final lock = service.lockRevision, revision = _coverRevision, relay = _relayRevision;
-    bool current() => mounted && page == _page && revision == _coverRevision && relay == _relayRevision &&
+    final extension = service.extensionRevision;
+    bool current() => mounted && page == _page && _failedCovers.length == expected &&
+        revision == _coverRevision && relay == _relayRevision && extension == service.extensionRevision &&
         lock == service.lockRevision && mangaRouteForeground(service) && ModalRoute.isCurrentOf(context) == true &&
         !service.confirmedIncognito && !service.applyingPrivacy &&
         widget.runtime.network?.allows(NetworkService.mangaBrowse) != false &&
@@ -1164,16 +1240,19 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
   }
 
   VoidCallback? _verify(Object? error) {
-    if (error is! MangaRemoteException || widget.service.challengeBridge == null) return null;
+    bool sameRoute() => !_staleRoute && !_pendingReload && _requestSiteRevision == _siteRevision;
+    if (!sameRoute() || error is! MangaRemoteException || widget.service.challengeBridge == null) return null;
     final request = error.challenge;
     if (request == null) return null;
     final current = _page;
-    final access = MangaInteraction(() => widget.service, widget.instanceId, matches: () => current == _page);
+    final access = MangaInteraction(() => widget.service, widget.instanceId, matches: () => current == _page && sameRoute());
     return () async {
       final done = await confirmMangaInteraction(context, access, widget.runtime.displayOrientation, request);
       if (done && mounted && access.current(context)) request.retry(() => _retry(allowFailover: false));
     };
   }
+
+  String _errorText(Object? error) => _staleRoute ? '线路已更改，请手动刷新' : mangaRemoteError(error, '无法读取目录');
 
   Widget _footer(AsyncSnapshot<MangaRemoteCatalogPage> snapshot, bool enabled, bool empty) {
     return Column(
@@ -1181,11 +1260,11 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
         if (_verify(snapshot.error) case final verify?) mangaAction('进行验证', CampusIcons.web, enabled ? verify : null),
         if (snapshot.hasError && _local)
           CampusLoadError(message: mangaRemoteError(snapshot.error, '无法读取目录'), onRetry: _retry)
-        else if (snapshot.hasError)
+        else if (snapshot.hasError || _staleRoute && _displayed == null)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: CampusGap.medium),
             child: Text(
-              mangaRemoteError(snapshot.error, '无法读取目录'),
+              _errorText(snapshot.error),
               textAlign: TextAlign.center,
               style: TextStyle(color: CampusPalette.of(context).danger),
             ),
@@ -1198,7 +1277,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
           spacing: CampusGap.small,
           runSpacing: CampusGap.small,
           children: [
-            if (snapshot.hasError && !_local) ...[
+            if (!_local && (snapshot.hasError || _staleRoute && _displayed == null)) ...[
               mangaAction('重试', CampusIcons.sync, enabled ? _retry : null),
               mangaAction('线路与测速', CampusIcons.speed, enabled ? _openRoutes : null),
             ],
@@ -1233,10 +1312,11 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
     key: ValueKey(_browseRevision),
     future: _page,
     builder: (context, snapshot) {
-      final busy = snapshot.connectionState != ConnectionState.done;
+      final busy = snapshot.connectionState != ConnectionState.done || _pendingReload;
       final enabled = !busy && !syncing;
       // 同页只保留最后一次成功上屏的目录。失败时旧行只读，重试仍能看到原来的入架和封面。
-      if (!busy && snapshot.hasData && !identical(_displayed?.request, _page)) {
+      if (!busy && !_staleRoute && _requestSiteRevision == _siteRevision &&
+          snapshot.hasData && !identical(_displayed?.request, _page)) {
         clearCatalogChanges();
         _displayed = (request: _page, page: snapshot.requireData);
         _failedCovers.clear();
@@ -1335,7 +1415,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
                     child: AnimatedSwitcher(
                       duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 200),
                       child: !failed || page == null ? null : MangaRefreshBanner(
-                        reason: _staleRoute && _failure == null ? '线路已更改，请手动刷新' : mangaRemoteError(_failure, '无法读取目录'),
+                        reason: _errorText(_failure),
                         busy: busy,
                         onRetry: busy ? _stopRetry : _retry,
                         onRoutes: _hasRoutes ? _openRoutes : null,

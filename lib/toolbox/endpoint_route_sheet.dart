@@ -63,11 +63,27 @@ class EndpointHealthPill extends StatefulWidget {
     EndpointHealthStatus.rollbackRejected => '目录较旧',
   };
 
+  // 可点读数在列表里用短标签，读屏和面板保留完整原因。
+  static String _inlineLabel(EndpointCandidateSnapshot s) =>
+      s.status == EndpointHealthStatus.verificationFailed ? '校验失败' : label(s);
+
   // 图源行按与实际胶囊相同的字形、间距和前导量宽。
   static double width(BuildContext context, EndpointCandidateSnapshot s) {
-    final text = campusTextWidth(context, label(s), style: _style(context, CampusPalette.of(context).onSurfaceVariant));
+    final text = campusTextWidth(context, _inlineLabel(s), style: _style(context, CampusPalette.of(context).onSurfaceVariant));
     if (s.status == EndpointHealthStatus.unknown && !s.isProbing) return text + 18;
     return text + 12 + 8 + 14 + (_dot(s) ? 8 : 14);
+  }
+
+  // 重测保留旧读数，前导从 8dp 圆点改为 14dp 进度环。按四位毫秒和所有状态中最宽的组合预留。
+  static double maxInlineWidth(BuildContext context) {
+    var widest = kMinInteractiveDimension;
+    for (final status in EndpointHealthStatus.values) {
+      final measured = width(context, EndpointCandidateSnapshot(
+        candidateId: '', label: '', host: '', status: status, isProbing: true, rttMs: 9999,
+      ));
+      if (measured > widest) widest = measured;
+    }
+    return widest;
   }
 
   static bool _dot(EndpointCandidateSnapshot s) =>
@@ -140,7 +156,8 @@ class _EndpointHealthPillState extends State<EndpointHealthPill> {
             border: s.isStale() ? Border.all(color: tone, width: 1.5) : null,
           ))
         else if (!plain) CampusIcon(icon, size: 14, color: tone),
-        Flexible(child: BalancedText(EndpointHealthPill.label(s), style: _style(context, tone))),
+        Flexible(child: BalancedText(widget.onTap == null ? EndpointHealthPill.label(s) : EndpointHealthPill._inlineLabel(s),
+            style: _style(context, tone))),
         if (widget.onTap != null) CampusIcon(CampusIcons.next, size: 14, color: tone),
       ]),
     );
@@ -193,6 +210,26 @@ Widget _actions(List<_Action> actions, {bool prominent = false}) => LayoutBuilde
           : TextButton.icon(style: button, onPressed: tap, icon: CampusIcon(icon, size: 20), label: BalancedText(name))),
   ]);
 });
+
+/// 系统返回和遮罩点击经 PopScope，向下拖动还要先于系统 BottomSheet 接管手势。
+class EndpointSheetLock extends StatelessWidget {
+  const EndpointSheetLock({super.key, required this.saving, required this.child, this.locked = false, this.onClosed});
+
+  final bool saving, locked;
+  final VoidCallback? onClosed;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => PopScope<Object?>(
+    canPop: !saving,
+    onPopInvokedWithResult: (popped, _) { if (popped) onClosed?.call(); },
+    child: GestureDetector(
+      behavior: HitTestBehavior.opaque, excludeFromSemantics: true,
+      onVerticalDragStart: saving ? (_) {} : null,
+      child: AbsorbPointer(absorbing: saving || locked, child: child),
+    ),
+  );
+}
 
 /// 只消费当前快照。授权、探测任务及提交由调用方持有，显示面板不会触发联网。
 class EndpointRouteSheet extends StatefulWidget {
@@ -399,31 +436,26 @@ class _EndpointRouteSheetState extends State<EndpointRouteSheet> with WidgetsBin
     ]..sort();
     if (times.isNotEmpty) _wakeup = Timer(times.first.difference(now), () => setState(() {}));
     final primary = widget.groups.where((g) => g.candidates.isNotEmpty).firstOrNull;
-    return PopScope(
-      canPop: !_saving,
-      onPopInvokedWithResult: (popped, _) { if (popped) widget.onCancel?.call(); },
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque, excludeFromSemantics: true,
-        onVerticalDragStart: _saving ? (_) {} : null,
-        child: AbsorbPointer(absorbing: _saving || widget.locked, child: CampusSheetPanel(
-          initialMaxFraction: .78,
-          child: CampusGlassScope(mode: CampusGlassMode.off, capped: false,
-              child: GlassPanelScope(opaque: true, child: Column(mainAxisSize: MainAxisSize.min, children: [
-            _heading(context, '线路与测速', widget.subtitle),
-            if (primary != null) Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: _summary(primary)),
-            Flexible(child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                if (widget.header != null) Padding(padding: const EdgeInsets.only(bottom: 8), child: widget.header),
-                for (final group in widget.groups) _group(group),
-                if (widget.footer != null) Material(type: MaterialType.transparency, child: widget.footer),
-              ]),
-            )),
-            if (widget.fixedFooter != null) Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8), child: widget.fixedFooter,
-            ),
-          ]))),
-        )),
+    return EndpointSheetLock(
+      saving: _saving, locked: widget.locked, onClosed: widget.onCancel,
+      child: CampusSheetPanel(
+        initialMaxFraction: .78,
+        child: CampusGlassScope(mode: CampusGlassMode.off, capped: false,
+            child: GlassPanelScope(opaque: true, child: Column(mainAxisSize: MainAxisSize.min, children: [
+          _heading(context, '线路与测速', widget.subtitle),
+          if (primary != null) Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: _summary(primary)),
+          Flexible(child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              if (widget.header != null) Padding(padding: const EdgeInsets.only(bottom: 8), child: widget.header),
+              for (final group in widget.groups) _group(group),
+              if (widget.footer != null) Material(type: MaterialType.transparency, child: widget.footer),
+            ]),
+          )),
+          if (widget.fixedFooter != null) Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8), child: widget.fixedFooter,
+          ),
+        ]))),
       ),
     );
   }

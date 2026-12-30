@@ -1010,6 +1010,43 @@ void main() {
       expect((await state()).revoked, isTrue);
     });
 
+    test('分级已收紧时先摘除全部绑定，首个图源取消失败仍清理其他图源', () async {
+      final source = (_manifest('1.0.0')['sources']! as List).single as Map<String, Object?>;
+      await publish(1, '1.0.0', overrides: {
+        'sources': [source, {...source, 'stableId': 'second', 'name': '合成图源乙'}],
+      });
+      await workspace.installPlugin(await add(), _id);
+      final ids = (await state()).manifest.sources.map((s) => s.instanceId).toList();
+      await workspace.close();
+      final db = database();
+      await db.open();
+      final tasks = <MangaDownloadTask>[];
+      for (final id in ids) {
+        final book = await db.syncPluginManga(id, const MangaRemoteMangaItem(id: 'b', title: '合成书'),
+            [const MangaRemoteChapterItem(id: 'c', name: '合成章')]);
+        tasks.add(MangaDownloadTask(chapterId: (await db.chapters(book)).single.id, mangaId: book, instanceId: id,
+            title: '合成书', chapterName: '合成章', updatedAt: DateTime.utc(2026), status: MangaDownloadStatus.paused));
+      }
+      await db.saveDownloadTasks(tasks);
+      await db.raw.execute('''CREATE TRIGGER reject_first_cancel BEFORE INSERT ON download_task
+        WHEN NEW.chapter_id=${tasks.first.chapterId} AND NEW.status='cancelled'
+        BEGIN SELECT RAISE(ABORT, 'synthetic error'); END''');
+      await db.close();
+      await open();
+      for (final id in ids) {
+        await workspace.browseSource(id);
+      }
+      await expectLater(workspace.saveUpdatePreferences(
+        const MangaUpdatePreferences(maxContentRating: ContentRating.everyone),
+      ), throwsA(isA<DatabaseException>()));
+      expect((await workspace.updatePreferences()).maxContentRating, ContentRating.everyone);
+      final statuses = {for (final t in await workspace.downloads()) t.instanceId: t.status};
+      expect(statuses, {ids.first: MangaDownloadStatus.paused, ids.last: MangaDownloadStatus.cancelled});
+      for (final id in ids) {
+        await expectLater(workspace.browseSource(id), restricted);
+      }
+    });
+
     test('收紧分级写入失败保留下载任务，写入成功才取消', () async {
       await workspace.installPlugin(await add(), _id);
       final instance = (await state()).manifest.sources.single.instanceId;
@@ -1330,6 +1367,28 @@ defineMangaSource({
       await Future.wait([installing, removing]);
       expect(await workspace.installedPlugins(), isEmpty);
       expect(await workspace.extensionRepos(), isEmpty);
+    });
+
+    test('第三方漫画仓库同版本有效签名换摘要，保留冲突码、旧目录和固定公钥', () async {
+      final signer = keys.stranger.trusted;
+      final pin = MangaRepoSigningKey(keyId: signer.keyId, publicKey: signer.publicKey);
+      Future<Uint8List> signed(String name, int serial) async => utf8.encode(jsonEncode(await keys.seal({
+        'format': 1, 'version': serial, 'name': name, 'publishedAt': '2026-01-01T00:00:00Z', 'plugins': <Object>[],
+      }, SignedContent.mangaPlugin, [keys.stranger])));
+      envelope = await signed('合成甲', 2);
+      await workspace.addExtensionRepo(_repo, consent: true, pinnedKey: pin);
+      final repo = (await workspace.extensionRepos()).single;
+      calls.clear();
+      envelope = await signed('合成乙', 2);
+      await expectLater(workspace.refreshExtensionRepo(repo.id), throwsA(
+          isA<MangaPluginDigestMismatch>().having((e) => e.code, 'code', MangaErrorCode.conflict)));
+      expect(calls, [_repo]);
+      final saved = (await workspace.extensionRepos()).single;
+      expect((saved.name, saved.verifiedSigner), ('合成甲', pin));
+      envelope = await signed('合成乙', 1);
+      await expectLater(workspace.refreshExtensionRepo(repo.id), throwsA(allOf(
+          isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.conflict),
+          isNot(isA<MangaPluginDigestMismatch>()))));
     });
 
     test('第三方预览只复用同一地址和公钥的既有信任', () async {

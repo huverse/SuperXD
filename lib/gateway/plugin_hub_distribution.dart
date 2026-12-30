@@ -79,16 +79,19 @@ final class PluginHubDistribution {
   /// 复测只取指定镜像的签名目录。与正式分发共用冷却和验签记录，不提交也不回退。
   Future<void> probeCatalog(EndpointHubMirrorId mirror, Future<void> cancel, {
     required int authGeneration, required EndpointFailureClass Function(Object) classify,
-    required Future<void> Function(Uri, Duration, Future<void>) request,
+    required Future<void> Function(Uri, Duration, Future<void>, EndpointProbeProgress) request,
+    Duration budget = const Duration(seconds: 15),
   }) async {
     final hub = _hub;
     if (hub == null || !isOfficial) throw StateError('没有可测速的插件中心');
     final key = hub.mirrorKey(mirror, '${_type.name}/catalog', authGeneration: authGeneration,
         workspaceId: _workspaceId, workspaceGeneration: _workspaceGeneration);
     final uri = Uri.parse(mirror.baseUrl + _type.catalog.substring(kOfficialPluginHubCanonicalBase.length));
-    await hub.probe(key, host: uri.host, budget: const Duration(seconds: 15), cancel: cancel, run: (remaining, stop) async {
+    final progress = EndpointProbeProgress();
+    await hub.probe(key, host: uri.host, budget: budget, cancel: cancel, progress: progress,
+        run: (remaining, stop) async {
       try {
-        await request(uri, remaining, stop);
+        await request(uri, remaining, stop, progress);
         return const EndpointObservation(statusCode: 200, evidence: EndpointEvidenceLevel.contentVerified);
       } catch (error, stack) {
         if (error is _LocalFailure) {
@@ -211,16 +214,19 @@ final class PluginHubDistribution {
     required Future<void> cancel,
     required bool Function(CampusHttpStreamHead head) isChallenge,
     Map<String, String> headers = const {},
+    EndpointProbeProgress? progress,
   }) async {
     final bytes = BytesBuilder(copy: false);
     CampusHttpStreamHead? rejected;
     try {
+      progress?.sending();
       final response = await transport.sendStream(
         'GET', uri, timeout: timeout, cancel: cancel, logUri: logUri,
         headers: headers, limit: limit, prefixLimit: 16 << 10,
         onHeaders: (head) {
           final status = head.statusCode;
           final challenge = isChallenge(head);
+          progress?.received(status, challenge: challenge);
           if (status == 200 && !challenge) return CampusHttpStreamDecision.accept;
           rejected = head;
           return !challenge && (status == 403 || status == 503)

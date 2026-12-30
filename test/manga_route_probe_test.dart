@@ -220,6 +220,29 @@ void main() {
   });
 
   group('前台测速', () {
+    test('仅 POST 授权或选中无目标候选，体检不发请求且显示未测速', () async {
+      final service = _service(MockClient((_) async => fail('没有合法测速目标')));
+      final post = _manifest(
+        network: [{..._rule('api.example.org', '/search'), 'methods': ['POST']}],
+        preferences: [],
+      );
+      final manual = _api(group: {'options': [_first]});
+      for (final manifest in [post, manual]) {
+        final source = manifest.sources.single;
+        final summary = await service.inspect(
+          MangaSourceDescriptor(instanceId: source.instanceId, sourceId: source.sourceId,
+              name: source.name, kind: MangaRuntimeKind.javascript),
+          manifest: manifest, source: source, values: const {'apiHost': 'b'},
+        );
+        expect(summary.health, MangaRouteHealth.unprobed);
+        expect(summary.summary, '未测速');
+        expect(summary.totalRoutes, 0);
+        expect(summary.bestRttMs, isNull);
+        expect(summary.routeKey?.groupId, manifest == post ? 'entry' : 'apiHost');
+        expect(summary.routeKey?.candidateId, manifest == post ? 'entry' : 'b');
+      }
+    });
+
     test('不同主机最多四路，HEAD 和重定向仅证明连通，默认不写偏好', () async {
       final manifest = _api(
         options: List.generate(18, (i) => String.fromCharCode(97 + i)),
@@ -312,6 +335,31 @@ void main() {
       expect(limited, 1);
       expect(logs, isNotEmpty);
       expect(logs.join(), isNot(contains(RegExp(r'example\.org|/v1/catalog|limit=2|synthetic-'))));
+    });
+
+    test('主站 403 正文挂起至整轮截止，合法备站也不得自动替换', () async {
+      final manifest = _api();
+      final paths = <String>[];
+      final cancelled = Completer<void>();
+      final service = _service(MockClient.streaming((request, _) async {
+        paths.add(request.url.host);
+        if (request.url.host == 'a.example.org') {
+          final body = StreamController<List<int>>(onCancel: cancelled.complete);
+          return http.StreamedResponse(body.stream, 403);
+        }
+        return http.StreamedResponse(Stream.value('{"items":[]}'.codeUnits), 200);
+      }));
+      final report = await service.probe(manifest, manifest.sources.single, const {},
+          budget: const Duration(milliseconds: 200),
+          autoSwitch: true, failedGroup: 'apiHost', save: (_) async => fail('已收到拒绝响应，禁止切线'));
+      expect(paths, unorderedEquals(['a.example.org', 'b.example.org']));
+      final group = report.groups.single;
+      expect(group.results.first.statusCode, 403);
+      expect(group.results.first.failureClass, EndpointFailureClass.authRejected);
+      expect(group.results.last.evidence, EndpointEvidenceLevel.protocolValid);
+      expect(group.recommendedValue, 'b');
+      expect(report.autoSwitched, isFalse);
+      await cancelled.future.timeout(const Duration(seconds: 2));
     });
 
     test('带验证标记的 200 和返回通用 HTML 的 403 不能判为可用线路', () async {

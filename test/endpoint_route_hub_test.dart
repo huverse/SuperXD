@@ -166,6 +166,39 @@ void main() {
     expect(hub.snapshot(key).candidates.single.isProbing, isFalse);
   });
 
+  testWidgets('短订阅和最后一位订阅到期都保留已收拒绝证据，最后才中断传输', (tester) async {
+    for (final (status, challenge, failure) in [
+      (401, false, EndpointFailureClass.authRejected),
+      (403, false, EndpointFailureClass.authRejected),
+      (429, false, EndpointFailureClass.rateLimited),
+      (200, true, EndpointFailureClass.challengeRequired),
+    ]) {
+      final key = _key('site$status');
+      final progress = EndpointProbeProgress();
+      var cancelled = false;
+      final retry = status == 429 ? now.add(const Duration(seconds: 30)) : null;
+      final short = hub.probe(key, host: 'host', budget: const Duration(seconds: 1), progress: progress,
+          run: (_, stop) async {
+        progress.sending();
+        progress.received(status, challenge: challenge, rttMs: 30, retryAfter: retry);
+        await stop;
+        cancelled = true;
+        return _ok;
+      });
+      final long = hub.probe(key, host: 'host', budget: const Duration(seconds: 2),
+          run: (_, _) async => fail('同键探测应合并'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect((await short).failureClass, failure);
+      expect(cancelled, isFalse);
+      await tester.pump(const Duration(seconds: 1));
+      expect((await long).failureClass, failure);
+      expect(cancelled, isTrue);
+      final row = hub.snapshot(key).candidates.singleWhere((item) => item.candidateId == key.candidateId);
+      expect((row.failureClass, row.statusCode, row.rttMs, row.retryAfter), (failure, status, 30, retry));
+    }
+  });
+
   test('两次临时故障熔断，半开只放一条，失败延长冷却，取消和本地限制不熔断', () {
     final key = _key('a');
     void fail(EndpointFailureClass failure) => hub.record(key, rttMs: 2, failureClass: failure);

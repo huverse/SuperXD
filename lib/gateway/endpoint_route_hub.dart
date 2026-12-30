@@ -33,6 +33,31 @@ final class EndpointObservation {
 const _cancelled = EndpointObservation(failureClass: EndpointFailureClass.cancelled);
 const _skipped = EndpointObservation(failureClass: EndpointFailureClass.localQueueExhausted);
 
+/// 每次合并探测只跟踪实际派发的那条传输。等待正文期间，订阅截止也不能覆盖已知拒绝。
+final class EndpointProbeProgress {
+  bool _sent = false;
+  bool get sent => _sent;
+  EndpointObservation? _refusal;
+
+  void queued() => _sent = false;
+  void sending() => _sent = true;
+
+  EndpointObservation _transportFailure(EndpointObservation failure) => _refusal ?? (sent ? failure : _skipped);
+
+  void received(int status, {required bool challenge, int? rttMs, DateTime? retryAfter}) {
+    final failure = switch (status) {
+      429 => EndpointFailureClass.rateLimited,
+      _ when challenge => EndpointFailureClass.challengeRequired,
+      401 || 403 => EndpointFailureClass.authRejected,
+      _ => null,
+    };
+    if (failure != null) {
+      _refusal = EndpointObservation(statusCode: status, evidence: EndpointEvidenceLevel.connectivity,
+          failureClass: failure, rttMs: rttMs, retryAfter: retryAfter);
+    }
+  }
+}
+
 final class _Reading {
   _Reading(this.key, this.label, this.host, this.order);
   final EndpointRouteKey key;
@@ -57,9 +82,11 @@ final class _Subscriber {
 }
 
 final class _Probe {
-  _Probe(this.key, this.host, this.run, this.sent);
-  final bool Function()? sent;
-  EndpointObservation get expired => running && (sent?.call() ?? true) ? EndpointRouteHub._timedOut : _skipped;
+  _Probe(this.key, this.host, this.run, this.progress);
+  final EndpointProbeProgress? progress;
+  EndpointObservation get expired => running
+      ? progress?._transportFailure(EndpointRouteHub._timedOut) ?? EndpointRouteHub._timedOut
+      : _skipped;
   final EndpointRouteKey key;
   final String host;
   final Future<EndpointObservation> Function(Duration, Future<void>) run;
@@ -110,6 +137,18 @@ final class EndpointRouteHub implements EndpointRoutePort, PluginHubCatalogHisto
       key.workspaceGeneration == workspaceGeneration(_owner(key), key.workspaceId);
 
   void onForegroundResumed() => onNetworkChanged();
+
+  // 会话或授权整批换代时合并重绘，不发布选线事件。
+  bool _pendingRefresh = false;
+  void onBindingsChanged() {
+    if (_disposed || _pendingRefresh) return;
+    _pendingRefresh = true;
+    scheduleMicrotask(() {
+      _pendingRefresh = false;
+      if (!_disposed) _changes.add(null);
+    });
+  }
+
   void onNetworkChanged() {
     if (_disposed) return;
     _network++;
@@ -397,6 +436,7 @@ final class EndpointRouteHub implements EndpointRoutePort, PluginHubCatalogHisto
           invalidated: item != null && !_current(item.key));
     }
     return EndpointGroupSnapshot(scope: key.scope, serviceId: key.serviceId, groupId: key.groupId,
+        currentKey: !mirrors && key.candidateId == current && _current(key) ? key : null,
         label: mirrors ? 'SuperXD 插件中心' : label ?? key.groupId, currentCandidateId: current,
         selectionOrigin: pluginHub && _preferred != null ? EndpointSelectionOrigin.manual : selected?.origin ?? EndpointSelectionOrigin.auto,
         selectionRevision: selected?.selectionRevision ?? 0,
@@ -418,7 +458,7 @@ final class EndpointRouteHub implements EndpointRoutePort, PluginHubCatalogHisto
     required Future<EndpointObservation> Function(Duration remaining, Future<void> cancel) run,
     Future<void>? cancel,
     bool autoSwitch = false,
-    bool Function()? sent,
+    EndpointProbeProgress? progress,
   }) async {
     if (!_current(key)) return _cancelled;
     if (budget <= Duration.zero) return _skipped;
@@ -428,7 +468,7 @@ final class EndpointRouteHub implements EndpointRoutePort, PluginHubCatalogHisto
       if (_probes.length >= capacity) return _skipped;
       if (!tryBegin(key)) return _cache[key]?.sample ?? _skipped;
       _touch(key, null, host);
-      job = _Probe(key, host.toLowerCase(), run, sent)..revision = _selected[key.group]?.selectionRevision;
+      job = _Probe(key, host.toLowerCase(), run, progress)..revision = _selected[key.group]?.selectionRevision;
       _probes[key] = job;
       _changes.add(null);
     }
@@ -521,7 +561,9 @@ final class EndpointRouteHub implements EndpointRoutePort, PluginHubCatalogHisto
   void _finish(_Probe job, EndpointObservation result, [int elapsed = 0]) {
     if (!identical(_probes[job.key], job)) return;
     _probes.remove(job.key);
-    if (result == _cancelled || result == _timedOut || result == _skipped) job.stop.complete();
+    if (job.subscribers.isEmpty || result == _cancelled || result == _timedOut || result == _skipped) job.stop.complete();
+    // 传输自己的截止也可能先于订阅计时器触发，沿用同一份派发与响应证据。
+    if (result.failureClass.transient) result = job.progress?._transportFailure(result) ?? result;
     for (final ticket in job.subscribers) {
       ticket.complete(result);
     }

@@ -29,7 +29,7 @@ Future<void> showMangaRouteSheet(
   MangaPluginSourceDef? source,
   MangaRemoteServerSummary? server,
   EndpointCandidateSnapshot? initial,
-  String? initialGroupId,
+  EndpointRouteKey? initialKey,
   VoidCallback? onEdit,
   VoidCallback? onVerify,
   VoidCallback? onRouteChanged,
@@ -41,7 +41,7 @@ Future<void> showMangaRouteSheet(
   builder: (_) => MangaRouteSheet(
     service: service, instanceId: instanceId, sourceName: sourceName, server: server,
     source: source, onRouteChanged: onRouteChanged, display: display, initial: initial,
-    onEdit: onEdit, onVerify: onVerify, initialGroupId: initialGroupId,
+    onEdit: onEdit, onVerify: onVerify, initialKey: initialKey,
     onGroupChanged: onGroupChanged, onSwitchReport: onSwitchReport,
   ),
 );
@@ -136,7 +136,7 @@ EndpointCandidateSnapshot mangaHealthSnapshot(MangaRouteHealth health, {
     MangaRouteHealth.rateLimited => EndpointHealthStatus.rateLimited,
     MangaRouteHealth.timeout => EndpointHealthStatus.timeout,
     MangaRouteHealth.unavailable => EndpointHealthStatus.unreachable,
-    MangaRouteHealth.unfinished => EndpointHealthStatus.unknown,
+    MangaRouteHealth.unprobed || MangaRouteHealth.unfinished => EndpointHealthStatus.unknown,
     MangaRouteHealth.blocked => EndpointHealthStatus.blocked,
   },
   failureClass: health == MangaRouteHealth.unfinished ? EndpointFailureClass.localQueueExhausted :
@@ -148,7 +148,7 @@ EndpointCandidateSnapshot mangaHealthSnapshot(MangaRouteHealth health, {
 class MangaRouteSheet extends StatefulWidget {
   const MangaRouteSheet({
     super.key, required this.service, required this.instanceId, required this.sourceName,
-    this.source, this.server, this.initial, this.initialGroupId, this.onEdit, this.onVerify,
+    this.source, this.server, this.initial, this.initialKey, this.onEdit, this.onVerify,
     this.onRouteChanged, this.onGroupChanged, this.onSwitchReport, this.display,
   });
 
@@ -157,7 +157,7 @@ class MangaRouteSheet extends StatefulWidget {
   final MangaPluginSourceDef? source;
   final MangaRemoteServerSummary? server;
   final EndpointCandidateSnapshot? initial;
-  final String? initialGroupId;
+  final EndpointRouteKey? initialKey;
   final VoidCallback? onEdit, onVerify, onRouteChanged;
   final ValueChanged<MangaPluginRouteKind>? onGroupChanged;
   final ValueChanged<MangaSourceRouteProbeReport?>? onSwitchReport;
@@ -169,10 +169,13 @@ class MangaRouteSheet extends StatefulWidget {
 
 typedef _Candidate = (String, String);
 
-class _MangaRouteSheetState extends State<MangaRouteSheet> {
+class _MangaRouteSheetState extends State<MangaRouteSheet> with MangaCoverRelayObserver<MangaRouteSheet> {
+  @override
+  MangaService get relayService => _service;
+
   MangaSourceRoutes? _routes;
   String? _error;
-  bool _auto = false, _relay = false, _loaded = false;
+  bool _auto = false, _loaded = false;
   final _values = <String, String>{};
   final _results = <_Candidate, MangaRouteProbeResult>{};
   final _probes = <_Candidate?, Completer<void>>{};
@@ -220,17 +223,17 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> {
   Future<void> _load() async {
     if (_error != null) setState(() => _error = null);
     final workspace = _service.workspace;
+    beginRelayEligibilityRead();
     try {
       if (_port?.routeSnapshots(_id).isEmpty == true) await _port!.prepareRouteSnapshots(_id);
       final routes = widget.server == null && (widget.source != null || _id.startsWith('js_'))
           ? await workspace.sourceRoutes(_id) : null;
-      final settings = await workspace.moduleSettings();
+      final settings = await _service.readCoverSettings();
       if (!mounted) return;
       setState(() {
         _routes = routes;
         _values..clear()..addAll(routes?.values ?? const {});
         _auto = settings.autoSwitchFastestRoute;
-        _relay = settings.coverRelayEnabled;
         _loaded = true;
       });
     } catch (error, stack) {
@@ -251,8 +254,9 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> {
       _probes[key] = stop;
     });
     try {
-      if (key != null || _routes == null || _routes!.groups.isEmpty) {
-        await _port!.probeRouteCandidate(_id, key?.$1 ?? 'entry', key?.$2 ?? 'entry', cancel: stop.future);
+      final routes = _routes?.groups ?? const <MangaPluginRouteGroupDef>[];
+      if (key != null || !routes.any((g) => g.options.any((o) => o.probeUri != null))) {
+        await _port!.probeRouteCandidate(_id, key?.$1 ?? mangaEntryGroup(routes), key?.$2 ?? 'entry', cancel: stop.future);
         return;
       }
       final report = await _service.workspace.probeSourceRoutes(_id, cancel: stop.future);
@@ -350,7 +354,8 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> {
       }
       if (!mounted || !_foreground) return;
       final initial = values ?? current.values;
-      final result = await showMangaSourceForm(context, routes.source.name, fields, initial);
+      final result = await showMangaSourceForm(context, routes.source.name, fields, initial,
+          incognito: _service.confirmedIncognito);
       if (!mounted || !_foreground || result == null) return;
       final changes = {
         for (final field in fields)
@@ -375,23 +380,24 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> {
   List<EndpointGroupSnapshot> get _groups {
     final groups = _port?.routeSnapshots(_id) ?? const [];
     if (groups.isNotEmpty) {
-      final first = groups.indexWhere((g) => g.groupId == widget.initialGroupId);
+      final first = groups.indexWhere((g) => g.groupId == widget.initialKey?.groupId);
       final rows = first > 0 ? [groups[first], ...groups.take(first), ...groups.skip(first + 1)] : groups;
-      // 整轮未能发出请求时 Hub 仍保留上一次读数。此时先呈现用户点按的受限或未测完状态。
+      // Hub 保留上次读数时，仅在同一配置、会话、网络和候选下补充本轮未测完。
       final reading = _initial, g = rows.first;
       final row = g.candidates.where((c) => c.candidateId == g.currentCandidateId).firstOrNull;
-      if (row == null || row.isProbing || reading == null || widget.initialGroupId != null ||
+      if (row == null || row.isProbing || reading?.failureClass != EndpointFailureClass.localQueueExhausted ||
+          g.currentKey == null || g.currentKey != widget.initialKey || reading!.candidateId != row.candidateId ||
           row.probedAt != null && reading.probedAt?.isAfter(row.probedAt!) != true) {
         return rows;
       }
       return [EndpointGroupSnapshot(
         scope: g.scope, serviceId: g.serviceId, groupId: g.groupId, label: g.label,
-        currentCandidateId: g.currentCandidateId, selectionOrigin: g.selectionOrigin,
+        currentKey: g.currentKey, currentCandidateId: g.currentCandidateId, selectionOrigin: g.selectionOrigin,
         selectionRevision: g.selectionRevision, lastProbedAt: g.lastProbedAt,
         candidates: [for (final c in g.candidates) if (c != row) c else _at(c.candidateId, c.label, c.host, reading)],
       ), ...rows.skip(1)];
     }
-    if (!_loaded && _initial == null) return const [];
+    if (_port != null || !_loaded && _initial == null) return const [];
     final routes = _routes;
     if (routes == null || routes.groups.isEmpty) {
       final item = _at('entry', widget.sourceName, '', _initial);
@@ -432,10 +438,13 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> {
     final routes = _routes;
     final groups = _groups;
     final script = routes?.source ?? widget.source;
-    final diagnostic = groups.length == 1 && groups.first.groupId == 'entry' && routes?.groups.isNotEmpty != true;
+    final choices = routes?.groups ?? const <MangaPluginRouteGroupDef>[];
+    final entryGroup = mangaEntryGroup(choices);
+    final entry = groups.where((g) => g.groupId == entryGroup).firstOrNull;
+    final diagnostic = groups.length == 1 && entry != null && choices.isEmpty;
     final targets = <_Candidate>{
-      if (diagnostic && groups.first.candidates.first.host.isNotEmpty) ('entry', 'entry'),
-      for (final group in routes?.groups ?? const <MangaPluginRouteGroupDef>[])
+      if (entry != null && entry.candidates.first.host.isNotEmpty) (entryGroup, 'entry'),
+      for (final group in choices)
         for (final option in group.options)
           if (option.probeUri != null) (group.prefId, option.value),
     };
@@ -456,8 +465,8 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> {
       onProbe: ready && targets.isNotEmpty && (!diagnostic || _port != null) ? _probe : null,
       onCancel: _cancel, progress: progress,
       probingCandidate: _probes.keys.firstOrNull,
-      canProbe: (group, id) => !ready || diagnostic || targets.contains((group, id)),
-      onProbeOne: ready && _port != null && !diagnostic ? (group, id) => _probe((group, id)) : null,
+      canProbe: (group, id) => !ready || group == entryGroup || targets.contains((group, id)),
+      onProbeOne: ready && _port != null && !diagnostic && targets.isNotEmpty ? (group, id) => _probe((group, id)) : null,
       onSelect: ready && !diagnostic ? _select : null,
       onReset: ready && _port != null && !diagnostic ? _reset : null,
       saving: _saving != null, savingCandidate: _saving is _Candidate ? _saving as _Candidate : null,
@@ -467,17 +476,13 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> {
       footer: _error != null ? CampusLoadError(message: _error!, onRetry: _load)
           : !ready ? const Center(child: CampusLoader())
           : Column(children: [
-              if (!diagnostic && targets.isNotEmpty) CampusSwitchTile(
+              if (entry == null && targets.isNotEmpty) CampusSwitchTile(
                 title: Text('自动切至最快线路', style: text.bodyLarge),
                 subtitle: Text('作用于全部图源', style: text.bodyMedium),
                 contentPadding: EdgeInsets.zero, value: _auto, onChanged: _toggle,
               ),
-              if (mangaPublicCoverPlugins.contains(script?.pluginId)) CampusSwitchTile(
-                title: Text('封面大陆中继', style: text.bodyLarge),
-                contentPadding: EdgeInsets.zero, value: _relay,
-                onChanged: (value) => _save('relay', () async {
-                  if (await toggleMangaCoverRelay(context, _service, value) && _foreground) setState(() => _relay = value);
-                }),
+              if (relayEligibilityCurrent && routes?.source.allowsCoverRelay == true) relaySwitch(
+                (value) => _save('relay', () => toggleMangaCoverRelay(context, _service, value)),
               ),
               if (!diagnostic && other.isNotEmpty) ListTile(
                 contentPadding: EdgeInsets.zero, leading: const CampusIcon(CampusIcons.settings),

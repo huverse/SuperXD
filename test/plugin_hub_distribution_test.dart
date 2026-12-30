@@ -1,14 +1,19 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 import 'package:superxd/device/signed_content.dart';
 import 'package:superxd/domain/anime_catalog.dart';
 import 'package:superxd/domain/anime_plugin_models.dart';
 import 'package:superxd/domain/endpoint_route.dart';
+import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/endpoint_route_hub.dart';
+import 'package:superxd/gateway/manga/manga_remote_http.dart';
 import 'package:superxd/gateway/plugin_hub_distribution.dart';
 import 'package:superxd/local/plugin_hub_preference.dart';
 
@@ -184,6 +189,53 @@ void main() {
     expect(first.statusCode, 429);
     expect(first.retryAfter!.difference(first.probedAt!).inSeconds, inInclusiveRange(53, 54));
     expect(hub.tryBegin(hub.mirrorKey(EndpointHubMirrorId.testingCf, 'anime/catalog')), isFalse);
+  });
+
+  test('漫画分发槽占满时，两次镜像探测截止仍保留手选且不熔断，实际派发后才算超时', () async {
+    final routes = EndpointRouteHub();
+    addTearDown(routes.dispose);
+    const selected = EndpointHubMirrorId.cdn;
+    await routes.selectMirror(selected);
+    final repo = PluginHubDistribution.manga(routes, Uri.parse(manga), keyId: id, publicKey: key);
+    final stop = Completer<void>(), full = Completer<void>();
+    var release = Completer<void>();
+    final transport = MangaRemoteHttp(network: const OnlineNetworkPolicy(), client: MockClient((request) async {
+      paths.add(request.url);
+      if (paths.length == MangaRemoteHttp.perSourceLimit) full.complete();
+      await release.future;
+      return http.Response('{}', 200);
+    }));
+    addTearDown(transport.close);
+    final busy = List.generate(MangaRemoteHttp.perSourceLimit, (i) =>
+        transport.extensionFile(Uri.https('repo.example.org', '/busy/$i'), 100, stop.future,
+            timeout: const Duration(seconds: 90)));
+    await full.future.timeout(const Duration(seconds: 2));
+    expect(paths, hasLength(MangaRemoteHttp.perSourceLimit));
+    paths.clear();
+    Future<void> probe() => repo.probeCatalog(selected, stop.future, authGeneration: 0,
+        budget: const Duration(milliseconds: 200),
+        classify: (_) => EndpointFailureClass.timeout, request: (uri, remaining, cancel, progress) async {
+      // 强制外层订阅先到期，避免传输自身的队列超时掩盖 Hub 误判。
+      await transport.extensionFile(uri, 100, cancel, timeout: remaining + const Duration(seconds: 1), progress: progress);
+    });
+    EndpointCandidateSnapshot result() => routes.mirrorSnapshot.candidates[selected.index];
+    for (var i = 0; i < 2; i++) {
+      await probe();
+      expect(result().failureClass, EndpointFailureClass.localQueueExhausted);
+      expect(result().probedAt, isNull);
+      expect(paths, isEmpty);
+    }
+    release.complete();
+    await Future.wait(busy);
+    await probe();
+    expect(paths.single.host, Uri.parse(selected.baseUrl).host);
+    expect(result().status, EndpointHealthStatus.available);
+    expect(routes.preferredMirror, selected);
+    release = Completer<void>();
+    await probe();
+    expect(paths, hasLength(2));
+    release.complete();
+    expect(result().status, EndpointHealthStatus.timeout);
   });
 
   test('漫画、动漫共用手选与自动顺序，持久化后重开仍生效', () async {
