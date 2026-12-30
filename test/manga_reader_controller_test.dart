@@ -768,6 +768,27 @@ void main() {
     expect(workspace.released, [2]);
   });
 
+  testWidgets('恢复事务尚未返回时本书设置防抖到期，进锁复核代次后不得覆盖恢复结果', (tester) async {
+    setupReader();
+    await reader.load();
+    final restoreGate = Completer<void>();
+    final restoredBook = const MangaBookReaderSettings(autoScrollSeconds: 4);
+    await reader.updateBook(reader.book.copyWith(autoScrollSeconds: 9));
+    final restoring = service.restorePreferences(() async {
+      workspace.book = restoredBook;
+      await restoreGate.future;
+    });
+    // 240ms 防抖在恢复事务仍持锁、restoreRevision 尚未推进时到期。
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(reader.expired, isFalse);
+    restoreGate.complete();
+    await restoring;
+    await tester.pump();
+    await reader.close();
+    expect(workspace.book.autoScrollSeconds, 4);
+    expect(errors, isEmpty);
+  });
+
   for (final restore in [true, false]) {
     testWidgets('${restore ? "恢复备份" : "替换工作区"}后旧阅读器的排队锚点和退场进度均失效', (tester) async {
       setupReader();

@@ -47,6 +47,7 @@ class _MangaReaderChaptersState extends State<MangaReaderChapters> {
   bool _descending = false;
   bool _replacing = false;
   bool _extending = false;
+  bool _hasMoreAfter = false;
   bool _failed = false;
   int _generation = 0;
   late final _restore = widget.service.restoreRevision;
@@ -60,13 +61,20 @@ class _MangaReaderChaptersState extends State<MangaReaderChapters> {
   @override
   void initState() {
     super.initState();
+    widget.service.addListener(_onService);
     _locate();
   }
 
   @override
   void dispose() {
+    widget.service.removeListener(_onService);
     _scroll.dispose();
     super.dispose();
+  }
+
+  void _onService() {
+    if (!mounted || _restore != widget.service.restoreRevision) return;
+    if (_rows.isNotEmpty) _hasMoreAfter = true;
   }
 
   bool _valid(int generation) =>
@@ -109,6 +117,7 @@ class _MangaReaderChaptersState extends State<MangaReaderChapters> {
           _rows
             ..clear()
             ..addAll(rows);
+          _hasMoreAfter = start + rows.length < total;
           _replacing = false;
           _recenter(rank, pixels: visible?.pixels);
         });
@@ -141,27 +150,27 @@ class _MangaReaderChaptersState extends State<MangaReaderChapters> {
     final position = _scroll.position;
     if (!position.hasContentDimensions) return;
     final before = _start > 0 && position.extentBefore < 300;
-    if (!before && (_end >= _total || position.extentAfter >= 300)) return;
+    if (!before && (!_hasMoreAfter || position.extentAfter >= 300)) return;
     _extending = true;
     unawaited(_extend(_generation, before));
   }
 
   Future<void> _extend(int generation, bool before) async {
     final start = before ? math.max(0, _start - _page) : _end;
-    final end = before ? _start : math.min(_total, _end + _page);
+    final limit = before ? _start - start + 1 : _page + 1;
     try {
-      // 书架更新不一定推进恢复代次。多读一行，核对章号和同号时的排序主键。
+      // 书架更新不一定推进恢复代次。多读一行核对章号与同号排序主键；向后补页不按旧总数截断。
       final boundary = before ? _rows.first : _rows.last;
       final rows = await widget.service.workspace.chapters(
         widget.current.mangaId,
         filter: _filter,
         offset: before ? start : start - 1,
-        limit: end - start + 1,
+        limit: limit,
       );
       if (!_valid(generation)) return;
       final overlap = before ? rows.lastOrNull : rows.firstOrNull;
       final ids = {for (final row in _rows) row.id}..remove(boundary.id);
-      if (rows.length != end - start + 1 || overlap?.id != boundary.id ||
+      if ((before ? rows.length != limit : rows.isEmpty) || overlap?.id != boundary.id ||
           overlap?.chapterNumber != boundary.chapterNumber ||
           rows.any((row) => row.mangaId != widget.current.mangaId || !ids.add(row.id))) {
         await WidgetsBinding.instance.endOfFrame;
@@ -169,6 +178,15 @@ class _MangaReaderChaptersState extends State<MangaReaderChapters> {
         return;
       }
       final batch = before ? rows.sublist(0, rows.length - 1) : rows.sublist(1);
+      final moreAfter = !before && rows.length == _page + 1;
+      if (!before && batch.isEmpty) {
+        setState(() {
+          _hasMoreAfter = false;
+          _total = _end;
+        });
+        _extending = false;
+        return;
+      }
       final trim = _rows.length + batch.length > _window;
       if (trim) {
         // 查询可能先于本次滚动的排版返回，等可见行的坐标更新再记录锚点。
@@ -189,6 +207,7 @@ class _MangaReaderChaptersState extends State<MangaReaderChapters> {
           _recenter(_start + index, pixels: visible.pixels);
           if (before) {
             _rows.removeRange(_rows.length - _page, _rows.length);
+            _hasMoreAfter = true;
           } else {
             _rows.removeRange(0, _page);
             _start += _page;
@@ -199,6 +218,8 @@ class _MangaReaderChaptersState extends State<MangaReaderChapters> {
           _start = start;
         } else {
           _rows.addAll(batch);
+          _hasMoreAfter = moreAfter;
+          _total = moreAfter ? math.max(_total, _end + 1) : _end;
         }
       });
       // 新窗口排版前 extent 仍然属于旧窗口，不能据此再补一页。

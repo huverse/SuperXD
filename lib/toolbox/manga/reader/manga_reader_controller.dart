@@ -787,9 +787,14 @@ class MangaReaderController extends ChangeNotifier {
     _settingsTimer?.cancel();
     if (expired) return;
     final id = session?.chapter.mangaId;
+    final revision = _readerRevision;
     if (_preferencesChanged) {
       _preferencesChanged = false;
-      final saving = _service.saveReaderSettings(preferences, changeMode: changeMode).catchError((Object error, StackTrace stack) {
+      final saving = _service.saveReaderSettings(
+        preferences,
+        changeMode: changeMode,
+        expectedReaderRevision: changeMode ? null : revision,
+      ).catchError((Object error, StackTrace stack) {
         _error('preferences', error, stack, '阅读偏好保存失败');
       });
       _writes = Future.wait([_writes, saving]).then((_) {});
@@ -797,7 +802,11 @@ class MangaReaderController extends ChangeNotifier {
     if (_bookChanged && id != null) {
       _bookChanged = false;
       final value = book;
-      unawaited(_save('book', '漫画设置保存失败', () => _workspace.saveBookReaderSettings(id, value)));
+      unawaited(_save(
+        'book',
+        '漫画设置保存失败',
+        () => _service.saveBookReaderSettings(id, value, expectedReaderRevision: revision),
+      ));
     }
   }
 

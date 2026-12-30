@@ -154,10 +154,12 @@ class ReaderWorkspace extends Fake implements MangaWorkspacePort {
   int chapterCount = 2;
   int chapterIdBase = 0;
   int? duplicateNumber;
+  int? insertedChapterNumber;
   final ranks = <(int, bool)>[];
   final windows = <(int, int, bool)>[];
   Completer<void>? rankGate;
   Completer<void>? windowGate;
+  Completer<void>? pageOpenGate;
   bool staleWindow = false;
   final decodeFailures = <int>{};
   final otherFailures = <int>{};
@@ -251,9 +253,28 @@ class ReaderWorkspace extends Fake implements MangaWorkspacePort {
     if (gate != null) await gate.future;
     final shift = staleWindow ? 1 : 0;
     staleWindow = false;
+    final inserted = !filter.descending ? insertedChapterNumber : null;
+    final total = chapterCount + (inserted == null ? 0 : 1);
     return [
-      for (var i = offset; i < offset + limit && i < chapterCount; i++)
-        _directoryChapter(chapterIdBase + (filter.descending ? chapterCount - i : i + 1) + shift),
+      for (var i = offset; i < offset + limit && i < total; i++)
+        if (inserted != null && i == inserted)
+          MangaChapterRecord(
+            id: chapterIdBase + 20000 + inserted,
+            mangaId: 11,
+            data: BackupChapter(
+              url: 'book/extra/$inserted',
+              name: '合成第$inserted话（补）',
+              chapterNumber: inserted.toDouble(),
+              scanlator: '丙组',
+            ),
+            pageCount: pageCount,
+          )
+        else
+          _directoryChapter(
+            chapterIdBase + (filter.descending
+                ? chapterCount - i
+                : (inserted != null && i > inserted ? i : i + 1)) + shift,
+          ),
     ];
   }
 
@@ -310,6 +331,11 @@ class ReaderWorkspace extends Fake implements MangaWorkspacePort {
 
   @override
   Future<MangaReaderPageHandle> openReaderPage(int chapterId, int pageIndex, MangaRequest request) async {
+    if (pageIndex == 0) {
+      final gate = pageOpenGate;
+      pageOpenGate = null;
+      if (gate != null) await gate.future;
+    }
     if ((pageIndex == errorIndex || otherFailures.contains(pageIndex)) && pageError != null) throw pageError!;
     final handle = _Page(
       chapterId, pageIndex, pageIndex == 1 && delayedPartner != null ? await delayedPartner! : probe, decodeFailures,

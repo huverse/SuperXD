@@ -610,7 +610,8 @@ class MangaReaderLayout {
     }
     final first = slice.index == 0 && slice.half != _secondHalf;
     final ceiling = first ? (restoring ? 0.0 : inlineEdgeHeight) : math.min(_gap, size.height / 2);
-    top = top.clamp(-extent.height, ceiling);
+    final floor = pending(slice) ? math.min(0.0, size.height - extent.height) : -extent.height;
+    top = top.clamp(floor, ceiling);
     final parts = [(slice, extent)];
     var bottom = top + extent.height;
     final fillHeight = size.height + math.min(48.0, size.height * .05);
@@ -692,7 +693,9 @@ class MangaReaderLayout {
   void move(Offset change, {double? scale, Offset? focalPoint, bool elastic = false}) {
     if (pages.isEmpty) return;
     _jumpFocus = null;
-    var origin = (_offset ?? _content.topLeft) + change;
+    // 重试等待探图期间，占位停留在屏内，拖动必须从占位当前坐标起步，不能沿用原长图的负锚点位移。
+    final pendingRestore = _restore != null && pages.first.probe == null;
+    var origin = (pendingRestore ? _content.topLeft : _offset ?? _content.topLeft) + change;
     if (scale != null && focalPoint != null) {
       _overscroll = 0;
       final value = elastic

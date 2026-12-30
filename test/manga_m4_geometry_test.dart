@@ -356,6 +356,24 @@ void main() {
     await close(tester);
   });
 
+  testWidgets('千章正序中段插入同号章后，向后补页不按旧总数截断且末章可达', (tester) async {
+    thousand();
+    await open(tester, chapter: 10700);
+    await _tap(tester, find.byTooltip('章节目录'));
+    expect(workspace.windows.last, (679, 60, false));
+    workspace.insertedChapterNumber = 750;
+    final list = find.descendant(of: _panel, matching: find.byType(CustomScrollView));
+    final scroll = find.descendant(of: list, matching: find.byType(Scrollable));
+    for (var i = 0; i < 12 && _row(1000).hitTestable().evaluate().isEmpty; i++) {
+      final pos = tester.state<ScrollableState>(scroll).position;
+      pos.jumpTo(pos.maxScrollExtent);
+      await tester.pumpAndSettle();
+    }
+    expect(_row(1000).hitTestable(), findsOneWidget);
+    expect(workspace.windows.every((w) => w.$2 <= 61), isTrue);
+    await close(tester);
+  });
+
   for (final side in [MangaProgressPosition.verticalLeft, MangaProgressPosition.verticalRight]) {
     testWidgets('${side.name} 宽屏双页四位页码 1.3 倍字号仍保持 640dp 单行', (tester) async {
       workspace
@@ -412,6 +430,37 @@ void main() {
     expect(reader.pageFailed(0), isFalse);
     await close(tester);
     expect(workspace.commits.last.anchor.y, closeTo(.07, .0001));
+    expect(workspace.commits.where((c) => c.completed), isEmpty);
+  });
+
+  testWidgets('长图重试等待探图期间反向滚动并再次失败，仍停留在首图原地重试且零完读', (tester) async {
+    workspace
+      ..prefs = workspace.prefs.copyWith(mode: MangaReadingMode.webtoon)
+      ..pageCount = 2
+      ..probe = const MangaReaderPageProbe(width: 360, height: 20000)
+      ..delayedPartner = Future.value(const MangaReaderPageProbe(width: 360, height: 700))
+      ..anchor = const MangaChapterAnchor(pageIndex: 0, revision: 'revision-1', sequence: 1, y: .07)
+      ..decodeFailures.add(0);
+    await open(tester);
+    expect(find.text('重新加载').hitTestable(), findsOneWidget);
+    final gate = workspace.pageOpenGate = Completer<void>();
+    workspace.pageError = Exception('reprobe failed');
+    await tester.tap(find.text('重新加载'));
+    await tester.pump();
+    // 模拟重试等待期间向下移动画面 100dp（滚轮向上）
+    await tester.sendEventToBinding(PointerScrollEvent(
+      position: tester.getCenter(_viewport),
+      scrollDelta: const Offset(0, -100),
+    ));
+    await tester.pump();
+    gate.complete();
+    await tester.pump(kDoubleTapTimeout);
+    await settleReader(tester);
+    expect(reader.pageIndex, 0);
+    expect(reader.pageFailed(0), isTrue);
+    expect(find.text('重新加载').hitTestable(), findsOneWidget);
+    expect(workspace.commits.where((c) => c.completed), isEmpty);
+    await close(tester);
     expect(workspace.commits.where((c) => c.completed), isEmpty);
   });
 

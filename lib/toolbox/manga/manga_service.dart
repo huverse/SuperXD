@@ -334,15 +334,34 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   }, privacy: privacy);
 
   // 阅读器切换无痕时立即进入同一写队列，其他延迟的偏好保存始终合并最新模式。
-  Future<void> saveReaderSettings(MangaReaderPreferences settings, {bool changeMode = false}) {
+  Future<void> saveReaderSettings(
+    MangaReaderPreferences settings, {
+    bool changeMode = false,
+    int? expectedReaderRevision,
+  }) {
     if (changeMode) _trackReaderMode(settings.incognito);
     return _edit((check) async {
+      if (expectedReaderRevision != null && readerRevision != expectedReaderRevision) {
+        throw StateError('漫画工作区已切换或锁定');
+      }
       if (changeMode) return _writeMode(settings);
       final latest = await workspace.readerPreferences();
       check();
       await workspace.saveReaderPreferences(settings.copyWith(incognito: latest.incognito));
     }, needsUnlock: changeMode, privacy: changeMode);
   }
+
+  // 本书阅读设置共用偏好与恢复锁，防止恢复事务尚未返回时防抖写入覆盖恢复结果。
+  Future<void> saveBookReaderSettings(
+    int mangaId,
+    MangaBookReaderSettings settings, {
+    int? expectedReaderRevision,
+  }) => _edit((check) async {
+    if (expectedReaderRevision != null && readerRevision != expectedReaderRevision) {
+      throw StateError('漫画工作区已切换或锁定');
+    }
+    await workspace.saveBookReaderSettings(mangaId, settings);
+  }, needsUnlock: false);
 
   // 标准备份、侧车和远端合并都可能替换阅读偏好。完成核对前不开放恢复后的书库。
   Future<T> restorePreferences<T>(Future<T> Function() restore, {bool Function(T)? changed}) => _edit((check) async {
