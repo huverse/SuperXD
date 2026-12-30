@@ -98,6 +98,11 @@ void main() {
     }
     expect(isPublicMangaUrl(url), isTrue);
     expect(isPublicMangaUrl('https://172.32.0.1/'), isTrue);
+    expect(isPublicMangaUrl('https://reader.example.org/%E6%BC%AB%E7%94%BB/1'), isTrue);
+    expect(isPublicMangaUrl('/series/星海'), isFalse);
+    expect(isPublicMangaUrl('https://example.org/漫画/1'), isFalse);
+    expect(isPublicMangaUrl('https://example.org/%FF/1'), isFalse);
+    expect(isPublicMangaUrl('https://reader.example.org/%E6%BC%AB%E7%94%BB/1?%74oken=sample'), isFalse);
     expect(() => card([const MangaReadingListItem(title: '测试\nhttp://localhost')]), invalid);
     expect(() => card([const MangaReadingListItem(title: '测试', author: 'token=sample')]), invalid);
   });

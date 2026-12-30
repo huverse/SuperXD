@@ -79,9 +79,11 @@ class _Book extends Fake with MangaBatchWrites {
     this.count = 48,
     this.group = false,
     this.longTitle = false,
+    this.url = 'harbor',
   });
 
   final bool longTitle;
+  final String url;
 
   final String? instance;
   final bool local;
@@ -122,7 +124,7 @@ class _Book extends Fake with MangaBatchWrites {
     resume: count == 0 ? null : const MangaResume(chapterId: 1, chapterName: '第1话', chapterNumber: 1),
     data: BackupManga(
       source: local ? MihonSourceId.local : const MihonSourceId(17),
-      url: 'harbor',
+      url: url,
       title: longTitle ? '星海航线与消失在海上的最后一盏明灯' : '星海航线',
       author: longTitle ? '星港画社' : '合成',
       artist: longTitle ? '深海工房' : '画社',
@@ -449,6 +451,25 @@ void _detailChecks() {
     await emptyAction('返回书架');
     expect(find.text('书架入口'), findsOneWidget);
   });
+
+  for (final (label, url, showBrowser) in [
+    ('备份中文相对书键', '/series/星海', false),
+    ('未编码中文绝对地址', 'https://example.org/漫画/1', false),
+    ('百分号编码公网地址', 'https://example.org/%E6%BC%AB%E7%94%BB/1', true),
+  ]) {
+    testWidgets('详情更多菜单对$label不抛异常，合法公网地址才显示网页打开', (tester) async {
+      await _loadFonts(tester);
+      await _openBook(tester, _Book(url: url));
+      await tester.tap(find.byTooltip('漫画操作'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('网页打开'), showBrowser ? findsOneWidget : findsNothing);
+      expect(find.text('迁移到其他图源'), findsOneWidget);
+      expect(find.text('编辑笔记'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+    });
+  }
 
   testWidgets('839dp 保留单栏，头部与章节共用同一滚动位置', (tester) async {
     await _loadFonts(tester);
