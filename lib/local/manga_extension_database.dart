@@ -233,9 +233,15 @@ Future<void> invalidateMigratedNotes(Transaction tx, int mangaId) async {
   for (final log in logs) {
     final undo = jsonDecode(log['snapshot'] as String) as Map<String, Object?>;
     final target = undo['target'] as Map<String, Object?>?;
-    if (target == null || !target.containsKey('notes')) continue;
-    target.remove('notes');
-    target.remove('search_notes');
+    final fields = undo['targetFields'] as Map<String, Object?>?;
+    // 仅对按字段组撤销的新日志单独失效笔记，避免破坏旧版整组摘要。
+    if (target == null || fields == null || !target.containsKey('notes')) continue;
+    target
+      ..remove('notes')
+      ..remove('search_notes');
+    fields
+      ..remove('notes')
+      ..remove('search_notes');
     batch.update('manga_migration_log', {'snapshot': jsonEncode(undo)}, where: 'id=?', whereArgs: [log['id']]);
   }
   if (batch.length > 0) await batch.commit(noResult: true);
