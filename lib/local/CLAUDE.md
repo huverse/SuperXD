@@ -53,7 +53,7 @@
 - manga_backup_support.dart 模拟桌面改名和暂存回收失败、轮换时副本异常、清单保存阻塞、删除失败与删除后丢回执，供通道、清单与交付提示测试共用。
 - manga_workspace.dart 在首次访问、换绑及 stageBackupDelivery 交付收尾时，在串行锁内重读 backupKeepCount。读取失败暂停轮换，在途镜像交付结束后再核对。见 manga_backup_delivery_test.dart。
 - manga_workspace.dart 在写锁内合并最新维护偏好，区分备份或侧车提交与后续记录和排程。见 manga_background_sync_test.dart、manga_backup_restore_test.dart 和 manga_sidecar_test.dart。
-- manga_m6_database.dart 维护单行 manga_sync_state，升级保留旧强 ETag，新增兼容授权、校验类型、修改时间、密文摘要和长度。提取并按稳定标识合并侧车，逐日取阅读统计最大值，桌面卡共用 MangaResume 决策。手动标记、离线开关及当前书发布或删除离线章节时刷新续读。恢复只接纳白名单偏好。
+- manga_m6_database.dart 维护单行 manga_sync_state，升级保留旧强 ETag，新增兼容授权、校验类型、修改时间、密文摘要和长度。提取并按稳定标识合并侧车（含独立章节筛选覆盖与显式复位表），逐日取阅读统计最大值，桌面卡共用 MangaResume 决策。手动标记、离线开关及当前书发布或删除离线章节时刷新续读。恢复只接纳白名单偏好。
 - manga_sidecar_codec.dart 用 SXDS1 绑定标准包摘要，口令或同步密钥独立派生，认证后限量解压。manga_sidecar_test.dart 守护往返、篡改、限额与合并。
 - manga_sync_vault.dart 将 WebDAV 配置存入 superxd_manga_sync，主密钥存入 superxd_manga_keys 的 record，损坏时报错，恢复码校验见 domain 的 MangaSyncKey。移除 WebDAV 配置保留密钥。
 - 漫画密码的加盐摘要仅存于 superxd_manga_keys 的 manga_pin。重置同步密钥只删 record，关闭密码锁只删 manga_pin。安全库或续读卡返回时授权已失效则恢复原记录并撤下续读卡。清除工具数据时一起清除。
@@ -77,7 +77,7 @@
 - 单页导出按探测格式暂存 JPEG、PNG 或 WebP。iOS 保存 WebP 要转 JPEG，巨图在暂存前拒绝。
 - 工作区启动与关闭时收回导入暂存及专属缓存。开库时 SQLite 报损坏则读写报错，仍允许用户在百宝箱确认清除。远端队列对账失败保留本地书架和清除能力，见 manga_database_test.dart 与 manga_download_queue_test.dart。
 - manga_database.dart 的 findLibraryManga 以 Bangumi 追踪编号优先，再匹配无冲突的同名书架条目。manga_track_media 兼容新旧远端编号。
-- manga_database.dart 管 manga.db。source 存图源，manga 按源与地址识别，chapter 按书与地址识别。category 的默认分类由触发器保护，manga_category 保存用户分类。指定分类和入架在同一事务完成。setChapters 分片提交已读和书签，每批只重算受影响的书。
+- manga_database.dart 管 manga.db（v15 新增可空 chapter_filter_override 列、稀疏复位表 manga_chapter_filter_reset 与部分索引 manga_filtered_books）。source 存图源，manga 按源与地址识别，chapter 按书与地址识别。category 的默认分类由触发器保护，reorderCategories 在事务内核对拖动前 (id,name) 有序快照后再原地重排，manga_category 保存用户分类。指定分类和入架在同一事务完成。findExactFavoriteByTitle 按原始书名二进制精确查重并排除自身。setChapters 分片提交已读和书签，每批只重算受影响的书。
 - manga_app_pref.settings 用 JSON 保存一份设备级漫画设置，含默认关闭的自动切线和封面中继授权，旧记录缺读图上限时用默认档。升级按列补齐 manga_update_pref 的 skip_unstarted 和 refresh_metadata。删除分类同步清理入架、更新和自动下载规则中的引用。
 - manga_database.dart 分批重建检索字段与书架摘要。unreadDownloads 按选书顺序与队列容量取可下载的未读章。manga_workspace.dart 统计目录占用和清理孤立封面时不跟随符号链接，读图缓存清理交给 manga_offline_store.dart 跳过在读租约。
 - 设置漫画密码锁前先撤下桌面续读信息。开启后，阅读、恢复和 WebDAV 合并都只发布空卡片，关闭密码锁后恢复展示。
@@ -97,7 +97,7 @@
 - checkMangaRow 拒绝含空字符的文本，单行 UTF-8 与二进制合计上限见漫画的 mangaBookByteLimit、章节与追踪的 mangaRowByteLimit。分类与图源名称由 checkMangaName 按 mangaNameByteLimit 限制。
 - manga_library_query.dart 在分页前按图源、离线状态等筛选排序，限制可展示的设备封面路径。普通关键词也匹配可见章名、章号与本地文件名。列表按主键补取最近未读完章节的页码。仅限已下载覆盖三态筛选，保留本地书。侧车不携带或改动设备开关。
 - manga_local_source.dart 按书扫描 local 下的目录和归档章节，阅读时按原页序解析文件或归档条目。导入时先在 local_import 校验，再同盘改名，不覆盖已有章节。暂存目录随工作区开关清理，导入的副本保留到清除工具数据。
-- 批量归档按章合入同一本书，目录支持平铺图片、单书多章与多书分组。重复章与坏包计入跳过数。续导按落盘目录名选本地书，候选上限见 localMangaTitles。
+- 批量归档按章合入同一本书，目录支持平铺图片、单书多章与多书分组。重复章与坏包计入跳过数。续导经 existingLocalBookKeys 按数据库与私有/外部落盘目录真实身份预检本地书，不再受 500 条收藏列表截断影响。
 - manga_local_epub.dart 以 container.xml 定位 OPF，按 spine 解析图片与 XHTML、SVG 引用，无可用页时按图片名自然排序。拒绝越界路径，累计 XML 和页数上限见 _maxXmlBytes 与 mangaLocalEntries。
 - manga_local_files.dart 拒绝符号链接和路径穿越。MangaImportBudget 让同次选择的所有书共用 mangaLocalImportLimit，批量归档与文件夹受 mangaPickFileLimit 限制。单书扫描按 mangaLocalEntries、mangaScanTextLimit 限制条目和文本，超限保留原库记录。
 - manga_local_cover.dart 按文件头识别封面，原件保留上限见 mangaCoverLimit。巨图或过大文件取起始区域生成有界缩略图。encodeMangaCoverPreview 供本地和远端共用，全不透明用 JPEG，含透明像素用 PNG。更换后清理旧图，每书各用一张探测和自定义封面，迁源快照引用的旧图延迟清理。
