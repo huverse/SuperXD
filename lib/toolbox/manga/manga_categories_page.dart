@@ -325,7 +325,7 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
               Builder(
                 builder: (anchor) => IconButton(
                   tooltip: '分类操作',
-                  style: IconButton.styleFrom(minimumSize: const Size.square(kMinInteractiveDimension)),
+                  constraints: const BoxConstraints.tightFor(width: kMinInteractiveDimension, height: kMinInteractiveDimension),
                   onPressed: editable ? () => _menu(anchor, data, index) : null,
                   icon: _saving == category.id ? const CampusLoader(size: 24) : const CampusIcon(CampusIcons.manage),
                 ),
@@ -394,7 +394,7 @@ class _MangaCategoriesPageState extends State<MangaCategoriesPage> {
             title: const Text('分类管理'),
             leading: IconButton(
               tooltip: '返回',
-              style: IconButton.styleFrom(minimumSize: const Size.square(kMinInteractiveDimension)),
+              constraints: const BoxConstraints.tightFor(width: kMinInteractiveDimension, height: kMinInteractiveDimension),
               onPressed: _saving == null ? () => Navigator.maybePop(context) : null,
               icon: const CampusIcon(CampusIcons.back),
             ),
