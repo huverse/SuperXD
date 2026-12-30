@@ -6,9 +6,13 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_controls.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 import 'package:superxd/toolbox/cinema/cinema_player_controls.dart';
+
+import 'form_layout_support.dart' show loadCampusFonts;
+import 'text_fit_support.dart' show scanTexts;
 
 class _ControlEngine extends Fake implements CinemaEngine {
   final completed = StreamController<bool>.broadcast(sync: true);
@@ -21,6 +25,7 @@ class _ControlEngine extends Fake implements CinemaEngine {
   var fit = CinemaFit.automatic;
   var active = false;
   var position = const Duration(minutes: 3);
+  var duration = const Duration(minutes: 24);
 
   @override
   final ValueNotifier<List<(Duration, Duration)>?> seekable = ValueNotifier(null);
@@ -40,7 +45,7 @@ class _ControlEngine extends Fake implements CinemaEngine {
   @override
   CinemaEngineState get state => CinemaEngineState(
     position: position,
-    duration: const Duration(minutes: 24),
+    duration: duration,
     rate: rates.lastOrNull ?? 1.25,
     volume: volumes.lastOrNull ?? 50,
     playing: active,
@@ -131,7 +136,8 @@ Future<_ControlEngine> _mount(
             autoNextAllowed: autoNextAllowed,
             onEpisodes: () => action('选集'),
             onSource: () => action('换源'),
-            onDanmaku: () => action('弹幕'),
+            onToggleDanmaku: () => action('开启弹幕'),
+            onDanmaku: () => action('弹幕设置'),
             onSubtitle: () => action('字幕'),
             onOpEd: () => action('片头片尾'),
             onSyncplay: () => action('一起看'),
@@ -150,12 +156,13 @@ void main() => registerControlsTests();
 
 void registerControlsTests() {
   group('动漫播放控件', () {
-    // 避开中间的播放键、上下栏和两侧锁键。
+    // 避开中部三键、上下栏和左侧锁键。
     const point = Offset(220, 210);
+    const progress = ValueKey('player-progress');
 
     testWidgets('暂停中拖动进度条，松手只跳一次且不恢复播放', (tester) async {
       final engine = await _mount(tester);
-      final slider = tester.getRect(find.byType(Slider));
+      final slider = tester.getRect(find.byKey(progress));
       final drag = await tester.startGesture(slider.center);
       await drag.moveBy(Offset(slider.width / 5, 0));
       await tester.pump();
@@ -168,7 +175,7 @@ void registerControlsTests() {
 
     testWidgets('转屏中断拖动不提交旧目标，唤回在播控件仍按时收起', (tester) async {
       final engine = await _mount(tester, playing: true);
-      final gesture = await tester.startGesture(tester.getCenter(find.byType(Slider)));
+      final gesture = await tester.startGesture(tester.getCenter(find.byKey(progress)));
       await tester.pump();
       expect(find.textContaining('+09:00'), findsOneWidget);
       await _mount(tester, size: const Size(360, 202.5), fullscreen: false, existing: engine);
@@ -252,10 +259,10 @@ void registerControlsTests() {
 
     testWidgets('上下栏和锁键用 200ms 同步淡入淡出，收起即交还画面手势', (tester) async {
       final engine = await _mount(tester, playing: true);
-      final button = find.byTooltip('弹幕').hitTestable();
+      final button = find.byTooltip('开启弹幕').hitTestable();
       const half = Duration(milliseconds: 100);
       void expectHalfOpacity() {
-        for (final tip in ['返回', '锁定', '弹幕']) {
+        for (final tip in ['返回', '锁定', '开启弹幕']) {
           final opacity = find.ancestor(of: find.byTooltip(tip), matching: find.byType(Opacity));
           expect(tester.widget<Opacity>(opacity.first).opacity, closeTo(.5, .01), reason: tip);
         }
@@ -267,14 +274,14 @@ void registerControlsTests() {
       await tester.pump(half);
       expectHalfOpacity();
       await tester.pump(half);
-      expect(find.byType(Slider, skipOffstage: false), findsNothing);
+      expect(find.byKey(progress, skipOffstage: false), findsNothing);
       await tester.tapAt(point);
       await tester.pump(const Duration(milliseconds: 350));
       await tester.pump(half);
       expectHalfOpacity();
       await tester.pump(half);
       await tester.tap(button);
-      expect(engine.actions, ['弹幕']);
+      expect(engine.actions, ['开启弹幕']);
     });
 
     testWidgets('系统减少动画时控件直接收起，唤回后保留顶栏状态', (tester) async {
@@ -283,7 +290,7 @@ void registerControlsTests() {
       final original = tester.element(back);
       await tester.pump(cinemaControlsHide);
       expect(back, findsNothing);
-      expect(find.byType(Slider, skipOffstage: false), findsNothing);
+      expect(find.byKey(progress, skipOffstage: false), findsNothing);
       await tester.tapAt(point);
       await tester.pump(const Duration(milliseconds: 350));
       expect(tester.element(back.hitTestable()), same(original));
@@ -323,14 +330,25 @@ void registerControlsTests() {
       expect(calls.last, 'resetApplicationScreenBrightness');
     });
 
-    testWidgets('倍速和画幅菜单使用普通影院的选项', (tester) async {
-      final engine = await _mount(tester);
+    testWidgets('竖屏倍速和画幅共用整页底部弹层，选项与普通影院一致', (tester) async {
+      final engine = await _mount(tester, size: const Size(360, 202.5), fullscreen: false);
+      final sheet = find.byType(CampusSheetPanel);
       Future<void> choose(String menu, String label) async {
-        await tester.tap(find.byTooltip(menu));
+        if (menu == '画面比例') {
+          await tester.tap(find.byTooltip('更多操作'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text(menu));
+        } else {
+          await tester.tap(find.byTooltip(menu));
+        }
         await tester.pumpAndSettle();
-        await tester.ensureVisible(find.text(label));
-        await tester.tap(find.text(label));
+        expect(tester.getBottomLeft(sheet).dy, greaterThan(202.5));
+        for (final option in [...cinemaSpeeds.map(cinemaSpeedLabel), ...CinemaFit.values.map((fit) => fit.label)]) {
+          expect(find.descendant(of: sheet, matching: find.text(option)).hitTestable(), findsOneWidget, reason: option);
+        }
+        await tester.tap(find.descendant(of: sheet, matching: find.text(label)));
         await tester.pumpAndSettle();
+        expect(sheet, findsNothing);
       }
 
       await choose('倍速', cinemaSpeedLabel(1.5));
@@ -348,14 +366,15 @@ void registerControlsTests() {
       expect(engine.actions, ['重新载入', '全屏']);
     });
 
-    testWidgets('竖屏大字保留播放与弹幕，次要操作和快进收进更多菜单', (tester) async {
-      final engine = await _mount(tester, size: const Size(320, 200), fullscreen: false, textScale: 2);
+    testWidgets('竖屏大字保留集名、快进和弹幕开关，设置和展开画面收进更多操作', (tester) async {
+      final engine = await _mount(tester, size: const Size(320, 200), fullscreen: false, textScale: 2, withOptional: true);
       expect(find.byTooltip('选集'), findsNothing);
       expect(find.byTooltip('换源'), findsNothing);
-      for (final tip in ['弹幕', '下一集', '播放']) {
+      expect(find.text('第 1 集'), findsOneWidget);
+      for (final tip in ['开启弹幕', '下一集', '播放']) {
         await tester.tap(find.byTooltip(tip));
       }
-      for (final label in ['字幕', '一起看', '片头片尾', '播放设置', '快进 80 秒']) {
+      for (final label in ['弹幕设置', '字幕', '一起看', '片头片尾', '播放设置', '展开画面']) {
         await tester.tap(find.byTooltip('更多操作'));
         await tester.pumpAndSettle();
         final target = find.text(label);
@@ -364,7 +383,9 @@ void registerControlsTests() {
         await tester.tap(target);
         await tester.pumpAndSettle();
       }
-      expect(engine.actions, ['弹幕', '下一集', '切换播放', '字幕', '一起看', '片头片尾', '播放设置']);
+      expect(engine.actions, ['开启弹幕', '下一集', '切换播放', '弹幕设置', '字幕', '一起看', '片头片尾', '播放设置', '放大']);
+      await tester.tap(find.text('+80'));
+      await tester.pump();
       expect(engine.seeks.single, const Duration(minutes: 4, seconds: 20));
       expect(tester.takeException(), isNull);
     });
@@ -380,7 +401,8 @@ void registerControlsTests() {
         sleep: '15 分钟',
       );
       expect(tester.getTopLeft(find.byTooltip('返回')).dx, 36);
-      expect(tester.getTopRight(find.byTooltip('播放设置')).dx, 784);
+      expect(tester.getTopRight(find.byTooltip('播放设置')).dx, 764);
+      expect(tester.getRect(find.byKey(progress)), const Rect.fromLTWH(36, 260, 728, 48));
       expect(find.byTooltip('画中画'), findsNothing);
       expect(find.textContaining('%'), findsNothing);
       expect(find.text('15 分钟'), findsOneWidget);
@@ -388,10 +410,10 @@ void registerControlsTests() {
       Widget glyph(String tip) => tester
           .widget<IconButton>(find.byWidgetPredicate((widget) => widget is IconButton && widget.tooltip == tip))
           .icon;
-      expect(glyph('弹幕'), isA<CustomPaint>());
+      expect(glyph('开启弹幕'), isA<CustomPaint>());
       expect((glyph('评论') as CampusIcon).icon, CampusIcons.messagesSelected);
       expect((glyph('字幕') as CampusIcon).icon, CampusIcons.captions);
-      const tips = ['选集', '换源', '评论', '弹幕', '字幕', '一起看', '片头片尾', '播放设置', '下一集'];
+      const tips = ['选集', '换源', '评论', '开启弹幕', '弹幕设置', '字幕', '一起看', '播放设置', '下一集'];
       for (final tip in tips) {
         await tester.tap(find.byTooltip(tip).hitTestable());
       }
@@ -410,12 +432,33 @@ void registerControlsTests() {
           incognito: true,
           withOptional: true,
         );
-        expect(find.text('播完本集'), findsOneWidget);
-        expect(find.text('+80'), width >= 336 ? findsOneWidget : findsNothing);
-        expect(tester.getSize(find.byType(Slider)).height, 48);
+        expect(find.text('+80').hitTestable(), findsOneWidget);
+        expect(tester.getSize(find.byKey(progress)), Size(width - 48, 48));
         expect(tester.takeException(), isNull);
         await _mount(tester, size: Size(width, 360), textScale: 2, sleep: '59:59', incognito: true, withOptional: true);
         expect(tester.takeException(), isNull);
+      }
+    });
+
+    testWidgets('长片三位分钟与非整倍速在窄竖屏、紧凑全屏均完整可见', (tester) async {
+      await loadCampusFonts(tester);
+      final engine = _ControlEngine()
+        ..duration = const Duration(hours: 2, minutes: 13)
+        ..position = const Duration(minutes: 100);
+      addTearDown(engine.dispose);
+      for (final width in [320.0, 384.0, 390.0, 392.0]) {
+        final full = width > 320;
+        await _mount(
+          tester,
+          existing: engine,
+          size: Size(width, full ? 360 : 192),
+          fullscreen: full,
+          textScale: 1.3,
+          withOptional: true,
+        );
+        if (!full) expect(find.text('100:00'), findsOneWidget);
+        expect(find.text('1.25×').hitTestable(), findsOneWidget);
+        expect(scanTexts(tester).where((issue) => issue.kind.contains('clip')), isEmpty, reason: '宽度 $width');
       }
     });
 
@@ -465,21 +508,30 @@ void registerControlsTests() {
       expect(find.textContaining('已跳到'), findsNothing);
     });
 
-    testWidgets('滑条向下偏移 80 后进入四分之一速，回到原高度正常拖动，取消不跳转', (tester) async {
-      final engine = await _mount(tester);
-      final slider = tester.getRect(find.byType(Slider));
+    testWidgets('横屏在舞台内向上偏移 80 即进入四分之一速，回到原高度正常拖动，取消不跳转', (tester) async {
+      final engine = await _mount(tester, size: const Size(800, 360));
+      final slider = tester.getRect(find.byKey(progress));
+      // 时钟也可能刚好走到目标时刻，按浮标目标的 18 号字定位。
+      Finder target(String value) => find.byWidgetPredicate(
+        (widget) => widget is Text && widget.data == value && widget.style?.fontSize == 18,
+      );
       final drag = await tester.startGesture(slider.center);
       await tester.pump();
-      expect(find.text('12:00  +09:00'), findsOneWidget);
-      final dx = (slider.width - 24) / 6;
-      await drag.moveBy(const Offset(0, 80));
-      await drag.moveBy(Offset(dx, 0));
-      await tester.pump();
-      expect(find.text('13:00  +10:00  ¼ 细调'), findsOneWidget);
+      expect(target('12:00'), findsOneWidget);
+      expect(find.text('+09:00'), findsOneWidget);
+      final dx = slider.width / 6;
       await drag.moveBy(const Offset(0, -80));
       await drag.moveBy(Offset(dx, 0));
       await tester.pump();
-      expect(find.text('17:00  +14:00'), findsOneWidget);
+      expect(target('13:00'), findsOneWidget);
+      expect(find.text('+10:00'), findsOneWidget);
+      expect(find.text('¼ 细调'), findsOneWidget);
+      await drag.moveBy(const Offset(0, 80));
+      await drag.moveBy(Offset(dx, 0));
+      await tester.pump();
+      expect(target('17:00'), findsOneWidget);
+      expect(find.text('+14:00'), findsOneWidget);
+      expect(find.text('¼ 细调'), findsNothing);
       expect(engine.seeks, isEmpty);
       await drag.up();
       await tester.pump();
@@ -490,17 +542,36 @@ void registerControlsTests() {
       expect(engine.seeks.length, 1);
     });
 
-    testWidgets('抽屉打开时右侧纵滑不改音量，读屏或抽屉打开时控件保持可见', (tester) async {
+    testWidgets('抽屉打开时交还命中且右侧纵滑不改音量，读屏时控件保持可见', (tester) async {
       for (final drawer in [true, false]) {
         final engine = await _mount(tester, playing: true, drawer: drawer, accessible: !drawer);
         await tester.pump(const Duration(seconds: 5));
-        expect(find.byTooltip('暂停'), findsOneWidget);
+        expect(find.byTooltip('暂停').hitTestable(), drawer ? findsNothing : findsOneWidget);
         if (drawer) {
           await tester.dragFrom(const Offset(650, 225), const Offset(0, -80));
           await tester.pump();
           expect(engine.volumes, isEmpty);
         }
       }
+    });
+
+    testWidgets('首开候选失败前后均不可锁定，有当前画面时即使缓冲也能锁定和解锁', (tester) async {
+      final engine = await _mount(tester, busy: true, opening: true);
+      final lock = find.byTooltip('锁定');
+      expect(lock, findsNothing);
+      for (final tip in ['弹幕设置', '开启弹幕', '字幕', '播放设置', '一起看', '定时关闭']) {
+        final button = find.ancestor(of: find.byTooltip(tip), matching: find.byType(IconButton));
+        expect(tester.widget<IconButton>(button).onPressed, isNull, reason: tip);
+      }
+      await _mount(tester, existing: engine, error: '打开失败');
+      expect(lock, findsNothing);
+      expect(find.byTooltip('重新载入').hitTestable(), findsOneWidget);
+      await _mount(tester, existing: engine, busy: true);
+      await tester.tap(lock);
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.tap(find.byTooltip('解锁'));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(lock.hitTestable(), findsOneWidget);
     });
 
     testWidgets('打开八秒和缓冲十五秒分别给出换番源入口', (tester) async {
@@ -541,6 +612,37 @@ void registerControlsTests() {
       expect(engine.actions, ['换源']);
     });
 
+    testWidgets('拖动或打开竖屏弹层后才完播，结束操作后不追补连播', (tester) async {
+      final engine = await _mount(tester, size: const Size(360, 202.5), fullscreen: false);
+      final countdown = find.textContaining('秒后播放下一集');
+      for (final tip in [null, '更多操作']) {
+        TestGesture? drag;
+        if (tip == null) {
+          drag = await tester.startGesture(tester.getCenter(find.byKey(progress)));
+          await tester.pump();
+        } else {
+          await tester.tap(find.byTooltip(tip));
+          await tester.pumpAndSettle();
+          expect(find.byType(CampusSheetPanel), findsOneWidget);
+        }
+        engine.completed.add(true);
+        await tester.pump();
+        expect(countdown, findsNothing);
+        if (drag == null) {
+          await tester.binding.handlePopRoute();
+          await tester.pumpAndSettle();
+        } else {
+          await drag.cancel();
+        }
+        await tester.pump(const Duration(seconds: 9));
+        expect(countdown, findsNothing);
+        expect(engine.actions, isEmpty);
+        expect(engine.seeks, isEmpty);
+        engine.completed.add(false);
+        await tester.pump();
+      }
+    });
+
     testWidgets('切到后台取消连播，返回后不恢复旧倒数', (tester) async {
       final engine = await _mount(tester);
       engine.completed.add(true);
@@ -575,7 +677,7 @@ void registerControlsTests() {
       await tester.pump();
       expect(countdown, findsNothing);
       await finish();
-      await tester.tap(find.byType(Slider));
+      await tester.tap(find.byKey(progress));
       await tester.pump();
       expect(countdown, findsNothing);
       await finish();

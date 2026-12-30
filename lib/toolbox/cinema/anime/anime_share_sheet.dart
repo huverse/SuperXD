@@ -18,6 +18,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_overlays.dart';
 import 'package:superxd/toolbox/download/channel_file_publisher.dart';
 
 /// 多选只展示带入的记录，普通分享沿用全部追番的筛选、排序和分页。
@@ -226,7 +227,7 @@ typedef AnimeShareSend = Future<void> Function(BuildContext context, ShareCard c
 
 /// 只在公开内容预览页挂载碰一碰。复制与系统分享共用同一份已校验文本。
 Future<void> showAnimeSharePreview(BuildContext context, ShareCard card, AnimeShareSend? send) =>
-    showCampusSheet<void>(context: context, builder: _previewBuilder(card, send));
+    showAnimePlayerSheet<void>(context: context, builder: _previewBuilder(card, send));
 
 WidgetBuilder _previewBuilder(ShareCard card, AnimeShareSend? send) {
   final (title, text) = switch (card) {

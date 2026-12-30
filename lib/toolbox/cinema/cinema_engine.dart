@@ -91,7 +91,7 @@ class CinemaEngineState {
 }
 
 class CinemaEngineStreams {
-  const CinemaEngineStreams({required this.position, required this.duration, required this.playing, required this.buffering, required this.completed, required this.error, required this.width, required this.height});
+  const CinemaEngineStreams({required this.position, required this.duration, required this.playing, required this.buffering, required this.completed, required this.error, required this.width, required this.height, this.renderedFrame});
   final Stream<Duration> position;
   final Stream<Duration> duration;
   final Stream<bool> playing;
@@ -100,6 +100,7 @@ class CinemaEngineStreams {
   final Stream<String> error;
   final Stream<int?> width;
   final Stream<int?> height;
+  final Stream<bool>? renderedFrame;
 }
 
 abstract class CinemaEngine {
@@ -126,6 +127,45 @@ abstract class CinemaEngine {
   // 开发者模式首帧时记一次：哪个内核、解码器与版本。
   Future<String> describe();
   Future<void> dispose();
+}
+
+/// 正式内核分两步起播。准备时保持暂停，前台代次和媒体资格由页面复核。
+abstract interface class CinemaPreparedEngine {
+  Future<void> prepareMedia(
+    String uri,
+    Map<String, String> headers, {
+    Duration start = Duration.zero,
+    bool playlist = false,
+    bool local = false,
+  });
+  Future<void> setPlaying(bool play);
+}
+
+/// 仅接收实际画面回执。没有该能力的内核由会话核对媒体时钟推进。
+abstract interface class CinemaRenderedFrame {
+  bool get hasRenderedFrame;
+  /// 最近一次实际送显画面时的媒体位置；未送显或跳转失效后为空。
+  Duration? get renderedFramePosition;
+}
+
+extension CinemaEnginePreparation on CinemaEngine {
+  Future<void> prepareMedia(
+    String uri,
+    Map<String, String> headers, {
+    Duration start = Duration.zero,
+    bool playlist = false,
+    bool local = false,
+  }) {
+    if (this case final CinemaPreparedEngine prepared) {
+      return prepared.prepareMedia(uri, headers, start: start, playlist: playlist, local: local);
+    }
+    return local ? openLocal(uri, start: start) : open(uri, headers, start: start, playlist: playlist);
+  }
+
+  Future<void> setPlaying(bool play) {
+    if (this case final CinemaPreparedEngine prepared) return prepared.setPlaying(play);
+    return state.playing == play ? Future<void>.value() : playOrPause();
+  }
 }
 
 // [人工决策-2026-12-23 19:05:06] 动漫模式按能力启用可选功能，普通影院沿用原接口和内核选择。
@@ -216,7 +256,7 @@ extension CinemaEngineFeatures on CinemaEngine {
 var _mediaKitReady = false;
 
 // mpv（media_kit）：原来的播放器，跳转与缓存的真实状态经 CinemaPlaybackTruth 问 libmpv。
-class CinemaMpvEngine with CinemaEngineExtras implements CinemaEngine {
+class CinemaMpvEngine with CinemaEngineExtras implements CinemaEngine, CinemaPreparedEngine {
   factory CinemaMpvEngine({bool anime = false}) {
     if (!_mediaKitReady) {
       MediaKit.ensureInitialized();
@@ -409,18 +449,30 @@ class CinemaMpvEngine with CinemaEngineExtras implements CinemaEngine {
     await configure('af', () => native.setProperty('af', 'scaletempo2=max-speed=8'));
   }
 
-  Future<void> _openAnime(Media media) async {
-    await (_configured ??= _configureAnime());
-    if (!_disposing) await _player.open(media);
+  Future<void> _open(String uri, Map<String, String> headers, Duration start, {required bool play}) async {
+    final revision = ++_videoRevision;
+    _manualVideoId = null;
+    if (_anime) await (_configured ??= _configureAnime());
+    if (_disposing || revision != _videoRevision) return;
+    final media = Media(uri, httpHeaders: headers, start: start > Duration.zero ? start : null);
+    await _player.open(media, play: play);
   }
 
   @override
-  Future<void> open(String uri, Map<String, String> headers, {Duration start = Duration.zero, bool playlist = false}) {
-    ++_videoRevision;
-    _manualVideoId = null;
-    final media = Media(uri, httpHeaders: headers, start: start > Duration.zero ? start : null);
-    return _anime ? _openAnime(media) : _player.open(media);
-  }
+  Future<void> open(String uri, Map<String, String> headers, {Duration start = Duration.zero, bool playlist = false}) =>
+      _open(uri, headers, start, play: true);
+
+  @override
+  Future<void> prepareMedia(
+    String uri,
+    Map<String, String> headers, {
+    Duration start = Duration.zero,
+    bool playlist = false,
+    bool local = false,
+  }) => _open(local ? _localFile(uri).uri.toString() : uri, headers, start, play: false);
+
+  @override
+  Future<void> setPlaying(bool play) => play ? _player.play() : _player.pause();
 
   @override
   Future<void> seek(Duration target) => _player.seek(target);
@@ -482,18 +534,18 @@ Map<String, String> cinemaSystemHeaders(Map<String, String> headers) => {
 // 系统播放器（video_player：安卓 ExoPlayer、iOS AVPlayer）：每个媒体一个控制器，换媒体时丢掉旧的（旧的事件随之不再来）。
 // 回看缓冲 backBuffer（ExoPlayer 默认不留看过的，真机回看 8 秒要 0.8 秒、不留要约 3 秒）；进度每 tick 问一次（video_player 自己半秒一次，进度条会一顿一顿）。
 // 缓存段问不到（video_player 的 buffered 只给零到往前缓冲的末端），seekable 一直是读不到；跳转计时只有「目标处走起来」，没有原生恢复。
-class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine {
+class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine, CinemaPreparedEngine {
   static const backBuffer = Duration(minutes: 2);
   static const tick = Duration(milliseconds: 250);
 
-  final _positions = StreamController<Duration>.broadcast();
-  final _durations = StreamController<Duration>.broadcast();
-  final _playings = StreamController<bool>.broadcast();
-  final _bufferings = StreamController<bool>.broadcast();
-  final _completions = StreamController<bool>.broadcast();
-  final _errors = StreamController<String>.broadcast();
-  final _widths = StreamController<int?>.broadcast();
-  final _heights = StreamController<int?>.broadcast();
+  final _positions = StreamController<(int, Duration)>.broadcast();
+  final _durations = StreamController<(int, Duration)>.broadcast();
+  final _playings = StreamController<(int, bool)>.broadcast();
+  final _bufferings = StreamController<(int, bool)>.broadcast();
+  final _completions = StreamController<(int, bool)>.broadcast();
+  final _errors = StreamController<(int, String)>.broadcast();
+  final _widths = StreamController<(int, int?)>.broadcast();
+  final _heights = StreamController<(int, int?)>.broadcast();
   final _shown = ValueNotifier<VideoPlayerController?>(null);
 
   @override
@@ -504,6 +556,7 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine {
 
   VideoPlayerController? _controller;
   String? _manualVideoId;
+  int _videoRevision = 0;
   // 各控制器还没回来的 play（释放前等它，见 _drop）。
   final _playing = Expando<Future<void>>();
   String? _uri;
@@ -513,6 +566,11 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine {
   var _rate = 1.0;
   var _volume = 100.0;
   var _seekId = 0;
+  int _mediaRevision = 0;
+  var _seekRevision = 0, _playRevision = 0;
+  var _pendingSeeks = 0;
+  bool _wantsPlay = false, _completed = false;
+  VideoPlayerController? _pendingRate;
   _SystemSeek? _pending;
   var _disposed = false;
 
@@ -555,22 +613,27 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine {
   Future<void> selectVideoTrack(String? id) async {
     final controller = _controller;
     if (controller == null || !capabilities.videoTracks) return;
+    final revision = ++_videoRevision;
     final track = id == null ? null : (await controller.getVideoTracks()).firstWhere((track) => track.id == id);
-    if (!identical(controller, _controller)) return;
+    if (!identical(controller, _controller) || revision != _videoRevision) return;
     await controller.selectVideoTrack(track);
-    if (identical(controller, _controller)) _manualVideoId = id;
+    if (identical(controller, _controller) && revision == _videoRevision) _manualVideoId = id;
   }
+
+  // 旧控制器已移除监听器，异步广播队列里仍可能有换集前一刻的事件。
+  Stream<T> _current<T>(StreamController<(int, T)> events) =>
+      events.stream.where((event) => event.$1 == _mediaRevision).map((event) => event.$2);
 
   @override
   late final CinemaEngineStreams stream = CinemaEngineStreams(
-    position: _positions.stream,
-    duration: _durations.stream,
-    playing: _playings.stream,
-    buffering: _bufferings.stream,
-    completed: _completions.stream,
-    error: _errors.stream,
-    width: _widths.stream,
-    height: _heights.stream,
+    position: _current(_positions),
+    duration: _current(_durations),
+    playing: _current(_playings),
+    buffering: _current(_bufferings),
+    completed: _current(_completions),
+    error: _current(_errors),
+    width: _current(_widths),
+    height: _current(_heights),
   );
 
   @override
@@ -593,37 +656,60 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine {
   String? get currentUri => _uri;
 
   @override
-  Future<void> open(String uri, Map<String, String> headers, {Duration start = Duration.zero, bool playlist = false}) async {
-    _drop();
-    _uri = uri;
-    final controller = VideoPlayerController.networkUrl(
-      Uri.parse(uri),
-      formatHint: playlist ? VideoFormat.hls : null,
-      httpHeaders: cinemaSystemHeaders(headers),
-      videoPlayerOptions: VideoPlayerOptions(backBufferDurationMs: backBuffer.inMilliseconds),
-    );
-    await _initialize(controller, start);
-  }
+  Future<void> open(String uri, Map<String, String> headers, {Duration start = Duration.zero, bool playlist = false}) =>
+      _open(uri, headers, start, playlist: playlist, play: true);
 
   @override
-  Future<void> openLocal(String path, {Duration start = Duration.zero}) async {
-    final file = _localFile(path);
-    _drop();
-    _uri = file.uri.toString();
-    final controller = VideoPlayerController.file(file, videoPlayerOptions: VideoPlayerOptions(backBufferDurationMs: backBuffer.inMilliseconds));
-    await _initialize(controller, start);
-  }
+  Future<void> openLocal(String path, {Duration start = Duration.zero}) =>
+      _open(path, const {}, start, local: true, play: true);
 
-  Future<void> _initialize(VideoPlayerController controller, Duration start) async {
-    _controller = controller;
+  @override
+  Future<void> prepareMedia(
+    String uri,
+    Map<String, String> headers, {
+    Duration start = Duration.zero,
+    bool playlist = false,
+    bool local = false,
+  }) => _open(uri, headers, start, playlist: playlist, local: local, play: false);
+
+  Future<void> _open(
+    String uri,
+    Map<String, String> headers,
+    Duration start, {
+    required bool play,
+    bool playlist = false,
+    bool local = false,
+  }) async {
+    if (_disposed) throw const CinemaEngineException('播放器已关闭');
+    _drop();
+    final file = local ? _localFile(uri) : null;
+    _uri = file?.uri.toString() ?? uri;
+    // 受控准备由页面独占生命周期与常亮，禁用插件自带的前台自动恢复。静音预览保留插件默认行为。
+    final options = VideoPlayerOptions(
+      allowBackgroundPlayback: !play,
+      preventsDisplaySleepDuringVideoPlayback: play,
+      backBufferDurationMs: backBuffer.inMilliseconds,
+    );
+    final controller = _controller = file != null
+        ? VideoPlayerController.file(file, videoPlayerOptions: options)
+        : VideoPlayerController.networkUrl(
+            Uri.parse(uri),
+            formatHint: playlist ? VideoFormat.hls : null,
+            httpHeaders: cinemaSystemHeaders(headers),
+            videoPlayerOptions: options,
+          );
+    final opening = _playRevision;
     controller.addListener(_changed);
     try {
       await controller.initialize();
       if (!identical(_controller, controller)) return;
-      await controller.setPlaybackSpeed(_rate);
+      await setRate(_rate);
+      if (!identical(_controller, controller)) return;
       await controller.setVolume(_volume / 100);
-      if (start > Duration.zero) await controller.seekTo(start);
-      await _play(controller);
+      if (!identical(_controller, controller)) return;
+      if (start > Duration.zero) await seek(start);
+      if (!identical(_controller, controller)) return;
+      if (play && opening == _playRevision) await setPlaying(true);
     } catch (error, stack) {
       campusLog('[CinemaPlayer] action=system_open errorType=${error.runtimeType}\n$stack');
       // 原因交给播放页打码后记（原话里可能有本机代理的口令与上游地址，见 cinemaLogSafe）。
@@ -635,14 +721,45 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine {
     _poll = Timer.periodic(tick, (_) => unawaited(_tick(controller)));
   }
 
-  // video_player（2.14.1，即 pub.dev 最新版）的 play 先等平台调用，回来才起每 100 毫秒问一次位置的定时器；中间被 dispose 的话定时器照起、
+  // video_player 的 play 先等平台调用，回来才起每 100 毫秒问一次位置的定时器；中间被 dispose 的话定时器照起、
   // 之后永远不取消（回调见已释放就返回），控制器一直留在内存里、一直定时唤醒（11-22 Codex 复核）。所以 play 都经这里记下，释放前等它回来（见 _drop）。
-  Future<void> _play(VideoPlayerController controller) => _playing[controller] = controller.play();
+  Future<void> _play(VideoPlayerController controller, int revision) async {
+    final previous = _playing[controller];
+    if (previous != null) {
+      await previous;
+      if (revision != _playRevision || !identical(_controller, controller)) return;
+    }
+    // 在片尾调用插件的 play 会先异步跳回零。提前接管跳转，防止跳转期间暂停后仍执行 play。
+    if (controller.value.position == controller.value.duration) {
+      await seek(Duration.zero);
+      if (revision != _playRevision || !identical(_controller, controller)) return;
+    }
+    // 显式 play 自带一次倍速写入，只有无 play 命令的网络恢复需要补发。
+    _pendingRate = null;
+    final operation = _playing[controller] = controller.play();
+    try {
+      await operation;
+      // 回执晚于暂停时，插件仍会创建计时器。按最新意图关掉本次命令带回的计时器和音频。
+      if (identical(controller, _controller) && revision != _playRevision && !_wantsPlay) {
+        await controller.pause();
+      }
+    } finally {
+      if (identical(_playing[controller], operation)) _playing[controller] = null;
+    }
+  }
 
   // 丢掉上一个媒体的控制器（不再听它的事件）；还有没回来的 play 时等它回来再释放（见 _play）。
   void _drop() {
+    ++_mediaRevision;
+    ++_playRevision;
+    ++_seekRevision;
+    _pendingSeeks = 0;
+    _wantsPlay = false;
+    _pendingRate = null;
+    _completed = false;
     _poll?.cancel();
     _manualVideoId = null;
+    _uri = null;
     final old = _controller;
     _controller = null;
     _shown.value = null;
@@ -650,6 +767,11 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine {
     _position = Duration.zero;
     if (old == null) return;
     old.removeListener(_changed);
+    if (old.value.isInitialized) {
+      unawaited(old.pause().catchError((Object error, StackTrace stack) {
+        campusLog('[CinemaPlayer] action=system_pause errorType=${error.runtimeType}\n$stack');
+      }));
+    }
     final playing = _playing[old] ?? Future<void>.value();
     unawaited(
       playing
@@ -663,20 +785,41 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine {
     final controller = _controller;
     if (controller == null || _disposed) return;
     final old = _value, value = _value = controller.value;
-    if (value.duration != old.duration) _durations.add(value.duration);
-    if (value.isPlaying != old.isPlaying) _playings.add(value.isPlaying);
-    if (value.isBuffering != old.isBuffering) _bufferings.add(value.isBuffering);
-    if (value.isCompleted != old.isCompleted) _completions.add(value.isCompleted);
+    if (value.duration != old.duration) _durations.add((_mediaRevision, value.duration));
+    if (value.isPlaying != old.isPlaying) {
+      _playings.add((_mediaRevision, value.isPlaying));
+      if (value.isPlaying && _wantsPlay && identical(controller, _pendingRate)) {
+        // video_player 在再缓冲时只记 Dart 值。先清标记，防止 setPlaybackSpeed 同步通知重入。
+        _pendingRate = null;
+        unawaited(controller.setPlaybackSpeed(_rate).catchError((Object error, StackTrace stack) {
+          campusLog('[CinemaPlayer] action=resume_rate errorType=${error.runtimeType}\n$stack');
+        }));
+      }
+    }
+    if (value.isBuffering != old.isBuffering) _bufferings.add((_mediaRevision, value.isBuffering));
     if (value.size != old.size) {
       final size = state;
-      _widths.add(size.width);
-      _heights.add(size.height);
+      _widths.add((_mediaRevision, size.width));
+      _heights.add((_mediaRevision, size.height));
     }
-    if (value.hasError && value.errorDescription != old.errorDescription) _errors.add(value.errorDescription ?? '系统播放器出错');
-    _moved(value.position);
+    if (value.hasError && value.errorDescription != old.errorDescription) {
+      _errors.add((_mediaRevision, value.errorDescription ?? '系统播放器出错'));
+    }
+    // seekTo 会在原生回执到达时同时改变位置和完播标记。只有最新跳转可以提交这两个值。
+    if (_pendingSeeks == 0) {
+      if (old.position != value.position) _moved(value.position);
+      if (old.isCompleted != value.isCompleted) _complete(value.isCompleted);
+    }
+  }
+
+  void _complete(bool completed) {
+    if (completed == _completed) return;
+    _completed = completed;
+    _completions.add((_mediaRevision, completed));
   }
 
   Future<void> _tick(VideoPlayerController controller) async {
+    final revision = _seekRevision;
     final Duration? position;
     try {
       position = await controller.position;
@@ -685,13 +828,13 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine {
       if (identical(_controller, controller)) campusLog('[CinemaPlayer] action=system_position errorType=${error.runtimeType}\n$stack');
       return;
     }
-    if (position != null && identical(_controller, controller) && !_disposed) _moved(position);
+    if (position != null && revision == _seekRevision && identical(_controller, controller)) _moved(position);
   }
 
   void _moved(Duration position) {
     if (position == _position) return;
     _position = position;
-    _positions.add(position);
+    _positions.add((_mediaRevision, position));
     final pending = _pending;
     if (pending != null && position >= pending.target + CinemaPlaybackTruth.playingLead && position <= pending.target + CinemaPlaybackTruth.playingWindow) {
       pending.playingMs ??= pending.watch.elapsedMilliseconds;
@@ -702,22 +845,60 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine {
   @override
   Future<void> seek(Duration target) async {
     final controller = _controller;
-    if (controller == null) return;
-    await controller.seekTo(target);
-    _moved(target);
+    if (controller == null || !controller.value.isInitialized) return;
+    final revision = ++_seekRevision;
+    ++_pendingSeeks;
+    try {
+      await controller.seekTo(target);
+      if (!identical(controller, _controller)) return;
+      if (revision != _seekRevision) {
+        // 插件的迟到回执还会覆盖 controller.value。同步回已确认的位置，避免下次 play 误从片尾回零。
+        controller.value = controller.value.copyWith(position: _position, isCompleted: _completed);
+        return;
+      }
+      // 插件在 seekTo 返回时只将目标原样写回 value。真实落点向原生回读，或等后续位置事件。
+      final position = await controller.position;
+      if (revision != _seekRevision || !identical(controller, _controller)) return;
+      ++_seekRevision;
+      if (position == null) throw const CinemaEngineException('未收到播放器位置');
+      final ended = controller.value.duration > Duration.zero && position >= controller.value.duration;
+      controller.value = controller.value.copyWith(position: position, isCompleted: ended);
+      _moved(position);
+      _complete(ended);
+    } finally {
+      if (identical(controller, _controller)) --_pendingSeeks;
+    }
   }
 
   @override
-  Future<void> playOrPause() async {
+  Future<void> playOrPause() => setPlaying(!_value.isPlaying);
+
+  @override
+  Future<void> setPlaying(bool play) async {
     final controller = _controller;
-    if (controller == null) return;
-    await (controller.value.isPlaying ? controller.pause() : _play(controller));
+    final revision = ++_playRevision;
+    _wantsPlay = play;
+    // 再缓冲时 isPlaying 已为 false，原生 playWhenReady 仍需显式撤销。
+    if (controller == null || !controller.value.isInitialized || play && controller.value.isPlaying) return;
+    try {
+      if (play) {
+        await _play(controller, revision);
+      } else {
+        await controller.pause();
+      }
+    } on PlatformException catch (error, stack) {
+      if (!identical(_controller, controller) || revision != _playRevision) return;
+      Error.throwWithStackTrace(CinemaEngineException('${error.code} ${error.message}'), stack);
+    }
   }
 
   @override
   Future<void> setRate(double rate) async {
     _rate = rate;
-    await _controller?.setPlaybackSpeed(rate);
+    final controller = _controller;
+    if (controller == null) return;
+    _pendingRate = controller.value.isPlaying ? null : controller;
+    await controller.setPlaybackSpeed(rate);
   }
 
   @override

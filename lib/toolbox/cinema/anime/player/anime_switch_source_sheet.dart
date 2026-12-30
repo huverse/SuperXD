@@ -19,6 +19,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_overlays.dart';
 import 'package:superxd/toolbox/cinema/cinema_models.dart';
 
 typedef _Choice = ({AnimePlayerSource source, bool automatic});
@@ -42,7 +43,7 @@ Future<({AnimePlayerSource source, bool automatic})?> showAnimeSwitchSourceSheet
 }) {
   final episode = current.episodes.where((item) => item.episodeId == episodeId).singleOrNull;
   if (episode == null) return Future.value();
-  return showCampusSheet<_Choice>(
+  return showAnimePlayerSheet<_Choice>(
     context: context,
     builder: (context) => CampusSheetPanel(
       initialMaxFraction: .88,

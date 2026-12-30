@@ -13,7 +13,6 @@ import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
-import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/cinema/cinema_consent.dart';
@@ -119,7 +118,7 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
     final ref = _ref;
     final rule = widget.service.rule(ref.ruleId);
     if (rule == null) throw const CinemaRuleException('这个源已经下架，换一个源试试');
-    // 源还没同意（换了接口主机或改走转发）当场问（人工决策见 cinema_consent.dart）。
+    // 直接按验签规则取选集，见 cinema_consent.dart。
     final roads = await cinemaChapters(context, widget.service, rule, ref.source, fresh: fresh, cancel: cancel.future, carried: ref.carried);
     if (!mounted || cancel.isCompleted) return roads;
     setState(() => _loaded = (ref, roads));
@@ -197,10 +196,16 @@ class _CinemaDetailPageState extends State<CinemaDetailPage> {
         }
       }
       if (!mounted || intent != _playIntent || _pickingSource || !identical(current, _roads) || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
-      await Navigator.push<void>(
-        context,
-        CampusPageRoute(builder: (_) => CinemaPlayerPage.title(service: widget.service, displayOrientation: widget.displayOrientation, title: widget.title, source: ref, road: road, episode: episode, start: start, roads: roads)),
-      );
+      await CinemaPlayerPage.title(
+        service: widget.service,
+        displayOrientation: widget.displayOrientation,
+        title: widget.title,
+        source: ref,
+        road: road,
+        episode: episode,
+        start: start,
+        roads: roads,
+      ).push(context);
       if (mounted) await (_historyLoad = _reloadHistory());
     } finally {
       if (mounted && intent == _playIntent) {

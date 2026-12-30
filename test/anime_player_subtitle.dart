@@ -21,12 +21,23 @@ class _SubtitleEngine extends Fake implements CinemaEngine, CinemaEngineExtras {
   final captions = StreamController<String>.broadcast(sync: true);
   final selections = <String?>[];
   Duration? delay;
+  int audioCount = 0;
+  String audio = '0';
 
   @override
   CinemaEngineKind get kind => CinemaEngineKind.mpv;
 
   @override
-  CinemaEngineCapabilities get capabilities => const CinemaEngineCapabilities(subtitleTracks: true, subtitleText: true);
+  CinemaEngineCapabilities get capabilities =>
+      CinemaEngineCapabilities(subtitleTracks: true, subtitleText: true, audioTracks: audioCount > 0);
+
+  @override
+  Future<List<CinemaTrack>> audioTracks() async => [
+    for (var i = 0; i < audioCount; i++) CinemaTrack(id: '$i', label: '音轨 $i', selected: audio == '$i'),
+  ];
+
+  @override
+  Future<void> selectAudioTrack(String id) async => audio = id;
 
   @override
   Stream<String> takeSubtitleText() => captions.stream;
@@ -106,6 +117,30 @@ void registerSubtitleTests() {
       final (_, _, next) = await _mount(tester);
       await next.restoreFrom(subtitles);
       expect(next.hasExternalTrack, isFalse);
+    });
+
+    testWidgets('多音轨排在字幕上方，切换后按原生结果高亮，单音轨不占位', (tester) async {
+      final (player, _, subtitles) = await _mount(tester);
+      final host = tester.element(find.byType(Scaffold));
+      player.audioCount = 2;
+      final opened = subtitles.show(host);
+      await tester.pumpAndSettle();
+      expect(tester.getBottomLeft(find.text('音轨 1')).dy, lessThan(tester.getTopLeft(find.text('关闭字幕')).dy));
+      await tester.tap(find.text('音轨 1'));
+      await tester.pumpAndSettle();
+      expect(player.audio, '1');
+      expect(tester.widget<CampusGlassChip>(find.widgetWithText(CampusGlassChip, '音轨 1')).selected, isTrue);
+      await tester.tap(find.byTooltip('关闭面板'));
+      await tester.pumpAndSettle();
+      await opened;
+      player.audioCount = 1;
+      final reopened = subtitles.show(host);
+      await tester.pumpAndSettle();
+      expect(find.text('音轨'), findsNothing);
+      expect(find.text('音轨 0'), findsNothing);
+      await tester.tap(find.byTooltip('关闭面板'));
+      await tester.pumpAndSettle();
+      await reopened;
     });
 
     testWidgets('窄抽屉切换内封、线路附带和本机文件，不重复读取线路字幕', (tester) async {

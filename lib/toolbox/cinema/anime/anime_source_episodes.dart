@@ -28,6 +28,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_downloads_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart' show AnimeContent, AnimeProgressLine, AnimeWidth;
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_overlays.dart';
 
 // 未出现在视口里的分集尚未构建。用同一份分栏布局几何定位，默认保留可见的线路和分段。
 void _revealEpisode(
@@ -818,7 +819,7 @@ class _AnimePlayerEpisodesPanelState extends State<AnimePlayerEpisodesPanel> wit
   String _roadName(AnimePlayerSource source, int i) => source.roadName.trim().isEmpty ? '线路 ${i + 1}' : source.roadName;
 
   Future<void> _pickRoad(BuildContext anchor, List<AnimePlayerSource> roads) async {
-    final selected = await showCampusMenu<AnimePlayerSource>(
+    final selected = await showAnimePlayerMenu<AnimePlayerSource>(
       anchor,
       selected: _road,
       items: [

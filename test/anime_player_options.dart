@@ -47,24 +47,34 @@ class _OptionsEngine extends Fake implements CinemaMpvEngine {
   final engines = <CinemaEngineKind>[];
   final timers = <Duration?>[];
   final presets = <AnimeShaderPreset>[];
-  int external = 0;
+  int external = 0, reads = 0;
+  Completer<List<CinemaTrack>>? reading;
+  Completer<void>? selecting, capturing;
 
   @override
-  Future<List<CinemaTrack>> videoTracks() async => [
-    CinemaTrack(id: 'high', label: '1080p', selected: video.lastOrNull == 'high'),
-    CinemaTrack(id: 'low', label: '480p', selected: video.lastOrNull == 'low'),
-  ];
+  Future<List<CinemaTrack>> videoTracks() async {
+    reads++;
+    if (reading case final pending?) return pending.future;
+    return [
+      CinemaTrack(id: 'high', label: '1080p', selected: video.lastOrNull == 'high'),
+      CinemaTrack(id: 'low', label: '480p', selected: video.lastOrNull == 'low'),
+    ];
+  }
   @override
   Future<List<CinemaTrack>> audioTracks() async => [
     CinemaTrack(id: 'a', label: '音轨甲', selected: audio.lastOrNull != 'b'),
     CinemaTrack(id: 'b', label: '音轨乙', selected: audio.lastOrNull == 'b'),
   ];
   @override
-  Future<void> selectVideoTrack(String? id) async => video.add(id);
+  Future<void> selectVideoTrack(String? id) async {
+    if (selecting case final pending?) return pending.future;
+    video.add(id);
+  }
   @override
   Future<void> selectAudioTrack(String id) async => audio.add(id);
   @override
   Future<Uint8List?> capturePng() async {
+    await capturing?.future;
     final bytes = base64Decode(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
     );
@@ -77,12 +87,15 @@ Future<_OptionsEngine> _open(
   WidgetTester tester, {
   CinemaEngineKind kind = CinemaEngineKind.mpv,
   Future<bool>? shaderResult,
+  _OptionsEngine? player,
+  bool Function()? isCurrent,
+  Future<bool> Function(bool)? onAutoNext,
   ValueNotifier<AnimeShaderPreset>? activePreset,
   DateTime? sleepUntil,
   VoidCallback? onSleepAtEnd,
   ({String stage, String host, int? status})? Function()? lastRequest,
 }) async {
-  final engine = _OptionsEngine(kind);
+  final engine = player ?? _OptionsEngine(kind);
   await tester.pumpWidget(
     MaterialApp(
       theme: campusTheme(),
@@ -96,6 +109,9 @@ Future<_OptionsEngine> _open(
               activePreset: activePreset,
               sleepUntil: sleepUntil,
               onSleepAtEnd: onSleepAtEnd,
+              isCurrent: isCurrent,
+              autoNext: false,
+              onAutoNext: onAutoNext,
               sourceNumber: 1,
               lastRequest: lastRequest,
               onSleep: engine.timers.add,
@@ -121,7 +137,12 @@ Future<_OptionsEngine> _open(
     ),
   );
   await tester.tap(find.text('打开'));
-  await tester.pumpAndSettle();
+  if (engine.reading == null) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+  }
   return engine;
 }
 
@@ -133,8 +154,18 @@ Future<void> _tap(WidgetTester tester, String label) async {
   await tester.pumpAndSettle();
 }
 
-bool _selected(WidgetTester tester, String label) =>
-    tester.widget<CampusGlassChip>(find.widgetWithText(CampusGlassChip, label)).selected;
+Future<void> _press(WidgetTester tester, String label) async {
+  final target = find.text(label);
+  await tester.ensureVisible(target);
+  await tester.pump();
+  await tester.tap(target);
+  await tester.pump();
+}
+
+CampusGlassChip _chip(WidgetTester tester, String label) =>
+    tester.widget<CampusGlassChip>(find.widgetWithText(CampusGlassChip, label));
+
+bool _selected(WidgetTester tester, String label) => _chip(tester, label).selected;
 
 void registerOptionsTests() {
   group('动漫播放设置', () {
@@ -168,9 +199,9 @@ void registerOptionsTests() {
     testWidgets('预设挂载时禁用重复选择，失败选回关闭', (tester) async {
       final pending = Completer<bool>();
       final engine = await _open(tester, shaderResult: pending.future);
-      await tester.tap(find.text('质量'));
-      await tester.pump();
-      await tester.tap(find.text('效率'));
+      await _press(tester, '质量');
+      expect(_chip(tester, '效率').onSelected, isNull);
+      await _press(tester, '效率');
       pending.complete(false);
       await tester.pumpAndSettle();
       expect(engine.presets, [AnimeShaderPreset.quality]);
@@ -240,6 +271,87 @@ void registerOptionsTests() {
       expect(engine.audio, ['b']);
       expect(engine.video, ['low', null]);
       expect(_selected(tester, '音轨乙'), isTrue);
+    });
+
+    testWidgets('设置先播控和清晰度再内核与诊断，倍速比例使用独立入口', (tester) async {
+      await _open(tester, onAutoNext: (_) async => true);
+      double top(String label) => tester.getTopLeft(find.text(label)).dy;
+      const order = ['自动播放下一集', '定时关闭', '清晰度', '播放内核', 'Anime4K', '外部播放', '视频信息'];
+      for (var i = 1; i < order.length; i++) {
+        expect(top(order[i]), greaterThan(top(order[i - 1])));
+      }
+      expect(find.text('倍速'), findsNothing);
+      expect(find.text('画面比例'), findsNothing);
+    });
+
+    testWidgets('轨道读取超时可手动回读，迟到结果不替换新轨道', (tester) async {
+      final stale = Completer<List<CinemaTrack>>();
+      final player = _OptionsEngine(CinemaEngineKind.mpv)..reading = stale;
+      await _open(tester, player: player);
+      expect(_chip(tester, '音轨乙').onSelected, isNotNull);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(player.reads, 1);
+      player.reading = null;
+      await _tap(tester, '重新读取');
+      expect(player.reads, 2);
+      stale.complete(const []);
+      await tester.pumpAndSettle();
+      expect(find.text('480p'), findsOneWidget);
+    });
+
+    testWidgets('选择画质期间只禁用画质，超时后按内核回读恢复选中态', (tester) async {
+      final player = await _open(tester);
+      final stale = player.selecting = Completer<void>();
+      await _press(tester, '480p');
+      expect(_chip(tester, '480p').onSelected, isNull);
+      expect(_chip(tester, '1080p').onSelected, isNull);
+      await _press(tester, '音轨乙');
+      expect(player.audio, ['b']);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(player.reads, 2);
+      expect(_selected(tester, '自动'), isTrue);
+      expect(_chip(tester, '480p').onSelected, isNotNull);
+      player.selecting = null;
+      await _tap(tester, '1080p');
+      stale.complete();
+      await tester.pumpAndSettle();
+      expect(player.video, ['high']);
+      expect(_selected(tester, '1080p'), isTrue);
+      expect(player.reads, 3);
+    });
+
+    testWidgets('截图超时不冻结连播开关，迟到截图不弹出预览', (tester) async {
+      final saved = Completer<bool>();
+      final player = await _open(tester, onAutoNext: (_) => saved.future);
+      final stale = player.capturing = Completer<void>();
+      await _press(tester, '截图');
+      expect(_chip(tester, '截图').onSelected, isNull);
+      await _press(tester, '自动播放下一集');
+      expect(tester.widget<Switch>(find.byType(Switch)).onChanged, isNull);
+      saved.complete(true);
+      await tester.pump();
+      final tile = find.widgetWithText(CampusSwitchTile, '自动播放下一集');
+      expect(tester.widget<CampusSwitchTile>(tile).value, isTrue);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(_chip(tester, '截图').onSelected, isNotNull);
+      stale.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(Image), findsNothing);
+    });
+
+    testWidgets('自定义定时在旧会话失效后不向新会话提交', (tester) async {
+      var current = true;
+      final player = await _open(tester, isCurrent: () => current);
+      await _tap(tester, '自定义分钟');
+      await tester.enterText(find.byType(TextField), '12');
+      current = false;
+      await _tap(tester, '开始定时');
+      expect(player.timers, isEmpty);
+      await _tap(tester, '取消');
+      expect(player.timers, isEmpty);
     });
 
     testWidgets('定时关闭按选定分钟交付，面板收起', (tester) async {

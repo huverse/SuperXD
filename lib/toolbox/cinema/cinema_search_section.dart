@@ -24,7 +24,7 @@ import 'package:superxd/toolbox/cinema/cinema_service.dart';
 const _failureLabels = {CinemaFailureKind.unreachable: '连不上', CinemaFailureKind.refused: '拒绝访问', CinemaFailureKind.broken: '出错'};
 
 // 电影院的「找片」一段（登记在 toolbox_catalog.dart 的电影院 children，id cinema.search）：多源搜索、按片名加年份聚合，没搜时列看过的。
-// 第一次搜前征得同意：片名会直接发给第三方站点（新加的源、换了主机的要重新同意）。是电影院首页 CustomScrollView 里的一段 sliver。
+// 片名按已验签规则发给第三方站点，见 cinema_consent.dart。是电影院首页 CustomScrollView 里的一段 sliver。
 class CinemaSearchSection extends StatefulWidget {
   const CinemaSearchSection({super.key});
   static const sectionId = 'cinema.search';
@@ -94,7 +94,7 @@ class _CinemaSearchSectionState extends State<CinemaSearchSection> {
     if (mounted) setState(() => _history = history);
   }
 
-  // 还没同意过的源先问一次（cinema_consent.dart）；不同意就不搜。
+  // 读取可用的验签规则，保留原有同意接口，见 cinema_consent.dart。
   Future<bool> _consentRules(int generation) async {
     final package = await _service.usable();
     if (!mounted || generation != _generation) return false;
@@ -179,13 +179,16 @@ class _CinemaSearchSectionState extends State<CinemaSearchSection> {
     }
     if (!mounted || visit != _modeEpoch?.value) return;
     final finished = entry.finished;
-    await Navigator.push<void>(
-      context,
-      CampusPageRoute(
-        builder: (_) => CinemaPlayerPage.title(service: _service, displayOrientation: _displayOrientation, title: title, source: source, road: entry.road, episode: finished ? entry.episode + 1 : entry.episode, start: finished ? Duration.zero : entry.position),
-      ),
-    );
-    await _reloadHistory();
+    await CinemaPlayerPage.title(
+      service: _service,
+      displayOrientation: _displayOrientation,
+      title: title,
+      source: source,
+      road: entry.road,
+      episode: finished ? entry.episode + 1 : entry.episode,
+      start: finished ? Duration.zero : entry.position,
+    ).push(context);
+    if (mounted) await _reloadHistory();
   }
 
   // 看过的一条：⋯ 里只有删除（警示色，先确认），只删本机这条记录。

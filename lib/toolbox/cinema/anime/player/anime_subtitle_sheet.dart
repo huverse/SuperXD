@@ -17,6 +17,8 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/toolbox/cinema/anime/danmaku/anime_danmaku_engine.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_options.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_overlays.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 
 AnimeSubtitleTrack _parse(Uint8List bytes) => AnimeSubtitleParser.parse(utf8.decode(bytes));
@@ -125,11 +127,11 @@ class AnimeSubtitleController extends ChangeNotifier {
     await _decode(bytes, revision, _Source.local);
   }
 
-  Future<void> _import() async {
+  Future<void> _import(bool Function()? isCurrent) async {
     _cancelReading();
     final revision = ++_revision;
     final bytes = await pickAnimeSidecar(AnimeSubtitleParser.maxBytes);
-    if (bytes != null) await _decode(bytes, revision, _Source.imported);
+    if (bytes != null && isCurrent?.call() != false) await _decode(bytes, revision, _Source.imported);
   }
 
   Future<void> _decode(Uint8List bytes, int revision, _Source source, {AnimePlayerSidecar? origin}) async {
@@ -216,9 +218,10 @@ class AnimeSubtitleController extends ChangeNotifier {
 
   Widget overlay() => _SubtitleOverlay(key: ObjectKey(this), controller: this);
 
-  Widget panel() => _SubtitlePanel(key: ObjectKey(this), controller: this);
+  Widget panel({bool Function()? isCurrent}) =>
+      _SubtitlePanel(key: ObjectKey(this), controller: this, isCurrent: isCurrent);
 
-  Future<void> show(BuildContext context) => showCampusSheet<void>(
+  Future<void> show(BuildContext context, {bool Function()? isCurrent}) => showAnimePlayerSheet<void>(
     context: context,
     builder: (context) => CampusSheetPanel(
       child: Column(
@@ -237,7 +240,7 @@ class AnimeSubtitleController extends ChangeNotifier {
               ],
             ),
           ),
-          Flexible(child: panel()),
+          Flexible(child: panel(isCurrent: isCurrent)),
         ],
       ),
     ),
@@ -417,15 +420,17 @@ class _SubtitleOverlayState extends State<_SubtitleOverlay> {
 }
 
 class _SubtitlePanel extends StatefulWidget {
-  const _SubtitlePanel({super.key, required this.controller});
+  const _SubtitlePanel({super.key, required this.controller, this.isCurrent});
   final AnimeSubtitleController controller;
+  final bool Function()? isCurrent;
 
   @override
   State<_SubtitlePanel> createState() => _SubtitlePanelState();
 }
 
-class _SubtitlePanelState extends State<_SubtitlePanel> {
+class _SubtitlePanelState extends State<_SubtitlePanel> with AnimePlayerPanelWait {
   AnimeSubtitleController get _controller => widget.controller;
+  bool get _current => mounted && !_controller._disposed && widget.isCurrent?.call() != false;
   late final _offset = TextEditingController(text: '${_controller.offsetMs}');
   List<CinemaTrack> _tracks = const [];
   bool _busy = false, _importing = false, _loading = false, _failed = false;
@@ -442,20 +447,21 @@ class _SubtitlePanelState extends State<_SubtitlePanel> {
   }
 
   Future<void> _enumerate() async {
+    if (!_current || _loading) return;
     setState(() {
       _loading = true;
       _failed = false;
     });
     try {
-      final tracks = await _controller.engine.subtitleTracks();
-      if (!mounted || _controller._disposed) return;
+      final tracks = await waitForNative(_controller.engine.subtitleTracks());
+      if (!_current || tracks == null) return;
       _tracks = tracks;
       if (_controller._source == _Source.embedded) {
         _controller._selected = tracks.where((t) => t.selected).firstOrNull?.id;
       }
     } catch (error, stack) {
       _log('tracks', error, stack);
-      _failed = true;
+      if (_current) _failed = true;
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -469,7 +475,7 @@ class _SubtitlePanelState extends State<_SubtitlePanel> {
   }
 
   Future<void> _run(Future<void> Function() action, {bool importing = false}) async {
-    if (_busy || _controller._disposed) return;
+    if (_busy || !_current) return;
     setState(() {
       _busy = true;
       _importing = importing;
@@ -478,7 +484,7 @@ class _SubtitlePanelState extends State<_SubtitlePanel> {
       await action();
     } catch (error, stack) {
       _log(importing ? 'import' : 'change', error, stack);
-      if (mounted) showCampusToast(context, importing ? '选择 4 MiB 以内的 UTF-8 字幕' : '字幕设置未生效');
+      if (mounted && _current) showCampusToast(context, importing ? '选择 4 MiB 以内的 UTF-8 字幕' : '字幕设置未生效');
     } finally {
       if (mounted) {
         _offset.text = '${_controller.offsetMs}';
@@ -512,7 +518,11 @@ class _SubtitlePanelState extends State<_SubtitlePanel> {
         child: CampusSlider(
           label: label,
           value: ((value - min) / (max - min)).clamp(0.0, 1.0),
-          onChanged: (fraction) => change(min + (fraction * divisions).round() * (max - min) / divisions),
+          onChanged: !_current
+              ? null
+              : (fraction) {
+                  if (_current) change(min + (fraction * divisions).round() * (max - min) / divisions);
+                },
         ),
       ),
     ],
@@ -533,7 +543,7 @@ class _SubtitlePanelState extends State<_SubtitlePanel> {
       trailing: selected
           ? CampusIcon(CampusIcons.success, color: CampusPalette.of(context).accentText)
           : const SizedBox.shrink(),
-      onTap: _busy || _loading ? null : () => _run(change),
+      onTap: _busy || _loading || !_current ? null : () => _run(change),
     ),
   );
 
@@ -555,7 +565,7 @@ class _SubtitlePanelState extends State<_SubtitlePanel> {
   @override
   Widget build(BuildContext context) {
     final c = _controller;
-    final busy = _busy || _loading;
+    final busy = _busy || _loading || !_current;
     final hasTracks = c.engine.capabilities.subtitleTracks || c.hasExternalTrack;
     return SingleChildScrollView(
       primary: false,
@@ -564,6 +574,8 @@ class _SubtitlePanelState extends State<_SubtitlePanel> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (c.engine.capabilities.audioTracks)
+            AnimePlayerTracks(player: c.engine, audio: true, multipleOnly: true, isCurrent: () => _current),
           if (hasTracks)
             CampusSettingGroup(
               rows: [
@@ -605,7 +617,7 @@ class _SubtitlePanelState extends State<_SubtitlePanel> {
                   ),
                 ),
               OutlinedButton(
-                onPressed: busy ? null : () => _run(c._import, importing: true),
+                onPressed: busy ? null : () => _run(() => c._import(widget.isCurrent), importing: true),
                 child: CampusBusyContent(
                   busy: _importing,
                   label: '导入字幕',

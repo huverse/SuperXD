@@ -41,12 +41,13 @@ import 'package:superxd/toolbox/cinema/anime/player/anime_playback_session.dart'
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_controls.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_options.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_overlays.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_shader_assets.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_switch_source_sheet.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_syncplay_sheet.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 import 'package:superxd/toolbox/cinema/cinema_models.dart';
-import 'package:superxd/toolbox/cinema/cinema_player_controls.dart';
+import 'package:superxd/toolbox/cinema/cinema_player_chrome.dart';
 import 'package:superxd/toolbox/cinema/cinema_player_page.dart' show CinemaSaveSchedule;
 
 export 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
@@ -161,6 +162,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     aliases: [args.subject.title, ...args.subject.aliases],
     episode: _episode,
     state: () => _current?.engine.state ?? const CinemaEngineState(),
+    baseRate: () => _current?.baseRate ?? 1,
     seek: _seek,
     setPlaying: _play,
     setRate: (rate) => _rate(rate, fromRoom: true),
@@ -180,6 +182,16 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     if (_alive) setState(() {});
   });
   final _stageKey = GlobalKey();
+  final _chrome = GlobalKey<PlayerChromeState>();
+  bool _locked = false;
+  late final _overlays = AnimePlayerOverlays(
+    service: widget.service,
+    session: () => _current,
+    alive: () => _alive,
+    onChanged: () {
+      if (_alive) setState(() {});
+    },
+  );
   final _pages = PageController();
   AnimePlayerTab _tab = AnimePlayerTab.episodes;
   AnimePlayerTab? _drawer;
@@ -190,6 +202,8 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   bool get _autoNext => _autoNextOverride ?? _current?.settings.readDefault(AnimeDefault.autoNext) ?? false;
   AnimePlayerSource? _switching;
   bool _cancelled = false;
+  AnimePlaybackSession? _autoNextOrigin;
+  int _positionRevision = 0;
   late List<AnimePlayerSource> _sources = args.sources;
   bool get _online => args.offline == null;
   bool get _incognito => _current?.settings.incognito ?? widget.service?.settings.incognito ?? true;
@@ -199,8 +213,10 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   AnimeShaderPreset get _preset => _activePreset.value;
   set _preset(AnimeShaderPreset value) => _activePreset.value = value;
   bool _sleepExpired = false;
+  bool _wantsPlayback = true;
+  int _intentRevision = 0;
   int _backgroundGeneration = 0;
-  bool get _canPlay => _foreground && !_sleepExpired;
+  bool get _canPlay => _alive && _foreground && !_sleepExpired;
   bool _canResume(int generation) => _canPlay && generation == _backgroundGeneration;
   AnimePlaybackSession? _applying;
   bool _brokenShader = false;
@@ -212,7 +228,8 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   AnimePlayerSource? _undoSource;
   bool _wasPlaying = false;
   bool get _alive => mounted && !_leaving;
-  bool get _available => _alive && !_opening && _current != null && _error == null;
+  bool get _available => _alive && _current != null && _error == null;
+  bool _ownsPanel(AnimePlaybackSession session) => _overlays.valid && session == _current;
   List<AnimeEpisode> get _episodes => _source?.episodes ?? [_episode];
   int get _index => _episodes.indexWhere((e) => e.episodeId == _episode.episodeId && e.seasonId == _episode.seasonId);
   AnimeEpisode? get _nextEpisode {
@@ -222,7 +239,18 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
 
   // [人工决策-2026-12-24 17:20:00] 不区分脚本、网页和直链，倒数和实际连播都复核来源与离线成品。
   bool _canContinue(AnimePlayerSource? source, AnimeEpisode episode) =>
+      _available && _canPlay && !_sleep.atEnd && _autoNext &&
+      _drawer == null && !_overlays.active && !_locked && _chrome.currentState?.holding != true &&
+      ModalRoute.isCurrentOf(context) == true &&
+      _current!.input.isAuthorized && !_current!.provisionalPosition &&
+      widget.autoNextAllowed?.call() != false &&
       source?.canAutoPlayEpisode(episode) == true && args.canAutoContinue(_episode, episode);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _overlays.attach(context);
+  }
 
   @override
   void initState() {
@@ -237,20 +265,25 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
         if (!active && _current != null) {
           unawaited(finishAnimePlayer('cast_release', _current!.input.releaseCast));
         }
-        for (final engine in [_current?.engine, _candidate?.engine].whereType<AnimeOhosMediaEngine>()) {
-          unawaited(_action(() => engine.muteForCast(active || engine == _candidate?.engine && _switching != null)));
+        if (_current?.engine case final AnimeOhosMediaEngine engine) {
+          unawaited(_action(() => engine.muteForCast(active)));
         }
       });
       _castTimer = Timer.periodic(const Duration(seconds: 5), (_) {
         if (_available && _current!.playing) _syncCast();
       });
     }
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    _wantsPlayback = _foreground;
     _lifecycle = AppLifecycleListener(
+      onInactive: _background,
       onPause: _background,
       onHide: _background,
       onResume: () {
-        _foreground = true;
-        if (_available && _canPlay) {
+        if (!_alive || _foreground) return;
+        setState(() => _foreground = true);
+        if (_available && !_opening && _canPlay) {
           unawaited(_room.resume(_episode));
           if (_current!.duration > Duration.zero) _offerInvitation(_current!);
         }
@@ -262,26 +295,30 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
 
   void _background() {
     if (!_foreground) return;
+    _chrome.currentState?.cancelInteraction();
     _foreground = false;
+    _setIntent(false);
     _backgroundGeneration++;
     _room.suspend();
     _syncAwake();
     unawaited(_saves.now());
-    // 播放回执可能仍在途。当前会话总是排队暂停，轮到命令执行时再读内核状态。
+    // 再缓冲和起播超时都可能留下原生播放意图，即使时钟已停也要暂停。
     if (_current case final session?) unawaited(_action(() => session.setPlaying(false)));
-    _pauseCandidate();
     _syncCast();
+    if (_alive) setState(() {});
   }
 
-  void _pauseCandidate() {
-    // 等待画面或恢复字幕时，候选的媒体时钟可能还未启动，直接检查内核。
-    if (_candidate case final next? when next.engine.state.playing) {
+  void _setIntent(bool play) {
+    _intentRevision++;
+    _wantsPlayback = play;
+    // 候选准备中若还没起播，open 内部会在真正起播前重新读取意图。
+    if (_candidate case final next? when !play) {
       unawaited(_action(() => next.setPlaying(false)));
     }
   }
 
   void _syncAwake() {
-    final awake = _alive && _canPlay && (_opening || _error == null && _current?.playing == true);
+    final awake = _canPlay && _wantsPlayback && (_opening || _error == null && _current?.playing == true);
     if (_awake == awake) return;
     _awake = awake;
     final set = widget.setAwake;
@@ -294,8 +331,11 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
 
   Future<void> _fullscreenMode(bool on) async {
     if (!_alive || on == _fullscreen) return;
+    _chrome.currentState?.cancelInteraction();
     setState(() {
       _fullscreen = on;
+      _drawer = null;
+      _locked = false;
       _rotationLocked = true;
     });
     DisplayLease? acquired;
@@ -318,7 +358,11 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       logAnimePlayer('fullscreen', error, stack);
       if (on && mounted && _lease == acquired) {
         _lease = null;
-        setState(() => _fullscreen = false);
+        setState(() {
+          _fullscreen = false;
+          _drawer = null;
+          _locked = false;
+        });
         showCampusToast(context, '无法切换全屏');
       }
     }
@@ -348,24 +392,26 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     }
   }
 
-  Future<Duration> _resume(AnimeEpisode episode, AnimeSettings settings) async {
-    if (!settings.incognito) {
-      final progress = await widget.workspace.loadProgress(episode.subjectId, episode.episodeId);
-      if (progress == null || progress.seasonId != null && progress.seasonId != episode.seasonId) return Duration.zero;
-      if (progress.completed) _knownWatched.add((episode.seasonId, episode.episodeId));
-      if (!progress.playbackCompleted && progress.positionMs > 0) {
-        _compareDuration = Duration(
-          milliseconds: progress.cutDurationMs > 0 ? progress.cutDurationMs : progress.durationMs,
-        );
-        return Duration(milliseconds: progress.positionMs);
-      }
+  Future<Duration> _resume(AnimeEpisode episode, AnimeSettings settings, {required bool initial}) async {
+    // 显式 0 是从头播放。历史入口同时携带这次起点对应的来源、季、集和剪辑快照。
+    final start = initial ? args.start : null;
+    if (settings.incognito) return start ?? Duration.zero;
+    final snapshot = initial ? args.resumeProgress : null;
+    if (snapshot == null && start != null) return start;
+    final progress = snapshot ?? await widget.workspace.loadProgress(episode.subjectId, episode.episodeId);
+    if (!_alive || progress == null || progress.seasonId != null && progress.seasonId != episode.seasonId) {
+      return Duration.zero;
     }
-    return Duration.zero;
+    if (progress.completed) _knownWatched.add((episode.seasonId, episode.episodeId));
+    final position = start ?? (progress.playbackCompleted ? Duration.zero : Duration(milliseconds: progress.positionMs));
+    if (position <= Duration.zero) return Duration.zero;
+    _compareDuration = Duration(milliseconds: progress.cutDurationMs > 0 ? progress.cutDurationMs : progress.durationMs);
+    return position;
   }
 
   // 在切换前截取原线路的单条记录，异步等待时不再读可变的当前集。
   (AnimePlayerInput, int, int)? _lastSave;
-  final _completed = <String>{};
+  final _completed = <(String, String)>{};
   bool _widgetDirty = false;
 
   // 定时写只记脏标记。暂停、切集或退到后台时才让桌面回读最近一次成功写入。
@@ -377,7 +423,8 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
 
   Future<void> _save({bool seek = false}) async {
     final session = _current;
-    if (session == null || session.settings.incognito) return;
+    // 换到较短剪辑的临时片尾没有观看证据，保留上一条可续播记录。
+    if (session == null || session.settings.incognito || session.provisionalPosition) return;
     final input = session.input, episode = input.episode;
     final duration = math.max(0, session.duration.inMilliseconds);
     final elapsed = math.max(0, session.position.inMilliseconds);
@@ -406,7 +453,8 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       positionMs: position,
       durationMs: duration,
       cutDurationMs: duration,
-      completed: finished,
+      completed: finished || _knownWatched.contains((episode.seasonId, episode.episodeId)),
+      playbackCompleted: finished,
       nextEpisode:
           next != null &&
               next.seasonId == episode.seasonId &&
@@ -428,7 +476,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       _widgetDirty = true;
       _publishProgress(session, publish);
       if (record.completed && _alive && _knownWatched.add((episode.seasonId, episode.episodeId))) setState(() {});
-      if (record.completed && completed != null && _completed.add(record.episodeId)) {
+      if (finished && completed != null && _completed.add((episode.seasonId, episode.episodeId))) {
         unawaited(finishAnimePlayer('track_episode', () => completed(record)));
       }
     } catch (error, stack) {
@@ -439,20 +487,21 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   }
 
   void _changed(AnimePlaybackSession session) {
-    if (!_alive || session != _current) return;
+    if (!_alive) return;
+    if (_current == null && session == _candidate && session.waitingForPlay) setState(() {});
+    if (session != _current) return;
     // 播放命令超时后，原生仍可能迟报起播。只在状态从暂停转为播放时补停，
     // 同一状态的重复回调、缓冲更新和暂停失败都不触发重试。
-    if (!_canPlay && !_wasPlaying && session.playing) {
+    if ((!_canPlay || !_wantsPlayback) && !_wasPlaying && session.playing) {
       unawaited(_action(() => session.setPlaying(false)));
     }
-    if (!_opening && _wasPlaying && !session.playing) unawaited(_saves.now());
+    if (_wasPlaying && !session.playing) unawaited(_saves.now());
     _wasPlaying = session.playing;
-    if (_opening) return;
     if (session.failed) {
       _error = AnimePlayerDiagnostics.failure(session.input.lastRequest);
       session.recordRoute(false);
       _room.suspend();
-    } else {
+    } else if (!_opening) {
       _checkDuration(session);
       _room.syncBuffering();
     }
@@ -474,6 +523,8 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!_available ||
           !_canPlay ||
+          _locked ||
+          _opening ||
           _current != session ||
           _offeredInvitation ||
           ModalRoute.isCurrentOf(context) != true) {
@@ -490,7 +541,13 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     if (duration <= Duration.zero || _announced == duration) return;
     _announced = duration;
     if (_canPlay) unawaited(_room.resume(_episode));
+    if (_locked) return;
     _offerInvitation(session);
+    _cutNotice(session);
+  }
+
+  void _cutNotice(AnimePlaybackSession session) {
+    final duration = session.duration;
     final previous = _compareDuration;
     final diff = cinemaCutDiffers(previous ?? Duration.zero, duration);
     final undo = _undoSource;
@@ -505,7 +562,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
         '这个番源可能是别的剪辑，已按秒数续播',
         action: '按比例',
         onAction: () {
-          if (_available && session == _current && _room.canSeek) unawaited(_action(() => _seek(target)));
+          if (_available && !_locked && session == _current && _room.canSeek) unawaited(_action(() => _seek(target)));
         },
       );
     } else if (undo != null) {
@@ -514,18 +571,28 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
         '已切换至${_source!.name}',
         action: '撤销',
         onAction: () {
-          if (_available && session == _current) unawaited(_switch(undo));
+          if (_available && !_locked && session == _current) unawaited(_switch(undo));
         },
       );
     }
   }
 
+  void _lockChanged(bool value) {
+    if (!_alive || _locked == value) return;
+    setState(() => _locked = value);
+    if (value) hideCampusToast();
+    if (!value && _available && !_opening && _canPlay && _current!.duration > Duration.zero) {
+      _offerInvitation(_current!);
+      _cutNotice(_current!);
+    }
+  }
+
   void _cancelSwitch() {
-    if (!_opening || _cancelled || _current != null && _switching == null) return;
+    if (!_opening || _cancelled) return;
     _cancelled = true;
     // close 会唤醒 prepare，同时释放已到手的租约，迟到的租约在 resolve 内归还。
     final pending = _candidate;
-    if (pending != null) unawaited(pending.close());
+    if (pending != null) unawaited(pending.close(release: pending.input != _current?.input));
   }
 
   Future<void> _open(
@@ -534,26 +601,27 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     CinemaEngineKind? kind,
     bool automatic = false,
     bool autoNext = false,
-    bool reload = false,
   }) async {
     if (!_alive || _opening) return;
+    if (autoNext && !_canContinue(source, episode)) return;
+    _chrome.currentState?.cancelInteraction();
     final generation = _backgroundGeneration;
+    final intent = _intentRevision;
     final old = _current;
+    final positionRevision = _positionRevision;
+    _autoNextOrigin = autoNext ? old : null;
     final changeEngine = kind != null && old != null && !old.failed;
     final same =
         old != null &&
+        episode.subjectId == old.input.episode.subjectId &&
         episode.episodeId == old.input.episode.episodeId &&
         episode.seasonId == old.input.episode.seasonId;
-    // 同集换源双路交接。切集和更换内核沿用暂停旧会话的行为。
-    final switching = same && source != null && source != _source && !changeEngine && !old.failed;
+    // 所有候选均独立静音准备。交接前旧画面保留操作权，暂停、退后台和定时优先于起播请求。
     _switching = _online && source != _source && !changeEngine ? source : null;
     _cancelled = false;
-    void checkSwitch() {
-      if (_cancelled) throw const _SwitchCancelled();
-    }
-
-    final wasPlaying = old?.playing ?? false;
-    final resume = !same || reload || old.failed || wasPlaying;
+    final resume = !same || old.failed || old.playing && _wantsPlayback;
+    bool shouldPlay() =>
+        !_cancelled && (intent == _intentRevision ? _canResume(generation) && resume : _canPlay && _wantsPlayback);
     final input = changeEngine
         ? old.input
         : AnimePlayerInput(
@@ -562,17 +630,24 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
             args.downloadFor(episode),
             autoNext: autoNext,
           );
+    void checkSwitch() {
+      if (_cancelled || !_alive || widget.canSave?.call() == false ||
+          autoNext && (_current != old || positionRevision != _positionRevision ||
+              !_canResume(generation) || !_canContinue(source, episode))) {
+        throw const _SwitchCancelled();
+      }
+      if (!input.isAuthorized) throw StateError('播放授权已失效');
+    }
+
     _opening = true;
     _room.suspend();
     _syncAwake();
     setState(() {});
     campusLog('[AnimePlayer] action=open offline=${args.offline != null} switching=${old != null}');
     AnimePlaybackSession? pending;
+    bool pausedForHandover = false;
     try {
       if (old != null) {
-        if (!switching && old.playing) await old.setPlaying(false);
-        if (!_alive) return;
-        if (!switching) _syncCast();
         await Future.wait<void>([_saves.now(), old.comments.flushSettings(), widget._history.synchronized(() async {})]);
         if (!_alive) return;
       }
@@ -591,18 +666,15 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
           volumeOnLeft: settings.readDefault(AnimeDefault.volumeOnLeft),
         );
       }
-      _compareDuration = same ? old.duration : null;
-      final target = same ? old.position : (old == null ? args.start : null) ?? await _resume(episode, settings);
+      _compareDuration = same ? old.handoverDuration : null;
+      // 首次打开失败或取消后，选集面板仍可直接打开其他分集。
+      final initial = old == null && episode.subjectId == args.episode.subjectId &&
+          episode.seasonId == args.episode.seasonId && episode.episodeId == args.episode.episodeId;
+      final target = same ? old.handoverPosition : await _resume(episode, settings, initial: initial);
       if (!_alive) return;
       checkSwitch();
       // 保存上一集、读取续播位置时用户可能已离开或关闭自动联网。
-      if (autoNext &&
-          (!_canResume(generation) ||
-              !settings.readDefault(AnimeDefault.autoNext) ||
-              widget.autoNextAllowed?.call() == false ||
-              !_canContinue(source, episode))) {
-        throw StateError('连播已取消');
-      }
+      if (autoNext && !settings.readDefault(AnimeDefault.autoNext)) throw const _SwitchCancelled();
       final selected = kind ?? _kind;
       AnimePlaybackSession makeCandidate() {
         late final AnimePlaybackSession next;
@@ -611,6 +683,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
           engine: widget.createEngine(selected),
           settings: settings,
           workspace: widget.workspace,
+          canSave: widget.canSave,
           now: widget.now,
           onState: () => _changed(next),
           onEnded: () {
@@ -634,7 +707,6 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
           danmakuAutoAllowed: () => _alive && _foreground && (widget.danmakuAutoAllowed?.call() ?? true),
           sendChat: widget.openSyncplay == null ? null : _room.sendChat,
         );
-        next.comments.canSave = widget.canSave;
         return next;
       }
 
@@ -642,11 +714,6 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       while (true) {
         next = makeCandidate();
         _candidate = pending = next;
-        // 换源准备中的候选内核也会在播放前静音，旧投屏断开时再按新状态恢复。
-        if ((_casting || switching) && next.engine is AnimeOhosMediaEngine) {
-          await (next.engine as AnimeOhosMediaEngine).muteForCast(true);
-          if (!_alive) return;
-        }
         checkSwitch();
         // mpv 的 VideoController 在下一帧后初始化，旧画面静止时也要调度这一帧。
         setState(() {});
@@ -654,21 +721,16 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
         await next.prepare(input.resolve(widget.offlineHls), const Duration(seconds: 65));
         if (!_alive) return;
         checkSwitch();
-        // 系统内核会在 open 中开始播放，先将候选静音。鸿蒙在 create 前由 muteForCast 记住静音请求。
-        if (switching && next.engine is! AnimeOhosMediaEngine) {
-          await next.prepare(next.engine.setVolume(0), const Duration(seconds: 5));
-          if (!_alive) return;
-          checkSwitch();
-        }
-        final start = switching ? old.position : target;
+        final start = same ? old.handoverPosition : target;
         _comparePosition = start;
         try {
           await next.prepare(
             next.open(
               start.isNegative ? Duration.zero : start,
-              play: () => resume && _canResume(generation),
-              rate: old?.engine.state.rate ?? settings.readDefault(AnimeDefault.playbackSpeed),
-              volume: switching ? 0 : old?.engine.state.volume ?? 100,
+              play: shouldPlay,
+              previousDuration: _compareDuration,
+              rate: old?.baseRate ?? settings.readDefault(AnimeDefault.playbackSpeed),
+              volume: 0,
             ),
             const Duration(seconds: 45),
           );
@@ -683,7 +745,6 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       if (!_alive) return;
       checkSwitch();
       if (same) {
-        next.comments.inheritFrom(old.comments);
         try {
           await next.prepare(next.subtitles.restoreFrom(old.subtitles), const Duration(seconds: 5));
         } catch (error, stack) {
@@ -694,27 +755,44 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
         if (!_alive) return;
       }
       checkSwitch();
-      if (switching) {
-        // 到达这里已有真实首帧。等待期间旧线路继续走时，明显落后才补一次校准。
-        if ((next.position - old.position).abs() > const Duration(seconds: 1)) {
-          await next.prepare(next.seek(old.position), const Duration(seconds: 5));
-          if (!_alive) return;
+      const limit = Duration(seconds: 5);
+      if (old != null && !old.failed) {
+        // 旧路暂停也排在用户手选倍速之后。临时长按和房间纠偏从不参与这里的继承。
+        pausedForHandover = old.playing;
+        await next.prepare(old.setPlaying(false, handover: true), limit);
+        checkSwitch();
+        if (next.baseRate != old.baseRate) {
+          await next.prepare(next.setRate(old.baseRate), limit);
           checkSwitch();
         }
-        _comparePosition = old.position;
-        if (old.playing) await next.prepare(old.setPlaying(false), const Duration(seconds: 5));
-        if (!_alive) return;
-        checkSwitch();
-        if (next.engine case final AnimeOhosMediaEngine engine) await engine.muteForCast(_casting);
-        await next.prepare(next.engine.setVolume(old.engine.state.volume), const Duration(seconds: 5));
-        if (!_alive) return;
+        if (same) {
+          _comparePosition = old.handoverPosition;
+          if ((next.handoverPosition - _comparePosition).abs() > const Duration(seconds: 1)) {
+            await next.prepare(next.seek(_comparePosition, handover: true), limit);
+            checkSwitch();
+          }
+        }
+      }
+      if (next.engine case final AnimeOhosMediaEngine engine when _casting) {
+        await next.prepare(engine.muteForCast(true), limit);
         checkSwitch();
       }
-      if (!_canResume(generation)) await next.setPlaying(false);
-      if (!_alive) return;
+
+      bool mayStart() => shouldPlay() && !next.clampedToEnd;
+      if (next.engine.state.playing != mayStart()) {
+        await next.prepare(next.setPlaying(mayStart(), canPlay: mayStart), limit);
+      }
       checkSwitch();
-      next.activate(() => showCampusToast(context, input.download == null ? '未能读取线路字幕' : '未能读取离线字幕'));
+      final volume = old?.engine.state.volume ?? 100.0;
+      _chrome.currentState?.cancelInteraction();
+      _overlays.dismiss();
+      next.activate(
+        () => showCampusToast(context, input.download == null ? '未能读取线路字幕' : '未能读取离线字幕'),
+        previous: old?.comments,
+      );
+      _autoNextOrigin = null;
       _current = next;
+      _wantsPlayback = mayStart();
       _candidate = null;
       _kind = selected;
       _source = source;
@@ -734,6 +812,9 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       _restoreEnhancement(next);
       setState(() {});
       if (old != null) unawaited(old.close(release: !changeEngine));
+      // 提交后才归还音量。以暂停状态接管的媒体也要能在下次手动播放时正常出声。
+      await _action(() => next.command(() => next.engine.setVolume(volume)));
+      if (!_alive || _current != next || !input.isAuthorized) return;
       if (kind != null) {
         await _saveDefault(AnimeDefault.playbackEngine, selected.index);
         if (!_alive || _current != next) return;
@@ -744,14 +825,18 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
         await finishAnimePlayer(
           'confirm_source',
           () => widget._history.synchronized(() async {
-            if (canSave?.call() != false) await confirm();
+            if (_alive && _current == next && !next.failed && input.isAuthorized && canSave?.call() != false) {
+              await confirm();
+            }
           }),
         );
       }
       campusLog('[AnimePlayer] action=opened engine=${selected.name}');
     } catch (error, stack) {
       if (!mounted || _leaving) return;
-      if (!_cancelled) {
+      _autoNextOrigin = null;
+      final cancelled = _cancelled || error is _SwitchCancelled;
+      if (!cancelled) {
         logAnimePlayer('open', error, stack);
         pending?.recordRoute(false);
       }
@@ -766,10 +851,10 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       }
       if (old != null && !old.failed) {
         if (_canPlay) unawaited(_room.resume(old.input.episode));
-        if (wasPlaying) unawaited(_action(() => _resumePlaying(old, generation)));
-        if (!_cancelled) showCampusToast(context, '切换失败，已保留原视频');
+        if (pausedForHandover && _wantsPlayback) unawaited(_action(() => _resumePlaying(old, generation)));
+        if (!cancelled && !_locked) showCampusToast(context, '切换失败，已保留原视频');
       } else {
-        _error = _cancelled && old == null
+        _error = cancelled && old == null
             ? '已停止打开'
             : _online
             ? AnimePlayerDiagnostics.failure(input.lastRequest)
@@ -785,40 +870,47 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       await operation();
     } catch (error, stack) {
       logAnimePlayer('control', error, stack);
-      if (mounted && !_leaving) showCampusToast(context, '操作失败，请重试');
+      if (mounted && !_leaving && !_locked) showCampusToast(context, '操作失败，请重试');
     }
   }
 
   Future<void> _seek(Duration target) async {
     if (!_available) return;
     final session = _current!;
+    _positionRevision++;
+    if (session == _autoNextOrigin) _cancelSwitch();
     await session.seek(target);
     if (!_available || session != _current) return;
     _syncCast();
     await _save(seek: true);
-    if (_available && session == _current) await _room.updatePlayback(doSeek: true);
+    if (_available && !_opening && session == _current) await _room.updatePlayback(doSeek: true);
   }
 
   Future<void> _resumePlaying(AnimePlaybackSession session, int generation) =>
-      session.setPlaying(true, canPlay: () => _available && session == _current && _canResume(generation));
+      session.setPlaying(true, canPlay: () => _available && _wantsPlayback && session == _current && _canResume(generation));
 
   Future<void> _play(bool play) async {
     if (!_available || play && !_canPlay) return;
     final generation = _backgroundGeneration;
     final session = _current!;
+    _setIntent(play);
+    // 暂停在零点换源时，用户恢复播放才允许静音候选开始走时。
+    if (_candidate case final next? when play) unawaited(_action(next.resumeForFrame));
+    _syncAwake();
     await (play ? _resumePlaying(session, generation) : session.setPlaying(false));
-    if (_available && session == _current && generation == _backgroundGeneration) await _room.updatePlayback();
+    if (_available && !_opening && session == _current && generation == _backgroundGeneration) await _room.updatePlayback();
   }
 
   Future<void> _rate(double rate, {bool fromRoom = false, bool remember = false}) async {
     if (!_available) return;
     final session = _current!;
-    await session.setRate(rate);
+    await session.setRate(rate, temporary: !remember);
     if (!_alive || session != _current || session.failed) return;
+    if (remember) setState(() {});
     // 手选倍速的内核回执可能与换集交叠。此时仍应记住选择，但不再向房间广播旧集状态。
     if (_available) _syncCast();
     await Future.wait<void>([
-      if (_available && !fromRoom) _room.updatePlayback(rateChanged: true),
+      if (_available && !_opening && !fromRoom && remember) _room.updatePlayback(rateChanged: true),
       if (remember) _saveDefault(AnimeDefault.playbackSpeed, rate),
     ]);
   }
@@ -832,7 +924,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     try {
       await session.comments.show(context);
     } finally {
-      if (pause) await _resumePlaying(session, generation);
+      if (pause && _ownsPanel(session)) await _resumePlaying(session, generation);
     }
   }
 
@@ -944,14 +1036,14 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
 
   void _sleepNow() {
     if (!_alive) return;
+    _setIntent(false);
     setState(() => _sleepExpired = true);
     _room.suspend();
     _syncAwake();
-    _pauseCandidate();
     unawaited(
       _action(() async {
         await _current?.setPlaying(false);
-        if (mounted && !_leaving) showCampusToast(context, '定时已到，播放已暂停');
+        if (mounted && !_leaving && !_locked) showCampusToast(context, '定时已到，播放已暂停');
       }),
     );
   }
@@ -1085,7 +1177,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     if (!input.canCast || !_foreground || !_available || session != _current) return;
     var target = AnimeExternalPlayer.system;
     if (campusIsIos) {
-      final selected = await showCampusSheet<AnimeExternalPlayer>(
+      final selected = await showAnimePlayerSheet<AnimeExternalPlayer>(
         context: context,
         builder: (context) => CampusSheetPanel(
           child: ListView(
@@ -1145,7 +1237,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
 
   Widget _options(AnimePlaybackSession session, {BuildContext? sheet}) {
     void action(VoidCallback run) {
-      if (session != _current || !_alive) return;
+      if (!_ownsPanel(session)) return;
       if (sheet == null) {
         run();
       } else {
@@ -1179,15 +1271,13 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       onAutoNext: _setAutoNext,
       filterHlsAds: _filterHlsAdsOverride ?? session.settings.filterHlsAds,
       onFilterHlsAds: session.input.onlineHls ? _setFilterHlsAds : null,
-      fit: _fit,
-      onFit: _setFit,
+      isCurrent: () => _ownsPanel(session),
       gestures: _gestures,
       onGestures: _setGestures,
       rotationLocked: _rotationLocked,
       onRotationLock: sheet == null && _fullscreen && _lease != null && !campusIsOhos ? _lockRotation : null,
       mirrored: _mirrored,
       onMirror: (value) => setState(() => _mirrored = value),
-      onRate: (value) => _rate(value, remember: true),
       onOpEd: () => action(_opEd),
       onReload: () => action(_reload),
       onSyncplay: widget.openSyncplay == null ? null : () => action(_syncplay),
@@ -1200,16 +1290,16 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     final session = _current;
     if (session == null || _opening) return;
     Widget panel(BuildContext sheet) => CampusSheetPanel(child: _options(session, sheet: sheet));
-    final action =
-        await (widget.service?.pushSheet<VoidCallback>(context, panel) ??
-            showCampusSheet<VoidCallback>(context: context, builder: panel));
-    if (_alive && session == _current) action?.call();
+    final action = await showAnimePlayerSheet<VoidCallback>(context: context, builder: panel);
+    if (_ownsPanel(session)) action?.call();
   }
 
   void _select(AnimePlayerTab tab, bool fill) {
+    if (!_alive || _locked) return;
     if (tab == AnimePlayerTab.settings && _current == null) return;
     if (tab == AnimePlayerTab.sources && _current == null && _switching == null) _cancelSwitch();
     if (fill) {
+      _chrome.currentState?.cancelInteraction();
       setState(() => _drawer = tab);
     } else if (tab == AnimePlayerTab.settings) {
       unawaited(_settings());
@@ -1234,18 +1324,49 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   void _back() {
     if (_drawer != null) {
       setState(() => _drawer = null);
+    } else if (_chrome.currentState?.guardBack() == true) {
+      return;
     } else if (_fullscreen) {
       unawaited(_fullscreenMode(false));
     } else {
-      unawaited(Navigator.maybePop(context));
+      // 自然横屏和窄分屏没有方向租约，第二次返回先解除锁定，再按原来的路由规则退出。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_alive && !_locked && ModalRoute.isCurrentOf(context) == true) unawaited(Navigator.maybePop(context));
+      });
+      WidgetsBinding.instance.scheduleFrame();
     }
   }
 
-  void _reload() => unawaited(_open(_source, _episode, reload: true));
+  void _reload() => unawaited(_open(_source, _episode));
+
+  void _toggle(AnimePlaybackSession session) {
+    if (_current == null && session == _candidate && session.waitingForPlay && _canPlay && !_locked) {
+      _setIntent(!session.engine.state.playing);
+      _syncAwake();
+      if (_wantsPlayback) unawaited(_action(session.resumeForFrame));
+      return;
+    }
+    if (!_available || session != _current || _locked) return;
+    if (_sleepExpired) {
+      setState(() => _sleepExpired = false);
+      unawaited(_room.resume(_episode));
+    }
+    unawaited(_action(() => _play(!session.playing)));
+  }
+
+  Future<void> _toggleDanmaku(AnimePlaybackSession session) async {
+    if (!_available || session != _current) return;
+    final comments = session.comments;
+    await comments.setEnabled(!comments.enabled);
+    if (_available && session == _current && comments.enabled && comments.controller.noSpace) {
+      if (mounted) showCampusToast(context, '字幕占满画面，暂时无法显示弹幕');
+    }
+  }
 
   @override
   void dispose() {
     _leaving = true;
+    _overlays.dispose();
     _syncAwake();
     _lifecycle.dispose();
     _castTimer?.cancel();
@@ -1270,78 +1391,91 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     super.dispose();
   }
 
+  // 首次解析前、失败或取消后还没有可用的媒体控件。只显示此时可执行的操作。
+  Widget _emptyStage(bool fill, VoidCallback sources) {
+    if (fill && _drawer != null) return const SizedBox.shrink();
+    final service = widget.service;
+    final safe = MediaQuery.paddingOf(context);
+    final side = fill ? math.max(24.0, math.max(safe.left, safe.right)) : 4.0;
+    Widget action(String title, IconData icon, VoidCallback run) => SizedBox.square(
+      dimension: 48,
+      child: IconButton(
+        tooltip: title,
+        onPressed: run,
+        icon: CampusIcon(icon, color: Colors.white),
+      ),
+    );
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.3,
+      child: Padding(
+        padding: EdgeInsets.symmetric(horizontal: side),
+        child: Stack(
+          children: [
+            Center(
+              child: PlayerStatusPill(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (_opening)
+                      const CampusLoader(size: 28, color: Colors.white)
+                    else ...[
+                      if (_error case final message?)
+                        Flexible(
+                          child: Text(
+                            message,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: Colors.white, fontSize: CampusFontSize.secondary, height: 1.2),
+                          ),
+                        ),
+                      action('重新载入', CampusIcons.sync, _reload),
+                      if (_online) action('换番源', CampusIcons.swapDevice, sources),
+                      if (!_online && service != null && service.ports.sources != null) ...[
+                        action('在线播放', CampusIcons.resume, () => _leaveFor(_PlayerExit.online)),
+                        if (service.ports.downloads != null)
+                          action(
+                            '重新下载',
+                            CampusIcons.download,
+                            () => showAnimeCacheSheet(context, service: service, subject: args.subject, target: _episode),
+                          ),
+                      ],
+                      if (cinemaAvailableEngines.length > 1)
+                        action(
+                          '切换内核',
+                          CampusIcons.settings,
+                          () => _open(_source, _episode, kind: cinemaAvailableEngines.firstWhere((k) => k != _kind)),
+                        ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            Positioned(
+              left: 0,
+              top: fill ? safe.top + 4 : 0,
+              child: action('返回', CampusIcons.back, _back),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _stage(bool fill) {
     final session = _current ?? _candidate;
     final next = _nextEpisode;
     final service = widget.service;
-    final initial = _current == null && _opening;
+    final initial = _current == null && _opening && session?.waitingForPlay != true;
+    final loading = initial || _opening && session?.failed == true;
     void sources() => _select(AnimePlayerTab.sources, fill);
     return AnimePlayerStage(
       key: _stageKey,
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (session == null) ...[
-            if (_opening) const Center(child: CampusLoader(color: Colors.white)),
-            if (!_opening)
-              Center(
-                child: Wrap(
-                  spacing: CampusGap.small,
-                  runSpacing: CampusGap.small,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    if (_error != null)
-                      Center(
-                        child: Text(_error!, style: const TextStyle(color: Colors.white)),
-                      ),
-                    Tooltip(
-                      message: '重新载入',
-                      child: FilledButton.tonalIcon(
-                        onPressed: _reload,
-                        icon: const CampusIcon(CampusIcons.sync),
-                        label: const Text('重新载入'),
-                      ),
-                    ),
-                    if (_online)
-                      FilledButton.tonalIcon(
-                        onPressed: sources,
-                        icon: const CampusIcon(CampusIcons.swapDevice),
-                        label: const Text('换番源'),
-                      ),
-                    if (!_online && service != null && service.ports.sources != null)
-                      FilledButton.tonalIcon(
-                        onPressed: () => _leaveFor(_PlayerExit.online),
-                        icon: const CampusIcon(CampusIcons.resume),
-                        label: const Text('在线播放'),
-                      ),
-                    if (!_online && service != null && service.ports.sources != null && service.ports.downloads != null)
-                      FilledButton.tonalIcon(
-                        onPressed: () =>
-                            showAnimeCacheSheet(context, service: service, subject: args.subject, target: _episode),
-                        icon: const CampusIcon(CampusIcons.download),
-                        label: const Text('重新下载'),
-                      ),
-                    if (cinemaAvailableEngines.length > 1)
-                      FilledButton.tonalIcon(
-                        onPressed: () =>
-                            _open(_source, _episode, kind: cinemaAvailableEngines.firstWhere((k) => k != _kind)),
-                        icon: const CampusIcon(CampusIcons.settings),
-                        label: const Text('切换内核'),
-                      ),
-                  ],
-                ),
-              ),
-            Align(
-              alignment: Alignment.topLeft,
-              child: SafeArea(
-                child: IconButton(
-                  tooltip: '返回',
-                  onPressed: _back,
-                  icon: const CampusIcon(CampusIcons.back, color: Colors.white),
-                ),
-              ),
-            ),
-          ] else ...[
+          if (session == null)
+            _emptyStage(fill, sources)
+          else ...[
             // 先挂候选画面让纹理就绪，交接前仍由旧画面和控件覆盖。
             if (_candidate case final candidate? when candidate != session) _video(candidate),
             _video(session),
@@ -1365,16 +1499,25 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
             session.comments.overlay(),
             session.subtitles.overlay(),
             ListenableBuilder(
-              listenable: Listenable.merge([_sleep.remaining, _gestures]),
+              listenable: Listenable.merge([_sleep.remaining, _gestures, session.comments]),
               builder: (_, _) => AnimePlayerControls(
+                chromeKey: _chrome,
+                baseRate: session.baseRate,
+                panelOpen: _overlays.active,
+                onLockChanged: _lockChanged,
+                onCancelSwitch: _opening && _current != null ? _cancelSwitch : null,
+                danmakuEnabled: session.comments.enabled,
+                onToggleDanmaku: () => _action(() => _toggleDanmaku(session)),
+                onSpeedAndFit: fill ? () => _select(AnimePlayerTab.speed, true) : null,
+                onSleep: () => _select(AnimePlayerTab.settings, fill),
                 gestures: _gestures.value,
                 player: session.engine,
                 title: _title,
                 subtitle: _label(_episode),
                 fullscreen: fill,
                 immersive: _fullscreen,
-                busy: _opening && _switching == null || session.buffering,
-                opening: initial,
+                busy: loading || session.buffering,
+                opening: loading,
                 sourceName: _source?.name,
                 drawerOpen: fill && _drawer != null,
                 incognito: session.settings.incognito,
@@ -1397,16 +1540,12 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
                 onBack: _back,
                 onFullscreen: () => _fullscreenMode(!_fullscreen),
                 onReload: _reload,
-                onPlayPause: () {
-                  if (_sleepExpired && _available) {
-                    setState(() => _sleepExpired = false);
-                    unawaited(_room.resume(_episode));
-                  }
-                  unawaited(_action(() => _play(!session.playing)));
-                },
+                onPlayPause: () => _toggle(session),
                 onSeek: (target) => _action(() => _seek(target)),
                 onRate: (rate) => _action(() => _rate(rate, remember: true)),
-                onTemporaryRate: (rate) => _action(() => _rate(rate)),
+                onTemporaryRate: (rate) {
+                  if (_current == session) unawaited(_action(() => _rate(rate)));
+                },
                 onDanmaku: () {
                   if (!_available) return;
                   if (fill) {
@@ -1420,7 +1559,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
                   if (fill) {
                     _select(AnimePlayerTab.subtitle, true);
                   } else {
-                    unawaited(session.subtitles.show(context));
+                    unawaited(session.subtitles.show(context, isCurrent: () => _ownsPanel(session)));
                   }
                 },
                 onOpEd: _opEd,
@@ -1430,12 +1569,13 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
                 onComments: () => _select(AnimePlayerTab.comments, fill),
                 onSettings: () => _select(AnimePlayerTab.settings, fill),
                 onEpisodes: () => _select(AnimePlayerTab.episodes, fill),
-                autoNext: _canPlay && next != null && _canContinue(_source, next) && _autoNext && !_sleep.atEnd,
-                autoNextAllowed: widget.autoNextAllowed,
+                canComplete: () => _current == session && !session.provisionalPosition,
+                autoNext: !_opening && _autoNext && !_sleep.atEnd && next != null,
+                autoNextAllowed: () => next != null && _canContinue(_source, next),
                 onAutoNext: next == null
                     ? null
                     : () {
-                        if (!_canPlay || _sleep.atEnd || _opening) return;
+                        if (_opening || _current != session || !_canContinue(_source, next)) return;
                         if (!_online && animeOfflineGap(_episode, next)) {
                           showCampusToast(context, '中间有未下载的集数，跳至${_label(next)}');
                         }
@@ -1455,16 +1595,20 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
               listenable: _room,
               builder: (context, _) {
                 final warning = _room.warning;
-                if (warning == null) return const SizedBox.shrink();
+                if (warning == null || _locked || _drawer != null) return const SizedBox.shrink();
                 return IgnorePointer(
                   child: SafeArea(
                     child: Align(
                       alignment: const Alignment(0, -.47),
-                      child: ColoredBox(
-                        color: Colors.black87,
-                        child: Padding(
-                          padding: const EdgeInsets.all(CampusGap.small),
-                          child: Text(warning, style: const TextStyle(color: Colors.white)),
+                      child: PlayerStatusPill(
+                        child: Center(
+                          widthFactor: 1,
+                          child: Text(
+                            warning,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: Colors.white, fontSize: CampusFontSize.secondary, height: 1.2),
+                          ),
                         ),
                       ),
                     ),
@@ -1565,7 +1709,17 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       case AnimePlayerTab.danmaku:
         return session?.comments.panel() ?? const SizedBox.shrink();
       case AnimePlayerTab.subtitle:
-        return session?.subtitles.panel() ?? const SizedBox.shrink();
+        return session?.subtitles.panel(isCurrent: () => _ownsPanel(session)) ?? const SizedBox.shrink();
+      case AnimePlayerTab.speed:
+        if (session == null) return const SizedBox.shrink();
+        return SingleChildScrollView(
+          child: PlayerSpeedFit(
+            speed: session.baseRate,
+            fit: _fit,
+            onRate: (rate) => _action(() => _rate(rate, remember: true)),
+            onFit: _setFit,
+          ),
+        );
       case AnimePlayerTab.settings:
         return session != null ? _options(session) : const SizedBox.shrink();
     }
@@ -1628,12 +1782,17 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     );
   }
 
-  Widget _full() {
+  Widget _full(double width) {
     final tabs = [
       AnimePlayerTab.episodes,
       if (_online) AnimePlayerTab.sources,
       AnimePlayerTab.comments,
-      if (_current != null) ...[AnimePlayerTab.danmaku, AnimePlayerTab.subtitle, AnimePlayerTab.settings],
+      if (_current != null) ...[
+        AnimePlayerTab.danmaku,
+        AnimePlayerTab.subtitle,
+        AnimePlayerTab.speed,
+        AnimePlayerTab.settings,
+      ],
       AnimePlayerTab.info,
     ];
     final open = _drawer;
@@ -1641,7 +1800,16 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       fit: StackFit.expand,
       children: [
         ExcludeSemantics(excluding: open != null, child: _stage(true)),
-        if (open != null) ModalBarrier(color: Colors.transparent, onDismiss: _back, semanticsLabel: '收起面板'),
+        if (open != null) ...[
+          ModalBarrier(color: Colors.transparent, onDismiss: _back, semanticsLabel: '收起面板'),
+          if (_current case final session? when _available)
+            PlayerDrawerPlay(
+              playing: session.playing,
+              onPlayPause: () => _toggle(session),
+              width: width,
+              drawerWidth: playerDrawerWidth(width),
+            ),
+        ],
         AnimatedSwitcher(
           duration: CampusMotion.allowed(context) ? const Duration(milliseconds: 280) : Duration.zero,
           reverseDuration: CampusMotion.allowed(context) ? const Duration(milliseconds: 220) : Duration.zero,
@@ -1673,12 +1841,12 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   @override
   Widget build(BuildContext context) {
     return PopScope(
-      canPop: !_fullscreen && _drawer == null,
+      canPop: !_fullscreen && !_locked && _drawer == null,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) {
           _background();
           _leaving = true;
-        } else if (_fullscreen || _drawer != null) {
+        } else if (_fullscreen || _locked || _drawer != null) {
           _back();
         }
       },
@@ -1690,13 +1858,17 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
             builder: (context, constraints) {
               final size = constraints.biggest;
               final padding = MediaQuery.paddingOf(context);
-              final height = math.max(200.0, _expanded ? size.height * .55 : size.width * 9 / 16);
+              final height = math.max(192.0, _expanded ? size.height * .55 : size.width * 9 / 16);
               if (_fullscreen || size.width > size.height || size.height - padding.vertical - height < 200) {
-                return _full();
+                return _full(size.width);
               }
-              if (_drawer != null) {
+              if (_drawer != null || _locked) {
                 WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (_alive && _drawer != null && !_fullscreen) setState(() => _drawer = null);
+                  if (!_alive || _fullscreen) return;
+                  setState(() {
+                    _drawer = null;
+                    _locked = false;
+                  });
                 });
               }
               return _portrait(height);
@@ -1719,6 +1891,7 @@ enum AnimePlayerTab {
   sources('换源'),
   danmaku('弹幕'),
   subtitle('字幕'),
+  speed('倍速与画面'),
   settings('设置');
 
   const AnimePlayerTab(this.label);
@@ -1752,38 +1925,57 @@ class AnimePlayerDrawer extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final width = (MediaQuery.sizeOf(context).width * .42).clamp(320.0, 420.0);
     final off = context.dependOnInheritedWidgetOfExactType<CampusGlassScope>()?.mode == CampusGlassMode.off;
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    final compact = MediaQuery.sizeOf(context).height < 420 || keyboard > 0;
+    final close = IconButton(
+      tooltip: '关闭抽屉',
+      onPressed: onClose,
+      constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+      icon: const CampusIcon(CampusIcons.close),
+    );
+    final strip = CampusTabs<AnimePlayerTab>(
+      values: tabs,
+      label: (tab) => tab.label,
+      selected: selected,
+      onSelected: onSelected,
+    );
     return SizedBox(
-      width: width,
+      width: playerDrawerWidth(MediaQuery.sizeOf(context).width),
       height: double.infinity,
-      child: CampusGlassScope(
-        mode: CampusGlassMode.reduced,
-        capped: true,
-        child: CampusOverlayGlass(
-          radius: 0,
-          solid: off || MediaQuery.highContrastOf(context),
-          child: SafeArea(
-            left: false,
-            child: Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.only(left: CampusGap.large, right: CampusGap.tight),
-                  child: Row(
-                    children: [
-                      Expanded(child: Text(selected.label, style: Theme.of(context).textTheme.titleLarge)),
-                      IconButton(tooltip: '关闭抽屉', onPressed: onClose, icon: const CampusIcon(CampusIcons.close)),
-                    ],
-                  ),
-                ),
-                CampusTabs<AnimePlayerTab>(
-                  values: tabs,
-                  label: (tab) => tab.label,
-                  selected: selected,
-                  onSelected: onSelected,
-                ),
-                Expanded(child: child),
-              ],
+      child: PlayerDrawerTheme(
+        child: CampusGlassScope(
+          mode: CampusGlassMode.reduced,
+          capped: true,
+          child: CampusOverlayGlass(
+            radius: 0,
+            solid: off || MediaQuery.highContrastOf(context),
+            child: SafeArea(
+              left: false,
+              child: Column(
+                children: [
+                  if (compact)
+                    SizedBox(height: 48, child: Row(children: [Expanded(child: ClipRect(child: strip)), close]))
+                  else ...[
+                    Padding(
+                      padding: const EdgeInsets.only(left: CampusGap.large, right: CampusGap.tight),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Builder(
+                              builder: (context) => Text(selected.label, style: Theme.of(context).textTheme.titleLarge),
+                            ),
+                          ),
+                          close,
+                        ],
+                      ),
+                    ),
+                    strip,
+                  ],
+                  // 只收窄面板滚动视口，视频纹理和弹幕坐标不随键盘缩放。
+                  Expanded(child: Padding(padding: EdgeInsets.only(bottom: keyboard), child: child)),
+                ],
+              ),
             ),
           ),
         ),
