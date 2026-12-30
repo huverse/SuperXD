@@ -313,6 +313,15 @@ final class MangaDownloadQueue {
     cancel: true,
   );
 
+  // 撤回目录提交后在存储锁内同步停掉整批下载，不能等队列锁或单个任务收尾。
+  // 任务状态、暂存及尚未启动的队列由 cancelServerPersisted 在锁外逐源处理。
+  void interruptServers(Set<String> instances) {
+    for (final job in _active.values) {
+      if (instances.contains(job.instance)) job.stop(cancel: true);
+    }
+    _wakeWaiters();
+  }
+
   /// 即使队列尚未启动（例如后台维护首次开库），也按数据库持久取消该实例全部未完成任务并清理暂存目录，
   /// 严格保留已发布的离线章节记录与文件。
   Future<void> cancelServerPersisted(String instanceId) async {
@@ -767,7 +776,11 @@ final class MangaDownloadQueue {
       if (_store.usedBytes + _store.stagingBytes + MangaDownloadPreferences.headroomBytes > _preferences.quotaBytes) {
         throw _noSpace;
       }
-      await _gate(() => _db.publishOfflineChapter(offline, task));
+      await _gate(() {
+        // 等待存储锁期间可能已有目录提交撤回。确认取消后走下方未发布文件清理。
+        job.check();
+        return _db.publishOfflineChapter(offline, task);
+      });
     } catch (error, stack) {
       // SQLite 返回写错时先核实事务结果，确认未生效才清除刚才发布的文件。
       final current = await _gate(() => _db.offlineChapter(id));

@@ -65,6 +65,7 @@ void main() {
     expect((poster.publicOnly, poster.allowHttp, poster.canRequest!()), (true, false, false));
     expect((poster.targetWidth, poster.targetHeight), (64, 96));
     expect(poster.routes, isNull);
+    expect(poster.shareTransportBudget, isTrue);
     ToolboxRemoteImage image(String url) => animePosterProvider(context, url: url, width: 40, height: 60);
     final character = image('$origin/pic/crt/a.jpg');
     expect(character.fallbackUrls, isEmpty);
@@ -76,6 +77,54 @@ void main() {
       expect(image(other).fallbackUrls, isEmpty);
       expect(image(other).routes, isNull);
     }
+  });
+
+  testWidgets('动漫原生海报同一主机两种尺寸超时只请求一次，下一张不受影响', (tester) async {
+    final calls = <String>[];
+    Future<Object> poster(int id) => load(ToolboxRemoteImage(
+      'https://lain.bgm.tv/m/$id', fallbackUrl: 'https://lain.bgm.tv/l/$id',
+      module: 'Anime', side: 44, publicOnly: true, shareTransportBudget: true,
+      client: () => MockClient((request) async {
+        calls.add(request.url.path);
+        return Completer<http.Response>().future;
+      }),
+    ));
+    for (final id in [1, 2]) {
+      final result = poster(id);
+      await tester.pump();
+      expect(calls, ['/m/$id']);
+      await tester.pump(const Duration(seconds: 15));
+      expect(calls, ['/m/$id']);
+      expect(await result, isA<TimeoutException>());
+      calls.clear();
+    }
+  });
+
+  test('原生海报 404 可换尺寸，第二次请求只获得 15 秒中剩余的传输时间', () async {
+    final budgets = <Duration>[];
+    final calls = <String>[];
+    final result = await runZoned(
+      () => load(ToolboxRemoteImage(
+        'https://lain.bgm.tv/m/1', fallbackUrl: 'https://lain.bgm.tv/l/1',
+        module: 'Anime', side: 44, publicOnly: true, shareTransportBudget: true,
+        client: () => MockClient((request) async {
+          calls.add(request.url.path);
+          if (calls.length == 1) await Future<void>.delayed(const Duration(milliseconds: 30));
+          return http.Response('', 404);
+        }),
+      )),
+      zoneSpecification: ZoneSpecification(
+        createTimer: (_, parent, zone, duration, callback) {
+          if (duration > const Duration(seconds: 1)) budgets.add(duration);
+          return parent.createTimer(zone, duration, callback);
+        },
+      ),
+    );
+    expect(result, isA<FormatException>());
+    expect(calls, ['/m/1', '/l/1']);
+    expect(budgets, hasLength(2));
+    expect(budgets.first, lessThanOrEqualTo(const Duration(seconds: 15)));
+    expect(budgets.first - budgets.last, greaterThan(const Duration(milliseconds: 20)));
   });
 
   test('多备选沿用单备选、去重、逐跳检查与解码，内存缓存按候选内容及顺序隔离', () async {

@@ -80,6 +80,48 @@ mixin _SearchMigration on _ExtensionService {
     ];
   }
 
+  // 同一次失败只能换线一次。连接器对象随包、授权或线路改变，A→B→A 也不能复用。
+  final _failovers = Expando<WeakReference<_ScriptConnector>>();
+
+  Future<MangaRemoteCatalogPage> _browseScript(
+    _ScriptConnector script, String query, String? cursor, Map<String, String> filters, bool latest, Future<void> stop,
+  ) async {
+    final hub = _routeHub;
+    final auth = _distributionGeneration;
+    final network = hub?.networkGeneration;
+    final workspace = hub?.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath);
+    try {
+      return await script.browse(query: query, cursor: cursor, filters: filters, latest: latest, cancel: stop);
+    } on MangaRemoteException catch (error, stack) {
+      final origin = _http.failedCatalogOrigin(error);
+      if (origin == null || error.hasPost || auth != _distributionGeneration || network != hub?.networkGeneration ||
+          workspace != hub?.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath)) {
+        rethrow;
+      }
+      final source = script.source;
+      final match = [
+        for (final group in deriveMangaSourceRouteGroups(script.package.manifest, source))
+          if (group.kind != MangaPluginRouteKind.reader && group.kind != MangaPluginRouteKind.image)
+            for (final option in group.options)
+              if (option.purpose == 'metadata' && option.probeUri?.origin == origin) (group.prefId, option),
+      ];
+      if (match.length != 1) rethrow;
+      final (pref, option) = match.single;
+      if (script.preferences[pref] != option.value) rethrow;
+      final failed = MangaRemoteException(
+        error.message, code: error.code, statusCode: error.statusCode,
+        failoverRoute: EndpointRouteKey(
+          scope: EndpointScope.mangaSource, serviceId: source.instanceId, workspaceId: _db.dbPath,
+          workspaceGeneration: workspace ?? 0, operation: 'metadata', protocol: option.probeUri!.scheme,
+          groupId: pref, candidateId: option.value, packageRevision: script.package.sha256,
+          configurationRevision: _configuration(script), authGeneration: auth, networkGeneration: network ?? 0,
+        ),
+      );
+      _failovers[failed] = WeakReference(script);
+      Error.throwWithStackTrace(failed, stack);
+    }
+  }
+
   @override
   Future<MangaRemoteCatalogPage> browseSource(
     String instanceId, {
@@ -135,7 +177,7 @@ mixin _SearchMigration on _ExtensionService {
     final connector = binding.connector;
     return binding.use((stop) async {
       final page = connector is _ScriptConnector
-          ? await connector.browse(query: query, cursor: cursor, filters: filters, latest: latest, cancel: stop)
+          ? await _browseScript(connector, query, cursor, filters, latest, stop)
           : await connector.browse(query: query, cursor: cursor, cancel: stop);
       final source = connector is _ScriptConnector ? connector.source.sourceId : binding.config!.summary.sourceId;
       return _gate(() => _catalogStatus(binding, source, page));

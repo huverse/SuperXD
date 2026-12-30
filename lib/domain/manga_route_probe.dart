@@ -125,6 +125,7 @@ enum MangaRouteHealth {
   rateLimited('限流'),
   timeout('超时'),
   unavailable('不可用'),
+  unfinished('未测完'),
   blocked('联网已限制');
 
   const MangaRouteHealth(this.label);

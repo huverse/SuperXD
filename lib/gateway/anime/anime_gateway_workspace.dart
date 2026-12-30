@@ -274,7 +274,9 @@ final class _Engines {
       cookieJar: cookies,
       store: plugins,
       repositoryIndex: device.local,
+      lookupRepo: device.local.loadPluginRepo,
       routeHub: device.routeHub,
+      workspaceId: device.root.path,
       client: createClient?.call(),
       appBuild: device.appBuild,
       verify: device.verify ?? (_, {pinnedPublicKeyBase64}) async => throw const FormatException('未配置动漫验签'),
@@ -782,7 +784,7 @@ final class AnimeGatewayWorkspace implements EndpointRouteProvider, AnimeGateway
   Future<void> deleteShieldRule(String ruleId) => _local.deleteShieldRule(ruleId);
 
   @override
-  Future<void> savePluginRepo(AnimePluginRepo repo) => _local.savePluginRepo(repo);
+  Future<void> savePluginRepo(AnimePluginRepo repo) => extensions.saveRepository(repo);
   @override
   Future<List<AnimePluginRepo>> listPluginRepos() => extensions.listRepositories();
   @override

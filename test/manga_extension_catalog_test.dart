@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show ChangeNotifier;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -103,10 +104,20 @@ final class _CenterVerifier implements MangaSignedEnvelopeVerifier {
   }
 }
 
-class _Policy implements NetworkPolicy {
+class _Policy extends ChangeNotifier implements NetworkPolicy {
   NetworkService? denied;
+  void toggle(NetworkService? service) {
+    denied = service;
+    notifyListeners();
+  }
+
+  void Function()? onExtensions;
+
   @override
-  bool allows(NetworkService service) => service != denied && networkModeAllows(NetworkMode.local, service);
+  bool allows(NetworkService service) {
+    if (service == NetworkService.mangaExtensions) onExtensions?.call();
+    return service != denied && networkModeAllows(NetworkMode.local, service);
+  }
 }
 
 final class _SessionStorage extends MapView<String, String> {
@@ -115,9 +126,11 @@ final class _SessionStorage extends MapView<String, String> {
   final failure = StateError('会话删除失败');
   final attempts = <Object?>[];
   String? blocked;
+  void Function(Object?)? onRemove;
 
   @override
   String? remove(Object? key) {
+    onRemove?.call(key);
     if (blocked != null) {
       attempts.add(key);
       if (key == blocked) throw failure;
@@ -541,6 +554,247 @@ void main() {
     final conflict = throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.conflict));
     MangaDatabase database() => MangaDatabase(p.join(root.path, 'manga.db'), baseDirectory: root.path);
 
+    for (final proof in ['缺失目录', '未列出安装', '摘要不同', '版本不同']) {
+      test('v12 原仓保留安装后同址换钥，$proof时不得认领或继承权限升级', () async {
+        final id = await add();
+        await workspace.installPlugin(id, _id);
+        final instance = (await state()).manifest.sources.single.instanceId;
+        await workspace.saveSourcePreferences(instance, {'token': 'fixture-old'});
+        await workspace.removeExtensionRepo(id);
+        await workspace.close();
+        final db = database();
+        await db.open();
+        final signer = keys.stranger.trusted;
+        final key = MangaRepoSigningKey(keyId: signer.keyId, publicKey: signer.publicKey);
+        await db.savePluginRepo(MangaExtensionRepoSummary(id: id, url: _repo, signingKey: key, version: 2));
+        await db.raw.update('manga_plugin_source', {'repo_identity_key': null});
+        await db.raw.delete('manga_repo_watermark');
+        await db.raw.delete('manga_plugin_watermark');
+        await db.raw.setVersion(12);
+        await db.close();
+
+        Future<Uint8List> signed(int serial, String version, Uint8List bytes, {bool empty = false}) async =>
+            utf8.encode(jsonEncode(await keys.seal({
+              'format': 1, 'version': serial, 'publishedAt': '2026-01-01T00:00:00Z',
+              'plugins': [
+                if (!empty) {
+                  'id': _id, 'version': version, 'size': bytes.length, 'sha256': sha256.convert(bytes).toString(),
+                  'url': 'https://repo.example.org/plugin.sxdmanga',
+                },
+              ],
+            }, SignedContent.mangaPlugin, [keys.stranger])));
+        if (proof != '缺失目录') {
+          await MangaPluginStore(root).writeCatalog(id, await signed(2,
+              proof == '版本不同' ? '1.0.1' : '1.0.0', proof == '摘要不同' ? _zip('1.0.0', expand: true) : package,
+              empty: proof == '未列出安装'));
+        }
+        await open();
+        expect((await state()).repoId, isNull);
+        expect((await (workspace as MangaExtensionUpdatePort).checkExtensionUpdates(automatic: true)).total, 0);
+        package = _zip('2.0.0');
+        envelope = await signed(3, '2.0.0', package);
+        await workspace.refreshExtensionRepo(id);
+        calls.clear();
+        await expectLater(workspace.installPlugin(id, _id), conflict);
+        expect(calls, isEmpty);
+        expect((await state()).manifest.version.toString(), '1.0.0');
+        expect(await vault.read(instance), {'token': 'fixture-old'});
+        await workspace.close();
+        await db.open();
+        expect((await db.pluginSources()).single.repoIdentityKey, isNull);
+        await db.close();
+        await open();
+        await workspace.uninstallPlugin(_id);
+        await workspace.installPlugin(id, _id);
+        expect((await state()).repoId, id);
+        expect(await vault.read(instance), isEmpty);
+      });
+    }
+
+    for (final slash in ['', '/']) {
+      test('仓库尾斜杠双向重加仍拒异钥，同钥撤回并重绑原安装 ($slash)', () async {
+        final first = Uri.parse('https://repo.example$slash');
+        final second = first.replace(path: slash.isEmpty ? '/' : '');
+        distribution = (request) async => http.Response.bytes(request.url.host == first.host ? envelope : package, 200);
+        await workspace.addExtensionRepo(first, consent: true);
+        final old = (await workspace.extensionRepos()).single.id;
+        await workspace.installPlugin(old, _id);
+        await workspace.removeExtensionRepo(old);
+        final signer = keys.stranger.trusted;
+        final key = MangaRepoSigningKey(keyId: signer.keyId, publicKey: signer.publicKey);
+        envelope = utf8.encode(jsonEncode(await keys.seal({
+          'format': 1, 'version': 2, 'publishedAt': '2026-01-01T00:00:00Z', 'plugins': <Object>[],
+        }, SignedContent.mangaPlugin, [keys.stranger])));
+        await expectLater(workspace.addExtensionRepo(second, consent: true, pinnedKey: key), conflict);
+        expect((await state()).enabled, isTrue);
+        await publish(2, '2.0.0', withdrawn: ['1.0.0']);
+        await workspace.addExtensionRepo(second, consent: true);
+        final current = (await workspace.extensionRepos()).single.id;
+        expect(current, isNot(old));
+        expect((await state()).repoId, current);
+        expect((await state()).revoked, isTrue);
+        expect((await state()).enabled, isFalse);
+        await workspace.close();
+        await open();
+        expect((await (workspace as MangaExtensionUpdatePort).checkExtensionUpdates(automatic: true)).total, 1);
+        expect((await state()).revoked, isTrue);
+        await workspace.installPlugin(current, _id);
+        expect((await state()).manifest.version.toString(), '2.0.0');
+      });
+    }
+
+    test('v12 满额目录升级后可以开库、保留水位并安全移除仓库', () async {
+      await workspace.close();
+      final db = database();
+      await db.open();
+      final store = MangaPluginStore(root);
+      final digest = sha256.convert(package).toString();
+      final bytes = utf8.encode(jsonEncode(await keys.seal({
+        'format': 1, 'version': 3, 'publishedAt': '2026-01-01T00:00:00Z',
+        'plugins': [
+          for (var i = 0; i < 200; i++) {
+            'id': 'org.example.fixture$i', 'version': '2.0.0', 'size': package.length, 'sha256': digest,
+            'url': 'https://repo.example.org/plugin.sxdmanga',
+          },
+        ],
+      }, SignedContent.mangaPlugin, [keys.offline])));
+      for (var i = 0; i < mangaRepositoryLimit; i++) {
+        final url = Uri.https('repo.example.org', '/$i/catalog.json');
+        final id = sha256.convert(utf8.encode(url.toString())).toString();
+        await db.savePluginRepo(MangaExtensionRepoSummary(id: id, url: url, version: 3));
+        await store.writeCatalog(id, bytes);
+      }
+      await db.raw.setVersion(12);
+      await db.close();
+      await open();
+      final repos = await workspace.extensionRepos();
+      expect(repos, hasLength(mangaRepositoryLimit));
+      expect(repos.every((r) => r.plugins.length == 200), isTrue);
+      await workspace.removeExtensionRepo(repos.last.id);
+      await workspace.close();
+      await db.open();
+      expect(await db.pluginRepos(), hasLength(mangaRepositoryLimit - 1));
+      expect((await db.raw.rawQuery('SELECT COUNT(*) AS n FROM manga_plugin_watermark')).single['n'],
+          mangaRepositoryLimit * 200);
+      expect((await db.raw.rawQuery('SELECT MIN(max_catalog_version) AS floor FROM manga_repo_watermark')).single['floor'], 3);
+      await db.close();
+      await open();
+      distribution = (request) async => http.Response.bytes(envelope, 200);
+      await expectLater(workspace.addExtensionRepo(repos.last.url, consent: true), conflict);
+    });
+
+    test('预览 v10 后拒绝 v8 和换信封的 v10，已有绑定刷新也复核预览版本', () async {
+      await publish(10, '1.0.0');
+      final original = envelope;
+      final preview = await workspace.inspectExtensionRepo(_repo);
+      expect(preview.version, 10);
+      await publish(8, '1.0.0');
+      await expectLater(add(), conflict);
+      envelope = utf8.encode(' ${utf8.decode(original)}');
+      await expectLater(workspace.addExtensionRepo(_repo, consent: true, preview: preview), conflict);
+      expect(await workspace.extensionRepos(), isEmpty);
+
+      envelope = original;
+      final id = await add();
+      await publish(12, '1.1.0');
+      final trusted = await workspace.inspectExtensionRepo(_repo);
+      expect(trusted.trustedRepoId, id);
+      await publish(11, '1.1.0');
+      await expectLater(workspace.addExtensionRepo(_repo, consent: true, preview: trusted), conflict);
+      expect((await workspace.extensionRepos()).single.version, 10);
+      await workspace.removeExtensionRepo(id);
+      await expectLater(workspace.addExtensionRepo(_repo, consent: true, preview: trusted), conflict);
+      expect(await workspace.extensionRepos(), isEmpty);
+    });
+
+    test('连续预览同一地址，旧确认不能借用新预览，撤销再恢复联网也必须重新确认', () async {
+      await publish(10, '1.0.0');
+      final old = await workspace.inspectExtensionRepo(_repo);
+      await publish(8, '1.0.0');
+      final latest = await workspace.inspectExtensionRepo(_repo);
+      calls.clear();
+      await expectLater(workspace.addExtensionRepo(_repo, consent: true, preview: old), conflict);
+      policy.toggle(NetworkService.mangaExtensions);
+      policy.toggle(null);
+      await expectLater(
+        workspace.addExtensionRepo(_repo, consent: true, preview: latest),
+        throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.cancelled)),
+      );
+      expect(calls, isEmpty);
+      expect(await workspace.extensionRepos(), isEmpty);
+      final current = await workspace.inspectExtensionRepo(_repo);
+      await publish(11, '1.1.0');
+      await workspace.addExtensionRepo(_repo, consent: true, preview: current);
+      expect((await workspace.extensionRepos()).single.version, 11);
+    });
+
+    test('确认预览时镜像版本低但图标冒充包，必须先拒绝用途错误', () async {
+      await workspace.close();
+      final center = Uri.parse(kOfficialPluginHubMangaCatalogUrl);
+      final pin = MangaRepoSigningKey(keyId: kOfficialPluginHubKeyId, publicKey: kOfficialPluginHubPublicKey);
+      final digest = sha256.convert(package).toString();
+      workspace = await openMangaGatewayWorkspace(
+        root, network: policy, vault: MemoryMangaRemoteVault(), envelopeVerifier: _CenterVerifier(pin),
+        client: MockClient((request) async {
+          calls.add(request.url);
+          return http.Response(jsonEncode({
+            'format': 1, 'version': calls.length == 1 ? 10 : 9, 'publishedAt': '2020-01-01T00:00:00Z',
+            'plugins': [
+              if (calls.length > 1) {
+                'id': _id, 'version': '1.0.0', 'size': package.length, 'sha256': digest,
+                'url': '${kOfficialPluginHubCanonicalBase}icons/$digest.png',
+              },
+            ],
+          }), 200);
+        }),
+      );
+      final preview = await workspace.inspectExtensionRepo(center);
+      await expectLater(workspace.addExtensionRepo(center, consent: true, pinnedKey: pin, preview: preview),
+          throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.corrupt)));
+      expect(calls.map((u) => u.host), ['testingcf.jsdelivr.net', 'testingcf.jsdelivr.net']);
+      expect(await workspace.extensionRepos(), isEmpty);
+    });
+
+    test('签名目录过期且低于水位才可换镜像，预览和刷新均不提交过期内容', () async {
+      await workspace.close();
+      final center = Uri.parse(kOfficialPluginHubMangaCatalogUrl);
+      final pin = MangaRepoSigningKey(keyId: kOfficialPluginHubKeyId, publicKey: kOfficialPluginHubPublicKey);
+      var firstVersion = 10, nextVersion = 10;
+      var expired = false;
+      workspace = await openMangaGatewayWorkspace(
+        root, network: policy, vault: MemoryMangaRemoteVault(), envelopeVerifier: _CenterVerifier(pin),
+        client: MockClient((request) async {
+          calls.add(request.url);
+          final first = request.url.host == 'testingcf.jsdelivr.net';
+          return http.Response(jsonEncode({
+            'format': 1, 'version': first ? firstVersion : nextVersion,
+            'publishedAt': '2020-01-01T00:00:00Z',
+            if (expired && first) 'expiresAt': '2020-01-02T00:00:00Z',
+            'plugins': <Object>[],
+          }), 200);
+        }),
+      );
+      await workspace.addExtensionRepo(center, consent: true, pinnedKey: pin);
+      final id = (await workspace.extensionRepos()).single.id;
+      calls.clear();
+      firstVersion = 9;
+      nextVersion = 11;
+      expired = true;
+      expect((await workspace.inspectExtensionRepo(center)).version, 11);
+      await workspace.refreshExtensionRepo(id);
+      expect((await workspace.extensionRepos()).single.version, 11);
+      expect(calls.map((u) => u.host), [
+        for (var i = 0; i < 2; i++) ...['testingcf.jsdelivr.net', 'cdn.jsdelivr.net'],
+      ]);
+      calls.clear();
+      firstVersion = 12;
+      nextVersion = 13;
+      await expectLater(workspace.inspectExtensionRepo(center), throwsA(MangaRepoErrors.expired));
+      await expectLater(workspace.refreshExtensionRepo(id), throwsA(MangaRepoErrors.expired));
+      expect(calls.map((u) => u.host), ['testingcf.jsdelivr.net', 'testingcf.jsdelivr.net']);
+      expect((await workspace.extensionRepos()).single.version, 11);
+    });
+
     test('丢失或损坏的缓存只接受同版同信封，卸载重加仍拒绝降包与同优先级换包', () async {
       await publish(3, '2.0.0+one');
       final valid = envelope;
@@ -662,6 +916,30 @@ void main() {
       expect((await state()).enabled, isFalse);
     });
 
+    test('撤回上版已清数据库摘要但磁盘槽尚存，开库重放只移除废槽', () async {
+      final id = await add();
+      await workspace.installPlugin(id, _id);
+      await publish(2, '2.0.0');
+      await workspace.refreshExtensionRepo(id);
+      await workspace.installPlugin(id, _id);
+      await publish(3, '2.0.0', withdrawn: ['1.0.0']);
+      await workspace.close();
+      final db = database();
+      await db.open();
+      final signed = await DeviceMangaSignedVerifier(keys: keys.keys).inspect(jsonDecode(utf8.decode(envelope)));
+      final catalog = MangaExtensionCatalog.decode(signed.payload);
+      final repo = MangaExtensionRepoSummary(id: id, url: _repo, version: catalog.version);
+      await db.acceptPluginCatalog(repo, SignedContent.mangaPlugin.domain, signed.signer, catalog, envelope, commit: true);
+      await db.raw.update('manga_plugin_source', {'previous_sha256': null}, where: 'plugin_id=?', whereArgs: [_id]);
+      await db.close();
+      final store = MangaPluginStore(root);
+      expect(await store.read(_id, slot: 'previous'), isNotNull);
+      await open();
+      expect((await state()).manifest.version.toString(), '2.0.0');
+      expect((await state()).enabled, isTrue);
+      expect(await store.read(_id, slot: 'previous'), isNull);
+    });
+
     test('可信仓库和插件记录满后拒绝新增，原水位不淘汰', () async {
       await workspace.close();
       final db = database();
@@ -678,10 +956,10 @@ void main() {
       await expectLater(commit(), full);
       expect(await db.raw.delete('manga_repo_watermark'), 512);
       await db.raw.execute('''
-        WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<4096)
+        WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<$mangaPluginWatermarkLimit)
         INSERT INTO manga_plugin_watermark SELECT 'id',i,'2.0.0','digest',0,NULL,'now' FROM ids''');
       await expectLater(commit(), full);
-      expect((await db.raw.rawQuery('SELECT COUNT(*) AS n FROM manga_plugin_watermark')).single['n'], 4096);
+      expect((await db.raw.rawQuery('SELECT COUNT(*) AS n FROM manga_plugin_watermark')).single['n'], mangaPluginWatermarkLimit);
       expect(await db.pluginRepos(), isEmpty);
       expect(await db.pendingPluginCatalog(), isNull);
       await db.close();
@@ -719,7 +997,9 @@ void main() {
       await simulateV12(1);
       expect((await db.pluginSources()).single.enabled, isTrue);
       expect((await db.pluginSources()).single.revoked, isFalse);
-      await publish(2, '1.1.0', withdrawn: ['1.0.0+other']);
+      expect((await db.pluginSources()).single.repoIdentityKey, isNotNull);
+      // 旧安装只可由明确包含原版本与原包摘要的已验签目录认领。
+      await publish(2, '1.0.0', withdrawn: ['1.0.0'], onlyWithdrawn: true, overrides: {'minAppBuild': 1});
       await MangaPluginStore(root).writeCatalog(id, envelope);
       await simulateV12(2);
       expect((await db.pluginSources()).single.revoked, isTrue);
@@ -804,6 +1084,146 @@ defineMangaSource({
       await expectLater(workspace.setPluginEnabled(_id, true), restricted);
     });
 
+    test('插件中心错误正文断流仍保留拒绝、验证、限流和非瞬态状态，首镜像即停止', () async {
+      await workspace.close();
+      final hub = EndpointRouteHub();
+      addTearDown(hub.dispose);
+      final center = Uri.parse(kOfficialPluginHubMangaCatalogUrl);
+      late int status;
+      late Map<String, String> headers;
+      late String prefix;
+      Stream<List<int>> broken() async* {
+        if (prefix.isNotEmpty) yield prefix.codeUnits;
+        throw const SocketException('断流');
+      }
+      workspace = await openMangaGatewayWorkspace(
+        root, network: policy, vault: MemoryMangaRemoteVault(), routeHub: hub,
+        envelopeVerifier: DeviceMangaSignedVerifier(keys: keys.keys),
+        client: MockClient.streaming((request, _) async {
+          calls.add(request.url);
+          return http.StreamedResponse(broken(), status, headers: headers, contentLength: prefix.isEmpty ? null : 8 << 20);
+        }),
+      );
+      for (final (code, responseHeaders, body, failure) in [
+        (401, const <String, String>{}, '', EndpointFailureClass.authRejected),
+        (403, const <String, String>{}, '', EndpointFailureClass.authRejected),
+        (503, {'cf-mitigated': 'challenge'}, '', EndpointFailureClass.challengeRequired),
+        (503, const <String, String>{}, '<title>Just a moment</title>', EndpointFailureClass.challengeRequired),
+        (501, const <String, String>{}, '', EndpointFailureClass.httpRejected),
+        (429, {'retry-after': '30'}, '', EndpointFailureClass.rateLimited),
+      ]) {
+        calls.clear();
+        status = code;
+        headers = responseHeaders;
+        prefix = body;
+        await expectLater(workspace.inspectExtensionRepo(center),
+            throwsA(isA<MangaRemoteException>().having((e) => e.statusCode, 'status', code)));
+        expect(calls.single.host, 'testingcf.jsdelivr.net');
+        final result = hub.mirrorSnapshot.candidates.first;
+        expect((result.statusCode, result.failureClass), (code, failure));
+        expect(result.retryAfter != null, code == 429);
+      }
+    });
+
+    test('同批撤回先停全部租约和下载，首包会话清理失败仍撤回次包，重开重放', () async {
+      await workspace.close();
+      final storage = _SessionStorage();
+      vault = MemoryMangaSourceVault(storage);
+      await open();
+      final repo = await add();
+      await workspace.installPlugin(repo, _id);
+      final first = (await state()).manifest.sources.single.instanceId;
+      final firstPackage = package;
+      const other = 'org.example.next';
+      const cdn = 'https://a.cdn.example.com';
+      await publish(2, '1.0.0', overrides: {
+        'id': other,
+        'network': [{'origin': cdn, 'methods': ['GET'], 'purpose': 'image', 'pathPrefix': '/p'}],
+      }, script: """
+defineMangaSource({
+  chapters: () => ({type:'Done',value:[{key:'c',title:'合成章'}]}),
+  pages: () => ({type:'Done',value:[{url:'$cdn/p/0'},{url:'$cdn/p/1'}]})
+})
+""");
+      await workspace.refreshExtensionRepo(repo);
+      await workspace.installPlugin(repo, other);
+      final second = (await workspace.installedPlugins()).singleWhere((s) => s.id == other).manifest.sources.single.instanceId;
+      final session = MangaChallengeSession.sanitize(
+        rawCookies: {'books.example.org': 'fixture=session'},
+        allowedHosts: {'books.example.org'},
+      )!;
+      await vault.saveSession(first, session);
+      storage.blocked = storage.keys.single;
+      await vault.saveSession(second, session);
+      final sessionKeys = storage.keys.toList();
+      final book = await workspace.syncSourceManga(second, const MangaRemoteMangaItem(id: 'k', title: '合成书'));
+      final chapter = (await workspace.chapters(book)).single.id;
+      final reader = await workspace.openChapter(chapter);
+      final started = Completer<void>(), release = Completer<void>();
+      final png = await File('test/fixtures/manga_native/page.png').readAsBytes();
+      // 在线和下载各取第 0 页，下载还并行取第 1 页。响应全部卡住，直至撤回操作返回。
+      final images = <String>[];
+      distribution = (request) async {
+        if (request.url == _repo) return http.Response.bytes(envelope, 200);
+        images.add(request.url.path);
+        if (images.length == 3) started.complete();
+        await release.future;
+        return http.Response.bytes(png, 200);
+      };
+      envelope = utf8.encode(jsonEncode(await keys.seal({
+        'format': 1,
+        'version': 3,
+        'publishedAt': '2026-01-01T00:00:00Z',
+        'plugins': [
+          for (final (id, bytes) in [(_id, firstPackage), (other, package)])
+            {
+              'id': id, 'name': _name, 'version': '1.0.0', 'withdrawn': true,
+              'url': 'https://repo.example.org/plugin.sxdmanga',
+              'sha256': sha256.convert(bytes).toString(), 'size': bytes.length,
+            },
+        ],
+      }, SignedContent.mangaPlugin, [keys.offline])));
+      const limit = Duration(seconds: 5);
+      final cancelled = throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.cancelled));
+      final reading = expectLater(workspace.openReaderPage(chapter, 0, mangaLocalRequest(MangaPurpose.read)), cancelled);
+      try {
+        await workspace.enqueueDownloads([chapter]);
+        await started.future.timeout(limit);
+        expect(images, unorderedEquals(['/p/0', '/p/0', '/p/1']));
+        await expectLater(workspace.refreshExtensionRepo(repo).timeout(limit), throwsA(same(storage.failure)));
+        expect(storage.attempts, sessionKeys);
+        await reading.timeout(limit);
+        expect((await workspace.downloads()).single.status, MangaDownloadStatus.cancelled);
+        expect(await workspace.hasSourceSession(second), isFalse);
+        // 即使持有撤回前打开的章节，下一页也不得再访问网络。
+        await expectLater(workspace.openReaderPage(chapter, 1, mangaLocalRequest(MangaPurpose.read)).timeout(limit), cancelled);
+        expect(images, hasLength(3));
+      } finally {
+        release.complete();
+        await reader.onClose!();
+      }
+      await workspace.close();
+      final db = database();
+      await db.open();
+      expect(await db.pendingPluginCatalog(), isNotNull);
+      expect((await db.pluginSources()).map((s) => s.revoked), [true, true]);
+      expect(await db.offlineChapter(chapter), isNull);
+      await db.close();
+      storage.blocked = null;
+      calls.clear();
+      await open();
+      expect(await workspace.hasSourceSession(first), isFalse);
+      await expectLater(workspace.browseSource(second), restricted);
+      expect((await workspace.downloads()).single.status, MangaDownloadStatus.cancelled);
+      expect(calls, isEmpty);
+      await workspace.close();
+      await db.open();
+      expect(await db.pendingPluginCatalog(), isNull);
+      expect(await db.offlineChapter(chapter), isNull);
+      await db.close();
+      await open();
+    });
+
     test('插件中心预览、登记与安装共用固定身份，目录过旧和内容寻址 404 才换线', () async {
       await workspace.close();
       final center = Uri.parse(kOfficialPluginHubMangaCatalogUrl);
@@ -836,7 +1256,10 @@ defineMangaSource({
             }), 200);
           }
           if (tamper) return http.Response('bad', 200);
-          if (first) return http.Response('', 404);
+          if (first) {
+            return http.Response('<html>${'x' * mangaPluginByteLimit}</html>', 404,
+                headers: {'content-type': 'text/html'});
+          }
           return http.Response.bytes(uri.path.endsWith('.png') ? png : package, 200);
         }),
       );
@@ -1903,5 +2326,112 @@ defineMangaSource({
       expect((await workspace.downloadQuota()).stagingBytes, 0);
       expect(await publishedCbz.exists(), isTrue);
     });
+
+    Future<({String id, String instance})> prepareUpgrade() async {
+      final id = await add();
+      await workspace.installPlugin(id, _id);
+      await publish(2, '2.0.0');
+      await workspace.refreshExtensionRepo(id);
+      await workspace.installPlugin(id, _id);
+      final instance = (await state()).manifest.sources.single.instanceId;
+      await workspace.saveSourcePreferences(instance, {'token': 'fixture-secret', 'label': '旧标记'});
+      final schema = _manifest('3.0.0');
+      final source = (schema['sources'] as List<Object?>).single as Map<String, Object?>;
+      source['preferences'] = <Object>[];
+      await publish(3, '3.0.0', overrides: schema);
+      await workspace.refreshExtensionRepo(id);
+      return (id: id, instance: instance);
+    }
+
+    for (final phase in ['暂存', '注册事务']) {
+      test('安装$phase期间移除仓库，旧版、回退槽和凭据均不变', () async {
+        final (:id, :instance) = await prepareUpgrade();
+        final store = MangaPluginStore(root);
+        final previous = await store.read(_id, slot: 'previous');
+        final current = await store.read(_id);
+        final staging = File(p.join(root.path, 'plugins', '.registration'));
+        final zone = Zone.current;
+        Future<void>? removing;
+        if (phase == '注册事务') {
+          // 在进入事务之前的最后一次授权通过后排入微任务，事务收尾必须再检查一次。
+          policy.onExtensions = () {
+            if (!staging.existsSync()) return;
+            policy.onExtensions = null;
+            scheduleMicrotask(() {
+              removing = workspace.removeExtensionRepo(id);
+            });
+          };
+        }
+        final installing = IOOverrides.runZoned(
+          () => workspace.installPlugin(id, _id),
+          createFile: (path) {
+            if (phase == '暂存' && path == staging.path) removing ??= workspace.removeExtensionRepo(id);
+            return zone.run(() => File(path));
+          },
+        );
+        await expectLater(installing, throwsA(isA<MangaRemoteException>()
+            .having((e) => e.code, 'code', MangaErrorCode.cancelled)));
+        expect(removing, isNotNull);
+        await removing;
+        expect(await workspace.extensionRepos(), isEmpty);
+        expect(await store.read(_id), current);
+        expect(await store.read(_id, slot: 'previous'), previous);
+        expect(await staging.exists(), isFalse);
+        await workspace.close();
+        await open();
+        expect((await state()).manifest.version.toString(), '2.0.0');
+        expect((await state()).previousVersion.toString(), '1.0.0');
+        expect(await workspace.sourcePreferences(instance), {'token': 'fixture-secret', 'label': '旧标记'});
+        await workspace.rollbackPlugin(_id);
+        expect((await state()).manifest.version.toString(), '1.0.0');
+      });
+    }
+
+    for (final interrupt in [false, true]) {
+      test('安装已提交后清理凭据期间${interrupt ? '中断并重启' : '移除仓库'}，注册与清理保持一致', () async {
+        await workspace.close();
+        final storage = _SessionStorage();
+        vault = MemoryMangaSourceVault(storage);
+        await open();
+        final (:id, :instance) = await prepareUpgrade();
+        final key = storage.keys.single;
+        final db = database();
+        if (interrupt) {
+          storage.blocked = key;
+          await expectLater(workspace.installPlugin(id, _id), throwsA(same(storage.failure)));
+          await expectLater(workspace.browseSource(instance), restricted);
+          await workspace.close();
+          await db.open();
+          final op = await db.pendingPluginRegistration();
+          expect(op!.row.sha256, sha256.convert(package).toString());
+          expect(op.cleanup.secret, {instance});
+          expect(op.cleanup.plain, {instance});
+          expect((await db.pluginPreferences(instance))['label'], '旧标记');
+          await db.close();
+          storage.blocked = null;
+          await open();
+        } else {
+          Future<void>? removing;
+          storage.onRemove = (removed) {
+            if (removed == key) removing ??= workspace.removeExtensionRepo(id);
+          };
+          await workspace.installPlugin(id, _id);
+          expect(removing, isNotNull);
+          await removing;
+          expect(await workspace.extensionRepos(), isEmpty);
+        }
+        expect((await state()).manifest.version.toString(), '3.0.0');
+        expect((await state()).previousVersion.toString(), '2.0.0');
+        expect(await vault.read(instance), isEmpty);
+        await workspace.close();
+        await db.open();
+        expect(await db.pendingPluginRegistration(), isNull);
+        expect(await db.pluginPreferences(instance), isEmpty);
+        await db.close();
+        await open();
+        await workspace.rollbackPlugin(_id);
+        expect((await state()).manifest.version.toString(), '2.0.0');
+      });
+    }
   });
 }

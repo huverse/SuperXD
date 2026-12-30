@@ -104,12 +104,27 @@ void main() {
     final db = MangaDatabase(path.join(root.path, 'v12.db'));
     await db.open();
     addTearDown(db.close);
-    const tables = ['manga_repo_watermark', 'manga_plugin_watermark', 'manga_plugin_journal'];
-    Future<List<Map<String, Object?>>> schema() => db.raw.rawQuery('''
-      SELECT name,sql FROM sqlite_master WHERE tbl_name IN (?,?,?) ORDER BY name''', tables);
+    const added = ['manga_repo_watermark', 'manga_plugin_watermark', 'manga_plugin_journal'];
+    const tables = [...added, 'manga_plugin_pref', 'manga_plugin_repo', 'manga_plugin_source'];
+    Future<List<Map<String, Object?>>> schema() async {
+      final rows = await db.raw.rawQuery('''
+        SELECT type,tbl_name,name,sql FROM sqlite_master
+        WHERE tbl_name IN (?,?,?,?,?,?) AND type IN ('table','index') ORDER BY type,name''', tables);
+      expect(rows.where((row) => row['type'] == 'table'), hasLength(6));
+      expect(rows.where((row) => row['type'] == 'index'), hasLength(9));
+      // 自动索引的 sql 为 NULL，另核对实际索引列、顺序及排序规则。
+      return [
+        for (final row in rows)
+          {
+            ...row,
+            if (row['sql'] case final String sql) 'sql': sql.replaceAll(RegExp(r'\s+'), ''),
+            if (row['type'] == 'index') 'columns': await db.raw.rawQuery('PRAGMA index_xinfo("${row['name']}")'),
+          },
+      ];
+    }
     final fresh = await schema();
     expect(await db.raw.getVersion(), 13);
-    for (final name in tables) {
+    for (final name in added) {
       expect(await db.raw.query(name), isEmpty);
       await db.raw.execute('DROP TABLE $name');
     }
@@ -126,10 +141,12 @@ void main() {
       instance_id TEXT PRIMARY KEY NOT NULL, source_id TEXT UNIQUE NOT NULL CHECK(source_id<>'0'),
       plugin_id TEXT NOT NULL, repo_id TEXT NOT NULL, enabled INTEGER NOT NULL, revoked INTEGER NOT NULL,
       sha256 TEXT NOT NULL, previous_sha256 TEXT, pending_sha256 TEXT)''');
+    await db.raw.execute('CREATE INDEX plugin_lookup ON manga_plugin_source(plugin_id)');
     await db.raw.insert('manga_plugin_source', {
       'instance_id': 'site', 'source_id': '1', 'plugin_id': 'plugin', 'repo_id': 'repo',
       'enabled': 1, 'revoked': 0, 'sha256': 'ab' * 32,
     });
+    Future<int> revisionOfSite() async => (await db.pluginPreferenceSnapshot('site')).revision;
     for (final revision in [0, 7]) {
       await db.raw.setVersion(12);
       await db.close();
@@ -142,16 +159,16 @@ void main() {
         expect((await db.raw.query(table, columns: ['repo_identity_key'])).single['repo_identity_key'], isNull);
       }
       expect(await db.pluginPreferences('site'), {'route': 'A'});
-      expect((await db.raw.query('manga_plugin_pref')).single['selection_revision'], revision);
-      await db.raw.update('manga_plugin_pref', {'selection_revision': 7});
+      expect(await revisionOfSite(), revision);
+      await db.raw.update('manga_plugin_pref', {'selection_revision': 7}, where: "instance_id='site'");
     }
     await db.savePluginPreferences('site', {'route': 'B'}, routeSelection: true);
     await db.savePluginPreferences('site', {'route': 'B', 'other': 'value'});
-    expect((await db.raw.query('manga_plugin_pref')).single['selection_revision'], 8);
+    expect(await revisionOfSite(), 8);
     await db.savePluginPreferences('site', {'route': 'A'}, routeSelection: true);
     await db.close();
     await db.open(mustExist: true);
-    expect((await db.raw.query('manga_plugin_pref')).single['selection_revision'], 9);
+    expect(await revisionOfSite(), 9);
   });
 
   test('v11 书库升级后按追踪服务与新旧媒体编号通过索引反查收藏', () async {

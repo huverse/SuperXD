@@ -138,7 +138,8 @@ dart run tool/manga_runner.dart "$DEMO"
 - 每组 `prefId` 唯一，指向本图源的非敏感 `choice` 偏好。每个 `value` 必须是该偏好的选项，组内不能重复。显示名沿用偏好的 `optionLabels`。组名填 `label`，`kind` 可选 `api`、`site`、`reader`、`image` 或 `other`。
 - 每项的 `probeUri` 选稳定、公开、无副作用的 HTTPS 地址。方法 `method` 默认 `GET`，也可填 `HEAD`。两者都按 `GET` 校验已有 `network` 规则，主机、端口、路径与 `purpose`（`metadata` 或 `image`）均须匹配。可选 `headers` 遵循上述请求头授权。地址和请求头均不得携带凭据。
 - 默认将 2xx 和 3xx 视为可用。显式填写 `expectedStatuses` 时只接受列出的状态码。优先用小型样图。若图床没有固定公开样图，可在图片授权路径（不带查询参数）上加入 404，表示能连到图床节点。实际图片是否存在仍需读图时确认。
-- 省略 `routes` 时，宿主从普通选择偏好和已有授权推导线路。无法匹配探测地址的线路只供手动切换。测速仅由前台操作触发，仅本机模式下禁用。自动切换默认关闭。
+- 只有在 `metadata` 的 `GET` 目标上声明 `"responseFormat":"jsonItems"`，才会校验目录响应并参与推荐。要求 HTTP 200、完整且小于 32 KiB 的 UTF-8 JSON 对象，`items` 为数组，每项须有非空字符串 `key` 和 `title`。顶层另可含 `"code":0` 和 `"success":true`，例如 `{"items":[],"code":0}`。其他格式、登录页和业务错误均不参与推荐。
+- 省略 `routes` 时，宿主从普通选择偏好和已有授权推导线路。未声明响应格式的探测只检查连通性，无法匹配探测地址的线路只供手动切换。测速仅由前台操作触发，自动切换默认关闭。
 
 ## QuickJS 调用约定
 

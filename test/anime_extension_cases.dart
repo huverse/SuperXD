@@ -292,19 +292,54 @@ void animeExtensionTests() {
       expect(requests, isEmpty);
     });
 
-    test('中心以固定身份在镜像内验签判旧，包和图标只切同摘要，签名错立即停止', () async {
+    test('同一代图标目录只验签一次，缺失条目直接占位，过期或换代不复用', () async {
+      var checks = 0;
+      final verifier = AnimeEd25519Verifier({'official': officialKey});
+      final local = AnimeExtensionService(
+        store: store,
+        appBuild: 42,
+        now: () => now,
+        verify: (bytes, {pinnedPublicKeyBase64}) {
+          checks++;
+          return verifier.call(bytes, pinnedPublicKeyBase64: pinnedPublicKeyBase64);
+        },
+      );
+      addTearDown(local.close);
+      final sha = sha256.convert(first).toString();
+      final expiry = now.add(const Duration(minutes: 1));
+      await service.refreshRepository(repo, await seal(1, [_animeOffer(first)], expiresAt: expiry));
+      for (final key in ['missing', id, 'other']) {
+        expect(await local.resolvePluginIcon(repo, key, sha), isNull);
+      }
+      expect(checks, 1);
+      now = expiry;
+      await expectLater(local.resolvePluginIcon(repo, id, sha), throwsFormatException);
+      await service.refreshRepository(repo, await seal(2, [_animeOffer(first)]));
+      expect(await local.resolvePluginIcon(repo, id, sha), isNull);
+      expect(checks, 2);
+      await service.removePluginRepo(repo);
+      expect(await local.resolvePluginIcon(repo, id, sha), isNull);
+    });
+
+    test('中心先核身份与结构，已过期的旧镜像回退，过期新版和错用途资源停止', () async {
       const center = kOfficialPluginHubAnimeRepoId;
       final key = AnimeRepoKey(keyId: kOfficialPluginHubKeyId, publicKey: kOfficialPluginHubPublicKey);
       final url = Uri.parse(kOfficialPluginHubAnimeCatalogUrl);
       final png = File('test/fixtures/manga_native/page.png').readAsBytesSync();
       final sha = sha256.convert(first).toString(), iconSha = sha256.convert(png).toString();
-      Uint8List catalog(int version, {String keyId = kOfficialPluginHubKeyId}) => utf8.encode(jsonEncode({
+      Uint8List catalog(int version, {String keyId = kOfficialPluginHubKeyId, bool expired = false, bool swapped = false, bool withdrawn = false}) =>
+          utf8.encode(jsonEncode({
         'signers': [{'keyId': keyId, 'publicKey': key.publicKey}],
         'signatures': [{'keyId': keyId}],
-        'format': 1, 'version': version, 'repoId': center, 'publishedAt': clock.toIso8601String(),
-        'plugins': [{..._animeOffer(first), 'url': '${kOfficialPluginHubCanonicalBase}anime/plugins/$sha.sxdanime',
+        'format': 1, 'version': version, 'repoId': center,
+        'publishedAt': clock.subtract(const Duration(days: 1)).toIso8601String(),
+        if (expired) 'expiresAt': clock.toIso8601String(),
+        'plugins': [{..._animeOffer(first), if (withdrawn) 'withdrawn': true, 'url': swapped
+            ? '${kOfficialPluginHubCanonicalBase}anime/icons/$sha.png'
+            : '${kOfficialPluginHubCanonicalBase}anime/plugins/$sha.sxdanime',
           'iconUrl': '${kOfficialPluginHubCanonicalBase}anime/icons/$iconSha.png', 'iconSha256': iconSha}],
       }));
+      var primary = catalog(1, expired: true);
       final local = AnimeExtensionService(store: store, appBuild: 42, now: () => now, onBeforeRequest: () => true,
         verify: (bytes, {pinnedPublicKeyBase64}) async {
           expect(pinnedPublicKeyBase64, key.publicKey);
@@ -314,7 +349,7 @@ void animeExtensionTests() {
           requests.add(request);
           final url = request.url;
           final firstMirror = url.host == 'testingcf.jsdelivr.net';
-          if (url.path.endsWith('catalog.json')) return http.Response.bytes(catalog(firstMirror ? 1 : 3), 200);
+          if (url.path.endsWith('catalog.json')) return http.Response.bytes(firstMirror ? primary : catalog(3), 200);
           if (firstMirror) return http.Response('', 404);
           return http.Response.bytes(url.path.endsWith('.png') ? png : first, 200);
         }),
@@ -326,10 +361,87 @@ void animeExtensionTests() {
       await local.install(center, id);
       expect(requests.map((r) => r.url.host), [for (var i = 0; i < 3; i++) ...['testingcf.jsdelivr.net', 'cdn.jsdelivr.net']]);
       expect(requests.every((r) => r.url.path.contains('/dist/anime/')), isTrue);
+      for (final invalid in [
+        catalog(4, expired: true), catalog(1, expired: true, swapped: true), catalog(1, swapped: true, withdrawn: true),
+      ]) {
+        requests.clear();
+        primary = invalid;
+        await expectLater(local.fetchRepository(center, url, pinnedKey: key), throwsFormatException);
+        expect(requests, hasLength(1));
+        expect((await store.readRegistry())['repos'][center]['version'], 3);
+      }
+      requests.clear();
+      await expectLater(local.inspectExtensionRepo(url), throwsFormatException);
+      expect(requests, hasLength(1));
       requests.clear();
       response = http.Response.bytes(catalog(4, keyId: 'changed'), 200);
       await expectLater(service.inspectExtensionRepo(url), throwsFormatException);
       expect(requests, hasLength(1));
+    });
+
+    test('动漫中心验签通过后写入失败不污染镜像，不重放到其他镜像', () async {
+      const center = kOfficialPluginHubAnimeRepoId;
+      final key = AnimeRepoKey(keyId: kOfficialPluginHubKeyId, publicKey: kOfficialPluginHubPublicKey);
+      final url = Uri.parse(kOfficialPluginHubAnimeCatalogUrl);
+      final hub = EndpointRouteHub();
+      addTearDown(hub.dispose);
+      final local = AnimeExtensionService(
+        store: store,
+        appBuild: 42,
+        routeHub: hub,
+        now: () => now,
+        onBeforeRequest: () => true,
+        verify: (bytes, {pinnedPublicKeyBase64}) async => bytes,
+        client: MockClient((request) async {
+          requests.add(request);
+          return http.Response(jsonEncode({
+            'signatures': [{'keyId': key.keyId}],
+            'format': 1, 'version': 2, 'repoId': center,
+            'publishedAt': clock.toIso8601String(), 'plugins': <Object?>[],
+          }), 200);
+        }),
+      );
+      addTearDown(local.close);
+      // 暂存文件被目录占用，写入报 FormatException，与验签错误的外部异常类型相同。
+      await Directory('${root.path}/toolbox/anime/extensions/.writing').create(recursive: true);
+      await expectLater(local.fetchRepository(center, url, pinnedKey: key), throwsFormatException);
+      expect(requests, hasLength(1));
+      expect(hub.mirrorSnapshot.lastFailureClass, isNull);
+      await hub.selectMirror(EndpointHubMirrorId.testingCf);
+      expect(await store.readRegistry(), isEmpty);
+    });
+
+    test('动漫中心首镜像 503 挑战头或验证页立即停止，不重放到后续镜像', () async {
+      final url = Uri.parse(kOfficialPluginHubAnimeCatalogUrl);
+      final hub = EndpointRouteHub();
+      addTearDown(hub.dispose);
+      final local = AnimeExtensionService(
+        store: store,
+        appBuild: 42,
+        routeHub: hub,
+        onBeforeRequest: () => true,
+        verify: (bytes, {pinnedPublicKeyBase64}) async => fail('验证页不进入验签'),
+        client: MockClient((request) async {
+          requests.add(request);
+          return response;
+        }),
+      );
+      addTearDown(local.close);
+      for (final challenge in [
+        http.Response('', 503, headers: {'cf-mitigated': 'challenge'}),
+        http.Response('<html><body>captcha</body></html>', 503),
+      ]) {
+        response = challenge;
+        requests.clear();
+        await expectLater(
+          local.inspectExtensionRepo(url),
+          throwsA(isA<AnimeGatewayException>()
+              .having((error) => error.statusCode, 'status', 503)
+              .having((error) => error.requiresVerification, 'challenge', isTrue)),
+        );
+        expect(requests.single.url.host, 'testingcf.jsdelivr.net');
+        expect(hub.mirrorSnapshot.lastFailureClass, EndpointFailureClass.challengeRequired);
+      }
     });
 
     test('移仓会拦截在途安装，离线重开后仍不可运行，重新添加保留上版与最高版本', () async {

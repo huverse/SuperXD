@@ -110,6 +110,25 @@ void main() {
     }
   });
 
+  test('有界前缀跨块截断后立即取消，完整长度与成功响应上限不影响前缀', () async {
+    var cancelled = false;
+    final source = StreamController<List<int>>(onCancel: () => cancelled = true)
+      ..add([1, 2])
+      ..add([3, 4, 5])
+      ..add([6]);
+    final kernel = _kernel(source.stream, status: 503, length: 1 << 20);
+    final written = <int>[];
+    final result = await kernel.sendStream(
+      'GET', _uri, timeout: _timeout, limit: 1, prefixLimit: 3,
+      onHeaders: (_) => CampusHttpStreamDecision.prefix,
+      onChunk: written.addAll,
+    );
+    expect(written, [1, 2, 3]);
+    expect((result.head.statusCode, result.receivedBytes, cancelled), (503, 5, true));
+    expect(logs.single, endsWith('bytes=5'));
+    await source.close();
+  });
+
   test('声明或累计超过上限，在触发超限的块写入前拒收，超限实收也计入日志', () async {
     for (final declared in [true, false]) {
       final kernel = _kernel(

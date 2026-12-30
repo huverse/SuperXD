@@ -763,7 +763,7 @@ final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestP
     summary: item.summary,
     changelog: item.changelog,
     lang: item.lang,
-    iconUrl: item.iconUrl,
+    iconUrl: item.iconSha256 == null ? null : item.iconUrl,
     maxContentRating: item.maxContentRating,
     compatible: item.minAppBuild <= workspace.extensions.appBuild,
   );

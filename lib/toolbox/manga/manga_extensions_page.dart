@@ -6,7 +6,6 @@ import 'package:flutter/services.dart';
 import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
-import 'package:superxd/domain/manga_route_probe.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
 import 'package:superxd/theme/campus_batch_bar.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
@@ -1105,9 +1104,9 @@ Future<bool> promptAddMangaExtensionRepo(
     await showCampusWaiting(
       context,
       label: existing == null ? '正在添加仓库' : '正在刷新仓库',
-      operation: () => service.changeExtension(() => existing == null
-          ? service.workspace.addExtensionRepo(url, consent: true, pinnedKey: preview.official ? null : preview.signingKey)
-          : service.workspace.refreshExtensionRepo(existing)),
+      operation: () => service.changeExtension(() => service.workspace.addExtensionRepo(
+        url, consent: true, pinnedKey: preview.official ? null : preview.signingKey, preview: preview,
+      )),
     );
     if (context.mounted && canContinue?.call() != false) {
       showCampusToast(context, existing == null ? '已添加扩展仓库' : '仓库已刷新');
@@ -1437,10 +1436,7 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
         if (result == null || !mounted || _stale || ModalRoute.of(context)?.isCurrent != true) return;
         final changes = Map.of(result)..removeWhere((key, value) => prefs[key] == value);
         if (changes.isEmpty) return;
-        final routes = mangaSourceRouteChoices(current.manifest, source).map((route) => route.prefId).toSet();
-        await workspace.saveSourcePreferences(
-          source.instanceId, routes.containsAll(changes.keys) ? changes : result, expectedVersion: version,
-        );
+        await workspace.saveSourcePreferences(source.instanceId, changes, expectedVersion: version);
         onRouteChanged?.call(source.instanceId);
         if (mounted) showCampusToast(context, '图源偏好已保存');
       } finally {

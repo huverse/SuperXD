@@ -35,8 +35,8 @@ void main() {
   });
 
   Future<Uint8List> read(PluginHubDistribution repo, String raw, {
-    String? digest, Object? fetchError, Object? verifyError, Uint8List? body,
-  }) => repo.run(raw, sha256: digest, fetch: (uri, remaining) async {
+    PluginHubPurpose purpose = PluginHubPurpose.catalog, String? digest, Object? fetchError, Object? verifyError, Uint8List? body,
+  }) => repo.run(raw, purpose: purpose, sha256: digest, fetch: (uri, remaining) async {
     paths.add(uri);
     expect(remaining, greaterThan(Duration.zero));
     expect(remaining, lessThanOrEqualTo(const Duration(seconds: 30)));
@@ -70,19 +70,70 @@ void main() {
       expect(parseAnimeAddRepoLink(link), isNull);
     }
     for (final raw in [
+      '${base}icons/$hash.png', '${base}icons/$hash.webp',
       '${base}anime/plugins/$hash.sxdanime', '${base}plugins/$hash.sxdanime', '${base}icons/$hash.gif',
       '${base}icons/$hash.png?v=1', '${base}icons/$hash%2fp.png', '${base}plugins/ab.sxdmanga',
       'https://other.example/plugins/$hash.sxdmanga', '${base}x/../plugins/$hash.sxdmanga',
     ]) {
-      await expectLater(read(books, raw, digest: hash), throwsFormatException);
+      await expectLater(read(books, raw, purpose: PluginHubPurpose.package, digest: hash), throwsFormatException);
     }
     expect(paths, isEmpty);
     final other = PluginHubDistribution.manga(hub, Uri.parse('https://repo.example/catalog'), keyId: id, publicKey: key);
     final package = '${base}plugins/$hash.sxdmanga';
     expect(other.minimumVersion, 0);
-    await read(other, package, digest: hash);
+    await read(other, package, purpose: PluginHubPurpose.package, digest: hash);
     expect(paths.single.toString(), package);
     expect(hub.mirrorSnapshot.activeMirrorId, isNull);
+  });
+
+  test('原文检查限于规范化前后的中心路径，同站第三方仓库允许编码空格', () async {
+    const raw = 'https://huverse.github.io/third%20party/catalog.json';
+    final other = PluginHubDistribution.manga(hub, parsePluginCatalogUrl(raw));
+    await read(other, raw);
+    expect(paths.single.toString(), raw);
+    expect(hub.mirrorSnapshot.activeMirrorId, isNull);
+    for (final bad in [
+      '$base../third%20party/catalog.json',
+      'https://huverse.github.io/other/../superxd-plugins-hub/catalog.json',
+      'https://huverse.github.io/%73uperxd-plugins-hub/catalog.json',
+    ]) {
+      expect(() => parsePluginCatalogUrl(bad), throwsFormatException);
+    }
+    await expectLater(read(books, '${base}plugins/$hash.sxdmanga', purpose: PluginHubPurpose.icon, digest: hash),
+        throwsFormatException);
+    expect(paths, hasLength(1));
+  });
+
+  test('本机提交失败透传原错，不重放也不污染镜像验签状态', () async {
+    final error = FileSystemException('写入失败');
+    await expectLater(books.run<void>(manga, purpose: PluginHubPurpose.catalog, fetch: (url, _) async {
+      paths.add(url);
+      return bytes;
+    }, verify: (_) => commitPluginHubLocally<void>(() async => throw error),
+        classify: (_) => EndpointFailureClass.corruptContent), throwsA(same(error)));
+    expect(paths, hasLength(1));
+    expect(hub.mirrorSnapshot.lastFailureClass, isNull);
+    await hub.selectMirror(EndpointHubMirrorId.testingCf);
+  });
+
+  test('关闭和原工作区换代期间迟到的失败不污染共享镜像', () async {
+    for (final close in [true, false]) {
+      final old = PluginHubDistribution.anime(hub, Uri.parse(anime), keyId: id, publicKey: key,
+          repoId: kOfficialPluginHubAnimeRepoId, workspaceId: 'anime');
+      var stopped = false;
+      await expectLater(old.run<void>(anime, purpose: PluginHubPurpose.catalog, fetch: (url, _) async {
+        paths.add(url);
+        if (close) {
+          stopped = true;
+        } else {
+          hub.bumpWorkspaceGeneration(EndpointScope.animeBangumi, 'anime');
+        }
+        throw StateError('工作区已关闭');
+      }, verify: (_) {}, cancelled: () => stopped, classify: (_) => EndpointFailureClass.corruptContent), throwsStateError);
+      expect(hub.mirrorSnapshot.lastFailureClass, isNull);
+      expect(hub.mirrorSnapshot.candidates.first.status, EndpointHealthStatus.unknown);
+    }
+    expect(paths, hasLength(2));
   });
 
   test('有效旧签名和内容寻址 404 可以换线，双端共用成功与失败快照', () async {
@@ -94,9 +145,12 @@ void main() {
     expect(state.lastFailureMirrorId, EndpointHubMirrorId.testingCf);
     expect(state.activeMirrorId, EndpointHubMirrorId.cdn);
     expect(state.lastSuccessAt, isNotNull);
-    for (final (repo, file) in [(books, 'icons/$hash.webp'), (shows, 'anime/plugins/$hash.sxdanime')]) {
+    for (final (repo, file, purpose) in [
+      (books, 'icons/$hash.webp', PluginHubPurpose.icon),
+      (shows, 'anime/plugins/$hash.sxdanime', PluginHubPurpose.package),
+    ]) {
       paths.clear();
-      await read(repo, '$base$file', digest: hash, fetchError: EndpointFailureClass.notFound);
+      await read(repo, '$base$file', purpose: purpose, digest: hash, fetchError: EndpointFailureClass.notFound);
       expect(paths.length, 2);
       expect(paths.last.path, endsWith('/dist/$file'));
     }
@@ -110,7 +164,7 @@ void main() {
       expect(paths.length, 1);
     }
     paths.clear();
-    await expectLater(read(books, '${base}plugins/$hash.sxdmanga', digest: hash, body: Uint8List(2)), throwsFormatException);
+    await expectLater(read(books, '${base}plugins/$hash.sxdmanga', purpose: PluginHubPurpose.package, digest: hash, body: Uint8List(2)), throwsFormatException);
     expect(paths.length, 1);
     expect(hub.mirrorSnapshot.candidates.first.status, EndpointHealthStatus.verificationFailed);
     await expectLater(hub.selectMirror(EndpointHubMirrorId.testingCf), throwsStateError);
@@ -121,7 +175,7 @@ void main() {
 
   test('429 保留状态码和冷却时间，不换线重发本次操作', () async {
     const failure = AnimeCatalogFailure(AnimeGatewayError.rateLimited, statusCode: 429, retryAfter: Duration(seconds: 54));
-    await expectLater(shows.run<void>(anime, fetch: (url, _) async {
+    await expectLater(shows.run<void>(anime, purpose: PluginHubPurpose.catalog, fetch: (url, _) async {
       paths.add(url);
       throw failure;
     }, verify: (_) {}, classify: (_) => EndpointFailureClass.rateLimited), throwsA(same(failure)));

@@ -44,17 +44,27 @@ final class _Reading {
   EndpointObservation? sample;
 }
 
+final class _Subscriber {
+  _Subscriber(this.deadline);
+  final DateTime deadline;
+  final result = Completer<EndpointObservation>();
+  late final Timer timer;
+
+  void complete(EndpointObservation sample) {
+    timer.cancel();
+    result.complete(sample);
+  }
+}
+
 final class _Probe {
-  _Probe(this.key, this.host, this.deadline, this.run, this.sent);
+  _Probe(this.key, this.host, this.run, this.sent);
   final bool Function()? sent;
   EndpointObservation get expired => running && (sent?.call() ?? true) ? EndpointRouteHub._timedOut : _skipped;
   final EndpointRouteKey key;
   final String host;
-  final DateTime deadline;
   final Future<EndpointObservation> Function(Duration, Future<void>) run;
   final stop = Completer<void>();
-  final result = Completer<EndpointObservation>();
-  int subscribers = 0;
+  final subscribers = <_Subscriber>{};
   int? revision;
   bool running = false;
 }
@@ -86,8 +96,18 @@ final class EndpointRouteHub implements EndpointRoutePort {
   int get networkGeneration => _network;
   DateTime retryAt(Duration? delay) => _now.add(Duration(seconds: (delay?.inSeconds ?? 30).clamp(1, 86400)));
   int workspaceGeneration(EndpointScope scope, String workspaceId) => _workspace[(scope, workspaceId)] ?? 0;
+
+  // 镜像共用展示，但请求仍随原工作区失效。
+  static EndpointScope _owner(EndpointRouteKey key) {
+    if (key.scope == EndpointScope.pluginHub) {
+      if (key.operation.startsWith('manga/')) return EndpointScope.mangaSource;
+      if (key.operation.startsWith('anime/')) return EndpointScope.animeBangumi;
+    }
+    return key.scope;
+  }
+
   bool _current(EndpointRouteKey key) => !_disposed && key.networkGeneration == _network &&
-      key.workspaceGeneration == workspaceGeneration(key.scope, key.workspaceId);
+      key.workspaceGeneration == workspaceGeneration(_owner(key), key.workspaceId);
 
   void onForegroundResumed() => onNetworkChanged();
   void onNetworkChanged() {
@@ -104,7 +124,7 @@ final class EndpointRouteHub implements EndpointRoutePort {
       _network++; // 换代后才能复用已遗忘的工作区编号。
     }
     _workspace[id] = ++_serial;
-    _cache.removeWhere((key, _) => key.scope == scope && key.workspaceId == workspaceId);
+    _cache.removeWhere((key, _) => _owner(key) == scope && key.workspaceId == workspaceId);
     _invalidate();
   }
 
@@ -122,6 +142,7 @@ final class EndpointRouteHub implements EndpointRoutePort {
     _invalidate();
     _cache.clear();
     _selected.clear();
+    _unverified.clear();
     unawaited(_changes.close());
     unawaited(_events.close());
   }
@@ -136,6 +157,27 @@ final class EndpointRouteHub implements EndpointRoutePort {
   EndpointFailureClass? _failure;
   DateTime? _success;
   EndpointSelectionEvent? _mirrorSelection;
+
+  // 不随普通健康读数淘汰。operation 含签名域，包和图标再按摘要区分。
+  // 单镜像超过上限时保留末次失败，本次 Hub 生命周期内继续禁止手选。
+  static const _verificationLimit = 1024;
+  final _unverified = <EndpointHubMirrorId, Map<(String, String), _Reading>>{};
+
+  void _verifyMirror(EndpointHubMirrorId mirror, _Reading item) {
+    final key = item.key, sample = item.sample!;
+    final resource = (key.operation, key.packageRevision);
+    final pending = _unverified.putIfAbsent(mirror, () => {});
+    if (pending.length > _verificationLimit) return;
+    if (sample.status == EndpointHealthStatus.verificationFailed) {
+      pending.remove(resource);
+      pending[resource] = _Reading(key, item.label, item.host, item.order)
+        ..sample = sample
+        ..at = item.at
+        ..sequence = item.sequence;
+    } else if (sample.status == EndpointHealthStatus.available && sample.evidence == EndpointEvidenceLevel.contentVerified) {
+      pending.remove(resource);
+    }
+  }
 
   @override
   EndpointHubMirrorId? get preferredMirror => _preferred;
@@ -152,21 +194,27 @@ final class EndpointRouteHub implements EndpointRoutePort {
     }
   }
 
-  EndpointRouteKey mirrorKey(EndpointHubMirrorId mirror, String operation, {String packageRevision = '', int authGeneration = 0}) =>
-      EndpointRouteKey(scope: EndpointScope.pluginHub, serviceId: 'pluginHub', groupId: 'mirrors',
-        operation: operation, protocol: 'https', candidateId: mirror.name, packageRevision: packageRevision,
-        networkGeneration: _network, authGeneration: authGeneration);
+  EndpointRouteKey mirrorKey(EndpointHubMirrorId mirror, String operation, {
+    String packageRevision = '', int authGeneration = 0, String? workspaceId, int? workspaceGeneration,
+  }) => EndpointRouteKey(scope: EndpointScope.pluginHub, serviceId: 'pluginHub', groupId: 'mirrors',
+      operation: operation, protocol: 'https', candidateId: mirror.name, packageRevision: packageRevision,
+      workspaceId: workspaceId, workspaceGeneration: workspaceGeneration ?? 0,
+      networkGeneration: _network, authGeneration: authGeneration);
 
   @override
   Future<void> selectMirror(EndpointHubMirrorId? mirror) => _mirrorLock.synchronized(() async {
     await ready;
     if (_disposed) throw StateError('工作区已关闭');
     final before = mirrorSnapshot;
-    if (mirror != null && before.candidates[mirror.index].status == EndpointHealthStatus.verificationFailed) {
-      throw StateError('镜像校验未通过');
-    }
+    bool blocked() => mirror != null && (_unverified[mirror]?.isNotEmpty ?? false);
+    if (blocked()) throw StateError('镜像校验未通过');
     await _writeMirror?.call(mirror?.name ?? 'auto');
     if (_disposed) return;
+    if (blocked()) {
+      // 等待落盘期间收到失败回报，持锁恢复原偏好，不发布此次手选。
+      await _writeMirror?.call(_preferred?.name ?? 'auto');
+      throw StateError('镜像校验未通过');
+    }
     _preferred = mirror;
     final key = mirrorKey(mirror ?? _active ?? EndpointHubMirrorId.testingCf, 'selection');
     _mirrorSelection = _publish(key, before.currentCandidateId,
@@ -188,6 +236,22 @@ final class EndpointRouteHub implements EndpointRoutePort {
     final previous = _selected.remove(key.group);
     if (_selected.length >= capacity) _selected.remove(_selected.keys.first);
     _selected[key.group] = _publish(key, previousCandidateId ?? previous?.candidateId, origin, selectionRevision);
+  }
+
+  /// 首次绑定从持久偏好恢复，不发布事件，避免旧页面误收一次选线通知。
+  void restoreSelection(EndpointRouteKey key, {
+    required int selectionRevision, required EndpointSelectionOrigin origin,
+  }) {
+    if (!_current(key) || key.scope == EndpointScope.pluginHub) return;
+    final previous = _selected[key.group];
+    if (previous != null && previous.selectionRevision >= selectionRevision) return;
+    _selected.remove(key.group);
+    if (_selected.length >= capacity) _selected.remove(_selected.keys.first);
+    _selected[key.group] = EndpointSelectionEvent(
+      scope: key.scope, serviceId: key.serviceId, groupId: key.groupId,
+      candidateId: key.candidateId, previousCandidateId: previous?.candidateId,
+      origin: origin, selectionRevision: selectionRevision, at: _now,
+    );
   }
 
   _Reading _touch(EndpointRouteKey key, [String? label, String? host]) {
@@ -238,6 +302,7 @@ final class EndpointRouteHub implements EndpointRoutePort {
       }
       if (key.scope == EndpointScope.pluginHub) {
         final mirror = EndpointHubMirrorId.values.byName(key.candidateId);
+        _verifyMirror(mirror, item);
         if (failureClass == EndpointFailureClass.none) {
           _active = mirror;
           _success = now;
@@ -257,24 +322,30 @@ final class EndpointRouteHub implements EndpointRoutePort {
   }
 
   @override
-  EndpointGroupSnapshot snapshot(EndpointRouteKey key) {
+  EndpointGroupSnapshot snapshot(EndpointRouteKey key, {String? currentCandidateId}) {
     if (_cache.containsKey(key)) _touch(key);
-    return _snapshot(key);
+    return _snapshot(key, currentCandidateId: currentCandidateId);
   }
 
-  EndpointGroupSnapshot _snapshot(EndpointRouteKey key, {bool mirrors = false}) {
+  EndpointGroupSnapshot _snapshot(EndpointRouteKey key, {bool mirrors = false, String? currentCandidateId}) {
     final now = _now;
     bool included(EndpointRouteKey other) => mirrors ? other.scope == EndpointScope.pluginHub : key.group == other.group;
     final rows = <String, _Reading>{};
     _Reading? last, best;
     final pluginHub = key.scope == EndpointScope.pluginHub;
     final selected = pluginHub ? _mirrorSelection : _selected[key.group];
-    final current = pluginHub ? (_preferred ?? _active ?? EndpointHubMirrorId.testingCf).name : selected?.candidateId;
+    final current = pluginHub ? (_preferred ?? _active ?? EndpointHubMirrorId.testingCf).name :
+        selected?.candidateId ?? currentCandidateId;
     for (final item in _cache.values) {
       if (!included(item.key)) continue;
       if (item.sequence > (last?.sequence ?? 0)) last = item;
       final id = item.key.candidateId;
       if (item.sequence >= (rows[id]?.sequence ?? 0)) rows[id] = item;
+    }
+    if (mirrors) {
+      for (final entry in _unverified.entries) {
+        if (entry.value.isNotEmpty) rows[entry.key.name] = entry.value.values.last;
+      }
     }
     final probing = {for (final k in _probes.keys) if (included(k)) k.candidateId};
     for (final item in rows.values) {
@@ -289,6 +360,13 @@ final class EndpointRouteHub implements EndpointRoutePort {
               item.ewma == best.ewma && item.key.candidateId == current)) {
         best = item;
       }
+    }
+    // 证据相同且当前线路可用时，推荐与自动切线共用同一速度门槛。
+    final active = rows[current];
+    if (best != null && active != null && best != active && _current(active.key) &&
+        active.sample?.status == EndpointHealthStatus.available && active.sample!.evidence == best.sample!.evidence &&
+        now.difference(active.at!) < EndpointCandidateSnapshot.ttl && !faster(active.sample!.rttMs!, best.sample!.rttMs!)) {
+      best = null;
     }
     EndpointCandidateSnapshot candidate(String id, String label, String host) {
       final item = rows[id], busy = probing.contains(id);
@@ -322,35 +400,28 @@ final class EndpointRouteHub implements EndpointRoutePort {
     bool Function()? sent,
   }) async {
     if (!_current(key)) return _cancelled;
+    if (budget <= Duration.zero) return _skipped;
     final until = _now.add(budget);
     var job = _probes[key];
     if (job == null) {
       if (_probes.length >= capacity) return _skipped;
       if (!tryBegin(key)) return _cache[key]?.sample ?? _skipped;
       _touch(key, null, host);
-      job = _Probe(key, host.toLowerCase(), until, run, sent)..revision = _selected[key.group]?.selectionRevision;
+      job = _Probe(key, host.toLowerCase(), run, sent)..revision = _selected[key.group]?.selectionRevision;
       _probes[key] = job;
       _changes.add(null);
     }
-    job.subscribers++;
-    final ticket = job;
-    final response = Completer<EndpointObservation>();
-    late final Timer timer;
-    void complete(EndpointObservation sample) {
-      if (response.isCompleted) return;
-      timer.cancel();
-      if (--ticket.subscribers == 0 && !ticket.result.isCompleted) _finish(ticket, sample);
-      response.complete(sample);
-    }
-    timer = Timer(budget, () => complete(ticket.expired));
-    void stop(Object? _) => complete(_cancelled);
+    final request = job;
+    final ticket = _Subscriber(until);
+    request.subscribers.add(ticket);
+    ticket.timer = Timer(budget, () => _leave(request, ticket, request.expired));
+    void stop(Object? _) => _leave(request, ticket, _cancelled);
     final subscription = cancel?.asStream().listen(stop, onError: stop);
-    unawaited(ticket.result.future.then(complete));
     scheduleMicrotask(_drain);
-    final sample = await response.future;
+    final sample = await ticket.result.future;
     if (subscription != null) await subscription.cancel();
     if (autoSwitch && sample.status == EndpointHealthStatus.available && _current(key) &&
-        ticket.revision == _selected[key.group]?.selectionRevision) {
+        request.revision == _selected[key.group]?.selectionRevision) {
       _switchIfFaster(key);
     }
     return sample;
@@ -372,16 +443,34 @@ final class EndpointRouteHub implements EndpointRoutePort {
 
   static const _timedOut = EndpointObservation(failureClass: EndpointFailureClass.timeout);
 
+  void _leave(_Probe job, _Subscriber ticket, EndpointObservation reason) {
+    if (!job.subscribers.remove(ticket)) return;
+    if (job.subscribers.isEmpty) _finish(job, reason);
+    ticket.complete(reason);
+  }
+
+  // 排队期间可能有订阅者退出或加入，派发时才计算存活者的最长剩余时长。
+  Duration _remaining(_Probe job) {
+    final now = _now;
+    var remaining = Duration.zero;
+    for (final ticket in job.subscribers.toList()) {
+      final left = ticket.deadline.difference(now);
+      if (left <= Duration.zero) {
+        _leave(job, ticket, job.expired);
+      } else if (left > remaining) {
+        remaining = left;
+      }
+    }
+    return remaining;
+  }
+
   void _drain() {
     if (_disposed) return;
     for (final job in _probes.values.toList()) {
       if (_hosts.length >= 4) break;
-      if (job.running || job.result.isCompleted || _hosts.contains(job.host)) continue;
-      final remaining = job.deadline.difference(_now);
-      if (remaining <= Duration.zero) {
-        _finish(job, _skipped);
-        continue;
-      }
+      if (job.running || _hosts.contains(job.host)) continue;
+      final remaining = _remaining(job);
+      if (remaining == Duration.zero) continue;
       job.running = true;
       _hosts.add(job.host);
       unawaited(_execute(job, remaining));
@@ -391,8 +480,10 @@ final class EndpointRouteHub implements EndpointRoutePort {
   Future<void> _execute(_Probe job, Duration remaining) async {
     final watch = Stopwatch()..start();
     try {
-      final result = await job.run(remaining, job.stop.future).timeout(remaining, onTimeout: () => job.expired);
-      _finish(job, result, watch.elapsedMilliseconds);
+      // 订阅超时只通知调用方并请求取消。即使传输仍在清理，也必须等原 Future 结束再让出槽位。
+      final result = await job.run(remaining, job.stop.future);
+      // 同步解码可能让定时器晚于传输结果执行，交付时按各自的绝对截止时间再筛一次。
+      if (_remaining(job) > Duration.zero) _finish(job, result, watch.elapsedMilliseconds);
     } on TimeoutException {
       _finish(job, job.expired, watch.elapsedMilliseconds);
     } catch (error, stack) {
@@ -407,10 +498,13 @@ final class EndpointRouteHub implements EndpointRoutePort {
   }
 
   void _finish(_Probe job, EndpointObservation result, [int elapsed = 0]) {
-    if (job.result.isCompleted) return;
+    if (!identical(_probes[job.key], job)) return;
     _probes.remove(job.key);
     if (result == _cancelled || result == _timedOut || result == _skipped) job.stop.complete();
-    job.result.complete(result);
+    for (final ticket in job.subscribers) {
+      ticket.complete(result);
+    }
+    job.subscribers.clear();
     record(job.key, rttMs: result.rttMs ?? elapsed, evidence: result.evidence, failureClass: result.failureClass,
         statusCode: result.statusCode, retryAfter: result.retryAfter, host: job.host);
     if (!_disposed && result == _cancelled) _changes.add(null);

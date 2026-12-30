@@ -163,7 +163,7 @@ void main() {
     await port.fetchRepository(preview.repo, adding: true, keyId: preview.keyId, isCurrent: () => true);
     final offer = (await port.catalog(repo.repoId)).single;
     expect((offer.name, offer.summary, offer.changelog), ('合成星河', '合成目录摘要', '新增线路'));
-    expect(offer.iconUrl, Uri.parse('$_origin/icon.png'));
+    expect(offer.iconUrl, isNull);
     expect(ports.endpointRoutes, same(routes));
     expect(await ports.pluginIcons!.resolvePluginIcon(repo.repoId, offer.id, offer.sha256), isNull);
     expect(transport.requests, [repo.url]);

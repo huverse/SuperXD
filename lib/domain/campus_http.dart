@@ -51,12 +51,13 @@ final class CampusHttpStreamHead {
   final int? contentLength;
 }
 
-enum CampusHttpStreamDecision { accept, reject }
+enum CampusHttpStreamDecision { accept, reject, prefix }
 
 final class CampusHttpStreamResult {
   const CampusHttpStreamResult._(this.head, this.decision, this.receivedBytes);
   final CampusHttpStreamHead head;
   final CampusHttpStreamDecision decision;
+  // prefix 决定时为实际收到的块字节数，onChunk 只收到前缀。
   final int receivedBytes;
 }
 
@@ -222,12 +223,14 @@ class CampusHttp {
   );
 
   // 由调用方按状态、范围、强验证器和类型选择目标或拒收。拒收返回头部与零字节，不访问正文。
+  // 选择 prefix 时仅交付前 prefixLimit 字节并取消余流，不要求完整正文满足 limit。
   // 回调须等待写盘，文件由调用方在 finally 关闭。取消会立即中断传输，已进入的回调结束前不返回。
   Future<CampusHttpStreamResult> sendStream(
     String method,
     Uri uri, {
     required Duration timeout,
     required int limit,
+    int prefixLimit = 0,
     required FutureOr<CampusHttpStreamDecision> Function(CampusHttpStreamHead head) onHeaders,
     required FutureOr<void> Function(List<int> chunk) onChunk,
     Map<String, String> headers = const {},
@@ -250,19 +253,23 @@ class CampusHttp {
         if (decision == CampusHttpStreamDecision.reject || trigger.isCompleted) {
           return CampusHttpStreamResult._(head, decision, 0);
         }
-        if ((head.contentLength ?? 0) > limit) throw CampusHttpTooLarge(limit);
+        final prefix = decision == CampusHttpStreamDecision.prefix;
+        if (prefix && prefixLimit <= 0) throw ArgumentError.value(prefixLimit, 'prefixLimit');
+        if (!prefix && (head.contentLength ?? 0) > limit) throw CampusHttpTooLarge(limit);
         final it = stream!.start();
         var received = 0;
         while (!trigger.isCompleted && await it.moveNext()) {
           if (trigger.isCompleted) break;
           final chunk = it.current;
+          final take = prefix ? chunk.length.clamp(0, prefixLimit - received) : chunk.length;
           received += chunk.length;
           count(chunk.length);
-          if (received > limit) throw CampusHttpTooLarge(limit);
+          if (!prefix && received > limit) throw CampusHttpTooLarge(limit);
           if (!trigger.isCompleted) {
-            await onChunk(chunk);
+            await onChunk(take == chunk.length ? chunk : chunk.sublist(0, take));
             checkTime();
           }
+          if (prefix && received >= prefixLimit) break;
         }
         checkTime();
         return CampusHttpStreamResult._(head, decision, received);

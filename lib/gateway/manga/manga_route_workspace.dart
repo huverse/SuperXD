@@ -28,42 +28,67 @@ mixin _RouteWorkspace on _Maintenance {
 
   @override
   Future<MangaSourceRouteProbeReport> probeSourceRoutes(String instanceId, {Future<void>? cancel}) async =>
-      (await _probe(instanceId, failover: false, cancel: cancel))!;
+      (await _probe(instanceId, cancel: cancel))!;
 
   @override
-  Future<MangaSourceRouteProbeReport?> tryAutoFailoverRoute(String instanceId, {Future<void>? cancel}) async {
-    if (!_routeProbes.allowed || !_isJs(instanceId)) return null;
-    final report = await _probe(instanceId, failover: true, cancel: cancel);
+  Future<MangaSourceRouteProbeReport?> tryAutoFailoverRoute(String instanceId, {MangaRemoteException? failure, Future<void>? cancel}) async {
+    if (failure == null || !failure.canFailoverRoute) return null;
+    final script = _failovers[failure]?.target;
+    _failovers[failure] = null;
+    final key = failure.failoverRoute!;
+    if (script == null || !_routeProbes.allowed || key.serviceId != instanceId ||
+        _bindings[instanceId]?.connector != script || script.package.sha256 != key.packageRevision ||
+        _configuration(script) != key.configurationRevision || script.preferences[key.groupId] != key.candidateId ||
+        key.authGeneration != _distributionGeneration || key.networkGeneration != (_routeHub?.networkGeneration ?? 0) ||
+        key.workspaceGeneration != (_routeHub?.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath) ?? 0)) {
+      return null;
+    }
+    final report = await _probe(instanceId, failed: script, group: key.groupId, cancel: cancel);
     return report?.autoSwitched == true ? report : null;
   }
 
-  Future<MangaSourceRouteProbeReport?> _probe(String id, {required bool failover, Future<void>? cancel}) async {
+  Future<MangaSourceRouteProbeReport?> _probe(String id, {_ScriptConnector? failed, String? group, Future<void>? cancel}) async {
+    final failover = failed != null;
     if (!_isJs(id)) throw _missing;
     final stop = Completer<void>();
     if (cancel != null) _Binding._forward(cancel, WeakReference(stop));
+    final auth = _distributionGeneration;
+    final network = _routeHub?.networkGeneration;
+    final workspace = _routeHub?.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath);
+    void checkGeneration() {
+      if (stop.isCompleted || _closed || _revoking.contains(id) || _withdrawing.contains(id) ||
+          auth != _distributionGeneration || network != _routeHub?.networkGeneration ||
+          workspace != _routeHub?.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath)) {
+        throw _cancelled;
+      }
+    }
     final auto = (await _gate(_db.moduleSettings)).autoSwitchFastestRoute;
     if (failover && (!auto || !_routeProbes.allowed)) return null;
-    if (stop.isCompleted) throw _cancelled;
+    checkGeneration();
     final binding = await _binding(id);
     final script = binding.connector as _ScriptConnector;
+    if (failed != null && script != failed) return null;
     final revision = await _gate(() async => (await _db.pluginPreferenceSnapshot(id)).revision);
+    checkGeneration();
+    if (binding.connector != script) throw _changed;
     return binding.use((signal) {
       _Binding._forward(signal, WeakReference(stop));
       return _routeProbes.probe(
         script.package.manifest, script.source, script.preferences,
-        autoSwitch: auto, failover: failover, cancel: stop.future,
+        autoSwitch: auto, failedGroup: group, cancel: stop.future,
         packageRevision: script.package.sha256, configurationRevision: _configuration(script),
-        authGeneration: _distributionGeneration, selectionRevision: revision,
+        authGeneration: auth, selectionRevision: revision,
         save: (changes) => _gate(() async {
           // 只进存储锁。扩展升级可能正持有变更锁等待当前租约释放。
           void check() {
             binding.check();
-            if (stop.isCompleted || !_routeProbes.allowed || _revoking.contains(id)) throw _cancelled;
+            checkGeneration();
+            if (!_routeProbes.allowed) throw _cancelled;
             if (binding.connector != script) throw _changed;
           }
           check();
           if (!(await _db.moduleSettings()).autoSwitchFastestRoute) throw _cancelled;
-          await _saveRoutes(script.package, script.source, changes, check: check, expectedRevision: revision);
+          return _saveRoutes(script.package, script.source, changes, check: check, expectedRevision: revision);
         }, write: true),
       );
     }, cancel: stop.future);

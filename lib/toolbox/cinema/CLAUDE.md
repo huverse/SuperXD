@@ -17,14 +17,14 @@
 - 切换时 cinema_search_section.dart 撤回准备中的搜索与续播。动漫分支动画收尾后释放交互标记，隐藏面板暂停动画。
 - anime_browse_port.dart 向 anime_discover_view.dart、anime_timeline_view.dart 和 anime_search_page.dart 提供热门新番、排行榜、放送表和检索。前台打开即按浏览权限取数。
 - 推荐翻页跟随首批来源。搜索、图搜和季度请求独立取消，切换栏目、模式及收回浏览权限时停止旧请求。时间表读取全部在看。
-- anime_image_search_page.dart 通过 anime_image_port.dart 以图搜番。anime_poster_card.dart 的 AnimePosterScope 按页面可见性和浏览权限取图，未授权中继时只用原生地址并逐跳检查，详情头图见 lib/theme/CLAUDE.md。
+- anime_image_search_page.dart 通过 anime_image_port.dart 以图搜番。anime_poster_card.dart 的 AnimePosterScope 按页面可见性和浏览权限取图，原生候选共用传输预算，未授权中继时只用原生地址并逐跳检查，详情头图见 lib/theme/CLAUDE.md。
 - anime_detail_page.dart 经 anime_detail_port.dart 取条目。anime_detail_rating.dart 管评分，anime_detail_tabs.dart 按需翻页读取分集与吐槽，anime_character_sheet.dart 展示角色详情，AnimeCommentsSliver 复用评论列表，分集评论使用真实分集编号。
 - anime_detail_related.dart 按关联类型展示系列与原作。前往漫画时复核入口开关，经路由跳转，保留复制书名。
 - anime_source_sheet.dart 经 anime_source_port.dart 聚合搜源、重搜、体检与取线路。验证页由用户手动完成。anime_source_episodes.dart 管分段选集和批量入队。
 - anime_more_view.dart 提供统计和管理入口。anime_settings_page.dart 与 anime_settings_port.dart 管设备偏好，anime_settings_shield.dart 管屏蔽词。目录见 AnimeRoutes.settingsSections，旧画面入口转到播放。
 - 公共目录镜像由工作区端口校验。showNsfw、filterHlsAds 和 kazumiRepository 仅存本机。清除全部数据从隐私与数据或存储页进入，只确认一次。见 anime_ui_settings.dart。
 - anime_downloads_page.dart 经 anime_downloads_port.dart 订阅独立队列，按任务键操作，播放前复核成品。存储约定见 lib/local/CLAUDE.md。
-- anime_extensions_page.dart 经 anime_extensions_port.dart 管 Kazumi 规则与签名扩展。anime_extensions_repo.dart 按目录地址验签与展示指纹，插件中心预置指纹。目录图标只经 AnimePluginIconPort 读取核验字节。anime_extensions_review.dart 展示权限变化。
+- anime_extensions_page.dart 经 anime_extensions_port.dart 管 Kazumi 规则与签名扩展。anime_extensions_repo.dart 按目录地址验签与展示指纹，插件中心预置指纹。目录图标只经 AnimePluginIconPort 读取核验字节，无包内或可核验远程图标时直接占位。anime_extensions_review.dart 展示权限变化。
 - anime_kazumi_shop.dart 按需构建分组列表，管在线检索、单项安装、镜像或自定目录与批量更新。见 anime_kazumi_shop_test.dart。
 - anime_rule_editor_page.dart 编辑 anime_rule_draft.dart 中的草稿。anime_rule_diagnostics.dart 经 anime_rule_test_port.dart 测试搜索与选集，诊断直接运行，不授予安装权限。
 - anime_downloads_port.dart 提供批量控制、附属重试和损坏成品清理。移除仓库、刷新、排序与置顶见 anime_extensions_port.dart。

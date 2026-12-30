@@ -19,7 +19,7 @@
   - 公共接口有 ToolboxTransfer、ToolboxFilePublisher、ToolboxService（close 与 clearData）及可选字形预热接口 ToolboxWarmable。
   - toolbox_store.dart：toolbox.db：downloads（下载记录）、consent（按来源与版本记录同意，清除工具数据时按工具 id 撤销）、resources（已装的按需资源）。旧版本的 toolbox_preferences、parse_history 属于短视频，由短视频库打开时搬走后删表。
   - toolbox_resource_manager.dart：重型按需资源的安装、校验（版本、sha256、字节数）与卸载；每个工具只留当前版本，卸载只删本工具的资源、不删用户已导出的文件。
-  - toolbox_image.dart 的 ToolboxRemoteImage 按模块和 publicOnly 共用 CampusHttp，测试客户端用完即关。限并发与播放优先的人工决策见类头和 ToolboxImageGate。并发、时限与响应上限见 concurrency、timeout、limit。
+  - toolbox_image.dart 的 ToolboxRemoteImage 按模块和 publicOnly 共用 CampusHttp，测试客户端用完即关。限并发与播放优先的人工决策见类头和 ToolboxImageGate。并发、时限与响应上限见 concurrency、timeout、limit。shareTransportBudget 让同图候选共用时限并跳过连接失败的主机。
   - 小图默认 HTTPS，allowHttp 按需放行公网 HTTP。备选与跳转沿用策略，排队和交付时复核 canRequest。磁盘上限 _diskMaxBytes、_diskMaxFiles 跨模块共用，按模块统计与清理，旧请求不能回填。
   - 禁止用 Image.network 和 NetworkImage，见 project_structure_test.dart。传输隔离和排队撤权见 toolbox_image_test.dart。
   - toolbox_url.dart 的 toolboxPublicUrl 接受公网 HTTP、HTTPS 与有效的非标准端口，拒绝本机、内网与凭据。调用方可收紧协议和端口。shortVideoInput 从文案提取唯一作品链接。

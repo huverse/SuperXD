@@ -80,6 +80,73 @@ void main() {
     expect(shared.mirrorSnapshot.selectionOrigin, EndpointSelectionOrigin.auto);
   });
 
+  test('镜像校验失败独立于健康缓存，仅同签名域、用途和资源重新核验才能解除', () async {
+    final shared = EndpointRouteHub(capacity: 1);
+    addTearDown(shared.dispose);
+    const mirror = EndpointHubMirrorId.cdn;
+    final manga = shared.mirrorKey(mirror, 'manga/catalog');
+    final icon = shared.mirrorKey(mirror, 'anime/icon', packageRevision: 'a');
+    final other = shared.mirrorKey(mirror, 'anime/icon', packageRevision: 'b');
+    void reject(EndpointRouteKey key) => shared.record(key, rttMs: 50, failureClass: EndpointFailureClass.signatureOrHashInvalid);
+    void verify(EndpointRouteKey key) => shared.record(key, rttMs: 10, evidence: EndpointEvidenceLevel.contentVerified);
+    EndpointHealthStatus status() => shared.mirrorSnapshot.candidates[mirror.index].status;
+    reject(manga);
+    verify(icon);
+    expect(shared.snapshot(icon).candidates.single.status, EndpointHealthStatus.available);
+    expect(status(), EndpointHealthStatus.verificationFailed);
+    await expectLater(shared.selectMirror(mirror), throwsStateError);
+    shared.record(manga, rttMs: 8, evidence: EndpointEvidenceLevel.connectivity);
+    expect(status(), EndpointHealthStatus.verificationFailed);
+    reject(icon);
+    verify(manga);
+    verify(other);
+    verify(shared.mirrorKey(mirror, 'anime/package', packageRevision: 'a'));
+    expect(status(), EndpointHealthStatus.verificationFailed);
+    await expectLater(shared.selectMirror(mirror), throwsStateError);
+    verify(icon);
+    expect(status(), EndpointHealthStatus.available);
+    await shared.selectMirror(mirror);
+    expect(shared.preferredMirror, mirror);
+  });
+
+  test('镜像偏好写入期间收到验签失败，恢复前值且不发布此次手选', () async {
+    final writing = Completer<void>(), release = Completer<void>();
+    var saved = 'cdn';
+    final shared = EndpointRouteHub(readMirror: () async => saved, writeMirror: (id) async {
+      if (id == 'pages') {
+        writing.complete();
+        await release.future;
+      }
+      saved = id;
+    });
+    addTearDown(shared.dispose);
+    const mirror = EndpointHubMirrorId.pages;
+    final pending = shared.selectMirror(mirror);
+    await writing.future;
+    shared.record(shared.mirrorKey(mirror, 'manga/catalog'), rttMs: 1, failureClass: EndpointFailureClass.corruptContent);
+    release.complete();
+    await expectLater(pending, throwsStateError);
+    expect(saved, 'cdn');
+    expect(shared.preferredMirror, EndpointHubMirrorId.cdn);
+    expect(shared.mirrorSnapshot.selectionRevision, 0);
+  });
+
+  test('镜像回报仅在原工作区代次生效，不影响另一签名域', () {
+    const mirror = EndpointHubMirrorId.cdn;
+    final manga = hub.mirrorKey(mirror, 'manga/catalog', workspaceId: 'ws');
+    final anime = hub.mirrorKey(mirror, 'anime/icon', workspaceId: 'ws');
+    hub.bumpWorkspaceGeneration(EndpointScope.animeBangumi, 'ws');
+    hub.record(manga, rttMs: 2, evidence: EndpointEvidenceLevel.contentVerified);
+    hub.record(anime, rttMs: 1, failureClass: EndpointFailureClass.corruptContent);
+    expect(hub.tryBegin(anime), isFalse);
+    expect(hub.tryBegin(manga), isTrue);
+    expect(hub.mirrorSnapshot.candidates[mirror.index].status, EndpointHealthStatus.available);
+    expect(hub.mirrorSnapshot.lastFailureClass, isNull);
+    final current = hub.mirrorKey(mirror, 'anime/icon', workspaceId: 'ws',
+        workspaceGeneration: hub.workspaceGeneration(EndpointScope.animeBangumi, 'ws'));
+    expect(hub.tryBegin(current), isTrue);
+  });
+
   test('复测等候和取消时保留旧读数，排队用完预算无失败记录', () async {
     final key = _key('a');
     hub.record(key, rttMs: 72, evidence: EndpointEvidenceLevel.protocolValid);
@@ -149,6 +216,112 @@ void main() {
     expect(calls, 6);
   });
 
+  testWidgets('两批四主机，首批超时立即通知并取消，底层清理完毕后才允许下一批发送', (tester) async {
+    final release = List.generate(4, (_) => Completer<void>());
+    final done = Completer<void>();
+    final hosts = <String, int>{};
+    var calls = 0, cancelled = 0, running = 0, peak = 0, hostPeak = 0;
+    List<Future<EndpointObservation>> batch(int index) => [
+      for (var i = 0; i < 4; i++)
+        hub.probe(_key('$i'), host: 'host$i', budget: Duration(milliseconds: index == 0 ? 100 : 700),
+            run: (_, cancel) async {
+          calls++;
+          final count = hosts.update('host$i', (value) => value + 1, ifAbsent: () => 1);
+          running++;
+          if (running > peak) peak = running;
+          if (count > hostPeak) hostPeak = count;
+          if (index == 0) {
+            await cancel;
+            cancelled++;
+            await release[i].future;
+          } else {
+            await done.future;
+          }
+          hosts['host$i'] = count - 1;
+          running--;
+          return _ok;
+        }),
+    ];
+    final first = batch(0);
+    await tester.pump();
+    expect(calls, 4);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect((await Future.wait(first)).map((r) => r.failureClass), everyElement(EndpointFailureClass.timeout));
+    expect((cancelled, running, calls), (4, 4, 4));
+    final second = batch(1);
+    await tester.pump();
+    expect(calls, 4);
+    for (var i = 0; i < release.length; i++) {
+      release[i].complete();
+      await tester.pump();
+      expect(calls, 5 + i);
+    }
+    done.complete();
+    await tester.pump();
+    expect(await Future.wait(second), everyElement(_ok));
+    expect((peak, hostPeak, running), (4, 1, 0));
+  });
+
+  for (final cancelFirst in [false, true]) {
+    test('派发后长预算加入，短预算${cancelFirst ? '取消' : '超时'}不影响同键传输', () async {
+      var calls = 0, cancellations = 0;
+      final stop = Completer<void>();
+      Future<EndpointObservation> subscribe(int ms, [Future<void>? cancel]) => hub.probe(
+        _key('a'), host: 'host', budget: Duration(milliseconds: ms), cancel: cancel, run: (_, abort) async {
+          calls++;
+          unawaited(abort.then<void>((_) => cancellations++));
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+          return _ok;
+        },
+      );
+      final first = subscribe(100, stop.future);
+      await Future<void>.delayed(Duration.zero);
+      expect(calls, 1);
+      final second = subscribe(700);
+      if (cancelFirst) stop.complete();
+      expect((await first).failureClass, cancelFirst ? EndpointFailureClass.cancelled : EndpointFailureClass.timeout);
+      expect(hub.snapshot(_key('a')).candidates.single.probedAt, isNull);
+      expect(await second, _ok);
+      expect((calls, cancellations), (1, 0));
+      expect(hub.snapshot(_key('a')).candidates.single.status, EndpointHealthStatus.available);
+    });
+  }
+
+  test('计时器尚未执行但传输完成时已过短截止，只交付给长预算订阅者', () async {
+    final gate = Completer<EndpointObservation>();
+    Future<EndpointObservation> subscribe(int milliseconds) => hub.probe(
+      _key('a'), host: 'host', budget: Duration(milliseconds: milliseconds), run: (_, _) => gate.future,
+    );
+    final short = subscribe(100), long = subscribe(700);
+    await Future<void>.delayed(Duration.zero);
+    now = now.add(const Duration(milliseconds: 200));
+    gate.complete(_ok);
+    expect((await short).failureClass, EndpointFailureClass.timeout);
+    expect(await long, _ok);
+  });
+
+  test('同键排队按仍存活的最长截止预算派发，已取消和超时的订阅者均不计入', () async {
+    final gate = Completer<EndpointObservation>(), stop = Completer<void>();
+    final waiting = hub.probe(_key('a'), host: 'host', budget: _budget, run: (_, _) => gate.future);
+    Duration? left;
+    Future<EndpointObservation> subscribe(int ms, [Future<void>? cancel]) => hub.probe(
+      _key('b'), host: 'host', budget: Duration(milliseconds: ms), cancel: cancel, run: (remaining, _) async {
+        left = remaining;
+        return _ok;
+      },
+    );
+    final short = subscribe(100), normal = subscribe(700), long = subscribe(900, stop.future);
+    await Future<void>.delayed(Duration.zero);
+    stop.complete();
+    expect((await long).failureClass, EndpointFailureClass.cancelled);
+    now = now.add(const Duration(milliseconds: 200));
+    gate.complete(_ok);
+    expect(await waiting, _ok);
+    expect((await short).failureClass, EndpointFailureClass.localQueueExhausted);
+    expect(await normal, _ok);
+    expect(left, const Duration(milliseconds: 500));
+  });
+
   test('排队前计时，传入剩余时长；未发送不记超时', () async {
     final gate = Completer<EndpointObservation>();
     final first = hub.probe(_key('a'), host: 'host', budget: _budget, run: (_, _) => gate.future);
@@ -197,9 +370,43 @@ void main() {
       hub.record(active, rttMs: before, evidence: EndpointEvidenceLevel.protocolValid);
       await hub.probe(_key('b'), host: 'host', budget: _budget, autoSwitch: true, run: (_, _) async =>
           EndpointObservation(rttMs: after, evidence: EndpointEvidenceLevel.protocolValid));
-      expect(hub.snapshot(active).currentCandidateId, change ? 'b' : 'a');
+      final state = hub.snapshot(active);
+      expect(state.currentCandidateId, change ? 'b' : 'a');
+      expect(state.candidates.singleWhere((r) => r.candidateId == 'b').isRecommended, change);
     });
   }
+
+  test('同级证据只快 1ms 不推荐，更强证据与真实故障不受速度门槛限制', () {
+    final active = _key('a'), candidate = _key('b');
+    hub.select(active);
+    hub.record(active, rttMs: 400, evidence: EndpointEvidenceLevel.protocolValid);
+    bool recommended() => hub.snapshot(active).candidates.singleWhere((row) => row.candidateId == 'b').isRecommended;
+    hub.record(candidate, rttMs: 399, evidence: EndpointEvidenceLevel.protocolValid);
+    expect(recommended(), isFalse);
+    hub.record(candidate, rttMs: 500, evidence: EndpointEvidenceLevel.contentVerified);
+    expect(recommended(), isTrue);
+    hub.record(active, rttMs: 400, failureClass: EndpointFailureClass.transportError);
+    hub.record(candidate, rttMs: 501, evidence: EndpointEvidenceLevel.protocolValid);
+    expect(recommended(), isTrue);
+  });
+
+  test('首次绑定静默恢复最新选线及修订，不覆盖更晚的手选', () async {
+    final events = <EndpointSelectionEvent>[];
+    final subscription = hub.selections.listen(events.add);
+    addTearDown(subscription.cancel);
+    final active = _key('a');
+    hub.restoreSelection(active, selectionRevision: 9, origin: EndpointSelectionOrigin.manual);
+    hub.restoreSelection(_key('b'), selectionRevision: 8, origin: EndpointSelectionOrigin.autoSwitched);
+    expect(hub.snapshot(active).currentCandidateId, 'a');
+    expect(hub.snapshot(active).selectionRevision, 9);
+    expect(hub.snapshot(active).selectionOrigin, EndpointSelectionOrigin.manual);
+    hub.select(_key('c'), selectionRevision: 10);
+    hub.restoreSelection(active, selectionRevision: 10, origin: EndpointSelectionOrigin.autoSwitched);
+    expect(hub.snapshot(active).currentCandidateId, 'c');
+    expect(hub.snapshot(active).selectionRevision, 10);
+    await Future<void>.delayed(Duration.zero);
+    expect(events.single.candidateId, 'c');
+  });
 
   test('手选修订防止同值回切后旧探测覆盖', () async {
     final key = _key('a');

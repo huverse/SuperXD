@@ -84,6 +84,7 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
     this.fallbackUrl,
     this.fallbackUrls = const [],
     this.routes,
+    this.shareTransportBudget = false,
     int? side,
     int? targetWidth,
     int? targetHeight,
@@ -103,6 +104,8 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
   /// 追加在 fallbackUrl 之后，作为图片缓存键的一部分，传入后不可修改。
   final List<String> fallbackUrls;
   final ToolboxImageRoutes? routes;
+  /// 同图不同尺寸共用传输时限，主机失联后跳过它的其余尺寸。受管图床默认如此。
+  final bool shareTransportBudget;
   // 请求记录里的模块名。
   final String module;
   final int side;
@@ -373,8 +376,8 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
     final transport = injected == null
         ? transportFor(module, publicOnly: publicOnly || allowHttp)
         : CampusHttp(module, client: injected());
-    // 只有会话内切换的图床共用传输预算。保留原单备选的独立时限。
-    final watch = routes == null ? Stopwatch() : elapsed;
+    final shared = routes != null || shareTransportBudget;
+    final watch = shared ? elapsed : Stopwatch();
     final probe = watch.elapsed + const Duration(seconds: 3);
     final deadline = routes != null && remaining.isNotEmpty && probe < timeout ? probe : timeout;
     watch.start();
@@ -383,7 +386,9 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       for (var hop = 0; hop < 5; hop++) {
         _checkAccess();
         if (allowTarget?.call(uri) == false) throw const FormatException('未授权的图片地址');
-        final response = await transport.send('GET', uri, timeout: deadline - watch.elapsed, limit: limit, followRedirects: false);
+        final left = deadline - watch.elapsed;
+        if (left <= Duration.zero) throw TimeoutException('图片传输已超时');
+        final response = await transport.send('GET', uri, timeout: left, limit: limit, followRedirects: false);
         if (response.isRedirect) {
           final location = response.headers['location'];
           if (location == null) throw const FormatException('缺少图片跳转地址');
@@ -396,8 +401,8 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       }
       throw const FormatException('图片跳转过多');
     } catch (error) {
-      if (routes != null && _transportError(error)) {
-        routes!._record(target.host, reachable: false);
+      if (shared && _transportError(error)) {
+        routes?._record(target.host, reachable: false);
         // 同一张图换尺寸也连不上，直接试下一家图床。
         remaining.removeWhere((next) => Uri.tryParse(next)?.host == target.host);
       }
@@ -415,6 +420,7 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
       other.fallbackUrl == fallbackUrl &&
       listEquals(other.fallbackUrls, fallbackUrls) &&
       other.routes == routes &&
+      other.shareTransportBudget == shareTransportBudget &&
       other.module == module &&
       other.publicOnly == publicOnly &&
       other.allowHttp == allowHttp &&
@@ -425,7 +431,8 @@ class ToolboxRemoteImage extends ImageProvider<ToolboxRemoteImage> {
 
   @override
   int get hashCode => Object.hash(
-    url, fallbackUrl, Object.hashAll(fallbackUrls), routes, module, targetWidth, targetHeight, publicOnly, allowHttp, canRequest, allowTarget,
+    url, fallbackUrl, Object.hashAll(fallbackUrls), routes, shareTransportBudget, module, targetWidth, targetHeight,
+    publicOnly, allowHttp, canRequest, allowTarget,
   );
 }
 

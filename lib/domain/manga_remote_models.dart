@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_http.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
@@ -133,6 +134,7 @@ enum MangaRemoteAuthKind { none, basic, bearer, apiKey }
 final class MangaRemoteException implements Exception {
   const MangaRemoteException(this.message, {
     this.code = MangaErrorCode.network, this.retryAt, this.statusCode, this.challenge, this.hasPost = false,
+    this.failoverRoute,
   });
 
   final String message;
@@ -142,9 +144,11 @@ final class MangaRemoteException implements Exception {
   final MangaChallengeRequest? challenge;
   final bool hasPost;
 
-  bool get canFailoverRoute => !hasPost && switch (code) {
+  // 仅由真实目录 GET 的瞬态故障产生。网关还要核对原连接器和一次性授权。
+  final EndpointRouteKey? failoverRoute;
+  bool get canFailoverRoute => !hasPost && failoverRoute != null && switch (code) {
     MangaErrorCode.timeout => true,
-    MangaErrorCode.network => statusCode == null || statusCode == 408 || statusCode! >= 500,
+    MangaErrorCode.network => const {null, 408, 500, 502, 503, 504}.contains(statusCode),
     _ => false,
   };
 

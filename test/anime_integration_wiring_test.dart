@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/foundation.dart' show ChangeNotifier, TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/services.dart' show MethodCall, MethodChannel, PlatformException;
 import 'package:flutter_test/flutter_test.dart';
@@ -461,6 +462,76 @@ void main() {
     final hit = await workspace.router.retrySource(id, '合成', workspace.extensionSearch.source(id));
     expect(hit.status, AnimeSearchStatus.denied);
     expect(policy.checks.last, NetworkService.animeBrowse);
+  });
+
+  test('图标交付前复核另一句柄修改的 SQLite pin、注册表和授权代次', () async {
+    final signing = await TestSigning.create();
+    final verifier = DeviceAnimeSignedVerifier(keys: signing.keys);
+    final png = File('test/fixtures/manga_native/page.png').readAsBytesSync();
+    const sha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    final pin = signing.keys.singleWhere((key) => key.keyId == 'offline-test');
+    final repo = AnimePluginRepo(repoId: 'demo', url: Uri.parse('https://repo.example.test/catalog'),
+        name: '合成仓库', updatedAt: DateTime.now().toUtc(), trust: AnimeExtensionTrust.thirdPartyPinned,
+        pinnedPublicKey: pin.publicKey, enabled: true);
+    final catalog = await signing.seal({
+      'format': 1, 'version': 1, 'repoId': 'demo', 'publishedAt': '2025-01-01T00:00:00Z',
+      'plugins': [{'id': 'sample', 'version': 1, 'url': 'https://repo.example.test/1.sxdanime',
+          'size': 1024, 'sha256': sha, 'iconUrl': 'https://repo.example.test/1.png',
+          'iconSha256': sha256.convert(png).toString()}],
+    }, SignedContent.animePlugin, [signing.offline]);
+    Future<void> Function()? during;
+    http.Client client() => MockClient((_) async {
+      await during?.call();
+      return http.Response.bytes(png, 200);
+    });
+    Future<AnimeGatewayWorkspace> handle() async {
+      final target = await openAnimeGatewayWorkspace(root, network: policy, createClient: client,
+          envelopeVerifier: verifier.verify);
+      addTearDown(target.close);
+      return target;
+    }
+    final first = await handle(), second = await handle();
+    await first.extensions.refreshRepository('demo', utf8.encode(jsonEncode(catalog)),
+        pinnedKey: AnimeRepoKey(keyId: pin.keyId, publicKey: pin.publicKey), registration: repo);
+    Future<Uint8List?> icon() => first.extensions.resolvePluginIcon('demo', 'sample', sha);
+    expect(await icon(), png);
+    during = () => second.savePluginRepo(
+        AnimePluginRepo.fromJson({...repo.toJson(), 'pinnedPublicKey': signing.keys.first.publicKey}));
+    expect(await icon(), isNull);
+    await second.savePluginRepo(repo);
+    during = () async {
+      policy.deny(NetworkService.animeExtensions);
+      policy.denied.remove(NetworkService.animeExtensions);
+    };
+    await expectLater(icon(), _cancelled);
+    during = () async {
+      final store = AnimePluginStore(root);
+      final data = await store.readRegistry();
+      data['repos']['demo']['pin']['keyId'] = 'other';
+      await store.writeRegistry(data);
+    };
+    expect(await icon(), isNull);
+  });
+
+  test('关闭最后一个动漫句柄时首镜像在途分发按取消收尾，不污染共用镜像', () async {
+    final hub = EndpointRouteHub();
+    addTearDown(hub.dispose);
+    final sent = Completer<void>(), blocked = Completer<http.Response>();
+    final workspace = await openAnimeGatewayWorkspace(root, network: policy, routeHub: hub,
+        createClient: () => MockClient((_) async {
+          sent.complete();
+          return blocked.future;
+        }));
+    addTearDown(workspace.close);
+    final fetch = workspace.extensions.inspectExtensionRepo(Uri.parse(kOfficialPluginHubAnimeCatalogUrl));
+    final cancelled = expectLater(fetch, _cancelled);
+    await sent.future.timeout(_deadline);
+    await workspace.close().timeout(_deadline);
+    blocked.complete(http.Response('invalid', 200));
+    await cancelled.timeout(_deadline);
+    expect(hub.mirrorSnapshot.lastFailureClass, isNull);
+    expect(hub.mirrorSnapshot.candidates.first.status, EndpointHealthStatus.unknown);
+    await hub.selectMirror(EndpointHubMirrorId.testingCf);
   });
 
   test('已登记仓库须同时核对 SQLite 公钥和签名注册表 keyId，任一不符都不交付目录', () async {

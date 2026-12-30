@@ -3,6 +3,8 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:superxd/domain/anime_catalog.dart' show AnimeCatalogFailure;
+import 'package:superxd/domain/campus_http.dart';
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart' show MangaRemoteException;
@@ -12,6 +14,24 @@ import 'package:superxd/gateway/endpoint_route_hub.dart';
 final class PluginHubRollback implements Exception {
   const PluginHubRollback(this.cause);
   final Object cause;
+}
+
+enum PluginHubPurpose { catalog, package, icon }
+
+// 本机写入故障不触发镜像切换，不影响验签状态，调用方仍收到原错误及堆栈。
+final class _LocalFailure implements Exception {
+  const _LocalFailure(this.cause);
+  final Object cause;
+}
+
+Future<T> commitPluginHubLocally<T>(Future<T> Function() commit) async {
+  try {
+    return await commit();
+  } on PluginHubRollback {
+    rethrow;
+  } catch (error, stack) {
+    Error.throwWithStackTrace(_LocalFailure(error), stack);
+  }
 }
 
 enum _Repository {
@@ -25,15 +45,18 @@ enum _Repository {
 
 /// 每次由仓库绑定构造。只重写实际发出的请求，不改信封、包地址或本地仓库 ID。
 final class PluginHubDistribution {
-  PluginHubDistribution.manga(EndpointRouteHub? hub, Uri? url, {String? keyId, String? publicKey, bool preview = false})
-    : this._(hub, _Repository.manga, url, keyId, publicKey, null, preview);
+  PluginHubDistribution.manga(EndpointRouteHub? hub, Uri? url, {String? keyId, String? publicKey, bool preview = false, String? workspaceId})
+    : this._(hub, _Repository.manga, url, keyId, publicKey, null, preview, workspaceId);
 
   PluginHubDistribution.anime(EndpointRouteHub? hub, Uri? url, {
-    String? keyId, String? publicKey, String? repoId, bool preview = false,
-  }) : this._(hub, _Repository.anime, url, keyId, publicKey, repoId, preview);
+    String? keyId, String? publicKey, String? repoId, bool preview = false, String? workspaceId,
+  }) : this._(hub, _Repository.anime, url, keyId, publicKey, repoId, preview, workspaceId);
 
-  PluginHubDistribution._(this._hub, this._type, Uri? url, String? keyId, String? publicKey, String? repoId, bool preview)
-    : _catalog = url?.toString() {
+  PluginHubDistribution._(this._hub, this._type, Uri? url, String? keyId, String? publicKey, String? repoId,
+      bool preview, this._workspaceId)
+    : _catalog = url?.toString(),
+      _workspaceGeneration = _workspaceId == null ? null : _hub?.workspaceGeneration(
+          _type == _Repository.manga ? EndpointScope.mangaSource : EndpointScope.animeBangumi, _workspaceId) {
     if (!isOfficial) return;
     if (preview && keyId == null && publicKey == null && repoId == null) return;
     if (keyId != kOfficialPluginHubKeyId || publicKey != kOfficialPluginHubPublicKey ||
@@ -45,27 +68,34 @@ final class PluginHubDistribution {
 
   final EndpointRouteHub? _hub;
   final _Repository _type;
-  final String? _catalog;
+  final String? _catalog, _workspaceId;
+  final int? _workspaceGeneration;
 
   String? get canonicalCatalogUrl => _catalog;
   bool get isOfficial => _catalog == _type.catalog;
   int get minimumVersion => isOfficial ? _type.floor : 0;
   String get signatureDomain => _type.signatureDomain;
 
-  String _resource(String raw, String? hash) {
+  void validateResource(String raw, PluginHubPurpose purpose, {String? sha256}) {
     checkPluginHubRawUrl(raw);
-    if (hash == null && raw != _catalog) throw const FormatException('仓库目录地址不符');
-    if (!isOfficial) return raw;
-    final base = _type == _Repository.anime ? '${kOfficialPluginHubCanonicalBase}anime/' : kOfficialPluginHubCanonicalBase;
-    if (hash != null && (!RegExp(r'^[0-9a-f]{64}$').hasMatch(hash) ||
-        raw != '${base}plugins/$hash.sxd${_type.name}' &&
-        raw != '${base}icons/$hash.png' && raw != '${base}icons/$hash.webp')) {
-      throw const FormatException('插件中心资源地址与摘要不符');
+    if (purpose == PluginHubPurpose.catalog) {
+      if (sha256 != null || raw != _catalog) throw const FormatException('仓库目录地址不符');
+      return;
     }
-    return raw.substring(kOfficialPluginHubCanonicalBase.length);
+    if (sha256 == null || !RegExp(r'^[0-9a-f]{64}$').hasMatch(sha256)) {
+      throw const FormatException('扩展资源摘要无效');
+    }
+    if (!isOfficial) return;
+    final base = _type == _Repository.anime ? '${kOfficialPluginHubCanonicalBase}anime/' : kOfficialPluginHubCanonicalBase;
+    final valid = purpose == PluginHubPurpose.package
+        ? raw == '${base}plugins/$sha256.sxd${_type.name}'
+        : raw == '${base}icons/$sha256.png' || raw == '${base}icons/$sha256.webp';
+    if (!valid) throw const FormatException('插件中心资源用途、地址与摘要不符');
   }
 
   Future<T> run<T>(String rawUrl, {
+    required PluginHubPurpose purpose,
+    bool Function()? cancelled,
     String? sha256,
     int authGeneration = 0,
     required Future<Uint8List> Function(Uri uri, Duration remaining) fetch,
@@ -73,22 +103,23 @@ final class PluginHubDistribution {
     required EndpointFailureClass Function(Object error) classify,
     Duration timeout = const Duration(seconds: 30),
   }) async {
-    final resource = _resource(rawUrl, sha256);
+    validateResource(rawUrl, purpose, sha256: sha256);
+    final resource = isOfficial ? rawUrl.substring(kOfficialPluginHubCanonicalBase.length) : rawUrl;
     final hub = isOfficial ? _hub : null;
+    final generation = hub?.networkGeneration;
     final elapsed = Stopwatch()..start();
     if (hub != null) await hub.ready;
     final preferred = hub?.preferredMirror;
     final candidates = isOfficial
         ? [?preferred, ...EndpointHubMirrorId.values.where((id) => id != preferred)]
         : <EndpointHubMirrorId?>[null];
-    final kind = sha256 == null ? 'catalog' : resource.endsWith('.sxd${_type.name}') ? 'package' : 'icon';
-    final generation = hub?.networkGeneration;
     (Object, StackTrace)? last;
     for (final (index, mirror) in candidates.indexed) {
       final remaining = timeout - elapsed.elapsed;
       if (remaining <= Duration.zero || hub?.networkGeneration != generation) break;
       final uri = Uri.parse(mirror == null ? resource : '${mirror.baseUrl}$resource');
-      final key = hub?.mirrorKey(mirror!, '${_type.name}/$kind', packageRevision: sha256 ?? '', authGeneration: authGeneration);
+      final key = hub?.mirrorKey(mirror!, '${_type.name}/${purpose.name}', packageRevision: sha256 ?? '',
+          authGeneration: authGeneration, workspaceId: _workspaceId, workspaceGeneration: _workspaceGeneration);
       if (key != null && !hub!.tryBegin(key)) continue;
       final watch = Stopwatch()..start();
       var received = false;
@@ -106,7 +137,13 @@ final class PluginHubDistribution {
         }
         return result;
       } catch (error, stack) {
-        final category = error is PluginHubRollback ? EndpointFailureClass.rollbackDetected : classify(error);
+        if (error is _LocalFailure) {
+          // 释放半开探测资格，保留本次尝试前的镜像读数。
+          if (key != null) hub!.record(key, rttMs: 0, failureClass: EndpointFailureClass.cancelled);
+          Error.throwWithStackTrace(error.cause, stack);
+        }
+        final category = cancelled?.call() == true ? EndpointFailureClass.cancelled :
+            error is PluginHubRollback ? EndpointFailureClass.rollbackDetected : classify(error);
         final failure = switch (category) {
           EndpointFailureClass.cancelled || EndpointFailureClass.policyDenied ||
           EndpointFailureClass.privateHostDenied || EndpointFailureClass.localQueueExhausted => category,
@@ -122,10 +159,51 @@ final class PluginHubDistribution {
           hub!.record(key, rttMs: watch.elapsedMilliseconds, failureClass: failure, statusCode: status, retryAfter: retry);
         }
         last = (error is PluginHubRollback ? error.cause : error, stack);
-        if (!failure.transient && error is! PluginHubRollback && !(sha256 != null && failure == EndpointFailureClass.notFound)) break;
+        if (!failure.transient && failure != EndpointFailureClass.rollbackDetected &&
+            !(purpose != PluginHubPurpose.catalog && failure == EndpointFailureClass.notFound)) {
+          break;
+        }
       }
     }
     if (last != null) Error.throwWithStackTrace(last.$1, last.$2);
     throw StateError('插件中心线路暂不可用');
+  }
+
+  /// 分发仅接收完整 200。已知的错误和跳转直接退订，403/503 只为识别验证页读取前缀。
+  static Future<({CampusHttpStreamHead head, Uint8List bytes})> readResponse(
+    CampusHttp transport,
+    Uri uri, {
+    required Duration timeout,
+    required int limit,
+    required Uri logUri,
+    required Future<void> cancel,
+    required bool Function(CampusHttpStreamHead head) isChallenge,
+    Map<String, String> headers = const {},
+  }) async {
+    final bytes = BytesBuilder(copy: false);
+    CampusHttpStreamHead? rejected;
+    try {
+      final response = await transport.sendStream(
+        'GET', uri, timeout: timeout, cancel: cancel, logUri: logUri,
+        headers: headers, limit: limit, prefixLimit: 16 << 10,
+        onHeaders: (head) {
+          final status = head.statusCode;
+          final challenge = isChallenge(head);
+          if (status == 200 && !challenge) return CampusHttpStreamDecision.accept;
+          rejected = head;
+          return !challenge && (status == 403 || status == 503)
+              ? CampusHttpStreamDecision.prefix
+              : CampusHttpStreamDecision.reject;
+        },
+        onChunk: bytes.add,
+      );
+      return (head: response.head, bytes: bytes.takeBytes());
+    } catch (error, stack) {
+      // 错误页断流不能抹去已收到的状态和挑战标记。调用方返回前还要复核原请求的取消信号。
+      final head = rejected;
+      if (head == null) rethrow;
+      campusLog('[PluginHub] action=readErrorResponse status=${head.statusCode} errorType=${error.runtimeType}\n$stack');
+      return (head: head, bytes: bytes.takeBytes());
+    }
   }
 }

@@ -927,7 +927,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
         dimension: 40,
         child: ClipRRect(
           borderRadius: BorderRadius.circular(CampusGap.medium),
-          child: request != null && port != null
+          child: request != null && port != null && (bytes != null || request.offer.iconUrl != null)
               ? _VerifiedIcon(
                   key: ValueKey((port, _catalogs[request.repoId], request, item?.current?.sha256)),
                   port: port, request: request, fallback: fallback,

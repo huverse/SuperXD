@@ -13,6 +13,11 @@ const kOfficialPluginHubMangaFloor = 8, kOfficialPluginHubAnimeFloor = 1;
 void checkPluginHubRawUrl(String rawUrl) {
   final uri = Uri.tryParse(rawUrl);
   if (uri?.host != 'huverse.github.io' && uri?.host != 'huverse.github.io.') return;
+  // 同域也托管第三方仓库。原文和规范化后任一路径落入中心时才执行严格检查。
+  const root = '/superxd-plugins-hub';
+  bool hubPath(String path) => path == root || path.startsWith('$root/');
+  final sourcePath = rawUrl.replaceFirst(RegExp(r'^[^:]+://[^/\\]*'), '').split(RegExp('[?#]')).first;
+  if (!hubPath(sourcePath.replaceAll('\\', '/')) && !hubPath(Uri.decodeComponent(uri!.path))) return;
   if (!rawUrl.startsWith('https://huverse.github.io/') || rawUrl != uri.toString() ||
       rawUrl.contains(RegExp(r'[%\\?#]|\.\.|/\./')) || rawUrl.substring(8).contains('//')) {
     throw const FormatException('插件中心地址不规范');
@@ -42,7 +47,7 @@ enum EndpointHealthStatus {
 
 enum EndpointFailureClass {
   none, localQueueExhausted, policyDenied, privateHostDenied, cancelled, authRejected, rateLimited,
-  challengeRequired, transportError, timeout, serverTransient, corruptContent, signatureOrHashInvalid, rollbackDetected, notFound;
+  challengeRequired, transportError, timeout, serverTransient, corruptContent, signatureOrHashInvalid, rollbackDetected, notFound, httpRejected;
 
   bool get transient => this == transportError || this == timeout || this == serverTransient;
 }

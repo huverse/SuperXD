@@ -3,8 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:superxd/device/signed_content.dart';
 import 'package:superxd/domain/campus_crypto.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_backup.dart';
@@ -16,11 +18,16 @@ import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_sidecar_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_auto_backup.dart';
 import 'package:superxd/local/manga_backup_service.dart';
 import 'package:superxd/local/manga_database.dart';
+import 'package:superxd/local/manga_plugin_store.dart';
+import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/local/manga_tachibk_codec.dart';
 import 'package:superxd/local/manga_workspace.dart';
+
+import 'manga_test_plugin_support.dart';
 
 const _codec = MangaTachibkCodec();
 const _source = MihonSourceId(-3100117499901280806);
@@ -817,26 +824,48 @@ void main() {
       await expectLater(restored.remoteManga((await restored.library()).single.id), throwsStateError);
     });
 
-    test('恢复标准包与侧车保留本机签名水位、待办和中继同意，不接受备份覆盖', () async {
-      const identity = 'local-only-key';
-      const now = '2026-12-01T00:00:00Z';
+    test('影子恢复保留本机水位、选线、待办和中继同意，重开网关按签名目录重放撤回', () async {
+      final feed = await MangaTestFeedPlugin.create();
+      Future<MangaWorkspacePort> open() => openMangaGatewayWorkspace(
+        base, cacheDirectory: cache, network: null, vault: MemoryMangaRemoteVault(),
+        envelopeVerifier: feed.verifier, client: MockClient((request) async => feed.handle(request)!),
+      );
+      await db.close();
+      final workspace = await open();
+      try {
+        await feed.installInto(workspace);
+      } finally {
+        await workspace.close();
+      }
+
+      await db.open(mustExist: true);
       const settings = MangaModuleSettings(coverRelayEnabled: true, coverRelayConsentGiven: true);
       await db.saveModuleSettings(settings);
-      await db.raw.insert('manga_repo_watermark', {
-        'repo_identity_key': identity, 'canonical_url_hash': 'url', 'signature_domain': 'manga',
-        'key_id': 'key', 'public_key_hex': 'ab', 'max_catalog_version': 7, 'updated_at': now,
-      });
-      await db.raw.insert('manga_plugin_watermark', {
-        'repo_identity_key': identity, 'plugin_id': 'plugin', 'max_semver': '2.0.0',
-        'package_sha256': 'sha', 'withdrawn': 1, 'withdrawn_version': '2.0.0', 'updated_at': now,
-      });
-      await db.raw.insert('manga_plugin_journal', {
-        'op_id': 'op', 'repo_identity_key': identity, 'op_kind': 'withdraw', 'plugin_id': 'plugin',
-        'payload_json': '{}', 'created_at': now,
-      });
+      await db.savePluginPreferences(feed.sourceId, {'basePath': 'local/only/route'}, routeSelection: true);
+      // 模拟目录水位已提交，尚未撤回安装和替换普通缓存时中断。
+      final old = (await db.pluginRepos()).single;
+      final repo = MangaExtensionRepoSummary(id: old.id, url: old.url, version: 2);
+      const content = SignedContent.mangaPlugin;
+      final signed = await feed.keys.seal({
+        'format': 1, 'version': repo.version, 'publishedAt': '2025-02-01T00:00:00Z',
+        'plugins': [{
+          'id': feed.manifest.id, 'version': feed.manifest.version.toString(), 'withdrawn': true,
+          'url': MangaTestFeedPlugin.packageUri.toString(), 'size': feed.packageBytes.length, 'sha256': feed.package.sha256,
+        }],
+      }, content, [feed.keys.offline]);
+      final envelope = utf8.encode(jsonEncode(signed));
+      final verified = await feed.verifier.inspect(signed);
+      expect(await db.acceptPluginCatalog(
+        repo, content.domain, verified.signer, MangaExtensionCatalog.decode(verified.payload), envelope, commit: true,
+      ), isTrue);
+      final journal = (await db.raw.query('manga_plugin_journal')).single;
+      final identity = journal['repo_identity_key'] as String;
+      expect(journal['op_kind'], 'catalog');
+      expect(await db.pendingPluginCatalog(), (id: repo.id, envelope: base64Encode(envelope)));
+      expect((await db.pluginSources()).single.enabled, isTrue);
       final service = MangaBackupService(db, base, cache);
       final before = {
-        for (final table in ['manga_repo_watermark', 'manga_plugin_watermark', 'manga_plugin_journal'])
+        for (final table in ['manga_repo_watermark', 'manga_plugin_watermark', 'manga_plugin_journal', 'manga_plugin_pref'])
           table: await db.raw.query(table),
       };
       final plan = await service.inspectBackup(await write(_original()));
@@ -852,9 +881,25 @@ void main() {
       final output = await service.exportBackup(const MangaExportOptions());
       final encoded = utf8.decode(gzip.decode(await output.readAsBytes()), allowMalformed: true);
       final sidecar = jsonEncode((await db.extractSidecarPayload()).toJson());
-      for (final deviceOnly in [identity, 'coverRelayEnabled', 'coverRelayConsentGiven']) {
+      for (final deviceOnly in [identity, 'local/only/route', 'coverRelayEnabled', 'coverRelayConsentGiven']) {
         expect(encoded, isNot(contains(deviceOnly)));
         expect(sidecar, isNot(contains(deviceOnly)));
+      }
+
+      await db.close();
+      final reopened = await open();
+      try {
+        expect(await MangaPluginStore(base).readCatalog(repo.id), envelope);
+        final plugin = (await reopened.installedPlugins()).single;
+        expect((plugin.id, plugin.enabled, plugin.revoked, plugin.corrupted), (feed.manifest.id, false, true, false));
+      } finally {
+        await reopened.close();
+      }
+      await db.open(mustExist: true);
+      expect(await db.raw.query('manga_plugin_journal'), isEmpty);
+      expect((await db.pluginSources()).single.revoked, isTrue);
+      for (final table in ['manga_repo_watermark', 'manga_plugin_watermark']) {
+        expect(await db.raw.query(table), before[table]);
       }
     });
 

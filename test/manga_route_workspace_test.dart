@@ -51,7 +51,7 @@ final _manifest = MangaPluginManifest.decode({
   ],
   'sources': [
     {
-      'stableId': 'main', 'name': '合成图源', 'language': 'zh', 'rating': 'teen', 'capabilities': ['popular', 'latest'],
+      'stableId': 'main', 'name': '合成图源', 'language': 'zh', 'rating': 'teen', 'capabilities': ['popular', 'latest', 'search'],
       'preferences': [
         {'id': 'api', 'type': 'choice', 'label': '目录', 'options': _lines},
         {'id': 'variant', 'type': 'text', 'label': '文字'},
@@ -64,6 +64,7 @@ final _manifest = MangaPluginManifest.decode({
             for (final line in _lines)
               {
                 'value': line, 'probeUri': 'https://$line.example.org/api/ping', 'purpose': 'metadata',
+                'responseFormat': 'jsonItems',
               },
           ],
         },
@@ -75,6 +76,8 @@ final _id = _manifest.sources.single.instanceId;
 const _script = '''
 defineMangaSource({
   popular:input=>({type:"Done",value:{items:[{key:"book",title:input.preferences.api}]}}),
+  search:input=>input.query==="fake" ? {type:"Fail",code:"network"} :
+    {type:"NeedHttp",plan:{method:"GET",uri:"https://"+input.query+".example.org/api/cate"},continuation:true},
   latest:()=>({type:"NeedHttp",plan:{method:"POST",uri:"https://primary.example.org/api/cate",body:"{}"},
     continuation:{loaded:true}})
 });
@@ -83,6 +86,11 @@ defineMangaSource({
 class _Policy extends ChangeNotifier implements NetworkPolicy {
   NetworkMode _mode = NetworkMode.online;
   bool _browse = true;
+  bool _extensions = true;
+  void denyExtensions() {
+    _extensions = false;
+    notifyListeners();
+  }
   void denyBrowse() {
     _browse = false;
     notifyListeners();
@@ -94,6 +102,7 @@ class _Policy extends ChangeNotifier implements NetworkPolicy {
 
   @override
   bool allows(NetworkService service) =>
+      (_extensions || service != NetworkService.mangaExtensions) &&
       (_browse || service != NetworkService.mangaBrowse) && networkModeAllows(_mode, service);
 }
 
@@ -140,11 +149,24 @@ void main() {
   late bool foreground;
   final probes = <http.Request>[];
   Future<void> Function(Uri)? onRequest;
+  Future<void> Function()? onWidget;
+
+  EndpointGroupSnapshot currentRoute() {
+    final path = '${root.path}/manga.db';
+    return hub.snapshot(EndpointRouteKey(
+      scope: EndpointScope.mangaSource, serviceId: _id, workspaceId: path,
+      workspaceGeneration: hub.workspaceGeneration(EndpointScope.mangaSource, path),
+      operation: 'metadata', protocol: 'https', groupId: 'api', candidateId: 'primary',
+      packageRevision: sha256.convert(package).toString(), configurationRevision: 1,
+      networkGeneration: hub.networkGeneration,
+    ));
+  }
 
   Future<void> open({bool background = false}) async {
     workspace = await openMangaGatewayWorkspace(
       root, network: policy, routeHub: hub, vault: vault, sourceVault: sourceVault,
       background: background, isForeground: () => foreground,
+      onWidgetChanged: (_) async => onWidget?.call(),
       envelopeVerifier: DeviceMangaSignedVerifier(keys: keys.keys),
       client: MockClient((request) async {
         if (request.url == _repo) return http.Response.bytes(catalog, 200);
@@ -171,6 +193,7 @@ void main() {
     foreground = true;
     probes.clear();
     onRequest = null;
+    onWidget = null;
     await open();
     await workspace.addExtensionRepo(_repo, consent: true);
     await workspace.installPlugin((await workspace.extensionRepos()).single.id, _manifest.id);
@@ -246,13 +269,60 @@ void main() {
     ));
     expect(probes.single.method, 'POST');
     expect(const MangaRemoteException('目录不存在', statusCode: 404).canFailoverRoute, isFalse);
-    expect(const MangaRemoteException('临时失败', statusCode: 502).canFailoverRoute, isTrue);
+    expect(const MangaRemoteException('临时失败', statusCode: 502).canFailoverRoute, isFalse);
+  });
+
+  Future<MangaRemoteException> failedSearch(String query) async {
+    try {
+      await workspace.browseSource(_id, query: query);
+      fail('预期目录故障');
+    } on MangaRemoteException catch (error) {
+      return error;
+    }
+  }
+
+  test('脚本自报、非当前线路和无凭据的故障不能发起测速', () async {
+    await enableAuto();
+    final fake = await failedSearch('fake');
+    expect(fake.code, MangaErrorCode.network);
+    expect(fake.canFailoverRoute, isFalse);
+    expect(await workspace.tryAutoFailoverRoute(_id, failure: fake), isNull);
+    expect(await workspace.tryAutoFailoverRoute(_id), isNull);
+    expect(probes, isEmpty);
+    final wrong = await failedSearch('spare');
+    expect(wrong.statusCode, 502);
+    expect(wrong.canFailoverRoute, isFalse);
+    expect(await workspace.tryAutoFailoverRoute(_id, failure: wrong), isNull);
+    expect(probes, hasLength(1));
+  });
+
+  test('网络换代、配置换代和手动回切都作废旧 GET 的故障凭据', () async {
+    await enableAuto();
+    for (final change in ['网络', '配置', '手动回切']) {
+      final error = await failedSearch('primary');
+      expect(error.canFailoverRoute, isTrue);
+      switch (change) {
+        case '网络': hub.onNetworkChanged();
+        case '配置': await workspace.saveSourcePreferences(_id, {'variant': '繁体'});
+        case '手动回切':
+          await workspace.saveSourcePreferences(_id, {'api': 'spare'});
+          await workspace.saveSourcePreferences(_id, {'api': 'primary'});
+      }
+      expect(await workspace.tryAutoFailoverRoute(_id, failure: error), isNull);
+    }
+    expect(probes, hasLength(3));
   });
 
   test('前台故障转移只在换线时回报，过期切回不覆盖后来的人工选择', () async {
     await enableAuto();
     final switched = hub.selections.first;
-    final report = await workspace.tryAutoFailoverRoute(_id);
+    final error = await failedSearch('primary');
+    expect(error.canFailoverRoute, isTrue);
+    expect(error.failoverRoute?.groupId, 'api');
+    expect(error.failoverRoute?.candidateId, 'primary');
+    expect(error.failoverRoute?.packageRevision, sha256.convert(package).toString());
+    final report = await workspace.tryAutoFailoverRoute(_id, failure: error);
+    expect(await workspace.tryAutoFailoverRoute(_id, failure: error), isNull);
     expect(report?.groups.single.switchedToValue, 'backup');
     final event = await switched;
     expect((event.previousCandidateId, event.candidateId, event.origin, event.selectionRevision),
@@ -268,6 +338,82 @@ void main() {
     await expectLater(workspace.revertSourceRoutes(report), _error(MangaErrorCode.conflict));
     expect((await workspace.sourceRoutes(_id)).values['api'], 'backup');
   });
+
+  test('同摘要卸载重装后手选同一路线，旧报告不能撤销新选择', () async {
+    await enableAuto();
+    final previous = await workspace.probeSourceRoutes(_id);
+    expect(previous.autoSwitched, isTrue);
+    await workspace.uninstallPlugin(_manifest.id);
+    await workspace.close();
+    await open();
+    await workspace.installPlugin((await workspace.extensionRepos()).single.id, _manifest.id);
+    expect((await workspace.sourcePreferences(_id))['api'], 'primary');
+    final manual = hub.selections.first;
+    await workspace.saveSourcePreferences(_id, {'api': 'backup'});
+    expect((await manual).selectionRevision, greaterThan(previous.selectionRevision!));
+    await expectLater(workspace.revertSourceRoutes(previous), _error(MangaErrorCode.conflict));
+    expect((await workspace.sourceRoutes(_id)).values['api'], 'backup');
+  });
+
+  test('首个连接器恢复持久手选和修订，重开不再发布手选事件', () async {
+    final changes = <EndpointSelectionEvent>[];
+    final listener = hub.selections.listen(changes.add);
+    addTearDown(listener.cancel);
+    await workspace.saveSourcePreferences(_id, {'api': 'backup'});
+    for (final reopen in [false, true]) {
+      if (reopen) {
+        await workspace.close();
+        await open();
+      }
+      expect((await workspace.browseSource(_id)).items.single.title, 'backup');
+      final snapshot = currentRoute();
+      expect(snapshot.currentCandidateId, 'backup');
+      expect(snapshot.selectionRevision, changes.single.selectionRevision);
+      expect(snapshot.selectionOrigin, EndpointSelectionOrigin.manual);
+    }
+    expect(changes, hasLength(1));
+  });
+
+  for (final change in ['网络', '工作区', '授权']) {
+    test('测速完成等待存储锁期间$change换代，迟到的自动选择不落库', () async {
+      await enableAuto();
+      final fetch = Completer<void>(), responses = Completer<void>();
+      final locked = Completer<void>(), unlock = Completer<void>();
+      onRequest = (_) {
+        if (!fetch.isCompleted) fetch.complete();
+        return responses.future;
+      };
+      onWidget = () {
+        locked.complete();
+        return unlock.future;
+      };
+      const timeout = Duration(seconds: 5);
+      final pending = expectLater(workspace.probeSourceRoutes(_id), _error(MangaErrorCode.cancelled));
+      await fetch.future.timeout(timeout);
+      final hold = (workspace as MangaActivityWorkspacePort).syncReadingWidget();
+      try {
+        await locked.future.timeout(timeout);
+        final measured = hub.changes.firstWhere((_) {
+          final candidates = currentRoute().candidates;
+          return candidates.length == _lines.length && candidates.every((item) => item.probedAt != null);
+        });
+        responses.complete();
+        await measured.timeout(timeout);
+        await Future<void>.delayed(Duration.zero);
+        switch (change) {
+          case '网络': hub.onNetworkChanged();
+          case '工作区': hub.bumpWorkspaceGeneration(EndpointScope.mangaSource, '${root.path}/manga.db');
+          case '授权': policy.denyExtensions();
+        }
+      } finally {
+        if (!responses.isCompleted) responses.complete();
+        unlock.complete();
+      }
+      await hold;
+      await pending;
+      expect((await workspace.sourcePreferences(_id))['api'], 'primary');
+    });
+  }
 
   test('图源体检逐个交付，只探测当前线路与授权私服，不带令牌且不自动换线', () async {
     await enableAuto();

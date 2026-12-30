@@ -168,6 +168,7 @@ class _Workspace extends Fake with MangaBatchWrites {
   MangaRepoSigningKey? pinnedKey;
   MangaRemoteException? inspectionError;
   int inspections = 0;
+  MangaExtensionRepoPreview? inspected;
   String installedRepo = 'catalog';
   int refreshed = 0;
   bool completeUpdate = false;
@@ -308,7 +309,7 @@ class _Workspace extends Fake with MangaBatchWrites {
     inspections++;
     this.expectedFingerprint = expectedFingerprint;
     if (inspectionError case final error?) throw error;
-    return MangaExtensionRepoPreview(
+    return inspected = MangaExtensionRepoPreview(
       url: url,
       name: official ? null : '合成仓库',
       version: 2,
@@ -320,8 +321,15 @@ class _Workspace extends Fake with MangaBatchWrites {
   }
 
   @override
-  Future<void> addExtensionRepo(Uri url, {required bool consent, MangaRepoSigningKey? pinnedKey}) async {
+  Future<void> addExtensionRepo(
+    Uri url, {
+    required bool consent,
+    MangaRepoSigningKey? pinnedKey,
+    MangaExtensionRepoPreview? preview,
+  }) async {
     expect(consent, isTrue);
+    expect(preview, same(inspected));
+    if (preview?.trustedRepoId case final id?) return refreshExtensionRepo(id);
     this.pinnedKey = pinnedKey;
     repos.add(url);
   }
@@ -390,7 +398,7 @@ class _Workspace extends Fake with MangaBatchWrites {
   @override
   Future<void> saveSourcePreferences(String instanceId, Map<String, String> values, {MangaPluginVersion? expectedVersion}) async {
     expect(expectedVersion, const MangaPluginVersion(1, 0, 0));
-    saved = values;
+    saved = {...saved, ...values};
   }
 
   @override

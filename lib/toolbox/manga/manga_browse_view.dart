@@ -285,7 +285,13 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
             showCampusToast(context, MangaRouteHealth.blocked.label);
           } else {
             final available = _health.values.where((row) => row.health == MangaRouteHealth.available).length;
-            showCampusToast(context, '图源可用 $available/${_health.length}');
+            final unfinished = _health.values.where((row) => row.health == MangaRouteHealth.unfinished).length;
+            final completed = _health.length - unfinished;
+            final summary = [
+              if (completed > 0) '图源可用 $available/$completed',
+              if (unfinished > 0) '$unfinished 个未测完',
+            ];
+            showCampusToast(context, summary.join('，'));
           }
         },
         cancelOnError: true,
@@ -656,7 +662,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
       _ => palette.tagColors[2],
     },
     MangaRouteHealth.challengeRequired || MangaRouteHealth.rateLimited => palette.attentionText,
-    MangaRouteHealth.blocked => palette.onSurfaceVariant,
+    MangaRouteHealth.blocked || MangaRouteHealth.unfinished => palette.onSurfaceVariant,
     _ => palette.danger,
   };
 

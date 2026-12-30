@@ -532,8 +532,13 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
       _gateway.inspectExtensionRepo(url, expectedFingerprint: expectedFingerprint);
 
   @override
-  Future<void> addExtensionRepo(Uri url, {required bool consent, MangaRepoSigningKey? pinnedKey}) =>
-      _gateway.addExtensionRepo(url, consent: consent, pinnedKey: pinnedKey);
+  Future<void> addExtensionRepo(
+    Uri url, {
+    required bool consent,
+    MangaRepoSigningKey? pinnedKey,
+    MangaExtensionRepoPreview? preview,
+  }) =>
+      _gateway.addExtensionRepo(url, consent: consent, pinnedKey: pinnedKey, preview: preview);
 
   @override
   Future<void> removeExtensionRepo(String repoId) => _gateway.removeExtensionRepo(repoId);
@@ -576,8 +581,8 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
       _gateway.probeSourceRoutes(instanceId, cancel: cancel);
 
   @override
-  Future<MangaSourceRouteProbeReport?> tryAutoFailoverRoute(String instanceId, {Future<void>? cancel}) =>
-      _gateway.tryAutoFailoverRoute(instanceId, cancel: cancel);
+  Future<MangaSourceRouteProbeReport?> tryAutoFailoverRoute(String instanceId, {MangaRemoteException? failure, Future<void>? cancel}) =>
+      _gateway.tryAutoFailoverRoute(instanceId, failure: failure, cancel: cancel);
 
   @override
   Future<void> revertSourceRoutes(MangaSourceRouteProbeReport report) => _gateway.revertSourceRoutes(report);

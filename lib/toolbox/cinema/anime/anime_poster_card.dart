@@ -85,6 +85,7 @@ ToolboxRemoteImage animePosterProvider(
     url,
     fallbackUrl: fallbackUrl,
     allowTarget: _nativePoster,
+    shareTransportBudget: true,
     module: 'Anime',
     publicOnly: true,
     canRequest: access?.canRequest ?? _denyPoster,

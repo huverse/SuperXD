@@ -235,11 +235,16 @@ final class _Binding {
     unawaited(signal.then<void>(cancel, onError: cancel));
   }
 
-  Future<void> close() async {
+  void revoke() {
     _closed = true;
+    if (connector case final _ScriptConnector script) script.revoke();
     for (final stop in _pending.keys) {
       if (!stop.isCompleted) stop.complete();
     }
+  }
+
+  Future<void> close() async {
+    revoke();
     await Future.wait(_pending.values.map((done) => done.future));
     await connector.close();
   }
@@ -422,7 +427,7 @@ final class _RemoteWorkspace extends _ExtensionService
   @override
   void _networkChanged() {
     super._networkChanged();
-    if (!_http.network.allows(NetworkService.mangaExtensions)) {
+    if (!_http.network.allows(NetworkService.mangaExtensions) || !_http.network.allows(NetworkService.mangaBrowse)) {
       _distributionGeneration++;
       _stop.complete();
       _stop = Completer<void>();
@@ -475,7 +480,8 @@ final class _RemoteWorkspace extends _ExtensionService
                 if (grant!.distribution.isOfficial) throw _invalid;
                 return _http.pluginIcon(url, stop);
               }
-              return grant!.distribution.run(url.toString(), sha256: plugin.iconSha256, classify: _classify,
+              return grant!.distribution.run(url.toString(), purpose: PluginHubPurpose.icon,
+                sha256: plugin.iconSha256, classify: _classify, cancelled: stopped,
                 authGeneration: _distributionGeneration, timeout: const Duration(seconds: 15),
                 fetch: (candidate, remaining) {
                   if (stopped()) throw _cancelled;

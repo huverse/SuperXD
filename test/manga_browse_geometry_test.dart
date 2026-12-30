@@ -42,6 +42,7 @@ MangaInstalledPluginSummary _plugin(
   String name, {
   bool latest = false,
   bool routes = false,
+  bool hasLabel = false,
   bool pending = false,
   bool enabled = true,
   String language = 'zh',
@@ -59,6 +60,7 @@ MangaInstalledPluginSummary _plugin(
         if (routes)
           'preferences': [
             {'id': 'line', 'type': 'choice', 'label': '线路', 'options': ['primary', 'backup']},
+            if (hasLabel) {'id': 'label', 'type': 'text', 'label': '备注'},
           ],
       },
     ],
@@ -96,6 +98,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   final recent = <String>[];
   final catalogs = <(String, bool)>[];
   final routes = <String, String>{};
+  final edits = <Map<String, String>>[];
   final saved = {_id(_saved)};
   Completer<void>? sessionPause;
   StreamController<MangaSourceHealthSummary>? probes;
@@ -171,7 +174,8 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     Map<String, String> values, {
     MangaPluginVersion? expectedVersion,
   }) async {
-    routes[instanceId] = values['line']!;
+    edits.add(values);
+    if (values['line'] case final line?) routes[instanceId] = line;
   }
 
   @override
@@ -712,6 +716,20 @@ void main() {
     await _tap(tester, find.text('图源'));
     expect(_row(_id(_pinned)), findsOneWidget);
     expect(find.text('142 ms'), findsNothing);
+  });
+
+  testWidgets('偏好表单打开后其他入口已换线，只改备注不会写回旧线路', (tester) async {
+    final plugin = _plugin('editing', '编辑图源', routes: true, hasLabel: true);
+    final workspace = _Workspace([plugin]);
+    await _open(tester, workspace, extensions: true);
+    await _tap(tester, _row(plugin.id));
+    await _tap(tester, find.byTooltip('图源偏好'));
+    expect(find.text('primary'), findsOneWidget);
+    workspace.routes[_id(plugin)] = 'backup';
+    await tester.enterText(find.byType(TextFormField), '新备注');
+    await _tap(tester, find.text('保存'));
+    expect(workspace.edits.single, {'label': '新备注'});
+    expect(workspace.routes[_id(plugin)], 'backup');
   });
 
   testWidgets('会话回读仅在等待时沿用已保存状态，失败时菜单只能重读会话', (tester) async {

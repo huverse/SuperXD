@@ -588,6 +588,8 @@ final class MangaPluginFilterDef {
 
 enum MangaPluginRouteKind { api, site, reader, image, other }
 
+enum MangaPluginProbeFormat { jsonItems }
+
 final class MangaPluginRouteOptionDef {
   const MangaPluginRouteOptionDef({
     required this.value,
@@ -596,6 +598,7 @@ final class MangaPluginRouteOptionDef {
     this.headers = const {},
     this.purpose = 'metadata',
     this.expectedStatuses = const {},
+    this.responseFormat,
   });
 
   final String value;
@@ -609,6 +612,9 @@ final class MangaPluginRouteOptionDef {
   /// 空集接受任意 2xx/3xx。图床授权路径可另接受 404，仅代表边缘可达。
   final Set<int> expectedStatuses;
 
+  /// 只有声明了成功正文格式的元数据 GET 才能参与推荐，缺省只检查连通性。
+  final MangaPluginProbeFormat? responseFormat;
+
   Map<String, Object?> toJson() => {
     'value': value,
     'probeUri': ?probeUri?.toString(),
@@ -616,6 +622,7 @@ final class MangaPluginRouteOptionDef {
     if (headers.isNotEmpty) 'headers': headers,
     'purpose': purpose,
     if (expectedStatuses.isNotEmpty) 'expectedStatuses': expectedStatuses.toList(),
+    'responseFormat': ?responseFormat?.name,
   };
 }
 
@@ -1495,6 +1502,8 @@ MangaPluginRouteOptionDef _routeOption(
   } on MangaRemoteException {
     _invalid();
   }
+  final format = row.containsKey('responseFormat') ? _enum(MangaPluginProbeFormat.values, row['responseFormat']) : null;
+  if (format != null && (method != 'GET' || purpose != 'metadata')) _invalid();
   final statuses = <int>{};
   if (row.containsKey('expectedStatuses')) {
     for (final raw in _list(row['expectedStatuses'], 201, min: 1)) {
@@ -1514,5 +1523,6 @@ MangaPluginRouteOptionDef _routeOption(
     purpose: purpose,
     headers: headers,
     expectedStatuses: Set.unmodifiable(statuses),
+    responseFormat: format,
   );
 }

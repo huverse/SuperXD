@@ -199,7 +199,7 @@ class _Workspace extends FakeAnimeWorkspace
       changelog: '新增线路测速',
       lang: 'zh-CN',
       maxContentRating: 'teen',
-      iconUrl: null,
+      iconUrl: Uri.https('cdn.example.test', '/alpha.png'),
       version: offeredVersion,
       sha256: 'digest-$offeredVersion',
       compatible: true,
@@ -445,6 +445,7 @@ void extensionsTests() {
     await scene.tap('浏览目录');
     const target = ('sample', 'alpha', 'digest-2');
     expect(workspace.calls.where((call) => call == target), hasLength(1));
+    expect(workspace.calls.where((call) => call.$2 == 'star'), isEmpty);
     await scene.tap('刷新示例仓库', tooltip: true);
     expect(workspace.calls.where((call) => call == target), hasLength(2));
     expect(workspace.cancelled, greaterThan(0));

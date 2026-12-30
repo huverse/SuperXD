@@ -75,11 +75,12 @@ final class MangaRouteProbeService {
     String packageRevision = '', int configurationRevision = 0, int authGeneration = 0,
     int selectionRevision = 0,
     bool autoSwitch = false,
-    bool failover = false,
-    Future<void> Function(Map<String, String> changes)? save,
+    String? failedGroup,
+    Future<int> Function(Map<String, String> changes)? save,
     Future<void>? cancel,
   }) => _run(cancel, (stop, online) async {
     if (!manifest.sources.contains(source)) throw const MangaRemoteException('未知图源', code: MangaErrorCode.restricted);
+    final failover = failedGroup != null;
     final clock = Stopwatch()..start();
     final groups = deriveMangaSourceRouteGroups(manifest, source);
     final changes = <String, String>{};
@@ -98,7 +99,8 @@ final class MangaRouteProbeService {
       final active = results.where((r) => r.isCurrent).firstOrNull;
       final key = measurements.where((m) => m.result.isCurrent).firstOrNull?.key ?? measurements.firstOrNull?.key;
       // 本轮没发出的候选可以保留旧读数，但不得据此改线。
-      final recommended = key == null ? null : _hub.snapshot(key).candidates.where((r) => r.isRecommended).firstOrNull;
+      final recommended = key == null ? null : _hub.snapshot(key, currentCandidateId: current)
+          .candidates.where((r) => r.isRecommended).firstOrNull;
       final best = results.where((r) => r.optionValue == recommended?.candidateId &&
           r.health == MangaRouteHealth.available && r.evidence.index >= EndpointEvidenceLevel.protocolValid.index).firstOrNull;
       // 没有测试地址的当前项无法判定为故障，保留用户选择。
@@ -118,16 +120,17 @@ final class MangaRouteProbeService {
 
     final reports = await Future.wait([
       for (final group in groups)
-        if (!failover || _catalogGroup(group)) measure(group),
+        if (!failover || _catalogGroup(group) && group.prefId == failedGroup) measure(group),
     ]);
     if (stop.isCompleted || online && !allowed) throw _cancelled;
-    if (changes.isNotEmpty) await save!(Map.unmodifiable(changes));
+    // 工作区共用序号，其他图源可能已在本轮测速期间换线。
+    final committed = changes.isEmpty ? selectionRevision : await save!(Map.unmodifiable(changes));
     return MangaSourceRouteProbeReport(
       instanceId: source.instanceId,
       sourceName: source.name,
       version: manifest.version,
       packageRevision: packageRevision,
-      selectionRevision: changes.isEmpty ? selectionRevision : selectionRevision + 1,
+      selectionRevision: committed,
       groups: List.unmodifiable(reports),
       checkedAt: _now().toUtc(),
       autoSwitched: changes.isNotEmpty,
@@ -208,11 +211,12 @@ final class MangaRouteProbeService {
   }) async {
     if (stop.isCompleted || online && !allowed) throw _cancelled;
     var sent = false;
-    Future<EndpointObservation> run(Duration remaining, Future<void> cancel) async {
+    Future<EndpointObservation> run(Duration _, Future<void> cancel) async {
       try {
+        // 合并请求可在发出后加入较长预算。传输保留自身上限，Hub 在最后一位离开时取消。
         final response = await _http.probe(
           manifest: manifest, option: option, server: server, reserveReload: reserveReload,
-          active: () => allowed, cancel: cancel, timeout: remaining, onSend: () => sent = true,
+          active: () => allowed, cancel: cancel, onSend: () => sent = true,
         );
         final status = response.statusCode;
         final expected = option?.expectedStatuses;
@@ -222,6 +226,7 @@ final class MangaRouteProbeService {
           _ when response.challenge => EndpointFailureClass.challengeRequired,
           401 || 403 => EndpointFailureClass.authRejected,
           408 || 500 || 502 || 503 || 504 => EndpointFailureClass.serverTransient,
+          200 when option?.responseFormat != null && !response.protocolValid => EndpointFailureClass.corruptContent,
           _ when accepted => EndpointFailureClass.none,
           _ => EndpointFailureClass.notFound,
         };
@@ -263,7 +268,8 @@ final class MangaRouteProbeService {
       EndpointFailureClass.timeout => MangaRouteHealth.timeout,
       EndpointFailureClass.rateLimited => MangaRouteHealth.rateLimited,
       EndpointFailureClass.challengeRequired => MangaRouteHealth.challengeRequired,
-      EndpointFailureClass.policyDenied || EndpointFailureClass.localQueueExhausted => MangaRouteHealth.blocked,
+      EndpointFailureClass.policyDenied => MangaRouteHealth.blocked,
+      EndpointFailureClass.localQueueExhausted => MangaRouteHealth.unfinished,
       _ => MangaRouteHealth.unavailable,
     };
     return (key: key, result: MangaRouteProbeResult(
@@ -276,7 +282,7 @@ final class MangaRouteProbeService {
       health: health,
       evidence: result.evidence,
       failureClass: result.failureClass,
-      reason: result.failureClass == EndpointFailureClass.localQueueExhausted ? '未测完' : health.label,
+      reason: health.label,
       checkedAt: _now().toUtc(),
     ));
   }

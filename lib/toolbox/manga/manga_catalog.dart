@@ -688,7 +688,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
     ),
   );
 
-  Future<bool> _tryFailover(Completer<void> stop) async {
+  Future<bool> _tryFailover(Completer<void> stop, MangaRemoteException failure) async {
     bool active() => mounted && !stop.isCompleted && _failover == stop &&
         mangaRouteForeground(widget.service) &&
         widget.runtime.network?.allows(NetworkService.mangaBrowse) != false &&
@@ -700,7 +700,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
       final service = widget.service;
       if (!(await service.workspace.moduleSettings()).autoSwitchFastestRoute || !active()) return false;
       setState(() => _probing = true);
-      final report = await service.workspace.tryAutoFailoverRoute(widget.instanceId, cancel: stop.future);
+      final report = await service.workspace.tryAutoFailoverRoute(widget.instanceId, failure: failure, cancel: stop.future);
       if (report == null || !report.autoSwitched || !mounted || !active()) return false;
       widget.onRouteChanged?.call();
       showMangaRouteSwitchToast(context, service, report, onRouteChanged: _routeChanged);
@@ -746,7 +746,7 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
               )
             : await read();
       } on MangaRemoteException catch (error) {
-        if (stop == null || !error.canFailoverRoute || !await _tryFailover(stop) || stop.isCompleted) rethrow;
+        if (stop == null || !error.canFailoverRoute || !await _tryFailover(stop, error) || stop.isCompleted) rethrow;
         // 只重放这次浏览。切回或手动换线的回调也禁止再次故障转移。
         page = await read();
       }

@@ -198,15 +198,16 @@ final class AnimeSourceCookieJar {
   void clear() => _sessions.clear();
 }
 
+bool animeChallengeHeader(Map<String, String> headers) =>
+    animeHeader(headers, 'cf-mitigated')?.toLowerCase() == 'challenge';
+
 /// 只识别验证页，不执行规则中的验证码脚本，不解析或回传页面凭据。
 bool animeRequiresVerification(
   int status,
   Map<String, String> headers,
   String body,
 ) {
-  if (animeHeader(headers, 'cf-mitigated')?.toLowerCase() == 'challenge') {
-    return true;
-  }
+  if (animeChallengeHeader(headers)) return true;
   if (status != 200 && !_restrictedStatus.contains(status)) return false;
   final preview = body.substring(0, body.length.clamp(0, 64 << 10)).trimLeft();
   final html =

@@ -250,6 +250,20 @@ final class AnimePluginStore {
 
   File get _registry => File(p.join(_root, 'registry.json'));
 
+  // 多个句柄即使在文件时间戳精度内连续提交，也不能复用提交前的图标目录。
+  // 跨进程替换或删除另核对文件状态。序号只用于判定内存缓存，不作持久水位。
+  static int _registryWrites = 0;
+
+  Future<Object> registryRevision() => _serialize(() async {
+    final file = _registry;
+    final type = await _type(file.path);
+    if (type == FileSystemEntityType.notFound) return (_registryWrites, type);
+    if (type != FileSystemEntityType.file) throw _invalid;
+    final stat = await file.stat();
+    if (stat.type != FileSystemEntityType.file) throw _invalid;
+    return (_registryWrites, stat.changed, stat.modified, stat.size);
+  });
+
   Future<Map<String, dynamic>> readRegistry() => _serialize(() async {
     final bytes = await _read(_registry, _registryLimit);
     if (bytes == null) return <String, dynamic>{};
@@ -260,10 +274,11 @@ final class AnimePluginStore {
     }
   });
 
-  Future<void> writeRegistry(Map<String, dynamic> data, {void Function()? beforeCommit}) => _serialize(() {
+  Future<void> writeRegistry(Map<String, dynamic> data, {void Function()? beforeCommit}) => _serialize(() async {
     final bytes = utf8.encode(jsonEncode(data));
     if (bytes.length > _registryLimit) throw _invalid;
-    return _write(_registry, bytes, beforeCommit);
+    await _write(_registry, bytes, beforeCommit);
+    _registryWrites++;
   });
 
   Future<AnimePluginState?> read(String id) => _serialize(() => _load(id));

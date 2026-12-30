@@ -5,6 +5,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/display_orientation.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/font_pack.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
@@ -88,7 +89,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   int itemCount = 1;
   final synced = <(String, bool)>[];
   int probes = 0, cancelled = 0, failovers = 0, checks = 0, reverts = 0, fullReads = 0;
-  bool waitForCancel = false;
+  bool waitForCancel = false, skipped = false;
 
   @override
   Future<List<MangaInstalledPluginSummary>> installedPlugins() async => [
@@ -145,7 +146,12 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   }) async {
     reads.add(current);
     if (holdRead case final hold?) await hold.future;
-    if (failures.isNotEmpty) throw MangaRemoteException('模拟失败', code: failures.removeAt(0));
+    if (failures.isNotEmpty) {
+      throw MangaRemoteException('模拟失败', code: failures.removeAt(0), failoverRoute: EndpointRouteKey(
+        scope: EndpointScope.mangaSource, serviceId: instanceId, operation: 'metadata', protocol: 'https',
+        groupId: 'apiHost', candidateId: current, networkGeneration: 0,
+      ));
+    }
     return MangaRemoteCatalogPage(items: [
       MangaRemoteMangaItem(
         id: '1', title: current == _primary ? '星图' : '潮汐', tags: const {'科幻'}, status: MangaStatus.completed,
@@ -204,7 +210,8 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   }
 
   @override
-  Future<MangaSourceRouteProbeReport?> tryAutoFailoverRoute(String instanceId, {Future<void>? cancel}) async {
+  Future<MangaSourceRouteProbeReport?> tryAutoFailoverRoute(String instanceId, {MangaRemoteException? failure, Future<void>? cancel}) async {
+    expect(failure?.failoverRoute?.candidateId, current);
     failovers++;
     if (!settings.autoSwitchFastestRoute || current == _backup) return null;
     if (waitForCancel) {
@@ -225,8 +232,10 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   Stream<MangaSourceHealthSummary> probeEnabledSources({Future<void>? cancel}) async* {
     checks++;
     yield MangaSourceHealthSummary(
-      instanceId: _source.instanceId, sourceName: _source.name, health: MangaRouteHealth.available,
-      bestRttMs: 142, availableRoutes: 1, totalRoutes: 1, summary: '142 ms', checkedAt: _now,
+      instanceId: _source.instanceId, sourceName: _source.name,
+      health: skipped ? MangaRouteHealth.unfinished : MangaRouteHealth.available,
+      bestRttMs: skipped ? null : 142, availableRoutes: skipped ? 0 : 1, totalRoutes: 1,
+      summary: skipped ? '未测完' : '142 ms', checkedAt: _now,
     );
     if (waitForCancel) {
       await cancel!;
@@ -694,6 +703,17 @@ void main() {
     expect(workspace.checks, 1);
     expect(workspace.probes, 0);
     expect(workspace.reads, isEmpty);
+  });
+
+  testWidgets('体检未发出的图源独立计数，行内不显示联网限制', (tester) async {
+    workspace.skipped = true;
+    await open(tester, catalog: false);
+    await tester.tapWhenReady(find.byTooltip('图源体检'));
+    final row = find.byKey(ValueKey(_source.instanceId));
+    await tester.see(find.descendant(of: row, matching: find.text('未测完')));
+    expect(find.text('1 个未测完'), findsOneWidget);
+    expect(find.text('联网已限制'), findsNothing);
+    expect(find.text('图源可用 0/1'), findsNothing);
   });
 
   testWidgets('图源体检逐项显示，停止后保留已完成结果', (tester) async {

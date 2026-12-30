@@ -4,9 +4,9 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
-import 'package:html/parser.dart' as html;
 import 'package:http/http.dart' as http;
 import 'package:superxd/domain/campus_http.dart';
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
@@ -14,6 +14,7 @@ import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_script_crypto.dart';
 import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/gateway/plugin_hub_distribution.dart';
 import 'package:superxd/local/manga_plugin_package.dart';
 
 typedef MangaRemoteResponse = ({Uint8List bytes, Map<String, String> headers, Uri uri, int statusCode});
@@ -123,6 +124,10 @@ final class MangaRemoteHttp {
   final CampusHttp _direct;
   late final CampusHttp _public;
   late final CampusHttp _lan;
+  // 只关联本次真实 GET 的异常对象。脚本自报、排队超时、重定向和验证页均无凭据。
+  final _sentFailures = Expando<String>();
+  String? failedCatalogOrigin(MangaRemoteException error) => _sentFailures[error];
+
   final _windows = <String, List<DateTime>>{};
   final _cooldowns = <String, DateTime>{};
   final _active = <_Slot>{};
@@ -301,7 +306,7 @@ final class MangaRemoteHttp {
           }
           onSend?.call();
           final result = await _probeOnce(transport, uri, method, headers, remaining, slot.stop.future,
-              metadata: option?.purpose == 'metadata');
+              metadata: option?.purpose == 'metadata', format: option?.responseFormat);
           if (slot.stop.isCompleted) throw _cancelled;
           check();
           return result;
@@ -324,8 +329,10 @@ final class MangaRemoteHttp {
     Duration timeout,
     Future<void> cancel, {
     required bool metadata,
+    required MangaPluginProbeFormat? format,
   }) async {
     late CampusHttpStreamHead head;
+    int? statusReceived;
     DateTime? retryAfter;
     final body = BytesBuilder(copy: false);
     var challenge = false;
@@ -341,55 +348,63 @@ final class MangaRemoteHttp {
         cancel: cancel,
         followRedirects: false,
         logUri: _logProbe,
-        // sendStream 先核对完整 Content-Length。长错误页只检查下方有界前缀。
         limit: metadataLimit,
+        prefixLimit: _probePrefix,
         onHeaders: (response) {
           rtt.stop();
           head = response;
-          final status = head.statusCode;
+          final status = statusReceived = head.statusCode;
           if (status == 429) retryAfter = _recordCooldown(uri.host, head.headers['retry-after']);
           challenge = _challengeHeader(status, head.headers);
-          return method == 'GET' && (status == 403 || status == 503 || status == 200 && (metadata || _html(head.headers))) && !challenge &&
-              (head.contentLength ?? 0) <= metadataLimit
-              ? CampusHttpStreamDecision.accept
-              : CampusHttpStreamDecision.reject;
+          if (method != 'GET' || challenge) return CampusHttpStreamDecision.reject;
+          return status == 403 || status == 503 || status == 200 && (metadata || _html(head.headers))
+              ? CampusHttpStreamDecision.prefix : CampusHttpStreamDecision.reject;
         },
         onChunk: (chunk) {
-          final take = chunk.length.clamp(0, remaining);
-          if (metadata && head.statusCode == 200) body.add(chunk.sublist(0, take));
-          final text = tail + String.fromCharCodes(chunk, 0, take).toLowerCase();
-          remaining -= take;
+          if (format != null && head.statusCode == 200) body.add(chunk);
+          final text = tail + String.fromCharCodes(chunk).toLowerCase();
+          remaining -= chunk.length;
           challenge = _challengeMarker(text, error: head.statusCode != 200);
-          if (challenge || remaining == 0) throw _ErrorPrefixRead(head);
+          if (challenge) throw _ErrorPrefixRead(head);
           // 保留跨分块标记的最短必要尾部，避免重复扫描整个前缀。
           tail = text.length <= _markerTail ? text : text.substring(text.length - _markerTail);
         },
       );
     } on _ErrorPrefixRead {
       // sendStream 已中止正文传输并回收连接。
-    }
-    // 只认完整且有结构的轻量 GET。重定向、HEAD、空正文和图片探针仅作连通性证据。
-    var valid = false;
-    if (!challenge && remaining > 0 && body.isNotEmpty &&
-        (head.contentLength == null || head.contentLength == body.length)) {
-      try {
-        final text = utf8.decode(body.takeBytes());
-        if (_html(head.headers)) {
-          valid = text.trimRight().toLowerCase().endsWith('</html>') &&
-              html.parse(text).body?.querySelector('a[href], img[src], article, main') != null;
-        } else {
-          valid = switch (jsonDecode(text)) {
-            Map<String, Object?> map => map.isNotEmpty && map['error'] == null && map['success'] != false,
-            List<Object?> list => list.isNotEmpty,
-            _ => false,
-          };
-        }
-      } on FormatException {
-        // 非结构化内容不能作为自动切换的依据。
+    } catch (error, stack) {
+      // 头部已确定拒绝访问或要求验证。错误页断流不能把它改判成可换线的传输失败。
+      if (error is http.RequestAbortedException || !challenge && !const {401, 403, 429}.contains(statusReceived)) {
+        rethrow;
       }
+      campusLog('[Manga] action=probeErrorBody status=$statusReceived errorType=${error.runtimeType}\n$stack');
     }
+    // 完整的小型响应才可验证。旧包、授权前缀和未声明格式的目标始终只证明连通。
+    final valid = !challenge && remaining > 0 && body.isNotEmpty && !_html(head.headers) &&
+        (!_identityEncoding(head.headers) || head.contentLength == null || head.contentLength == body.length) && switch (format) {
+          MangaPluginProbeFormat.jsonItems => _validJsonItems(body.takeBytes()),
+          null => false,
+        };
     return (statusCode: head.statusCode, rttMs: rtt.elapsedMilliseconds, challenge: challenge,
         protocolValid: valid, retryAfter: retryAfter);
+  }
+
+  static bool _validJsonItems(Uint8List body) {
+    try {
+      final data = jsonDecode(utf8.decode(body));
+      // 只接受约定的目录成功结构。禁止夹带 error、message 等登录或维护响应字段。
+      if (data is! Map<String, Object?> || !const {'items', 'code', 'success'}.containsAll(data.keys) ||
+          data.containsKey('code') && data['code'] != 0 || data.containsKey('success') && data['success'] != true) {
+        return false;
+      }
+      final items = data['items'];
+      return items is List<Object?> && items.every((item) => switch (item) {
+        {'key': String key, 'title': String title} => key.trim().isNotEmpty && title.trim().isNotEmpty,
+        _ => false,
+      });
+    } on FormatException {
+      return false;
+    }
   }
 
   bool get allowsProbe => _allows(MangaPurpose.browse, _Payload.metadata);
@@ -630,17 +645,61 @@ final class MangaRemoteHttp {
           }
           // 锚点交给前台验证窗口，传输只发送路径和查询参数。跳转由外层逐跳验证。
           final wireUri = uri.removeFragment();
-          if (payload == _Payload.metadata || distribution) {
+          final catalogGet = payload == _Payload.metadata && script != null && method == 'GET' &&
+              purpose == MangaPurpose.browse && redirects == 0;
+          if (distribution) {
+            final result = await PluginHubDistribution.readResponse(
+              transport, wireUri, timeout: remaining, limit: distributionLimit, headers: actual,
+              logUri: _logExtension, cancel: slot.stop.future,
+              isChallenge: (head) => _challengeHeader(head.statusCode, head.headers) ||
+                  head.statusCode == 200 && _html(head.headers),
+            );
+            if (_closed || slot.stop.isCompleted) throw _cancelled;
+            final head = result.head;
+            response = (bytes: result.bytes, headers: head.headers, uri: uri, statusCode: head.statusCode);
+            if (head.statusCode == 200 && _identityEncoding(head.headers) && head.contentLength != null &&
+                result.bytes.length != head.contentLength && !_needsInteraction(response, payload, false)) {
+              throw _invalid;
+            }
+          } else if (catalogGet) {
+            // 只有到达传输层、尚未收到响应头的临时网络错误能取得发送证据。
+            // 已收到拒绝、限流或验证头再断流时，不能当作首次连接失败重放。
+            final bytes = BytesBuilder(copy: false);
+            var received = false;
+            try {
+              final result = await transport.sendStream(
+                method, wireUri, timeout: remaining, limit: metadataLimit, headers: actual, cancel: slot.stop.future,
+                logUri: Uri(path: '/manga/script/metadata'),
+                onHeaders: (head) {
+                  received = true;
+                  return CampusHttpStreamDecision.accept;
+                },
+                onChunk: bytes.add,
+              );
+              response = (bytes: bytes.takeBytes(), headers: result.head.headers, uri: uri, statusCode: result.head.statusCode);
+            } catch (error, stack) {
+              if (!received && !_closed && !slot.stop.isCompleted && error is! http.RequestAbortedException &&
+                  (error is TimeoutException || error is SocketException || error is http.ClientException)) {
+                final failed = MangaRemoteException(
+                  error is TimeoutException ? '图源请求超时' : '无法连接图源，请检查网络和地址',
+                  code: error is TimeoutException ? MangaErrorCode.timeout : MangaErrorCode.network,
+                );
+                _sentFailures[failed] = uri.origin;
+                Error.throwWithStackTrace(failed, stack);
+              }
+              rethrow;
+            }
+          } else if (payload == _Payload.metadata) {
             final result = await transport.send(
               method,
               wireUri,
               timeout: remaining,
-              limit: distributionLimit ?? metadataLimit,
+              limit: metadataLimit,
               headers: actual,
               body: body,
               followRedirects: false,
               cancel: slot.stop.future,
-              logUri: distribution ? _logExtension : script == null ? _logMetadata : Uri(path: '/manga/script/metadata'),
+              logUri: script == null ? _logMetadata : Uri(path: '/manga/script/metadata'),
             );
             response = (bytes: result.bodyBytes, headers: result.headers, uri: uri, statusCode: result.statusCode);
           } else {
@@ -716,7 +775,7 @@ final class MangaRemoteHttp {
               throw MangaRemoteException('图源需要手动验证', code: MangaErrorCode.challengeRequired,
                 statusCode: response.statusCode, challenge: challenge);
             }
-            _checkResponse(response, payload);
+            _checkResponse(response, payload, catalogGet: catalogGet);
             if (payload == _Payload.image && !_isImage(response.bytes, allowGif: decrypt != null)) {
               if (decrypt == null) throw _invalid;
               // 长度和验证页都按线上响应核对。解密占本次请求的并发名额，避免大页堆积。
@@ -769,6 +828,10 @@ final class MangaRemoteHttp {
 
   static const _errorPrefix = 16 << 10;
   static const _markerTail = 48;
+  // IOClient 可能已经解压响应，线上压缩长度不能与解压后的字节数比较。
+  static bool _identityEncoding(Map<String, String> headers) =>
+      (headers['content-encoding'] ?? 'identity').toLowerCase() == 'identity';
+
   static bool _html(Map<String, String> headers) {
     final type = headers['content-type']?.toLowerCase();
     return type != null && (type.startsWith('text/html') || type.startsWith('application/xhtml+xml'));
@@ -809,20 +872,22 @@ final class MangaRemoteHttp {
         (html || start.startsWith('<!doctype html') || start.startsWith('<html'));
   }
 
-  static void _checkResponse(MangaRemoteResponse response, _Payload payload) {
+  void _checkResponse(MangaRemoteResponse response, _Payload payload, {required bool catalogGet}) {
     final status = response.statusCode;
     if (status == 401 || status == 403) {
       throw MangaRemoteException('请检查图源授权', code: MangaErrorCode.unauthorized, statusCode: status);
     }
     if (status < 200 || status >= 300) {
-      throw MangaRemoteException('图源请求失败（$status）', code: MangaErrorCode.network, statusCode: status);
+      final failed = MangaRemoteException('图源请求失败（$status）', code: MangaErrorCode.network, statusCode: status);
+      if (catalogGet && const {408, 500, 502, 503, 504}.contains(status)) _sentFailures[failed] = response.uri.origin;
+      throw failed;
     }
     if (status != 200 && (status == 206 || payload != _Payload.metadata)) {
       throw MangaRemoteException(_invalid.message, code: _invalid.code, statusCode: status);
     }
     final data = response.bytes;
     final length = int.tryParse(response.headers['content-length'] ?? '');
-    if (length != null && data.length != length) throw _invalid;
+    if (length != null && data.length != length && _identityEncoding(response.headers)) throw _invalid;
     if (payload == _Payload.archive && !_isArchive(data)) throw _invalid;
   }
 

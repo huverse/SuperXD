@@ -19,6 +19,7 @@ import 'package:superxd/gateway/anime/anime_extension_service.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_script_arbiter.dart';
 import 'package:superxd/gateway/anime/anime_source_router.dart';
+import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/local/anime_plugin_package.dart';
 import 'package:superxd/local/anime_plugin_store.dart';
 import 'package:superxd_qjs/superxd_qjs.dart';

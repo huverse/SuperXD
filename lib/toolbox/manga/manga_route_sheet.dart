@@ -96,7 +96,7 @@ class MangaRouteHealthBadge extends StatelessWidget {
         _ => palette.tagColors[2],
       },
       MangaRouteHealth.challengeRequired || MangaRouteHealth.rateLimited => palette.attentionText,
-      MangaRouteHealth.blocked => palette.onSurfaceVariant,
+      MangaRouteHealth.blocked || MangaRouteHealth.unfinished => palette.onSurfaceVariant,
       _ => palette.danger,
     };
     // 体检列表、选中行与浮层的底色不同，先合成实底。小圆点保留分档色，文字向正文色收深或提亮。
@@ -455,10 +455,7 @@ class _RouteRow extends StatelessWidget {
         if (option.probeUri == null)
           Text('手动', style: text.bodyMedium)
         else if (result case final probe?)
-          if (probe.failureClass == EndpointFailureClass.localQueueExhausted)
-            const Text('未测完')
-          else
-            MangaRouteHealthBadge(health: probe.health, rttMs: probe.rttMs, statusCode: probe.statusCode),
+          MangaRouteHealthBadge(health: probe.health, rttMs: probe.rttMs, statusCode: probe.statusCode),
       ],
     );
   }
