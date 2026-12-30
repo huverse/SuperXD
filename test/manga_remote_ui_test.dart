@@ -80,6 +80,7 @@ class _Komga {
   bool failPage = false;
   String? verifyPath;
   Completer<void>? holdPage;
+  Completer<void>? holdCatalog;
   int images = 0;
 
   Future<http.Response> handle(http.Request request) async {
@@ -88,6 +89,7 @@ class _Komga {
     if (request.url.path == verifyPath) return http.Response('', 403, headers: {'cf-mitigated': 'challenge'});
     switch (request.url.path) {
       case '/api/v1/series':
+        await holdCatalog?.future;
         return _json({
           'content': [
             {'id': 's1', 'name': _title},
@@ -130,6 +132,8 @@ class _Komga {
   void release() {
     holdPage?.complete();
     holdPage = null;
+    holdCatalog?.complete();
+    holdCatalog = null;
   }
 }
 
@@ -379,6 +383,9 @@ void main() {
     await open(tester, largeText: true);
     await addSource(tester);
     await tester.enter('服务地址', 'http://192.168.1.20:25600');
+    expect(tester.widget<TextField>(find.byType(TextField).last).controller!.text, isEmpty);
+    expect(find.text('地址已更改，请重新填写'), findsOneWidget);
+    await tester.enter('API Key', _key);
     final allowPrivate = find.text('允许局域网访问');
     expect(find.textContaining('HTTP 会明文传输'), findsOneWidget);
     await tester.tapWhenReady(find.text('连接并保存'));
@@ -707,6 +714,9 @@ void main() {
     await addSource(tester);
     server.verifyPath = '/api/v1/series';
     await tester.tapWhenReady(find.text('连接并保存'));
+    await tester.see(find.text('服务要求网页验证'));
+    expect(sessions.writes, isEmpty);
+    await tester.tapWhenReady(find.text('进行验证'));
     final id = await savedSource(tester);
     expect(sessions.writes, ['session.$id']);
     expect(server.requests, hasLength(2));
@@ -753,7 +763,7 @@ void main() {
           '编辑图源' => find.text('连接并保存'),
           _ => find.text(_name),
         });
-        if (entry != '编辑图源') await tester.tapWhenReady(find.text('进行验证'));
+        await tester.tapWhenReady(find.text('进行验证'));
         await tester.until(() => opens == 1, '原生验证窗口已打开');
 
         void expectPending() {
@@ -1005,5 +1015,49 @@ void main() {
     expect(await tester.resolve(reopened.remoteServers()), isEmpty);
     expect(await tester.resolve(reopened.downloads()), isEmpty);
     expect(await tester.resolve(reopened.library(favorite: false)), isEmpty);
+  });
+
+  checkPage('自托管连接阶段可停止，草稿保留且未保存凭据', (tester) async {
+    await open(tester);
+    await addSource(tester);
+    server.holdCatalog = Completer<void>();
+    await tester.tapWhenReady(find.text('连接并保存'));
+    await tester.see(find.text('停止'));
+    expect(find.text('正在连接'), findsOneWidget);
+    await tester.tapWhenReady(find.text('停止'));
+    await tester.see(find.text('连接并保存'));
+    expect(await tester.resolve(vault.list()), isEmpty);
+    expect(find.text(_name), findsOneWidget);
+  });
+
+  checkPage('已有实例的验证会话只给临时探测，停止后保留原会话', (tester) async {
+    await tester.resolve(register());
+    const id = 'synthetic-komga';
+    final session = MangaChallengeSession.sanitize(
+      rawCookies: const {'books.example.org': 'token=initial'}, allowedHosts: const {'books.example.org'},
+    )!;
+    await tester.resolve(workspace.saveSourceSession(id, session));
+    sessions.writes.clear();
+    const channel = MethodChannel('superxd/manga_challenge');
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      server.verifyPath = null;
+      server.holdCatalog = Completer<void>();
+      return {'completed': true, 'cookies': {'books.example.org': 'token=staged'}};
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await open(tester);
+    await tester.tapWhenReady(find.text('浏览'));
+    await tester.tapWhenReady(_sourceActions(id));
+    await tester.tapWhenReady(find.text('编辑图源'));
+    server.verifyPath = '/api/v1/series';
+    await tester.tapWhenReady(find.text('连接并保存'));
+    await tester.tapWhenReady(find.text('进行验证'));
+    await tester.until(() => server.requests.length == 2, '等待带临时会话的探测');
+    expect(server.requests.last.headers['cookie'], 'token=staged');
+    await tester.tapWhenReady(find.text('停止'));
+    server.release();
+    await tester.resolve(workspace.browseRemote(id));
+    expect(server.requests.last.headers['cookie'], 'token=initial');
+    expect(sessions.writes, isEmpty);
   });
 }

@@ -212,6 +212,7 @@ final class _Komga extends _JsonConnector {
     return MangaRemoteMangaItem(
       id: id,
       title: label(metadata['title'] ?? book['name']),
+      chapterCount: _count(book['booksCount']),
       cover: MangaRemoteCoverRef(uri: uri('api/v1/series/$id/thumbnail')),
       status: status(metadata['status']),
       tags: tags(metadata['tags']),
@@ -319,6 +320,7 @@ final class _Suwayomi extends _JsonConnector {
   MangaRemoteMangaItem _item(_Json book) => MangaRemoteMangaItem(
     id: _integer(book['id']).toString(),
     title: label(book['title']),
+    chapterCount: _count(book['chapterCount']),
     status: status(book['status']),
     author: book['author'] == null ? null : label(book['author']),
     cover: _thumbnail(book['thumbnailUrl']),
@@ -558,6 +560,7 @@ final class _Kavita extends _JsonConnector {
     return MangaRemoteMangaItem(
       id: id,
       title: label(book['name'] ?? book['originalName']),
+      chapterCount: _count(book['chapterCount']),
       cover: MangaRemoteCoverRef(uri: uri('api/image/series-cover', {'seriesId': id})),
     );
   }

@@ -53,7 +53,8 @@ enum MangaReaderSource { local, offline, online }
 typedef MangaReaderFiles = ({List<MangaLocalPage> pages, MangaReaderSource source});
 
 abstract interface class MangaWorkspaceRemote
-    implements MangaEndpointPort, PluginCatalogProbe, MangaDownloadReceiptPort, MangaExtensionWorkspacePort, MangaExtensionUpdatePort,
+    implements MangaEndpointPort, PluginCatalogProbe, MangaDownloadReceiptPort, MangaMigrationSessionPort,
+        MangaServerEditorPort, MangaMigrationContinuationPort, MangaExtensionReviewPort, MangaExtensionUpdatePort,
         MangaTrackerWorkspacePort, MangaM6RemotePort {
   Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing});
   void cancelMaintenance();
@@ -191,7 +192,8 @@ Future<void> _prepareDirectory(Directory directory, {bool reset = false}) async 
 }
 
 final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspacePort, MangaEndpointPort,
-    MangaDownloadReceiptPort, MangaExtensionUpdatePort, PluginCatalogProbe {
+    MangaDownloadReceiptPort, MangaExtensionUpdatePort, PluginCatalogProbe, MangaServerEditorPort,
+    MangaMigrationSessionPort, MangaMigrationContinuationPort, MangaExtensionReviewPort {
   _LocalWorkspace(
     this._base,
     this._storage,
@@ -576,6 +578,14 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
       _gateway.installPlugin(repoId, pluginId, expectedVersion: expectedVersion);
 
   @override
+  Future<void> installCatalogPlugin(String repoId, MangaCatalogPlugin plugin, {bool batch = false}) =>
+      _gateway.installCatalogPlugin(repoId, plugin, batch: batch);
+
+  @override
+  Future<void> reviewPlugin(MangaInstalledPluginSummary installed, {required bool rollback}) =>
+      _gateway.reviewPlugin(installed, rollback: rollback);
+
+  @override
   Future<void> setPluginEnabled(String pluginId, bool enabled, {MangaPluginVersion? expectedVersion}) =>
       _gateway.setPluginEnabled(pluginId, enabled, expectedVersion: expectedVersion);
 
@@ -685,8 +695,24 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
       _gateway.findMigrationCandidates(mangaId, instanceId: instanceId);
 
   @override
-  Future<MangaMigrationDiff> previewMigration(int mangaId, MangaMigrationCandidate candidate) =>
-      _gateway.previewMigration(mangaId, candidate);
+  Future<List<MangaMigrationCandidate>> searchMigration(
+    int mangaId, {
+    String? instanceId,
+    String? query,
+    Future<void>? cancel,
+    void Function(MangaAggregateSearchHit hit, List<MangaMigrationCandidate> candidates)? onResult,
+  }) => _gateway.searchMigration(mangaId, instanceId: instanceId, query: query, cancel: cancel, onResult: onResult);
+
+  @override
+  Future<MangaMigrationDiff> previewMigration(int mangaId, MangaMigrationCandidate candidate, {Future<void>? cancel}) =>
+      _gateway.previewMigration(mangaId, candidate, cancel: cancel);
+
+  @override
+  Future<MangaMigrationResult?> checkMigrationResult(MangaMigrationDiff diff) => _gateway.checkMigrationResult(diff);
+
+  @override
+  Future<MangaMigrationCandidatePage> continueMigrationSearch(MangaAggregateSearchHit hit, {Future<void>? cancel}) =>
+      _gateway.continueMigrationSearch(hit, cancel: cancel);
 
   @override
   Future<MangaMigrationResult> executeMigration(MangaMigrationDiff diff, MangaMigrationOptions options) =>
@@ -728,7 +754,11 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
   Future<void> saveRemoteServer(MangaRemoteServerConfig config) => _gateway.saveRemoteServer(config);
 
   @override
-  Future<void> testRemoteServer(MangaRemoteServerConfig config) => _gateway.testRemoteServer(config);
+  Future<void> testRemoteServer(MangaRemoteServerConfig config, {Future<void>? cancel, MangaChallengeSession? session}) =>
+      _gateway.testRemoteServer(config, cancel: cancel, session: session);
+
+  @override
+  Future<bool> checkRemoteServer(MangaRemoteServerConfig config) => _gateway.checkRemoteServer(config);
 
   @override
   Future<void> removeRemoteServer(String instanceId) => _gateway.removeRemoteServer(instanceId);

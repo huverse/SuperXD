@@ -49,12 +49,17 @@ Future<void> openMangaCatalog(
   bool latest = false,
   bool verify = false,
   bool remember = true,
+  String initialQuery = '',
+  Map<String, String> initialFilters = const {},
+  List<MangaPluginFilterDef> initialDefinitions = const [],
+  bool dynamicFilters = false,
 }) async {
   final page = Navigator.push(
     context,
     CampusPageRoute<void>(
-      builder: (_) => _Catalog(
+      builder: (_) => MangaCatalogPage(
         service: service, runtime: runtime, instanceId: instanceId, title: title,
+        initialQuery: initialQuery, initialFilters: initialFilters, initialDefinitions: initialDefinitions, dynamicFilters: dynamicFilters,
         source: source, server: server, hasRoutes: hasRoutes, onRouteChanged: onRouteChanged, latest: latest, verify: verify,
       ),
     ),
@@ -188,20 +193,21 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
   void clearCatalogChanges([String? instanceId]) =>
       _addedIds.removeWhere((key, _) => instanceId == null || key.$1 == instanceId);
 
-  Future<void> _sync(String instanceId, MangaRemoteMangaItem item, _Open action) async {
+  Future<void> _sync(String instanceId, MangaRemoteMangaItem item, _Open action, bool Function()? isCurrent) async {
     if (syncing) return;
     FocusScope.of(context).unfocus();
     setState(() => _syncing = (item, action));
     try {
       final service = widget.service;
       final workspace = service.workspace;
+      bool current() => mounted && identical(widget.service, service) && (isCurrent?.call() ?? true);
       final direct = action == _Open.add && (await workspace.moduleSettings()).defaultCategoryId == 0;
-      if (!mounted || !identical(widget.service, service) || ModalRoute.of(context)?.isCurrent != true) return;
+      if (!mounted || !current() || ModalRoute.of(context)?.isCurrent != true) return;
       final id = await mangaManualRead(
-        context, MangaInteraction(() => widget.service, instanceId), widget.runtime.displayOrientation,
+        context, MangaInteraction(() => widget.service, instanceId, matches: current), widget.runtime.displayOrientation,
         () => service.syncSourceManga(instanceId, item, favorite: direct),
       );
-      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      if (!mounted || !current() || ModalRoute.of(context)?.isCurrent != true) return;
       widget.service.setNeedsVerification(instanceId, false);
       final key = (instanceId, item.id);
       if (action == _Open.add) {
@@ -211,10 +217,10 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
           showCampusToast(context, '已加入书架');
         } else {
           final book = await workspace.manga(id);
-          if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+          if (!mounted || !current() || ModalRoute.of(context)?.isCurrent != true) return;
           if (book == null) {
             showCampusToast(context, '找不到这本漫画');
-          } else if (await addMangaToLibrary(context, widget.service, book)) {
+          } else if (await addMangaToLibrary(context, widget.service, book, isCurrent: current) && current()) {
             _addedIds[key] = (favorite: true, cover: book.coverPath);
           }
         }
@@ -226,9 +232,9 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
           builder: (_) => MangaDetailPage(service: widget.service, runtime: widget.runtime, mangaId: id),
         ),
       );
-      if (!mounted) return;
+      if (!current()) return;
       final book = await workspace.manga(id);
-      if (book != null) _addedIds[key] = (favorite: book.favorite, cover: book.coverPath);
+      if (current() && book != null) _addedIds[key] = (favorite: book.favorite, cover: book.coverPath);
     } catch (error, stack) {
       if (mounted && error is MangaRemoteException && error.code == MangaErrorCode.challengeRequired) {
         widget.service.setNeedsVerification(instanceId, true);
@@ -270,13 +276,13 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
     final reset = await Navigator.push(
       context,
       CampusPageRoute<MangaRemoteServerSummary>(
-        builder: (_) => _Catalog(
+        builder: (_) => MangaCatalogPage(
           service: widget.service,
           runtime: widget.runtime,
           instanceId: instanceId,
           title: item.title,
           directory: item,
-          server: switch (widget) {_Catalog current => current.server, _ => null},
+          server: switch (widget) {MangaCatalogPage current => current.server, _ => null},
           depth: widget.depth + 1,
         ),
       ),
@@ -286,10 +292,9 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
     }
   }
 
-  Widget catalogSearch(TextEditingController controller, VoidCallback? search, {VoidCallback? cancel, bool enabled = true}) {
+  Widget catalogSearch(TextEditingController controller, VoidCallback? search, {bool enabled = true}) {
     const hint = '搜索漫画';
     const searchLabel = '搜索';
-    const cancelLabel = '取消';
     const padding = EdgeInsets.symmetric(horizontal: CampusGap.large);
     final field = CampusSearchField(
       controller: controller,
@@ -299,11 +304,11 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
       onSubmitted: (_) => search?.call(),
     );
     final action = Tooltip(
-      message: cancel == null ? searchLabel : '取消搜索',
+      message: searchLabel,
       child: FilledButton.tonal(
         style: FilledButton.styleFrom(padding: padding),
-        onPressed: cancel ?? search,
-        child: Text(cancel == null ? searchLabel : cancelLabel),
+        onPressed: search,
+        child: const Text(searchLabel),
       ),
     );
     return LayoutBuilder(
@@ -313,13 +318,10 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
         final hintStyle = theme.textTheme.bodyLarge!.merge(theme.inputDecorationTheme.hintStyle);
         final fieldWidth = campusTextWidth(context, hint, style: hintStyle) +
             kMinInteractiveDimension + CampusGap.large + const OutlineInputBorder().gapPadding;
-        // 按钮内的 Material 自设文字样式，不继承外层字距。切换为取消时保持原排布。
+        // 按钮内的 Material 自设文字样式，不继承外层字距。
         final buttonStyle = FilledButtonTheme.of(context).style?.textStyle?.resolve(const {})?.copyWith(inherit: false) ??
             theme.textTheme.labelLarge;
-        final buttonWidth = math.max(
-          campusTextWidth(context, searchLabel, style: buttonStyle),
-          campusTextWidth(context, cancelLabel, style: buttonStyle),
-        ) + padding.horizontal;
+        final buttonWidth = campusTextWidth(context, searchLabel, style: buttonStyle) + padding.horizontal;
         if (box.maxWidth < fieldWidth + CampusGap.small + buttonWidth) {
           return Column(crossAxisAlignment: CrossAxisAlignment.stretch, spacing: CampusGap.small, children: [field, action]);
         }
@@ -347,7 +349,7 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
     void choose(_Open action) {
       // 另一根手指可能在按下和松开之间发起回读。
       if (!canAct()) return;
-      unawaited(directory ? _openDirectory(instanceId, item) : _sync(instanceId, item, action));
+      unawaited(directory ? _openDirectory(instanceId, item) : _sync(instanceId, item, action, isCurrent));
     }
     final enabled = canAct();
     final open = enabled ? () => choose(_Open.details) : null;
@@ -512,8 +514,8 @@ class _LibraryBadge extends StatelessWidget {
   }
 }
 
-class _Catalog extends MangaCatalogView {
-  const _Catalog({
+class MangaCatalogPage extends MangaCatalogView {
+  const MangaCatalogPage({
     required super.service,
     required super.runtime,
     required this.instanceId,
@@ -525,6 +527,11 @@ class _Catalog extends MangaCatalogView {
     this.directory,
     this.latest = false,
     this.verify = false,
+    this.initialQuery = '',
+    this.initialFilters = const {},
+    this.initialDefinitions = const [],
+    this.dynamicFilters = false,
+    super.key,
     super.depth,
   });
 
@@ -537,18 +544,22 @@ class _Catalog extends MangaCatalogView {
   final MangaRemoteMangaItem? directory;
   final bool latest;
   final bool verify;
+  final String initialQuery;
+  final Map<String, String> initialFilters;
+  final List<MangaPluginFilterDef> initialDefinitions;
+  final bool dynamicFilters;
 
   @override
-  State<_Catalog> createState() => _CatalogState();
+  State<MangaCatalogPage> createState() => _CatalogState();
 }
 
-class _CatalogState extends MangaCatalogState<_Catalog> {
-  final _search = TextEditingController();
+class _CatalogState extends MangaCatalogState<MangaCatalogPage> {
+  late final _search = TextEditingController(text: widget.initialQuery);
   final _back = <String?>[];
   late bool _latest = widget.latest;
   bool get _hasLatest => widget.latest || widget.source?.capabilities.contains(MangaPluginCapability.latest) == true;
   MangaCatalogFilter _filter = const MangaCatalogFilter();
-  String _query = '';
+  late String _query = widget.initialQuery;
   int _browseRevision = 0;
   late String? _cursor = widget.directory?.navigationCursor;
   Completer<void>? _reading;
@@ -782,8 +793,8 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
   late bool _grid = _local;
   bool get _local => widget.instanceId == 'local';
 
-  Map<String, String> _sourceFilters = const {};
-  List<MangaPluginFilterDef> _definitions = const [];
+  late Map<String, String> _sourceFilters = widget.initialFilters;
+  late List<MangaPluginFilterDef> _definitions = widget.initialDefinitions;
   bool get _pageFiltered => _filter.status != null || _filter.sort.isNotEmpty || _filter.tags.isNotEmpty;
   bool get _filtered => _pageFiltered || _sourceFilters.isNotEmpty;
 
@@ -812,9 +823,9 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
         ModalRoute.isCurrentOf(context) == true;
     FocusScope.of(context).unfocus();
     final source = widget.source;
-    final filters = source?.capabilities.contains(MangaPluginCapability.filters) == true
+    final filters = widget.dynamicFilters || source?.capabilities.contains(MangaPluginCapability.filters) == true
         ? await loadFilters(widget.instanceId)
-        : source?.filters ?? const <MangaPluginFilterDef>[];
+        : source?.filters ?? widget.initialDefinitions;
     if (!mounted || filters == null || !current()) return;
     final fields = mangaFilterFields(filters);
     final selected = <String, String>{

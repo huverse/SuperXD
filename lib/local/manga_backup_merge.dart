@@ -159,6 +159,7 @@ final class MangaBackupMerge {
     final languages = await _sources(report);
     await _quarantine(report.metadata);
     final affected = <int>{};
+    final recategorized = <int>{};
     var chapters = 0;
     var history = 0;
     var skipped = 0;
@@ -169,7 +170,7 @@ final class MangaBackupMerge {
       onManga: (book) async {
         final language = _language(book.language ?? languages[book.source]);
         final id = await _book(book, language);
-        await _links(id, book, categories);
+        await _links(id, book, categories, recategorized);
         chapters += await _chapters(id, book.chapters, language);
         final merged = await _history(id, book.history);
         history += merged.count;
@@ -179,6 +180,7 @@ final class MangaBackupMerge {
         affected.add(id);
       },
     );
+    if (recategorized.isNotEmpty) await invalidateMigratedCategories(_db, books: recategorized);
     await MangaDatabase.recomputeAll(_db, affected);
     return MangaRestoreSummary(
       mangaCount: checked.mangaCount,
@@ -310,9 +312,10 @@ final class MangaBackupMerge {
     return id;
   }
 
-  Future<void> _links(int id, BackupManga book, Map<int, int> categories) async {
+  Future<void> _links(int id, BackupManga book, Map<int, int> categories, Set<int> recategorized) async {
     final resolved = book.categories.map((order) => categories[order]).whereType<int>().toSet();
     if (resolved.isNotEmpty) {
+      recategorized.add(id);
       await _db.delete('manga_category', where: 'manga_id=?', whereArgs: [id]);
       for (final ids in mangaChunks(resolved)) {
         final batch = _db.batch();

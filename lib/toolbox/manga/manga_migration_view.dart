@@ -5,6 +5,7 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_tokens.dart';
@@ -53,6 +54,7 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
   late Future<_Groups> _groups = _load();
   bool _dirty = false;
   MangaMigrationRecord? _undoing;
+  MangaMigrationRecord? _unknownUndo;
   MangaSourceGroup? _opening;
   bool get _busy => _undoing != null || _opening != null;
 
@@ -69,6 +71,7 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
       oldWidget.service.removeListener(_reload);
       widget.service.addListener(_reload);
       _dirty = true;
+      _unknownUndo = null;
     }
     if (widget.active && _dirty) {
       _dirty = false;
@@ -174,30 +177,52 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
   }
 
   Future<void> _undo(MangaMigrationRecord record, Future<_Groups> groups) async {
-    if (_busy || groups != _groups) return;
+    if (_busy || groups != _groups || !mangaMigrationActive(context, widget.service)) return;
+    final service = widget.service;
+    final lock = service.lockRevision;
+    if (_unknownUndo?.migrationId == record.migrationId) {
+      setState(() => _undoing = record);
+      try {
+        final history = await service.workspace.migrationHistory();
+        if (!mounted || service != widget.service || !widget.active || lock != service.lockRevision) return;
+        _unknownUndo = null;
+        final present = history.any((item) => item.migrationId == record.migrationId);
+        showCampusToast(context, present ? '迁移记录仍在' : '迁移记录已移除，请核对书架');
+        service.refresh();
+      } catch (error, stack) {
+        if (mounted && widget.active) showMangaError(context, error, stack, message: '暂时无法核对迁移记录');
+      } finally {
+        if (mounted) setState(() => _undoing = null);
+      }
+      return;
+    }
     final ok = await showCampusConfirm(
       context,
       title: '撤销迁移？',
-      message: '将撤销《${record.title}》从「${record.fromSource}」到「${record.toSource}」的迁移。',
+      message: '撤销《${record.title}》从「${record.fromSource}」到「${record.toSource}」的迁移，保留后续修改。',
       action: '确认撤销',
       destructive: true,
     );
-    if (!mounted || !ok || !widget.active || _busy) return;
+    if (!mounted || !ok || !widget.active || _busy || service != widget.service ||
+        lock != service.lockRevision || !mangaMigrationActive(context, service)) {
+      return;
+    }
     if (groups != _groups) {
       showCampusToast(context, '迁移记录已刷新，请重新确认');
       return;
     }
     setState(() => _undoing = record);
-    final service = widget.service;
     try {
       final kept = await service.workspace.rollbackMigration(record.migrationId);
       service.refresh();
       if (mounted && widget.active) {
-        showCampusToast(context, kept == 0 ? '已撤销迁移' : '已撤销迁移，保留了 $kept 条已修改或无法核实的追踪绑定');
+        showCampusToast(context, mangaUndoMessage(kept));
       }
     } catch (error, stack) {
       if (mounted) {
-        showMangaError(context, error, stack, message: mangaRemoteError(error, '无法撤销，请核对书目及后续迁移'));
+        final conflict = error is MangaRemoteException && error.code == MangaErrorCode.conflict;
+        if (!conflict) _unknownUndo = record;
+        showMangaError(context, error, stack, message: conflict ? '请先撤销后续迁移' : '撤销结果待核对');
       }
     } finally {
       if (mounted) setState(() => _undoing = null);
@@ -228,7 +253,8 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
               ),
             ],
           ),
-          mangaAction('撤销', CampusIcons.undo, undo, busy: _undoing == record),
+          if (record.migrationId != _unknownUndo?.migrationId)
+            mangaAction('撤销', CampusIcons.undo, _unknownUndo == null ? undo : null, busy: _undoing == record),
         ],
       ),
     );
@@ -248,7 +274,7 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
               : const CampusLoading(label: '读取中'),
         );
       }
-      if (data.sources.isEmpty && data.history.isEmpty) {
+      if (data.sources.isEmpty && data.history.isEmpty && _unknownUndo == null) {
         return mangaScrollPlaceholder(
           controller: widget.controller,
           child: mangaActivityEmpty(
@@ -268,6 +294,22 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
           controller: widget.controller,
           physics: const AlwaysScrollableScrollPhysics(),
           slivers: [
+            // 回读时原行可能已被撤销或超出历史上限，核对入口独立于历史列表。
+            if (_unknownUndo case final record?)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.all(CampusGap.large),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: CampusGap.small,
+                    children: [
+                      BalancedText('《${record.title}》撤销结果待核对'),
+                      mangaAction('核对结果', CampusIcons.sync,
+                          loading || _busy ? null : () => _undo(record, groups), busy: _undoing == record),
+                    ],
+                  ),
+                ),
+              ),
             MangaBrowseSection<MangaSourceGroup>(
               title: '选择图源',
               items: data.sources,
@@ -296,6 +338,13 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
                 loading || _busy || !data.history.contains(record) ? null : () => _undo(record, groups),
               ),
             ),
+            if (data.history.isNotEmpty)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+                  child: Text('仅保留最近10次迁移记录', style: Theme.of(context).textTheme.bodyMedium),
+                ),
+              ),
             const CampusScrollTail(),
           ],
         ),

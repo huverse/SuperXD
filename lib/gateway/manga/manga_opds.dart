@@ -120,6 +120,7 @@ final class OpdsConnector extends MangaRemoteConnector {
         MangaRemoteMangaItem(
           id: entry.key,
           title: title,
+          chapterCount: directory == null ? 1 : null,
           cover: entry.cover,
           navigationCursor: directory == null ? null : _cursor(directory, 'd'),
         ),
@@ -132,7 +133,10 @@ final class OpdsConnector extends MangaRemoteConnector {
     );
   }
 
-  Future<_Entry> _resolve(String key, MangaPurpose purpose, Future<void>? cancel, {bool refresh = false}) async {
+  Future<_Entry> _resolve(String key, MangaPurpose purpose, Future<void>? cancel, {
+    bool refresh = false,
+    void Function(Future<void> Function())? deferLink,
+  }) async {
     if (_closed) throw _expired;
     final source = purpose == MangaPurpose.browse ? _pending[key] : null;
     var feed = _recent;
@@ -143,8 +147,17 @@ final class OpdsConnector extends MangaRemoteConnector {
     final entry = feed.books[key];
     if (entry == null || entry.navigation != null || _closed) throw _expired;
     if (refresh && source != null) {
-      await _links?.saveLink(_config.instanceId, key, feed.uri, cacheId: _config.cacheId);
-      _pending.remove(key);
+      final uri = feed.uri;
+      Future<void> publish() async {
+        if (_closed) throw _expired;
+        await _links?.saveLink(_config.instanceId, key, uri, cacheId: _config.cacheId);
+        if (_pending[key] == source) _pending.remove(key);
+      }
+      if (deferLink != null) {
+        deferLink(publish);
+      } else {
+        await publish();
+      }
     }
     _recent = feed;
     return entry;
@@ -155,8 +168,9 @@ final class OpdsConnector extends MangaRemoteConnector {
     String mangaKey, {
     MangaPurpose purpose = MangaPurpose.browse,
     Future<void>? cancel,
+    void Function(Future<void> Function())? deferLink,
   }) async {
-    final entry = await _resolve(mangaKey, purpose, cancel, refresh: true);
+    final entry = await _resolve(mangaKey, purpose, cancel, refresh: true, deferLink: deferLink);
     return [
       MangaRemoteChapterItem(
         id: mangaKey,

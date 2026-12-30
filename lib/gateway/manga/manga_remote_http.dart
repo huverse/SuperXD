@@ -141,6 +141,19 @@ final class MangaRemoteHttp {
   final NetworkPolicy network;
   final DateTime Function() _now;
   final Future<MangaChallengeSession?> Function(String sourceId)? _readSession;
+  // 同一实例的下载等并发请求仍用原授权。草稿验证只按本次配置对象身份传给测试目录。
+  final _testingSessions = Expando<MangaChallengeSession>();
+
+  Future<void> withTestSession(
+    MangaRemoteServerConfig config, MangaChallengeSession? session, Future<void> Function() probe,
+  ) async {
+    _testingSessions[config] = session;
+    try {
+      await probe();
+    } finally {
+      _testingSessions[config] = null;
+    }
+  }
   final CampusHttp _direct;
   late final CampusHttp _public;
   late final CampusHttp _lan;
@@ -699,7 +712,7 @@ final class MangaRemoteHttp {
         final actual = {...outgoing};
         final allowSession = declared && uri.scheme == 'https';
         if (allowSession && !sessionRead && sessionSource != null && _readSession != null) {
-          session = await _readSession(sessionSource);
+          session = (config == null ? null : _testingSessions[config]) ?? await _readSession(sessionSource);
           sessionRead = true;
         }
         if (allowSession && session != null && session.isValidAt(_now())) {
@@ -942,6 +955,10 @@ final class MangaRemoteHttp {
     } on MangaRemoteException {
       rethrow;
     } catch (error, stack) {
+      if (error is CampusHttpPrivateAddress && config != null && !config.allowPrivateNetwork &&
+          uri.origin == config.origin.origin && error.host == uri.host && !isMangaLocalHost(uri.host)) {
+        Error.throwWithStackTrace(const MangaServerPrivateAddress(), stack);
+      }
       _transportError(error, stack, phase: phase);
     }
   }

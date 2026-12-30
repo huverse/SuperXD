@@ -159,6 +159,14 @@ Future<Object?> _call(
   } else if (method != 'filters') {
     throw _usage;
   }
+  if (method == 'pages') {
+    final result = await executor.executePages(
+      request, package, source, args['mangaKey'] as String, args['chapterKey'] as String,
+      preferences: preferences,
+      verifyManhuazhijiaReader: source.pluginId == 'community.zh.manhuazhijia',
+    );
+    return result.raw;
+  }
   final value = await executor.execute(request, package, source, method, args);
   switch (method) {
     case 'popular' || 'latest' || 'search':
@@ -175,10 +183,6 @@ Future<Object?> _call(
       }
     case 'resolveLink':
       decodeMangaScriptLink(manifest, value);
-    case 'pages':
-      // decodePage 同时检查图片权限、请求头、解密和重组声明。
-      decodeMangaScriptPages(manifest, value, source: source,
-          mangaKey: args['mangaKey'] as String, chapterKey: args['chapterKey'] as String);
   }
   return value;
 }

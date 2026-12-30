@@ -288,6 +288,7 @@ Future<bool> confirmMangaInteraction(
   MangaChallengeRequest request, {
   VoidCallback? onUnlocked,
   VoidCallback? onSessionSaved,
+  ValueChanged<MangaChallengeSession>? stageSession,
 }) async {
   final service = access.service;
   final bridge = service.challengeBridge;
@@ -351,8 +352,12 @@ Future<bool> confirmMangaInteraction(
       return false;
     }
     if (outcome.session case final session?) {
-      await service.workspace.saveSourceSession(access.instanceId, session);
-      onSessionSaved?.call();
+      if (stageSession != null) {
+        stageSession(session);
+      } else {
+        await service.workspace.saveSourceSession(access.instanceId, session);
+        onSessionSaved?.call();
+      }
     }
   } catch (error, stack) {
     if (context.mounted && current()) {

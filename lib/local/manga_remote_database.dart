@@ -268,7 +268,23 @@ extension MangaRemoteDatabase on MangaDatabase {
     List<int> uploadDates = const [],
     MangaStatus? status,
     UpdateStrategy? strategy,
-  }) => raw.transaction((tx) async {
+  }) => raw.transaction((tx) => _syncBoundMangaIn(
+    tx, instanceId, manga, chapters, favorite: favorite, plugin: plugin,
+    uploadDates: uploadDates, status: status, strategy: strategy,
+  ));
+
+  // 确认迁移时复用同一套书章校验和增量写入，与迁移日志、进度处于同一个事务。
+  Future<int> _syncBoundMangaIn(
+    Transaction tx,
+    String instanceId,
+    MangaRemoteMangaItem manga,
+    List<MangaRemoteChapterItem> chapters, {
+    required bool favorite,
+    required bool plugin,
+    required List<int> uploadDates,
+    required MangaStatus? status,
+    required UpdateStrategy? strategy,
+  }) async {
     if (uploadDates.isNotEmpty && uploadDates.length != chapters.length) {
       throw const FormatException('章节日期数量不符');
     }
@@ -417,7 +433,7 @@ extension MangaRemoteDatabase on MangaDatabase {
     }
     if (previous == null || changed) await MangaDatabase.recompute(tx, mangaId);
     return mangaId;
-  });
+  }
 
   Future<MangaDownloadPreferences> downloadPreferences() async {
     final rows = await raw.query('manga_download_pref', where: 'id=1');

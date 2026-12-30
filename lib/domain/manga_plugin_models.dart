@@ -118,6 +118,8 @@ final class MangaExtensionRepoSummary {
     this.plugins = const [],
     this.compatiblePluginIds,
     this.expiresAt,
+    this.batchEligible = true,
+    this.repoIdentityKey,
   });
 
   final String id;
@@ -134,6 +136,8 @@ final class MangaExtensionRepoSummary {
   /// 当前目录中兼容此应用的在架扩展，不持久化。未知构建号时只接受无最低构建要求的条目。
   final Set<String>? compatiblePluginIds;
   final DateTime? expiresAt;
+  final bool batchEligible;
+  final String? repoIdentityKey;
 
   bool isCompatible(MangaCatalogPlugin plugin) =>
       !plugin.withdrawn && (compatiblePluginIds?.contains(plugin.id) ?? plugin.supportsAppBuild(0));
@@ -176,8 +180,15 @@ final class MangaInstalledPluginSummary {
     this.revoked = false,
     this.corrupted = false,
     this.pendingUpgrade,
+    this.pendingVersion,
     this.pendingExpandedScope,
     this.previousVersion,
+    this.previousManifest,
+    this.previousCompatible = true,
+    this.repoIdentityKey,
+    this.sha256,
+    this.previousSha256,
+    this.pendingSha256,
   });
 
   // 包损坏时仍能定位并卸载。禁止从未通过完整性检查的文件读取名称、权限或图源。
@@ -204,8 +215,16 @@ final class MangaInstalledPluginSummary {
   final bool revoked;
   final bool corrupted;
   final MangaPluginManifest? pendingUpgrade;
+  // 移除仓库后仍可在回退确认中说明将丢弃的版本，但不能据此恢复审批。
+  final MangaPluginVersion? pendingVersion;
   final MangaPluginScope? pendingExpandedScope;
   final MangaPluginVersion? previousVersion;
+  final MangaPluginManifest? previousManifest;
+  final bool previousCompatible;
+  final String? repoIdentityKey;
+  final String? sha256;
+  final String? previousSha256;
+  final String? pendingSha256;
   String get id => manifest.id;
 }
 
@@ -243,11 +262,23 @@ final class MangaSourceDescriptor {
   final List<MangaPluginPreferenceDef> preferences;
 }
 
+// [人工决策-2026-12-30 18:43:14] 漫本只截取纯英文数字长查询的前三词。输入草稿和其他图源保留原文。
+String effectiveMangaSearchQuery(String? pluginId, String query) {
+  if (pluginId != 'community.zh.manben' && pluginId != 'manben') return query;
+  if (!RegExp(r'^[a-zA-Z0-9\s]+$').hasMatch(query)) return query;
+  final words = query.trim().split(RegExp(r'\s+'));
+  return words.length > 3 ? words.take(3).join(' ') : query;
+}
+
 /// 一条对应一个图源，失败项不夹带服务端错误正文。
 final class MangaAggregateSearchHit {
-  const MangaAggregateSearchHit({required this.source, this.items = const [], this.error, this.challenge, this.retryAt});
+  const MangaAggregateSearchHit({
+    required this.source, this.items = const [], this.nextCursor, this.error, this.challenge, this.retryAt,
+  });
   final MangaSourceDescriptor source;
   final List<MangaRemoteMangaItem> items;
+  final String? nextCursor;
+  bool get hasMore => nextCursor != null;
   final MangaErrorCode? error;
   final MangaChallengeRequest? challenge;
   final DateTime? retryAt;
@@ -274,10 +305,15 @@ final class MangaMigrationChapterMatch {
     required this.originalChapterId,
     required this.targetChapterId,
     required this.number,
+    this.originalName = '',
+    this.targetName = '',
   });
   final int originalChapterId;
+  // 尚未入库的目标章节用负数标记，提交事务按远端键解析为真实编号。
   final int targetChapterId;
   final double number;
+  final String originalName;
+  final String targetName;
 }
 
 final class MangaMigrationDiff {
@@ -291,10 +327,50 @@ final class MangaMigrationDiff {
     required this.reasons,
     this.originalLatest,
     this.targetLatest,
+    this.verifiedTitle = '',
+    this.author,
+    this.cover,
+    this.coverPath,
+    this.originalCoverPath,
+    this.previewSnapshotRevision = '',
+    this.chapterCount = 0,
+    this.originalChapterCount = 0,
+    this.unmatchedCount = 0,
+    this.duplicateNumberCount = 0,
+    this.progressCount = 0,
+    this.newCategoryCount = 0,
+    this.newTrackerCount = 0,
+    this.retainedTrackerCount = 0,
+    this.hasExistingNotes = false,
+    this.hasExistingCustomCover = false,
+    this.hasOriginalNotes = false,
+    this.hasOriginalCustomCover = false,
   });
 
   final int originalId;
+  /// 尚未入库时为零。提交后使用 MangaMigrationResult.targetId。
   final int targetId;
+  final String verifiedTitle;
+  String get targetTitle => verifiedTitle;
+  final String? author;
+  final MangaRemoteCoverRef? cover;
+  String? get coverUrl => cover?.uri.toString();
+  final String? coverPath;
+  final String? originalCoverPath;
+  final String previewSnapshotRevision;
+  final int chapterCount;
+  final int originalChapterCount;
+  int get matchedCount => matches.length;
+  final int unmatchedCount;
+  final int duplicateNumberCount;
+  final int progressCount;
+  final int newCategoryCount;
+  final int newTrackerCount;
+  final int retainedTrackerCount;
+  final bool hasExistingNotes;
+  final bool hasExistingCustomCover;
+  final bool hasOriginalNotes;
+  final bool hasOriginalCustomCover;
   final double titleSimilarity;
   final double score;
   final int chapterCountDelta;

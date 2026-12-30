@@ -865,6 +865,12 @@ final class MangaDatabase {
           (old['read_duration'] as int? ?? 0) + commit.readDuration;
       if (duration < 0) return MangaWriteOutcome.rejected;
       final batch = tx.batch();
+      // 重新读到迁入的同一页也属于新进度。按最近迁移和章节联合主键检索，不扫描全部章节。
+      batch.rawUpdate('''
+        UPDATE manga_migration_chapter SET old_page=new_page,page_index=NULL
+        ${commit.completed ? ',old_read=new_read' : ''}
+        WHERE migration_id IN (SELECT id FROM manga_migration_log WHERE target_id=?) AND chapter_id=?''',
+        [mangaId, chapterId]);
       batch.update(
         'chapter',
         {
@@ -933,6 +939,7 @@ final class MangaDatabase {
         final now = DateTime.now().toUtc().millisecondsSinceEpoch;
         if (categoryIds != null) {
           if (!favorite) throw ArgumentError('移出书架时不能设置分类');
+          await invalidateMigratedCategories(tx, books: mangaIds);
           for (final id in categoryIds) {
             _requireUserCategory(id);
           }
@@ -1029,6 +1036,14 @@ final class MangaDatabase {
         if (read == false) {
           await tx.delete('chapter_anchor', where: 'chapter_id IN ($slots)', whereArgs: ids);
         }
+        final preserve = [
+          if (read != null) 'old_read=new_read',
+          if (read == false) 'old_page=new_page,page_index=NULL',
+          if (bookmark != null) 'old_bookmark=new_bookmark',
+        ];
+        await tx.execute('''
+          UPDATE manga_migration_chapter SET ${preserve.join(',')}
+          WHERE migration_id IN (SELECT id FROM manga_migration_log) AND chapter_id IN ($slots)''', ids);
         await tx.update('chapter', values, where: 'id IN ($slots)', whereArgs: ids);
         await recomputeAll(tx, {for (final row in rows) row['manga_id'] as int});
       });
@@ -1140,6 +1155,7 @@ final class MangaDatabase {
         whereArgs: [id],
       );
       if (deleted != 1) throw StateError('分类不存在');
+      await invalidateMigratedCategories(tx, categories: {id});
       // 删除关联前仅更新命中书籍的摘要，不重扫章节。
       await tx.execute(
         '''
@@ -1185,6 +1201,7 @@ final class MangaDatabase {
       _requireUserCategory(id);
     }
     await raw.transaction((tx) async {
+      if (remove.isNotEmpty) await invalidateMigratedCategories(tx, books: mangaIds, categories: remove);
       for (final ids in mangaChunks(changed)) {
         await _requireIds(tx, 'category', ids);
       }
