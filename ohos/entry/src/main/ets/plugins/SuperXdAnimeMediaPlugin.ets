@@ -119,6 +119,7 @@ interface MediaEvent {
   height?: number;
   playing?: boolean;
   renderedFrame?: boolean;
+  renderedPosition?: number | null;
   buffering?: boolean;
   completed?: boolean;
   superResolutionSupported?: boolean;
@@ -161,9 +162,9 @@ class AnimeMediaSession {
   private enabled = false;
   private playRevision = 0;
   private wantsPlay = false;
-  private renderedFrame = false;
-  private awaitingSeek = false;
+  private renderedPosition: number | null = null;
   private lastPosition = 0;
+  private lastKernelTime = 0;
   private rate = 1;
   private volume = 1;
   private tracks: AudioTrack[] = [];
@@ -286,22 +287,28 @@ class AnimeMediaSession {
     const reportPosition = (position: number): void => {
       if (this.player !== player || !Number.isSafeInteger(position) || position < 0) return;
       this.lastPosition = position;
+      if (Number.isSafeInteger(player.currentTime) && player.currentTime >= 0) {
+        this.lastKernelTime = player.currentTime;
+      }
       this.send({ position: position });
     };
     player.on('timeUpdate', reportPosition);
     // 暂停时没有连续走时。seekDone 的参数只是请求值，实际落点须回读当前内核。
     player.on('seekDone', () => {
       if (this.player !== player) return;
-      if (player.currentTime > 0) this.awaitingSeek = false;
       reportPosition(player.currentTime);
     });
     player.on('durationUpdate', (duration: number) => {
       if (this.player === player && duration > 0) this.send({ duration: duration });
     });
     player.on('startRenderFrame', () => {
-      if (this.player !== player || this.awaitingSeek) return;
-      this.renderedFrame = true;
-      this.send({ renderedFrame: true });
+      if (this.player !== player) return;
+      const kernel = Number.isSafeInteger(player.currentTime) && player.currentTime >= 0
+        ? player.currentTime
+        : this.lastPosition;
+      const at = kernel !== this.lastKernelTime ? kernel : this.lastPosition;
+      this.renderedPosition = at;
+      this.send({ renderedFrame: true, renderedPosition: at });
     });
     player.on('videoSizeChange', (width: number, height: number) => {
       if (this.player === player) this.send({ width: width, height: height });
@@ -325,8 +332,9 @@ class AnimeMediaSession {
       throw new Error('cancelled');
     }
     this.player = player;
-    this.renderedFrame = false;
-    this.awaitingSeek = false;
+    this.renderedPosition = null;
+    this.lastPosition = 0;
+    this.lastKernelTime = 0;
     this.listen(player);
     const initialized = new Promise<void>((resolve) => {
       player.on('stateChange', (state: media.AVPlayerState) => {
@@ -383,7 +391,8 @@ class AnimeMediaSession {
     if (this.closed || !player) throw new Error('cancelled');
     return {
       id: this.id, textureId: this.texture.getTextureId(), position: 0, duration: Math.max(0, player.duration),
-      width: player.width, height: player.height, renderedFrame: this.renderedFrame, playing: false, buffering: false, completed: false,
+      width: player.width, height: player.height, renderedFrame: this.renderedPosition !== null,
+      renderedPosition: this.renderedPosition, playing: false, buffering: false, completed: false,
       superResolutionSupported: this.supported, superResolutionEnabled: this.enabled, audioTracks: this.tracks
     };
   }
@@ -415,15 +424,15 @@ class AnimeMediaSession {
     this.setRate(player, this.rate);
     player.setVolume(this.volume);
     if (position > 0) {
-      this.awaitingSeek = true;
-      this.renderedFrame = false;
+      this.renderedPosition = null;
       player.seek(position);
     }
     if (revision === this.playRevision && this.wantsPlay) await this.startPlayback(player);
     if (this.player !== player) return;
     state.position = position;
     state.playing = this.wantsPlay && player.state === 'playing';
-    state.renderedFrame = this.renderedFrame;
+    state.renderedFrame = this.renderedPosition !== null;
+    state.renderedPosition = this.renderedPosition;
     this.send(state);
   }
 
@@ -531,10 +540,9 @@ class AnimeMediaSession {
         break;
       case 'seek': {
         const target = numberArgument(call, 'position', 0, 2147483647);
-        this.awaitingSeek = target > 0;
         if (target > 0) {
-          this.renderedFrame = false;
-          this.send({ renderedFrame: false });
+          this.renderedPosition = null;
+          this.send({ renderedFrame: false, renderedPosition: null });
         }
         player.seek(target, media.SeekMode.SEEK_CLOSEST);
         break;

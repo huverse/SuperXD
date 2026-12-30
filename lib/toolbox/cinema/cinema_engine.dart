@@ -144,6 +144,8 @@ abstract interface class CinemaPreparedEngine {
 /// 仅接收实际画面回执。没有该能力的内核由会话核对媒体时钟推进。
 abstract interface class CinemaRenderedFrame {
   bool get hasRenderedFrame;
+  /// 最近一次实际送显画面时的媒体位置；未送显或跳转失效后为空。
+  Duration? get renderedFramePosition;
 }
 
 extension CinemaEnginePreparation on CinemaEngine {

@@ -560,7 +560,7 @@ test('先收到播放回执再暂停，异步 playing 不得恢复播放或广�
   bridge.check();
 });
 
-test('准备阶段送显片头后非零跳转，未落点前清除旧首帧标记并屏蔽迟到片头帧', async () => {
+test('准备阶段送显片头后非零跳转，带位置戳区分迟到旧帧与目标首帧', async () => {
   const bridge = setup({ configure(player) {
     const prepare = player.prepare.bind(player);
     player.prepare = async () => {
@@ -571,19 +571,22 @@ test('准备阶段送显片头后非零跳转，未落点前清除旧首帧标�
   } });
   const metadata = await bridge.create();
   assert.equal(metadata.renderedFrame, true);
+  assert.equal(metadata.renderedPosition, 0);
   const [player] = bridge.players;
   await bridge.call('seek', { position: 45000 });
   assert.equal(bridge.events.at(-1).renderedFrame, false);
-  player.emit('startRenderFrame');
-  assert.equal(bridge.events.filter(event => event.renderedFrame === true).length, 1);
-  await bridge.call('play');
-  assert.equal(player.currentTime, 0);
-  assert.equal(bridge.events.at(-1).playing, true);
-  player.currentTime = 45000;
+  assert.equal(bridge.events.at(-1).renderedPosition, null);
+  // 极端乱序 1：seekDone 落在 100ms 后收到迟到片头帧，位置戳记录为 100ms 而非后续 45000ms。
+  player.currentTime = 100;
   player.emit('seekDone', 45000);
-  assert.equal(bridge.events.at(-1).position, 45000);
   player.emit('startRenderFrame');
   assert.equal(bridge.events.at(-1).renderedFrame, true);
+  assert.equal(bridge.events.at(-1).renderedPosition, 100);
+  // 极端乱序 2：timeUpdate(45000) 早于 seekDone 到达并触发新首帧，立即记录 45000ms 不吞帧。
+  player.emit('timeUpdate', 45000);
+  player.emit('startRenderFrame');
+  assert.equal(bridge.events.at(-1).renderedFrame, true);
+  assert.equal(bridge.events.at(-1).renderedPosition, 45000);
   await bridge.detach();
   bridge.check();
 });

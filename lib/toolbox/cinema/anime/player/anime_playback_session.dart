@@ -410,11 +410,11 @@ final class AnimePlaybackSession {
   }
 
   // 短跳时按本次距离缩小容差，避免把原处不动误当成成功，尤其是暂停时 0→1 秒。
-  bool _atTarget(Duration target, {Duration previous = Duration.zero}) {
+  bool _atTarget(Duration target, {Duration? at, Duration previous = Duration.zero}) {
     final fraction = (target - previous).abs() ~/ 8;
     const maximum = CinemaPlaybackTruth.seekTolerance;
     final tolerance = fraction < maximum ? fraction : maximum;
-    return (_withinCut(engine.state.position) - target).abs() <= tolerance;
+    return (_withinCut(at ?? engine.state.position) - target).abs() <= tolerance;
   }
 
   bool _pausedAtStart = false;
@@ -431,9 +431,10 @@ final class AnimePlaybackSession {
     final playing = engine.state.playing;
     final target = _withinCut(_start);
     final atTarget = _start == Duration.zero || _atTarget(target);
-    // 非零续播不能沿用跳转前的片头首帧，须在目标位置附近取得新画面或时钟推进。
+    // 非零续播仅采信送显位置落在目标容差内的画面，防止跨事件复用跳转前的片头首帧。
     final rendered = switch (engine) {
-      CinemaRenderedFrame(hasRenderedFrame: true) => atTarget,
+      CinemaRenderedFrame(renderedFramePosition: final renderedAt?) =>
+        _start == Duration.zero ? true : _atTarget(target, at: renderedAt),
       _ => false,
     };
     final advanced = at != null && cinemaFirstFrame(at, start: _start, firstSeen: null);

@@ -291,8 +291,14 @@ void main() {
       expect(flow.confirmed, ['a']);
       expect(flow.playback, [('a', true)]);
       expect(flow.workspace.routeStats[('b', 'road-b')], isNull);
-      // 即使跳转尚未落点时收到迟到的片头首帧，也不得提前交接。
-      port.updates.add({'renderedFrame': true});
+      // 模拟 seekDone 落在 100ms 后收到迟到片头帧，后续仅凭 position=45000 不得跨事件复用 100ms 旧帧。
+      port.updates.add({'position': 100});
+      port.updates.add({'renderedFrame': true, 'renderedPosition': 100});
+      await tester.pump();
+      expect(candidate.renderedFramePosition, const Duration(milliseconds: 100));
+      expect(old.disposed, isFalse);
+      expect(flow.confirmed, ['a']);
+      port.updates.add({'position': 45000});
       await tester.pump();
       expect(old.disposed, isFalse);
       expect(flow.confirmed, ['a']);
@@ -307,14 +313,11 @@ void main() {
         expect(old.disposed, isFalse);
         expect(old.state.playing, isTrue);
       } else {
-        port.updates.add({'renderedFrame': false, 'position': 45000});
-        await tester.pump();
-        expect(old.disposed, isFalse);
-        expect(flow.confirmed, ['a']);
         if (result == '目标时钟推进') {
           port.updates.add({'position': 45350});
         } else {
-          port.updates.add({'renderedFrame': true});
+          // timeUpdate(45000) 后目标首帧即使在 seekDone 前送显（且片尾不足 300ms）也能交接。
+          port.updates.add({'renderedFrame': true, 'renderedPosition': 45000});
         }
         await tester.pumpAndSettle();
         expect(old.disposed, isTrue);

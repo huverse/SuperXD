@@ -125,6 +125,8 @@ class FlowEngine extends Fake with CinemaEngineExtras implements CinemaEngine, C
   bool disposed = false, playlist = false, _active = false;
   @override
   bool hasRenderedFrame = true;
+  @override
+  Duration? get renderedFramePosition => hasRenderedFrame ? _position : null;
   int? width = 1920, height = 1080;
   final seeks = <Duration>[];
   final rates = <double>[];

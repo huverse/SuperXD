@@ -21,9 +21,12 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
   String? _uri;
   int _position = 0, _duration = 0;
   double _rate = 1, _volume = 100;
-  bool _rendered = false;
+  int? _renderedPositionMs;
   @override
-  bool get hasRenderedFrame => _rendered;
+  bool get hasRenderedFrame => _renderedPositionMs != null;
+  @override
+  Duration? get renderedFramePosition =>
+      _renderedPositionMs == null ? null : Duration(milliseconds: _renderedPositionMs!);
   bool _playing = false, _muted = false, _prepared = false;
   int _playRevision = 0, _rateRevision = 0, _volumeRevision = 0, _audioRevision = 0;
   double? _appliedVolume;
@@ -63,7 +66,9 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
     position: _field<int>('position').map((value) => Duration(milliseconds: value)),
     duration: _field<int>('duration').map((value) => Duration(milliseconds: value)),
     playing: _field<bool>('playing'),
-    renderedFrame: _field<bool>('renderedFrame'),
+    renderedFrame: _updates.stream
+        .where((e) => e['renderedFrame'] is bool || e.containsKey('renderedPosition'))
+        .map((_) => _renderedPositionMs != null),
     buffering: _field<bool>('buffering'),
     completed: _field<bool>('completed'),
     error: _field<bool>('error').where((value) => value).map((_) => '系统播放器出错'),
@@ -76,7 +81,12 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
     if (data['position'] case final int n when n >= 0) _position = n;
     if (data['duration'] case final int n when n >= 0) _duration = n;
     if (data['playing'] case final bool value) _playing = value;
-    if (data['renderedFrame'] case final bool value) _rendered = value;
+    if (data.containsKey('renderedPosition')) {
+      final raw = data['renderedPosition'];
+      _renderedPositionMs = raw is int && raw >= 0 ? raw : null;
+    } else if (data['renderedFrame'] case final bool value) {
+      _renderedPositionMs = value ? _position : null;
+    }
     // 原生确认终止后已回收 AVPlayer。单独的通道错误仍需允许会话实际暂停。
     if (data['error'] == true && data['playing'] == false) {
       _terminated = true;
@@ -158,8 +168,7 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
     // AVPlayer.seek 只提交请求，真实落点由 timeUpdate 或 seekDone 回读。会话负责核对目标和等待时限。
     final ms = target.inMilliseconds.clamp(0, _duration > 0 ? _duration : 2147483647);
     if (ms > 0 && !_disposed && !_terminated) {
-      _rendered = false;
-      _updates.add(const {'renderedFrame': false});
+      _renderedPositionMs = null;
     }
     return _port.command('seek', {'position': ms});
   }
