@@ -265,10 +265,12 @@ final class _CoverDirectory {
   }
 
   Future<String?> read(Map<String, Object?> row) async {
-    final name = row['custom_cover_path'] ?? row['cover_path'];
-    if (name is! String || !_name.hasMatch(name) || !await _safe) return null;
-    final path = p.join(root, name);
-    final type = await FileSystemEntity.type(path, followLinks: false);
-    return type == FileSystemEntityType.file ? path : null;
+    for (final name in [row['custom_cover_path'], row['cover_path']]) {
+      if (name is! String || !_name.hasMatch(name)) continue;
+      if (!await _safe) return null;
+      final path = p.join(root, name);
+      if (await FileSystemEntity.type(path, followLinks: false) == FileSystemEntityType.file) return path;
+    }
+    return null;
   }
 }

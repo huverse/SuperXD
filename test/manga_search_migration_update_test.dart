@@ -322,6 +322,59 @@ void main() {
     expect(book.readCount, 1);
   });
 
+  for (final due in [false, true]) {
+    test('${due ? '到期' : '手动'}更新取到候选后移出书架，跳过请求并推进进度，详情页仍可刷新', () async {
+      await komga('books');
+      final id = await workspace.syncSourceManga('books', const MangaRemoteMangaItem(id: 'k', title: '候选书'));
+      calls.clear();
+      Future<void>? removed;
+      final progress = <MangaLibraryUpdateProgress>[];
+      void remove(MangaLibraryUpdateProgress item) {
+        progress.add(item);
+        // 候选已读出，按同一工作区的串行顺序在抓取前排入移出操作。
+        removed ??= workspace.setFavorite({id}, false);
+      }
+      final result = due
+          ? await workspace.updateDueLibrary(onProgress: remove)
+          : await workspace.updateLibrary(onProgress: remove);
+      await removed;
+      expect((result.updated, result.failed, result.skipped), (0, 0, 1));
+      expect(progress.map((item) => (item.completed, item.total)), [(0, 1), (1, 1)]);
+      expect(calls, isEmpty);
+      await workspace.refreshRemoteManga(id);
+      expect(calls.single.path, '/api/v1/series/k/books');
+      expect((await workspace.manga(id))!.favorite, isFalse);
+    });
+
+    test('${due ? '到期' : '手动'}更新在途移出单书，取消请求并保留同源其他书的进度', () async {
+      await komga('books');
+      final id = await workspace.syncSourceManga('books', const MangaRemoteMangaItem(id: 'k', title: '移出'));
+      await workspace.syncSourceManga('books', const MangaRemoteMangaItem(id: 'next', title: '保留'));
+      calls.clear();
+      final started = Completer<void>(), release = Completer<void>();
+      onRequest = (url) async {
+        if (url.path != '/api/v1/series/k/books') return;
+        started.complete();
+        await release.future;
+      };
+      final progress = <MangaLibraryUpdateProgress>[];
+      final pending = due
+          ? workspace.updateDueLibrary(onProgress: progress.add)
+          : workspace.updateLibrary(onProgress: progress.add);
+      try {
+        await started.future.timeout(const Duration(seconds: 5));
+        await workspace.setFavorite({id}, false);
+        final result = await pending.timeout(const Duration(seconds: 5));
+        expect((result.updated, result.failed, result.skipped, result.cancelled), (1, 0, 1, false));
+        expect(progress.map((item) => (item.completed, item.total)), [(0, 2), (1, 2), (2, 2)]);
+        expect(calls.map((uri) => uri.path), unorderedEquals(['/api/v1/series/k/books', '/api/v1/series/next/books']));
+      } finally {
+        release.complete();
+        await pending;
+      }
+    });
+  }
+
   test('脚本源默认只刷新章节与连载状态，开启后同步书名、作者和标签', () async {
     metadata = {
       'title': '星云',
@@ -503,7 +556,7 @@ void main() {
       now: now,
     );
     expect(next([14 * day, 0, 7 * day, 160 * day]), ms + 7 * day);
-    expect(next([0, 100]), ms + day);
+    expect(next([0, 100]), 0);
     expect(next([0, 150 * day]), ms + 90 * day);
     expect(next([0]), 0);
     expect(next([0, day], strategy: UpdateStrategy.onlyFetchOnce), 0);
@@ -518,6 +571,11 @@ void main() {
     expect(book.data.nextUpdate, predicted.millisecondsSinceEpoch);
     final entry = (await workspace.upcomingCalendar()).single;
     expect(entry.nextUpdate, predicted);
+    expect(entry.intervalDays, 7);
+    final activity = workspace as MangaActivityWorkspacePort;
+    final summaries = await activity.upcomingDaySummaries();
+    expect(summaries.singleWhere((s) => s.count > 0).day, entry.day);
+    expect((await activity.upcomingBooksForDay(entry.day)).items.single.mangaId, id);
     expect(predicted.hour, 16);
     expect(formatCampusDate(entry.day), formatCampusDate(campusInstant(predicted)));
     expect(await workspace.upcomingCalendar(days: 1), isEmpty);

@@ -25,6 +25,7 @@ import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_backup_page.dart';
+import 'package:superxd/toolbox/manga/manga_chapter_download.dart' show mangaCanAct;
 import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
 import 'package:superxd/toolbox/manga/manga_history_view.dart';
@@ -37,6 +38,7 @@ import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_trackers_page.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_settings_sheet.dart';
+import 'package:superxd/toolbox/toolbox_module.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 part 'package:superxd/toolbox/manga/manga_settings_sections.dart';
@@ -184,6 +186,7 @@ class _SettingsHub extends State<MangaSettingsPage> {
           child: CampusSearchField(
             controller: _search,
             hint: '搜索设置',
+            enableIMEPersonalizedLearning: !widget.service.confirmedIncognito,
             onSubmitted: (_) {
               if (matches.length == 1) unawaited(_open(matches.single));
             },
@@ -222,7 +225,7 @@ class _SettingsHub extends State<MangaSettingsPage> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: mangaAppBar(context, '设置', onBack: () => Navigator.pop(context), incognito: false),
+    appBar: mangaAppBar(context, '设置', onBack: () => Navigator.pop(context), incognito: widget.service.confirmedIncognito),
     body: SafeArea(
       bottom: false,
       child: Center(
@@ -277,41 +280,66 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
   String? _busy;
   bool get saving => _busy != null;
 
+  @override
+  void didUpdateWidget(W oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (identical(oldWidget.service, widget.service)) return;
+    _initial = null;
+    _current = null;
+    _busy = null;
+  }
+
+  bool Function() _guardSettings(MangaService service) {
+    final restore = service.restoreRevision;
+    final lock = service.lockRevision;
+    return () => mounted && identical(widget.service, service) && service.mangaUnlocked &&
+        mangaCanAct(context, service, restore, lockRevision: lock);
+  }
+
   // 先等写入，再取回工作区确认的设置。保留当前列表和滚动位置，失败时回读权威值。
   Future<void> run(Future<void> Function() task, {String? label, bool notify = true}) async {
     if (_busy != null || !mounted) return;
     final service = widget.service;
+    bool sameService() => identical(service, widget.service);
     setState(() => _busy = label ?? '');
     try {
       await task();
-      if (notify) service.refresh();
+      if (notify && mounted && sameService()) service.refresh();
+    } on MangaProtectionSaved catch (error, stack) {
+      campusLog('[Manga] action=settingsCleanup errorType=${error.cause.runtimeType}\n$stack');
+      if (mounted && sameService()) showCampusToast(context, '防截屏策略已保存，缓存或队列调整失败');
     } on MangaScheduleException catch (error, stack) {
-      if (mounted) {
+      if (mounted && sameService()) {
         showMangaError(context, error.cause, stack, message: '设置已保存，排程更新失败');
       } else {
         campusLog('[Manga] action=settings_schedule errorType=${error.cause.runtimeType}\n$stack');
       }
     } catch (error, stack) {
-      if (mounted) {
+      if (mounted && sameService() && !service.applyingPrivacy) {
         showMangaError(context, error, stack, message: mangaRemoteError(error, '操作未完成，请核对当前设置'));
       } else {
         campusLog('[Manga] action=settings errorType=${error.runtimeType}\n$stack');
       }
     } finally {
-      if (mounted) {
+      // 失败期间由根遮罩统一重试，避免设置页提前读出尚未受保护的策略或缓存同一次错误。
+      if (service.privacyRecovery case final recovery?) await recovery;
+      if (mounted && sameService()) {
         try {
-          _current = await load();
+          final data = await load();
+          if (mounted && sameService()) _current = data;
         } catch (error, stack) {
           campusLog('[Manga] action=reloadSettings errorType=${error.runtimeType}\n$stack');
-          _current = null;
-          _initial = null;
+          if (mounted && sameService()) {
+            _current = null;
+            _initial = null;
+          }
         }
-        if (mounted) setState(() => _busy = null);
+        if (mounted && sameService()) setState(() => _busy = null);
       }
     }
   }
 
-  Future<void> save(MangaModuleSettings value) => run(() => workspace.saveModuleSettings(value));
+  Future<void> save(MangaModuleSettings value) => run(() => widget.service.saveModuleSettings(value));
 
   // [人工决策-2026-12-24 17:20:00] 直接按用户切换的开关更新维护偏好，不再重复询问联网。
   Future<void> saveMaintenance(MangaMaintenanceEdit edit) =>

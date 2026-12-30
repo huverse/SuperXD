@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -14,6 +15,7 @@ import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
@@ -21,6 +23,7 @@ import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/page/today_compass.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_symbols.dart';
@@ -35,7 +38,9 @@ import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_library_view.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_settings_page.dart';
 import 'package:superxd/toolbox/manga/manga_share_sheet.dart';
+import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
 import 'package:superxd/toolbox/short_video/media_resource.dart';
 import 'package:superxd/toolbox/short_video/media_result_page.dart';
 import 'package:superxd/toolbox/short_video/parse_result.dart';
@@ -44,6 +49,7 @@ import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 import 'anime_ui_support.dart';
+import 'manga_ui_support.dart' show MangaTestRuntime;
 import 'toolbox_test_support.dart';
 
 const _tabChannel = MethodChannel('superxd/tab_bar');
@@ -55,9 +61,13 @@ const _codec = StandardMethodCodec();
 
 class _Display extends Fake implements DisplayOrientationPort {
   final guards = <bool>[];
+  Completer<void>? pending;
   @override
   Future<void> setPrivacyCaptureSuppressed(Object owner, bool suppressed) async {
     guards.add(suppressed);
+    final confirmation = pending;
+    pending = null;
+    if (confirmation != null) await confirmation.future;
   }
 }
 
@@ -76,12 +86,14 @@ class _MangaWorkspace extends Fake implements MangaWorkspacePort {
        _unreadDownloadIds = unreadDownloadIds ?? const [];
 
   final bool pin;
-  final bool incognito;
+  bool incognito;
   final MangaSecureScreenMode secureMode;
   final int unreadUpdates;
   final String? coverPath;
   final List<MangaCategory> _categories;
   final List<int> _unreadDownloadIds;
+  Completer<List<MangaCategory>>? pendingCategories;
+  bool downloadedOnly = false;
   bool favorite = true;
   bool allRead = false;
   Set<int> bookCategories = <int>{};
@@ -103,6 +115,9 @@ class _MangaWorkspace extends Fake implements MangaWorkspacePort {
       MangaReaderPreferences(incognito: incognito);
 
   @override
+  Future<void> saveReaderPreferences(MangaReaderPreferences preferences) async => incognito = preferences.incognito;
+
+  @override
   Future<bool> hasMangaPin() async => pin;
 
   @override
@@ -116,10 +131,10 @@ class _MangaWorkspace extends Fake implements MangaWorkspacePort {
 
   @override
   Future<MangaLibraryPreferences> preferences() async =>
-      const MangaLibraryPreferences();
+      MangaLibraryPreferences(downloadedOnly: downloadedOnly);
 
   @override
-  Future<List<MangaCategory>> categories() async => _categories;
+  Future<List<MangaCategory>> categories() async => pendingCategories?.future ?? _categories;
 
   @override
   Future<List<MangaLibraryEntry>> library({
@@ -211,6 +226,95 @@ class _MangaWorkspace extends Fake implements MangaWorkspacePort {
     createdAt: DateTime.utc(2026),
     items: [for (final id in mangaIds) MangaReadingListItem(title: '合成书 $id', chapterCount: 1)],
   );
+}
+
+class _PartialSettings extends _MangaWorkspace {
+  MangaSecureScreenMode stored = MangaSecureScreenMode.off;
+  bool failRead = false;
+  final evict = Completer<void>();
+  int writes = 0;
+
+  @override
+  Future<MangaModuleSettings> moduleSettings() async {
+    if (failRead && writes > 0) throw StateError('安全设置回读失败');
+    return MangaModuleSettings(secureScreenMode: stored);
+  }
+
+  @override
+  Future<void> saveModuleSettings(MangaModuleSettings settings) async {
+    writes++;
+    stored = settings.secureScreenMode;
+    await evict.future;
+    throw StateError('提交后缓存驱逐失败');
+  }
+}
+
+class _ReaderRoutes extends NavigatorObserver {
+  int pushes = 0;
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (previousRoute != null) pushes++;
+  }
+}
+
+class _UndoWorkspace extends _MangaWorkspace {
+  _UndoWorkspace() : super(incognito: true, secureMode: MangaSecureScreenMode.incognito);
+
+  final resume = Completer<void>();
+  Completer<void>? pendingPreferences;
+  int lookups = 0;
+  int writes = 0;
+  final opened = <bool>[];
+
+  @override
+  Future<List<MangaHistoryRecord>> history({String query = '', int offset = 0, int limit = 100}) async => const [
+    MangaHistoryRecord(mangaId: 1, chapterId: 7, title: '合成续读', chapterName: '第七章', readAt: 1, readDuration: 1),
+  ];
+
+  @override
+  Future<MangaRecord> manga(int mangaId) async {
+    lookups++;
+    await resume.future;
+    return MangaRecord(
+      id: mangaId,
+      data: BackupManga(source: MihonSourceId.local, url: 'local/1', title: '合成续读'),
+      resume: const MangaResume(chapterId: 7, chapterName: '第七章', chapterNumber: 7),
+    );
+  }
+
+  @override
+  Future<MangaReaderPreferences> readerPreferences() async {
+    final pending = pendingPreferences;
+    pendingPreferences = null;
+    await pending?.future;
+    return super.readerPreferences();
+  }
+
+  @override
+  Future<MangaReaderChapterSession> openChapter(
+    int chapterId, {
+    MangaChapterFilter filter = const MangaChapterFilter(),
+    bool prefetch = false,
+    bool requireDownload = false,
+    bool verifyIndexedDownload = false,
+    bool incognito = false,
+    Future<void>? cancel,
+  }) async {
+    opened.add(incognito);
+    // 只核对交给工作区的开章参数，退出时再释放，避免引入读图和平台方向租约。
+    await cancel;
+    throw StateError('开章已取消');
+  }
+
+  @override
+  Future<MangaWriteOutcome> commitReadingProgress(MangaReaderProgressCommit commit) async {
+    writes++;
+    return MangaWriteOutcome.applied;
+  }
+
+  @override
+  Future<int> pruneCaches() async => 0;
 }
 
 class _AnimeWorkspace extends FakeAnimeWorkspace implements AnimeGatewayPort {
@@ -564,14 +668,31 @@ void main() {
       expect(items[4]['dot'], isTrue);
       expect(items[4]['dotColor'], isNotNull);
 
+      // 模拟系统回报一个明显不同于 Flutter 批量栏的高度，核对列表的实际滚动留白。
+      CampusAdaptiveNavScope.reportNativeHeight(105);
+      await tester.pumpAndSettle();
+      final shell = tester.element(find.byType(CampusAdaptiveNavigationBar));
+      final native = CampusFloatingBar.reservedOf(shell, nativeHeight: 105);
+      final replacement = CampusFloatingBar.reservedOf(shell);
+      expect(native, isNot(replacement));
+      void expectReserved(double expected) {
+        final shelf = tester.element(find.byType(MangaLibraryView));
+        expect(MediaQuery.paddingOf(shelf).bottom, expected);
+        expect(MediaQuery.viewPaddingOf(shelf).bottom, expected);
+      }
+      expectReserved(native);
+
       // 长按书架书籍进入多选：原生底栏撤下，原地切出 Flutter 玻璃操作条；退出多选恢复原生底栏
       tabCalls.clear();
       await tester.longPress(find.text('合成星图'));
       await tester.pumpAndSettle();
       expect(tabCalls.map((c) => c.method), contains('hide'));
       expect(find.byType(CampusFloatingBar), findsOneWidget);
+      expectReserved(replacement);
+      expect(tester.widget<NativeTabBar>(find.byType(NativeTabBar)).active, isFalse);
       await tester.tap(find.byTooltip('关闭'));
       await tester.pumpAndSettle();
+      expectReserved(native);
       expect(tabCalls.any((c) => c.method == 'show'), isTrue);
       expect(lastGeometry()['visible'], isTrue);
 
@@ -646,6 +767,340 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('无法读取漫画安全设置'), findsOneWidget);
     expect(find.text('书架正文'), findsNothing);
+  });
+
+  Future<(_MangaWorkspace, _Display, MangaService)> openIncognito(
+    WidgetTester tester, {
+    _MangaWorkspace? source,
+    List<NavigatorObserver> observers = const [],
+  }) async {
+    debugCampusOhosOverride = true;
+    debugCampusOhosApiVersion = 26;
+    debugCampusOsOverride = CampusOs.ohos;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final display = _Display();
+    final workspace = source ?? _MangaWorkspace(incognito: true, secureMode: MangaSecureScreenMode.incognito);
+    final service = MangaService(workspace: workspace, publisher: _Publisher());
+    addTearDown(service.dispose);
+    final runtime = MangaTestRuntime(service, displayOrientation: display);
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), navigatorObservers: observers, home: MangaPage(runtime: runtime)));
+    await tester.pumpAndSettle();
+    expect(display.guards, [true]);
+    expect(find.text('无痕模式'), findsOneWidget);
+    expect(find.text('合成星图'), findsOneWidget);
+    return (workspace, display, service);
+  }
+
+  testWidgets('分类查询未完成或失败时，仍按已读到的书架偏好展示离线模式', (tester) async {
+    final workspace = _MangaWorkspace()..downloadedOnly = true;
+    final categories = workspace.pendingCategories = Completer<List<MangaCategory>>();
+    final service = MangaService(workspace: workspace, publisher: _Publisher());
+    addTearDown(service.dispose);
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaPage(runtime: MangaTestRuntime(service))));
+    // 开库、校验、挂载书架和读取偏好分别在独立帧完成，分类请求始终未返回。
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 80));
+    }
+    expect(categories.isCompleted, isFalse);
+    expect(find.byTooltip('关闭仅限已下载'), findsOneWidget);
+    categories.completeError(StateError('分类暂不可用'));
+    await tester.pumpAndSettle();
+    expect(find.text('书架加载失败'), findsOneWidget);
+    expect(find.byTooltip('关闭仅限已下载'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final failure in ['无', '原生确认', '权威回读']) {
+    testWidgets('防截屏写库后缓存驱逐失败，$failure异常时按实际窗口保护结果放行', (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final display = _Display();
+      final workspace = _PartialSettings()..failRead = failure == '权威回读';
+      final service = MangaService(workspace: workspace, publisher: _Publisher());
+      addTearDown(service.dispose);
+      final runtime = MangaTestRuntime(service, displayOrientation: display);
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: MangaAccessGuard(
+          service: service, runtime: runtime, onLeave: () {},
+          builder: (_) => MangaSecuritySettingsPage(service: service, runtime: runtime),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(service.secureScreenMode, MangaSecureScreenMode.off);
+      expect(display.guards, isEmpty);
+      await tester.tap(find.text('防截屏策略'));
+      await tester.pumpAndSettle();
+      final native = display.pending = Completer<void>();
+      await tester.tap(find.text('漫画全程开启'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump();
+      expect(workspace.stored, MangaSecureScreenMode.always);
+      expect(service.applyingPrivacy, isTrue);
+      expect(find.text('防截屏策略'), findsNothing);
+      expect(find.text('漫画全程开启').hitTestable(), findsNothing);
+      expect(display.guards, isEmpty);
+      service.refresh();
+      await tester.pump();
+      expect(find.text('防截屏策略'), findsNothing, reason: '驱逐挂起期间普通刷新不得放行');
+      workspace.evict.complete();
+      await tester.pump();
+      await tester.pump();
+      if (failure == '权威回读') {
+        expect(display.guards, isEmpty);
+        workspace.failRead = false;
+      } else {
+        expect(display.guards, [true]);
+        expect(find.text('正在核对窗口保护'), findsOneWidget);
+        if (failure == '原生确认') native.completeError(PlatformException(code: 'NO_WINDOW'));
+      }
+      if (failure != '无') {
+        await tester.pumpAndSettle();
+        expect(find.text('无法读取漫画安全设置'), findsOneWidget);
+        expect(find.text('防截屏策略'), findsNothing);
+        expect(service.mangaUnlocked, isFalse);
+        expect(service.applyingPrivacy, isTrue);
+        await tester.tap(find.text('重试'));
+        await tester.pump();
+      }
+      if (!native.isCompleted) native.complete();
+      await tester.pumpAndSettle();
+      expect(workspace.writes, 1);
+      expect(display.guards, failure == '原生确认' ? [true, true] : [true]);
+      expect(service.secureScreenMode, MangaSecureScreenMode.always);
+      expect(service.applyingPrivacy, isFalse);
+      expect(service.mangaUnlocked, isTrue);
+      expect(find.text('漫画全程开启'), findsOneWidget);
+      if (failure == '无') expect(find.text('防截屏策略已保存，缓存或队列调整失败'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('恢复偏好期间立即拦截续读，窗口确认成功后才完成恢复', (tester) async {
+    final (workspace, display, service) = await openIncognito(tester);
+    final native = display.pending = Completer<void>();
+    final restored = Completer<void>();
+    final navigation = service.navigationRevision;
+    var finished = false;
+    final pending = service.restorePreferences(() async {
+      await restored.future;
+      workspace.incognito = false;
+    }).then((_) => finished = true);
+    expect(service.navigationRevision, greaterThan(navigation));
+    expect(service.applyingPrivacy, isTrue);
+    restored.complete();
+    await tester.pump();
+    expect(display.guards, [true, false]);
+    expect(finished, isFalse);
+    expect(service.applyingPrivacy, isTrue);
+    native.complete();
+    await tester.pumpAndSettle();
+    await pending;
+    expect(service.confirmedIncognito, isFalse);
+    expect(service.applyingPrivacy, isFalse);
+    expect(service.restoreRevision, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('原生保护等待期间切后台，解锁后仍须重试，保护确认后恢复原子路由', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final display = _Display();
+    final workspace = _MangaWorkspace(pin: true, secureMode: MangaSecureScreenMode.incognito);
+    final service = MangaService(workspace: workspace, publisher: _Publisher());
+    addTearDown(service.dispose);
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: MangaPage(runtime: MangaTestRuntime(service, displayOrientation: display)),
+    ));
+    Future<void> unlock() async {
+      await tester.pumpAndSettle();
+      for (final digit in '1234'.split('')) {
+        await tester.tap(find.text(digit).first);
+        await tester.pump();
+      }
+      await tester.tap(find.text('解锁'));
+      await tester.pumpAndSettle();
+    }
+    await unlock();
+    final context = tester.element(find.byType(MangaLibraryView));
+    unawaited(Navigator.push(context, CampusPageRoute<void>(
+      builder: (_) => const Scaffold(body: Text('保护前的子页')),
+    )));
+    await tester.pumpAndSettle();
+    final protect = display.pending = Completer<void>();
+    final result = expectLater(service.setIncognito(true), throwsStateError);
+    await tester.pump();
+    final change = tester.binding.handleAppLifecycleStateChanged;
+    change(AppLifecycleState.inactive);
+    change(AppLifecycleState.hidden);
+    change(AppLifecycleState.paused);
+    protect.completeError(PlatformException(code: 'NO_WINDOW'));
+    change(AppLifecycleState.hidden);
+    change(AppLifecycleState.inactive);
+    change(AppLifecycleState.resumed);
+    await tester.pump();
+    await result;
+    await unlock();
+    expect(find.text('保护前的子页'), findsNothing);
+    expect(find.text('无法读取漫画安全设置'), findsOneWidget);
+    expect(service.mangaUnlocked, isFalse);
+    await tester.tap(find.text('重试'));
+    await tester.pumpAndSettle();
+    expect(find.text('保护前的子页'), findsOneWidget);
+    expect(service.confirmedIncognito, isTrue);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('无痕模式'), findsOneWidget);
+    expect(service.mangaUnlocked, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('无痕模式等待原生释放后收起，撤销重新申请窗口保护且书架状态不丢失', (tester) async {
+    final (workspace, display, _) = await openIncognito(tester);
+    final shelf = tester.state(find.byType(MangaLibraryView));
+    final release = display.pending = Completer<void>();
+    final close = find.byTooltip('关闭无痕模式');
+    await tester.tap(close);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(display.guards, [true, false]);
+    expect(find.text('无痕模式'), findsOneWidget);
+    expect(find.descendant(of: close, matching: find.byType(CampusLoader)), findsOneWidget);
+    expect(find.text('已关闭无痕模式'), findsNothing);
+    expect(find.text('撤销'), findsNothing);
+    expect(find.text('合成星图').hitTestable(), findsNothing);
+    expect(find.byTooltip('搜索').hitTestable(), findsNothing);
+    release.complete();
+    await tester.pumpAndSettle();
+    expect(workspace.incognito, isFalse);
+    expect(find.text('合成星图').hitTestable(), findsOneWidget);
+    expect(find.text('无痕模式'), findsNothing);
+    expect(find.text('已关闭无痕模式'), findsOneWidget);
+    expect(tester.state(find.byType(MangaLibraryView)), same(shelf));
+
+    await tester.tap(find.text('撤销'));
+    await tester.pumpAndSettle();
+    expect(display.guards, [true, false, true]);
+    expect(workspace.incognito, isTrue);
+    expect(find.text('无痕模式'), findsOneWidget);
+    expect(tester.state(find.byType(MangaLibraryView)), same(shelf));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final resumeFirst in [true, false]) {
+    testWidgets('撤销关闭无痕时，${resumeFirst ? '偏好读取中' : '窗口确认后'}返回的旧续读不得推页或写历史', (tester) async {
+      final workspace = _UndoWorkspace();
+      final routes = _ReaderRoutes();
+      final (_, display, service) = await openIncognito(tester, source: workspace, observers: [routes]);
+      await sendNativeTab('select', 2);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('关闭无痕模式').hitTestable());
+      await tester.pumpAndSettle();
+      expect(workspace.incognito, isFalse);
+      await tester.tap(find.text('合成续读'));
+      await tester.pump();
+      expect(workspace.lookups, 1);
+
+      final preference = workspace.pendingPreferences = Completer<void>();
+      final protect = display.pending = Completer<void>();
+      await tester.tap(find.text('撤销'));
+      expect(service.applyingPrivacy, isTrue);
+      await tester.pump();
+      expect(workspace.pendingPreferences, isNull, reason: '撤销已进入偏好读取');
+      if (resumeFirst) {
+        workspace.resume.complete();
+        await tester.pump();
+        expect(routes.pushes, 0);
+        expect(workspace.opened, isEmpty);
+        expect(workspace.writes, 0);
+      }
+      preference.complete();
+      await tester.pump();
+      expect(display.guards, [true, false, true]);
+      expect(service.applyingPrivacy, isTrue);
+      protect.complete();
+      await tester.pumpAndSettle();
+      expect(service.confirmedIncognito, isTrue);
+      expect(service.applyingPrivacy, isFalse);
+      if (!resumeFirst) {
+        workspace.resume.complete();
+        await tester.pumpAndSettle();
+      }
+      expect(routes.pushes, 0);
+      expect(workspace.opened, isEmpty);
+      expect(workspace.writes, 0);
+
+      await tester.tap(find.text('合成续读'));
+      await tester.pump();
+      await tester.pump();
+      expect(routes.pushes, 1);
+      expect(find.byType(MangaReaderPage), findsOneWidget);
+      expect(workspace.opened, [true]);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(workspace.writes, 0);
+    });
+  }
+
+  testWidgets('释放保护失败时阻断书架，重试确认释放后再次开启无痕须重新申请', (tester) async {
+    final (workspace, display, service) = await openIncognito(tester);
+    final release = display.pending = Completer<void>();
+    await tester.tap(find.byTooltip('关闭无痕模式'));
+    await tester.pump();
+    expect(display.guards, [true, false]);
+    release.completeError(PlatformException(code: 'NO_WINDOW'));
+    await tester.pumpAndSettle();
+    expect(workspace.incognito, isFalse);
+    expect(find.text('无法读取漫画安全设置'), findsOneWidget);
+    expect(find.text('已关闭无痕模式'), findsNothing);
+    expect(find.text('合成星图'), findsNothing);
+    final retry = display.pending = Completer<void>();
+    await tester.tap(find.text('重试'));
+    await tester.pump();
+    expect(display.guards, [true, false, false]);
+    expect(find.text('合成星图'), findsNothing);
+    retry.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('合成星图'), findsOneWidget);
+    expect(find.text('无痕模式'), findsNothing);
+
+    final protect = display.pending = Completer<void>();
+    var confirmed = false;
+    final change = service.setIncognito(true).then((_) => confirmed = true);
+    await tester.pump();
+    expect(display.guards, [true, false, false, true]);
+    expect(confirmed, isFalse);
+    protect.complete();
+    await tester.pumpAndSettle();
+    await change;
+    expect(confirmed, isTrue);
+    expect(workspace.incognito, isTrue);
+    expect(find.text('无痕模式'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('原生释放失败后偏好恢复为无痕，不得复用先前开启保护的确认', (tester) async {
+    final (workspace, display, _) = await openIncognito(tester);
+    final release = display.pending = Completer<void>();
+    await tester.tap(find.byTooltip('关闭无痕模式'));
+    await tester.pump();
+    release.completeError(PlatformException(code: 'NO_WINDOW'));
+    await tester.pumpAndSettle();
+    expect(display.guards, [true, false]);
+    expect(find.text('合成星图'), findsNothing);
+
+    // 其他入口已把偏好改回无痕。上次释放结果未知，重试时仍要向宿主重新确认。
+    workspace.incognito = true;
+    final protect = display.pending = Completer<void>();
+    await tester.tap(find.text('重试'));
+    await tester.pump();
+    expect(display.guards, [true, false, true]);
+    expect(find.text('合成星图'), findsNothing);
+    protect.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('合成星图'), findsOneWidget);
+    expect(find.text('无痕模式'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('MangaDetailPage 封面大图路由登记 CampusOverlayDepthRoute，退场彻底归零', (tester) async {

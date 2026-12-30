@@ -127,21 +127,21 @@ class _EditorState extends State<MangaServerEditor> {
       return;
     }
     setState(() => _pending = true);
-    final isNew = widget.existing == null;
-    final service = widget.service;
+    final existing = widget.existing;
+    final isNew = existing == null;
+    final access = MangaInteraction(
+      () => widget.service, config.instanceId, newServer: isNew, matches: () => identical(widget.existing, existing),
+    );
+    final service = access.service;
     final workspace = service.workspace;
     var stagedSession = false;
     var tested = false;
     try {
       await mangaManualRead(
-        context, service.challengeBridge, widget.runtime.displayOrientation,
-        () => workspace.testRemoteServer(config),
-        saveSession: (id, session) async {
-          await workspace.saveSourceSession(id, session);
-          stagedSession = isNew;
-        },
+        context, access, widget.runtime.displayOrientation, () => workspace.testRemoteServer(config),
+        onSessionSaved: () => stagedSession = isNew,
       );
-      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      if (!mounted || !access.current(context)) return;
       tested = true;
       await workspace.saveRemoteServer(config);
       stagedSession = false;
@@ -153,7 +153,11 @@ class _EditorState extends State<MangaServerEditor> {
       if (mounted && ModalRoute.of(context)?.isCurrent == true) Navigator.pop(context, true);
     } catch (error, stack) {
       final fallback = tested ? '保存失败，请检查配置' : '无法连接，请检查配置';
-      if (mounted) showMangaError(context, error, stack, message: mangaRemoteError(error, fallback));
+      if (mounted && access.current(context)) {
+        showMangaError(context, error, stack, message: mangaRemoteError(error, fallback));
+      } else {
+        campusLog('[Manga] action=connectServer errorType=${error.runtimeType}\n$stack');
+      }
     } finally {
       if (stagedSession) {
         // 未保存的新实例不能遗留无入口可清的会话，也不能带到编辑后的另一个站点。

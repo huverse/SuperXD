@@ -56,6 +56,7 @@ abstract interface class MangaWorkspaceRemote
         MangaTrackerWorkspacePort, MangaM6RemotePort {
   Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing});
   void cancelMaintenance();
+  void cancelLibraryUpdates(Set<int> mangaIds);
   Future<MangaReaderFiles> readerPages(
     MangaReaderLocation location,
     MangaRequest request, {
@@ -188,7 +189,8 @@ Future<void> _prepareDirectory(Directory directory, {bool reset = false}) async 
   await directory.create(recursive: true);
 }
 
-final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptPort, MangaExtensionUpdatePort {
+final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspacePort,
+    MangaDownloadReceiptPort, MangaExtensionUpdatePort {
   _LocalWorkspace(
     this._base,
     this._storage,
@@ -271,14 +273,18 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
     if (recent != null && books.contains(recent)) await _publishWidget();
   });
 
-  Future<void> _publishWidget({bool clear = false}) async {
+  @override
+  Future<void> syncReadingWidget() => _run(() => _publishWidget(strict: true));
+
+  Future<void> _publishWidget({bool clear = false, bool strict = false, bool Function()? current}) async {
     final publish = _onWidgetChanged;
     if (publish == null) return;
     try {
-      await publish(clear ? const MangaWidgetSnapshot(hasReading: false) : await _widgetSnapshot());
+      final snapshot = clear ? const MangaWidgetSnapshot(hasReading: false) : await _widgetSnapshot();
+      if (current?.call() != false) await publish(snapshot);
     } catch (error, stack) {
-      // 阅读已落库时卡片刷新失败只记日志。清除时必须让调用方获知残留。
-      if (clear) rethrow;
+      // 阅读已落库时卡片刷新失败只记日志。清除和主动同步必须回报失败。
+      if (clear || strict) rethrow;
       campusLog('[Manga] action=publish_widget errorType=${error.runtimeType}\n$stack');
     }
   }
@@ -1042,9 +1048,10 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
   Future<bool> verifyMangaPin(String pin) => _run(() => _pinVault.verifyMangaPin(pin));
 
   @override
-  Future<void> clearMangaPin() => _run(() async {
-    await _pinVault.clearMangaPin();
-    await _publishWidget();
+  Future<void> clearMangaPin({bool Function()? current}) => _run(() async {
+    if (current?.call() == false) return;
+    await _pinVault.clearMangaPin(current: current, onCleared: () => _publishWidget(current: current));
+    if (current?.call() == false) await _publishWidget(clear: true);
   });
 
   @override
@@ -1387,6 +1394,32 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
       _run(() => _db.recentUpdates(days: days, offset: offset, limit: limit));
 
   @override
+  Future<MangaUpdatesPageResult> recentUpdatesPage({
+    int days = 30,
+    int limit = 60,
+    MangaUpdateFilter filter = const MangaUpdateFilter(),
+    MangaUpdateCursor? after,
+    int? beforeMs,
+  }) => _run(() => _db.recentUpdatesPage(days: days, limit: limit, filter: filter, after: after, beforeMs: beforeMs));
+
+  @override
+  Future<List<MangaUpdateEntry>> updatesForBookDay(
+    DateTime campusDay,
+    int mangaId, {
+    int days = 30,
+    MangaUpdateFilter filter = const MangaUpdateFilter(),
+    int? beforeMs,
+  }) => _run(() => _db.updatesForBookDay(campusDay, mangaId, days: days, filter: filter, beforeMs: beforeMs));
+
+  @override
+  Future<List<MangaUpcomingDaySummary>> upcomingDaySummaries({int days = 14, DateTime? now}) =>
+      _run(() => _db.upcomingDaySummaries(now ?? DateTime.now().toUtc(), days: days));
+
+  @override
+  Future<MangaUpcomingDayPage> upcomingBooksForDay(DateTime day, {MangaUpcomingCursor? after, int limit = 60}) =>
+      _run(() => _db.upcomingBooksForDay(day, after: after, limit: limit));
+
+  @override
   Future<List<MangaSourceGroup>> librarySources() => _run(_db.librarySources);
 
   @override
@@ -1443,7 +1476,10 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
   Future<void> setFavorite(Set<int> mangaIds, bool favorite, {Set<int>? categoryIds}) {
     final ids = Set.of(mangaIds);
     final categories = categoryIds == null ? null : Set.of(categoryIds);
-    return _write(() => _db.setFavorite(ids, favorite, categoryIds: categories));
+    return _write(() async {
+      await _db.setFavorite(ids, favorite, categoryIds: categories);
+      if (!favorite) _remote?.cancelLibraryUpdates(ids);
+    });
   }
 
   @override
@@ -1531,9 +1567,22 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaDownloadReceiptP
       });
 
   @override
+  Future<void> resetHistoryBooks(Set<int> mangaIds) {
+    final ids = Set.of(mangaIds);
+    return _write(() async {
+      await _db.resetHistoryBooks(ids);
+      await _publishWidget();
+    });
+  }
+
+  @override
   Future<void> clearHistory() => _write(() async {
     await _db.clearHistory();
-    await _publishWidget(clear: true);
+    try {
+      await _publishWidget(clear: true);
+    } catch (error, stack) {
+      Error.throwWithStackTrace(MangaHistoryWidgetSyncException(error), stack);
+    }
   });
 
   @override

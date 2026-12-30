@@ -282,6 +282,11 @@ void main() {
     await workspace.importSyncKey(first.recoveryCode);
     await workspace.removeWebDavConfig();
     expect(await workspace.verifyMangaPin('001234'), isTrue);
+    final count = published.length;
+    await workspace.clearMangaPin(current: () => published.length == count);
+    expect(published.skip(count), ['图册', '']);
+    expect(published.last, isEmpty);
+    expect(await workspace.verifyMangaPin('001234'), isTrue);
     await workspace.clearMangaPin();
     expect(published.last, '图册');
     expect((await vault.read())!.fingerprint, first.fingerprint);

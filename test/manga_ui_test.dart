@@ -22,7 +22,9 @@ import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/local/manga_tachibk_codec.dart';
 import 'package:superxd/playground/playground_store.dart';
 import 'package:superxd/router.dart';
+import 'package:superxd/theme/campus_batch_bar.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_theme.dart';
@@ -405,6 +407,14 @@ void _integration() {
         (_) {},
       );
       await tester.pumpAndSettle();
+      await _see(tester, find.text(_part2));
+      await tester.longPress(find.text(_part2));
+      await _see(tester, find.text('已选1本'));
+      expect(find.byType(CampusBatchBar), findsOneWidget);
+      expect(tester.widget<NativeTabBar>(find.byType(NativeTabBar)).active, isFalse);
+      await swipe();
+      expect(tester.widget<NativeTabBar>(find.byType(NativeTabBar)).active, isTrue);
+      expect(find.byType(CampusBatchBar), findsNothing);
       await _tap(tester, find.byTooltip('搜索历史'));
       await _see(tester, find.byType(TextField));
       await swipe();
@@ -422,8 +432,8 @@ void _integration() {
     await open(tester);
     const actions = {
       '书架': ['搜索', '筛选与排序', '书架操作'],
-      '更新': ['检查更新', '预计日历', '更新范围'],
-      '历史': ['搜索历史', '清空历史'],
+      '更新': ['重扫本地文件', '筛选', '更新操作'],
+      '历史': ['搜索历史', '历史操作'],
       '浏览': ['全局搜源', '图源体检', '图源筛选'],
       '更多': <String>[],
     };
@@ -437,6 +447,8 @@ void _integration() {
     for (final MapEntry(key: branch, value: expected) in actions.entries) {
       if (branch != '书架') await _tap(tester, find.text(branch));
       await _see(tester, find.descendant(of: find.byType(AppBar), matching: find.text(branch)));
+      if (branch == '更新') await _see(tester, find.byTooltip('重扫本地文件'));
+      if (branch == '历史') await _see(tester, find.byTooltip('搜索历史'));
       final buttons = tester.widgetList<CampusGlassCircleButton>(find.byType(CampusGlassCircleButton));
       expect(buttons.map((button) => button.label), expected);
       for (final button in buttons) {
@@ -461,11 +473,16 @@ void _integration() {
           expect(find.text(name), findsNothing);
         }
       }
-      if (branch == '书架') {
-        await _tap(tester, find.byTooltip('书架操作'));
-        await _see(tester, find.text('刷新书架'));
+      if (branch == '书架' || branch == '更新' || branch == '历史') {
+        final labels = switch (branch) {
+          '更新' => ['预计日历', '下载队列', '检查范围'],
+          '历史' => ['批量选择', '清空全部历史'],
+          _ => menu,
+        };
+        await _tap(tester, find.byTooltip('$branch操作'));
+        await _see(tester, find.text(labels.first));
         final entries = find.descendant(of: find.byType(CampusOverlayGlass), matching: find.byType(Text));
-        expect(tester.widgetList<Text>(entries).map((text) => text.data), menu);
+        expect(tester.widgetList<Text>(entries).map((text) => text.data), labels);
         await tester.binding.handlePopRoute();
         await tester.pumpAndSettle();
       } else if (branch == '浏览') {
@@ -483,14 +500,45 @@ void _integration() {
     await _tap(tester, find.text('无痕模式'));
     await _see(tester, find.bySemanticsLabel('更多，无痕模式已开启'));
     expect((await _resolve(tester, service().workspace.readerPreferences())).incognito, isTrue);
-    await _tap(tester, find.text('仅限已下载'));
-    await _until(tester, () => find.text('仅限已下载').hitTestable().evaluate().isNotEmpty, '设置保存完成');
+    final toggle = find.descendant(of: find.byType(CampusSwitchTile), matching: find.text('仅限已下载'));
+    await _tap(tester, toggle);
+    await _until(tester, () => find.text('仅限已下载').hitTestable().evaluate().length == 2, '开关与模式条均显示');
     expect(tester.widget<CampusNavigationBar>(find.byType(CampusNavigationBar)).selected, 4);
     expect((await _resolve(tester, service().workspace.preferences())).downloadedOnly, isTrue);
     await tester.binding.handlePopRoute();
     await _see(tester, find.byTooltip('筛选与排序'));
     await _tap(tester, find.byTooltip('筛选与排序'));
     await _see(tester, find.text('由更多页控制'));
+  });
+
+  checkPage('五栏共享已确认的双模式，点胶囊正文定位更多开关，关闭后保留另一模式', (tester) async {
+    await open(tester, narrow: true);
+    await _resolve(tester, service().setDownloadedOnly(true));
+    await _resolve(tester, service().setIncognito(true));
+    final offline = find.byKey(const ValueKey('manga-mode-仅限已下载'));
+    final private = find.byKey(const ValueKey('manga-mode-无痕模式'));
+    await _see(tester, private);
+    for (final label in ['书架', '更新', '历史', '浏览', '更多', '书架']) {
+      if (tester.widget<CampusNavigationBar>(find.byType(CampusNavigationBar)).selected != 0 || label != '书架') {
+        await _tap(tester, find.descendant(of: find.byType(CampusNavigationBar), matching: find.text(label)));
+        await tester.pumpAndSettle();
+      }
+      expect(offline, findsOneWidget, reason: label);
+      expect(private, findsOneWidget, reason: label);
+      expect(tester.getTopLeft(offline).dy, tester.getBottomLeft(find.byType(AppBar)).dy + 8);
+      expect(tester.getTopLeft(private).dy, tester.getTopLeft(offline).dy);
+    }
+    await _tap(tester, find.text('仅限已下载'));
+    await tester.pumpAndSettle();
+    final toggle = find.widgetWithText(CampusSwitchTile, '仅限已下载');
+    expect(toggle.hitTestable(), findsOneWidget);
+    expect(tester.widget<CampusSwitchTile>(toggle).value, isTrue);
+    await _tap(tester, find.byTooltip('关闭仅限已下载'));
+    await _until(tester, () => offline.evaluate().isEmpty, '已关闭离线限制');
+    expect(tester.widget<CampusSwitchTile>(toggle).value, isFalse);
+    expect(private, findsOneWidget);
+    expect((await _resolve(tester, service().workspace.readerPreferences())).incognito, isTrue);
+    expect((await _resolve(tester, service().workspace.preferences())).downloadedOnly, isFalse);
   });
 
   checkPage('单分类占 0dp，多分类占 48dp，紧凑书封保持 2 比 3', (tester) async {
@@ -731,7 +779,7 @@ void _integration() {
     expect(updated.readCount, 0);
   });
 
-  checkPage('按章节名搜索历史，单条删除默认移除本书全部历史不再回退', (tester) async {
+  checkPage('按章节名搜索历史，明确移除本书全部历史不再回退', (tester) async {
     await open(tester);
     await _tap(tester, find.text('历史'));
     await _see(tester, find.text(_part2));
@@ -742,34 +790,40 @@ void _integration() {
     await tester.enterText(find.byType(TextField), '到岸');
     await tester.pump(const Duration(milliseconds: 300));
     await _see(tester, find.text(_part2));
-    await _tap(tester, find.byTooltip('收起搜索'));
-    await _tap(tester, find.byTooltip('删除历史'));
-    await _see(tester, find.text('删除这条历史？'));
-    await _tap(tester, find.text('删除'));
+    expect(find.byTooltip('历史操作'), findsNothing);
+    await _tap(tester, find.byTooltip('退出搜索'));
+    await _tap(tester, find.byTooltip('历史记录操作'));
+    expect(find.text('加入书架'), findsNothing);
+    await _tap(tester, find.text('移除本书全部历史'));
+    await _see(tester, find.text('移除本书全部历史？'));
+    await _tap(tester, find.text('移除'));
     await _see(tester, find.text('还没有阅读历史'));
     expect(await _resolve(tester, service().workspace.history()), isEmpty);
   });
 
-  checkPage('历史可取消勾选仅删本章回退，清空前可取消', (tester) async {
+  checkPage('历史仅移除本章时回退上次记录，清空前可取消', (tester) async {
     await open(tester);
     await _tap(tester, find.text('历史'));
     await _see(tester, find.text(_part2));
-    await _tap(tester, find.byTooltip('删除历史'));
+    await _tap(tester, find.byTooltip('历史记录操作'));
+    await _tap(tester, find.text('移除本章历史'));
     await _see(tester, find.textContaining('阅读时长不变'));
-    await _tap(tester, find.text('删除本书全部历史'));
     await _see(tester, find.textContaining('仅从阅读历史移除「$_part2」'));
-    await _tap(tester, find.text('删除'));
+    await _tap(tester, find.text('移除'));
+    await _see(tester, find.text('已移除本章，显示上一次阅读记录'));
     await _see(tester, find.text(_part));
     expect(find.text(_part2), findsNothing);
-    await _tap(tester, find.byTooltip('清空历史'));
+    await _tap(tester, find.byTooltip('历史操作'));
+    await _tap(tester, find.text('清空全部历史'));
     await _tap(tester, find.text('取消'));
     expect(find.text(_part), findsOneWidget);
-    await _tap(tester, find.byTooltip('清空历史'));
+    await _tap(tester, find.byTooltip('历史操作'));
+    await _tap(tester, find.text('清空全部历史'));
     await _tap(tester, find.text('清空'));
     await _see(tester, find.text('还没有阅读历史'));
   });
 
-  checkPage('多条历史可按行删除或长按单独移除，不影响其他漫画', (tester) async {
+  checkPage('多条历史可从行菜单或长按多选后移除，不影响其他漫画', (tester) async {
     await tester.runAsync(() async {
       final books = Backup(
         backupManga: [
@@ -795,18 +849,32 @@ void _integration() {
     await _tap(tester, find.text('历史'));
     await _see(tester, find.text(_other));
     await _see(tester, find.text(_title));
-    await _tap(tester, find.byTooltip('删除历史').first);
+    await _tap(tester, find.byTooltip('历史记录操作').first);
+    await _tap(tester, find.text('移除本书全部历史'));
     await _see(tester, find.textContaining('将从阅读历史移除「$_other」'));
-    await _tap(tester, find.text('删除'));
+    await _tap(tester, find.text('移除'));
     await _until(tester, () => find.text(_other).evaluate().isEmpty, '等待移除第一条历史');
     expect(find.text(_title), findsOneWidget);
     await tester.longPress(find.text(_title));
-    await _see(tester, find.text('删除这条历史？'));
+    await _see(tester, find.text('已选1本'));
+    expect(tester.widget<CampusAdaptiveNavigationBar>(find.byType(CampusAdaptiveNavigationBar)).showReplacement, isTrue);
+    expect(find.text('更新').hitTestable(), findsNothing);
+    // 弹出操作栏前已发出的原生切栏事件即使迟到，也不能切走活动多选。
+    tester.widget<CampusAdaptiveNavigationBar>(find.byType(CampusAdaptiveNavigationBar)).onSelected(1);
+    await tester.pumpAndSettle();
+    expect(tester.widget<CampusAdaptiveNavigationBar>(find.byType(CampusAdaptiveNavigationBar)).selected, 2);
+    await _tap(tester, find.text('移除历史'));
+    await _see(tester, find.text('移除所选1本漫画的历史？'));
     await _tap(tester, find.text('取消'));
     expect(find.text(_title), findsOneWidget);
+    await _see(tester, find.text('已选1本'));
+    await tester.binding.handlePopRoute();
+    await _see(tester, find.byTooltip('历史操作'));
+    expect(tester.widget<CampusAdaptiveNavigationBar>(find.byType(CampusAdaptiveNavigationBar)).showReplacement, isFalse);
     await tester.longPress(find.text(_title));
-    await _see(tester, find.text('删除这条历史？'));
-    await _tap(tester, find.text('删除'));
+    await _tap(tester, find.text('移除历史'));
+    await _see(tester, find.text('移除所选1本漫画的历史？'));
+    await _tap(tester, find.text('移除'));
     await _see(tester, find.text('还没有阅读历史'));
     expect(await _resolve(tester, service().workspace.history()), isEmpty);
   });

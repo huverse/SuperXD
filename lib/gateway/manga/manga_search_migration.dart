@@ -14,6 +14,26 @@ Future<void> _parallel(int length, int concurrency, Future<void> Function(int) j
 
 typedef _ChapterIndex = ({int count, Map<double, int?> numbers, double? latest, String revision});
 
+// 整轮只订阅一次取消信号，按书只保留正在处理的请求。详情刷新和手动下载不登记。
+final class _LibraryUpdate {
+  _LibraryUpdate(Future<void>? cancel) {
+    if (cancel != null) {
+      _Binding._forward(cancel, WeakReference(stop));
+      unawaited(stop.future.then((_) => cancelBooks()));
+    }
+  }
+
+  final stop = Completer<void>();
+  final books = <int, Completer<void>>{};
+
+  void cancelBooks([Set<int>? ids]) {
+    for (final entry in books.entries) {
+      if (ids != null && !ids.contains(entry.key)) continue;
+      if (!entry.value.isCompleted) entry.value.complete();
+    }
+  }
+}
+
 mixin _SearchMigration on _ExtensionService {
   @override
   Future<List<MangaSourceDescriptor>> allSources() async {
@@ -407,24 +427,26 @@ mixin _SearchMigration on _ExtensionService {
     Future<void>? cancel,
   }) => _update(true, onProgress, cancel);
 
-  bool _updating = false;
+  _LibraryUpdate? _updating;
+
+  void cancelLibraryUpdates(Set<int> mangaIds) => _updating?.cancelBooks(mangaIds);
+
   Future<MangaLibraryUpdateResult> _update(
     bool due,
     void Function(MangaLibraryUpdateProgress)? progress,
     Future<void>? cancel, {
     bool Function()? proceed,
     void Function(int)? onCursor,
-    Future<void> Function(int)? onUpdated,
+    Future<void> Function(int, bool Function())? onUpdated,
   }) async {
-    if (_updating) throw _changed;
+    if (_updating != null) throw _changed;
     if (!_http.network.allows(due ? NetworkService.mangaAuto : NetworkService.mangaBrowse) ||
         !_http.network.allows(NetworkService.mangaRemote)) {
       throw _restricted;
     }
-    _updating = true;
+    final update = _updating = _LibraryUpdate(cancel);
     try {
-      final stop = Completer<void>();
-      if (cancel != null) _Binding._forward(cancel, WeakReference(stop));
+      final stop = update.stop;
       final prefs = await updatePreferences();
       final excludedDownloads =
           onUpdated == null ? const <int>{} : (await _gate(_db.moduleSettings)).autoDownloadExcludedCategories;
@@ -433,6 +455,30 @@ mixin _SearchMigration on _ExtensionService {
       var total = 0, updated = 0, failed = 0, skipped = 0;
       final bounded = proceed != null;
       bool running() => !_closed && !stop.isCompleted && (proceed?.call() ?? true);
+      Future<bool> updateBook(MangaUpdateCandidate book, Completer<void> request) async {
+        bool current() => !request.isCompleted && running();
+        final remote = await _gate(() async {
+          if (!await _db.isFavorite(book.id)) return null;
+          return _db.remoteManga(book.id);
+        });
+        if (remote == null || !current()) return false;
+        if (remote.instanceId != book.instanceId) throw _changed;
+        await _sync(
+          book.instanceId,
+          remote.manga,
+          false,
+          due ? MangaPurpose.maintenance : MangaPurpose.browse,
+          cancel: request.future,
+          keepGoing: current,
+          refreshMetadata: prefs.refreshMetadata,
+        );
+        if (onUpdated != null && !book.categories.any(excludedDownloads.contains) && current()) {
+          if (!await _gate(() => _db.isFavorite(book.id))) return false;
+          if (current()) await onUpdated(book.id, current);
+        }
+        return !request.isCompleted;
+      }
+
       var cursor = bounded ? await _gate(_db.maintenanceCursor) : 0;
       void report() => progress?.call(MangaLibraryUpdateProgress(completed: updated + failed + skipped, total: total));
       while (running()) {
@@ -461,25 +507,25 @@ mixin _SearchMigration on _ExtensionService {
               due && prefs.smartUpdate && book.nextUpdate > now) {
             skipped++;
           } else {
+            final request = update.books[book.id] = Completer<void>();
             try {
-              final remote = await _gate(() => _db.remoteManga(book.id));
-              if (!running()) return;
-              if (remote.instanceId != book.instanceId) throw _changed;
-              await _sync(
-                book.instanceId,
-                remote.manga,
-                false,
-                due ? MangaPurpose.maintenance : MangaPurpose.browse,
-                cancel: stop.future,
-                keepGoing: running,
-                refreshMetadata: prefs.refreshMetadata,
-              );
-              updated++;
-              if (running() && !book.categories.any(excludedDownloads.contains)) await onUpdated?.call(book.id);
+              if (await updateBook(book, request)) {
+                updated++;
+              } else if (running()) {
+                skipped++;
+              } else {
+                return;
+              }
             } catch (error, stack) {
               if (_closed || stop.isCompleted) return;
-              campusLog('[Manga] action=update_book errorType=${error.runtimeType}\n$stack');
-              failed++;
+              if (request.isCompleted) {
+                skipped++;
+              } else {
+                campusLog('[Manga] action=update_book errorType=${error.runtimeType}\n$stack');
+                failed++;
+              }
+            } finally {
+              update.books.remove(book.id);
             }
           }
           onCursor?.call(book.id == cursor && books.length < limit ? 0 : book.id);
@@ -495,7 +541,7 @@ mixin _SearchMigration on _ExtensionService {
         cancelled: _closed || stop.isCompleted,
       );
     } finally {
-      _updating = false;
+      _updating = null;
     }
   }
 }

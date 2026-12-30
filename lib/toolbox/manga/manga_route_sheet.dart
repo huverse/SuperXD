@@ -281,9 +281,9 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> with WidgetsBindingOb
   }
 
   Future<void> _toggle(bool value) => _save('auto', () async {
-    final workspace = widget.service.workspace;
-    final settings = await workspace.moduleSettings();
-    await workspace.saveModuleSettings(settings.copyWith(autoSwitchFastestRoute: value));
+    final service = widget.service;
+    final settings = await service.workspace.moduleSettings();
+    await service.saveModuleSettings(settings.copyWith(autoSwitchFastestRoute: value));
     if (mounted) setState(() => _auto = value);
   });
 

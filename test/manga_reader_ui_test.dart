@@ -429,6 +429,27 @@ void main() {
     expect(awake.on, isFalse);
   }
 
+  testWidgets('同一阅读路由换服务后旧会话的翻页与退场不会写入任一工作区', (tester) async {
+    final replacement = _Workspace();
+    final other = MangaService(workspace: replacement, publisher: FakePublisher());
+    addTearDown(other.dispose);
+    final binding = ValueNotifier(service);
+    addTearDown(binding.dispose);
+    await open(tester, home: ValueListenableBuilder(
+      valueListenable: binding,
+      builder: (_, current, _) => MangaReaderPage(runtime: runtime, service: current, chapterId: 1),
+    ));
+    await _tile(tester, workspace, 0);
+    final reader = _reader(tester);
+    binding.value = other;
+    await tester.pump();
+    reader.reportAnchor(const MangaChapterAnchor(pageIndex: 1, revision: 'revision-1', sequence: 1));
+    await reader.flushProgress();
+    await close(tester);
+    expect(workspace.commits, isEmpty);
+    expect(replacement.commits, isEmpty);
+  });
+
   testWidgets('入退沉浸时保留安全区，打开键盘时按系统避让，调整窗口后重新采样', (tester) async {
     const content = SizedBox(key: ValueKey('内容'));
     Future<EdgeInsets> padding(MediaQueryData media) async {

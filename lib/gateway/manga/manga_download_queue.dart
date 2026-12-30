@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:superxd/domain/campus_log.dart';
@@ -13,6 +14,7 @@ import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_local_files.dart';
 import 'package:superxd/local/manga_offline_store.dart';
 import 'package:superxd/local/manga_workspace.dart';
+import 'package:superxd_manga_native/superxd_manga_native.dart';
 import 'package:synchronized/synchronized.dart';
 
 /// 每个工作区独占一份章节队列。启动只对账，进程退出时在途任务转暂停，须由用户继续。
@@ -31,7 +33,7 @@ final class MangaDownloadQueue {
   }) : _db = database;
 
   static const _capacityError = MangaRemoteException('队列已满，请先清空已结束的任务', code: MangaErrorCode.budgetExceeded);
-  static const _noSpace = MangaRemoteException('离线空间不足，请清理或调高配额', code: MangaErrorCode.noSpace);
+  static final _noSpace = MangaRemoteException(MangaDownloadFailureReason.noSpace.message, code: MangaErrorCode.noSpace);
   // [人工决策-2026-12-24 17:20:00] 每章至多四路并行取图，按原页序核验、暂存和报告进度。
   static const _pageWorkers = 4;
   final MangaDatabase _db;
@@ -144,18 +146,29 @@ final class MangaDownloadQueue {
     if (_events.hasListener) _events.add(_snapshot());
   }
 
-  Future<void> _save(List<MangaDownloadTask> changes, {bool reorder = false}) async {
-    if (changes.isEmpty) return;
+  Future<bool> _save(
+    List<MangaDownloadTask> changes, {
+    bool reorder = false,
+    Future<bool> Function()? allowAutomatic,
+  }) async {
+    if (changes.isEmpty) return true;
     final updates = reorder
         ? changes.where((task) => task.position != _tasks[task.chapterId]!.position).toList()
         : changes;
-    await _gate(() => _db.saveDownloadTasks(updates));
+    // 队列等待和读取章节期间仍可移出书架，最后一次复核与落库共用串行区。
+    final saved = await _gate(() async {
+      if (allowAutomatic != null && !await allowAutomatic()) return false;
+      await _db.saveDownloadTasks(updates);
+      return true;
+    });
+    if (!saved) return false;
     if (reorder) _tasks.clear();
     for (final task in changes) {
       _tasks[task.chapterId] = task;
       if (!task.running) _automatic.remove(task.chapterId);
     }
     _notify();
+    return true;
   }
 
   Future<MangaDownloadPreferences> downloadPreferences() async => _preferences;
@@ -184,7 +197,11 @@ final class MangaDownloadQueue {
     cacheBytes: _store.cacheBytes,
   );
 
-  Future<void> enqueueDownloads(Iterable<int> chapterIds, {bool automatic = false, void Function(Set<int>)? onAdded}) {
+  Future<void> enqueueDownloads(
+    Iterable<int> chapterIds, {
+    Future<bool> Function()? allowAutomatic,
+    void Function(Set<int>)? onAdded,
+  }) {
     final ids = <int>{};
     for (final id in chapterIds) {
       ids.add(id);
@@ -210,7 +227,7 @@ final class MangaDownloadQueue {
       }
       var position = _tasks.isEmpty ? 0 : _tasks.values.last.position + 1;
       final now = DateTime.now().toUtc();
-      await _save([
+      final saved = await _save([
         for (final id in ids)
           MangaDownloadTask(
             chapterId: id,
@@ -221,8 +238,12 @@ final class MangaDownloadQueue {
             position: _tasks[id]?.position ?? position++,
             updatedAt: now,
           ),
-      ]);
-      if (automatic) _automatic.addAll(ids);
+      ], allowAutomatic: allowAutomatic);
+      if (!saved) {
+        onAdded?.call(const <int>{});
+        return;
+      }
+      if (allowAutomatic != null) _automatic.addAll(ids);
       // 不能从前后两份快照推断归属。此处已排除其他提交和离线索引，且写入已完成。
       onAdded?.call(Set<int>.unmodifiable(ids));
       await _schedule();
@@ -469,24 +490,18 @@ final class MangaDownloadQueue {
 
   // 任务错误会入库，只从错误码重建固定文案，不持久化异常正文或服务器响应。
   static MangaDownloadTask _failed(MangaDownloadTask task, Object error) {
-    final code = error is MangaRemoteException ? error.code : null;
-    final retry = error is MangaRemoteException ? error.retryAt : null;
-    final text = switch (code) {
-      MangaErrorCode.unauthorized => '请更新图源认证信息后重试',
-      MangaErrorCode.noSpace => _noSpace.message,
-      MangaErrorCode.rateLimited when retry != null => mangaRetryMessage(retry),
-      MangaErrorCode.rateLimited => '图源限流，请稍后重试',
-      MangaErrorCode.challengeRequired => '图源要求验证',
-      MangaErrorCode.timeout => '下载超时',
-      MangaErrorCode.restricted => '图源访问受限',
-      MangaErrorCode.corrupt => '下载内容不完整或格式异常',
-      MangaErrorCode.externalStorageUnavailable => '外部存储目录不可用，请检查授权',
-      MangaErrorCode.conflict => '外部目录已有同名章节',
-      _ => '下载失败，请检查图源和剩余空间',
+    final code = switch (error) {
+      MangaRemoteException() => error.code,
+      TimeoutException() => MangaErrorCode.timeout,
+      FormatException() || MangaNativeException(status: MangaNativeStatus.corrupt) => MangaErrorCode.corrupt,
+      FileSystemException(osError: OSError(errorCode: 28)) => MangaErrorCode.noSpace, // ENOSPC
+      _ => null,
     };
+    final retry = error is MangaRemoteException && code == MangaErrorCode.rateLimited ? error.retryAt : null;
     return task.copyWith(
       status: code == MangaErrorCode.unauthorized ? MangaDownloadStatus.authRequired : MangaDownloadStatus.failed,
-      error: text,
+      failureReason: MangaDownloadFailureReason.fromCode(code),
+      error: retry == null ? null : mangaRetryMessage(retry),
       bytes: 0,
       completedPages: 0,
       updatedAt: DateTime.now().toUtc(),

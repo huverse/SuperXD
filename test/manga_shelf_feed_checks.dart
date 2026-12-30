@@ -9,6 +9,7 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/theme/campus_batch_bar.dart';
 import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_chapter_download.dart';
@@ -31,6 +32,7 @@ MangaUpdateEntry _update(int id, {int? book, bool offline = false, bool local = 
   chapterName: '第 $id 话',
   fetchedAt: _instant,
   offline: offline,
+  downloadable: !offline && !local,
   local: local,
 );
 
@@ -197,7 +199,7 @@ void mangaShelfFeedChecks() {
         ..reportAccess(owner, unlocked: true);
       await open(tester);
       for (final (locked, failed) in [(true, false), (true, true), (false, false)]) {
-        await tester.tap(find.text('重扫本地文件'));
+        await tester.tap(find.byTooltip('重扫本地文件'));
         await tester.pump();
         expect(workspace.scan?.isCompleted, isFalse);
         if (locked) service.reportAccess(owner, unlocked: false);
@@ -231,7 +233,7 @@ void mangaShelfFeedChecks() {
     for (final failed in [false, true]) {
       testWidgets('M2 无 PIN 退后台时不显示更新页重扫${failed ? '失败' : '成功'}提示', (tester) async {
         await open(tester);
-        await tester.tap(find.text('重扫本地文件'));
+        await tester.tap(find.byTooltip('重扫本地文件'));
         await tester.pump();
         await completeInBackground(tester, () {
           if (failed) {
@@ -273,10 +275,15 @@ void mangaShelfFeedChecks() {
           await tester.pump();
           if (phase == '失败') refresh.completeError(StateError('回读失败'));
           if (phase == '成功') refresh.complete(workspace.updates);
-          await tester.pumpAndSettle();
+          if (phase == '等待') {
+            await tester.pump(const Duration(milliseconds: 200));
+          } else {
+            await tester.pumpAndSettle();
+          }
           expect(tester.element(find.byType(MangaChapterDownloadButton)), same(button));
           await tester.tap(find.text(action));
-          await tester.pumpAndSettle();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
           if (!refresh.isCompleted) refresh.complete(workspace.updates);
           await tester.pumpAndSettle();
           expect(workspace.deleted, isEmpty);
@@ -304,7 +311,7 @@ void mangaShelfFeedChecks() {
         workspace.available.add(9);
         await open(tester, history: history);
         workspace.downloadedOnly = true;
-        await tester.tap(history ? find.byTooltip('继续阅读') : find.text('第 11 话'));
+        await tester.tap(history ? find.text(_title) : find.text('第 11 话'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
         expect(find.byType(MangaReaderPage, skipOffstage: false), findsNothing);
@@ -342,7 +349,7 @@ void mangaShelfFeedChecks() {
           final check = workspace.checking = Completer<Set<int>>();
           await open(tester, history: history);
           expect(runtime.manga.mangaPinEnabled, isFalse);
-          await tester.tap(history ? find.byTooltip('继续阅读') : find.text('第 11 话'));
+          await tester.tap(history ? find.text(_title) : find.text('第 11 话'));
           await tester.pump();
           expect(workspace.checkedBooks, [7]);
           await completeInBackground(tester, () {
@@ -381,6 +388,15 @@ void mangaShelfFeedChecks() {
       }
     }
 
+    // [人工决策-2026-12-29 21:46:00] 不可下载时保留五格，禁用第一格，避免误触相邻操作。
+    void expectDownload(WidgetTester tester, {required bool enabled}) {
+      final actions = tester.widget<CampusBatchBar>(find.byType(CampusBatchBar)).actions;
+      expect(actions, hasLength(5));
+      expect(actions.first.label, '下载');
+      expect(actions.first.onTap, enabled ? isNotNull : isNull);
+      expect(find.text('下载'), findsOneWidget);
+    }
+
     Future<void> download(WidgetTester tester) async {
       await selectDownloads(tester);
       await tester.tap(find.text('下载'));
@@ -390,7 +406,7 @@ void mangaShelfFeedChecks() {
     testWidgets('#11 更新多选回读时保留展开分组，回读失败时禁用批量操作', (tester) async {
       workspace.updates.addAll([_update(2, book: 7), _update(1, book: 7)]);
       await open(tester);
-      await tester.tap(find.text('另有 1 章'));
+      await tester.tap(find.byTooltip('展开'));
       await tester.pumpAndSettle();
       await tester.longPress(find.text('第 1 话'));
       await tester.pumpAndSettle();
@@ -564,17 +580,19 @@ void mangaShelfFeedChecks() {
         runtime.manga.refresh();
         await tester.pump();
         gate.complete();
-        await tester.pumpAndSettle();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
         expect(workspace.tasks.keys, [2]);
         expect(find.text('已将 1 章加入下载队列'), findsOneWidget);
         expect(find.text('已选 1 章'), findsOneWidget);
-        expect(find.text('下载'), findsNothing);
+        expectDownload(tester, enabled: false);
 
         if (failed) {
           refresh.completeError(StateError('列表回读失败'));
           await tester.pumpAndSettle();
           expect(find.text('已选 1 章'), findsOneWidget);
-          expect(find.text('下载'), findsNothing);
+          expectDownload(tester, enabled: false);
           workspace.refreshing = null;
           await tester.tap(find.text('重试'));
         } else {
@@ -593,19 +611,20 @@ void mangaShelfFeedChecks() {
     testWidgets('M8 折叠的已选章读后删除，回读恢复下载资格，其他章转离线后不再提交', (tester) async {
       workspace.updates.addAll([_update(2, book: 7), _update(1, book: 7, offline: true)]);
       await open(tester);
-      await tester.tap(find.text('另有 1 章'));
+      await tester.tap(find.byTooltip('展开'));
       await tester.pumpAndSettle();
       await tester.longPress(find.text('第 1 话'));
       await tester.pumpAndSettle();
-      expect(find.text('下载'), findsNothing);
-      await tester.tap(find.text('收起'));
+      expectDownload(tester, enabled: false);
+      await tester.tap(find.byTooltip('收起'));
       await tester.pumpAndSettle();
       expect(find.text('第 1 话'), findsNothing);
       workspace.updates[1] = _update(1, book: 7);
       runtime.manga.refresh();
       await tester.pumpAndSettle();
-      expect(find.text('下载'), findsOneWidget);
-      await tester.tap(find.text('第 2 话'));
+      expectDownload(tester, enabled: true);
+      expect(find.text('已选1/2章'), findsOneWidget);
+      await tester.tap(find.byWidgetPredicate((w) => w is Semantics && w.properties.label == '切换选择$_title'));
       await tester.pumpAndSettle();
       workspace.updates[0] = _update(2, book: 7, offline: true);
       runtime.manga.refresh();
@@ -633,15 +652,13 @@ void mangaShelfFeedChecks() {
               find.byWidgetPredicate((w) => w is Semantics && w.properties.label == '查看$_title详情'),
               if (history) ...[
                 find.byTooltip('搜索历史'),
-                find.byTooltip('清空历史'),
-                find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '继续阅读'),
-                find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '删除历史'),
+                find.byTooltip('历史操作'),
+                find.byKey(const ValueKey('manga-history-tail-7')),
               ] else ...[
                 find.byTooltip('检查更新'),
-                find.byTooltip('预计日历'),
-                find.byTooltip('更新范围'),
-                find.ancestor(of: find.text('另有 1 章'), matching: find.byType(OutlinedButton)),
-                find.byType(MangaChapterDownloadButton),
+                find.byTooltip('筛选'),
+                find.byTooltip('更新操作'),
+                find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '展开'),
               ],
             ];
             final bounds = <Rect>[];
@@ -652,6 +669,19 @@ void mangaShelfFeedChecks() {
               expect(bounds.any(rect.overlaps), isFalse);
               expect(rect.overlaps(tester.getRect(find.text(_title))), isFalse);
               bounds.add(rect);
+            }
+            if (!history) {
+              await tester.tap(find.byTooltip('展开'));
+              await tester.pumpAndSettle();
+              final chapters = find.byType(MangaChapterDownloadButton);
+              expect(chapters, findsNWidgets(2));
+              for (var index = 0; index < 2; index++) {
+                final rect = tester.getRect(chapters.at(index));
+                expect(rect.shortestSide, greaterThanOrEqualTo(kMinInteractiveDimension));
+                expect(bounds.any(rect.overlaps), isFalse);
+                expect(rect.overlaps(tester.getRect(find.text('第 ${11 - index} 话'))), isFalse);
+                bounds.add(rect);
+              }
             }
           }
         });

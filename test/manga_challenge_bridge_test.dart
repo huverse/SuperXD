@@ -15,13 +15,39 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_remote_http.dart';
 import 'package:superxd/gateway/manga/manga_script_arbiter.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_source_vault.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
+
+import 'toolbox_test_support.dart';
+
+class _Workspace extends Fake implements MangaWorkspacePort {
+  final saved = <MangaChallengeSession>[];
+
+  @override
+  Future<List<MangaSourceDescriptor>> allSources() async => const [
+    MangaSourceDescriptor(instanceId: 'feed', sourceId: MihonSourceId(42), kind: MangaRuntimeKind.https, name: '书库'),
+  ];
+
+  @override
+  Future<void> saveSourceSession(String sourceId, MangaChallengeSession session) async {
+    expect(sourceId, 'feed');
+    saved.add(session);
+  }
+}
+
+MangaInteraction _access(_Workspace workspace, MangaChallengeBridgePort bridge) {
+  final service = MangaService(workspace: workspace, publisher: FakePublisher(), challengeBridge: bridge)
+    ..reportAccess(workspace, unlocked: true);
+  addTearDown(service.dispose);
+  return MangaInteraction(() => service, 'feed');
+}
 
 final class _Policy implements NetworkPolicy {
   NetworkMode mode = NetworkMode.online;
@@ -291,7 +317,8 @@ defineMangaSource({popular: input => input.interaction === 'confirm' ?
     final bridge = DeviceMangaChallengeBridge(network: const OnlineNetworkPolicy());
     var opened = 0;
     var reads = 0;
-    MangaChallengeSession? saved;
+    final workspace = _Workspace();
+    final access = _access(workspace, bridge);
     messenger.setMockMethodCallHandler(_channel, (call) async {
       expect(display.events, [true]);
       opened++;
@@ -302,21 +329,52 @@ defineMangaSource({popular: input => input.interaction === 'confirm' ?
       };
     });
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: Scaffold(body: Builder(builder: (context) =>
-      TextButton(onPressed: () => mangaManualRead(context, bridge, display, () async {
+      TextButton(onPressed: () => mangaManualRead(context, access, display, () async {
         if (++reads == 1) throw MangaRemoteException('需要验证', code: MangaErrorCode.challengeRequired, challenge: request());
-      }, saveSession: (sourceId, session) async {
-        expect(sourceId, 'feed');
-        saved = session;
       }), child: const Text('加载'))))));
     await tester.tap(find.text('加载'));
     await tester.pumpAndSettle();
     expect(find.text('图源需要验证'), findsNothing);
     expect(opened, 1);
     expect(reads, 2);
-    expect(saved?.cookieForHost(_host), 'cf_clearance=widget_ok');
-    expect(saved?.userAgent, 'SuperXD-Widget/1.0');
+    final saved = workspace.saved.single;
+    expect(saved.cookieForHost(_host), 'cf_clearance=widget_ok');
+    expect(saved.userAgent, 'SuperXD-Widget/1.0');
     expect(display.events, [true, false]);
     expect(display.owners, isEmpty);
+  });
+
+  testWidgets('验证等待 PIN 时替换服务，即使两个服务均已解锁也不能向任何工作区写会话', (tester) async {
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    lifecycle(AppLifecycleState.resumed);
+    final bridge = DeviceMangaChallengeBridge(network: const OnlineNetworkPolicy());
+    final old = _Workspace();
+    final next = _Workspace();
+    final original = _access(old, bridge).service..mangaPinEnabled = true;
+    var service = original;
+    final access = MangaInteraction(() => service, 'feed');
+    final pending = Completer<Object>();
+    messenger.setMockMethodCallHandler(_channel, (_) => pending.future);
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold(body: Text('前台'))));
+    final context = tester.element(find.text('前台'));
+    final result = confirmMangaInteraction(context, access, null, request());
+    await tester.pump();
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.hidden);
+    lifecycle(AppLifecycleState.paused);
+    original.reportAccess(old, unlocked: false);
+    pending.complete({'completed': true, 'cookies': {_host: 'token=sample'}});
+    await tester.pump();
+    lifecycle(AppLifecycleState.hidden);
+    lifecycle(AppLifecycleState.inactive);
+    lifecycle(AppLifecycleState.resumed);
+    await tester.pump();
+    service = _access(next, bridge).service;
+    original.reportAccess(old, unlocked: true);
+    await tester.pumpAndSettle();
+    expect(await result, isFalse);
+    expect(old.saved, isEmpty);
+    expect(next.saved, isEmpty);
   });
 
   testWidgets('宿主不支持防截屏仍可验证，平台清理失败后能重开，取消不保存会话', (tester) async {
@@ -333,9 +391,9 @@ defineMangaSource({popular: input => input.interaction === 'confirm' ?
     expect(first.toString(), isNot(contains('sensitive')));
     await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: const Scaffold(body: Text('前台'))));
     final context = tester.element(find.text('前台'));
-    expect(await confirmMangaInteraction(
-      context, bridge, display, request(), saveSession: (_, _) async => fail('取消后不可保存'),
-    ), isFalse);
+    final workspace = _Workspace();
+    expect(await confirmMangaInteraction(context, _access(workspace, bridge), display, request()), isFalse);
+    expect(workspace.saved, isEmpty);
     expect(display.owners, isEmpty);
     expect(calls, 2);
   });

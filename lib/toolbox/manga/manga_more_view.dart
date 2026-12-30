@@ -30,7 +30,6 @@ import 'package:superxd/toolbox/manga/manga_stats_page.dart';
 import 'package:superxd/toolbox/manga/manga_sync_page.dart';
 import 'package:superxd/toolbox/manga/manga_trackers_page.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
-import 'package:superxd/toolbox/toolbox_module.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 class MangaMoreView extends StatefulWidget {
@@ -44,6 +43,7 @@ class MangaMoreView extends StatefulWidget {
     required this.incognito,
     required this.controller,
     required this.overview,
+    this.host,
   });
 
   final ToolboxRuntime runtime;
@@ -54,14 +54,39 @@ class MangaMoreView extends StatefulWidget {
   final bool incognito;
   final ScrollController controller;
   final MangaModuleOverview overview;
+  final MangaShellHost? host;
 
   @override
-  State<MangaMoreView> createState() => _MoreState();
+  State<MangaMoreView> createState() => MangaMoreViewState();
 }
 
 typedef _Queue = ({String size, String summary});
 
-class _MoreState extends State<MangaMoreView> {
+class MangaMoreViewState extends State<MangaMoreView> {
+  final _incognitoKey = GlobalKey();
+  final _downloadedKey = GlobalKey();
+
+  void revealMode({required bool incognito}) {
+    final controller = widget.controller;
+    if (!mounted || !widget.active || !controller.hasClients) return;
+    // 开关在概览之后，滚得很远时 ListView 可能已回收这一项。
+    final key = incognito ? _incognitoKey : _downloadedKey;
+    void reveal() {
+      if (!mounted || !widget.active) return;
+      final target = key.currentContext;
+      if (target != null) {
+        unawaited(Scrollable.ensureVisible(target, alignment: .3,
+            duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 200)));
+      }
+    }
+    if (key.currentContext == null) {
+      controller.jumpTo(0);
+      WidgetsBinding.instance.addPostFrameCallback((_) => reveal());
+    } else {
+      reveal();
+    }
+  }
+
   bool? _downloaded;
   bool _saving = false;
   bool _reading = false;
@@ -129,14 +154,16 @@ class _MoreState extends State<MangaMoreView> {
     final workspace = widget.service.workspace;
     setState(() => _reading = true);
     final (prefs, maintenance, stats) = await (
-      _read('preferences', workspace.preferences),
+      widget.host == null
+          ? _read('preferences', () async => (await workspace.preferences()).downloadedOnly)
+          : Future<bool?>.value(),
       _read('maintenance', workspace.maintenancePreferences),
       _read('stats', workspace.readingHeatmap),
     ).wait;
     if (!mounted || _clearing || generation != _generation) return;
     setState(() {
       _reading = false;
-      _downloaded = prefs?.downloadedOnly;
+      _downloaded = prefs;
       _maintenance = maintenance?.enabled;
       _backup = maintenance?.lastBackupAt?.millisecondsSinceEpoch;
       _streak = stats?.currentStreak;
@@ -189,18 +216,17 @@ class _MoreState extends State<MangaMoreView> {
   Future<void> _toggle(bool value, {required bool download}) async {
     if (_saving || _clearing) return;
     final service = widget.service;
-    final workspace = service.workspace;
+    final host = widget.host;
     setState(() => _saving = true);
     try {
-      if (download) {
-        final prefs = await workspace.preferences();
-        await workspace.savePreferences(prefs.copyWith(downloadedOnly: value));
+      if (host != null) {
+        await (download ? host.setDownloadedOnly(value) : host.setIncognito(value));
+      } else if (download) {
+        await service.setDownloadedOnly(value);
         _downloaded = value;
       } else {
-        final prefs = await workspace.readerPreferences();
-        await workspace.saveReaderPreferences(prefs.copyWith(incognito: value));
+        await service.setIncognito(value);
       }
-      service.refresh();
     } catch (error, stack) {
       if (mounted) showMangaError(context, error, stack, message: '设置未保存，请重试');
     } finally {
@@ -230,26 +256,21 @@ class _MoreState extends State<MangaMoreView> {
     }
   }
 
-  Future<void> _clear([BuildContext? origin]) async {
-    if (_clearing || _saving) return;
-    final runtime = widget.runtime;
-    final module = runtime.module(MangaService.serviceId);
-    if (module == null || module.openService == null) {
-      showCampusToast(context, '无法确认清除范围，请从百宝箱重新打开漫画');
+  Future<void> _clear(MangaService service, ToolboxRuntime runtime, [BuildContext? origin]) async {
+    // 高级设置可能仍持有上一个工作区的回调，核对更多页实际绑定的服务后再退出子路由。
+    if (!mounted || !widget.active || _clearing || _saving ||
+        !identical(widget.service, service) || !identical(widget.runtime, runtime)) {
       return;
     }
-    final agreed = await showCampusConfirm(
-      origin ?? context,
-      title: '清除漫画数据？',
-      message: '会删除本机保存的${toolboxClearedData(module)}；已保存到相册或下载目录的文件保留。',
-      action: '清除',
-      destructive: true,
-    );
-    if (!agreed || !mounted || !widget.active) return;
     if (origin != null) {
-      if (!origin.mounted || ModalRoute.isCurrentOf(origin) != true) return;
+      final lock = service.lockRevision;
+      final restore = service.restoreRevision;
       final home = ModalRoute.of(context);
       Navigator.popUntil(context, (route) => route == home);
+      if (!mounted || home?.isCurrent != true || !service.mangaUnlocked || service.lockRevision != lock ||
+          service.restoreRevision != restore || !identical(widget.service, service)) {
+        return;
+      }
     }
     setState(() {
       _clearing = true;
@@ -300,8 +321,9 @@ class _MoreState extends State<MangaMoreView> {
     mode: CampusGlassMode.off,
     capped: false,
     child: _group([
-      if (_downloaded case final enabled?)
+      if (widget.host?.downloadedOnly ?? _downloaded case final enabled?)
         CampusSwitchTile(
+          key: _downloadedKey,
           title: const BalancedText('仅限已下载'),
           leading: CampusIcon(CampusIcons.cloudOff, color: CampusPalette.of(context).primary),
           value: enabled,
@@ -311,10 +333,11 @@ class _MoreState extends State<MangaMoreView> {
         MangaSettingRow(
           label: '仅限已下载',
           icon: CampusIcons.cloudOff,
-          onTap: _reading ? null : _load,
+          onTap: _reading ? null : widget.host == null ? _load : widget.service.refresh,
           trailing: _reading ? const CampusLoader(size: 22) : const CampusIcon(CampusIcons.sync, semanticLabel: '重试'),
         ),
       CampusSwitchTile(
+        key: _incognitoKey,
         title: const BalancedText('无痕模式'),
         leading: CampusIcon(CampusIcons.hatGlasses, color: CampusPalette.of(context).primary),
         value: widget.incognito,
@@ -343,7 +366,9 @@ class _MoreState extends State<MangaMoreView> {
             icon: CampusIcons.settings,
             wrapSummary: true,
             summary: '阅读、下载与隐私',
-            onTap: () => _open(MangaSettingsPage(runtime: runtime, service: service, onClearData: _clear)),
+            onTap: () => _open(MangaSettingsPage(
+              runtime: runtime, service: service, onClearData: (origin) => _clear(service, runtime, origin),
+            )),
           ),
           MangaSettingRow(
             label: '下载队列',
@@ -414,7 +439,7 @@ class _MoreState extends State<MangaMoreView> {
         ]),
         CampusSurface(
           margin: const EdgeInsets.only(top: CampusGap.medium),
-          onTap: _clearing ? null : _clear,
+          onTap: _clearing ? null : () => confirmMangaClearData(context, service, runtime, () => _clear(service, runtime)),
           child: Center(
             child: DefaultTextStyle.merge(
               style: TextStyle(color: danger, fontSize: CampusFontSize.body, fontWeight: FontWeight.w500),
@@ -434,19 +459,22 @@ class _MoreState extends State<MangaMoreView> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: mangaAppBar(context, '更多', onBack: widget.onBack, incognito: widget.incognito),
-    body: CampusScrollFade(
-      bottom: MediaQuery.paddingOf(context).bottom,
-      child: SafeArea(
-        bottom: false,
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 720),
-            child: IgnorePointer(
-              ignoring: _clearing || _saving,
-              child: StreamBuilder<_Queue>(
-                stream: _queue,
-                builder: (_, snapshot) => _content(snapshot.data),
+    appBar: mangaAppBar(context, '更多', onBack: widget.onBack, incognito: widget.incognito, showIncognitoIcon: false),
+    body: MangaModeStrip(
+      host: widget.host,
+      child: CampusScrollFade(
+        bottom: MediaQuery.paddingOf(context).bottom,
+        child: SafeArea(
+          bottom: false,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: IgnorePointer(
+                ignoring: _clearing || _saving,
+                child: StreamBuilder<_Queue>(
+                  stream: _queue,
+                  builder: (_, snapshot) => _content(snapshot.data),
+                ),
               ),
             ),
           ),

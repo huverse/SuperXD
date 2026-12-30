@@ -157,9 +157,11 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
     _candidate = candidate;
     final service = widget.service;
     _diff = await mangaManualRead(
-      context, service.challengeBridge, widget.runtime.displayOrientation,
-      () => service.workspace.previewMigration(widget.book.id, candidate),
-      saveSession: service.workspace.saveSourceSession,
+      context,
+      MangaInteraction(
+        () => widget.service, candidate.source.instanceId, source: candidate.source, matches: () => _candidate == candidate,
+      ),
+      widget.runtime.displayOrientation, () => service.workspace.previewMigration(widget.book.id, candidate),
     );
   });
 

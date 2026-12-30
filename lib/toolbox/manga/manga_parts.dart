@@ -10,14 +10,185 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_animated_list.dart';
 import 'package:superxd/theme/campus_empty.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_section_header.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/native_glass.dart';
+
+/// 五栏独占同一导航位置。迟到的退出回调只能撤回自己的批量栏。
+abstract interface class MangaShellHost {
+  bool get incognito;
+  bool? get downloadedOnly;
+  Future<bool> setIncognito(bool value);
+  Future<bool> setDownloadedOnly(bool value);
+  void openModeSetting({required bool incognito});
+  // 拒绝离屏或已被替换的分支，调用方同步撤销选择。
+  bool setReplacement(Object owner, Widget bar);
+  bool ownsReplacement(Object owner);
+  void clearReplacement(Object owner);
+}
+
+/// 顶栏下的固定内容区。保留正文子树，状态条展开和收起都不重建列表。
+class MangaModeStrip extends StatefulWidget {
+  const MangaModeStrip({super.key, required this.host, required this.child});
+
+  final MangaShellHost? host;
+  final Widget child;
+
+  @override
+  State<MangaModeStrip> createState() => _MangaModeStripState();
+}
+
+class _MangaModeStripState extends State<MangaModeStrip> {
+  static const _iconSize = 16.0;
+  bool? _closingIncognito;
+
+  Future<void> _close(MangaShellHost host, {required bool incognito}) async {
+    if (_closingIncognito != null || host != widget.host) return;
+    setState(() => _closingIncognito = incognito);
+    try {
+      final confirmed = incognito ? await host.setIncognito(false) : await host.setDownloadedOnly(false);
+      if (!confirmed || !incognito || !mounted || host != widget.host || ModalRoute.isCurrentOf(context) == false) return;
+      showCampusToast(context, '已关闭无痕模式', action: '撤销', onAction: () {
+        if (mounted && host == widget.host && !host.incognito) unawaited(host.setIncognito(true));
+      });
+    } finally {
+      if (mounted) setState(() => _closingIncognito = null);
+    }
+  }
+
+  Widget _pill(BuildContext context, MangaShellHost host, TextStyle style, String title, {
+    required bool incognito,
+    required bool followed,
+  }) {
+    final palette = CampusPalette.of(context);
+    final color = incognito ? palette.attentionText : palette.accentText;
+    final label = incognito ? '无痕模式' : '仅限已下载';
+    // 仅底色让出胶囊间距和末端留白，正文与关闭按钮始终各占一格。
+    final extra = followed ? CampusGap.small : CampusGap.large;
+    return Stack(
+      children: [
+        PositionedDirectional(
+          start: 0, end: extra, top: CampusGap.small, bottom: CampusGap.small,
+          child: DecoratedBox(
+            key: ValueKey('manga-mode-$label'),
+            decoration: ShapeDecoration(
+              shape: const StadiumBorder(),
+              color: incognito ? palette.attention.withValues(alpha: .14) : palette.selectedFill,
+            ),
+          ),
+        ),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Semantics(
+              button: true,
+              child: InkWell(
+                customBorder: const StadiumBorder(),
+                onTap: _closingIncognito == null ? () => host.openModeSetting(incognito: incognito) : null,
+                child: Container(
+                  height: kMinInteractiveDimension,
+                  constraints: const BoxConstraints(minWidth: kMinInteractiveDimension),
+                  padding: const EdgeInsetsDirectional.only(start: CampusGap.medium),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    spacing: CampusGap.tight,
+                    children: [
+                      CampusIcon(incognito ? CampusIcons.hatGlasses : CampusIcons.download, size: _iconSize, color: color),
+                      Text(title, style: style, semanticsLabel: label, maxLines: 1),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            SizedBox.square(
+              dimension: kMinInteractiveDimension,
+              child: IconButton(
+                tooltip: '关闭$label',
+                padding: EdgeInsetsDirectional.only(end: followed ? CampusGap.small : CampusGap.section),
+                onPressed: _closingIncognito == null ? () => _close(host, incognito: incognito) : null,
+                icon: _closingIncognito == incognito
+                    ? CampusLoader(size: _iconSize, color: color, delay: Duration.zero)
+                    : CampusIcon(CampusIcons.close, size: _iconSize, color: color),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _modes(MangaShellHost host, {required bool incognito, required bool downloaded}) => SafeArea(
+    top: false, bottom: false,
+    child: MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.3,
+      child: LayoutBuilder(
+        builder: (context, bounds) {
+          final style = Theme.of(context).textTheme.bodyMedium!.copyWith(color: CampusPalette.of(context).onSurface);
+          final both = incognito && downloaded;
+          double width(String title) {
+            final body = CampusGap.medium + _iconSize + CampusGap.tight + campusTextWidth(context, title, style: style);
+            return math.max(body, kMinInteractiveDimension) + kMinInteractiveDimension;
+          }
+          double total(String title) => CampusGap.large +
+              (incognito ? width(title) : 0) + (downloaded ? width('仅限已下载') : 0);
+          final name = both && total('无痕模式') > bounds.maxWidth ? '无痕' : '无痕模式';
+          final row = Padding(
+            padding: const EdgeInsetsDirectional.only(start: CampusGap.large),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (incognito) _pill(context, host, style, name, incognito: true, followed: both),
+                if (downloaded) _pill(context, host, style, '仅限已下载', incognito: false, followed: false),
+              ],
+            ),
+          );
+          return total(name) > bounds.maxWidth
+              ? SingleChildScrollView(scrollDirection: Axis.horizontal, child: row)
+              : Align(alignment: AlignmentDirectional.centerStart, heightFactor: 1, child: row);
+        },
+      ),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final host = widget.host;
+    if (host == null) return widget.child;
+    final downloaded = host.downloadedOnly == true;
+    final enabled = host.incognito || downloaded;
+    final modes = enabled ? _modes(host, incognito: host.incognito, downloaded: downloaded) : null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (MediaQuery.disableAnimationsOf(context))
+          modes ?? const SizedBox.shrink()
+        else
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 200),
+            transitionBuilder: (child, animation) => SizeTransition(
+              sizeFactor: animation, alignment: Alignment.topCenter, child: child,
+            ),
+            layoutBuilder: (current, previous) => Stack(
+              children: [
+                for (final old in previous)
+                  ExcludeSemantics(child: ExcludeFocus(child: IgnorePointer(child: old))),
+                ?current,
+              ],
+            ),
+            child: modes,
+          ),
+        Expanded(child: widget.child),
+      ],
+    );
+  }
+}
 
 /// 编辑时 PopScope 会阻止路由跟手返回，首页和独立扩展管理页自行消费这次侧滑。
 class MangaEditingSwipe extends StatefulWidget {
@@ -60,6 +231,7 @@ AppBar mangaAppBar(
   String title, {
   required VoidCallback onBack,
   required bool incognito,
+  bool showIncognitoIcon = true,
   List<Widget> actions = const [],
   bool closing = false,
   String? compactTitle,
@@ -100,7 +272,7 @@ AppBar mangaAppBar(
           Flexible(child: Text(title, style: text.titleLarge, maxLines: 1, overflow: TextOverflow.ellipsis))
         else
           Text(title, style: text.titleLarge, maxLines: 1),
-        if (incognito)
+        if (incognito && showIncognitoIcon)
           CampusIcon(CampusIcons.hatGlasses, size: 18, color: palette.attentionText, semanticLabel: '无痕模式已开启'),
         if (count > 0)
           Flexible(
@@ -158,8 +330,7 @@ class MangaSettingRow extends StatelessWidget {
     final text = Theme.of(context).textTheme;
     final name = BalancedText(label, style: text.bodyLarge);
     final status = summary;
-    final secondary = text.bodyMedium?.copyWith(color: palette.onSurfaceVariant);
-    final detail = attention ? secondary?.copyWith(color: palette.attentionText) : secondary;
+    final detail = text.bodyMedium?.copyWith(color: attention ? palette.attentionText : palette.onSurfaceVariant);
     final content = subtitle == null
         ? name
         : Column(
@@ -195,7 +366,7 @@ class MangaSettingRow extends StatelessWidget {
                   : math.max(68.0, math.min(available * 0.42, 148.0));
               // 目录路径与子目录列表必须完整可读。和标签同排放不下时，改在下一行显示。
               final stacked = wrapSummary && status != null &&
-                  (subtitle != null || campusTextWidth(context, status, style: secondary) > remaining);
+                  (subtitle != null || campusTextWidth(context, status, style: detail) > remaining);
               return Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
@@ -208,7 +379,7 @@ class MangaSettingRow extends StatelessWidget {
                             spacing: CampusGap.hairline,
                             children: [
                               content,
-                              campusDottedText(status, style: secondary, plain: (line) => Text(line, style: secondary)),
+                              campusDottedText(status, style: detail, plain: (line) => Text(line, style: detail)),
                             ],
                           )
                         : content,
@@ -222,7 +393,7 @@ class MangaSettingRow extends StatelessWidget {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         textAlign: TextAlign.end,
-                        style: text.bodyMedium?.copyWith(color: attention ? palette.attentionText : palette.onSurfaceVariant),
+                        style: detail,
                       ),
                     ),
                   ],

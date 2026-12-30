@@ -103,10 +103,10 @@ mixin _Maintenance on _SearchMigration, _TrackerService {
               prefs.autoDownloadNewChapters && (!campusIsIos || !_background && (_isForeground?.call() ?? true));
           final before = canDownload() && await _queue.canPublish() ? await _gate(_db.highestChapterId) : null;
           var remaining = 20;
-          Future<void> enqueue(int mangaId) async {
-            if (before == null || !canDownload() || remaining == 0 || !canStart() || !canUpdate()) return;
+          Future<void> enqueue(int mangaId, bool Function() current) async {
+            if (before == null || !canDownload() || remaining == 0 || !current()) return;
             final ids = await _gate(() => _db.newChapterIds(mangaId, before, limit: remaining));
-            if (ids.isEmpty || !canStart() || !canUpdate()) return;
+            if (ids.isEmpty || !current()) return;
             await _queue.start();
             final quota = await _queue.downloadQuota();
             if (quota.usedBytes +
@@ -117,9 +117,12 @@ mixin _Maintenance on _SearchMigration, _TrackerService {
                 quota.quotaBytes) {
               return;
             }
-            if (!canDownload() || !canStart() || !canUpdate()) return;
-            await _queue.enqueueDownloads(ids, automatic: true);
-            remaining -= ids.length;
+            if (!canDownload() || !current()) return;
+            await _queue.enqueueDownloads(
+              ids,
+              allowAutomatic: () async => await _db.isFavorite(mangaId) && current() && canDownload(),
+              onAdded: (added) => remaining -= added.length,
+            );
           }
 
           final result = await _update(
@@ -128,7 +131,7 @@ mixin _Maintenance on _SearchMigration, _TrackerService {
             network.future,
             proceed: () => canStart() && canUpdate(),
             onCursor: (id) => cursor = id,
-            onUpdated: enqueue,
+            onUpdated: before == null ? null : enqueue,
           );
           return '更新 ${result.updated} 本，失败 ${result.failed} 本';
         });

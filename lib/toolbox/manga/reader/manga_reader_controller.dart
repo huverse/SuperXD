@@ -24,7 +24,8 @@ class MangaReaderController extends ChangeNotifier {
     bool? incognito,
     this._restart = false,
     this._onError,
-  }) : _target = chapterId,
+  }) : _readerRevision = _service.readerRevision,
+       _target = chapterId,
        _initialIncognito = incognito,
        preferences = MangaReaderPreferences(incognito: incognito ?? false);
 
@@ -86,6 +87,8 @@ class MangaReaderController extends ChangeNotifier {
   Future<void>? _reloading;
   Future<void>? _resetting;
   bool _preferencesChanged = false;
+  int? _readerRevision;
+  bool get _currentMode => _readerRevision == _service.readerRevision && !_service.applyingPrivacy;
   bool _bookChanged = false;
   final _readingTime = Stopwatch();
   MangaChapterAnchor? _anchor;
@@ -166,6 +169,7 @@ class MangaReaderController extends ChangeNotifier {
       if (session == null) {
         final saved = await _workspace.readerPreferences();
         if (_closed) return;
+        if (!_currentMode) throw StateError('阅读模式已变更');
         preferences = saved.copyWith(incognito: _initialIncognito);
         _changed();
       }
@@ -560,7 +564,7 @@ class MangaReaderController extends ChangeNotifier {
     _scheduleNeighbors();
     showPage(anchor.pageIndex);
     _warmNext();
-    if (incognito) return;
+    if (incognito || !_currentMode) return;
     final previous = _anchor;
     final finished = completed && !_completed && pageIndex == pageCount - 1;
     if (!finished &&
@@ -587,7 +591,7 @@ class MangaReaderController extends ChangeNotifier {
     final current = session;
     final anchor = _anchor;
     final duration = _readingTime.elapsedMilliseconds;
-    if (incognito || current == null || anchor == null || (!_progressChanged && duration == 0)) {
+    if (incognito || !_currentMode || current == null || anchor == null || (!_progressChanged && duration == 0)) {
       return _writes;
     }
     // 先截取本次时长，等待 SQLite 期间的阅读计入下一笔。结果未知时不重放同一增量。
@@ -608,6 +612,11 @@ class MangaReaderController extends ChangeNotifier {
       completed: _completed,
     );
     return _writes = _writes.then((_) async {
+      // 排队期间其他入口可能已切换无痕或恢复书库。只保留本阅读器切换前已截取的锚点。
+      if (_readerRevision != _service.readerRevision || _service.privacyRecovery != null ||
+          _service.applyingPrivacy && !incognito) {
+        return;
+      }
       var outcome = MangaWriteOutcome.unknown;
       try {
         outcome = await _workspace.commitReadingProgress(commit);
@@ -656,7 +665,9 @@ class MangaReaderController extends ChangeNotifier {
 
   Future<void> updatePreferences(MangaReaderPreferences value) async {
     if (_closed) return;
-    if (value.incognito != incognito) {
+    final switching = value.incognito != incognito;
+    if (switching) {
+      if (_readerRevision != _service.readerRevision) return;
       // 在切入隐身前截取正常会话末次可见锚点，后续隐身期间不再产生进度。
       if (!incognito) unawaited(flushProgress());
       _textures?.setIncognito(value.incognito);
@@ -681,7 +692,12 @@ class MangaReaderController extends ChangeNotifier {
     preferences = value;
     if (timing != (_continuous, autoScrollSeconds)) _scheduleScroll();
     _preferencesChanged = true;
-    _scheduleSettings();
+    if (switching) {
+      _flushSettings(changeMode: true);
+      _readerRevision = _service.readerRevision;
+    } else {
+      _scheduleSettings();
+    }
     if (reload && session != null && !loading) {
       _stopPrefetch();
       unawaited(_trackReload(_refreshNeighbors(_reloading)));
@@ -746,13 +762,15 @@ class MangaReaderController extends ChangeNotifier {
     _settingsTimer = Timer(const Duration(milliseconds: 240), _flushSettings);
   }
 
-  void _flushSettings() {
+  void _flushSettings({bool changeMode = false}) {
     _settingsTimer?.cancel();
     final id = session?.chapter.mangaId;
     if (_preferencesChanged) {
       _preferencesChanged = false;
-      final value = preferences;
-      unawaited(_save('preferences', '阅读偏好保存失败', () => _workspace.saveReaderPreferences(value)));
+      final saving = _service.saveReaderSettings(preferences, changeMode: changeMode).catchError((Object error, StackTrace stack) {
+        _error('preferences', error, stack, '阅读偏好保存失败');
+      });
+      _writes = Future.wait([_writes, saving]).then((_) {});
     }
     if (_bookChanged && id != null) {
       _bookChanged = false;
@@ -779,6 +797,9 @@ class MangaReaderController extends ChangeNotifier {
       _changed();
     }
   }
+
+  // 路由元素被复用时，旧控制器仍须归还资源，但不能再向原工作区提交。
+  void detachService() => _readerRevision = null;
 
   Future<void> close() => _closing ??= _finish();
 

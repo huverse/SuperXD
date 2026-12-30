@@ -20,23 +20,97 @@ const _checkSize = 24.0;
 const _badgeGap = 3.0;
 const _badgePadding = EdgeInsets.symmetric(horizontal: 5.5, vertical: 2);
 
-/// 并排放封面和书名时平衡折行，超出三行仍按整列宽度截断。
+/// 并排放封面和书名时平衡折行，超出行数上限仍按整列宽度截断。
 class MangaBookTitle extends StatelessWidget {
-  const MangaBookTitle(this.title, {super.key, this.style});
+  const MangaBookTitle(this.title, {super.key, this.style, this.maxLines = 3});
+  final int maxLines;
   final String title;
   final TextStyle? style;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, bounds) {
-      final painter = campusTextPainter(context, title, style: style, maxWidth: bounds.maxWidth, maxLines: 3);
+      final painter = campusTextPainter(context, title, style: style, maxWidth: bounds.maxWidth, maxLines: maxLines);
       final overflow = painter.didExceedMaxLines;
       painter.dispose();
       return overflow
-          ? Text(title, style: style, maxLines: 3, overflow: TextOverflow.ellipsis)
+          ? Text(title, style: style, maxLines: maxLines, overflow: TextOverflow.ellipsis)
           : BalancedText(title, style: style);
     },
   );
+}
+
+/// 藏书印是封面图形，书名由外层整行朗读。按字素取字，保留组合字和生僻字。
+class MangaBookSeal extends StatelessWidget {
+  const MangaBookSeal({super.key, required this.title});
+  final String title;
+
+  static final _words = RegExp(r'[\p{L}\p{N}][\p{L}\p{N}\p{M}]*', unicode: true);
+  static final _latin = RegExp(r'^\p{Script=Latin}', unicode: true);
+
+  (String, double) _mark(bool small) {
+    final words = _words.allMatches(title).map((m) => m[0]!);
+    final pairSize = small ? CampusFontSize.body : CampusFontSize.title;
+    if (_latin.hasMatch(words.firstOrNull ?? '')) {
+      return (words.take(2).map((word) => word.characters.first).join().toUpperCase(), pairSize);
+    }
+    final letters = words.expand((word) => word.characters).take(4).toList();
+    final size = small ? CampusFontSize.secondary : CampusFontSize.body;
+    return switch (letters) {
+      [final a, final b, final c, final d] => ('$a$b\n$c$d', size),
+      [_, _, _] => (letters.join('\n'), size),
+      [_, _] => (letters.join('\n'), pairSize),
+      _ => (letters.firstOrNull ?? '漫', small ? CampusFontSize.dialogTitle : CampusFontSize.headline),
+    };
+  }
+
+  Color _fog(CampusPalette palette) {
+    // 和课表配色一样用固定散列，避免跨进程的 hashCode 改变书封颜色。
+    var hash = 0x811c9dc5;
+    for (final unit in title.codeUnits) {
+      hash = ((hash ^ unit) * 0x01000193) & 0xffffffff;
+    }
+    return [palette.fogSage, palette.fogChampagne, palette.fogPearl][hash % 3];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = CampusPalette.of(context);
+    final style = Theme.of(context).textTheme.bodyMedium!;
+    return ExcludeSemantics(
+      child: MediaQuery.withNoTextScaling(
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              // 将 2:3 封面的两个对角投影到 135° 渐变轴，保持横纵分量相等。
+              begin: const Alignment(-1.25, -5 / 6),
+              end: const Alignment(1.25, 5 / 6),
+              colors: [_fog(palette), palette.surfaceSelected],
+            ),
+            border: Border(left: BorderSide(color: palette.onSurface.withValues(alpha: .1), width: 3)),
+          ),
+          child: LayoutBuilder(builder: (context, bounds) {
+            final (mark, size) = _mark(bounds.maxWidth < kMinInteractiveDimension);
+            return Center(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: RichText(
+                  textAlign: TextAlign.center,
+                  textDirection: TextDirection.ltr,
+                  text: TextSpan(
+                    text: mark,
+                    style: style.copyWith(
+                      color: palette.onSurface, fontWeight: FontWeight.w600, fontSize: size, height: 1.25,
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }),
+        ),
+      ),
+    );
+  }
 }
 
 /// 网格、章节缩略图和详情共用同一套本机封面读取与边框。仅紧凑模式把书名放在图内。
@@ -54,6 +128,7 @@ class MangaCoverTile extends StatelessWidget {
     this.local = false,
     this.language = '',
     this.selected,
+    this.partialSelected = false,
     this.thumbnail = false,
     this.onTap,
     this.onLongPress,
@@ -71,6 +146,7 @@ class MangaCoverTile extends StatelessWidget {
   final bool local;
   final String language;
   final bool? selected;
+  final bool partialSelected;
   final bool thumbnail;
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
@@ -80,37 +156,45 @@ class MangaCoverTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final border = BorderRadius.circular(thumbnail ? CampusGap.small : CampusGap.medium);
-    final checked = selected == true;
+    final checked = selected == true || partialSelected;
+    final selecting = selected != null || partialSelected;
+    final useSeal = thumbnail && !plainPlaceholder;
     final highContrast = MediaQuery.highContrastOf(context);
     final text = Theme.of(context).textTheme.bodyMedium!.copyWith(color: Colors.white, fontWeight: FontWeight.w600);
     final hasBadge = unread > 0 || offline > 0 || local || language.isNotEmpty;
-    final lineHeight = campusTextHeight(context, '字', style: text);
     final badgeStyle = text.copyWith(
       fontSize: CampusFontSize.secondary, fontWeight: FontWeight.w700, height: 1.2,
       fontFeatures: const [ui.FontFeature.tabularFigures()],
     );
     final badgeHeight = hasBadge ? math.max(20.0, campusTextHeight(context, '字', style: badgeStyle) + _badgePadding.vertical) : 0.0;
-    final fallback = fallbackTitle == null ? (plainPlaceholder ? const SizedBox.shrink() : null) : Padding(
-      padding: EdgeInsets.fromLTRB(
-        CampusGap.tight, badgeHeight + _inset, CampusGap.tight, titleInset + CampusGap.tight,
-      ),
-      child: LayoutBuilder(
-        builder: (context, bounds) => Center(
-          child: Text(
-            fallbackTitle!,
-            maxLines: (bounds.maxHeight / lineHeight).floor().clamp(1, 3),
-            textAlign: TextAlign.center,
-            overflow: TextOverflow.ellipsis,
-            style: text.copyWith(color: palette.onSurface),
-          ),
+    Widget? fallback() {
+      if (useSeal) return MangaBookSeal(title: fallbackTitle ?? title ?? '');
+      final name = fallbackTitle;
+      if (name == null) return plainPlaceholder ? const SizedBox.shrink() : null;
+      // 纯封面网格没有图外标题，须留出角标与续读触区，继续展示完整书名。
+      return Padding(
+        padding: EdgeInsets.fromLTRB(
+          CampusGap.tight, badgeHeight + _inset, CampusGap.tight, titleInset + CampusGap.tight,
         ),
-      ),
-    );
+        child: LayoutBuilder(builder: (context, bounds) {
+          final lineHeight = campusTextHeight(context, '字', style: text);
+          return Center(
+            child: Text(
+              name,
+              maxLines: (bounds.maxHeight / lineHeight).floor().clamp(1, 3),
+              textAlign: TextAlign.center,
+              overflow: TextOverflow.ellipsis,
+              style: text.copyWith(color: palette.onSurface),
+            ),
+          );
+        }),
+      );
+    }
+
     final overlay = Stack(
       fit: StackFit.expand,
       children: [
-        if (path == null && preview == null && fallback != null) fallback,
-        if (title case final name?)
+        if (title case final name? when !useSeal)
           Positioned(
             bottom: 0,
             left: 0,
@@ -129,33 +213,37 @@ class MangaCoverTile extends StatelessWidget {
         if (hasBadge)
           PositionedDirectional(
             start: _inset,
-            end: selected == null ? _inset : _inset + _checkSize + CampusGap.tight,
+            end: selecting ? _inset + _checkSize + CampusGap.tight : _inset,
             top: _inset,
             child: Align(
               alignment: AlignmentDirectional.centerStart,
               child: _badge(context, badgeStyle, badgeHeight),
             ),
           ),
-        if (selected != null)
+        // [人工决策-2026-12-29 21:46:00] 更新折叠组整组选取，封面右上角用减号区分半选。
+        if (selecting)
           PositionedDirectional(
-            end: _inset,
-            top: _inset,
+            end: useSeal ? CampusGap.hairline : _inset,
+            top: useSeal ? CampusGap.hairline : _inset,
             child: Container(
               width: _checkSize,
               height: _checkSize,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: checked ? palette.accent : Colors.black.withValues(alpha: .35),
+                color: checked ? palette.accent : Colors.black.withValues(alpha: useSeal ? .55 : .35),
                 border: checked ? null : Border.all(color: Colors.white, width: 1.5),
               ),
-              child: checked ? const CampusIcon(CampusIcons.check, color: Colors.white, size: 18) : null,
+              child: checked ? CampusIcon(
+                partialSelected ? CampusIcons.operatorSubtract : CampusIcons.check,
+                color: Colors.white, size: 18,
+              ) : null,
             ),
           ),
         IgnorePointer(
           child: DecoratedBox(
             decoration: BoxDecoration(
               borderRadius: border,
-              border: checked
+              border: checked && !useSeal
                   ? Border.all(color: palette.accentText, width: 2.5)
                   : Border.all(color: palette.onSurface.withValues(alpha: .12)),
             ),
@@ -170,7 +258,7 @@ class MangaCoverTile extends StatelessWidget {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            MangaCover(path: path, preview: preview, fallback: path == null && fallback != null ? const SizedBox.shrink() : fallback),
+            MangaCover(path: path, preview: preview, fallback: fallback()),
             if (onTap != null || onLongPress != null)
               Material(
                 type: MaterialType.transparency,

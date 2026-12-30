@@ -898,6 +898,9 @@ final class MangaDatabase {
     });
   }
 
+  Future<bool> isFavorite(int mangaId) async =>
+      (await raw.query('manga', columns: ['id'], where: 'id=? AND favorite=1', whereArgs: [mangaId])).isNotEmpty;
+
   Future<void> setFavorite(Set<int> mangaIds, bool favorite, {Set<int>? categoryIds}) =>
       raw.transaction((tx) async {
         final now = DateTime.now().toUtc().millisecondsSinceEpoch;
@@ -1199,19 +1202,34 @@ final class MangaDatabase {
   }) async {
     _checkPage(offset, limit);
     final search = normalizeMangaSearchText(query);
+    // SQLite 的 lower 只折叠 ASCII，全角大写等字形仍须按原文匹配。
+    final original = query.trim();
+    final names = {search, original.toLowerCase()};
+    final matchOriginal = !names.contains(original);
+    final matches = [
+      'instr(${mangaSearchColumn('m.search_title')},?)>0',
+      for (final _ in names) 'instr(lower(c.name),?)>0',
+      if (matchOriginal) 'instr(c.name,?)>0',
+    ];
     final rows = await raw.rawQuery(
       '''
       SELECT h.chapter_id, c.manga_id, m.title, c.name, c.last_page_read, h.read_at, h.read_duration,
-             m.custom_cover_path, m.cover_path
+             c.is_read, m.favorite, m.custom_cover_path, m.cover_path,
+             CASE WHEN m.source_id='0' THEN EXISTS (
+               SELECT 1 FROM chapter WHERE chapter.manga_id=m.id AND $mangaLocalChapterSql AND $_readable
+             ) ELSE EXISTS (
+               SELECT 1 FROM offline_chapter o INDEXED BY offline_book CROSS JOIN chapter ON chapter.id=o.chapter_id
+               WHERE o.manga_id=m.id AND $_readable
+             ) END AS offline_readable
       FROM manga_library_summary s
       JOIN chapter c ON c.id=s.recent_chapter_id
       JOIN manga m ON s.manga_id=m.id
       JOIN history h ON h.chapter_id=s.recent_chapter_id
       WHERE s.recent_read_at>0
-      ${search.isEmpty ? '' : 'AND (instr(${mangaSearchColumn('m.search_title')},?)>0 OR instr(lower(c.name),?)>0)'}
+      ${search.isEmpty ? '' : 'AND (${matches.join(' OR ')})'}
       ORDER BY s.recent_read_at DESC,s.recent_chapter_id DESC LIMIT ? OFFSET ?''',
       [
-        if (search.isNotEmpty) ...[search, search],
+        if (search.isNotEmpty) ...[search, ...names, if (matchOriginal) original],
         limit,
         offset,
       ],
@@ -1226,6 +1244,9 @@ final class MangaDatabase {
         title: row['title'] as String,
         chapterName: row['name'] as String,
         lastPageRead: row['last_page_read'] as int,
+        read: row['is_read'] == 1,
+        favorite: row['favorite'] == 1,
+        offlineReadable: row['offline_readable'] == 1,
         // 预留时区换算边界，备份原始时刻不改写。
         readAt: (row['read_at'] as int).clamp(0, 8639999913600000),
         readDuration: row['read_duration'] as int,
@@ -1236,29 +1257,24 @@ final class MangaDatabase {
     if ((chapterId == null) == (mangaId == null)) {
       throw ArgumentError('请选择一章或一本漫画');
     }
+    if (mangaId != null) return resetHistoryBooks({mangaId});
     await raw.transaction((tx) async {
-      final book =
-          mangaId ?? (await _chapter(tx, chapterId!))['manga_id'] as int;
-      if (chapterId != null) {
-        await tx.update(
-          'history',
-          {'read_at': 0},
-          where: 'chapter_id=?',
-          whereArgs: [chapterId],
-        );
-      } else {
-        await _requireIds(tx, 'manga', [book]);
-        await tx.execute(
-          '''
-          UPDATE history SET read_at=0 WHERE chapter_id IN (
-            SELECT id FROM chapter WHERE manga_id=?
-          )''',
-          [book],
-        );
-      }
+      final book = (await _chapter(tx, chapterId!))['manga_id'] as int;
+      await tx.update('history', {'read_at': 0}, where: 'chapter_id=?', whereArgs: [chapterId]);
       await recompute(tx, book);
     });
   }
+
+  Future<void> resetHistoryBooks(Set<int> mangaIds) => raw.transaction((tx) async {
+    for (final ids in mangaChunks(mangaIds)) {
+      await _requireIds(tx, 'manga', ids);
+      await tx.execute('''
+        UPDATE history SET read_at=0 WHERE chapter_id IN (
+          SELECT id FROM chapter WHERE manga_id IN (${mangaSlots(ids.length)})
+        )''', ids);
+      await recomputeAll(tx, ids);
+    }
+  });
 
   Future<void> clearHistory() => raw.transaction((tx) async {
     await tx.delete('history');

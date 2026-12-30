@@ -538,10 +538,13 @@ final class _RemoteWorkspace extends _ExtensionService
   Future<void> _persistCover(_Binding binding, String id, int mangaId, MangaRemoteCoverRef cover, Future<void> stop) async {
     try {
       if ((await _previewPolicy()).incognito) return;
-      final missing = await _gate(() => _db.raw.query(
-        'manga', columns: ['id'], where: 'id=? AND cover_path IS NULL AND custom_cover_path IS NULL', whereArgs: [mangaId],
-      ));
-      if (missing.isEmpty) return;
+      final missing = await _gate(() async {
+        final rows = await _db.raw.query(
+          'manga', columns: ['cover_path', 'custom_cover_path'], where: 'id=?', whereArgs: [mangaId],
+        );
+        return rows.isNotEmpty && await mangaCoverPath(_db.baseDirectory, rows.single) == null;
+      });
+      if (!missing) return;
       binding.check();
       final path = await resolveRemoteCover(id, cover, cancel: stop);
       if (path == null) return;

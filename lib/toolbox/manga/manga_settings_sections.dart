@@ -85,11 +85,11 @@ class _ReaderGlobalState extends _SettingsState<MangaReaderGlobalSettingsPage, M
     setState(() => _current = value);
     if (_writing) return;
     _writing = true;
-    final store = workspace;
+    final service = widget.service;
     try {
       while (true) {
         final next = _current!;
-        await store.saveReaderPreferences(next);
+        await service.saveReaderSettings(next);
         if (identical(next, _current)) break;
       }
     } catch (error, stack) {
@@ -333,23 +333,28 @@ class _SecurityState extends _SettingsState<MangaSecuritySettingsPage, _Security
 
   Future<void> _pin({required bool enabled, bool disable = false}) async {
     final service = widget.service;
+    final current = _guardSettings(service);
+    if (!current()) return;
     if (enabled) {
       final value = await _ask('验证当前密码', verify: true);
-      if (!mounted || value == null) return;
+      if (!mounted || !current() || value == null) return;
     }
     if (disable) {
       final agreed = await showCampusConfirm(context, title: '关闭漫画密码锁？', message: '下次打开漫画时无需验证密码。', action: '关闭', destructive: true);
-      if (!mounted || !agreed) return;
-      await workspace.clearMangaPin();
+      if (!agreed || !current()) return;
+      await service.workspace.clearMangaPin(current: current);
+      if (!current()) return;
+      service.mangaPinEnabled = false;
     } else {
       final next = await _ask('设置新密码');
-      if (!mounted || next == null) return;
+      if (!current() || next == null) return;
       final confirmed = await _ask('再次输入新密码', confirm: next);
-      if (!mounted || confirmed == null) return;
-      await workspace.setMangaPin(confirmed);
+      if (!current() || confirmed == null) return;
+      await service.workspace.setMangaPin(confirmed);
+      // 设置成功即收紧保护，即使写入期间已切入后台。
+      service.mangaPinEnabled = true;
     }
-    service.mangaPinEnabled = !disable;
-    if (!mounted) return;
+    if (!mounted || !current()) return;
     showCampusToast(context, disable ? '漫画密码锁已关闭' : enabled ? '漫画密码已修改' : '漫画密码锁已开启');
   }
 
@@ -359,7 +364,7 @@ class _SecurityState extends _SettingsState<MangaSecuritySettingsPage, _Security
     return [
       group('隐私', [
         toggle('无痕模式', CampusIcons.hatGlasses, reader.incognito,
-            (v) => run(() => workspace.saveReaderPreferences(reader.copyWith(incognito: v)))),
+            (v) => run(() => widget.service.setIncognito(v), notify: false)),
         if (campusIos)
           const MangaSettingRow(label: '防截屏', icon: CampusIcons.privacy, subtitle: 'iOS 不支持阻止系统截屏')
         else
@@ -367,7 +372,7 @@ class _SecurityState extends _SettingsState<MangaSecuritySettingsPage, _Security
             MangaSecureScreenMode.off: '关闭',
             MangaSecureScreenMode.incognito: '仅无痕与凭据页',
             MangaSecureScreenMode.always: '漫画全程开启',
-          }, (v) => save(s.copyWith(secureScreenMode: v))),
+          }, (v) => run(() => widget.service.setSecureScreenMode(v), notify: false)),
       ]),
       if (!campusIos && s.secureScreenMode == MangaSecureScreenMode.off)
         Padding(
@@ -390,6 +395,33 @@ class _SecurityState extends _SettingsState<MangaSecuritySettingsPage, _Security
   }
 }
 
+// 更多与高级设置共用确认。原生弹窗可以跨过后台锁屏，重新解锁也不能沿用旧确认。
+Future<void> confirmMangaClearData(
+  BuildContext context,
+  MangaService service,
+  ToolboxRuntime runtime,
+  Future<void> Function() clear,
+) async {
+  final lock = service.lockRevision;
+  final restore = service.restoreRevision;
+  bool current() => context.mounted && service.mangaUnlocked &&
+      mangaCanAct(context, service, restore, lockRevision: lock);
+  if (!current()) return;
+  final module = runtime.module(MangaService.serviceId);
+  if (module == null || module.openService == null) {
+    showCampusToast(context, '无法确认清除范围，请从百宝箱重新打开漫画');
+    return;
+  }
+  final agreed = await showCampusConfirm(
+    context,
+    title: '清除漫画数据？',
+    message: '会删除本机保存的${toolboxClearedData(module)}；已保存到相册或下载目录的文件保留。',
+    action: '清除',
+    destructive: true,
+  );
+  if (agreed && current()) await clear();
+}
+
 class MangaAdvancedSettingsPage extends _SettingsPage {
   const MangaAdvancedSettingsPage({super.key, required super.runtime, required super.service, required this.onClearData});
 
@@ -406,11 +438,23 @@ class _AdvancedState extends _SettingsState<MangaAdvancedSettingsPage, MangaLibr
   @override
   Future<MangaLibraryPreferences> load() => workspace.preferences();
 
-  Future<void> _confirm(String label, String detail, Future<String> Function() task) async {
+  Future<void> _confirm(String label, String detail, Future<String> Function(MangaService) task) async {
+    final service = widget.service;
+    final current = _guardSettings(service);
+    if (!current()) return;
     final ok = await showCampusConfirm(context, title: '$label？', message: detail, action: '确认', destructive: true);
-    if (!mounted || !ok) return;
-    final result = await task();
-    if (mounted) showCampusToast(context, result);
+    if (!ok || !current()) return;
+    final result = await task(service);
+    if (mounted && current()) showCampusToast(context, result);
+  }
+
+  Future<void> _clear() {
+    final service = widget.service;
+    final runtime = widget.runtime;
+    return confirmMangaClearData(context, service, runtime, () async {
+      if (!mounted || !identical(widget.service, service) || !identical(widget.runtime, runtime)) return;
+      await widget.onClearData(context);
+    });
   }
 
   Future<void> _rebuild(Future<int> Function() task) async {
@@ -421,13 +465,12 @@ class _AdvancedState extends _SettingsState<MangaAdvancedSettingsPage, MangaLibr
   @override
   List<Widget> sections(MangaLibraryPreferences p) => [
     group('会话与书架', [
-      action('清除全部图源验证会话', CampusIcons.erase, () => _confirm('清除全部验证会话', '下次访问图源时可能需要重新验证。', () async {
-        final count = await workspace.clearAllSourceSessions();
+      action('清除全部图源验证会话', CampusIcons.erase, () => _confirm('清除全部验证会话', '下次访问图源时可能需要重新验证。', (service) async {
+        final count = await service.workspace.clearAllSourceSessions();
         return '已清除 $count 个验证会话';
       })),
-      action('重置书架筛选与排序', CampusIcons.restore, () => _confirm('重置书架筛选与排序', '保留封面布局和仅限已下载设置。', () async {
-        final service = widget.service;
-        await workspace.savePreferences(clearMangaFilters(p, resetSorting: true));
+      action('重置书架筛选与排序', CampusIcons.restore, () => _confirm('重置书架筛选与排序', '保留封面布局和仅限已下载设置。', (service) async {
+        await service.editLibraryPreferences((latest) => clearMangaFilters(latest, resetSorting: true));
         service.resetLibraryFilters();
         return '已重置书架筛选与排序';
       }), notify: false),
@@ -440,7 +483,7 @@ class _AdvancedState extends _SettingsState<MangaAdvancedSettingsPage, MangaLibr
       MangaSettingRow(
         label: '清除全部漫画数据',
         icon: CampusIcons.delete,
-        onTap: () => widget.onClearData(context),
+        onTap: _clear,
         trailing: CampusIcon(CampusIcons.warning, color: CampusPalette.of(context).danger),
       ),
     ]),

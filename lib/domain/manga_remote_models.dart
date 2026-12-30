@@ -114,8 +114,9 @@ Uri mangaHttpsOrigin(String raw, {bool allowPrivateNetwork = false}) {
 }
 
 // 队列错误可能隔日查看，保留冷却截止的完整日期与秒数。
+const _retryPrefix = '图源限流，请在';
 String mangaRetryMessage(DateTime until) =>
-    '图源限流，请在${formatCampusDate(campusInstant(until))} ${formatCampusClock(until, seconds: true)} 后重试';
+    '$_retryPrefix${formatCampusDate(campusInstant(until))} ${formatCampusClock(until, seconds: true)} 后重试';
 
 enum MangaRemoteKind {
   suwayomi('Suwayomi'),
@@ -375,6 +376,34 @@ enum MangaDownloadStatus {
   cancelled,
 }
 
+/// 队列只持久化这些脱敏提示。旧版任务与重启后的任务共用同一份映射。
+enum MangaDownloadFailureReason {
+  unauthorized(MangaErrorCode.unauthorized, '请更新图源认证信息后重试'),
+  challengeRequired(MangaErrorCode.challengeRequired, '图源要求验证'),
+  noSpace(MangaErrorCode.noSpace, '离线空间不足，请清理或调高配额'),
+  rateLimited(MangaErrorCode.rateLimited, '图源限流，请稍后重试'),
+  timeout(MangaErrorCode.timeout, '下载超时'),
+  restricted(MangaErrorCode.restricted, '图源访问受限'),
+  corrupt(MangaErrorCode.corrupt, '下载内容不完整或格式异常'),
+  externalStorageUnavailable(MangaErrorCode.externalStorageUnavailable, '外部存储目录不可用，请检查授权'),
+  conflict(MangaErrorCode.conflict, '外部目录已有同名章节'),
+  other(null, '下载失败，请检查图源和剩余空间');
+
+  const MangaDownloadFailureReason(this._code, this.message);
+  final MangaErrorCode? _code;
+  final String message;
+
+  static MangaDownloadFailureReason fromCode(MangaErrorCode? code) =>
+      values.firstWhere((item) => item._code == code, orElse: () => other);
+
+  static MangaDownloadFailureReason? _fromStored(MangaDownloadStatus status, String? error) {
+    if (status == MangaDownloadStatus.authRequired) return unauthorized;
+    if (status != MangaDownloadStatus.failed || error == null) return null;
+    if (error.startsWith(_retryPrefix)) return rateLimited;
+    return values.firstWhere((item) => item.message == error, orElse: () => other);
+  }
+}
+
 /// 读后删除时随队列广播本批实际移除的索引。清空终态后任务列表可能完全不变。
 final class MangaDownloadSnapshot extends UnmodifiableListView<MangaDownloadTask> {
   MangaDownloadSnapshot(Iterable<MangaDownloadTask> tasks, {required Map<int, Set<int>> removedByBook})
@@ -399,7 +428,8 @@ final class MangaDownloadTask {
     this.completedPages = 0,
     this.totalPages = 0,
     this.bytes = 0,
-    this.error,
+    this._error,
+    this._failureReason,
   });
 
   final int chapterId;
@@ -413,7 +443,12 @@ final class MangaDownloadTask {
   final int completedPages;
   final int totalPages;
   final int bytes;
-  final String? error;
+  final String? _error;
+  final MangaDownloadFailureReason? _failureReason;
+
+  String? get error => _error ?? _failureReason?.message;
+  MangaDownloadFailureReason? get failureReason =>
+      _failureReason ?? MangaDownloadFailureReason._fromStored(status, _error);
 
   bool get running => switch (status) {
     MangaDownloadStatus.queued ||
@@ -431,6 +466,7 @@ final class MangaDownloadTask {
     int? totalPages,
     int? bytes,
     String? error,
+    MangaDownloadFailureReason? failureReason,
     bool clearError = false,
     DateTime? updatedAt,
   }) => MangaDownloadTask(
@@ -444,7 +480,9 @@ final class MangaDownloadTask {
     completedPages: completedPages ?? this.completedPages,
     totalPages: totalPages ?? this.totalPages,
     bytes: bytes ?? this.bytes,
-    error: clearError ? null : error ?? this.error,
+    // 文案与原因一起替换。仅改序、更新进度时保留原有配对。
+    error: clearError ? null : error ?? (failureReason == null ? _error : null),
+    failureReason: clearError ? null : failureReason ?? (error == null ? _failureReason : null),
     updatedAt: updatedAt ?? this.updatedAt,
   );
 }

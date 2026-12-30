@@ -10,14 +10,18 @@ import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_query.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
+import 'package:superxd/domain/manga_widget.dart';
+import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_rows.dart';
+import 'package:superxd/local/manga_sync_vault.dart' show MemoryMangaSyncKeyVault;
 import 'package:superxd/local/manga_workspace.dart';
 
 /// 不同书可复用章节 URL，章节号和源顺序相反。
@@ -630,6 +634,86 @@ void main() {
     expect(published, ['第1话', '第3话']);
   });
 
+  test('本地工作区转发更新筛选、跨页游标与校园日整组查询', () async {
+    final db = MangaDatabase(path.join(root.path, 'manga.db'));
+    await db.open();
+    final id = await _seed(db, '更新', dateAdded: 1);
+    await db.raw.update('chapter', {'bookmark': 1}, where: 'chapter_number<>2');
+    await db.close();
+    final workspace = await openLocalMangaWorkspace(root);
+    addTearDown(workspace.close);
+    final activity = workspace as MangaActivityWorkspacePort;
+    const filter = MangaUpdateFilter(bookmarked: true);
+    final first = await activity.recentUpdatesPage(days: 1, limit: 1, filter: filter, beforeMs: 30);
+    expect(first.items.single.chapterNumber, 3);
+    expect(first.hasMore, isTrue);
+    final last = await activity.recentUpdatesPage(
+      days: 1, limit: 1, filter: filter, beforeMs: first.beforeMs, after: first.nextCursor,
+    );
+    expect((last.items.single.chapterNumber, last.hasMore), (1, false));
+    final group = await activity.updatesForBookDay(
+      DateTime.utc(1970), id, days: 1, filter: filter, beforeMs: first.beforeMs,
+    );
+    expect(group.map((e) => e.chapterId), [first.items.single.chapterId, last.items.single.chapterId]);
+  });
+
+  test('清空历史已提交时明确报告卡片失败，单独重试读取新进度并遵守密码锁', () async {
+    final error = StateError('卡片不可用');
+    final cards = <MangaWidgetSnapshot>[];
+    var fail = false;
+    final workspace = await openLocalMangaWorkspace(
+      root,
+      syncKeyVault: MemoryMangaSyncKeyVault(),
+      onWidgetChanged: (card) async {
+        if (fail) throw error;
+        cards.add(card);
+      },
+    );
+    addTearDown(workspace.close);
+    final activity = workspace as MangaActivityWorkspacePort;
+    final dir = await Directory(path.join(root.path, 'local', '星图', '第一话')).create(recursive: true);
+    await File('test/fixtures/manga_native/page.png').copy(path.join(dir.path, '1.png'));
+    await workspace.scanLocal();
+    final id = (await workspace.library()).single.id;
+    final session = await workspace.openChapter((await workspace.chapters(id)).single.id);
+    addTearDown(() async => session.onClose?.call());
+    Future<void> read(int sequence) async {
+      final outcome = await workspace.commitReadingProgress(MangaReaderProgressCommit(
+        chapterId: session.chapter.id,
+        anchor: MangaChapterAnchor(pageIndex: 0, revision: session.revision, sequence: sequence),
+        readAt: 1000 * sequence,
+        readDuration: 100,
+      ));
+      expect(outcome, MangaWriteOutcome.applied);
+    }
+    await read(1);
+    expect(cards.last.mangaId, id);
+    fail = true;
+    await expectLater(workspace.clearHistory(), throwsA(
+      isA<MangaHistoryWidgetSyncException>().having((e) => e.cause, 'cause', same(error)),
+    ));
+    expect(await workspace.history(), isEmpty);
+    await expectLater(activity.syncReadingWidget(), throwsA(same(error)));
+    fail = false;
+    await activity.syncReadingWidget();
+    expect(cards.last.hasReading, isFalse);
+    await read(2);
+    await workspace.setMangaPin('1234');
+    await activity.syncReadingWidget();
+    expect((cards.last.title, cards.last.mangaId, cards.last.hasReading), ('', null, false));
+    await workspace.clearMangaPin();
+    cards.clear();
+    await activity.syncReadingWidget();
+    expect((cards.single.mangaId, cards.single.updatedAtMs), (id, 2000));
+    expect((await workspace.history()).single.readAt, 2000);
+    final ids = {id};
+    final reset = activity.resetHistoryBooks(ids);
+    ids.clear();
+    await reset;
+    expect(await workspace.history(), isEmpty);
+    expect(cards.last.hasReading, isFalse);
+  });
+
   test('工作区同目录拒绝重复打开，关闭等待已入队任务，单次失败不截断队列', () async {
     final first = await openLocalMangaWorkspace(root);
     addTearDown(first.close);
@@ -757,6 +841,8 @@ void main() {
       await workspace.deleteCategory(category);
       final plan = await workspace.inspectBackup(backup);
       expect(plan.report.metadata.backupCategories.single.name, '样本');
+      // 重发续读卡不改变书库，已预检的备份仍可确认。
+      await (workspace as MangaActivityWorkspacePort).syncReadingWidget();
       await workspace.restoreBackup(plan);
       expect((await workspace.categories()).last.name, '样本');
       expect(
@@ -1361,6 +1447,81 @@ void main() {
         await numbers(const MangaChapterFilter(unread: MangaFilter.exclude)),
         [2],
       );
+    });
+
+    test('历史在分页前按折叠书名、原字形和折叠后的章名搜索，投影最新章和收藏状态', () async {
+      final first = await _seed(db, '雲上', readAt: 100, favorite: false);
+      final second = await _seed(db, '云下', readAt: 200);
+      await db.raw.update('chapter', {'name': '第６８話 Extra', 'is_read': 1},
+          where: 'manga_id=? AND chapter_number=3', whereArgs: [first]);
+      await db.raw.update('chapter', {'name': '第68话 EXTRA'},
+          where: 'manga_id=? AND chapter_number=3', whereArgs: [second]);
+      final records = await db.history(query: ' 第６８話 ');
+      expect(records.map((r) => (r.mangaId, r.read, r.favorite)), [(second, false, true), (first, true, false)]);
+      expect((await db.history(query: 'EXTRA', offset: 1, limit: 1)).single.mangaId, first);
+      await db.raw.update('chapter', {'name': 'ＥＸＴＲＡ'},
+          where: 'manga_id=? AND chapter_number=3', whereArgs: [first]);
+      expect((await db.history(query: ' ＥＸＴＲＡ ')).map((r) => r.mangaId), [second, first]);
+      expect((await db.history(query: '云上')).single.mangaId, first);
+      expect(await db.history(query: '第2话'), isEmpty);
+    });
+
+    for (final local in [true, false]) {
+      test('历史离线可读性与续读一致，${local ? '本地' : '远端'}整书仅剩较早的已读章，排除隐藏章和受限章', () async {
+        final id = await _seed(db, '星图', readAt: 100);
+        await db.savePreferences(const MangaLibraryPreferences(downloadedOnly: true));
+        if (!local) await db.raw.update('manga', {'source_id': '42'});
+        Future<void> check(bool available) async {
+          final recent = (await db.history()).single;
+          expect(recent.chapterName, '第3话');
+          expect(recent.offlineReadable, available);
+          final book = (await db.manga(id))!;
+          expect(book.resume != null, recent.offlineReadable);
+          if (available) expect((book.resume!.chapterName, book.resume!.restart), ('第2话', true));
+        }
+        await check(false);
+        await db.raw.update('chapter', {'page_count': 0, 'is_read': 1, 'content_access': 1}, where: 'chapter_number=2');
+        if (!local) {
+          await check(false);
+          await db.raw.execute('''
+            INSERT INTO offline_chapter(chapter_id,manga_id,page_count,bytes,as_cbz,pinned,published_at)
+            SELECT id,manga_id,2,100,1,0,'2026-01-01T00:00:00Z' FROM chapter WHERE chapter_number=2''');
+        }
+        await db.setExcludedScanlators(id, {'甲'});
+        await check(true);
+        await db.setExcludedScanlators(id, {'甲', '乙'});
+        await check(false);
+        await db.setExcludedScanlators(id, {});
+        await db.raw.update('chapter', {'content_access': 2}, where: 'chapter_number=2');
+        await check(false);
+      });
+    }
+
+    test('整书批量移除跨片失败全部回滚，成功只重置所选书的历史时刻与摘要', () async {
+      final first = await _seed(db, '星图', readAt: 200);
+      final other = await _seed(db, '保留', readAt: 100);
+      final last = await _seed(db, '星海', readAt: 300);
+      final batch = db.raw.batch();
+      final padding = {for (var i = 1; i <= 199; i++) i + 100};
+      for (final id in padding) {
+        batch.insert('manga', {'id': id, 'source_id': '0', 'remote_url': 'book$id', 'favorite': 0});
+      }
+      batch.insert('manga_reading_daily', {
+        'day': '2026-12-29', 'duration_ms': 18000, 'pages_read': 9, 'chapters_completed': 0, 'sessions': 3,
+      });
+      await batch.commit(noResult: true);
+      final daily = await db.raw.query('manga_reading_daily');
+      await expectLater(db.resetHistoryBooks({first, ...padding, -1}), throwsStateError);
+      expect((await db.history()).map((r) => r.mangaId), [last, first, other]);
+      expect((await summary(first)).lastRead, 202);
+      await db.resetHistoryBooks({first, ...padding, last});
+      expect((await db.history()).single.mangaId, other);
+      expect((await summary(first)).lastRead, 0);
+      expect((await summary(last)).lastRead, 0);
+      expect((await summary(other)).lastRead, 102);
+      final rows = await db.raw.rawQuery('SELECT COUNT(*) AS n,SUM(read_duration) AS total FROM history WHERE read_at=0');
+      expect(rows.single, {'n': 6, 'total': 12000});
+      expect(await db.raw.query('manga_reading_daily'), daily);
     });
 
     test('历史按书取最近章，单章与整书重置保留时长，清空时删除', () async {

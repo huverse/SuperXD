@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -19,6 +20,7 @@ import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
+import 'package:superxd/local/manga_source_vault.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_theme.dart';
@@ -46,6 +48,18 @@ const _key = 'synthetic-key';
 const _thumbnail = '/api/v1/series/s1/thumbnail';
 
 Finder _sourceActions(String id) => find.descendant(of: find.byKey(ValueKey(id)), matching: find.byTooltip('图源操作'));
+
+class _Sessions extends MapView<String, String> {
+  _Sessions() : super({});
+
+  final writes = <String>[];
+
+  @override
+  void operator []=(String key, String value) {
+    if (key.startsWith('session.')) writes.add(key);
+    super[key] = value;
+  }
+}
 
 class _Network implements NetworkPolicy {
   NetworkMode mode = NetworkMode.online;
@@ -140,6 +154,7 @@ void main() {
   late Directory manga;
   late ToolboxRuntime runtime;
   late MemoryMangaRemoteVault vault;
+  late _Sessions sessions;
   late _Komga server;
   late _Network network;
   late FakeTransfer transfer;
@@ -172,6 +187,7 @@ void main() {
       ),
     );
     await downloads.initialize();
+    sessions = _Sessions();
     server = _Komga();
     network = _Network();
     vault = MemoryMangaRemoteVault();
@@ -185,6 +201,7 @@ void main() {
         base,
         cacheDirectory: cacheDirectory,
         vault: vault,
+        sourceVault: MemoryMangaSourceVault(sessions),
         client: MockClient(server.handle),
         network: network,
       ),
@@ -278,7 +295,7 @@ void main() {
     expect(server.requests, isEmpty);
   });
 
-  checkPage('历史行右侧可直接续读最近章节', (tester) async {
+  checkPage('历史行点正文直接续读最近章节，尾槽仅有更多菜单', (tester) async {
     tester.view.physicalSize = const Size(320, 700);
     await importBook(tester);
     final id = (await tester.resolve(workspace.library())).single.id;
@@ -294,14 +311,15 @@ void main() {
     await tester.resolve(workspace.saveReaderPreferences(const MangaReaderPreferences(keepScreenOn: false)));
     await open(tester, largeText: true);
     await tester.tapWhenReady(find.text('历史'));
-    await tester.see(find.byTooltip('删除历史'));
-    expect(find.byIcon(CampusIcons.resume), findsOneWidget);
-    await tester.tapWhenReady(find.byTooltip('继续阅读'));
+    await tester.see(find.byTooltip('历史记录操作'));
+    expect(find.byIcon(CampusIcons.resume), findsNothing);
+    expect(find.byIcon(CampusIcons.delete), findsNothing);
+    await tester.tapWhenReady(find.text('本机星海'));
     final viewport = find.byType(MangaReaderViewport);
     await tester.see(viewport);
     expect(tester.widget<MangaReaderViewport>(viewport).controller.session?.chapter.id, chapter.id);
     await tester.tapWhenReady(find.byTooltip('返回'));
-    await tester.see(find.byTooltip('删除历史'));
+    await tester.see(find.byTooltip('历史记录操作'));
   });
 
   checkPage('书架只有一本时分享面板按内容收紧', (tester) async {
@@ -317,6 +335,7 @@ void main() {
   });
 
   checkPage('填写图源时不外发，点击连接并保存后可搜索、加入书架并同步章节', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await open(tester);
     await addSource(tester);
     expect(server.requests, isEmpty);
@@ -509,9 +528,9 @@ void main() {
     await tester.tapWhenReady(find.byTooltip('返回'));
     await tester.until(() => reader.session == null, '退出阅读后释放离线副本');
     await tester.tapWhenReady(find.text('历史'));
-    await tester.see(find.byTooltip('删除历史'));
+    await tester.see(find.byTooltip('历史记录操作'));
     await tester.resolve(workspace.deleteOfflineChapter(first.id));
-    await tester.tapWhenReady(find.byTooltip('继续阅读'));
+    await tester.tapWhenReady(find.text(_title));
     await tester.see(find.text('暂无可读的离线章节'));
     expect(viewport, findsNothing);
     expect(server.requests, isEmpty);
@@ -672,6 +691,115 @@ void main() {
     expect((await tester.resolve(workspace.downloadPreferences())).deleteAfterRead, isTrue);
     expect(server.requests, isEmpty);
   });
+
+  checkPage('新建自托管图源验证仅写入本次草稿编号，验证后完成连接和保存', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    const channel = MethodChannel('superxd/manga_challenge');
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      server.verifyPath = null;
+      return {'completed': true, 'cookies': {'books.example.org': 'token=sample'}};
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await open(tester);
+    await addSource(tester);
+    server.verifyPath = '/api/v1/series';
+    await tester.tapWhenReady(find.text('连接并保存'));
+    final id = await savedSource(tester);
+    expect(sessions.writes, ['session.$id']);
+    expect(server.requests, hasLength(2));
+    expect(server.requests.last.headers['cookie'], 'token=sample');
+  });
+
+  for (final entry in ['目录', '全局搜源', '阅读器', '编辑图源']) {
+    for (final scenario in ['正常解锁', '恢复备份', '移除实例', '扩展变更']) {
+      checkPage('$entry 验证在暂停时完成，PIN 超时后$scenario', (tester) async {
+        const id = 'synthetic-komga';
+        const channel = MethodChannel('superxd/manga_challenge');
+        final change = tester.binding.handleAppLifecycleStateChanged;
+        change(AppLifecycleState.resumed);
+        final result = Completer<Object>();
+        var opens = 0;
+        messenger.setMockMethodCallHandler(channel, (call) {
+          opens++;
+          return result.future;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        await tester.resolve(register());
+        await tester.resolve(workspace.saveReaderPreferences(const MangaReaderPreferences(keepScreenOn: false)));
+        await open(tester);
+        await tester.tapWhenReady(find.text('浏览'));
+        final service = await tester.resolve(runtime.service<MangaService>('manga'));
+        await tester.resolve(workspace.setMangaPin('2468'));
+        service.mangaPinEnabled = true;
+        if (entry == '全局搜源') {
+          await tester.tapWhenReady(find.byTooltip('全局搜源'));
+          await tester.enter('搜索漫画', '星图');
+        } else if (entry == '阅读器') {
+          await tester.tapWhenReady(find.text(_name));
+          await tester.tapWhenReady(find.text(_title));
+        } else if (entry == '编辑图源') {
+          await tester.tapWhenReady(_sourceActions(id));
+          await tester.tapWhenReady(find.text('编辑图源'));
+        }
+        final path = entry == '阅读器' ? '/api/v1/books/b1/pages' : '/api/v1/series';
+        final requests = server.requests.where((r) => r.url.path == path);
+        server.verifyPath = path;
+        await tester.tapWhenReady(switch (entry) {
+          '全局搜源' => find.byTooltip('搜索'),
+          '阅读器' => find.text('开始阅读'),
+          '编辑图源' => find.text('连接并保存'),
+          _ => find.text(_name),
+        });
+        if (entry != '编辑图源') await tester.tapWhenReady(find.text('进行验证'));
+        await tester.until(() => opens == 1, '原生验证窗口已打开');
+
+        void expectPending() {
+          expect(sessions.writes, isEmpty);
+          expect(requests, hasLength(1));
+        }
+
+        change(AppLifecycleState.inactive);
+        change(AppLifecycleState.hidden);
+        change(AppLifecycleState.paused);
+        try {
+          await tester.pump(const Duration(minutes: 2));
+          server.verifyPath = null;
+          result.complete({'completed': true, 'cookies': {'books.example.org': 'token=sample'}});
+          await tester.pump();
+          expectPending();
+        } finally {
+          change(AppLifecycleState.hidden);
+          change(AppLifecycleState.inactive);
+          change(AppLifecycleState.resumed);
+        }
+        await tester.see(find.text('漫画已锁定'));
+        expect(service.mangaUnlocked, isFalse);
+        expectPending();
+        if (scenario == '恢复备份') service.refresh(restored: true);
+        if (scenario == '移除实例') await tester.resolve(workspace.removeRemoteServer(id));
+        if (scenario == '扩展变更') service.refreshExtensions();
+        for (final digit in '2468'.split('')) {
+          await tester.tap(find.text(digit));
+          await tester.pump();
+        }
+        await tester.tapWhenReady(find.text('解锁'));
+        await tester.until(() => service.mangaUnlocked, '通过 PIN');
+        if (scenario == '正常解锁') {
+          await tester.until(() => requests.length == 2, '重放验证前的请求');
+          expect(requests.last.headers['cookie'], 'token=sample');
+          expect(sessions.writes, ['session.$id']);
+          if (entry == '编辑图源') await tester.see(_sourceActions(id));
+          if (entry == '阅读器') await tester.see(find.byType(MangaReaderViewport));
+          if (entry == '目录' || entry == '全局搜源') await renderedCover(tester);
+        } else {
+          await tester.resolve(workspace.allSources());
+          await tester.pump(const Duration(seconds: 1));
+          expectPending();
+        }
+        expect(opens, 1);
+      });
+    }
+  }
 
   checkPage('全局搜源可在验证窗口取消，完成后只重放要求验证的图源', (tester) async {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);

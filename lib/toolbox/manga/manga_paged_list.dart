@@ -33,6 +33,13 @@ bool Function() mangaListGuard(BuildContext context) {
       (list.mounted && list.widget.active && !list._blocked && list._generation == generation));
 }
 
+// 当前窗口尾日可能还没加载完成，日期头此时省略计数。
+bool mangaListHasMore(BuildContext context) =>
+    context.findAncestorStateOfType<_MangaPagedListState<Object?>>()?._more ?? false;
+
+bool mangaListHasPrevious(BuildContext context) =>
+    context.findAncestorStateOfType<_MangaPagedListState<Object?>>()?._shown.previous != null;
+
 // 详情单选时还有「标记此前已读」或离线刷新，书架与更新则给无痕图标留位。
 String mangaSelectionTitle(BuildContext context, int count, String unit, {bool extraAction = false}) {
   final title = '已选 $count $unit';
@@ -46,6 +53,16 @@ String mangaSelectionTitle(BuildContext context, int count, String unit, {bool e
   return needed <= width ? title : '$count $unit';
 }
 
+/// 游标由调用页解释，可同时携带本轮固定的查询上界。firstCursor 用于回填首窗。
+class MangaPagedCursorPage<T> {
+  const MangaPagedCursorPage({required this.items, required this.hasMore, this.nextCursor, this.firstCursor});
+
+  final List<T> items;
+  final bool hasMore;
+  final Object? nextCursor;
+  final Object? firstCursor;
+}
+
 /// 书架、历史与更新共享按需加载。每次只取下一页，单次驻留有上限。
 class MangaPagedList<T> extends StatefulWidget {
   const MangaPagedList({
@@ -56,6 +73,13 @@ class MangaPagedList<T> extends StatefulWidget {
     required this.load,
     required this.sliverBuilder,
     required this.emptyBuilder,
+    this.loadCursor,
+    this.idOf,
+    this.appendPaused = false,
+    this.canChangeWindow,
+    this.showSearchField = true,
+    this.externalQuery,
+    this.incognito = false,
     this.onItemsChanged,
     this.onReload,
     this.header,
@@ -72,6 +96,14 @@ class MangaPagedList<T> extends StatefulWidget {
   final bool searching;
   final String hint;
   final Future<List<T>> Function(String query, int offset, int limit) load;
+  // 有游标时优先按游标读整页；旧接口仍多取一行以判定末页。
+  final Future<MangaPagedCursorPage<T>> Function(Object? after, int limit)? loadCursor;
+  final Object Function(T)? idOf;
+  final bool appendPaused;
+  final bool Function()? canChangeWindow;
+  final bool showSearchField;
+  final String? externalQuery;
+  final bool incognito;
   final Widget Function(BuildContext context, List<T> items) sliverBuilder;
   final Widget Function(BuildContext context, String query) emptyBuilder;
   // 顶栏批量操作跟随已加载范围。换组期间保留旧画面，但不能选中上组条目。
@@ -94,6 +126,18 @@ class MangaPagedList<T> extends StatefulWidget {
 
 enum _PageRequest { append, reload, change }
 
+// 每窗只留边界与滚动锚点，回退后释放后面的窗口。consumed 按去重前的原始行数计。
+class _Window {
+  _Window({this.previous, this.offset = 0, this.start});
+
+  final _Window? previous;
+  final int offset;
+  Object? start;
+  Object? end;
+  int consumed = 0;
+  double tailGap = 0;
+}
+
 class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
   static const _page = 60;
   static const _window = 10 * _page;
@@ -104,8 +148,9 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
   late ScrollController _scroll;
   Timer? _debounce;
   String _query = '';
-  int _start = 0;
-  int _shownStart = 0;
+  String get _input => (widget.externalQuery ?? _search.text).trim();
+  _Window _shown = _Window();
+  late _Window _target = _shown;
   int _generation = 0;
   late int _restoreRevision;
   bool _more = true;
@@ -123,7 +168,8 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     widget.service.addListener(_reload);
     _search.addListener(_changed);
     _attach();
-    if (widget.searching) _focus.requestFocus();
+    _query = _input;
+    if (widget.searching && widget.showSearchField) _focus.requestFocus();
     unawaited(_load());
   }
 
@@ -149,19 +195,25 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
       _restoreRevision = widget.service.restoreRevision;
       widget.service.addListener(_reload);
     }
-    if (widget.searching != oldWidget.searching) {
-      if (widget.searching) {
+    if ((widget.searching && widget.showSearchField) != (oldWidget.searching && oldWidget.showSearchField)) {
+      if (widget.searching && widget.showSearchField) {
         _focus.requestFocus();
       } else {
         _search.clear();
       }
     }
     if (widget.service != oldWidget.service) {
-      _goTo(0, clear: true);
-    } else if (widget.filter != oldWidget.filter || (!widget.searching && _query.isNotEmpty)) {
+      _goTo(_Window(), clear: true);
+    } else if (widget.filter != oldWidget.filter || (widget.loadCursor == null) != (oldWidget.loadCursor == null)) {
       _refresh();
+    } else if (_input != _query) {
+      _goTo(_Window(), debounce: widget.searching);
     } else if (widget.projection != oldWidget.projection || (_dirty && widget.active)) {
       _reload();
+    } else if ((oldWidget.appendPaused && !widget.appendPaused) || (!oldWidget.active && widget.active)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _scroll.hasClients) _nearEnd();
+      });
     }
   }
 
@@ -176,9 +228,9 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
   }
 
   void _changed() {
-    if (!widget.searching || _search.text.trim() == _query) return;
+    if (!widget.searching || !widget.showSearchField || _input == _query) return;
     // 防抖只推迟查库，输入变化当下就让旧响应、旧行与全选失效。
-    _goTo(0, debounce: true);
+    _goTo(_Window(), debounce: true);
   }
 
   // 书签和笔记等原地更新不改变搜索范围。旧列表保留到新数据到齐，避免滚动位置
@@ -190,15 +242,15 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     // 影子库恢复可以复用旧 id，不让用户继续点击上一代的书或章节。
     if (_restoreRevision != widget.service.restoreRevision) {
       _restoreRevision = widget.service.restoreRevision;
-      return _goTo(0, clear: true);
+      return _goTo(_Window(), clear: true);
     }
-    if (_query != _search.text.trim()) return _refresh();
-    if (_request == _PageRequest.change) return _goTo(_start);
+    if (_query != _input) return _refresh();
+    if (_request == _PageRequest.change) return _goTo(_target);
     _beginReplacement(_PageRequest.reload);
     _loadReplacement();
   }
 
-  void _refresh() => _goTo(0);
+  void _refresh() => _goTo(_Window());
 
   void _itemsChanged(List<T> items) {
     if (widget.onItemsChanged == null) return;
@@ -228,14 +280,14 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     }
   }
 
-  void _goTo(int start, {bool clear = false, bool debounce = false}) {
+  void _goTo(_Window target, {bool clear = false, bool debounce = false}) {
     _dirty = !widget.active;
-    _query = _search.text.trim();
-    _start = start;
+    _query = _input;
+    _target = target;
     _beginReplacement(_PageRequest.change);
     if (clear || _dirty) {
       _items.clear();
-      _shownStart = 0;
+      _shown = _Window();
     }
     if (_dirty) return;
     _restoreRevision = widget.service.restoreRevision;
@@ -258,7 +310,8 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
   }
 
   void _nearEnd() {
-    if (widget.active && !_loading && _more && !_failed && _items.length < _window && _scroll.position.extentAfter < 300) {
+    if (widget.active && !widget.appendPaused && !_loading && _more && !_failed &&
+        _shown.consumed < _window && _scroll.position.extentAfter < 300) {
       unawaited(_load());
     }
   }
@@ -267,27 +320,60 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     final generation = _generation;
     final replace = _request != _PageRequest.append;
     final freshPage = _request == _PageRequest.change;
+    final target = _target;
+    final backwards = freshPage && target == _shown.previous;
+    final appending = !replace && _items.isNotEmpty;
+    if (appending && widget.appendPaused) return;
     setState(() {
       _loading = true;
       _failed = false;
     });
     try {
-      // 多取一项判断末页，避免刚好满一窗时出现空的下一窗。
-      final offset = replace ? 0 : _items.length;
-      final target = !freshPage && replace && _items.isNotEmpty ? _items.length : _page;
+      // 首窗主动刷新时取消旧上界，回窗则用上次保存的上界，避免新数据把末尾挤走。
+      final reloading = _request == _PageRequest.reload;
+      var start = reloading && target.previous == null ? null : target.start;
+      var cursor = appending ? target.end : start;
+      var consumed = appending ? target.consumed : 0;
+      final goal = backwards ? _window : reloading ? target.consumed : consumed + 1;
       final next = <T>[];
+      final idOf = widget.idOf;
+      final seen = <Object>{if (appending && idOf != null) ..._items.map(idOf)};
+      final loadCursor = widget.loadCursor;
       var more = false;
       do {
-        final rows = await widget.load(_query, _start + offset + next.length, _page + 1);
-        if (!mounted || generation != _generation) return;
-        next.addAll(rows.take(_page));
-        more = rows.length > _page;
-      } while (more && next.length < target);
-      if (replace && next.isEmpty && _start > 0) return _refresh();
+        final List<T> rows;
+        if (loadCursor == null) {
+          final result = await widget.load(_query, target.offset + consumed, _page + 1);
+          if (!mounted || generation != _generation) return;
+          rows = result.length > _page ? result.sublist(0, _page) : result;
+          more = result.length > _page;
+        } else {
+          final limit = (_window - consumed).clamp(1, _page);
+          final page = await loadCursor(cursor, limit);
+          if (!mounted || generation != _generation) return;
+          rows = page.items;
+          more = page.hasMore;
+          if (rows.length > limit || (more && (rows.isEmpty || page.nextCursor == null || page.nextCursor == cursor))) {
+            throw StateError('漫画列表分页游标未推进或超出页长');
+          }
+          if (consumed == 0) start ??= page.firstCursor;
+          cursor = page.nextCursor;
+        }
+        if (appending && widget.appendPaused) {
+          setState(() => _loading = false);
+          return;
+        }
+        consumed += rows.length;
+        next.addAll(idOf == null ? rows : rows.where((row) => seen.add(idOf(row))));
+      } while (more && consumed < goal);
+      if (replace && next.isEmpty && target.previous != null) return _refresh();
       setState(() {
         if (replace) _items.clear();
         _items.addAll(next);
-        _shownStart = _start;
+        _shown = target
+          ..start = start
+          ..end = cursor
+          ..consumed = consumed;
         _more = more;
         _loading = false;
         _request = _PageRequest.append;
@@ -295,7 +381,11 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
       _itemsChanged(_items);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || generation != _generation || !_scroll.hasClients) return;
-        if (freshPage) _scroll.jumpTo(0);
+        if (backwards) {
+          _restoreTail(target, generation);
+        } else if (freshPage) {
+          _scroll.jumpTo(0);
+        }
         _nearEnd();
       });
     } catch (error, stack) {
@@ -309,9 +399,39 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
     }
   }
 
-  Widget _jump(int target, String label, IconData icon) => SliverToBoxAdapter(
+  // 不等高的行首次布局只有估算高度，跳转后再用尾部的实际高度校准。
+  void _restoreTail(_Window target, int generation, {bool correct = true}) {
+    final position = _scroll.position;
+    final offset = (position.maxScrollExtent - target.tailGap).clamp(position.minScrollExtent, position.maxScrollExtent);
+    if (position.pixels == offset || position.isScrollingNotifier.value) return;
+    _scroll.jumpTo(offset.toDouble());
+    if (correct) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && generation == _generation && _scroll.hasClients) {
+          _restoreTail(target, generation, correct: false);
+        }
+      });
+    }
+  }
+
+  bool _canJump(bool previous) =>
+      (previous || !widget.appendPaused) && (widget.canChangeWindow?.call() ?? true);
+
+  Widget _jump({required bool previous}) => SliverToBoxAdapter(
     child: Center(
-      child: FilledButton.icon(onPressed: _loading || _blocked ? null : () => _goTo(target), icon: CampusIcon(icon), label: Text(label)),
+      child: FilledButton.icon(
+        onPressed: _loading || _blocked || !_canJump(previous) ? null : () {
+          if (!_canJump(previous)) return;
+          if (previous) {
+            _goTo(_shown.previous!);
+          } else {
+            _shown.tailGap = _scroll.position.extentAfter;
+            _goTo(_Window(previous: _shown, offset: _shown.offset + _shown.consumed, start: _shown.end));
+          }
+        },
+        icon: CampusIcon(previous ? CampusIcons.previous : CampusIcons.next),
+        label: Text(previous ? '上一组' : '下一组'),
+      ),
     ),
   );
 
@@ -357,6 +477,7 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
                 focusNode: _focus,
                 hint: widget.hint,
                 enabled: widget.searchEnabled,
+                enableIMEPersonalizedLearning: !widget.incognito,
                 onSubmitted: (_) => _refresh(),
               ),
             ),
@@ -385,20 +506,26 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         slivers: [
           ?widget.refreshControl,
-          if (_shownStart > 0) _jump(_shownStart - _window, '上一组', CampusIcons.previous),
+          if (_shown.previous != null) _jump(previous: true),
           if (_items.isEmpty)
             _placeholder(context)
           else ...[
             ExcludeFocus(
               excluding: blocked,
-              child: SliverIgnorePointer(ignoring: blocked, sliver: widget.sliverBuilder(context, _items)),
+              child: SliverIgnorePointer(
+                ignoring: blocked,
+                sliver: Builder(
+                  key: ObjectKey(_shown),
+                  builder: (context) => widget.sliverBuilder(context, _items),
+                ),
+              ),
             ),
-            if (_failed && !blocked)
+            if (_failed && !blocked && !widget.appendPaused)
               SliverToBoxAdapter(child: CampusLoadError(message: '读取失败', onRetry: _load))
             else if (_loading && !blocked)
               const SliverToBoxAdapter(child: CampusLoading(label: '加载中'))
-            else if (_more && _items.length >= _window)
-              _jump(_shownStart + _window, '下一组', CampusIcons.next),
+            else if (_more && _shown.consumed >= _window)
+              _jump(previous: false),
           ],
           // 悬浮弹层自身已避让系统栏。
           if (widget.shrinkWrap)
@@ -412,7 +539,7 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
       mainAxisSize: widget.shrinkWrap ? MainAxisSize.min : MainAxisSize.max,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _searchBar(context),
+        if (widget.showSearchField) _searchBar(context),
         ?widget.header,
         Flexible(
           fit: widget.shrinkWrap ? FlexFit.loose : FlexFit.tight,
@@ -426,6 +553,11 @@ class _MangaPagedListState<T> extends State<MangaPagedList<T>> {
                 onPointerCancel: (event) => _pressed.remove(event.pointer),
                 child: list,
               ),
+              if (blocked && _loading && _debounce?.isActive != true)
+                Positioned(
+                  top: CampusGap.small,
+                  child: IgnorePointer(child: CampusLoader(key: ValueKey(_generation), size: 28)),
+                ),
               if (blocked && _failed) Positioned(top: 0, left: 0, right: 0, child: _retryBar(context)),
             ],
           ),

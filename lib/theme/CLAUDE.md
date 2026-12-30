@@ -6,6 +6,7 @@
 
 - 色彩与主题：
   - campus_palette.dart 的 CampusPalette 定义雾蓝、藕粉、暮紫、燕麦各自的深浅色。默认值见 local/display_settings.dart 的 defaultPaletteId，Android launch_background 与 iOS LaunchBackground 要一致，见 appearance_settings_test.dart。
+  - unreadMark 用于内容行的未读圆点，普通底与选中底对比度至少 3:1。带白字的底栏角标仍用 dangerFill。
   - accent 用于控件，与文字 primary 分离。dangerFill 用作破坏性底色。accentText、navAccent 和 attentionText 在对应实际底色上对比度至少 4.5:1。attention 用于只读插画，文字、图标和小点用 attentionText。tagColors 序号持久化，只能追加。
   - campus_tokens.dart 统一 CampusFontSize 与 CampusGap。新代码优先用令牌，theme 外的字号与间距字面量只减不增，由 code_conventions_test.dart 守护。
   - campus_tone.dart 提供 CampusTone，按 OKLCH 分调明度、彩度和色相，超 sRGB 则降彩度。红包主题和汉诺塔共用。
@@ -13,7 +14,7 @@
   - campusFieldGap 随浮标字号留空，campusSystemOverlay 保持系统栏透明。CampusScrollBehavior 弹性回弹、不拉伸玻璃，iOS 拖动收键盘。按压整块变暗不用水波。CampusBackground 仅作兼容。
   - campus_icons.dart 映射 Lucide（含教学评价 evaluation 与暂存 saveDraft）。反选用 invertSelection，与 replaceSchedule 共用替换图标及系统符号。CampusIcon 负责静态图标和 iOS 返回尖角，CampusMorphIcon 仅切换时挂形变。启动用 configureCampusIcons 与 precacheCampusMorphIcons。CampusMenuGlyph 自绘两长一短的侧栏图标。
 - 模块共用组件：
-  - campus_module_bar.dart 的 CampusModuleBar 处理返回、多选关闭和无痕图标，操作触区与视觉尺寸见类内决策。CampusModeTitle 按两种模式较长名称量宽，余宽不足切短名。CampusBarSearch 复用页面持有的控制器与焦点。
+  - campus_module_bar.dart 的 CampusModuleBar 处理返回、多选关闭和无痕图标，操作触区与视觉尺寸见类内决策。CampusModeTitle 按两种模式较长名称量宽，余宽不足切短名。CampusBarSearch 复用页面控制器与焦点，外壳接管返回时关闭 handleBack。
   - campus_tabs.dart 的 CampusTabs 按选中字重量宽，放不下时横滚并居中。PageController 驱动下划线，减少动画时只跟随选中项。
   - campus_setting_row.dart 的 CampusSettingGroup 统一组内列表与开关留白，长列表用 sliver 按需建行。CampusSettingRow 长状态折到下方，忙碌和不可用时禁用操作，破坏操作省略导航箭头。
   - campus_metrics.dart 的 CampusMetrics 按最宽指标整组改排。嵌入已有卡片用 content，读屏可提供完整值。
@@ -79,7 +80,7 @@
   - campus_surface.dart 的 CampusSurface 在边距足够时默认不裁剪，贴边内容抗锯齿裁剪。可点击或长按的卡片有按钮语义。campusSurfaceFill 常态 91% 不透明，无障碍时实色。
   - 纯列表卡用零内边距，长列表用 CampusSliverCard 和 CampusCardRow。留白放进行内，按压与选中贴合首尾外角，单行裁四角。独立行和弹层选项用 campus_theme.dart 的列表项圆角，见 campus_surface_test.dart。
   - campus_segmented.dart 的 CampusSegmented 用于两至三项单选。优先等宽，再按文字宽度分配，最后才省略。高度为触区加一行字的实际增量。拖动只在跨中点时重建文字，避免重复落位。轻微纵偏仍提交一次，重复点击选中段也触发 onSelected，供完整档重试。
-  - campus_search_field.dart 的 CampusSearchField 使用胶囊和占位文字，空框沿用紧凑前缀，有字时为清空按钮保留完整触区。调用方可传 focusNode 控制焦点。
+  - campus_search_field.dart 的 CampusSearchField 使用胶囊和占位文字，空框沿用紧凑前缀，有字时为清空按钮保留完整触区。调用方可传 focusNode 控制焦点。切换 enableIMEPersonalizedLearning 时仅为仍聚焦的搜索框恢复输入连接。
   - campus_fog_scroll.dart 的 CampusFogScroll 让侧栏内容向顶部渐隐。未滚入时不挂遮罩，完整玻璃档用 ProgressiveBlur，保持固定槽位。透明过渡或不支持着色器时只淡出，滚动区内不放玻璃。不要用分段模糊，文字经过会有硬边。
   - campus_field_table.dart：详情里的「标签 值」两列行 CampusFieldTable（左列次要色按最宽标签对齐，值可选中复制，空值的行不画）；课程详情与成绩详情共用。
   - campus_prose.dart：按行排版的长说明 CampusProse（带 parse 有界行解析缓存与单行 buildLine，供长文页面按段懒加载构建；splitOnEntry 判断鸿蒙进场状态，paragraph 按 runLength 个完整字符分段绘制，仍用一个段落换行和读屏，theme_components_test.dart 守护）：「1. 正文」编号悬挂缩进，「登录：正文」冒号前的段内小标题半粗，以冒号结尾的整行是小节标题；协议、隐私政策、首次同意弹窗与学习通同意说明共用，文字原样显示。
@@ -114,6 +115,8 @@
 - app_pr7_polish_test.dart 检查原地回读、菜单锚点、刷新互斥、原生符号与搜索框空态高度和清空触区。
 - navigation_drag_test.dart 覆盖底栏拖动、跨栏图文复用、光随指动、弹性回位、栏目数变化与同一面板内的操作条切换。campus_glass_test.dart 检查悬浮栏双影、各配色对比度及自绘头图切换渐隐时保留滚动位置。
 - campus_smart_reach_test.dart：握姿订阅、动画、嵌套分享、动态启用与页面载荷和临时文件生命周期。
+- campus_smart_reach.dart 的 CampusPrivacyGuard 共用防窥事件订阅和窗口租约，保持内容元素，每次遮罩信号推进 hideRevision 并取消在途指针，遮罩期间隔离指针、焦点与读屏。嵌套与焦点恢复见 campus_privacy_guard_test.dart。
+- campus_activity_theme_test.dart 检查未读点和选中日数量胶囊的合成对比度、输入法学习切换与外壳接管返回。
 - campus_glass_button_state_test.dart 检查圆钮与行内进度的弧线、读屏、合成对比度、动画收尾和浮层采样。
 - 玻璃与按钮：campus_glass_test.dart（含关闭档实色与显示自检、暂不可用的选择标签）、campus_glass_button_test.dart、campus_glass_menu_test.dart（锚点、限高、危险操作分隔、高对比度与下拉交互）。native_glass_test.dart 覆盖鸿蒙菜单和弹窗自绘、日期与外观通道，test_native_ui.mjs 覆盖原生日期颜色与回调、外观和材质能力。iOS 的系统组件分支也在 native_glass_test.dart（按 iOS 跑：系统弹窗、菜单的参数，开关滑杆与磨砂档、不建平台视图，系统底栏随推入与浮层交给原生的位置与显隐；原生长什么样只能在 iPhone 上看）。
 - 背景、配色与深色：atmosphere_test.dart（含 iOS 云雾每秒约 20 次、低电量停住、没人操作 8 秒停住与一碰接着走（漾开照旧有节拍）、半分辨率贴图同直接画对照、颗粒拼贴同逐点画对照）、dark_mode_test.dart（含提醒文字色、选中着色、标签色与激活色文字的对比度）、wallpaper_test.dart。

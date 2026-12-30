@@ -529,9 +529,8 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
       await _save(
         () async {
           await mangaManualRead(
-            context, widget.service.challengeBridge, widget.runtime.displayOrientation,
-            () => service.workspace.refreshRemoteManga(book.id),
-            saveSession: _workspace.saveSourceSession,
+            context, MangaInteraction(() => widget.service, book.remoteInstanceId!, matches: current),
+            widget.runtime.displayOrientation, () => service.workspace.refreshRemoteManga(book.id),
           );
           service.setNeedsVerification(book.remoteInstanceId!, false);
         },
@@ -913,13 +912,16 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     var confirming = false;
     var drag = 0.0;
     final service = widget.service;
+    final current = _snapshotGuard();
+    final restore = service.restoreRevision;
     final saved = await showCampusSheet<bool>(
       context: context,
       builder: (_) => StatefulBuilder(
         builder: (context, update) => PopScope(
           canPop: !saving && value == book.notes,
           onPopInvokedWithResult: (popped, _) async {
-            if (popped || saving || confirming) return;
+            if (popped || saving || confirming || !mangaCanAct(context, service, service.restoreRevision)) return;
+            final lock = service.lockRevision;
             confirming = true;
             final discard = await showCampusConfirm(
               context,
@@ -930,7 +932,9 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
               destructive: true,
             );
             confirming = false;
-            if (context.mounted && discard) Navigator.pop(context, false);
+            if (context.mounted && discard && mangaCanAct(context, service, service.restoreRevision, lockRevision: lock)) {
+              Navigator.pop(context, false);
+            }
           },
           // 系统弹层下拉会直接 pop。编辑中改经 maybePop，手柄和内容滚动仍由子组件处理。
           child: GestureDetector(
@@ -973,6 +977,11 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                         onPressed: saving
                             ? null
                             : () async {
+                                if (!current()) {
+                                  showCampusToast(context, '书库已变更，请复制笔记后重新打开');
+                                  return;
+                                }
+                                if (!mangaCanAct(context, service, restore)) return;
                                 if (value == book.notes) {
                                   Navigator.pop(context, false);
                                   return;
@@ -980,8 +989,11 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
                                 update(() => saving = true);
                                 try {
                                   await service.workspace.setNotes(book.id, value);
+                                  if (!context.mounted) return;
+                                  update(() => saving = false);
+                                  if (!current()) return;
                                   service.refresh();
-                                  if (context.mounted) Navigator.pop(context, true);
+                                  if (mangaCanAct(context, service, restore)) Navigator.pop(context, true);
                                 } catch (error, stack) {
                                   if (!context.mounted) return;
                                   update(() => saving = false);
@@ -1004,7 +1016,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
         ),
       ),
     );
-    if (mounted && saved == true) {
+    if (mounted && saved == true && current()) {
       showCampusToast(context, '笔记已保存');
       await _load(silent: true);
     }
@@ -1034,7 +1046,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
   }
 
   Future<void> _read(int chapterId, {bool restart = false, bool resume = false}) async {
-    if (_busy || _openingReader || ModalRoute.isCurrentOf(context) != true) return;
+    if (_busy || _openingReader || !mangaCanAct(context, widget.service, _loadedRestore!)) return;
     if (_book?.downloadedOnly == true && _offlineUncertain) {
       _retryOffline();
       return;
@@ -1300,7 +1312,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
             context, _selected.length, '章', extraAction: _offlineUncertain || _selected.length == 1,
           ),
           closing: true,
-          incognito: false,
+          incognito: widget.service.confirmedIncognito,
           onBack: _closeSelection,
           actions: [
             if (_offlineUncertain)
@@ -1329,6 +1341,12 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
           ),
           leading: IconButton(tooltip: '返回', icon: const CampusIcon(CampusIcons.back), onPressed: () => Navigator.pop(context)),
           actions: [
+            if (widget.service.confirmedIncognito)
+              Padding(
+                padding: const EdgeInsetsDirectional.only(end: CampusGap.small),
+                child: CampusIcon(CampusIcons.hatGlasses, size: 18, color: CampusPalette.of(context).attentionText,
+                    semanticLabel: '无痕模式已开启'),
+              ),
             if (book != null && _offlineUncertain)
               _offlineRetryButton()
             else if (book != null && _connected)
@@ -1347,6 +1365,7 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
           ],
         ),
         body: MangaChapterDownloads(
+          runtime: widget.runtime,
           service: widget.service,
           mangaId: _downloadBookId,
           onOfflineChanged: _onOfflineChanged,

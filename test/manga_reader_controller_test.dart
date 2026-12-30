@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_challenge.dart';
@@ -11,10 +14,17 @@ import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_geometry.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/local/manga_database.dart';
+import 'package:superxd/local/manga_rows.dart';
+import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
+
+import 'manga_ui_support.dart';
 
 class _Publisher extends Fake implements ToolboxFilePublisher {}
 
@@ -25,6 +35,14 @@ MangaChapterRecord _chapter(int id, {int lastPage = 2}) => MangaChapterRecord(
 );
 
 class _Workspace extends Fake implements MangaWorkspacePort {
+  MangaDatabase? database;
+
+  @override
+  Future<MangaModuleSettings> moduleSettings() async => const MangaModuleSettings();
+
+  @override
+  Future<bool> hasMangaPin() async => false;
+
   final opened = <int>[];
   final prefetched = <int>[];
   final indexedDownloads = <int>{};
@@ -43,6 +61,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   MangaRemoteException? pageError;
   bool blockAuto = false;
   final writes = <MangaReaderProgressCommit>[];
+  Completer<void>? waitingForProgress;
   final savedPreferences = <MangaReaderPreferences>[];
   final handles = <_Page>[];
   MangaReaderPageProbe probe = const MangaReaderPageProbe(width: 512, height: 60000);
@@ -59,7 +78,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   @override
   Future<MangaReaderPreferences> readerPreferences() async {
     if (corrupt) throw const FormatException('阅读偏好损坏');
-    return const MangaReaderPreferences(lowMemory: true);
+    return savedPreferences.lastOrNull ?? const MangaReaderPreferences(lowMemory: true);
   }
 
   @override
@@ -120,7 +139,8 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   @override
   Future<MangaWriteOutcome> commitReadingProgress(MangaReaderProgressCommit commit) async {
     writes.add(commit);
-    return outcome;
+    await waitingForProgress?.future;
+    return database == null ? outcome : await database!.commitReadingProgress(commit);
   }
 }
 
@@ -631,6 +651,169 @@ void main() {
     expect(workspace.opened, [2, 3, 1]);
     expect(workspace.writes.last.chapterId, 1);
     await reader.close();
+  });
+
+  testWidgets('退场后迟到的阅读器设置不能覆盖更多页刚开启的无痕', (tester) async {
+    setupReader();
+    await reader.load();
+    reader.reportAnchor(_anchor(4));
+    final pending = workspace.waitingForProgress = Completer<void>();
+    final progress = reader.flushProgress();
+    await tester.pump();
+    expect(workspace.writes, hasLength(1));
+    await reader.updatePreferences(reader.preferences.copyWith(grayscale: true));
+    final closing = reader.close();
+    await service.setIncognito(true);
+    expect(workspace.savedPreferences, isNotEmpty);
+    expect(workspace.savedPreferences.last.incognito, isTrue);
+    pending.complete();
+    await progress;
+    await closing;
+    expect(workspace.savedPreferences.last.grayscale, isTrue);
+    expect(workspace.savedPreferences.last.incognito, isTrue);
+    expect(errors, isEmpty);
+  });
+
+  testWidgets('下载刷新时安全设置回读失败，重试后原阅读器继续落库翻页、完读、时长和退场锚点', (tester) async {
+    setupReader();
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfiNoIsolate;
+    final db = workspace.database = MangaDatabase(inMemoryDatabasePath);
+    await tester.resolve(db.open());
+    addTearDown(db.close);
+    await tester.resolve(db.raw.insert('manga', mangaRow(
+      BackupManga(source: MihonSourceId.local, url: 'book', title: '合成漫画', favorite: true),
+    )));
+    await tester.resolve(db.raw.insert('chapter', {'id': 2, 'manga_id': 1, ...chapterRow(_chapter(2).data)}));
+    await tester.resolve(MangaDatabase.recompute(db.raw, 1));
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: MangaAccessGuard(
+        service: service, runtime: MangaTestRuntime(service), onLeave: () {}, builder: (_) => const Scaffold(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await reader.load();
+    final pages = reader.session!.pages;
+    final navigation = service.navigationRevision;
+    workspace.corrupt = true;
+    service.refreshOffline();
+    await tester.pumpAndSettle();
+    expect(service.applyingPrivacy, isTrue);
+    expect(service.navigationRevision, greaterThan(navigation));
+    reader.reportAnchor(_anchor(4));
+    await reader.flushProgress();
+    expect(workspace.writes, isEmpty);
+    workspace.corrupt = false;
+    await tester.tap(find.text('重试'));
+    await tester.pumpAndSettle();
+    expect(service.applyingPrivacy, isFalse);
+    expect(service.mangaUnlocked, isTrue);
+    reader.reportAnchor(_anchor(5));
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
+    await tester.resolve(reader.flushProgress());
+    expect((await tester.resolve(db.openChapter(2, pages: pages, revision: 'r2'))).anchor?.pageIndex, 5);
+    reader.reportAnchor(_anchor(11), completed: true);
+    await tester.resolve(reader.flushProgress());
+    reader.reportAnchor(_anchor(7));
+    await tester.resolve(reader.close());
+    final saved = await tester.resolve(db.openChapter(2, pages: pages, revision: 'r2'));
+    expect(saved.chapter.read, isTrue);
+    expect(saved.anchor?.pageIndex, 7);
+    expect((await tester.resolve(db.history())).single.readDuration, greaterThan(0));
+    expect(errors, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  for (final restore in [true, false]) {
+    testWidgets('${restore ? "恢复备份" : "替换工作区"}后旧阅读器的排队锚点和退场进度均失效', (tester) async {
+      setupReader();
+      final owner = Object();
+      service.reportAccess(owner, unlocked: true);
+      await reader.load();
+      reader.reportAnchor(_anchor(5));
+      final queued = reader.flushProgress();
+      if (restore) {
+        service.refresh(restored: true);
+      } else {
+        service.reportAccess(owner, unlocked: null);
+      }
+      await queued;
+      reader.reportAnchor(_anchor(11), completed: true);
+      await reader.close();
+      expect(workspace.writes, isEmpty);
+    });
+  }
+
+  testWidgets('恢复备份尚未完成时拒绝排队锚点，恢复代次改变后拒绝退场进度', (tester) async {
+    setupReader();
+    await reader.load();
+    reader.reportAnchor(_anchor(4));
+    final queued = reader.flushProgress();
+    final pending = Completer<void>();
+    final restoring = service.restorePreferences(() => pending.future);
+    await queued;
+    expect(workspace.writes, isEmpty);
+    pending.complete();
+    await restoring;
+    reader.reportAnchor(_anchor(5));
+    await reader.close();
+    expect(workspace.writes, isEmpty);
+  });
+
+  testWidgets('重试读回的无痕模式已变化，旧阅读会话失效', (tester) async {
+    setupReader();
+    await reader.load();
+    final owner = Object();
+    service.reportPrivacy(owner, confirmed: false);
+    service.confirmReaderMode(true);
+    service.reportPrivacy(owner, confirmed: true);
+    reader.reportAnchor(_anchor(11), completed: true);
+    await reader.close();
+    expect(workspace.writes, isEmpty);
+  });
+
+  testWidgets('外部切入无痕后旧阅读器的排队锚点与退场均不再提交', (tester) async {
+    setupReader();
+    await reader.load();
+    reader.reportAnchor(_anchor(3));
+    final pending = workspace.waitingForProgress = Completer<void>();
+    final first = reader.flushProgress();
+    await tester.pump();
+    reader.reportAnchor(_anchor(4));
+    final queued = reader.flushProgress();
+    final change = service.setIncognito(true);
+    expect(service.applyingPrivacy, isTrue);
+    reader.reportAnchor(_anchor(5));
+    await change;
+    pending.complete();
+    await first;
+    await queued;
+    reader.reportAnchor(_anchor(6));
+    await reader.close();
+    expect(workspace.writes.single.anchor.pageIndex, 3);
+    expect(workspace.savedPreferences.single.incognito, isTrue);
+  });
+
+  testWidgets('退后台锁定时只保存排队的普通阅读设置，不改无痕偏好', (tester) async {
+    setupReader();
+    final owner = Object();
+    service.mangaPinEnabled = true;
+    service.reportAccess(owner, unlocked: true);
+    await reader.load();
+    reader.reportAnchor(_anchor(4));
+    final pending = workspace.waitingForProgress = Completer<void>();
+    final progress = reader.flushProgress();
+    await tester.pump();
+    await reader.updatePreferences(reader.preferences.copyWith(grayscale: true));
+    reader.setForeground(false);
+    service.reportAccess(owner, unlocked: false);
+    pending.complete();
+    await progress;
+    await reader.close();
+    expect(workspace.savedPreferences.single.grayscale, isTrue);
+    expect(workspace.savedPreferences.single.incognito, isFalse);
+    expect(errors, isEmpty);
   });
 
   testWidgets('正常转隐身仅保存进入前的锚点，隐身翻页及退后台不写历史', (tester) async {

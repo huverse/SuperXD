@@ -131,13 +131,13 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
     FocusScope.of(context).unfocus();
     setState(() => _syncing = (item, action));
     try {
-      final workspace = widget.service.workspace;
+      final service = widget.service;
+      final workspace = service.workspace;
       final direct = action == _Open.add && (await workspace.moduleSettings()).defaultCategoryId == 0;
-      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      if (!mounted || !identical(widget.service, service) || ModalRoute.of(context)?.isCurrent != true) return;
       final id = await mangaManualRead(
-        context, widget.service.challengeBridge, widget.runtime.displayOrientation,
-        () => widget.service.syncSourceManga(instanceId, item, favorite: direct),
-        saveSession: workspace.saveSourceSession,
+        context, MangaInteraction(() => widget.service, instanceId), widget.runtime.displayOrientation,
+        () => service.syncSourceManga(instanceId, item, favorite: direct),
       );
       if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       widget.service.setNeedsVerification(instanceId, false);
@@ -281,7 +281,7 @@ abstract class MangaCatalogState<T extends MangaCatalogView> extends State<T> {
               decoration: BoxDecoration(color: palette.surfaceSelected, borderRadius: BorderRadius.circular(CampusGap.small)),
               child: Center(child: CampusIcon(CampusIcons.folder, color: palette.onSurfaceVariant)),
             )
-          : MangaCoverTile(path: path, preview: preview, thumbnail: true),
+          : MangaCoverTile(path: path, preview: preview, thumbnail: true, fallbackTitle: item.title),
     );
     if (grid) {
       return Stack(
@@ -739,8 +739,11 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
       MangaRemoteCatalogPage page;
       try {
         page = verify
-            ? await mangaManualRead(context, service.challengeBridge, widget.runtime.displayOrientation,
-                read, saveSession: service.workspace.saveSourceSession)
+            ? await mangaManualRead(
+                context,
+                MangaInteraction(() => widget.service, id, matches: () => widget.instanceId == id && !reading.isCompleted),
+                widget.runtime.displayOrientation, read,
+              )
             : await read();
       } on MangaRemoteException catch (error) {
         if (stop == null || !error.canFailoverRoute || !await _tryFailover(stop) || stop.isCompleted) rethrow;
@@ -845,11 +848,12 @@ class _CatalogState extends MangaCatalogState<_Catalog> {
           OutlinedButton.icon(
             onPressed: !enabled ? null : () async {
               final current = _page;
-              final done = await confirmMangaInteraction(
-                context, widget.service.challengeBridge, widget.runtime.displayOrientation, request,
-                saveSession: widget.service.workspace.saveSourceSession,
+              final instance = widget.instanceId;
+              final access = MangaInteraction(
+                () => widget.service, instance, matches: () => widget.instanceId == instance && current == _page,
               );
-              if (done && mounted && current == _page) {
+              final done = await confirmMangaInteraction(context, access, widget.runtime.displayOrientation, request);
+              if (done && mounted && access.current(context)) {
                 setState(() {
                   _page = request.retry(_load)..ignore();
                 });

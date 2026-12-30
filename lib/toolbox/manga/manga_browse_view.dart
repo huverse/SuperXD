@@ -44,6 +44,7 @@ class MangaBrowseView extends StatefulWidget {
     required this.incognito,
     required this.onBack,
     this.onSelectionChanged,
+    this.host,
   });
 
   final ToolboxRuntime runtime;
@@ -53,6 +54,7 @@ class MangaBrowseView extends StatefulWidget {
   final bool incognito;
   final VoidCallback onBack;
   final VoidCallback? onSelectionChanged;
+  final MangaShellHost? host;
 
   @override
   MangaBrowseViewState createState() => MangaBrowseViewState();
@@ -121,7 +123,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
     return widget.active && _tab == 1 && page != null && page.widget.service == _service && page.selecting;
   }
 
-  bool get selecting => _extensionsSelecting;
+  Object? get selectionOwner => _extensionsSelecting ? _extensionsPage.currentState : null;
   bool closeSelection() => _tab == 1 && (_extensionsPage.currentState?.closeSelection() ?? false);
 
   void _selectionChanged() {
@@ -966,6 +968,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
       )),
       _BrowsePanel(child: MangaExtensionsPage(
         key: _extensionsPage,
+        host: widget.host,
         runtime: widget.runtime, service: _service, controller: _extensions, active: widget.active && _tab == 1,
         incognito: widget.incognito, onSources: () => _select(0),
         onSelectionChanged: _selectionChanged,
@@ -988,6 +991,7 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
         widget.onBack();
       },
       incognito: widget.incognito,
+      showIncognitoIcon: widget.host == null,
       actions: [
         CampusGlassCircleButton(
           label: '全局搜源', size: 44, onPressed: _search, icon: const CampusIcon(CampusIcons.search),
@@ -1010,26 +1014,29 @@ class MangaBrowseViewState extends State<MangaBrowseView> {
           ),
       ],
     ),
-    body: SafeArea(
-      bottom: false,
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 720),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              CampusReloadGuard(
-                loading: _busy != null || _extensionsSelecting,
-                child: MangaTabs(
-                  labels: const ['图源', '扩展', '迁移'],
-                  selected: _tab,
-                  equal: true,
-                  progress: _pages,
-                  onSelected: _select,
+    body: MangaModeStrip(
+      host: widget.host,
+      child: SafeArea(
+        bottom: false,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 720),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                CampusReloadGuard(
+                  loading: _busy != null || _extensionsSelecting,
+                  child: MangaTabs(
+                    labels: const ['图源', '扩展', '迁移'],
+                    selected: _tab,
+                    equal: true,
+                    progress: _pages,
+                    onSelected: _select,
+                  ),
                 ),
-              ),
-              Expanded(child: _panel()),
-            ],
+                Expanded(child: _panel()),
+              ],
+            ),
           ),
         ),
       ),

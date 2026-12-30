@@ -219,14 +219,13 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
         );
         if (!ok || !_visible) return null;
         setState(() => _restoring = true);
-        final result = await workspace.restoreSidecar(
+        final result = await service.restorePreferences(() => workspace.restoreSidecar(
           files.single.file,
           passphrase: phrase,
           useSyncKey: phrase == null,
           expectedBackupSha256: sha,
           allowHashMismatch: mismatch,
-        );
-        service.refresh(restored: true);
+        ));
         return result.scheduleFailed ? '已合并侧车数据，排程更新失败' : '已合并侧车数据';
       });
       if (!mounted || restored == null) return;

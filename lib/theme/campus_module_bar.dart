@@ -18,6 +18,8 @@ final class CampusBarSearch {
     required this.hint,
     required this.onExit,
     this.onSubmitted,
+    this.enableIMEPersonalizedLearning = true,
+    this.handleBack = true,
   });
 
   final TextEditingController controller;
@@ -25,6 +27,9 @@ final class CampusBarSearch {
   final String hint;
   final VoidCallback onExit;
   final ValueChanged<String>? onSubmitted;
+  final bool enableIMEPersonalizedLearning;
+  /// 外壳统一处理系统返回时设为 false，顶栏关闭按钮仍可退出搜索。
+  final bool handleBack;
 
   void _exit() {
     focusNode.unfocus();
@@ -187,15 +192,16 @@ class _SearchFieldState extends State<_SearchField> {
     // AnimatedBranches 的保活分支共享一条路由，只有当前分支可以接管返回。
     final active = TickerMode.valuesOf(context).enabled;
     return PopScope<Object?>(
-      canPop: !active,
+      canPop: !active || !search.handleBack,
       onPopInvokedWithResult: (didPop, _) {
-        if (active && !didPop) search._exit();
+        if (active && search.handleBack && !didPop) search._exit();
       },
       child: CampusSearchField(
         controller: search.controller,
         focusNode: search.focusNode,
         hint: search.hint,
         onSubmitted: search.onSubmitted,
+        enableIMEPersonalizedLearning: search.enableIMEPersonalizedLearning,
       ),
     );
   }

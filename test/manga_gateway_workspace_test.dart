@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -19,9 +20,13 @@ import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
+import 'package:superxd/gateway/manga/manga_remote_http.dart';
 import 'package:superxd/local/manga_cover_cache.dart';
+import 'package:superxd/local/manga_database.dart';
+import 'package:superxd/local/manga_library_query.dart' show mangaCoverPath;
 import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
+import 'package:superxd/local/manga_source_vault.dart';
 
 const _instance = 'opds-test';
 const _origin = 'books.example.org';
@@ -41,6 +46,18 @@ MangaRemoteServerConfig _config({
   secret: secret,
   useRest: useRest,
 );
+
+// 每次申请网络槽位前读取会话，可观察尚未到达模拟服务端的书架请求。
+class _SessionStorage extends MapView<String, String> {
+  _SessionStorage() : super({});
+  void Function()? onRead;
+
+  @override
+  String? operator [](Object? key) {
+    if (key == 'session.books') onRead?.call();
+    return super[key];
+  }
+}
 
 class _Policy extends ChangeNotifier implements NetworkPolicy {
   NetworkMode _mode = NetworkMode.local;
@@ -258,6 +275,35 @@ void main() {
       expect(await sync(cover), id);
       expect(requests.where((r) => r.url.path == '/book'), hasLength(1));
     });
+
+    test('书库封面遗失后只在允许时补取，保留仍可读的用户封面', () async {
+      final book = (await workspace.browseSource(_instance)).items.single;
+      final item = MangaRemoteMangaItem(id: book.id, title: book.title, cover: cover);
+      Future<int> sync() => workspace.syncSourceManga(_instance, item);
+      final id = await sync();
+      final stored = File((await workspace.manga(id))!.coverPath!);
+      await workspace.clearCoverCache();
+      await stored.delete();
+      await workspace.setCover(id, File('test/fixtures/manga_native/page.png').absolute);
+      final custom = File((await workspace.manga(id))!.coverPath!);
+      expect(await sync(), id);
+      expect((await workspace.manga(id))!.coverPath, custom.path);
+      await custom.delete();
+      final reader = await workspace.readerPreferences();
+      await workspace.saveReaderPreferences(reader.copyWith(incognito: true));
+      expect(await sync(), id);
+      await workspace.saveReaderPreferences(reader);
+      final prefs = await workspace.preferences();
+      await workspace.savePreferences(prefs.copyWith(downloadedOnly: true));
+      expect(await sync(), id);
+      expect((await workspace.manga(id))!.coverPath, isNull);
+      expect(requests.where((r) => r.url.path == '/book'), hasLength(1));
+      await workspace.savePreferences(prefs);
+      expect(await sync(), id);
+      expect(await stored.exists(), isTrue);
+      expect((await workspace.manga(id))!.coverPath, stored.path);
+      expect(requests.where((r) => r.url.path == '/book'), hasLength(2));
+    });
   });
 
   group('到期书架更新', () {
@@ -296,7 +342,7 @@ void main() {
       );
     }
 
-    Future<void> prepare(int books) async {
+    Future<void> prepare(int books, {_SessionStorage? sessions, bool Function()? isForeground}) async {
       await workspace.close();
       policy = _Policy()..mode = NetworkMode.online;
       wifi = true;
@@ -310,8 +356,9 @@ void main() {
         network: policy,
         client: MockClient(komga),
         vault: vault,
+        sourceVault: MemoryMangaSourceVault(sessions),
         wifiConnected: () async => wifi,
-        isForeground: () => foreground,
+        isForeground: isForeground ?? () => foreground,
       );
       addTearDown(workspace.close);
       await workspace.saveRemoteServer(
@@ -352,6 +399,94 @@ void main() {
       await workspace.runMaintenanceNow();
       expect(updated, ['b21']);
       expect(imageRequests, 1);
+    });
+
+    for (final queued in [true, false]) {
+      test('维护等待${queued ? '网络槽位' : '章节响应'}时移出书架，跳过自动下载并轮转游标', () async {
+        const timeout = Duration(seconds: 5);
+        final sessions = _SessionStorage();
+        await prepare(21, sessions: sessions);
+        final books = await workspace.library();
+        final id = books.singleWhere((book) => book.title == '图册1').id;
+        booksWithNewChapters.add('b1');
+        final started = Completer<void>(), next = Completer<void>(), release = Completer<void>();
+        final blockers = <Future<void>>[];
+        if (queued) {
+          final full = Completer<void>();
+          beforeResponse = () {
+            if (updated.length == MangaRemoteHttp.perSourceLimit) full.complete();
+            return release.future;
+          };
+          final last = books.singleWhere((book) => book.title == '图册21').id;
+          for (var i = 0; i < MangaRemoteHttp.perSourceLimit; i++) {
+            blockers.add(workspace.refreshRemoteManga(last));
+          }
+          await full.future.timeout(timeout);
+          updated.clear();
+          beforeResponse = null;
+        } else {
+          beforeResponse = () async {
+            if (updated.last != 'b1') return;
+            started.complete();
+            await release.future;
+          };
+        }
+        var reads = 0;
+        sessions.onRead = () {
+          reads++;
+          // 内存会话读取在微任务内完成，下一事件到来时第一本已排队。
+          if (queued && reads == 1) Timer.run(started.complete);
+          if (reads == 2) next.complete();
+        };
+        final pending = workspace.runMaintenanceNow();
+        try {
+          await started.future.timeout(timeout);
+          await workspace.setFavorite({id}, false);
+          // 无需腾出槽位或等迟到响应，维护就应开始处理下一本。
+          await next.future.timeout(timeout);
+        } finally {
+          release.complete();
+          await Future.wait(blockers);
+          await pending;
+        }
+        expect(updated, [if (!queued) 'b1', for (var i = 2; i <= 20; i++) 'b$i']);
+        expect((await pending).lastSummary, contains('更新 19 本，失败 0 本'));
+        expect(await workspace.chapters(id), hasLength(1));
+        expect(await workspace.downloads(), isEmpty);
+        expect(await workspace.offlineChapterIds(id), isEmpty);
+        expect(imageRequests, 0);
+        expect((await transient()).where((file) => file.path.endsWith('.cbz')), isEmpty);
+        updated.clear();
+        await workspace.runMaintenanceNow();
+        expect(updated, ['b21']);
+      });
+    }
+
+    test('维护已选出新章后移出书架，入队落库前复核收藏，仍允许手动下载', () async {
+      final previous = debugCampusOsOverride;
+      debugCampusOsOverride = CampusOs.ios;
+      addTearDown(() => debugCampusOsOverride = previous);
+      late int id;
+      Future<void>? removed;
+      var checks = 0;
+      await prepare(1, isForeground: () {
+        // iOS 在记录章节上界、挑选新章和提交队列前分别核对前台状态。
+        if (++checks == 3) removed = workspace.setFavorite({id}, false);
+        return true;
+      });
+      id = (await workspace.library()).single.id;
+      booksWithNewChapters.add('b1');
+      await workspace.runMaintenanceNow();
+      await removed;
+      expect((await workspace.manga(id))!.favorite, isFalse);
+      final chapter = (await workspace.chapters(id)).singleWhere((c) => c.chapterNumber == 2);
+      expect(await workspace.downloads(), isEmpty);
+      expect(await workspace.offlineChapterIds(id), isEmpty);
+      expect(imageRequests, 0);
+      await workspace.enqueueDownloads([chapter.id]);
+      await workspace.watchDownloads().firstWhere((tasks) => tasks.single.status == MangaDownloadStatus.published)
+          .timeout(const Duration(seconds: 5));
+      expect(await workspace.offlineChapterIds(id), {chapter.id});
     });
 
     test('排除分类仍收录新章，同轮未排除的书正常自动下载', () async {
@@ -584,6 +719,73 @@ void cacheTests() {
 
     final key = 'a' * 64;
     Future<Uint8List> fixture(String name) => File('test/fixtures/manga_native/$name').readAsBytes();
+
+    test('先核验用户封面，缺失、越界或链接均回退到安全的探测封面', () async {
+      final covers = await Directory(path.join(root.path, 'covers')).create();
+      final normal = 'covers/$key.png', custom = 'covers/${'b' * 64}.jpg';
+      final fallback = await File(path.join(root.path, normal)).writeAsBytes(await fixture('page.png'));
+      final user = File(path.join(root.path, custom));
+      Future<String?> read(Object? preferred) => mangaCoverPath(root.path, {
+        'custom_cover_path': preferred, 'cover_path': normal,
+      });
+      final invalid = await File(path.join(covers.path, 'other.png')).writeAsBytes(await fixture('page.png'));
+      for (final bad in [null, 1, '../other', invalid.path, 'covers/other.png', custom]) {
+        expect(await read(bad), fallback.path);
+      }
+      await Link(user.path).create(fallback.path);
+      expect(await read(custom), fallback.path);
+      await fallback.delete();
+      expect(await read(custom), isNull);
+      await Link(user.path).delete();
+      await user.writeAsBytes(await fixture('page.jpg'));
+      await fallback.writeAsBytes(await fixture('page.png'));
+      expect(await read(custom), user.path);
+      await covers.rename(path.join(root.path, 'moved'));
+      await Link(covers.path).create(path.join(root.path, 'moved'));
+      expect(await read(custom), isNull);
+    });
+
+    test('补图逐列核对两条旧路径，竞态或落库失败时回收无引用文件', () async {
+      final db = MangaDatabase(inMemoryDatabasePath, baseDirectory: root.path);
+      await db.open();
+      addTearDown(db.close);
+      final covers = await Directory(path.join(root.path, 'covers')).create();
+      final cached = await cache.store(key, await fixture('page.png'));
+      final dead = 'covers/${'d' * 64}.png', chosen = 'covers/${'b' * 64}.jpg';
+      final user = await File(path.join(root.path, chosen)).writeAsBytes(await fixture('page.jpg'));
+      final id = await db.raw.insert('manga', {'source_id': '1', 'remote_url': 'book', 'cover_path': dead});
+      final outer = Zone.current;
+      for (final field in ['custom_cover_path', 'cover_path']) {
+        await db.raw.update('manga', {'cover_path': dead, 'custom_cover_path': null});
+        // 在读取旧行后、写入新封面前换图，不依赖解码与数据库的相对速度。
+        var changed = false;
+        await IOOverrides.runZoned(() => cache.saveToLibrary(db, id, cached), fseGetType: (file, follow) async {
+          if (!changed && file == path.join(root.path, dead)) {
+            changed = true;
+            await db.raw.update('manga', {field: chosen});
+          }
+          return outer.run(() => FileSystemEntity.type(file, followLinks: follow));
+        });
+        expect(changed, isTrue);
+        final row = (await db.raw.query('manga')).single;
+        expect(row[field], chosen);
+        if (field == 'custom_cover_path') expect(row['cover_path'], dead);
+        expect(await covers.list().map((entry) => entry.path).toList(), [user.path]);
+      }
+      await db.raw.update('manga', {'cover_path': '../bad', 'custom_cover_path': dead});
+      await db.raw.execute('''CREATE TRIGGER reject_cover BEFORE UPDATE OF cover_path ON manga
+        BEGIN SELECT RAISE(ABORT,'test'); END''');
+      await expectLater(cache.saveToLibrary(db, id, cached), throwsA(isA<DatabaseException>()));
+      expect(await covers.list().map((entry) => entry.path).toList(), [user.path]);
+      await db.raw.execute('DROP TRIGGER reject_cover');
+      await cache.saveToLibrary(db, id, cached);
+      final healed = (await db.raw.query('manga')).single;
+      expect(healed['custom_cover_path'], dead);
+      final restored = await mangaCoverPath(root.path, healed);
+      expect(await File(restored!).readAsBytes(), await File(cached).readAsBytes());
+      await cache.saveToLibrary(db, id, await cache.store('c' * 64, await fixture('page.jpg')));
+      expect((await db.raw.query('manga')).single['cover_path'], healed['cover_path']);
+    });
 
     test('缓存键隔离实例和地址，规范化请求头名称和顺序', () {
       String id(String instance, String path, Map<String, String> headers) =>

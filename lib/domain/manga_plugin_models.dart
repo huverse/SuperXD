@@ -407,11 +407,44 @@ final class MangaUpcomingEntry {
     required this.title,
     required this.nextUpdate,
     required this.day,
+    this.coverPath,
+    this.intervalDays,
+    this.sourceName = '',
   });
   final int mangaId;
   final String title;
   final DateTime nextUpdate;
   final DateTime day;
+  final String? coverPath;
+  final int? intervalDays;
+  final String sourceName;
+}
+
+final class MangaUpcomingDaySummary {
+  const MangaUpcomingDaySummary({required this.day, required this.count});
+  final DateTime day;
+  final int count;
+}
+
+final class MangaUpcomingCursor {
+  const MangaUpcomingCursor({required this.nextUpdate, required this.mangaId});
+  final int nextUpdate;
+  final int mangaId;
+
+  @override
+  bool operator ==(Object other) => other is MangaUpcomingCursor &&
+      nextUpdate == other.nextUpdate && mangaId == other.mangaId;
+
+  @override
+  int get hashCode => Object.hash(nextUpdate, mangaId);
+}
+
+final class MangaUpcomingDayPage {
+  const MangaUpcomingDayPage({required this.day, required this.items, this.nextCursor, required this.hasMore});
+  final DateTime day;
+  final List<MangaUpcomingEntry> items;
+  final MangaUpcomingCursor? nextCursor;
+  final bool hasMore;
 }
 
 final class MangaPluginPackage {

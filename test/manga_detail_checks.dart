@@ -11,6 +11,7 @@ import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
@@ -32,13 +33,18 @@ import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 import 'form_layout_support.dart' show loadCampusFonts;
-import 'manga_ui_support.dart' show MangaBatchWrites;
+import 'manga_ui_support.dart' show MangaBatchWrites, MangaTestRuntime;
 import 'text_fit_support.dart' show findDotted, scanTexts;
 
 class _Publisher extends Fake implements ToolboxFilePublisher {}
 
 class _Workspace extends Fake with MangaBatchWrites implements MangaChallengeBridgePort {
   final verification = <String>[];
+
+  @override
+  Future<List<MangaSourceDescriptor>> allSources() async => const [
+    MangaSourceDescriptor(instanceId: 'test', sourceId: MihonSourceId(42), kind: MangaRuntimeKind.https, name: '合成书库'),
+  ];
 
   @override
   Future<void> refreshRemoteManga(int mangaId, {bool automatic = false}) async {
@@ -803,6 +809,86 @@ void main() {
     expect(find.byType(TextField), findsNothing);
     expect(workspace.notes, isEmpty);
   });
+
+  for (final restored in [false, true]) {
+    testWidgets('下载刷新时安全设置读取失败，重试后${restored ? '恢复备份不能沿用旧笔记' : '解锁仍可保存草稿'}', (tester) async {
+      final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+      lifecycle(AppLifecycleState.resumed);
+      final store = _HomeWorkspace()..usedBytes = 0;
+      final service = MangaService(workspace: store, publisher: _Publisher());
+      addTearDown(store.tasks.close);
+      addTearDown(service.dispose);
+      final runtime = MangaTestRuntime(service);
+      final navigator = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(MaterialApp(
+        navigatorKey: navigator, theme: campusTheme(), home: MangaPage(runtime: runtime),
+      ));
+      await tester.pumpAndSettle();
+      store.events.add(const []);
+      await tester.pumpAndSettle();
+      unawaited(navigator.currentState!.push(CampusPageRoute<void>(
+        builder: (_) => MangaDetailPage(runtime: runtime, service: service, mangaId: 1),
+      )));
+      await tester.pumpAndSettle();
+      await tap(tester, '添加笔记');
+      const draft = '本次未保存的合成笔记';
+      await tester.enterText(find.byType(TextField), draft);
+      await tester.pump();
+      final editor = tester.widget<EditableText>(find.byType(EditableText));
+      expect(editor.focusNode.hasFocus, isTrue);
+      expect(find.semantics.byLabel('保存').evaluate(), isNotEmpty);
+
+      service.mangaPinEnabled = !restored;
+      store.failHomeReads = true;
+      store.usedBytes = 4096;
+      store.events.add([MangaDownloadTask(
+        chapterId: 0, mangaId: 1, instanceId: 'test', title: '山川', chapterName: '章节 0',
+        updatedAt: DateTime.utc(2026), status: MangaDownloadStatus.published,
+      )]);
+      await tester.pumpAndSettle();
+      expect(find.text('无法读取漫画安全设置'), findsOneWidget);
+      expect(find.text('重试').hitTestable(), findsOneWidget);
+      expect(find.semantics.byLabel('离开漫画').evaluate(), isNotEmpty);
+      expect(find.byType(MangaDetailPage), findsNothing);
+      expect(find.text(draft), findsNothing);
+      expect(find.text('保存', skipOffstage: false).hitTestable(), findsNothing);
+      expect(find.semantics.byLabel('保存').evaluate(), isEmpty);
+      expect(editor.focusNode.hasFocus, isFalse);
+      expect(service.mangaUnlocked, isFalse);
+      expect(store.notes, isEmpty);
+
+      if (!restored) {
+        lifecycle(AppLifecycleState.inactive);
+        lifecycle(AppLifecycleState.hidden);
+        lifecycle(AppLifecycleState.paused);
+        lifecycle(AppLifecycleState.hidden);
+        lifecycle(AppLifecycleState.inactive);
+        lifecycle(AppLifecycleState.resumed);
+        await tester.pumpAndSettle();
+        expect(find.text(draft), findsNothing);
+        for (final digit in '1234'.split('')) {
+          await tester.tap(find.text(digit));
+          await tester.pump();
+        }
+        await tap(tester, '解锁');
+        expect(find.text('无法读取漫画安全设置'), findsOneWidget);
+        expect(find.text(draft), findsNothing);
+        expect(service.mangaUnlocked, isFalse);
+      }
+      store.failHomeReads = false;
+      await tap(tester, '重试');
+      expect(service.mangaUnlocked, isTrue);
+      expect(find.text(draft), findsOneWidget);
+      expect(tester.widget<EditableText>(find.byType(EditableText)).controller, same(editor.controller));
+      if (restored) {
+        service.refresh(restored: true);
+        await tester.pumpAndSettle();
+      }
+      await tap(tester, '保存');
+      expect(store.notes, restored ? isEmpty : draft);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   testWidgets('归档章节预览只列页数和来源，不显示归档内的路径', (tester) async {
     await open(tester);
@@ -3070,6 +3156,7 @@ void main() {
   testWidgets('详情刷新章节直接打开验证，保存会话后仅重读一次', (tester) async {
     await open(tester, connected: true);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    detailPage.value.service.reportAccess(workspace, unlocked: true);
     await tester.tap(find.byTooltip('刷新章节'));
     await tester.pumpAndSettle();
     expect(find.text('图源需要验证'), findsNothing);
@@ -3142,8 +3229,8 @@ void main() {
     service.refresh();
     await tester.pumpAndSettle();
     expect(find.text('第66话'), findsOneWidget);
-    expect(find.textContaining('第 2 页 · 14:20'), findsOneWidget);
-    await tester.tap(find.byTooltip('继续阅读'));
+    expect(findDotted('第2页 · 14:20', containing: true), findsOneWidget);
+    await tester.tap(find.text('山川'));
     await tester.pumpAndSettle();
     expect(find.text('暂无可读的离线章节'), findsOneWidget);
   });
@@ -3239,6 +3326,9 @@ class _HomeWorkspace extends _QueueWorkspace {
 
   @override
   Future<bool> hasMangaPin() async => false;
+
+  @override
+  Future<bool> verifyMangaPin(String pin) async => pin == '1234';
 
   @override
   Future<MangaModuleSettings> moduleSettings() async {

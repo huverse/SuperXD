@@ -242,6 +242,33 @@ abstract interface class MangaShelfInsightPort {
   Future<void> recordBackupExport();
 }
 
+/// 历史、更新与预计日历的可选能力。日期参数取校园年月日，时刻游标用 UTC 毫秒。
+abstract interface class MangaActivityWorkspacePort {
+  /// 续页和整组查询沿用首页的 beforeMs、days 和 filter。
+  Future<MangaUpdatesPageResult> recentUpdatesPage({
+    int days = 30,
+    int limit = 60,
+    MangaUpdateFilter filter = const MangaUpdateFilter(),
+    MangaUpdateCursor? after,
+    int? beforeMs,
+  });
+
+  Future<List<MangaUpdateEntry>> updatesForBookDay(
+    DateTime campusDay,
+    int mangaId, {
+    int days = 30,
+    MangaUpdateFilter filter = const MangaUpdateFilter(),
+    int? beforeMs,
+  });
+
+  Future<List<MangaUpcomingDaySummary>> upcomingDaySummaries({int days = 14, DateTime? now});
+  Future<MangaUpcomingDayPage> upcomingBooksForDay(DateTime day, {MangaUpcomingCursor? after, int limit = 60});
+  Future<void> resetHistoryBooks(Set<int> mangaIds);
+
+  /// 重新发布最新快照，密码锁开启时只发空卡片。失败交给调用方。
+  Future<void> syncReadingWidget();
+}
+
 abstract interface class MangaWorkspacePort
     implements MangaRemoteWorkspacePort, MangaExtensionWorkspacePort, MangaM5WorkspacePort, MangaM6WorkspacePort,
         MangaShelfInsightPort {
@@ -274,7 +301,7 @@ abstract interface class MangaWorkspacePort
   Future<bool> hasMangaPin();
   Future<void> setMangaPin(String pin);
   Future<bool> verifyMangaPin(String pin);
-  Future<void> clearMangaPin();
+  Future<void> clearMangaPin({bool Function()? current});
 
   Future<MangaReaderPreferences> readerPreferences();
   Future<void> saveReaderPreferences(MangaReaderPreferences preferences);
