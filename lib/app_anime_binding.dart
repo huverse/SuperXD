@@ -5,6 +5,7 @@ import 'package:superxd/app_anime_player.dart';
 import 'package:superxd/app_anime_widgets.dart';
 import 'package:superxd/device/anime_external_export.dart';
 import 'package:superxd/device/anime_widget_publisher.dart';
+import 'package:superxd/domain/anime_bangumi_routes.dart';
 import 'package:superxd/domain/anime_kazumi_rule.dart'
     show AnimeKazumiRule, AnimeRuleChaptersResult, AnimeRuleSearchResult;
 import 'package:superxd/domain/anime_models.dart';
@@ -63,6 +64,7 @@ AnimeUiPorts bindAnimeGatewayUi(
     officialCenter: Uri.parse(kOfficialPluginHubAnimeCatalogUrl),
     pluginIcons: extensions,
     endpointRoutes: port.endpointRoutes,
+    bangumiRoutes: port,
     ruleTest: extensions,
     runRuleSample: runAnimeParser,
     downloads: AnimeDownloadBinding(port, sources),
@@ -138,7 +140,7 @@ final class _AnimeCardBinding {
   Future<bool> open() async => active && await _publisher.openFormManager();
 }
 
-final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, AnimeImagePort {
+final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, AnimeImagePort, AnimePosterRoutePort {
   const AnimeCatalogBinding(this.workspace, {this.onCalendar});
 
   final AnimeGatewayWorkspace workspace;
@@ -151,7 +153,23 @@ final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, Ani
   @override
   bool get browseAllowed => workspace.allows(NetworkService.animeBrowse);
 
-  String _image(String raw) => raw.isNotEmpty && browseAllowed ? animePublicUri(raw)?.toString() ?? '' : '';
+  @override
+  AnimeSettings get currentSettings => workspace.currentSettings;
+  @override
+  Future<void> get coverCancel => workspace.coverCancel;
+  @override
+  bool canSendCover(Uri target) => workspace.canSendCover(target);
+  @override
+  AnimeCoverObservation get onCoverNetwork => workspace.onCoverNetwork;
+  @override
+  bool get relayFirst => currentSettings.allowCoverRelay &&
+      currentSettings.bangumiPinnedCoverCandidate == BangumiCandidate.wsrv;
+
+  String _image(String raw) {
+    if (raw.isEmpty || !browseAllowed) return '';
+    final target = animePublicUri(raw);
+    return target != null && allowAnimePoster(target, currentSettings) ? target.toString() : '';
+  }
 
   static DateTime? _airDate(String date) {
     final validDate =

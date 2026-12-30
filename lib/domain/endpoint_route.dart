@@ -93,6 +93,8 @@ final class EndpointCandidateSnapshot {
   final bool isRecommended, isProbing, invalidated;
 
   static const ttl = Duration(minutes: 10);
+  bool cooling([DateTime? now]) => !invalidated && status == EndpointHealthStatus.rateLimited &&
+      (retryAfter?.isAfter(now ?? DateTime.now()) ?? false);
   bool isStale([DateTime? now]) => invalidated || probedAt != null && (now ?? DateTime.now()).difference(probedAt!) >= ttl;
   // [人工决策-2026-12-30 14:10:57] 只要可达，超过 900ms 仍是慢线路。
   static const slowThresholdMs = 300;

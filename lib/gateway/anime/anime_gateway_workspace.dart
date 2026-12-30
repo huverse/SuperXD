@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:synchronized/synchronized.dart';
 
+import 'package:superxd/domain/anime_bangumi_routes.dart';
 import 'package:superxd/domain/anime_danmaku_models.dart';
 import 'package:superxd/domain/anime_media_resolve.dart';
 import 'package:superxd/domain/anime_models.dart';
@@ -18,6 +19,7 @@ import 'package:superxd/domain/manga_remote_models.dart' show MangaRemoteExcepti
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/gateway/anime/anime_bangumi_client.dart';
+import 'package:superxd/gateway/anime/anime_bangumi_covers.dart';
 import 'package:superxd/gateway/anime/anime_bangumi_sync.dart';
 import 'package:superxd/gateway/anime/anime_dandan_client.dart';
 import 'package:superxd/gateway/anime/anime_download_queue.dart';
@@ -112,6 +114,7 @@ final class _DeviceWorkspace {
   final AnimeWorkspace local;
   final NetworkPolicy network;
   final EndpointRouteHub? routeHub;
+  late final bangumiHub = routeHub ?? EndpointRouteHub();
   final http.Client Function()? createClient;
   final settingLock = Lock();
   final int appBuild;
@@ -137,19 +140,12 @@ final class _DeviceWorkspace {
       keys.addListener(_invalidateSync);
     } catch (_) {
       await engines.close();
+      if (routeHub == null) bangumiHub.dispose();
       rethrow;
     }
   }
 
-  Future<AnimeSettings> readSettings() async {
-    final settings = await local.loadSettings();
-    try {
-      return settings.copyWith(bangumiMirror: AnimeBangumiClient.validateMirror(settings.bangumiMirror));
-    } on AnimeGatewayException catch (error, stack) {
-      campusLog('[Anime] action=restore_mirror errorType=${error.runtimeType}\n$stack');
-      return settings.copyWith(bangumiMirror: '');
-    }
-  }
+  Future<AnimeSettings> readSettings() async => AnimeBangumiClient.restoredSettings(await local.loadSettings());
 
   void _invalidateSync() {
     syncGeneration++;
@@ -170,6 +166,7 @@ final class _DeviceWorkspace {
     if (clearing) return;
     if (!network.allows(NetworkService.animeBrowse)) {
       engines.bangumi.cancelPending();
+      engines.covers.invalidate();
       engines.traceMoe.cancelPending();
     }
     if (!network.allows(NetworkService.animeExtensions)) {
@@ -198,7 +195,7 @@ final class _DeviceWorkspace {
 
   Future<void> clear(AnimeGatewayWorkspace owner) async {
     clearing = true;
-    routeHub?.bumpWorkspaceGeneration(EndpointScope.animeBangumi, root.path);
+    bangumiHub.bumpWorkspaceGeneration(EndpointScope.animeBangumi, root.path);
     for (final handle in handles) {
       if (handle != owner) handle._externalClears.add(null);
     }
@@ -220,6 +217,7 @@ final class _DeviceWorkspace {
     handles.remove(handle);
     // 订阅者可能已暂停，不能占住设备锁等待它恢复。
     unawaited(handle._externalClears.close());
+    unawaited(handle._routeChanges.close());
     if (engines.roomOwner == handle) await engines.leaveRoom();
     if (engines.webDavOwner == handle) engines.closeWebDav();
     if (handles.isNotEmpty) {
@@ -227,13 +225,14 @@ final class _DeviceWorkspace {
       return;
     }
     _devices.remove(root.path);
-    routeHub?.bumpWorkspaceGeneration(EndpointScope.animeBangumi, root.path);
+    bangumiHub.bumpWorkspaceGeneration(EndpointScope.animeBangumi, root.path);
     if (network case final Listenable changes) changes.removeListener(_networkChanged);
     credentials.removeListener(_invalidateSync);
     keys.removeListener(_invalidateSync);
     try {
       await Future.wait([engines.close(), handle._stopResolver(), ..._draining]);
     } finally {
+      if (routeHub == null) bangumiHub.dispose();
       await local.close();
     }
   }
@@ -244,10 +243,14 @@ final class _Engines {
   _Engines(this.device, this.settings) {
     final createClient = device.createClient;
     bool browse() => allows(NetworkService.animeBrowse);
+    covers = AnimeBangumiCovers(device.bangumiHub, device.root.path, settings, browse, createClient);
     bangumi = AnimeBangumiClient(
+      routeHub: device.bangumiHub,
+      workspaceId: device.root.path,
       client: createClient?.call(),
       onBeforeRequest: browse,
       hostMode: settings.bangumiHostMode,
+      pinnedApiCandidate: settings.bangumiPinnedApiCandidate,
       mirror: settings.bangumiMirror,
       showNsfw: settings.showNsfw,
     );
@@ -314,6 +317,7 @@ final class _Engines {
   final _DeviceWorkspace device;
   AnimeSettings settings;
   late final AnimeBangumiClient bangumi;
+  late final AnimeBangumiCovers covers;
   late final AnimeTraceMoeClient traceMoe;
   late final AnimeDanDanClient? danDan;
   late final AnimeMediaGateway media;
@@ -377,6 +381,7 @@ final class _Engines {
     _closed = true;
     final leases = media.close();
     bangumi.close();
+    covers.invalidate();
     traceMoe.close();
     danDan?.close();
     resetTracker();
@@ -398,11 +403,16 @@ final class _Engines {
 
 /// 工作区开关和本机操作均不联网，不受设备联网偏好变更影响。
 final class AnimeGatewayWorkspace implements EndpointRouteProvider, PluginCatalogProbe, PluginCatalogVersion,
+    AnimeBangumiRoutePort, AnimeRouteSettingsChanges,
     AnimeGatewayPort, AnimeSettingsUpdater, AnimeWorkspaceResets, AnimeWatchListPort, AnimeUndoPort {
   AnimeGatewayWorkspace._(this._device, this._resolver);
 
   final _DeviceWorkspace _device;
   final AnimeMediaResolvePort? _resolver;
+  final _routeChanges = StreamController<void>.broadcast();
+  @override
+  Stream<void> get externalRouteSettings => _routeChanges.stream;
+
   final _externalClears = StreamController<void>.broadcast(sync: true);
   @override
   Stream<void> get externalClears => _externalClears.stream;
@@ -423,6 +433,48 @@ final class AnimeGatewayWorkspace implements EndpointRouteProvider, PluginCatalo
 
   @override
   EndpointRoutePort? get endpointRoutes => _active.routeHub;
+
+  @override
+  Stream<void> get changes => _device.bangumiHub.changes;
+
+  @override
+  List<EndpointGroupSnapshot> get bangumiGroups => _closing != null || _device.clearing
+      ? defaultBangumiGroups(const AnimeSettings()) : [bangumi.catalogSnapshot, _engines.covers.snapshot];
+
+  Future<void> get coverCancel => _device.engines.covers.cancel;
+  bool canSendCover(Uri target) => allows(NetworkService.animeBrowse) && _engines.covers.canSend(target);
+  AnimeCoverObservation get onCoverNetwork => _device.engines.covers.onNetwork;
+
+  final _probes = <Completer<void>>{};
+
+  @override
+  Future<void> probeBangumiRoutes({String? candidateId, required Future<void> cancel}) async {
+    if (!allows(NetworkService.animeBrowse)) throw const AnimeGatewayException(AnimeGatewayError.denied);
+    final engines = _engines;
+    final stop = Completer<void>();
+    _probes.add(stop);
+    void abort(Object? _) {
+      if (!stop.isCompleted) stop.complete();
+    }
+    final subscription = cancel.asStream().listen(abort, onError: abort);
+    try {
+      await Future<void>.value();
+      if (stop.isCompleted || _closing != null || _device.clearing || engines._closed) return;
+      // 各候选立即向同一个 Hub 报名，排队耗时包含在探测预算里。
+      await Future.wait([
+        for (final group in bangumiGroups)
+          for (final row in group.candidates)
+            if (candidateId == null || row.candidateId == candidateId)
+              if (group.groupId == 'cover')
+                engines.covers.probe(row.candidateId, stop.future)
+              else
+                engines.bangumi.probeCatalogCandidate(row.candidateId, stop.future),
+      ]);
+    } finally {
+      _probes.remove(stop);
+      await subscription.cancel();
+    }
+  }
 
   @override
   Future<int> verifiedCatalogVersion(String repoId) => extensions.verifiedCatalogVersion(repoId);
@@ -631,10 +683,19 @@ final class AnimeGatewayWorkspace implements EndpointRouteProvider, PluginCatalo
   void _applySettings(_Engines engines, AnimeSettings settings) {
     engines.bangumi.configure(
       hostMode: settings.bangumiHostMode,
+      pinnedApiCandidate: settings.bangumiPinnedApiCandidate,
       mirror: settings.bangumiMirror,
       showNsfw: settings.showNsfw,
     );
+    engines.covers.configure(settings);
+    final previous = engines.settings;
     engines.settings = settings;
+    if (previous.catalogConfiguration != settings.catalogConfiguration ||
+        previous.coverConfiguration != settings.coverConfiguration) {
+      for (final handle in _device.handles) {
+        if (handle != this) handle._routeChanges.add(null);
+      }
+    }
     if (!settings.danmakuEnabled) engines.downloads.cancelDanmaku();
     engines.offline.quotaBytes = settings.offlineQuotaBytes > 0
         ? settings.offlineQuotaBytes
@@ -660,7 +721,14 @@ final class AnimeGatewayWorkspace implements EndpointRouteProvider, PluginCatalo
   Future<void> updateSettings(AnimeSettings Function(AnimeSettings) change) => _active.settingLock.synchronized(() async {
     final engines = _engines;
     final next = change(engines.settings);
-    final settings = next.copyWith(bangumiMirror: AnimeBangumiClient.validateMirror(next.bangumiMirror));
+    final settings = next.copyWith(
+      bangumiMirror: AnimeBangumiClient.validateMirror(next.bangumiMirror),
+      bangumiPinnedApiCandidate: next.bangumiPinnedApiCandidate,
+    );
+    if (settings.bangumiPinnedApiCandidate == BangumiCandidate.edge &&
+        !engines.bangumi.supportsCandidate(BangumiCandidate.edge)) {
+      throw const AnimeGatewayException(AnimeGatewayError.invalidInput);
+    }
     await _local.saveSettings(settings);
     if (!engines._closed) _applySettings(engines, settings);
   });
@@ -820,5 +888,10 @@ final class AnimeGatewayWorkspace implements EndpointRouteProvider, PluginCatalo
   }
 
   @override
-  Future<void> close() => _closing ??= _lifecycle.synchronized(() => _device.release(this));
+  Future<void> close() {
+    for (final probe in _probes) {
+      if (!probe.isCompleted) probe.complete();
+    }
+    return _closing ??= _lifecycle.synchronized(() => _device.release(this));
+  }
 }

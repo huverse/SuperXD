@@ -99,7 +99,7 @@
   - splash_signature.dart 用 Hobby 曲线、倾角和书写节奏生成连笔 SuperXD。改字形只改节点，SplashSignaturePainter 按长度推进，圆头线宽随签名缩放。
   - paintings_page.dart 按用户顺序展示，允许勾选和拖动即存，至少一幅参与开屏。保存进度和成功原位呈现，点图放大全屏、双指缩放、点按或返回缩回。限时卡片与排序页从 LimitedSplash 取天数，重温与冷启动开关只在档期内出现，见 domain/painting.dart 和 domain/limited_splash.dart。
   - app_update_dialog.dart 的可选更新能稍后或跳过，用户点更新才下载，核验、授权与安装原地切换。强制更新不可关闭。
-  - legal_page.dart 对应 /legal/service 与 /legal/privacy。正文用 CampusProse，鸿蒙进场分段绘制，更新日期数字和单位不拆。隐私政策按功能写接收方、存储和删除。学习通看第七节，普通影院看第九节，动漫模式看第十节（四）。附录依次列第三方、权限、期限、iOS 和鸿蒙差异。服务端共性只在首节写，期限与上限只在附录三写。
+  - legal_page.dart 对应 /legal/service 与 /legal/privacy。正文用 CampusProse，鸿蒙进场分段绘制，更新日期数字和单位不拆。隐私政策按功能写接收方、存储和删除。学习通看第七节，普通影院看第九节，动漫模式的目录、线路测速和独立封面中继看第十节（四）。附录依次列第三方、权限、期限、iOS 和鸿蒙差异。服务端共性只在首节写，期限与上限只在附录三写。
   - 改处理方式、SDK、权限或上限时同步正文、附录和 legalUpdated。首次由 askLegalConsent 征同意，拒绝或返回直接请求退出，鸿蒙附迁移说明。已有同意记录时静默推进已读修订号，原版同意记录保留。见 legal_page_test.dart 和 account_lifecycle_test.dart。
   - app_feedback_dialog.dart 要求明确选择好用与否，附言可选且最多 200 字。原地等待，成功回关于页提示，失败写原因。见 domain/app_health.dart。
   - licenses_page.dart：全部依赖许可 CampusLicensesPage 与应用署名 GalaxyousAttribution。

@@ -4,7 +4,7 @@
 
 # 线路与插件中心
 
-- endpoint_route_hub.dart 按完整业务键合并主动探测，订阅者独立计时，EndpointProbeProgress 保留派发与拒绝响应头，未发出不熔断。传输收尾后归还并发槽。纯速度推荐和切线共用 faster。回归见 endpoint_route_hub_test.dart。
+- endpoint_route_hub.dart 按完整业务键合并主动探测，订阅者独立计时，EndpointProbeProgress 保留派发与拒绝响应头，未发出不熔断。传输收尾后归还并发槽。Bangumi 的在途旧结果不能提前解除限流。纯速度推荐和切线共用 faster。回归见 endpoint_route_hub_test.dart。
 - plugin_hub_distribution.dart 仅对固定地址、签名者和仓库身份匹配的中心重写传输地址，按用途核对摘要路径，按响应头与有界错误前缀分类。旧签名目录和同摘要资源缺失可切镜像，本机提交失败不影响验签状态。见 plugin_hub_distribution_test.dart。
 - 单条镜像测速只核验目录和防回退水位，不提交新目录。镜像校验失败按签名域、用途与资源分别保留，同资源通过复核后解除。每镜像超出 _verificationLimit 时，本次 Hub 生命周期禁止手选。
 - manga_extension_service.dart 启动先重放注册与撤回，旧安装由重验目录中的版本和包摘要证明归属。提交撤回后在存储锁内先失效整批租约与下载，再逐包清理，失败保留待办。
@@ -22,7 +22,9 @@
 - anime_gateway_http.dart 为浏览、图搜与弹幕封装公网请求、取消、超时和错误分类。AnimeTtlCache 限时、限条数与总权重。重定向逐跳复核，图搜上传和弹幕签名不转发。
 - AnimeSourceCookieJar 只在工作区内按番源和精确 origin 保存交互验证结果。过期、来源变更或退出清理，供搜源、播放与下载共用。导入的 API Cookie 仅用于原站原阶段，不随规则持久化。
 - anime_bangumi_client.dart 管发现、搜索和条目，作品和分集按上游原始页长翻页，主动刷新绕过缓存。showNsfw 默认关闭，变更后取消旧请求并清空缓存。anime_bangumi_query.dart 兼容导出领域查询条件。
-- 公开目录按 _routes 切换，_probe 限制非末站时长，季度共用整轮预算。普通目录和评论分别记本次会话的可用入口。仅官方模式排除所有镜像，后台追番沿用设备偏好。见 anime_catalog_gateway_test.dart 和 anime_catalog_binding_test.dart。
+- 公开目录按操作、分页协议、手选与模式选线。_probe 限制非末站时长，季度共用整轮预算。评论只走 p1。仅连接失败、传输超时和临时服务错误可换线，见 anime_catalog_gateway_test.dart 和 anime_catalog_binding_test.dart。
+- anime_gateway_workspace.dart 写入成功才应用选线并取消旧请求。probeBangumiRoutes 经 EndpointRouteHub 调度匿名公开样本，缓存命中不计健康。其它句柄只接收已提交的设置变更。后台维护每次请求前复核目录模式、镜像与手选。
+- anime_bangumi_covers.dart 校验测速样本首帧，按工作区、授权和网络代次接收海报读数。限流期间允许命中缓存，暂停同站取图。停用中继或切回仅官方时撤回在途图片和探测，见 anime_integration_wiring_test.dart。
 - 自选镜像及 SUPERXD_ANIME_BANGUMI_MIRROR 可带 HTTPS 路径前缀，边缘转发见 server/edge/bangumi_forward.ts。内置公开镜像只接收 v0 和旧日历。镜像不带认证，账号同步只走官方。
 - anime_bangumi_graph.dart 排列前传与续集，anime_bangumi_people.dart 解析人物、吐槽与分集。
 - anime_trace_moe_client.dart 支持单次取消解码与传输，仅上传校正方向并脱敏的 JPEG 或用户选择的公网图片链接。anime_dandan_client.dart 管弹弹play 选集与弹幕缓存。构建时缺 SUPERXD_DANDAN_APPID 或 SUPERXD_DANDAN_SECRET 即停用该来源。

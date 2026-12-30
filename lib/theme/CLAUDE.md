@@ -16,7 +16,7 @@
 - 模块共用组件：
   - campus_module_bar.dart 的 CampusModuleBar 处理返回、多选关闭和无痕图标，操作触区与视觉尺寸见类内决策。CampusModeTitle 按两种模式较长名称量宽，余宽不足切短名。CampusBarSearch 复用页面控制器与焦点，外壳接管返回时关闭 handleBack。
   - campus_tabs.dart 的 CampusTabs 按选中字重量宽，放不下时横滚并居中。PageController 驱动下划线，减少动画时只跟随选中项。
-  - campus_setting_row.dart 的 CampusSettingGroup 统一组内列表与开关留白，长列表用 sliver 按需建行。CampusSettingRow 长状态折到下方，忙碌和不可用时禁用操作，破坏操作省略导航箭头。
+  - campus_setting_row.dart 的 CampusSettingGroup 统一组内列表与开关留白，长列表用 sliver 按需建行。CampusSettingRow 长状态折到下方，subtitleWarning 可标示异常摘要，忙碌和不可用时禁用操作，破坏操作省略导航箭头。
   - campus_metrics.dart 的 CampusMetrics 按最宽指标整组改排。嵌入已有卡片用 content，读屏可提供完整值。
   - campus_empty.dart 的 CampusActivityEmpty、CampusIllustratedEmpty 和 CampusActionCard 提供图标空态、扇形插画和行动卡。书架单独复用插画。
   - campus_section_header.dart 的 CampusSectionHeader 提供分区标题、数量与行尾操作，漫画日期头复用默认样式。

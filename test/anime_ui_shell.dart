@@ -601,6 +601,18 @@ void shellTests() {
     await service.updateSettings((current) => current.copyWith(showNsfw: false));
     await tester.pumpAndSettle();
     expect(catalog.offsets, [0, 1, 0, 1, 0, 1, 0, 1, 0, 1]);
+    catalog.offsets.clear();
+    await service.updateSettings((s) => s.copyWith(
+      bangumiPinnedCoverCandidate: BangumiCandidate.wsrv, coverRelayEnabled: true, coverRelayConsentGiven: true,
+    ));
+    await tester.pumpAndSettle();
+    expect(catalog.offsets, isEmpty);
+    for (final pin in [BangumiCandidate.builtin, '']) {
+      await service.updateSettings((s) => s.copyWith(bangumiPinnedApiCandidate: pin));
+      await tester.pumpAndSettle();
+      expect(catalog.offsets, [0, 1]);
+      catalog.offsets.clear();
+    }
   });
 
   testWidgets('五栏共享一次引擎绑定，续播正确保留番外身份和进度，退出后归还句柄', (tester) async {

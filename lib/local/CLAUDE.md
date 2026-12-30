@@ -17,6 +17,7 @@
 - anime_database.dart 管独立的 toolbox/anime/anime.db。鸿蒙物理库在 RDB 同名子目录，跳过日志与同步策略设置。索引按追番分组、最近使用和季集顺序排列。
 - anime_workspace.dart 的 openAnimeWorkspace 接受应用支持目录，同一设备各入口共享连接与清理锁。按番、季、集、剪辑、源与线路保留各自最新记录，清除时回收全部动漫数据，iOS 保留带备份排除标记的空目录。
 - 离线任务恢复时 loadDownloadMetadata 只按队列中的番与集分批查元数据，同一番剧只读一份简介。
+- anime_setting.data 保留本机线路偏好和中继授权，不加入 anime_sync_store.dart 的 _portableSettings。见 anime_storage_cases.dart 和 anime_webdav_binding_test.dart。
 - anime_sync_store.dart 按行游标分批建快照。commitSyncState 在同一事务核对本机版本、恢复数据并替换 anime_sync_state 的唯一基线。
 - anime_sync_store.dart 保留不适合跨设备传输的旧追番，导出和恢复预览报告跳过数量。快照同步关联分集、播放时间和删除标记。
 - anime_sync_pending 按类型和编号保留待确认规则及屏蔽词删除标记。导入上限见 AnimeSyncSnapshot，本机删除标记不含原词，保留上限见 deleteShieldRule。

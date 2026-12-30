@@ -12,7 +12,8 @@
 - anime_maintenance_models.dart 定义默认关闭的追番检查、允许的间隔和后台需求。AnimeNoticeResult 区分未发送、结果未知和已发送。
 - share_card.dart 的公开番单和一起看邀请按 maxItems、maxBytes 限制，拒绝凭据和私有链接。番名复用 AnimeSyncLocalFollow.isPortableTitle。anime_workspace_port.dart 的 AnimeWatchListPort 只接受已验证番单，见 anime_share_card_test.dart。
 - anime_plugin_models.dart 的 parseAnimeAddRepoLink 与 parseAnimeBangumiCallback 校验模块、地址、指纹和授权参数。漫画链接由 mangaRepoLinkFromPluginCenter 复用既有通路。
-- anime_catalog.dart 定义公共目录主机策略、结构化检索、错误分类和日历来源与完整性。镜像仅随本机 AnimeSettings 保存。
+- anime_catalog.dart 定义公共目录模式、候选标识、结构化检索、错误分类和日历来源。anime_models.dart 的 AnimeSettings 只在本机保留目录与封面手选、镜像和中继授权。
+- anime_bangumi_routes.dart 定义测速与海报观察端口。allowAnimePoster 逐跳约束目标，animeCoverRelayUri 只接收无查询参数和片段的官方公开图片。
 - anime_models.dart 的 AnimeWatchProgress 分开记录播放和同步时间。分集类型保持旧预告键，来源版本只存摘要。
 - anime_models.dart 定义影院启动模式、番季集身份、追番状态与 Bangumi 编号、进度和剪辑校准。AnimeSettings 管设备偏好与离线配额，AnimeDefault 限制播放、弹幕和下载选项的类型与范围。
 - anime_plugin_models.dart 区分规则格式与安装信任来源，保存授权范围与仓库公钥。解析请求与候选播放地址只在内存传递。同版摘要变化由 AnimePluginDigestMismatch 和漫画的 MangaPluginDigestMismatch 分别报告。

@@ -91,11 +91,13 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
       final owner = await ownership.openResource(() async {
         final workspace = await openAnimeWorkspace(support);
         try {
-          final settings = await workspace.loadSettings();
+          final saved = await workspace.loadSettings();
+          final settings = AnimeBangumiClient.restoredSettings(saved);
           final bangumi = AnimeBangumiClient(
             client: client,
             hostMode: settings.bangumiHostMode,
             mirror: settings.bangumiMirror,
+            pinnedApiCandidate: settings.bangumiPinnedApiCandidate,
             showNsfw: settings.showNsfw,
             onBeforeRequest: () async {
               if (!proceed() || prefs.wifiOnly && !await onWifi() ||
@@ -104,10 +106,7 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
               }
               // 维护与前台各持一个客户端。用户切回仅官方后，旧请求不得再向镜像回退。
               final current = await workspace.loadSettings();
-              return current.bangumiHostMode == settings.bangumiHostMode &&
-                  current.bangumiMirror == settings.bangumiMirror &&
-                  current.showNsfw == settings.showNsfw &&
-                  proceed();
+              return current.catalogConfiguration == saved.catalogConfiguration && proceed();
             },
           );
           return _CheckOwner(workspace, bangumi);

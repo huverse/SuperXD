@@ -4,7 +4,7 @@
 
 # 文件职责
 
-- endpoint_route_sheet.dart 提供共用线路面板、状态胶囊、只读标签与封面中继同意弹层。打开只读快照，保存时拦截返回和下滑。
+- endpoint_route_sheet.dart 提供共用线路面板、状态胶囊、只读标签与封面中继同意弹层。打开只读快照，保存时拦截返回和下滑。支持分组说明、手选当前线路和注入同意弹层路由。
 - plugin_hub_sheet.dart 供漫画和动漫原位刷新仓库、更新已验签指纹并区分校验与网络失败。刷新和选线保存共用 EndpointSheetLock。已核验的插件中心才有共用下载线路，镜像选择不改变签名身份。
 
 - toolbox_catalog.dart 经影院的共享入口打开公开番单。channel_file_publisher.dart 复用文件通道进行系统文本分享，鸿蒙碰一碰只在分享预览内生效。
@@ -24,6 +24,7 @@
   - toolbox_resource_manager.dart：重型按需资源的安装、校验（版本、sha256、字节数）与卸载；每个工具只留当前版本，卸载只删本工具的资源、不删用户已导出的文件。
   - toolbox_image.dart 的 ToolboxRemoteImage 按模块和 publicOnly 共用 CampusHttp，测试客户端用完即关。限并发与播放优先的人工决策见类头和 ToolboxImageGate。并发、时限与响应上限见 concurrency、timeout、limit。shareTransportBudget 让同图候选共用时限并跳过连接失败的主机。
   - 小图默认 HTTPS，allowHttp 按需放行公网 HTTP。备选与跳转沿用策略，排队和交付时复核 canRequest。磁盘上限 _diskMaxBytes、_diskMaxFiles 跨模块共用，按模块统计与清理，旧请求不能回填。
+  - toolbox_image.dart 在 pixelLimit 内预读首帧，复核访问与缓存代次再交回原解码器并写盘。坏缓存淘汰，命中缓存和撤权不记网络健康。取消直达传输。受管图床逐跳用 canSend 复核冷却，限流与验证停止回退。
   - 禁止用 Image.network 和 NetworkImage，见 project_structure_test.dart。传输隔离和排队撤权见 toolbox_image_test.dart。
   - toolbox_url.dart 的 toolboxPublicUrl 接受公网 HTTP、HTTPS 与有效的非标准端口，拒绝本机、内网与凭据。调用方可收紧协议和端口。shortVideoInput 从文案提取唯一作品链接。
 - life 生活根目录（子模块共用，子模块之间不互引）：

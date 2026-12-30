@@ -11,6 +11,7 @@ import 'package:superxd/domain/anime_kazumi_rule.dart'
 import 'package:superxd/domain/anime_media_resolve.dart' show campusPublicUrl;
 import 'package:superxd/domain/anime_rule_origins.dart';
 import 'package:superxd/domain/campus_http.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 
 export 'package:superxd/domain/anime_catalog.dart'
     show AnimeCatalogFailure, AnimeGatewayError;
@@ -26,9 +27,27 @@ final class AnimeGatewayException extends AnimeCatalogFailure {
     super.statusCode,
     super.retryAfter,
     this.requiresVerification = false,
-  });
+    EndpointFailureClass? failureClass,
+  }) : _cause = failureClass;
 
   final bool requiresVerification;
+  final EndpointFailureClass? _cause;
+
+  // 展示分类保持兼容。只有已确认的传输失败和临时 HTTP 状态可重放公开读取。
+  EndpointFailureClass get failureClass => _cause ?? switch (code) {
+    AnimeGatewayError.cancelled => EndpointFailureClass.cancelled,
+    AnimeGatewayError.denied || AnimeGatewayError.invalidInput => EndpointFailureClass.policyDenied,
+    AnimeGatewayError.rateLimited => EndpointFailureClass.rateLimited,
+    _ when requiresVerification => EndpointFailureClass.challengeRequired,
+    AnimeGatewayError.tooLarge || AnimeGatewayError.invalidResponse => EndpointFailureClass.corruptContent,
+    AnimeGatewayError.http => switch (statusCode) {
+      401 || 403 => EndpointFailureClass.authRejected,
+      404 => EndpointFailureClass.notFound,
+      408 || 500 || 502 || 503 || 504 => EndpointFailureClass.serverTransient,
+      _ => EndpointFailureClass.httpRejected,
+    },
+    _ => EndpointFailureClass.httpRejected,
+  };
 
   @override
   String toString() => 'AnimeGatewayException(${code.name}, $statusCode)';
@@ -50,7 +69,8 @@ Future<void> checkAnimeAccess(
     final code = error is TimeoutException
         ? AnimeGatewayError.timeout
         : AnimeGatewayError.denied;
-    Error.throwWithStackTrace(AnimeGatewayException(code), stack);
+    Error.throwWithStackTrace(AnimeGatewayException(code, failureClass: error is TimeoutException
+        ? EndpointFailureClass.localQueueExhausted : EndpointFailureClass.policyDenied), stack);
   }
   if (allowed == null) {
     throw const AnimeGatewayException(AnimeGatewayError.cancelled);
@@ -249,9 +269,10 @@ Future<AnimeHttpResponse> readAnimeResponse(
   List<int>? bodyBytes,
   bool forScript = false,
   Duration Function(Uri, Duration)? onRateLimit,
+  void Function(CampusHttpStreamHead, Duration?)? onHeaders,
 }) async {
   final bytes = BytesBuilder(copy: false);
-  CampusHttpStreamHead? throttled;
+  CampusHttpStreamHead? refusal;
   Duration? retryAfter;
   final CampusHttpStreamResult response;
   try {
@@ -267,16 +288,20 @@ Future<AnimeHttpResponse> readAnimeResponse(
       bodyBytes: bodyBytes,
       onHeaders: (head) {
         final status = head.statusCode;
+        retryAfter = animeRetryAfter(animeHeader(head.headers, 'retry-after'));
+        onHeaders?.call(head, retryAfter);
         if (animeRedirectStatuses.contains(status)) {
           return CampusHttpStreamDecision.reject;
         }
-        retryAfter = animeRetryAfter(animeHeader(head.headers, 'retry-after'));
         if (status == 429) {
           // 收到头就阻止同主机的并发请求抢跑，不等验证页读完。
           if (onRateLimit != null) {
             retryAfter = onRateLimit(uri, retryAfter ?? const Duration(seconds: 30));
           }
-          throttled = head;
+        }
+        // 等待验证正文期间发生断流或超限，不能覆盖已知拒绝并误触发换线。
+        if (status == 429 || !forScript && (status == 403 || status == 401 || animeChallengeHeader(head.headers))) {
+          refusal = head;
         }
         if (forScript && status != 429 || status >= 200 && status < 300) {
           return CampusHttpStreamDecision.accept;
@@ -288,7 +313,7 @@ Future<AnimeHttpResponse> readAnimeResponse(
       onChunk: bytes.add,
     );
   } on Exception catch (error) {
-    final head = throttled;
+    final head = refusal;
     if (head == null || error is http.RequestAbortedException) rethrow;
     return (head: head, text: '', retryAfter: retryAfter);
   }
@@ -383,6 +408,7 @@ final class AnimeGatewayHttp {
     void Function(Uri target)? onResponseUri,
     void Function(String body)? onRestrictedBody,
     Duration Function(Uri, Duration)? onRateLimit,
+    void Function(CampusHttpStreamHead, Duration?)? onHeaders,
   }) async {
     final start = generation;
     checkGeneration(start);
@@ -419,7 +445,8 @@ final class AnimeGatewayHttp {
         }
         final remaining = timeout - elapsed.elapsed;
         if (remaining <= Duration.zero) {
-          throw const AnimeGatewayException(AnimeGatewayError.timeout);
+          throw const AnimeGatewayException(AnimeGatewayError.timeout,
+              failureClass: EndpointFailureClass.localQueueExhausted);
         }
         if (visited.length > 5 || !visited.add((method, uri))) {
           throw const AnimeGatewayException(AnimeGatewayError.http);
@@ -436,11 +463,12 @@ final class AnimeGatewayHttp {
           body: body,
           bodyBytes: bodyBytes,
           onRateLimit: onRateLimit,
+          onHeaders: onHeaders,
         );
         checkCancelled();
         final head = response.head;
         final status = head.statusCode;
-        if (followRedirects && animeRedirectStatuses.contains(status)) {
+        if (followRedirects && animeRedirectStatuses.contains(status) && !animeChallengeHeader(head.headers)) {
           final next = resolveAnimeRedirect(
             uri,
             animeHeader(head.headers, 'location'),
@@ -495,6 +523,9 @@ final class AnimeGatewayHttp {
               _ => AnimeGatewayError.http,
             },
             statusCode: status,
+            // 旧规则把无正文的 403 也交给用户核验。目录测速在没有验证证据时只记拒绝访问。
+            failureClass: status == 403 && text.trim().isEmpty && !animeChallengeHeader(head.headers)
+                ? EndpointFailureClass.authRejected : null,
             requiresVerification: challenge,
             retryAfter: response.retryAfter,
           );
@@ -514,7 +545,15 @@ final class AnimeGatewayHttp {
         FormatException() => AnimeGatewayError.invalidResponse,
         _ => AnimeGatewayError.network,
       };
-      Error.throwWithStackTrace(AnimeGatewayException(code), stack);
+      final cause = switch (error) {
+        CampusHttpPrivateAddress() => EndpointFailureClass.privateHostDenied,
+        TimeoutException() => EndpointFailureClass.timeout,
+        http.RequestAbortedException() => EndpointFailureClass.cancelled,
+        SocketException() || TlsException() || HttpException() ||
+          http.ClientException() => EndpointFailureClass.transportError,
+        _ => null,
+      };
+      Error.throwWithStackTrace(AnimeGatewayException(code, failureClass: cause), stack);
     } finally {
       _pending.remove(stop);
       _automatic.remove(stop);

@@ -9,6 +9,7 @@ import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_search_field.dart';
@@ -20,6 +21,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_bangumi_sheet.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_routes.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_settings_shield.dart';
@@ -314,7 +316,8 @@ class _SectionContentState extends State<_SectionContent> {
                       ),
                     ),
                   if (groups.isEmpty) const CampusActivityEmpty(icon: CampusIcons.info, title: '当前系统不支持'),
-                  for (final group in groups) ...[
+                  for (final (index, group) in groups.indexed) ...[
+                    if (index > 0 && group.title == null) const SizedBox(height: CampusGap.medium),
                     if (group.title case final title?) CampusSectionHeader(title: title),
                     CampusSettingGroup(rows: [for (final row in group.rows) _item(context, row)]),
                   ],
@@ -420,7 +423,7 @@ class _SettingsData extends ChangeNotifier {
     try {
       final sources = await ports.extensions!.installedSources();
       if (!_current(generation)) return;
-      _sources = '${sources.length} 个番源';
+      _sources = '${sources.length}个';
     } catch (error, stack) {
       if (!_current(generation)) return;
       campusLog('[Anime] action=read_setting_sources errorType=${error.runtimeType}\n$stack');
@@ -562,7 +565,7 @@ class _SettingsData extends ChangeNotifier {
         _ports.extensions == null
             ? defaults == null
                   ? null
-                  : _host(settings.bangumiHostMode)
+                  : animeBangumiModeLabel(settings.bangumiHostMode)
             : _sources ?? '读取中',
       AnimeSettingsSection.sync =>
         _ports.tracking != null
@@ -592,12 +595,6 @@ String _sort(AnimeFollowSort value) => switch (value) {
   AnimeFollowSort.title => '番剧名称',
   AnimeFollowSort.rating => '评分',
   AnimeFollowSort.airDate => '放送日期',
-};
-
-String _host(AnimeBangumiHostMode mode) => switch (mode) {
-  AnimeBangumiHostMode.auto => '自动',
-  AnimeBangumiHostMode.official => '仅官方',
-  AnimeBangumiHostMode.apiFirst => 'API 优先',
 };
 
 extension _SettingsSections on _SettingsData {
@@ -691,38 +688,58 @@ extension _SettingsSections on _SettingsData {
       ]),
     ],
     AnimeSettingsSection.network => [
-      if (_ports.extensions != null || _ports.defaults != null)
+      if (_ports.extensions != null)
         _group([
-          if (_ports.extensions != null)
-            _link(
-              'sources',
-              '番源管理',
-              CampusIcons.puzzle,
-              () async {
-                final generation = _generation;
-                await AnimeRoutes.extensions(context, service);
-                if (_current(generation)) await _readSources();
-              },
-              aliases: '扩展管理 插件 仓库 规则 Kazumi',
-              status: _sources,
+          _link(
+            'sources',
+            '番源管理',
+            CampusIcons.puzzle,
+            () async {
+              final generation = _generation;
+              await AnimeRoutes.extensions(context, service);
+              if (_current(generation)) await _readSources();
+            },
+            aliases: '扩展管理 插件 仓库 规则 Kazumi',
+            status: _sources,
+          ),
+        ]),
+      if (_ports.defaults != null)
+        _group([
+          _Setting(
+            'bangumiRoutes',
+            AnimeBangumiRouteRow.title,
+            CampusIcons.speed,
+            AnimeBangumiRouteRow(service: service),
+            'Bangumi 线路 测速 接口 镜像 API CDN 大陆优先',
+          ),
+          _Setting.preference(
+            'host',
+            _Choice<AnimeBangumiHostMode>(
+              service: service,
+              label: '访问方式',
+              icon: CampusIcons.route,
+              read: (s) => s.bangumiHostMode,
+              values: AnimeBangumiHostMode.values,
+              format: animeBangumiModeLabel,
+              save: (value) => service.updateSettings((s) => s.copyWith(bangumiHostMode: value)),
             ),
-          if (_ports.defaults != null) ...[
-            _Setting.preference(
-              'host',
-              _Choice<AnimeBangumiHostMode>(
-                service: service,
-                label: '访问方式',
-                icon: CampusIcons.route,
-                read: (s) => s.bangumiHostMode,
-                values: AnimeBangumiHostMode.values,
-                format: _host,
-                save: (value) => service.updateSettings((s) => s.copyWith(bangumiHostMode: value)),
-                subtitle: 'Bangumi 公共目录',
-              ),
-              '番剧库 公共目录访问策略 官方 API',
+            '番剧库 公共目录访问策略 官方',
+          ),
+          _Setting('mirror', '公共目录镜像', CampusIcons.web, _MirrorPreference(service: service), '自定义镜像 加速'),
+          _Setting.preference(
+            'coverRelay',
+            _Toggle(
+              service: service,
+              label: '封面大陆中继',
+              icon: CampusIcons.image,
+              subtitle: service.settings.bangumiHostMode == AnimeBangumiHostMode.official
+                  ? '仅官方模式下停用' : '官方图床连不上时使用',
+              disabled: service.settings.bangumiHostMode == AnimeBangumiHostMode.official,
+              read: (s) => s.allowCoverRelay,
+              save: (enabled) => setAnimeCoverRelay(context, service, enabled),
             ),
-            _Setting.preference('mirror', _MirrorPreference(service: service), '自定义镜像 加速'),
-          ],
+            '封面 海报 中继 图床 wsrv',
+          ),
         ]),
     ],
     AnimeSettingsSection.sync => [
@@ -1184,95 +1201,123 @@ extension _SettingsSections on _SettingsData {
   ]);
 }
 
-class _MirrorPreference extends _Preference<String> {
-  _MirrorPreference({required super.service})
-    : super(
-        label: '公共目录镜像',
-        icon: CampusIcons.web,
-        read: (s) => s.bangumiMirror,
-        save: (value) => service.updateSettings((s) => s.copyWith(bangumiMirror: value)),
-      );
+class _MirrorPreference extends StatelessWidget {
+  const _MirrorPreference({required this.service});
+  final AnimeService service;
 
   @override
-  Widget control(
-    BuildContext context,
-    bool saving,
-    String selected,
-    ValueChanged<String>? onChanged,
-    GlobalKey anchor,
-  ) {
+  Widget build(BuildContext context) {
+    final selected = service.settings.bangumiMirror;
     final official = service.settings.bangumiHostMode == AnimeBangumiHostMode.official;
     return CampusSettingRow(
-      icon: icon,
-      title: label,
+      icon: CampusIcons.web,
+      title: '公共目录镜像',
       status: official ? null : selected.isEmpty ? '自动回退' : selected,
       unavailable: official ? '仅官方模式下停用' : null,
-      busy: saving,
-      trailing: CampusIcon(
-        CampusIcons.expand,
-        key: anchor,
-        size: 20,
-        color: official ? CampusPalette.of(context).onSurfaceVariant.withValues(alpha: .42) : CampusPalette.of(context).onSurfaceVariant,
-      ),
-      onTap: official || onChanged == null
-          ? null
-          : () async {
-              final generation = service.dataGeneration;
-              final field = GlobalKey<FormFieldState<String>>();
-              String? normalize(String? raw) => service.ports.defaults?.normalizeBangumiMirror(raw ?? '');
-              final result = await showCampusDialog<String>(
-                context: context,
-                builder: (dialog) {
-                  void submit() {
-                    if (ModalRoute.isCurrentOf(dialog) != true || !field.currentState!.validate()) return;
-                    Navigator.pop(dialog, normalize(field.currentState!.value));
-                  }
-
-                  return CampusGlassDialog(
-                    title: Text(label),
-                    scrollable: true,
-                    content: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      spacing: campusFieldGap(dialog),
-                      children: [
-                        const Text('镜像可收到搜索词、筛选条件和日历请求。账号授权只发给官方。'),
-                        const Text('使用公网 HTTPS 地址，留空自动使用内置回退。'),
-                        TextFormField(
-                          key: field,
-                          initialValue: selected,
-                          keyboardType: TextInputType.url,
-                          autocorrect: false,
-                          enableSuggestions: false,
-                          maxLength: 512,
-                          decoration: const InputDecoration(
-                            labelText: '镜像地址',
-                            floatingLabelBehavior: FloatingLabelBehavior.always,
-                            errorMaxLines: 2,
-                          ),
-                          onFieldSubmitted: (_) => submit(),
-                          validator: (input) => normalize(input) == null ? '请检查公网 HTTPS 地址和镜像路径' : null,
-                        ),
-                      ],
-                    ),
-                    actions: [
-                      TextButton.icon(
-                        onPressed: () => Navigator.pop(dialog),
-                        icon: const CampusIcon(CampusIcons.close),
-                        label: const Text('取消'),
-                      ),
-                      FilledButton.icon(
-                        onPressed: submit,
-                        icon: const CampusIcon(CampusIcons.check),
-                        label: const Text('保存'),
-                      ),
-                    ],
-                  );
-                },
-              );
-              if (context.mounted && result != null && generation == service.dataGeneration) onChanged(result);
-            },
+      onTap: official || service.busy ? null : () {
+        final route = CampusDialogRoute<void>(
+          context: context,
+          builder: (_) => _MirrorDialog(service: service, selected: selected),
+        );
+        service.trackRoute(route);
+        Navigator.of(context, rootNavigator: true).push(route);
+      },
     );
   }
+}
+
+class _MirrorDialog extends StatefulWidget {
+  const _MirrorDialog({required this.service, required this.selected});
+  final AnimeService service;
+  final String selected;
+
+  @override
+  State<_MirrorDialog> createState() => _MirrorDialogState();
+}
+
+class _MirrorDialogState extends State<_MirrorDialog> {
+  final _field = GlobalKey<FormFieldState<String>>();
+  late final int _generation;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _generation = widget.service.dataGeneration;
+  }
+
+  String? _normalize(String? raw) => widget.service.ports.defaults?.normalizeBangumiMirror(raw ?? '');
+
+  Future<void> _submit() async {
+    final service = widget.service;
+    if (_saving || service.busy || ModalRoute.isCurrentOf(context) != true || !_field.currentState!.validate()) return;
+    final value = _normalize(_field.currentState!.value)!;
+    if (value == widget.selected) return Navigator.pop(context);
+    if (_generation != service.dataGeneration || service.settings.bangumiHostMode == AnimeBangumiHostMode.official) {
+      return Navigator.pop(context);
+    }
+    setState(() => _saving = true);
+    final saved = await service.updateSettings((s) {
+      if (s.bangumiHostMode == AnimeBangumiHostMode.official || s.bangumiMirror != widget.selected) {
+        throw StateError('线路已变更');
+      }
+      return s.copyWith(bangumiMirror: value);
+    });
+    if (!mounted || ModalRoute.isCurrentOf(context) != true) return;
+    if (saved) return Navigator.pop(context);
+    setState(() {
+      _saving = false;
+      _error = '设置未保存，请重试';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope<void>(
+    canPop: !_saving,
+    child: CampusGlassDialog(
+      title: const Text('公共目录镜像'),
+      scrollable: true,
+      content: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: campusFieldGap(context),
+        children: [
+          const Text('镜像可收到搜索词、筛选条件和日历请求。账号授权只发给官方。'),
+          const Text('使用公网 HTTPS 地址，留空自动使用内置回退。'),
+          TextFormField(
+            key: _field,
+            initialValue: widget.selected,
+            readOnly: _saving,
+            keyboardType: TextInputType.url,
+            autocorrect: false,
+            enableSuggestions: false,
+            maxLength: 512,
+            decoration: InputDecoration(
+              labelText: '镜像地址',
+              floatingLabelBehavior: FloatingLabelBehavior.always,
+              errorMaxLines: 2,
+              errorText: _error,
+            ),
+            onChanged: (_) { if (_error != null) setState(() => _error = null); },
+            onFieldSubmitted: (_) => _submit(),
+            validator: (input) => _normalize(input) == null ? '请检查公网 HTTPS 地址和镜像路径' : null,
+          ),
+        ],
+      ),
+      actions: [
+        TextButton.icon(
+          onPressed: _saving ? null : () => Navigator.pop(context),
+          icon: const CampusIcon(CampusIcons.close),
+          label: const Text('取消'),
+        ),
+        FilledButton.icon(
+          onPressed: _saving ? null : _submit,
+          icon: _icon(context, CampusIcons.check, saving: _saving),
+          label: const Text('保存'),
+        ),
+      ],
+    ),
+  );
 }
 
 String _number(double value) => value.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
@@ -1492,17 +1537,19 @@ class _Toggle extends _Preference<bool> {
     required super.read,
     required super.save,
     this.subtitle,
+    this.disabled = false,
   });
 
   final String? subtitle;
+  final bool disabled;
 
   @override
   Widget control(BuildContext context, bool saving, bool selected, ValueChanged<bool>? onChanged, GlobalKey anchor) =>
       CampusGlassScope(
         mode: CampusGlassMode.off,
         capped: false,
-        child: IgnorePointer(
-          ignoring: onChanged == null,
+        child: CampusReloadGuard(
+          loading: disabled || onChanged == null,
           child: CampusSwitchTile(
             leading: _icon(context, icon, saving: saving),
             title: BalancedText(label),

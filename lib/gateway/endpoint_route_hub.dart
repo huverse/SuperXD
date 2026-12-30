@@ -314,6 +314,13 @@ final class EndpointRouteHub implements EndpointRoutePort, PluginHubCatalogHisto
     return _cache[key] = _Reading(key, label ?? key.candidateId, host ?? '', ++_serial);
   }
 
+  /// 已授权但仍在服务端限流窗口内的图片可以读缓存，不派发新请求。
+  bool isRateLimited(EndpointRouteKey key) {
+    final item = _cache[key];
+    return item?.sample?.failureClass == EndpointFailureClass.rateLimited &&
+        (item?.cooldown?.isAfter(_now) ?? false);
+  }
+
   bool tryBegin(EndpointRouteKey key) {
     if (!_current(key) || _halfOpen.contains(key)) return false;
     if (!_cache.containsKey(key)) return true;
@@ -330,6 +337,12 @@ final class EndpointRouteHub implements EndpointRoutePort, PluginHubCatalogHisto
     if (!_current(key) || failureClass == EndpointFailureClass.cancelled) return;
     final item = _touch(key, label, host);
     final now = _now;
+    // 同时在途的封面和探测可能先后交付。旧成功或较短的 429 不应提前解封。
+    if (key.scope == EndpointScope.animeBangumi && isRateLimited(key) &&
+        (failureClass != EndpointFailureClass.rateLimited || retryAfter == null || !retryAfter.isAfter(item.cooldown!))) {
+      if (probing) _changes.add(null);
+      return;
+    }
     final skipped = failureClass == EndpointFailureClass.localQueueExhausted;
     if (!skipped || item.at == null) {
       item.sample = EndpointObservation(evidence: evidence, failureClass: failureClass, statusCode: statusCode,
@@ -532,6 +545,11 @@ final class EndpointRouteHub implements EndpointRoutePort, PluginHubCatalogHisto
       if (job.running || _hosts.contains(job.host)) continue;
       final remaining = _remaining(job);
       if (remaining == Duration.zero) continue;
+      // 等待主机名额期间，另一条真实请求可能已收到限流。
+      if (job.key.scope == EndpointScope.animeBangumi && isRateLimited(job.key)) {
+        _finish(job, _cancelled);
+        continue;
+      }
       job.running = true;
       _hosts.add(job.host);
       unawaited(_execute(job, remaining));

@@ -237,7 +237,8 @@ class EndpointRouteSheet extends StatefulWidget {
     super.key, required this.subtitle, required this.groups, this.onProbe, this.onCancel, this.onReset,
     this.onProbeOne, this.onSelect, this.canProbe, this.saving = false, this.savingCandidate, this.probingCandidate,
     this.progress, this.header, this.footer, this.fixedFooter, this.diagnostic, this.onEdit, this.onVerify,
-    this.locked = false, this.groupHeader, this.disabledReason,
+    this.locked = false, this.groupHeader, this.disabledReason, this.candidateNote,
+    this.hasManualSelection, this.allowPinCurrent = false,
   });
 
   final String subtitle;
@@ -246,7 +247,10 @@ class EndpointRouteSheet extends StatefulWidget {
   final void Function(String groupId, String candidateId)? onProbeOne, onSelect;
   final bool Function(String, String)? canProbe;
   final String? Function(String, String)? disabledReason;
-  final bool saving, locked;
+  final List<String> Function(String, String)? candidateNote;
+  // 手选可能因访问方式临时停用，保留撤销入口。自动所选线路也可以被用户固定。
+  final bool? hasManualSelection;
+  final bool saving, locked, allowPinCurrent;
   final (String, String)? savingCandidate, probingCandidate;
   final (int, int)? progress;
   final Widget? header, footer, fixedFooter;
@@ -286,8 +290,12 @@ class _EndpointRouteSheetState extends State<EndpointRouteSheet> with WidgetsBin
     super.dispose();
   }
 
-  bool _cooling(EndpointCandidateSnapshot c) =>
-      c.status == EndpointHealthStatus.rateLimited && (c.retryAfter?.isAfter(DateTime.now()) ?? false);
+  bool _probeBlocked(EndpointCandidateSnapshot current) {
+    if (widget.probingCandidate != null) return true;
+    if (widget.groups.first.scope != EndpointScope.animeBangumi) return current.cooling();
+    return !widget.groups.any((g) => g.candidates.any((c) => !c.cooling() &&
+        widget.canProbe?.call(g.groupId, c.candidateId) != false));
+  }
 
   Widget _summary(EndpointGroupSnapshot group) {
     final text = Theme.of(context).textTheme;
@@ -300,7 +308,7 @@ class _EndpointRouteSheetState extends State<EndpointRouteSheet> with WidgetsBin
     };
     final at = current.probedAt;
     final needsVerification = current.status == EndpointHealthStatus.challengeRequired;
-    final details = _cooling(current) ? '${formatCampusClock(current.retryAfter!)} 后可重试'
+    final details = current.cooling() ? '${formatCampusClock(current.retryAfter!)} 后可重试'
         : needsVerification ? '需要网页验证'
         : widget.diagnostic != null ? '只检查能否连上，不验证账号'
         : at == null ? mode : '${formatCampusRelative(at.toIso8601String())}测速 · $mode';
@@ -309,10 +317,11 @@ class _EndpointRouteSheetState extends State<EndpointRouteSheet> with WidgetsBin
       if (widget.onVerify != null && needsVerification) ('进行验证', CampusIcons.shieldAlert, widget.onVerify),
       if (progress != null) ('停止 ${progress.$1}/${progress.$2}', CampusIcons.stop, widget.onCancel)
       else if (widget.onProbe != null)
-        ('重新测速', CampusIcons.sync, _cooling(current) || widget.probingCandidate != null ? null : widget.onProbe),
+        ('重新测速', CampusIcons.sync, _probeBlocked(current) ? null : widget.onProbe),
       if (!needsVerification || widget.onVerify == null)
         if (widget.onEdit != null) ('编辑图源', CampusIcons.edit, widget.onEdit)
-        else if (widget.onReset != null && widget.groups.any((g) => g.selectionOrigin == EndpointSelectionOrigin.manual))
+        else if (widget.onReset != null &&
+            (widget.hasManualSelection ?? widget.groups.any((g) => g.selectionOrigin == EndpointSelectionOrigin.manual)))
           ('恢复自动', CampusIcons.restore, widget.onReset),
     ];
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -338,13 +347,14 @@ class _EndpointRouteSheetState extends State<EndpointRouteSheet> with WidgetsBin
     final diagnostic = widget.diagnostic != null;
     final current = c.candidateId == group.currentCandidateId;
     final disabled = widget.disabledReason?.call(key.$1, key.$2);
-    final manualOnly = widget.canProbe?.call(key.$1, key.$2) == false;
-    final selectable = !diagnostic && disabled == null && !current && widget.onSelect != null &&
+    final manualOnly = disabled == null && widget.canProbe?.call(key.$1, key.$2) == false;
+    final canPin = widget.allowPinCurrent && group.selectionOrigin != EndpointSelectionOrigin.manual;
+    final selectable = !diagnostic && disabled == null && (!current || canPin) && widget.onSelect != null &&
         c.status != EndpointHealthStatus.verificationFailed;
     final selected = current && !diagnostic;
     final reason = disabled ?? switch (c.status) {
       EndpointHealthStatus.challengeRequired => '需要网页验证',
-      EndpointHealthStatus.rateLimited => _cooling(c) ? '${formatCampusClock(c.retryAfter!)} 后可重试' : '请求过于频繁',
+      EndpointHealthStatus.rateLimited => c.cooling() ? '${formatCampusClock(c.retryAfter!)} 后可重试' : '请求过于频繁',
       EndpointHealthStatus.timeout => '连接超时',
       EndpointHealthStatus.unreachable => '连接失败',
       EndpointHealthStatus.verificationFailed => group.scope == EndpointScope.pluginHub ? '已拒绝新目录' : '响应内容异常',
@@ -388,7 +398,11 @@ class _EndpointRouteSheetState extends State<EndpointRouteSheet> with WidgetsBin
                     if (manualOnly) Text('仅手动', style: text.bodyMedium) else EndpointHealthPill(c),
                   ]),
                   if (c.host.isNotEmpty && c.host != c.label) _host(c.host, text.bodyMedium),
-                  if (reason != null) BalancedText(c.statusCode == null ? reason : '$reason（${c.statusCode}）', style: text.bodyMedium),
+                  if (disabled == null)
+                    for (final note in widget.candidateNote?.call(key.$1, key.$2) ?? const <String>[])
+                      BalancedText(note, style: text.bodyMedium),
+                  if (reason != null)
+                    BalancedText(disabled != null || c.statusCode == null ? reason : '$reason（${c.statusCode}）', style: text.bodyMedium),
                   if (tags.isNotEmpty) Wrap(spacing: 4, runSpacing: 4, children: [for (final t in tags) EndpointTag(t)]),
                 ])),
               ]),
@@ -398,7 +412,7 @@ class _EndpointRouteSheetState extends State<EndpointRouteSheet> with WidgetsBin
         if (widget.onProbeOne != null && !manualOnly)
           SizedBox.square(dimension: 48, child: IconButton(
             tooltip: '重新测速 ${c.label}',
-            onPressed: _saving || c.isProbing || _cooling(c) || disabled != null || widget.progress != null ||
+            onPressed: _saving || c.isProbing || c.cooling() || disabled != null || widget.progress != null ||
                 widget.probingCandidate == key ? null : () => widget.onProbeOne!(key.$1, key.$2),
             icon: widget.probingCandidate == key || c.isProbing && widget.progress == null
                 ? const CampusLoader(size: 20, delay: Duration.zero)
@@ -409,10 +423,10 @@ class _EndpointRouteSheetState extends State<EndpointRouteSheet> with WidgetsBin
   }
 
   Widget _group(EndpointGroupSnapshot group) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-    if (group.label.isNotEmpty && group.scope != EndpointScope.pluginHub && widget.diagnostic == null)
+    if (widget.groupHeader?.call(group) case final header?) header
+    else if (group.label.isNotEmpty && group.scope != EndpointScope.pluginHub && widget.diagnostic == null)
       Padding(padding: const EdgeInsets.only(top: 16, bottom: 8),
           child: Semantics(header: true, child: BalancedText(group.label, style: Theme.of(context).textTheme.titleMedium))),
-    ?widget.groupHeader?.call(group),
     Material(
       color: campusSurfaceFill(context, solid: true), borderRadius: BorderRadius.circular(16), clipBehavior: Clip.antiAlias,
       child: Column(children: [
@@ -430,7 +444,7 @@ class _EndpointRouteSheetState extends State<EndpointRouteSheet> with WidgetsBin
     final now = DateTime.now();
     final times = [
       for (final c in widget.groups.expand((g) => g.candidates)) ...[
-        if (_cooling(c)) c.retryAfter!,
+        if (c.cooling()) c.retryAfter!,
         if (c.probedAt != null && !c.isStale(now)) c.probedAt!.add(EndpointCandidateSnapshot.ttl),
       ],
     ]..sort();
@@ -447,7 +461,9 @@ class _EndpointRouteSheetState extends State<EndpointRouteSheet> with WidgetsBin
           Flexible(child: SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
             child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-              if (widget.header != null) Padding(padding: const EdgeInsets.only(bottom: 8), child: widget.header),
+              if (widget.header != null)
+                Padding(padding: EdgeInsets.only(bottom: primary?.scope == EndpointScope.animeBangumi ? 0 : 8),
+                    child: widget.header),
               for (final group in widget.groups) _group(group),
               if (widget.footer != null) Material(type: MaterialType.transparency, child: widget.footer),
             ]),
@@ -461,9 +477,11 @@ class _EndpointRouteSheetState extends State<EndpointRouteSheet> with WidgetsBin
   }
 }
 
-Future<bool> showCoverRelayConsentSheet(BuildContext context) async => await showCampusSheet<bool>(
-  context: context,
-  builder: (context) => CampusSheetPanel(child: GlassPanelScope(opaque: true, child: Column(
+Future<bool> showCoverRelayConsentSheet(
+  BuildContext context, {
+  Future<bool?> Function(BuildContext, WidgetBuilder)? pushSheet,
+}) async {
+  Widget build(BuildContext context) => CampusSheetPanel(child: GlassPanelScope(opaque: true, child: Column(
     mainAxisSize: MainAxisSize.min, children: [
       _heading(context, '开启封面大陆中继？'),
       Flexible(child: SingleChildScrollView(padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
@@ -486,5 +504,6 @@ Future<bool> showCoverRelayConsentSheet(BuildContext context) async => await sho
         ]),
       )),
     ],
-  ))),
-) == true;
+  )));
+  return await (pushSheet == null ? showCampusSheet<bool>(context: context, builder: build) : pushSheet(context, build)) == true;
+}

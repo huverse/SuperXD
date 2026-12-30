@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,6 +9,9 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:image/image.dart' as img;
 
+import 'package:superxd/domain/anime_bangumi_routes.dart';
+import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 import 'package:superxd/toolbox/toolbox_image.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
@@ -51,17 +55,34 @@ void main() {
     final calls = <Uri>[];
     for (final host in ['wsrv.nl', 'images.weserv.nl.']) {
       final relay = 'https://$host/?url=example.test';
-      final result = await load(ToolboxRemoteImage(
+      final result = await tester.runAsync(() => load(ToolboxRemoteImage(
         relay, module: 'Anime', side: 32, publicOnly: true, allowTarget: poster.allowTarget,
         fallbackUrl: '$origin/pic/native.jpg', fallbackUrls: ['$relay&size=2'],
         client: () => MockClient((request) async {
           calls.add(request.url);
           return http.Response('', 302, headers: {'location': relay}, isRedirect: true);
         }),
-      ));
+      )));
       expect(result, isA<FormatException>());
     }
     expect(calls.map((url) => url.host), ['lain.bgm.tv', 'lain.bgm.tv']);
+    const enabled = AnimeSettings(coverRelayEnabled: true, coverRelayConsentGiven: true);
+    final native = Uri.parse('$origin/pic/m/1.jpg'), relay = animeCoverRelayUri(native)!;
+    for (final target in [native, relay]) {
+      calls.clear();
+      final rejected = await tester.runAsync(() => load(ToolboxRemoteImage(
+        target.toString(), module: 'Anime', side: 32, publicOnly: true, shareTransportBudget: true,
+        fallbackUrl: (target == native ? relay : native).toString(),
+        allowTarget: (uri) => allowAnimePoster(uri, enabled), allowRedirect: poster.allowRedirect,
+        client: () => MockClient((request) async {
+          calls.add(request.url);
+          final next = request.url == native ? relay.toString() : 'https://third.example.test/cover';
+          return http.Response('', 302, headers: {'location': next}, isRedirect: true);
+        }),
+      )));
+      expect(rejected, isA<FormatException>());
+      expect(calls, [target]);
+    }
     expect((poster.publicOnly, poster.allowHttp, poster.canRequest!()), (true, false, false));
     expect((poster.targetWidth, poster.targetHeight), (64, 96));
     expect(poster.routes, isNull);
@@ -77,6 +98,283 @@ void main() {
       expect(image(other).fallbackUrls, isEmpty);
       expect(image(other).routes, isNull);
     }
+  });
+
+  test('仅官方不请求原图、备选及重定向中的中继或镜像，单独同意后才可访问 wsrv.nl', () async {
+    final native = Uri.parse('https://lain.bgm.tv/pic/cover/m/1.jpg');
+    final relay = animeCoverRelayUri(native)!;
+    final visited = <Uri>[];
+    const enabled = AnimeSettings(coverRelayEnabled: true, coverRelayConsentGiven: true);
+    final official = enabled.copyWith(bangumiHostMode: AnimeBangumiHostMode.official);
+    Future<Object> poster(AnimeSettings settings, Uri target) => load(ToolboxRemoteImage(
+      target.toString(), module: 'Anime', side: 48, publicOnly: true,
+      fallbackUrl: native.toString(), fallbackUrls: [relay.toString()],
+      allowTarget: (uri) => allowAnimePoster(uri, settings),
+      client: () => MockClient((request) async {
+        visited.add(request.url);
+        expect(request.headers.containsKey('authorization') || request.headers.containsKey('cookie'), isFalse);
+        if (request.url == native) {
+          return http.Response('', 302, headers: {'location': relay.toString()}, isRedirect: true);
+        }
+        return http.Response.bytes(wide, 200);
+      }),
+    ));
+    for (final settings in [official, const AnimeSettings(), enabled.copyWith(coverRelayEnabled: false),
+        enabled.copyWith(coverRelayConsentGiven: false)]) {
+      expect(await poster(settings, relay), isA<FormatException>());
+      expect(visited, [native]);
+      visited.clear();
+    }
+    expect(await poster(official, native.replace(host: 'mirror.example.test')), isA<FormatException>());
+    expect(visited, [native]);
+    visited.clear();
+    (await poster(enabled, relay.replace(host: 'images.weserv.nl')) as ImageInfo).dispose();
+    expect(visited, [native, relay]);
+    visited.clear();
+    (await poster(enabled, relay) as ImageInfo).dispose();
+    expect(visited, [relay]);
+  });
+
+  test('拒绝、限流、验证页和不安全的跳转均停止跨图床回退', () async {
+    const source = 'https://lain.bgm.tv/pic/cover/m/1.jpg';
+    final relay = animeCoverRelayUri(Uri.parse(source))!;
+    for (final (code, failure) in [
+      (401, EndpointFailureClass.authRejected), (403, EndpointFailureClass.authRejected),
+      (429, EndpointFailureClass.rateLimited), (200, EndpointFailureClass.challengeRequired),
+      (503, EndpointFailureClass.challengeRequired), (302, null),
+    ]) {
+      final statuses = <EndpointFailureClass>[], calls = <Uri>[];
+      String? retryAfter;
+      final result = await load(ToolboxRemoteImage(
+        source, module: 'Anime', side: 44, fallbackUrl: relay.toString(),
+        allowTarget: (uri) => uri.host == 'lain.bgm.tv' || uri == relay,
+        onNetwork: (_, _, value, _, retry) {
+          statuses.add(value);
+          retryAfter = retry;
+        },
+        client: () => MockClient.streaming((request, _) async {
+          calls.add(request.url);
+          return http.StreamedResponse(
+            Stream.value('<title>Just a Moment...</title>'.codeUnits), code,
+            headers: {'location': 'https://untrusted.example.test/', if (code == 429) 'retry-after': '75'},
+            contentLength: code == 401 || code == 403 || code == 429 ? ToolboxRemoteImage.limit + 1 : null,
+          );
+        }),
+      ));
+      expect(result, isA<FormatException>());
+      expect(calls, [Uri.parse(source)]);
+      expect(statuses, [?failure]);
+      expect(retryAfter, code == 429 ? '75' : null);
+    }
+  });
+
+  test('图片跨站跳转后限流记在实际拒绝的图床', () async {
+    final observations = <(String, String?)>[];
+    final result = await load(ToolboxRemoteImage(
+      'https://mirror.example.org/pic/x.jpg', module: 'Anime', side: 48,
+      onNetwork: (uri, _, _, _, retry) => observations.add((uri.host, retry)),
+      client: () => MockClient((request) async {
+        if (request.url.host == 'lain.bgm.tv') return http.Response('', 429, headers: {'retry-after': '65'});
+        return http.Response('', 302, headers: {'location': 'https://lain.bgm.tv/pic/x.jpg'}, isRedirect: true);
+      }),
+    ));
+    expect(result, isA<FormatException>());
+    expect(observations, [('lain.bgm.tv', '65')]);
+  });
+
+  test('首跳和重定向都重查图床冷却，拒绝后不再回退也不回报观察', () async {
+    for (final blocked in ['/first', '/second']) {
+      final checks = <String>[], calls = <String>[];
+      var observed = false;
+      final result = await load(ToolboxRemoteImage(
+        'https://first.example.test/first', module: 'Anime', side: 48,
+        fallbackUrl: 'https://other.example.test/fallback',
+        canSend: (uri) {
+          checks.add(uri.path);
+          return uri.path != blocked;
+        },
+        onNetwork: (_, _, _, _, _) => observed = true,
+        client: () => MockClient((request) async {
+          calls.add(request.url.path);
+          return http.Response('', 302, headers: {'location': '/second'}, isRedirect: true);
+        }),
+      ));
+      expect(result, isA<FormatException>());
+      expect(checks, ['/first', if (blocked == '/second') '/second']);
+      expect(calls, [if (blocked == '/second') '/first']);
+      expect(observed, isFalse);
+    }
+  });
+
+  testWidgets('跨图床的首候选只用 3 秒，两站传输合计最多 15 秒，超时只回报一次', (tester) async {
+    final statuses = <(String, EndpointFailureClass)>[];
+    final calls = <String>[];
+    final pending = load(ToolboxRemoteImage(
+      'https://first.example.test/1', module: 'Anime', side: 48, shareTransportBudget: true,
+      fallbackUrl: 'https://first.example.test/2', fallbackUrls: const ['https://second.example.test/1'],
+      onNetwork: (uri, _, failure, _, _) => statuses.add((uri.host, failure)),
+      client: () => MockClient((request) async {
+        calls.add(request.url.host);
+        return Completer<http.Response>().future;
+      }),
+    ));
+    await tester.pump();
+    expect(calls, ['first.example.test']);
+    await tester.pump(const Duration(seconds: 3));
+    expect(calls, ['first.example.test', 'second.example.test']);
+    await tester.pump(const Duration(seconds: 11));
+    expect(statuses, [('first.example.test', EndpointFailureClass.timeout)]);
+    await tester.pump(const Duration(seconds: 1));
+    expect(await pending, isA<TimeoutException>());
+    expect(statuses.last, ('second.example.test', EndpointFailureClass.timeout));
+    expect(statuses, hasLength(2));
+  });
+
+  test('取消中断实际传输，不取备选，不记线路失败', () async {
+    final cancel = Completer<void>();
+    final client = _PendingClient();
+    final statuses = <EndpointFailureClass>[];
+    final pending = load(ToolboxRemoteImage(
+      'https://first.example.test/1', module: 'Anime', side: 48, cancel: cancel.future,
+      fallbackUrl: 'https://second.example.test/1', client: () => client,
+      onNetwork: (_, _, failure, _, _) => statuses.add(failure),
+    ));
+    await client.started.future.timeout(const Duration(seconds: 2));
+    cancel.complete();
+    expect(await pending.timeout(const Duration(seconds: 2)), isA<http.RequestAbortedException>());
+    await client.aborted.future.timeout(const Duration(seconds: 2));
+    expect(client.calls, 1);
+    expect(statuses, isEmpty);
+  });
+
+  testWidgets('双帧首帧预读仍从第一帧开始，时长和重复次数透传，结束后由 Flutter 释放一次', (tester) async {
+    final first = (await tester.runAsync(() => createTestImage(width: 1, height: 1)))!;
+    final second = (await tester.runAsync(() => createTestImage(width: 2, height: 1)))!;
+    addTearDown(first.dispose);
+    addTearDown(second.dispose);
+    final codec = _Codec((index) async => _Frame((index.isEven ? first : second).clone()), frameCount: 2, repetitionCount: 1);
+    final statuses = <EndpointFailureClass>[];
+    final observed = (await tester.runAsync(() async => Completer<void>()))!;
+    final provider = _DecodedImage(wide, (_) async => codec, onNetwork: (_, _, failure, _, _) {
+      statuses.add(failure);
+      if (!observed.isCompleted) observed.complete();
+    });
+    final frames = <int>[];
+    final listener = ImageStreamListener((info, _) {
+      frames.add(info.image.width);
+      info.dispose();
+    });
+    late ImageStream stream;
+    await tester.runAsync(() async {
+      stream = provider.resolve(ImageConfiguration.empty)..addListener(listener);
+      await observed.future.timeout(const Duration(seconds: 2));
+    });
+    expect(codec.calls, 1);
+    await tester.pump();
+    expect(frames, [1]);
+    await tester.pump(const Duration(milliseconds: 10));
+    expect(frames, [1]);
+    for (var i = 0; i < 3; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(frames, [1, 2, 1, 2]);
+    expect((codec.calls, codec.disposals), (4, 1));
+    expect(statuses, [EndpointFailureClass.none]);
+    stream.removeListener(listener);
+    PaintingBinding.instance.imageCache.evict(provider);
+    await tester.pump();
+    expect(codec.disposals, 1);
+  });
+
+  test('首帧创建中撤权，或流释放后 Codec 和首帧才到，未交付资源各释放一次', () async {
+    for (final stage in ['decode', 'frame', 'revoke']) {
+      final pause = Completer<void>(), started = Completer<void>();
+      final statuses = <EndpointFailureClass>[];
+      var allowed = true;
+      ui.Image? image;
+      final codec = _Codec((_) async {
+        image = await createTestImage();
+        started.complete();
+        await pause.future;
+        return _Frame(image!);
+      });
+      final provider = _DecodedImage(wide, (_) async {
+        if (stage == 'decode') {
+          started.complete();
+          await pause.future;
+        }
+        return codec;
+      }, canRequest: () => allowed, onNetwork: (_, _, failure, _, _) => statuses.add(failure));
+      final stream = provider.open();
+      final result = Completer<Object>();
+      final listener = ImageStreamListener((_, _) => fail('未获授权的图片不能交付'),
+          onError: (error, _) => result.complete(error));
+      stream.addListener(listener);
+      await started.future.timeout(const Duration(seconds: 2));
+      if (stage == 'revoke') {
+        allowed = false;
+      } else {
+        stream.removeListener(listener);
+      }
+      pause.complete();
+      await codec.disposed.future.timeout(const Duration(seconds: 2));
+      if (stage == 'revoke') {
+        expect(await result.future.timeout(const Duration(seconds: 2)), isA<FormatException>());
+        stream.removeListener(listener);
+      }
+      expect(codec.disposals, 1);
+      expect(codec.calls, stage == 'decode' ? 0 : 1);
+      expect(image?.debugDisposed, stage == 'decode' ? null : true);
+      expect(statuses, isEmpty);
+    }
+  });
+
+  test('网络观察同步移除最后一个监听，首帧和 Codec 各回收一次', () async {
+    final image = await createTestImage();
+    final codec = _Codec((_) async => _Frame(image));
+    late ImageStreamCompleter stream;
+    final listener = ImageStreamListener((_, _) => fail('流已销毁'));
+    stream = _DecodedImage(wide, (_) async => codec, onNetwork: (_, _, _, _, _) {
+      stream.removeListener(listener);
+    }).open()..addListener(listener);
+    await codec.disposed.future.timeout(const Duration(seconds: 2));
+    expect((image.debugDisposed, codec.disposals), (true, 1));
+  });
+
+  test('keepAlive 暂停监听到首帧就绪，重新监听仍能得到同一帧', () async {
+    final image = await createTestImage();
+    final codec = _Codec((_) async => _Frame(image));
+    final ready = Completer<void>(), shown = Completer<void>();
+    final stream = _DecodedImage(wide, (_) async => codec, onNetwork: (_, _, _, _, _) => ready.complete()).open();
+    final handle = stream.keepAlive();
+    final listener = ImageStreamListener((info, _) {
+      info.dispose();
+      shown.complete();
+    });
+    stream.addListener(listener);
+    stream.removeListener(listener);
+    await ready.future.timeout(const Duration(seconds: 2));
+    expect(shown.isCompleted, isFalse);
+    stream.addListener(listener);
+    await shown.future.timeout(const Duration(seconds: 2));
+    stream.removeListener(listener);
+    handle.dispose();
+    expect((codec.calls, codec.disposals, image.debugDisposed), (1, 1, true));
+  });
+
+  test('响应不是图片或原图超过像素上限，拒绝创建解码器，不记健康成功', () async {
+    var calls = 0;
+    for (final body in [Uint8List.fromList('not image'.codeUnits), wide]) {
+      final statuses = <EndpointFailureClass>[];
+      final image = _DecodedImage(body, (getTargetSize) async {
+        calls++;
+        getTargetSize!(4096, 4097);
+        throw StateError('超额图片不应解码');
+      }, onNetwork: (_, _, failure, _, _) => statuses.add(failure));
+      expect(await load(image), isA<FormatException>());
+      expect(statuses, [EndpointFailureClass.corruptContent]);
+    }
+    expect(calls, 1);
   });
 
   testWidgets('动漫原生海报同一主机两种尺寸超时只请求一次，下一张不受影响', (tester) async {
@@ -239,6 +537,16 @@ void main() {
         return http.Response('', 404);
       }),
     ));
+    // 拒收 404 正文会等流取消收尾，需让实际事件循环及测试时钟都推进。
+    Future<Object> finish(Future<Object> pending) async {
+      Object? result;
+      unawaited(pending.then((value) { result = value; }));
+      for (var i = 0; result == null && i < 20; i++) {
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump();
+      }
+      return result ?? fail('图片流未结束');
+    }
     for (var i = 0; i < 2; i++) {
       final result = poster(i);
       await tester.pump();
@@ -247,14 +555,17 @@ void main() {
       expect(calls, hosts.take(2));
       await tester.pump(const Duration(seconds: 3));
       expect(calls, hosts);
-      expect(await result, isA<FormatException>());
+      expect(await finish(result), isA<FormatException>());
       calls.clear();
     }
     final result = poster(2);
     await tester.pump();
     final first = calls.first;
-    await tester.pump(const Duration(seconds: 30));
-    await result;
+    for (var i = 0; i < 3; i++) {
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(const Duration(seconds: 15));
+    }
+    expect(await finish(result), isA<TimeoutException>());
     expect(first, hosts.last);
   });
 
@@ -303,18 +614,54 @@ void main() {
       if (await root.exists()) await root.delete(recursive: true);
     });
 
-    Future<void> loadCover(String name, {String module = 'Anime', Future<void>? gate}) async {
+    Future<void> loadCover(String name, {String module = 'Anime'}) async {
       final image = await load(ToolboxRemoteImage(
         'https://poster.example.test/$name',
         module: module,
         side: 44,
         client: () => MockClient((_) async {
-          await gate;
           return http.Response.bytes(wide, 200);
         }),
       ));
       (image as ImageInfo).dispose();
     }
+
+    test('Codec 创建后首帧失败不写盘，磁盘首帧损坏先淘汰，命中内存和磁盘均不计测速', () async {
+      final statuses = <EndpointFailureClass>[];
+      var requests = 0, decodes = 0;
+      final failed = <_Codec>[];
+      final image = _DecodedImage(wide, (_) async {
+        if ({1, 4}.contains(++decodes)) {
+          final codec = _Codec((_) async => throw const FormatException('首帧损坏'));
+          failed.add(codec);
+          return codec;
+        }
+        return ui.instantiateImageCodec(wide);
+      }, sent: () {
+        requests++;
+        if (requests == 3) {
+          expect(Directory('${root.path}/Anime').listSync(), isEmpty);
+        }
+      }, onNetwork: (_, _, failure, _, _) => statuses.add(failure));
+      expect(await load(image), isA<FormatException>());
+      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), 0);
+      expect(statuses, [EndpointFailureClass.corruptContent]);
+      expect(failed.single.disposals, 1);
+      (await load(image) as ImageInfo).dispose();
+      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), wide.length);
+      (await load(image) as ImageInfo).dispose();
+      expect(decodes, 2);
+      PaintingBinding.instance.imageCache.evict(image);
+      (await load(image) as ImageInfo).dispose();
+      expect((requests, decodes), (2, 3));
+      expect(statuses, [EndpointFailureClass.corruptContent, EndpointFailureClass.none]);
+      PaintingBinding.instance.imageCache.evict(image);
+      (await load(image) as ImageInfo).dispose();
+      expect((requests, decodes), (3, 5));
+      expect(failed.map((codec) => codec.disposals), [1, 1]);
+      expect(statuses, [EndpointFailureClass.corruptContent, EndpointFailureClass.none, EndpointFailureClass.none]);
+      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), wide.length);
+    });
 
     test('跨会话按实际成功的备选地址读盘，撤权后不能交付', () async {
       var allowed = true, calls = 0;
@@ -336,6 +683,41 @@ void main() {
       allowed = false;
       expect(await load(poster()), isA<FormatException>());
       expect(calls, 2);
+    });
+
+    test('缓存首帧解码期间撤权，首帧与 Codec 都释放，健康记录和完好的文件不变', () async {
+      await loadCover('fixture');
+      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), wide.length);
+      PaintingBinding.instance.imageCache.clear();
+      final frame = await createTestImage();
+      var allowed = true, requests = 0, observations = 0;
+      final codec = _Codec((_) async {
+        allowed = false;
+        return _Frame(frame);
+      });
+      final image = _DecodedImage(wide, (_) async => codec,
+          sent: () => requests++, canRequest: () => allowed, onNetwork: (_, _, _, _, _) => observations++);
+      expect(await load(image), isA<FormatException>());
+      expect((requests, observations, codec.disposals, frame.debugDisposed), (0, 0, 1, true));
+      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), wide.length);
+    });
+
+    test('图床冷却期间继续读取本机文件，不发请求也不更新健康', () async {
+      await loadCover('cooldown');
+      expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), wide.length);
+      PaintingBinding.instance.imageCache.clear();
+      var checks = 0, observed = 0;
+      final result = await load(ToolboxRemoteImage(
+        'https://poster.example.test/cooldown', module: 'Anime', side: 44,
+        canSend: (_) {
+          checks++;
+          return false;
+        },
+        onNetwork: (_, _, _, _, _) => observed++,
+        client: () => throw StateError('冷却期间不得发请求'),
+      ));
+      (result as ImageInfo).dispose();
+      expect((checks, observed), (0, 0));
     });
 
     test('首次检查未超量，后续写入超过 128 MiB 仍回收到低水位', () async {
@@ -395,11 +777,15 @@ void main() {
       await loadCover('anime');
       await loadCover('cinema', module: 'cinema');
       expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), wide.length);
-      final gate = Completer<void>();
-      final pending = loadCover('late', gate: gate.future);
+      final client = _PendingClient();
+      final statuses = <EndpointFailureClass>[];
+      final pending = load(ToolboxRemoteImage('https://poster.example.test/late',
+          module: 'Anime', side: 44, client: () => client,
+          onNetwork: (_, _, failure, _, _) => statuses.add(failure)));
+      await client.started.future.timeout(const Duration(seconds: 2));
       await ToolboxRemoteImage.clearDiskCache('Anime');
-      gate.complete();
-      await pending;
+      expect(await pending.timeout(const Duration(seconds: 2)), isA<http.RequestAbortedException>());
+      expect(statuses, isEmpty);
       expect(await ToolboxRemoteImage.diskCacheBytes('Anime'), 0);
       expect(await ToolboxRemoteImage.diskCacheBytes('cinema'), wide.length);
     });
@@ -568,4 +954,68 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
     expect(outcome, isA<TimeoutException>());
   });
+}
+
+class _DecodedImage extends ToolboxRemoteImage {
+  _DecodedImage(Uint8List body, this._decode, {super.canRequest, super.onNetwork, VoidCallback? sent})
+      : super('https://poster.example.test/fixture', module: 'Anime', side: 32, client: () => MockClient((_) async {
+          sent?.call();
+          return http.Response.bytes(body, 200);
+        }));
+
+  final Future<ui.Codec> Function(ui.TargetImageSizeCallback?) _decode;
+
+  ImageStreamCompleter open() => super.loadImage(this, (buffer, {getTargetSize}) {
+    buffer.dispose();
+    return _decode(getTargetSize);
+  });
+
+  @override
+  ImageStreamCompleter loadImage(ToolboxRemoteImage key, ImageDecoderCallback decode) => open();
+}
+
+class _Codec implements ui.Codec {
+  _Codec(this._next, {this.frameCount = 1, this.repetitionCount = 0});
+
+  final Future<ui.FrameInfo> Function(int) _next;
+  final disposed = Completer<void>();
+  int calls = 0, disposals = 0;
+
+  @override
+  final int frameCount;
+
+  @override
+  final int repetitionCount;
+
+  @override
+  Future<ui.FrameInfo> getNextFrame() => _next(calls++);
+
+  @override
+  void dispose() {
+    disposals++;
+    disposed.complete();
+  }
+}
+
+class _Frame implements ui.FrameInfo {
+  _Frame(this.image);
+
+  @override
+  final ui.Image image;
+
+  @override
+  Duration get duration => const Duration(milliseconds: 100);
+}
+
+class _PendingClient extends http.BaseClient {
+  final started = Completer<void>(), aborted = Completer<void>();
+  int calls = 0;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    calls++;
+    started.complete();
+    unawaited((request as http.Abortable).abortTrigger!.then((_) => aborted.complete()));
+    return Completer<http.StreamedResponse>().future;
+  }
 }

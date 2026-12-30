@@ -589,6 +589,37 @@ void animeStorageTests() {
       expect((await workspace.stats()).watchedEpisodes, 0);
     });
 
+    test('第三版库只在 anime_setting JSON 保存本机线路，未知或错组手选拒绝写入', () async {
+      final workspace = await open();
+      const settings = AnimeSettings(
+        bangumiHostMode: AnimeBangumiHostMode.mainlandFirst,
+        bangumiPinnedApiCandidate: BangumiCandidate.builtin,
+        bangumiPinnedCoverCandidate: BangumiCandidate.wsrv,
+        coverRelayEnabled: true,
+        coverRelayConsentGiven: true,
+      );
+      await workspace.saveSettings(settings);
+      for (final invalid in [
+        settings.copyWith(bangumiPinnedApiCandidate: 'untrusted'),
+        settings.copyWith(bangumiPinnedApiCandidate: BangumiCandidate.custom),
+        settings.copyWith(bangumiPinnedCoverCandidate: BangumiCandidate.api),
+      ]) {
+        await expectLater(workspace.saveSettings(invalid), throwsFormatException);
+      }
+      await workspace.close();
+      final db = AnimeDatabase(dbPath);
+      await db.open();
+      try {
+        expect(await db.raw.getVersion(), 3);
+        final row = (await db.raw.query('anime_setting', columns: ['data'])).single;
+        expect(jsonDecode(row['data']! as String), {...settings.toJson(), 'syncTimes': <String, String>{}});
+      } finally {
+        await db.close();
+      }
+      final reopened = await open();
+      expect((await reopened.loadSettings()).toJson(), settings.toJson());
+    });
+
     test('重开保留设置，无痕下暂停写入播放与搜索历史，原记录仍在', () async {
       expect(() => AnimeSettings.fromJson({'incognito': 'true'}), throwsFormatException);
       final first = await openAnimeWorkspace(root);

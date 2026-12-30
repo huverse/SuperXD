@@ -703,6 +703,8 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
     },
     child: AnimePosterScope(
       detail: _service.ports.detail,
+      automatic: _browse,
+      browseService: _service,
       child: Builder(builder: _content),
     ),
   );

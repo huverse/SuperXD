@@ -227,6 +227,35 @@ void main() {
     expect(hub.tryBegin(key), isFalse);
   });
 
+  test('同站排队期间真实取图触发限流，待发探测停止且保留冷却', () async {
+    final locked = Completer<void>();
+    final started = Completer<void>();
+    const host = 'lain.bgm.tv';
+    final busy = hub.probe(_key('other'), host: host, budget: _budget, run: (_, _) async {
+      started.complete();
+      await locked.future;
+      return _ok;
+    });
+    await started.future;
+    const key = EndpointRouteKey(
+      scope: EndpointScope.animeBangumi, serviceId: 'bangumi', operation: 'cover',
+      protocol: 'https', groupId: 'cover', candidateId: 'lain', networkGeneration: 0,
+    );
+    var sent = false;
+    final waiting = hub.probe(key, host: host, budget: _budget, run: (_, _) async {
+      sent = true;
+      return _ok;
+    });
+    hub.record(key, rttMs: 15, failureClass: EndpointFailureClass.rateLimited, retryAfter: hub.retryAt(null));
+    locked.complete();
+    await busy;
+    expect((await waiting).failureClass, EndpointFailureClass.cancelled);
+    expect(sent, isFalse);
+    expect(hub.snapshot(key).candidates.single.cooling(now), isTrue);
+    hub.onNetworkChanged();
+    expect(hub.snapshot(key).candidates.single.cooling(now), isFalse);
+  });
+
   test('全局四路、同主机一路，忙主机不阻塞后续其他主机', () async {
     final gate = Completer<void>();
     final running = <String>{};

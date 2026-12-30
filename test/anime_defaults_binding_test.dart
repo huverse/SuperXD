@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:path/path.dart' as path;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/app_anime_binding.dart';
@@ -13,6 +14,7 @@ import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
 import 'package:superxd/local/anime_sync_vault.dart';
 import 'package:superxd/local/anime_tracker_vault.dart';
+import 'package:superxd/local/anime_workspace.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 
 void main() {
@@ -122,6 +124,91 @@ void main() {
     await next.bangumi.fetchCurrentCalendar();
     expect(hosts, ['next.bgm.tv', 'catalog.example.org', 'catalog.example.org', 'next.bgm.tv']);
   });
+
+  test('线路手选重开保留，镜像改址与恢复自动按组清空，不连带撤销中继同意', () async {
+    final workspace = await open();
+    await workspace.updateSettings((s) => s.copyWith(
+      bangumiHostMode: AnimeBangumiHostMode.mainlandFirst,
+      bangumiMirror: 'https://first.example.org/',
+      bangumiPinnedApiCandidate: BangumiCandidate.custom,
+      bangumiPinnedCoverCandidate: BangumiCandidate.wsrv,
+      coverRelayEnabled: true,
+      coverRelayConsentGiven: true,
+    ));
+    await workspace.close();
+    final reopened = await open();
+    final initial = reopened.currentSettings;
+    expect(initial.bangumiHostMode, AnimeBangumiHostMode.mainlandFirst);
+    expect(initial.bangumiMirror, 'https://first.example.org');
+    expect(initial.bangumiPinnedApiCandidate, BangumiCandidate.custom);
+    expect(initial.bangumiPinnedCoverCandidate, BangumiCandidate.wsrv);
+    expect(initial.allowCoverRelay, isTrue);
+    await reopened.updateSettings((s) => s.copyWith(bangumiMirror: 'https://second.example.org'));
+    expect(reopened.currentSettings.bangumiPinnedApiCandidate, isEmpty);
+    expect(reopened.currentSettings.bangumiPinnedCoverCandidate, BangumiCandidate.wsrv);
+    await reopened.updateSettings((s) => s.copyWith(
+      bangumiPinnedApiCandidate: BangumiCandidate.api, bangumiPinnedCoverCandidate: '',
+    ));
+    expect(reopened.currentSettings.bangumiPinnedApiCandidate, BangumiCandidate.api);
+    expect(reopened.currentSettings.bangumiPinnedCoverCandidate, isEmpty);
+    await reopened.updateSettings((s) => s.copyWith(bangumiPinnedApiCandidate: '', coverRelayEnabled: false));
+    await reopened.close();
+    final finalSettings = (await open()).currentSettings;
+    expect((finalSettings.bangumiPinnedApiCandidate, finalSettings.bangumiPinnedCoverCandidate), ('', ''));
+    expect((finalSettings.coverRelayEnabled, finalSettings.coverRelayConsentGiven), (false, true));
+  });
+
+  test('本机写入失败时不应用手选和授权，后续目录仍沿用原配置', () async {
+    final hosts = <String>[];
+    final workspace = await openAnimeGatewayWorkspace(
+      root, network: const OnlineNetworkPolicy(), trackerVault: tracker,
+      syncCredentialVault: credentials, syncKeyVault: keys,
+      createClient: () => MockClient((request) async {
+        hosts.add(request.url.host);
+        return http.Response(request.url.path == '/calendar' ? '[]' : '{"1":[]}', 200);
+      }),
+    );
+    addTearDown(workspace.close);
+    await workspace.updateSettings((s) => s.copyWith(bangumiHostMode: AnimeBangumiHostMode.official));
+    final previous = workspace.currentSettings.toJson();
+    final db = await databaseFactory.openDatabase(
+      path.join(root.path, 'toolbox', 'anime', 'anime.db'), options: OpenDatabaseOptions(singleInstance: false),
+    );
+    try {
+      await db.execute('''CREATE TRIGGER fail_setting BEFORE INSERT ON anime_setting
+          BEGIN SELECT RAISE(ABORT, 'fixture'); END''');
+    } finally {
+      await db.close();
+    }
+    await expectLater(workspace.updateSettings((s) => s.copyWith(
+      bangumiHostMode: AnimeBangumiHostMode.apiFirst, bangumiPinnedApiCandidate: BangumiCandidate.api,
+      coverRelayEnabled: true, coverRelayConsentGiven: true,
+    )), throwsA(isA<DatabaseException>()));
+    expect(workspace.currentSettings.toJson(), previous);
+    await workspace.bangumi.fetchCurrentCalendar();
+    expect(hosts, ['next.bgm.tv']);
+    expect((await workspace.loadSettings()).toJson(), previous);
+  });
+
+  test('旧版本手选的编译期镜像已移除时回落自动，不阻断其他偏好写入', () async {
+    final local = await openAnimeWorkspace(root);
+    try {
+      await local.saveSettings(const AnimeSettings(bangumiPinnedApiCandidate: BangumiCandidate.edge));
+    } finally {
+      await local.close();
+    }
+    final workspace = await open();
+    expect(workspace.bangumiGroups.first.currentCandidateId, BangumiCandidate.next);
+    await workspace.updateSettings((s) => s.copyWith(incognito: true));
+    final saved = await workspace.loadSettings();
+    expect(saved.incognito, isTrue);
+    expect(saved.bangumiPinnedApiCandidate, isEmpty);
+    await expectLater(
+      workspace.updateSettings((s) => s.copyWith(bangumiPinnedApiCandidate: BangumiCandidate.edge)),
+      throwsA(isA<AnimeGatewayException>()),
+    );
+    expect(workspace.currentSettings.bangumiPinnedApiCandidate, isEmpty);
+  }, skip: const String.fromEnvironment('SUPERXD_ANIME_BANGUMI_MIRROR').isNotEmpty);
 
   test('播放器、弹幕与下载偏好逐项持久化，关库重开后新队列沿用并发设置', () async {
     final workspace = await open();

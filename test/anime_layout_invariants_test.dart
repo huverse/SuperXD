@@ -359,9 +359,10 @@ void main() {
               expect(rowFinder, findsOneWidget, reason: '$section -> $title at $size@$scale');
 
               final statusFinder = find.descendant(of: rowFinder, matching: find.text(statusText));
+              final arrow = title == '公共目录镜像' ? CampusIcons.next : CampusIcons.expand;
               final chevronFinder = find.descendant(
                 of: rowFinder,
-                matching: find.byWidgetPredicate((w) => w is CampusIcon && w.icon == CampusIcons.expand),
+                matching: find.byWidgetPredicate((w) => w is CampusIcon && w.icon == arrow),
               );
               expect(statusFinder, findsOneWidget, reason: '$section -> $title status "$statusText" at $size@$scale');
               expect(chevronFinder, findsOneWidget, reason: '$section -> $title chevron at $size@$scale');

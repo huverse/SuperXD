@@ -1,3 +1,4 @@
+import 'package:superxd/domain/anime_bangumi_routes.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/endpoint_route.dart';
@@ -36,6 +37,7 @@ final class AnimeUiPorts {
     this.officialCenter,
     this.pluginIcons,
     this.endpointRoutes,
+    this.bangumiRoutes,
     this.ruleTest,
     this.runRuleSample,
     this.downloads,
@@ -56,6 +58,7 @@ final class AnimeUiPorts {
   final Uri? officialCenter;
   final AnimePluginIconPort? pluginIcons;
   final EndpointRoutePort? endpointRoutes;
+  final AnimeBangumiRoutePort? bangumiRoutes;
   final AnimeRuleTestPort? ruleTest;
   final AnimeRuleSampleRunner? runRuleSample;
   final AnimeDownloadsPort? downloads;
@@ -77,6 +80,7 @@ final class AnimeUiPorts {
       extensions: read<AnimeExtensionsPort>(),
       pluginIcons: read<AnimePluginIconPort>(),
       endpointRoutes: read<EndpointRouteProvider>()?.endpointRoutes,
+      bangumiRoutes: read<AnimeBangumiRoutePort>(),
       ruleTest: read<AnimeRuleTestPort>(),
       downloads: read<AnimeDownloadsPort>(),
       tracking: read<AnimeTrackingPort>(),
