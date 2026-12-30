@@ -118,6 +118,7 @@ interface MediaEvent {
   width?: number;
   height?: number;
   playing?: boolean;
+  renderedFrame?: boolean;
   buffering?: boolean;
   completed?: boolean;
   superResolutionSupported?: boolean;
@@ -158,7 +159,9 @@ class AnimeMediaSession {
   private supported = false;
   private attempt: ResolutionAttempt | null = null;
   private enabled = false;
-  private playing = false;
+  private playRevision = 0;
+  private wantsPlay = false;
+  private renderedFrame = false;
   private lastPosition = 0;
   private rate = 1;
   private volume = 1;
@@ -292,6 +295,11 @@ class AnimeMediaSession {
     player.on('durationUpdate', (duration: number) => {
       if (this.player === player && duration > 0) this.send({ duration: duration });
     });
+    player.on('startRenderFrame', () => {
+      if (this.player !== player) return;
+      this.renderedFrame = true;
+      this.send({ renderedFrame: true });
+    });
     player.on('videoSizeChange', (width: number, height: number) => {
       if (this.player === player) this.send({ width: width, height: height });
     });
@@ -314,6 +322,7 @@ class AnimeMediaSession {
       throw new Error('cancelled');
     }
     this.player = player;
+    this.renderedFrame = false;
     this.listen(player);
     const initialized = new Promise<void>((resolve) => {
       player.on('stateChange', (state: media.AVPlayerState) => {
@@ -322,8 +331,13 @@ class AnimeMediaSession {
         if (state === 'error') this.checkFailure(player);
         if (state === 'playing' || state === 'paused' || state === 'completed') {
           if (this.attempt?.rejected !== undefined) this.clearAttempt();
-          this.playing = state === 'playing';
-          this.send({ playing: this.playing, completed: state === 'completed', buffering: false });
+          if (state === 'playing' && !this.wantsPlay) {
+            // 有的设备先返回 play，再异步进入 playing。旧起播不能回写最新意图。
+            player.pause().catch((error: Error) => warn('pause_late', error));
+            return;
+          }
+          if (state === 'completed') this.wantsPlay = false;
+          this.send({ playing: state === 'playing', completed: state === 'completed', buffering: false });
         }
       });
     });
@@ -365,7 +379,7 @@ class AnimeMediaSession {
     if (this.closed || !player) throw new Error('cancelled');
     return {
       id: this.id, textureId: this.texture.getTextureId(), position: 0, duration: Math.max(0, player.duration),
-      width: player.width, height: player.height, playing: false, buffering: false, completed: false,
+      width: player.width, height: player.height, renderedFrame: this.renderedFrame, playing: false, buffering: false, completed: false,
       superResolutionSupported: this.supported, superResolutionEnabled: this.enabled, audioTracks: this.tracks
     };
   }
@@ -381,7 +395,14 @@ class AnimeMediaSession {
     }
   }
 
+  private async startPlayback(player: media.AVPlayer): Promise<void> {
+    if (player.state === 'playing') return;
+    await player.play();
+    if (this.player === player && !this.wantsPlay && this.player.state === 'playing') await player.pause();
+  }
+
   private async restorePlayback(): Promise<void> {
+    const revision = this.playRevision;
     const position = this.lastPosition;
     await this.releaseCurrent();
     const state = await this.open();
@@ -390,10 +411,11 @@ class AnimeMediaSession {
     this.setRate(player, this.rate);
     player.setVolume(this.volume);
     if (position > 0) player.seek(position);
-    if (this.playing) await player.play();
+    if (revision === this.playRevision && this.wantsPlay) await this.startPlayback(player);
     if (this.player !== player) return;
     state.position = position;
-    state.playing = player.state === 'playing';
+    state.playing = this.wantsPlay && player.state === 'playing';
+    state.renderedFrame = this.renderedFrame;
     this.send(state);
   }
 
@@ -406,7 +428,7 @@ class AnimeMediaSession {
   private failPlayback(): void {
     if (this.failed || this.closed) return;
     this.failed = true;
-    this.playing = false;
+    this.wantsPlay = false;
     this.releaseCurrent().catch((error: Error) => warn('release', error));
     this.send({ error: true, playing: false, buffering: false });
   }
@@ -481,14 +503,20 @@ class AnimeMediaSession {
   }
 
   async command(call: MethodCall): Promise<RateReply | null> {
-    // 退后台的暂停可能在等待错误码或重建期间到达，先撤销旧路的续播意图。
-    if (call.method === 'pause' && (this.recovering || this.player?.state === 'error')) this.playing = false;
+    // 按收到命令的顺序登记，重建结束时只有最新意图可以操作新实例。
+    const playback = call.method === 'play' || call.method === 'pause';
+    if (playback) {
+      this.playRevision++;
+      this.wantsPlay = call.method === 'play';
+    }
+    const revision = this.playRevision;
     await this.recovery;
+    if (playback && revision !== this.playRevision) return null;
     const player = this.player;
     if (!player || this.closed || this.cancelOpen) throw new Error('inactive');
     switch (call.method) {
       case 'play':
-        if (player.state !== 'playing') await player.play();
+        await this.startPlayback(player);
         break;
       case 'pause':
         if (player.state === 'playing') await player.pause();

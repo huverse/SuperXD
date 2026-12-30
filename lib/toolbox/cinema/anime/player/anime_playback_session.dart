@@ -190,7 +190,7 @@ final class AnimePlaybackSession {
             finishAnimePlayer(
               'pause_error',
               () => _commands.synchronized(() async {
-                if (!_disposed && engine.state.playing) await engine.setPlaying(false).timeout(_commandLimit);
+                if (!_disposed) await engine.setPlaying(false).timeout(_commandLimit);
               }),
             ),
           );
@@ -278,6 +278,9 @@ final class AnimePlaybackSession {
           onState();
         }),
       );
+    if (streams.renderedFrame case final frames?) {
+      _subscriptions.add(frames.listen((_) => _checkFrame()));
+    }
     if (engine.capabilities.shaders) _subscriptions.add(engine.shaderErrors.listen((_) => onShaderError()));
   }
 
@@ -414,7 +417,10 @@ final class AnimePlaybackSession {
     return (_withinCut(engine.state.position) - target).abs() <= tolerance;
   }
 
-  // 播放时宽高只是容器元数据。暂停交接没有推进事件，要求尺寸就绪且实际落在续播点附近。
+  bool _pausedAtStart = false;
+  bool get waitingForPlay => _pausedAtStart && !_identified.isCompleted && !_disposed && !failed;
+
+  // 暂停续播要求尺寸就绪且实际落在续播点附近。零点另等首帧或用户起播。
   void _checkFrame([Duration? at]) {
     if (_identified.isCompleted || _allowClock == null) return;
     if (!input.isAuthorized) {
@@ -428,7 +434,12 @@ final class AnimePlaybackSession {
       _ => false,
     };
     final advanced = at != null && cinemaFirstFrame(at, start: _start, firstSeen: null);
-    final paused = !playing && video && (_start == Duration.zero || _atTarget(_withinCut(_start)));
+    // 零点是 create 的默认值，纹理和尺寸都不能证明首帧已送显。
+    final paused = !playing && video && (_start == Duration.zero ? rendered : _atTarget(_withinCut(_start)));
+    if (!_canStart && !playing && video && _start == Duration.zero && !rendered && !_pausedAtStart) {
+      _pausedAtStart = true;
+      onState();
+    }
     if (_canStart ? playing && (rendered || advanced) : paused) {
       _elapsed.stop();
       _finishWaiting();
@@ -479,10 +490,17 @@ final class AnimePlaybackSession {
 
   double _restoreVolume = 0;
 
-  void activate(void Function() onSubtitleError) {
+  Future<void> resumeForFrame() async {
+    if (_ready || _disposed || failed || _identified.isCompleted || !_canStart) return;
+    // 首帧可能早于 play 回执，激活后播放意图由当前会话的命令代次接管。
+    await setPlaying(true, canPlay: () => _ready || _canStart);
+  }
+
+  void activate(void Function() onSubtitleError, {AnimeDanmakuSession? previous}) {
     if (_ready || _disposed || failed || !_identified.isCompleted || !input.isAuthorized || canSave?.call() == false) {
       throw const CinemaEngineException('候选画面尚不可用');
     }
+    if (previous != null) comments.inheritFrom(previous);
     _allowClock = null;
     _ready = true;
     recordRoute(true);
@@ -553,13 +571,17 @@ final class AnimePlaybackSession {
   Future<void> _wait(
     Future<void> operation, {
     bool Function()? applied,
+    int? playRevision,
     bool seek = false,
   }) async {
     final done = Completer<void>();
     _pending.add(done);
     var returned = false;
     void verify() {
-      if (!done.isCompleted && returned && (applied == null || applied())) done.complete();
+      if (done.isCompleted) return;
+      if (playRevision != null && playRevision != _playRevision || returned && (applied == null || applied())) {
+        done.complete();
+      }
     }
 
     if (applied != null) {
@@ -628,11 +650,16 @@ final class AnimePlaybackSession {
     if (_ready) onState();
   });
 
-  Future<void> setPlaying(bool value, {bool Function()? canPlay}) async {
-    final interruptPlay = !value && _verifyPlay != null && engine is CinemaPreparedEngine;
+  Future<void> setPlaying(bool value, {bool Function()? canPlay, bool handover = false}) async {
+    // 等待回执超时不会取消原生命令。显式暂停始终抢先撤销起播，包括再缓冲期间。
+    final explicitPause = !value && engine is CinemaPreparedEngine;
     final revision = ++_playRevision;
     _wantsPlay = value;
-    // 旧画面暂停时可以凭尺寸准备候选。若恢复字幕期间用户点了播放，须重新等真实出画。
+    // 收回旧 play 的等待，避免原生已丢弃命令后仍超时中断候选。
+    // 正常交接仍等待手选倍速，后台和定时暂停不能被在途调速挡住。
+    final interrupt = explicitPause && (!handover || _verifyPlay != null);
+    if (interrupt) _verifyPlay?.call();
+    // 暂停续播时可能仅确认落点。若恢复字幕期间用户点了播放，须重新等真实出画。
     final needFrame = !_ready && value && _identified.isCompleted && !_disposed && !failed;
     if (needFrame) {
       _identified = Completer<void>();
@@ -645,13 +672,17 @@ final class AnimePlaybackSession {
         _checkFrame();
         return;
       }
-      if (interruptPlay || engine.state.playing != value) {
-        await _wait(engine.setPlaying(value), applied: () => engine.state.playing == value);
+      if (explicitPause || engine.state.playing != value) {
+        await _wait(
+          engine.setPlaying(value),
+          applied: () => engine.state.playing == value,
+          playRevision: value && engine is CinemaPreparedEngine ? revision : null,
+        );
       }
       if (_disposed || failed || revision != _playRevision) return;
       if (value && (canPlay?.call() == false || !input.isAuthorized)) {
         _wantsPlay = false;
-        if (engine.state.playing) await _wait(engine.setPlaying(false), applied: () => !engine.state.playing);
+        await _wait(engine.setPlaying(false), applied: () => !engine.state.playing);
       }
       if (_disposed || failed || revision != _playRevision) return;
       if (!_ready) {
@@ -664,7 +695,7 @@ final class AnimePlaybackSession {
     }
 
     // 后台暂停不应排在慢跳转之后。旧式 toggle 仍与前一条播放命令串行，避免反向误切。
-    await (interruptPlay || !value && _seeking ? apply() : _commands.synchronized(apply));
+    await (interrupt || !value && _seeking ? apply() : _commands.synchronized(apply));
     if (needFrame && revision == _playRevision && _canStart) await _identified.future;
   }
 

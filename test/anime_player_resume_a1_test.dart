@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show Size;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/testing.dart';
@@ -90,6 +91,70 @@ void main() {
     for (final stale in [history(subject: 'other'), history(season: 'other'), history(episode: 'other')]) {
       expect(() => flow.args(start: const Duration(minutes: 18), resumeProgress: stale), throwsArgumentError);
     }
+  });
+
+  for (final watched in [true, false]) {
+    for (final cancel in [true, false]) {
+      testWidgets('从${watched ? '已看' : '未完播'}历史首开${cancel ? '取消' : '失败'}，同季换集只认目标集进度', (tester) async {
+        final flow = FlowFixture()..reject = !cancel;
+        final pending = flow.waitForSource = cancel ? Completer<void>() : null;
+        final history = AnimeWatchProgress(
+          subjectId: 'series', seasonId: 'season', episodeId: 'ep1', completed: watched,
+          positionMs: watched ? length.inMilliseconds : 1080000, durationMs: length.inMilliseconds,
+          updatedAt: DateTime.utc(2026),
+        );
+        flow.workspace.saved = AnimeWatchProgress(
+          subjectId: 'series', seasonId: 'season', episodeId: 'ep2',
+          positionMs: 71000, durationMs: length.inMilliseconds, updatedAt: DateTime.utc(2026),
+        );
+        await flow.mount(
+          tester, size: const Size(390, 844),
+          args: flow.args(start: watched ? Duration.zero : const Duration(minutes: 18), resumeProgress: history),
+        );
+        if (pending != null) {
+          await tester.tap(find.text('换源').hitTestable().first);
+          await tester.pumpAndSettle();
+          expect(flow.cancelled, ['a/ep1']);
+          pending.complete();
+          await tester.tap(find.text('选集').hitTestable().first);
+          await tester.pumpAndSettle();
+        }
+        flow.reject = false;
+        await tester.tap(find.byTooltip('第 2 集 · 第二集'));
+        await tester.pumpAndSettle();
+        expect(flow.workspace.reads, [('series', 'ep2')]);
+        expect(flow.engine.start, const Duration(seconds: 71));
+        flow.engine.move(const Duration(seconds: 76));
+        await tester.pump();
+        await flow.close(tester);
+        final record = flow.workspace.history.single;
+        expect(record.episodeId, 'ep2');
+        expect(record.positionMs, 76000);
+        expect(record.completed, isFalse);
+        expect(record.playbackCompleted, isFalse);
+        expect(flow.synced, isEmpty);
+      });
+    }
+  }
+
+  testWidgets('同集首开失败后重试仍保留显式零起点和原集已看标记', (tester) async {
+    final flow = FlowFixture()..reject = true;
+    final history = AnimeWatchProgress(
+      subjectId: 'series', seasonId: 'season', episodeId: 'ep1', completed: true, playbackCompleted: false,
+      positionMs: 71000, durationMs: length.inMilliseconds, updatedAt: DateTime.utc(2026),
+    );
+    await flow.mount(tester, args: flow.args(start: Duration.zero, resumeProgress: history));
+    flow.reject = false;
+    await tester.tap(find.byTooltip('重新载入'));
+    await tester.pumpAndSettle();
+    expect(flow.engine.start, Duration.zero);
+    expect(flow.workspace.reads, isEmpty);
+    flow.engine.move(const Duration(seconds: 3));
+    await tester.pump();
+    await flow.close(tester);
+    expect(flow.workspace.saved?.completed, isTrue);
+    expect(flow.workspace.saved?.playbackCompleted, isFalse);
+    expect(flow.synced, isEmpty);
   });
 
   testWidgets('同番同源同线路等长剪辑隔离自动跳过，旧校准无版本证据时不误认领', (tester) async {

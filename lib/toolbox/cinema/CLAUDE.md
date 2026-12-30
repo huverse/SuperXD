@@ -41,9 +41,9 @@
 # 动漫播放器
 
 - anime_play_launch.dart 统一选集、续看和离线入口，重复或缺号分集使用来源内摘要，不按位置推断跨源身份。anime_player_args.dart 为在线媒体接收回环租约，为离线成品定位视频、弹幕与字幕。
-- anime_ohos_media_engine.dart 适配 CinemaEngine，按物理像素同步画面尺寸，超分回显以系统事件为准。投屏时静音本机并在切集撤回旧授权，见 anime_device_player_test.dart。
+- anime_ohos_media_engine.dart 适配 CinemaEngine，按物理像素同步画面尺寸，首帧和超分回显以系统事件为准。投屏时静音本机并在切集撤回旧授权，见 anime_device_player_test.dart。
 - 首帧交接需要视频画面或播放时钟推进，片长不足以提交来源。网页、脚本和直连均可自动连播，逐集复核授权，离线列表预检结构与大小，切集复核摘要与代次，见 anime_offline_playback_test.dart。
-- anime_player_page.dart 管换集、候选交接、全屏、后台暂停与历史。动漫播放中交接须有渲染或时钟推进证据，提交前复核联网授权和离线成品代次。越界剪辑的临时落点不计完播。
+- anime_player_page.dart 管换集、候选交接、全屏、后台暂停与历史。零点交接须有首帧回执或获准起播后的时钟推进。连播交接复核原会话、位置操作代次、授权和离线成品。越界剪辑的临时落点不计完播。
 - anime_playback_session.dart 管媒体租约、基础倍速、限时命令和假缓冲校正。投屏重选仍核对首次离线成品代次，见 anime_offline_lease_test.dart、anime_player_session_a1_test.dart。
 - Android 和 iOS 在线外播保留媒体签名参数，iOS 另可选 AirPlay。分集导出仅凭本次写入回执改为番名与集号，见 anime_export_test.dart。
 - anime_player_controls.dart 管动漫栏位、弹幕开关、跳过和连播。anime_switch_source_sheet.dart 按统一分集匹配候选。anime_oped_bar.dart 只跳播放轴，回退剪辑键见 anime_player_args.dart，同长旧键不跨条目认领。
@@ -52,7 +52,7 @@
 - anime_player_options.dart 根据 cinema_engine.dart 的 CinemaEngineExtras 提供轨道、画面设置和脱敏取流诊断。createAnimeCinemaEngine 仅为动漫 mpv 配置缓存、断流重连与变速保调。anime_shader_assets.dart 仅为 mpv 加载 Anime4K 细节恢复着色器，不改变分辨率。
 - anime_danmaku_sheet.dart 管导入、弹弹play 映射、偏移与屏蔽词。读取失败先重读，写入核对工作区与会话。anime_subtitle_sheet.dart 管音轨、字幕轨道和本机字幕。离线播放只读本机文件。
 - anime_danmaku_engine.dart 由单调媒体时钟驱动独立画布，播放器位置事件用于校时。弹幕控制器分配轨道，文字缓存上限见 textCacheCapacity。时钟、排轨与重绘见 anime_danmaku_subtitle_test.dart。
-- anime_danmaku_sheet.dart 和 anime_subtitle_sheet.dart 按激活租约读取在线附属。弹弹play 匹配须有构建配置和授权，自动匹配唯一分集，无痕时只在会话使用。
+- anime_danmaku_sheet.dart 和 anime_subtitle_sheet.dart 按激活租约读取在线附属。激活前同步最新弹幕偏好，导入引起的临时显示仅限本集。弹弹play 匹配须有构建配置和授权，自动匹配唯一分集，无痕时只在会话使用。
 - anime_shell_page.dart 接收私信邀请，anime_syncplay_sheet.dart 也可复制和粘贴可复用链接，匹配后预填服务器与房间，点击加入才连接，见 anime_invitation_test.dart。
 - anime_syncplay_sheet.dart 默认 TLS，可单次选择明文 TCP，剧集身份不一致时拦截远端控制。聊天仅限会话内，保留上限见 AnimeSyncplayController 的 _messages。
 - anime_player_page_test.dart 汇总播放、切源回退、媒体租约、字幕弹幕、片头片尾、着色器、一起看与资源回收用例。普通模式回归见下方测试。
@@ -74,9 +74,9 @@
 - cinema_detail_page.dart：选集页：大标题下写年份、分类、备注与几个源（DotSeparatedText 按项换行，11-24 折出过孤字「源」）；顶栏片名在正文大标题滚出去后才出现（[人工决策] 在 _onScroll）；选片源（按播放记录排一次、标注，之后来的源接在末尾）、选线路、点一集播放（CinemaEpisodeGrid），上次看到的那集标成选中、可接着看（看完了的变成看下一集或从头看）；取到选集后预取接着看那一集，播放时把选集交给播放页；换源、离开时取消这一处的等待。
 - cinema_player_page.dart 按操作代次接收选集、媒体和跳转结果。打开用原起点重试，慢缓冲可停止、换源或手动重试。退后台暂停并释放常亮，全屏方向租约与竖屏高度见文件内人工决策。
 - 进度由 CinemaSaveSchedule 合并写入。cinema_search_section.dart 和 cinema_detail_page.dart 等待播放页退出保存后回读。cinema_service.dart 仅释放 cinema_proxy.dart 签发的回环租约。
-- cinema_engine.dart 为 mpv 和系统播放器分离准备与起播，前台播放意图由页面控制。安卓默认系统播放器，iOS 默认 mpv，鸿蒙普通模式仅系统播放器。首帧前回退和手选内核例外见文件头人工决策。
+- cinema_engine.dart 为 mpv 和系统播放器分离准备与起播，再缓冲时仍下发暂停，系统内核恢复播放时补发待应用倍速。安卓默认系统播放器，iOS 默认 mpv，鸿蒙普通模式仅系统播放器。首帧前回退和手选内核例外见文件头人工决策。
 - cinema_playback_truth.dart：播放器的真实状态 CinemaPlaybackTruth（11-21 Codex 总交接第 12.5 节与复核）：直接问 libmpv。跳转两个指标：原生恢复（seeking 变回 no 且此刻位置在目标 seekTolerance 内，挡掉上一次晚到的 no；不要求先看到 yes，命中缓存时通知会合并）与目标处走起来（恢复后时钟越过目标 playingLead，mpv 的时钟跟着输出的画面走，不是屏幕截帧）；begin 发出时记目标在不在缓存里（true、false、读不到为 null），连着跳只认最后一次，reset 在换媒体时放弃还在等的。缓存段三种：真实的几段、明确没有（空列表）、读不到（null）（cinemaSeekableRanges，外部输入边界）；同一份 demuxer-cache-state 另读网络层下载速率 inputRate。首帧时 decoder 记硬解与版本。测试替身问不到，经 notify 喂值。
-- cinema_player_chrome.dart 共用全屏遮罩、对称安全区、固定左锁、按指针收尾和控件计时。双击播放或暂停，中部前后十秒，锁定时两秒内再按返回才退出。人工决策见文件头。
+- cinema_player_chrome.dart 共用全屏遮罩、对称安全区、固定左锁、按指针收尾和控件计时。画面与进度轨共用横拖识别器，边缘让给系统返回。双击播放或暂停，中部前后十秒，锁定时两秒内再按返回才退出。人工决策见文件头。
 - cinema_player_progress.dart 共用全宽进度轨、真实缓存段和读屏增减。cinema_player_panel.dart 管时刻、倍速和比例，横屏抽屉固定当前配色的深色版，竖屏弹层跟随应用。
 - cinema_player_controls.dart 管普通影院栏位、从头播放、选集和连播。普通影院无固定跳片头，见文件头人工决策。几何、交互与对比度见 cinema_player_ergonomics_test.dart、cinema_player_panel_test.dart、cinema_player_contrast_test.dart。
 - cinema_poster.dart：列表一行 CinemaPosterRow、看过的横向海报条里的一张 CinemaHistoryCard（海报底边是进度，下面片名一行、集数与⋯一行，heightOf 按字号量出整条的高）与海报 CinemaPoster（经百宝箱的小网络图，只认公网 https，按先后取、取不到换下一张）；formatCinemaDuration。

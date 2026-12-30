@@ -202,6 +202,8 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   bool get _autoNext => _autoNextOverride ?? _current?.settings.readDefault(AnimeDefault.autoNext) ?? false;
   AnimePlayerSource? _switching;
   bool _cancelled = false;
+  AnimePlaybackSession? _autoNextOrigin;
+  int _positionRevision = 0;
   late List<AnimePlayerSource> _sources = args.sources;
   bool get _online => args.offline == null;
   bool get _incognito => _current?.settings.incognito ?? widget.service?.settings.incognito ?? true;
@@ -300,7 +302,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     _room.suspend();
     _syncAwake();
     unawaited(_saves.now());
-    // 播放回执可能仍在途。当前会话总是排队暂停，轮到命令执行时再读内核状态。
+    // 再缓冲和起播超时都可能留下原生播放意图，即使时钟已停也要暂停。
     if (_current case final session?) unawaited(_action(() => session.setPlaying(false)));
     _syncCast();
     if (_alive) setState(() {});
@@ -485,7 +487,9 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   }
 
   void _changed(AnimePlaybackSession session) {
-    if (!_alive || session != _current) return;
+    if (!_alive) return;
+    if (_current == null && session == _candidate && session.waitingForPlay) setState(() {});
+    if (session != _current) return;
     // 播放命令超时后，原生仍可能迟报起播。只在状态从暂停转为播放时补停，
     // 同一状态的重复回调、缓冲更新和暂停失败都不触发重试。
     if ((!_canPlay || !_wantsPlayback) && !_wasPlaying && session.playing) {
@@ -604,9 +608,12 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     final generation = _backgroundGeneration;
     final intent = _intentRevision;
     final old = _current;
+    final positionRevision = _positionRevision;
+    _autoNextOrigin = autoNext ? old : null;
     final changeEngine = kind != null && old != null && !old.failed;
     final same =
         old != null &&
+        episode.subjectId == old.input.episode.subjectId &&
         episode.episodeId == old.input.episode.episodeId &&
         episode.seasonId == old.input.episode.seasonId;
     // 所有候选均独立静音准备。交接前旧画面保留操作权，暂停、退后台和定时优先于起播请求。
@@ -614,7 +621,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     _cancelled = false;
     final resume = !same || old.failed || old.playing && _wantsPlayback;
     bool shouldPlay() =>
-        !_cancelled && _canResume(generation) && (intent == _intentRevision ? resume : _wantsPlayback);
+        !_cancelled && (intent == _intentRevision ? _canResume(generation) && resume : _canPlay && _wantsPlayback);
     final input = changeEngine
         ? old.input
         : AnimePlayerInput(
@@ -625,7 +632,8 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
           );
     void checkSwitch() {
       if (_cancelled || !_alive || widget.canSave?.call() == false ||
-          autoNext && (!_canResume(generation) || !_canContinue(source, episode))) {
+          autoNext && (_current != old || positionRevision != _positionRevision ||
+              !_canResume(generation) || !_canContinue(source, episode))) {
         throw const _SwitchCancelled();
       }
       if (!input.isAuthorized) throw StateError('播放授权已失效');
@@ -659,7 +667,10 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
         );
       }
       _compareDuration = same ? old.handoverDuration : null;
-      final target = same ? old.handoverPosition : await _resume(episode, settings, initial: old == null);
+      // 首次打开失败或取消后，选集面板仍可直接打开其他分集。
+      final initial = old == null && episode.subjectId == args.episode.subjectId &&
+          episode.seasonId == args.episode.seasonId && episode.episodeId == args.episode.episodeId;
+      final target = same ? old.handoverPosition : await _resume(episode, settings, initial: initial);
       if (!_alive) return;
       checkSwitch();
       // 保存上一集、读取续播位置时用户可能已离开或关闭自动联网。
@@ -734,7 +745,6 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       if (!_alive) return;
       checkSwitch();
       if (same) {
-        next.comments.inheritFrom(old.comments);
         try {
           await next.prepare(next.subtitles.restoreFrom(old.subtitles), const Duration(seconds: 5));
         } catch (error, stack) {
@@ -749,7 +759,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       if (old != null && !old.failed) {
         // 旧路暂停也排在用户手选倍速之后。临时长按和房间纠偏从不参与这里的继承。
         pausedForHandover = old.playing;
-        await next.prepare(old.setPlaying(false), limit);
+        await next.prepare(old.setPlaying(false, handover: true), limit);
         checkSwitch();
         if (next.baseRate != old.baseRate) {
           await next.prepare(next.setRate(old.baseRate), limit);
@@ -776,7 +786,11 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       final volume = old?.engine.state.volume ?? 100.0;
       _chrome.currentState?.cancelInteraction();
       _overlays.dismiss();
-      next.activate(() => showCampusToast(context, input.download == null ? '未能读取线路字幕' : '未能读取离线字幕'));
+      next.activate(
+        () => showCampusToast(context, input.download == null ? '未能读取线路字幕' : '未能读取离线字幕'),
+        previous: old?.comments,
+      );
+      _autoNextOrigin = null;
       _current = next;
       _wantsPlayback = mayStart();
       _candidate = null;
@@ -820,6 +834,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
       campusLog('[AnimePlayer] action=opened engine=${selected.name}');
     } catch (error, stack) {
       if (!mounted || _leaving) return;
+      _autoNextOrigin = null;
       final cancelled = _cancelled || error is _SwitchCancelled;
       if (!cancelled) {
         logAnimePlayer('open', error, stack);
@@ -862,6 +877,8 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   Future<void> _seek(Duration target) async {
     if (!_available) return;
     final session = _current!;
+    _positionRevision++;
+    if (session == _autoNextOrigin) _cancelSwitch();
     await session.seek(target);
     if (!_available || session != _current) return;
     _syncCast();
@@ -877,6 +894,8 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     final generation = _backgroundGeneration;
     final session = _current!;
     _setIntent(play);
+    // 暂停在零点换源时，用户恢复播放才允许静音候选开始走时。
+    if (_candidate case final next? when play) unawaited(_action(next.resumeForFrame));
     _syncAwake();
     await (play ? _resumePlaying(session, generation) : session.setPlaying(false));
     if (_available && !_opening && session == _current && generation == _backgroundGeneration) await _room.updatePlayback();
@@ -1321,6 +1340,12 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
   void _reload() => unawaited(_open(_source, _episode));
 
   void _toggle(AnimePlaybackSession session) {
+    if (_current == null && session == _candidate && session.waitingForPlay && _canPlay && !_locked) {
+      _setIntent(!session.engine.state.playing);
+      _syncAwake();
+      if (_wantsPlayback) unawaited(_action(session.resumeForFrame));
+      return;
+    }
     if (!_available || session != _current || _locked) return;
     if (_sleepExpired) {
       setState(() => _sleepExpired = false);
@@ -1440,7 +1465,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
     final session = _current ?? _candidate;
     final next = _nextEpisode;
     final service = widget.service;
-    final initial = _current == null && _opening;
+    final initial = _current == null && _opening && session?.waitingForPlay != true;
     final loading = initial || _opening && session?.failed == true;
     void sources() => _select(AnimePlayerTab.sources, fill);
     return AnimePlayerStage(
@@ -1480,7 +1505,7 @@ class _AnimePlayerPageState extends State<AnimePlayerPage> {
                 baseRate: session.baseRate,
                 panelOpen: _overlays.active,
                 onLockChanged: _lockChanged,
-                onCancelSwitch: _opening && !initial ? _cancelSwitch : null,
+                onCancelSwitch: _opening && _current != null ? _cancelSwitch : null,
                 danmakuEnabled: session.comments.enabled,
                 onToggleDanmaku: () => _action(() => _toggleDanmaku(session)),
                 onSpeedAndFit: fill ? () => _select(AnimePlayerTab.speed, true) : null,

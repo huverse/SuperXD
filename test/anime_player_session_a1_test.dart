@@ -120,6 +120,44 @@ void main() {
     await _close(tester, session);
   });
 
+  testWidgets('再缓冲期间长按还原倍速仍在途，后台暂停不等调速回执', (tester) async {
+    final engine = _Prepared()..playing.complete();
+    final session = await _session(engine);
+    await session.setRate(2, temporary: true);
+    engine.reportPlaying(false);
+    final gate = engine.waitForRate = Completer<void>();
+    final restore = session.setRate(session.baseRate, temporary: true);
+    await tester.pump();
+    final pause = session.setPlaying(false);
+    await tester.pump();
+    expect(engine.decisions.last.$1, isFalse);
+    gate.complete();
+    await Future.wait([restore, pause]);
+    expect(engine.state.playing, isFalse);
+    expect(engine.state.rate, 1.25);
+    await _close(tester, session);
+  });
+
+  testWidgets('起播超时后即使仍显示暂停，退后台也显式撤销原生起播', (tester) async {
+    final engine = _Prepared();
+    final session = await _session(engine, activate: false);
+    var play = false;
+    await session.open(Duration.zero, play: () => play, rate: 1, volume: 0);
+    session.activate(() {});
+    engine.decisions.clear();
+    play = true;
+    final result = expectLater(session.setPlaying(true), throwsA(isA<TimeoutException>()));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 5));
+    await result;
+    await session.setPlaying(false);
+    expect(engine.decisions, [(true, 0.0), (false, 0.0)]);
+    engine.playing.complete();
+    await tester.pump();
+    expect(engine.state.playing, isFalse);
+    await _close(tester, session);
+  });
+
   testWidgets('P11 候选按暂停状态准备，交接前改为播放时重新核验首帧', (tester) async {
     final engine = FlowEngine(CinemaEngineKind.system)..hasRenderedFrame = false;
     final session = await _session(engine, activate: false);

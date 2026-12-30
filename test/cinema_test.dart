@@ -29,6 +29,7 @@ import 'package:superxd/theme/campus_module_bar.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_collection.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_season_picker.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+import 'package:superxd/toolbox/cinema/anime/player/anime_player_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_catalog.dart';
 import 'package:superxd/toolbox/cinema/cinema_detail_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
@@ -55,6 +56,7 @@ import 'package:superxd/toolbox/toolbox_page.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
+import 'anime_player_flow.dart' show FlowFixture;
 import 'anime_ui_support.dart';
 import 'text_fit_support.dart';
 import 'toolbox_test_support.dart';
@@ -1960,6 +1962,57 @@ void main() {
       return (service, engine);
     }
 
+    for (final anime in [false, true]) {
+      testWidgets('${anime ? '动漫' : '影院'}再缓冲期间退后台，网络恢复前撤销原生 playWhenReady', (tester) async {
+        final previous = VideoPlayerPlatform.instance;
+        final platform = _FakeVideoPlatform();
+        VideoPlayerPlatform.instance = platform;
+        addTearDown(() => VideoPlayerPlatform.instance = previous);
+        final engine = CinemaSystemEngine();
+        final flow = FlowFixture();
+        final title = CinemaTitle(key: 'sample', name: '合成剧', year: '', cover: '', remarks: '')
+          ..addSource(const CinemaSourceRef(ruleId: 'alpha', source: '1', name: '合成剧', remarks: ''));
+        debugCinemaEngineFactory = (_) => engine;
+        addTearDown(() => debugCinemaEngineFactory = null);
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await tester.pumpWidget(MaterialApp(
+          theme: campusTheme(),
+          home: anime
+              ? AnimePlayerPage(
+                  args: flow.args(), workspace: flow.workspace, createEngine: (_) => engine, setAwake: flow.setAwake,
+                )
+              : CinemaPlayerPage.title(
+                  service: _SwitchService()..enginePreference = 'system', title: title, source: title.sources.first,
+                  start: Duration.zero, road: 0, episode: 0, roads: sampleRoads,
+                ),
+        ));
+        await tester.pump();
+        platform._positions[0] = const Duration(seconds: 1);
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
+        expect(platform.isPlaying, isTrue);
+        if (anime) expect(flow.confirmed, ['a']);
+        platform.network(0, ready: false);
+        await tester.pump();
+        expect(engine.state.playing, isFalse);
+        expect(platform.playWhenReady, isTrue);
+        final pauses = platform.pauses;
+        await _backgroundPlayer(tester);
+        try {
+          expect(platform.pauses, greaterThan(pauses));
+          expect(platform.playWhenReady, isFalse);
+          platform.network(0, ready: true);
+          expect(platform.isPlaying, isFalse);
+          await tester.pump();
+          expect(engine.state.playing, isFalse);
+        } finally {
+          await _foregroundPlayer(tester);
+          await tester.pumpWidget(const SizedBox());
+          await tester.pump();
+        }
+      });
+    }
+
     testWidgets('换源等选集期间，旧媒体帧和错误不能解除加载或认作新媒体的结果', (tester) async {
       final logs = captureDiagnostics();
       final (service, engine) = await showPlayer(tester);
@@ -3486,6 +3539,58 @@ void main() {
       await tester.pump();
     });
 
+    for (final action in ['松手', '取消', '旋转', '换集']) {
+      testWidgets('长按加速再缓冲时$action，恢复后原生只补发一次基础倍速', (tester) async {
+        final previous = VideoPlayerPlatform.instance;
+        final platform = _FakeVideoPlatform();
+        VideoPlayerPlatform.instance = platform;
+        addTearDown(() => VideoPlayerPlatform.instance = previous);
+        final engine = CinemaSystemEngine();
+        await engine.setRate(1.25);
+        await engine.open('https://media.example.com/1.mp4', const {});
+        expect(platform.speeds.last, (0, 1.25));
+        Future<void> mount(bool full) => tester.pumpWidget(MaterialApp(
+          theme: campusTheme(),
+          home: Scaffold(body: CinemaPlayerControls(
+            player: engine, title: '合成剧', subtitle: '第01集', fullscreen: full, busy: false,
+            fit: CinemaFit.automatic, onFit: (_) {}, onBack: () {}, onFullscreen: () {},
+          )),
+        ));
+        await mount(true);
+        final hold = await tester.startGesture(const Offset(220, 128));
+        await tester.pump(const Duration(milliseconds: 600));
+        expect(platform.speeds.last, (0, 2.0));
+        platform.network(0, ready: false);
+        await tester.pump();
+        if (action == '旋转') await mount(false);
+        if (action == '松手') {
+          await hold.up();
+        } else {
+          await hold.cancel();
+        }
+        await tester.pump();
+        expect(engine.state.rate, 1.25);
+        expect(platform.speeds.last, (0, 2.0));
+        final count = platform.speeds.length;
+        if (action == '换集') {
+          await engine.prepareMedia('https://media.example.com/2.mp4', const {});
+          await engine.setPlaying(true);
+          expect(platform.speeds.last, (1, 1.25));
+        } else {
+          platform.network(0, ready: true);
+          await tester.pump();
+          expect(platform.plays, 1);
+          expect(platform.speeds.last, (0, 1.25));
+          platform.network(0, ready: true);
+          await tester.pump();
+        }
+        expect(platform.speeds, hasLength(count + 1));
+        await tester.pumpWidget(const SizedBox());
+        await engine.dispose();
+        await tester.pump();
+      });
+    }
+
     testWidgets('系统播放器旧控制器的迟到跳转回执不能覆盖新媒体的位置', (tester) async {
       final previous = VideoPlayerPlatform.instance;
       final platform = _FakeVideoPlatform();
@@ -4134,7 +4239,18 @@ class _FakeVideoPlatform extends VideoPlayerPlatform {
   final _positions = <int, Duration>{};
   bool? preventsSleep;
   final disposed = <int>[];
-  var plays = 0;
+  var plays = 0, pauses = 0;
+  bool isPlaying = false, playWhenReady = false;
+  final speeds = <(int, double)>[];
+
+  void network(int id, {required bool ready}) {
+    isPlaying = ready && playWhenReady;
+    _events[id]!.add(VideoEvent(eventType: VideoEventType.isPlayingStateUpdate, isPlaying: isPlaying));
+  }
+
+  @override
+  Widget buildViewWithOptions(VideoViewOptions options) => const SizedBox.expand();
+
   var _next = 0;
   final _events = <int, StreamController<VideoEvent>>{};
 
@@ -4155,11 +4271,15 @@ class _FakeVideoPlatform extends VideoPlayerPlatform {
   @override
   Future<void> play(int playerId) {
     plays++;
+    isPlaying = playWhenReady = true;
     return playGate?.future ?? Future<void>.value();
   }
 
   @override
-  Future<void> pause(int playerId) async {}
+  Future<void> pause(int playerId) async {
+    pauses++;
+    isPlaying = playWhenReady = false;
+  }
 
   @override
   Future<void> setLooping(int playerId, bool looping) async {}
@@ -4168,7 +4288,7 @@ class _FakeVideoPlatform extends VideoPlayerPlatform {
   Future<void> setVolume(int playerId, double volume) async {}
 
   @override
-  Future<void> setPlaybackSpeed(int playerId, double speed) async {}
+  Future<void> setPlaybackSpeed(int playerId, double speed) async => speeds.add((playerId, speed));
 
   @override
   Future<void> seekTo(int playerId, Duration position) {

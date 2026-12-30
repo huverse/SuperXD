@@ -22,7 +22,7 @@ class _PlayerPort implements AnimeOhosMediaPort {
   Completer<Map<Object?, Object?>>? pending;
   Completer<void>? playGate, seekGate;
   int position = 0;
-  bool reportSeek = true;
+  bool reportSeek = true, reportPlayPosition = true;
   double? appliedRate;
   int releases = 0;
 
@@ -35,6 +35,8 @@ class _PlayerPort implements AnimeOhosMediaPort {
     if (pending case final waiting?) return waiting.future;
     return {
       'textureId': 37,
+      'position': 0,
+      'playing': false,
       'width': 1280,
       'height': 720,
       'duration': 90000,
@@ -69,7 +71,7 @@ class _PlayerPort implements AnimeOhosMediaPort {
       if (gate != null) {
         await gate.future;
       } else {
-        position += 350;
+        if (reportPlayPosition) position += 350;
         updates.add({'playing': true, 'position': position});
       }
     }
@@ -178,6 +180,78 @@ void main() {
     expect(find.text('未能打开投屏或外播'), findsNothing);
     await flow.close(tester);
   });
+
+  for (final result in ['解码失败', '播放走时', '首帧送显']) {
+    testWidgets('鸿蒙零点暂停换源仅有尺寸时不交接，等待$result', (tester) async {
+      final flow = FlowFixture();
+      final port = _PlayerPort();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(840, 480);
+      addTearDown(tester.view.reset);
+      port.reportPlayPosition = false;
+      final candidate = AnimeOhosMediaEngine(port);
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: AnimePlayerPage(
+          args: flow.args(), workspace: flow.workspace, setAwake: flow.setAwake,
+          createEngine: (kind) => flow.engines.isEmpty ? flow.createEngine(kind) : candidate,
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final old = flow.engine;
+      await tester.tap(find.byTooltip('暂停'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('换源'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('乙源'));
+      await tester.tap(find.text('乙源'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(candidate.state.position, Duration.zero);
+      expect(candidate.state.width, 1280);
+      expect(candidate.state.volume, 0);
+      expect(port.calls, isNot(contains('play')));
+      expect(old.disposed, isFalse);
+      expect(flow.confirmed, ['a']);
+      expect(flow.playback, [('a', true)]);
+      expect(flow.workspace.routeStats[('b', 'road-b')], isNull);
+      if (result == '解码失败') {
+        port.updates.add({'error': true, 'playing': false});
+        await tester.pumpAndSettle();
+        expect(flow.confirmed, ['a']);
+        expect(flow.playback, [('a', true), ('b', false)]);
+        expect(flow.workspace.routeStats[('b', 'road-b')]?.successes ?? 0, 0);
+        expect(flow.released, ['b/ep1']);
+        expect(old.disposed, isFalse);
+        expect(old.state.playing, isFalse);
+      } else {
+        if (result == '播放走时') {
+          await tester.tap(find.byTooltip('关闭抽屉'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byTooltip('播放'));
+          await tester.pump();
+          expect(candidate.state.playing, isTrue);
+          expect(candidate.state.volume, 0);
+          expect(old.disposed, isFalse);
+          expect(flow.confirmed, ['a']);
+          port.updates.add({'position': 350});
+        } else {
+          port.updates.add({'renderedFrame': true});
+        }
+        await tester.pumpAndSettle();
+        port.updates.add({'position': 700});
+        await tester.pump();
+        expect(candidate.state.playing, result == '播放走时');
+        expect(old.disposed, isTrue);
+        expect(flow.released, ['a/ep1']);
+        expect(flow.confirmed, ['a', 'b']);
+        expect(flow.playback, [('a', true), ('b', true)]);
+        expect(flow.workspace.routeStats[('b', 'road-b')]?.successes, 1);
+      }
+      await flow.close(tester);
+    });
+  }
 
   testWidgets('下一集解析挂起时同步旧集暂停与续播卡片，后台失败不恢复旧集', (tester) async {
     final cast = _Cast();

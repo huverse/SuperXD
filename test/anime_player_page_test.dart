@@ -244,7 +244,116 @@ class _DelayedTrack extends _Mpv {
   }
 }
 
+class _DanmakuWorkspace extends FlowWorkspace {
+  Completer<void>? saving;
+
+  @override
+  Future<void> saveSettings(AnimeSettings next) async {
+    await saving?.future;
+    await super.saveSettings(next);
+  }
+}
+
 void _handoverTests() {
+  for (final (delayed, mapped) in [(false, true), (true, true), (false, false)]) {
+    testWidgets('下一集慢解析中关闭弹幕，映射=$mapped、保存中=$delayed 时不匹配或拉取', (tester) async {
+      final flow = FlowFixture();
+      final workspace = _DanmakuWorkspace()..settings = const AnimeSettings(danmakuEnabled: true);
+      final original = flow.args().current!;
+      final matches = <String>[], sidecars = <String>[];
+      final source = AnimePlayerSource(
+        sourceId: original.sourceId, roadKey: original.roadKey, name: original.name,
+        roadName: original.roadName, episodes: original.episodes,
+        resolve: (episode, cancel) async {
+          final media = await original.resolve(episode, cancel);
+          return AnimePlayerMedia(
+            url: media.url, release: media.release,
+            readDanmaku: (_, {required automatic}) async {
+              sidecars.add(episode.episodeId);
+              return null;
+            },
+          );
+        },
+      );
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: AnimePlayerPage(
+          args: AnimePlayerArgs.online(subject: flowSubject, episode: flowEpisode, current: source, sources: [source]),
+          workspace: workspace, createEngine: flow.createEngine, setAwake: flow.setAwake,
+          matchDanDan: (episode, allowed) async {
+            matches.add(episode.episodeId);
+            return null;
+          },
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(workspace.fetches, [314]);
+      workspace.fetches.clear();
+      if (mapped) {
+        workspace.mapping = AnimeDanmakuMap(
+          subjectId: 'series', episodeId: 'ep2', danmakuId: '315', updatedAt: DateTime.utc(2026),
+        );
+      }
+      final pending = flow.waitForSource = Completer<void>();
+      await tester.tap(find.byTooltip('下一集'));
+      await tester.pump();
+      expect(flow.resolved, ['a/ep1', 'a/ep2']);
+      if (delayed) workspace.saving = Completer<void>();
+      await tester.tap(find.byTooltip('关闭弹幕'));
+      await tester.pump();
+      expect(workspace.settings.danmakuEnabled, delayed);
+      pending.complete();
+      await tester.pumpAndSettle();
+      expect(flow.engine.currentUri, endsWith('/ep2'));
+      expect(find.byTooltip('开启弹幕'), findsOneWidget);
+      workspace.saving?.complete();
+      await tester.pumpAndSettle();
+      expect(workspace.settings.danmakuEnabled, isFalse);
+      expect(matches, isEmpty);
+      expect(workspace.fetches, isEmpty);
+      expect(sidecars, isEmpty);
+      await flow.close(tester);
+    });
+  }
+
+  for (final replay in [true, false]) {
+    testWidgets('倒数后自动连播慢解析期间${replay ? '重看' : '回拖'}，撤销候选并保留旧集', (tester) async {
+      final flow = FlowFixture();
+      await flow.mount(tester, args: flow.args(canAutoNext: true));
+      final old = flow.engine;
+      final pending = flow.waitForSource = Completer<void>();
+      old.move(old.duration);
+      old.reportPlaying(false);
+      old.completed.add(true);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 8));
+      await tester.pump();
+      expect(flow.resolved, ['a/ep1', 'a/ep2']);
+      if (replay) {
+        await tester.tap(find.byTooltip('重看'));
+      } else {
+        final rail = tester.getRect(find.byKey(const ValueKey('player-progress')));
+        await tester.dragFrom(rail.center, const Offset(-100, 0));
+      }
+      await tester.pump();
+      expect(flow.cancelled, ['a/ep2']);
+      expect(old.seeks.single, replay ? Duration.zero : lessThan(old.duration));
+      if (replay) expect(old.state.playing, isTrue);
+      final advanced = old.seeks.single + const Duration(seconds: 2);
+      old.move(advanced);
+      await tester.pump();
+      pending.complete();
+      await tester.pumpAndSettle();
+      expect(old.disposed, isFalse);
+      expect(old.state.position, advanced);
+      if (replay) expect(old.state.playing, isTrue);
+      expect(flow.released, ['a/ep2']);
+      expect(flow.confirmed, ['a']);
+      expect(flow.playback, [('a', true)]);
+      await flow.close(tester);
+    });
+  }
+
   test('未指定剪辑时同片长异线路隔离，含中文或分隔符的编号也可作为同步键', () {
     const length = Duration(minutes: 24);
     final key = animePlayerCutKey('甲源', '主:线', length);

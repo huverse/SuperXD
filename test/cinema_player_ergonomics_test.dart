@@ -52,6 +52,7 @@ Future<_Engine> _mount(
   EdgeInsets system = EdgeInsets.zero,
   bool playing = false,
   bool accessible = false,
+  bool push = false,
   String? error,
   Duration duration = const Duration(minutes: 24),
 }) async {
@@ -129,25 +130,32 @@ Future<_Engine> _mount(
           episodes: const ['第一集', '第二集'],
           onEpisode: (_) => action(),
         );
-  await tester.pumpWidget(MaterialApp(
-    theme: campusTheme(),
-    home: MediaQuery(
-      data: MediaQueryData(
-        size: window,
-        textScaler: TextScaler.linear(scale),
-        padding: padding,
-        viewPadding: padding,
-        systemGestureInsets: system,
-        accessibleNavigation: accessible,
-      ),
-      child: Material(
-        child: Align(
-          alignment: Alignment.topLeft,
-          child: SizedBox(width: window.width, height: height, child: controls),
-        ),
+  final page = MediaQuery(
+    data: MediaQueryData(
+      size: window,
+      textScaler: TextScaler.linear(scale),
+      padding: padding,
+      viewPadding: padding,
+      systemGestureInsets: system,
+      accessibleNavigation: accessible,
+    ),
+    child: Material(
+      child: Align(
+        alignment: Alignment.topLeft,
+        child: SizedBox(width: window.width, height: height, child: controls),
       ),
     ),
+  );
+  final navigator = push ? GlobalKey<NavigatorState>() : null;
+  await tester.pumpWidget(MaterialApp(
+    theme: campusTheme(),
+    navigatorKey: navigator,
+    home: push ? const SizedBox.expand() : page,
   ));
+  if (navigator != null) {
+    navigator.currentState!.push(CampusPageRoute<void>(builder: (_) => page));
+    await tester.pumpAndSettle();
+  }
   await tester.pump();
   return player;
 }
@@ -307,6 +315,29 @@ void main() {
         expect(player.toggles, 1);
         await tester.pumpWidget(const SizedBox());
       });
+
+      for (final rail in [false, true]) {
+        testWidgets('iOS ${rail ? '进度轨' : '画面'}横拖和快甩各跳一次，边缘返回不跳转', (tester) async {
+          final player = await _mount(
+            tester, anime: anime, push: true, window: _portrait,
+            system: const EdgeInsets.symmetric(horizontal: 40),
+          );
+          final y = rail ? tester.getCenter(_rail).dy : 65.0;
+          final start = Offset(64, y);
+          await tester.timedDragFrom(start, const Offset(216, 0), const Duration(seconds: 1));
+          await tester.pumpAndSettle();
+          expect(find.byType(PlayerChrome), findsOneWidget);
+          expect(player.seeks, hasLength(1));
+          await tester.flingFrom(start, const Offset(80, 0), 1000);
+          await tester.pumpAndSettle();
+          expect(find.byType(PlayerChrome), findsOneWidget);
+          expect(player.seeks, hasLength(2));
+          await tester.timedDragFrom(Offset(30, y), const Offset(216, 0), const Duration(seconds: 1));
+          await tester.pumpAndSettle();
+          expect(find.byType(PlayerChrome), findsNothing);
+          expect(player.seeks, hasLength(2));
+        }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+      }
 
       testWidgets('左右及系统边缘禁止拖动，位于同一点的轻触和双击有效', (tester) async {
         final brightness = <String>[];

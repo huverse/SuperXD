@@ -121,6 +121,7 @@ class PlayerChromeState extends State<PlayerChrome> with WidgetsBindingObserver 
     super.didChangeDependencies();
     // 横屏翻转半圈可能只有挖孔换边，仍要撤销旧触摸。
     final window = (MediaQuery.sizeOf(context), MediaQuery.paddingOf(context));
+    _horizontal.gestureSettings = MediaQuery.gestureSettingsOf(context);
     final accessible = MediaQuery.accessibleNavigationOf(context);
     if (_window != null && _window != window) _reset();
     if (_window != window || _accessible != accessible) {
@@ -165,6 +166,7 @@ class PlayerChromeState extends State<PlayerChrome> with WidgetsBindingObserver 
     WidgetsBinding.instance.removeObserver(this);
     _hide?.cancel();
     _backWindow?.cancel();
+    _horizontal.dispose();
     _reset();
     if (_adjustedBrightness) {
       unawaited(_adjust('brightness_reset', ScreenBrightness.instance.resetApplicationScreenBrightness));
@@ -268,8 +270,12 @@ class PlayerChromeState extends State<PlayerChrome> with WidgetsBindingObserver 
     _scheduleHide();
   }
 
-  bool _take(PointerDownEvent event) {
+  // 画面和进度轨共用识别器，仅负责与 iOS 跟手返回竞争。预览、取消和松手提交仍由原始指针处理。
+  final _horizontal = HorizontalDragGestureRecognizer()..onUpdate = (_) {};
+
+  bool _take(PointerDownEvent event, bool inEdge) {
     if (!_enabled || _pointer != null) return false;
+    if (!inEdge) _horizontal.addPointer(event);
     _pointer = event.pointer;
     _start = event.position;
     _hide?.cancel();
@@ -334,7 +340,7 @@ class PlayerChromeState extends State<PlayerChrome> with WidgetsBindingObserver 
       point.dy < 24 || size.height - point.dy < 24;
 
   void _railDown(PointerDownEvent event, double width, bool inEdge) {
-    if (width <= 0 || !_take(event)) return;
+    if (width <= 0 || !_take(event, inEdge)) return;
     _begin(_Motion.rail);
     _railWidth = width;
     _railInEdge = inEdge;
@@ -401,7 +407,7 @@ class PlayerChromeState extends State<PlayerChrome> with WidgetsBindingObserver 
   }
 
   Widget _gestures(Size size, EdgeInsets system) => Listener(
-    onPointerDown: _take,
+    onPointerDown: (event) => _take(event, _nearEdge(event.localPosition, size, system)),
     onPointerMove: (event) => _move(event, size, system),
     onPointerCancel: _end,
     onPointerUp: _end,

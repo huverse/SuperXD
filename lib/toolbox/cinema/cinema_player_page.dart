@@ -226,7 +226,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
     try {
       await engine.setPlaying(play);
       if (!mounted || generation != _generation || engine != _engine) return;
-      if (play && engine.state.playing && (_pauseIntent || !_foreground)) await engine.setPlaying(false);
+      if (play && (_pauseIntent || !_foreground)) await engine.setPlaying(false);
     } catch (error, stack) {
       campusLog('[CinemaPlayer] action=play play=$play errorType=${error.runtimeType}\n$stack');
       if (mounted && generation == _generation && _foreground) showCampusToast(context, '播放操作失败');
@@ -565,7 +565,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
     CinemaPlayable? opened;
     try {
       // 换源匹配阶段允许旧媒体播放。开始替换时先暂停，选集或预取失败也不能留下失控的旧音轨。
-      if (engine.state.playing) {
+      if (engine.currentUri != null || engine.state.playing) {
         await engine.setPlaying(false);
         if (!mounted || generation != _generation) return;
       }
@@ -596,9 +596,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage> {
       _prepared = true;
       // 准备阶段不出声。回执到达后核对前台代次，退后台再回来也不能自动起播。
       final canStart = foreground == _foregroundGeneration || _explicitPlayGeneration == _foregroundGeneration;
-      await engine.setPlaying(_foreground && canStart && !_pauseIntent);
+      final startPlaying = _foreground && canStart && !_pauseIntent;
+      await engine.setPlaying(startPlaying);
       if (!current() || _error != null) return;
-      if ((!_foreground || _pauseIntent) && engine.state.playing) {
+      if (startPlaying && (!_foreground || _pauseIntent)) {
         await engine.setPlaying(false);
         if (!current() || _error != null) return;
       }

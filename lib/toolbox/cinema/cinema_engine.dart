@@ -91,7 +91,7 @@ class CinemaEngineState {
 }
 
 class CinemaEngineStreams {
-  const CinemaEngineStreams({required this.position, required this.duration, required this.playing, required this.buffering, required this.completed, required this.error, required this.width, required this.height});
+  const CinemaEngineStreams({required this.position, required this.duration, required this.playing, required this.buffering, required this.completed, required this.error, required this.width, required this.height, this.renderedFrame});
   final Stream<Duration> position;
   final Stream<Duration> duration;
   final Stream<bool> playing;
@@ -100,6 +100,7 @@ class CinemaEngineStreams {
   final Stream<String> error;
   final Stream<int?> width;
   final Stream<int?> height;
+  final Stream<bool>? renderedFrame;
 }
 
 abstract class CinemaEngine {
@@ -567,6 +568,7 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine, Cinema
   var _seekRevision = 0, _playRevision = 0;
   var _pendingSeeks = 0;
   bool _wantsPlay = false, _completed = false;
+  VideoPlayerController? _pendingRate;
   _SystemSeek? _pending;
   var _disposed = false;
 
@@ -699,7 +701,7 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine, Cinema
     try {
       await controller.initialize();
       if (!identical(_controller, controller)) return;
-      await controller.setPlaybackSpeed(_rate);
+      await setRate(_rate);
       if (!identical(_controller, controller)) return;
       await controller.setVolume(_volume / 100);
       if (!identical(_controller, controller)) return;
@@ -730,6 +732,8 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine, Cinema
       await seek(Duration.zero);
       if (revision != _playRevision || !identical(_controller, controller)) return;
     }
+    // 显式 play 自带一次倍速写入，只有无 play 命令的网络恢复需要补发。
+    _pendingRate = null;
     final operation = _playing[controller] = controller.play();
     try {
       await operation;
@@ -749,6 +753,7 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine, Cinema
     ++_seekRevision;
     _pendingSeeks = 0;
     _wantsPlay = false;
+    _pendingRate = null;
     _completed = false;
     _poll?.cancel();
     _manualVideoId = null;
@@ -760,7 +765,7 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine, Cinema
     _position = Duration.zero;
     if (old == null) return;
     old.removeListener(_changed);
-    if (old.value.isPlaying) {
+    if (old.value.isInitialized) {
       unawaited(old.pause().catchError((Object error, StackTrace stack) {
         campusLog('[CinemaPlayer] action=system_pause errorType=${error.runtimeType}\n$stack');
       }));
@@ -779,7 +784,16 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine, Cinema
     if (controller == null || _disposed) return;
     final old = _value, value = _value = controller.value;
     if (value.duration != old.duration) _durations.add((_mediaRevision, value.duration));
-    if (value.isPlaying != old.isPlaying) _playings.add((_mediaRevision, value.isPlaying));
+    if (value.isPlaying != old.isPlaying) {
+      _playings.add((_mediaRevision, value.isPlaying));
+      if (value.isPlaying && _wantsPlay && identical(controller, _pendingRate)) {
+        // video_player 在再缓冲时只记 Dart 值。先清标记，防止 setPlaybackSpeed 同步通知重入。
+        _pendingRate = null;
+        unawaited(controller.setPlaybackSpeed(_rate).catchError((Object error, StackTrace stack) {
+          campusLog('[CinemaPlayer] action=resume_rate errorType=${error.runtimeType}\n$stack');
+        }));
+      }
+    }
     if (value.isBuffering != old.isBuffering) _bufferings.add((_mediaRevision, value.isBuffering));
     if (value.size != old.size) {
       final size = state;
@@ -862,7 +876,8 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine, Cinema
     final controller = _controller;
     final revision = ++_playRevision;
     _wantsPlay = play;
-    if (controller == null || !controller.value.isInitialized || controller.value.isPlaying == play) return;
+    // 再缓冲时 isPlaying 已为 false，原生 playWhenReady 仍需显式撤销。
+    if (controller == null || !controller.value.isInitialized || play && controller.value.isPlaying) return;
     try {
       if (play) {
         await _play(controller, revision);
@@ -878,7 +893,10 @@ class CinemaSystemEngine with CinemaEngineExtras implements CinemaEngine, Cinema
   @override
   Future<void> setRate(double rate) async {
     _rate = rate;
-    await _controller?.setPlaybackSpeed(rate);
+    final controller = _controller;
+    if (controller == null) return;
+    _pendingRate = controller.value.isPlaying ? null : controller;
+    await controller.setPlaybackSpeed(rate);
   }
 
   @override

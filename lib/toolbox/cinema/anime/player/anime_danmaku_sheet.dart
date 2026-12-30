@@ -230,18 +230,20 @@ class AnimeDanmakuSession extends ChangeNotifier {
 
   /// 新媒体打开成功后、激活前调用。跨集不复用时间轴，换内核也不能让迟到的请求覆盖本机导入。
   void inheritFrom(AnimeDanmakuSession previous) {
-    if (identical(previous, this) ||
-        _disposed ||
-        previous.offline != offline ||
+    if (identical(previous, this) || _disposed) return;
+    // 开关和来源在保存入队前就写入内存。激活时同步读取，包含排队中的修改。
+    _settings = previous._settings.copyWith(incognito: _settings.incognito);
+    _style();
+    controller.visible = _settings.danmakuEnabled;
+    if (previous.offline != offline ||
         episode.subjectId != previous.episode.subjectId ||
         episode.seasonId != previous.episode.seasonId ||
         episode.episodeId != previous.episode.episodeId) {
       return;
     }
-    _settings = previous._settings;
     _temporaryId = previous._temporaryId;
+    // 导入本机文件产生的临时可见性只属于当前集。
     controller.visible = previous.enabled;
-    _style();
     if (!previous._loaded && previous._sent.isEmpty) return;
     // 同集换源时保留用户导入和映射，扩展弹幕只能随同一租约换内核。
     if (previous._loadedSidecar == null || identical(previous._loadedSidecar, sidecar?.call())) {
@@ -269,6 +271,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
   Future<List<AnimeDanmakuItem>?> _loadSidecar(int generation, {required bool automatic}) async {
     final read = sidecar?.call();
     if (read == null || offline || !_active || !enabled || !_onlineSources || generation != _generation) return null;
+    if (automatic && danmakuAutoAllowed?.call() == false) return null;
     final stop = _sidecarCancel = Completer<void>();
     try {
       final bytes = await read(stop.future, automatic: automatic);
@@ -302,7 +305,7 @@ class AnimeDanmakuSession extends ChangeNotifier {
           if (id != null && id > 0) await _saveMap(id: id, autoAllowed: mayMatch);
         }
         if (!current() || automatic && danmakuAutoAllowed?.call() == false) return null;
-        if (mappedId case final id?) {
+        if (mappedId case final id? when _sources.contains(AnimeDanmakuSource.danDan)) {
           final items = await gateway.fetchDanmaku(id);
           if (!current()) return null;
           _loadedSidecar = null;
