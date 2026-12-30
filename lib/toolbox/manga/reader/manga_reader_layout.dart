@@ -610,8 +610,7 @@ class MangaReaderLayout {
     }
     final first = slice.index == 0 && slice.half != _secondHalf;
     final ceiling = first ? (restoring ? 0.0 : inlineEdgeHeight) : math.min(_gap, size.height / 2);
-    final floor = pending(slice) ? math.min(0.0, size.height - extent.height) : -extent.height;
-    top = top.clamp(floor, ceiling);
+    top = top.clamp(-extent.height, ceiling);
     final parts = [(slice, extent)];
     var bottom = top + extent.height;
     final fillHeight = size.height + math.min(48.0, size.height * .05);

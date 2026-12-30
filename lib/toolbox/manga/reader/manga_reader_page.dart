@@ -635,10 +635,10 @@ class _MangaReaderPageState extends State<MangaReaderPage> with SingleTickerProv
   @override
   Widget build(BuildContext context) {
     if (_reader.expired) {
-      // 只退出自己的路由。根导航器上的弹层先自行收尾，退回本页时再核对。
-      if (ModalRoute.isCurrentOf(context) == true) {
+      // 只在路由可见（未被密码锁遮挡）且居顶时退出自己的路由。根导航器上的弹层先自行收尾，退回本页时再核对。
+      if (_visible && ModalRoute.isCurrentOf(context) == true) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && ModalRoute.isCurrentOf(context) == true) unawaited(Navigator.maybePop(context));
+          if (mounted && _visible && ModalRoute.isCurrentOf(context) == true) unawaited(Navigator.maybePop(context));
         });
       }
       return const Material(child: Center(child: Text('阅读会话已失效，请重新打开')));
