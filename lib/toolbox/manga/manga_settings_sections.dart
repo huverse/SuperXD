@@ -282,7 +282,9 @@ class _RepositoriesState extends State<MangaRepositoriesPage> {
     body: CampusScrollFade(
       child: SafeArea(
         bottom: false,
-        child: MangaExtensionsPage.repositories(runtime: widget.runtime, service: widget.service, controller: _scroll),
+        child: MangaExtensionsPage.repositories(
+          runtime: widget.runtime, service: widget.service, controller: _scroll, detailBuilder: MangaDetailPage.new,
+        ),
       ),
     ),
   );

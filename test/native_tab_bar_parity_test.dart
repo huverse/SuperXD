@@ -1146,7 +1146,7 @@ void main() {
     for (final (os, ohosFlag, label) in const [
       (CampusOs.android, false, '系统分享'),
       (CampusOs.ios, false, '系统分享'),
-      (CampusOs.ohos, true, '碰一碰 / 系统分享'),
+      (CampusOs.ohos, true, '碰一碰'),
     ]) {
       debugCampusOsOverride = os;
       debugCampusOhosOverride = ohosFlag;
@@ -1654,7 +1654,7 @@ void main() {
       // 2) 批量已读：先取消保留选区，再重试确认成功写入
       await tester.longPress(find.text('合成星图'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('已读'));
+      await tester.tap(find.text('标已读'));
       await tester.pumpAndSettle();
       await tester.pump(const Duration(milliseconds: 350));
       await tester.tap(find.text('取消'));
@@ -1662,7 +1662,7 @@ void main() {
       expect(workspace.markAllReadCalls, 0);
       expect(find.byType(MangaBatchBar), findsOneWidget);
 
-      await tester.tap(find.text('已读'));
+      await tester.tap(find.text('标已读'));
       await tester.pumpAndSettle();
       await tester.pump(const Duration(milliseconds: 350));
       await tester.tap(find.text('标记已读'));
@@ -1674,7 +1674,7 @@ void main() {
       // 3) 批量未读
       await tester.longPress(find.text('合成星图'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('未读'));
+      await tester.tap(find.text('标未读'));
       await tester.pumpAndSettle();
       await tester.pump(const Duration(milliseconds: 350));
       await tester.tap(find.text('标记未读'));
@@ -1696,10 +1696,10 @@ void main() {
       // 5) 批量移出书架 → 切到「未收藏」再批量加入书架
       await tester.longPress(find.text('合成星图'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('移出'));
+      await tester.tap(find.text('移出书架'));
       await tester.pumpAndSettle();
       await tester.pump(const Duration(milliseconds: 350));
-      await tester.tap(find.text('移出书架'));
+      await tester.tap(find.widgetWithText(FilledButton, '移出书架'));
       await tester.pumpAndSettle();
       expect(workspace.favorite, isFalse);
       expect(workspace.setFavoriteCalls, 1);
@@ -1714,10 +1714,10 @@ void main() {
 
       await tester.longPress(find.text('合成星图'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('加入'));
+      await tester.tap(find.text('加入书架'));
       await tester.pumpAndSettle();
       await tester.pump(const Duration(milliseconds: 350));
-      await tester.tap(find.text('加入书架'));
+      await tester.tap(find.widgetWithText(FilledButton, '加入书架'));
       await tester.pumpAndSettle();
       expect(workspace.favorite, isTrue);
       expect(workspace.setFavoriteCalls, 2);
@@ -1732,7 +1732,7 @@ void main() {
 
       await tester.longPress(find.text('合成星图'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('已读'));
+      await tester.tap(find.text('标已读'));
       await tester.pumpAndSettle();
       await tester.pump(const Duration(milliseconds: 350));
       service.refresh(restored: true);
@@ -2051,10 +2051,10 @@ void main() {
       await tester.tap(find.text('解锁'));
       await tester.pumpAndSettle();
 
-      // 长按进入多选并打开「未读」确认弹窗
+      // 长按进入多选并打开「标未读」确认弹窗
       await tester.longPress(find.text('合成星图'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('未读'));
+      await tester.tap(find.text('标未读'));
       await tester.pumpAndSettle();
       await tester.pump(const Duration(milliseconds: 350));
       expect(find.text('标记未读'), findsOneWidget);

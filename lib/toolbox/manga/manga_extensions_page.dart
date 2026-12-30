@@ -46,6 +46,7 @@ class MangaExtensionsPage extends StatefulWidget {
     required this.controller,
     this.active = true,
     this.incognito = false,
+    required this.detailBuilder,
     required this.onSources,
     required this.onSelectionChanged,
     this.onRouteChanged,
@@ -53,12 +54,14 @@ class MangaExtensionsPage extends StatefulWidget {
   });
 
   const MangaExtensionsPage.repositories({
+    required this.detailBuilder,
     super.key,
     required this.runtime,
     required this.service,
     required this.controller,
   }) : active = true, incognito = false, onSources = null, onSelectionChanged = null, onRouteChanged = null, host = null;
 
+  final MangaDetailBuilder detailBuilder;
   final ToolboxRuntime runtime;
   final MangaService service;
   final ScrollController controller;
@@ -725,6 +728,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
     if (!mounted || result == null || revision != service.extensionRevision || !_foreground(service)) return;
     await openMangaCatalog(
       context, service, runtime, result.instanceId, result.name,
+      detailBuilder: widget.detailBuilder,
       source: result,
       onRouteChanged: () => onRouteChanged?.call(result.instanceId),
       remember: !widget.incognito,

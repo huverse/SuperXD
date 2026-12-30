@@ -11,6 +11,7 @@ import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/theme/campus_batch_bar.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_module_bar.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_search_field.dart';
@@ -18,6 +19,7 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
+import 'package:superxd/toolbox/manga/manga_library_view.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -48,6 +50,14 @@ Future<void> _selectNavigation(WidgetTester tester, String label) async {
 final _tabs = find.byWidgetPredicate((widget) => widget is MangaTabs && widget.equal);
 
 Finder _tab(String label) => find.descendant(of: _tabs, matching: find.text(label));
+
+Future<MangaTestRuntime> _openWithCategories(WidgetTester tester) async {
+  final runtime = await openMangaTestRuntime(tester);
+  for (final name in ['短篇', '长篇']) {
+    await tester.resolve(runtime.manga.workspace.createCategory(name));
+  }
+  return runtime;
+}
 
 Future<void> _withEmptyLibrary(
   WidgetTester tester,
@@ -383,6 +393,120 @@ void main() {
     await tester.pumpAndSettle();
     expect(selected, [7]);
   });
+
+  testWidgets('书架变宽分类按实际槽位跟手插值，翻到末页时自动露出完整选中项', (tester) async {
+    final pages = PageController();
+    addTearDown(pages.dispose);
+    var selected = 0;
+    const labels = ['全部', '春季新作推荐', '短篇', '一周一话', '长篇冒险', '科幻'];
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: Scaffold(body: SizedBox(
+        width: 300,
+        child: StatefulBuilder(builder: (_, setState) => Column(children: [
+          MangaTabs(
+            labels: labels,
+            counts: const [200, 3, 0, 5, 69, 11],
+            selected: selected,
+            progress: pages,
+            onSelected: pages.jumpToPage,
+          ),
+          Expanded(child: PageView.builder(
+            controller: pages,
+            onPageChanged: (index) => setState(() => selected = index),
+            itemCount: labels.length,
+            itemBuilder: (_, index) => Center(child: Text('分页 $index')),
+          )),
+        ])),
+      )),
+    ));
+    final tabs = find.byType(MangaTabs);
+    final slots = find.descendant(of: tabs, matching: find.byType(InkWell));
+    final line = find.byKey(const ValueKey('manga-tabs-indicator'));
+    expect(tester.getSize(tabs).height, 48);
+    expect(tester.getSize(line).height, 3);
+    expect(find.text('200'), findsOneWidget);
+    expect(find.text('0'), findsNothing);
+    expect(find.text(labels.last).hitTestable(), findsNothing);
+    final start = tester.getCenter(slots.at(0)).dx;
+    final end = tester.getCenter(slots.at(1)).dx;
+    expect(tester.getSize(slots.at(1)).width, isNot(tester.getSize(slots.at(0)).width));
+    final drag = await tester.startGesture(tester.getCenter(find.byType(PageView)));
+    await drag.moveBy(const Offset(-30, 0));
+    await drag.moveBy(const Offset(-75, 0));
+    await tester.pump();
+    final progress = pages.page!;
+    expect(progress, inExclusiveRange(0, .5));
+    expect(tester.getCenter(line).dx, closeTo(start + (end - start) * progress, .01));
+    await drag.moveBy(const Offset(-150, 0));
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(selected, 1);
+    for (var index = 2; index < labels.length; index++) {
+      await tester.drag(find.byType(PageView), const Offset(-225, 0));
+      await tester.pumpAndSettle();
+      expect(selected, index);
+      final slot = tester.getRect(slots.at(index));
+      final viewport = tester.getRect(tabs);
+      expect(slot.left, greaterThanOrEqualTo(viewport.left));
+      expect(slot.right, lessThanOrEqualTo(viewport.right));
+      expect(tester.getCenter(line).dx, closeTo(slot.center.dx, .01));
+    }
+  });
+
+  testWidgets('书架重按回顶仅作用于当前分类，全部页位置保持不变', (tester) async {
+    await _withEmptyLibrary(tester, () async {
+      tester.view.physicalSize = const Size(411, 270);
+      await tester.pumpAndSettle();
+      ScrollController active() => tester.state<MangaLibraryViewState>(find.byType(MangaLibraryView)).activeController;
+      final all = active();
+      expect(all.positions, hasLength(1));
+      all.jumpTo(all.position.maxScrollExtent / 2);
+      await tester.pumpAndSettle();
+      final saved = all.offset;
+      expect(saved, greaterThan(0));
+      await tester.tapWhenReady(find.text('短篇'));
+      await tester.see(find.text('此分类还没有漫画'));
+      final category = active();
+      expect(category, isNot(same(all)));
+      expect(category.positions, hasLength(1));
+      expect(category.offset, 0);
+      category.jumpTo(category.position.maxScrollExtent / 2);
+      await tester.pumpAndSettle();
+      expect(category.offset, greaterThan(0));
+      await _selectNavigation(tester, '书架');
+      await tester.pumpAndSettle();
+      expect(category.offset, 0);
+      await tester.tapWhenReady(find.text('全部'));
+      await tester.see(find.text('书架还是空的'));
+      expect(active(), same(all));
+      expect(active().offset, saved);
+    }, openRuntime: _openWithCategories);
+  });
+
+  testWidgets('iOS 书架正文横滑切分类，搜索态右滑只收起顶栏搜索', (tester) async {
+    await _withEmptyLibrary(tester, () async {
+      int index() => tester.widget<MangaTabs>(find.byType(MangaTabs)).selected;
+      Future<void> back() async {
+        await tester.timedDragFrom(const Offset(24, 340), const Offset(320, 0), const Duration(milliseconds: 450));
+        await tester.pumpAndSettle();
+      }
+      await tester.drag(find.byType(PageView), const Offset(-310, 0));
+      await tester.see(find.text('此分类还没有漫画'));
+      expect(index(), 1);
+      await tester.tapWhenReady(find.byTooltip('搜索'));
+      await tester.see(find.byType(CampusSearchField));
+      final search = tester.widget<CampusModuleBar>(find.byType(CampusModuleBar)).search!;
+      expect(search.handleBack, isFalse);
+      expect(search.hint, '搜索书名或章节');
+      await back();
+      expect(index(), 1);
+      expect(find.byType(CampusSearchField), findsNothing);
+      await back();
+      expect(index(), 0);
+      expect(find.byType(MangaPage), findsOneWidget);
+    }, pushRoute: true, openRuntime: _openWithCategories);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   test('八套配色在黑、白及彩色头图上三种文字实绘对比度均达 4.8', () {
     const palettes = [...CampusPalette.values, ...CampusPalette.darkValues];

@@ -48,7 +48,8 @@ Future<void> enqueueMangaDownloads(
     ? workspace.enqueueDownloads(ids, onAdded: onAdded)
     : workspace.enqueueDownloads(ids);
 
-Future<String> _enqueue(MangaRemoteWorkspacePort workspace, Iterable<int> ids) async {
+/// 单章、选中章节与下载未读共用同一份入队回执，调度失败不重发。
+Future<String> enqueueMangaDownloadsNotice(MangaRemoteWorkspacePort workspace, Iterable<int> ids) async {
   Set<int>? added;
   try {
     await enqueueMangaDownloads(workspace, ids, onAdded: (value) => added = value);
@@ -65,13 +66,20 @@ Future<String> _enqueue(MangaRemoteWorkspacePort workspace, Iterable<int> ids) a
   return receipt.length == 1 ? '已加入下载队列' : '已将 ${receipt.length} 章加入下载队列';
 }
 
-/// 详情与书架共用，按选择顺序、书内话号填满本轮可用队列。
+const mangaUnreadDownloadLimits = [5, 10, 25];
+
+/// 详情的「接下来」取工作区未读候选的前几话，与续读锚点和当前章节筛选无关。
+/// 不限数量时按选书顺序、书内话号填满本轮可用队列，提交前仍须确认。
 Future<bool> downloadUnreadManga(
   BuildContext context,
   MangaService service,
   Iterable<int> mangaIds, {
   required bool Function() isCurrent,
+  int? limit,
 }) async {
+  if (limit != null && !mangaUnreadDownloadLimits.contains(limit)) {
+    throw ArgumentError.value(limit, 'limit');
+  }
   final revision = service.restoreRevision;
   final lockRevision = service.lockRevision;
   bool canAct() => isCurrent() && mangaCanAct(context, service, revision, lockRevision: lockRevision);
@@ -84,14 +92,16 @@ Future<bool> downloadUnreadManga(
       showCampusToast(context, limited ? '队列已满，请先清空已结束的下载' : '没有待下载的未读章节');
       return false;
     }
-    final ok = await showCampusConfirm(
-      context,
-      title: '下载未读章节？',
-      message: limited ? '队列空间有限，本次仅下载 ${ids.length} 章。' : '按话号顺序下载 ${ids.length} 章。',
-      action: '下载',
-    );
-    if (!ok || !canAct()) return false;
-    final notice = await _enqueue(workspace, ids);
+    if (limit == null) {
+      final ok = await showCampusConfirm(
+        context,
+        title: '下载未读章节？',
+        message: limited ? '队列空间有限，本次仅下载 ${ids.length} 章。' : '按话号顺序下载 ${ids.length} 章。',
+        action: '下载',
+      );
+      if (!ok || !canAct()) return false;
+    }
+    final notice = await enqueueMangaDownloadsNotice(workspace, limit == null ? ids : ids.take(limit));
     if (context.mounted && canAct()) showCampusToast(context, notice);
     return true;
   } catch (error, stack) {
@@ -544,7 +554,7 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
       setState(() => _busy = true);
       switch (status) {
         case null || MangaDownloadStatus.cancelled:
-          final notice = await _enqueue(workspace, [id]);
+          final notice = await enqueueMangaDownloadsNotice(workspace, [id]);
           if (mounted && canShowResult()) showCampusToast(context, notice);
         case MangaDownloadStatus.queued || MangaDownloadStatus.resolving:
           await workspace.cancelDownload(id);

@@ -13,6 +13,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_history_view.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
@@ -164,6 +165,7 @@ class _MangaMigrationViewState extends State<MangaMigrationView> {
         context,
         CampusPageRoute<void>(
           builder: (_) => MangaMigrationPage(
+            detailBuilder: MangaDetailPage.new,
             runtime: runtime, service: service, book: book, incognito: widget.incognito,
             onRouteChanged: widget.onRouteChanged,
           ),

@@ -12,6 +12,7 @@ import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_catalog.dart';
+import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_search_progress.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -91,7 +92,7 @@ void main() {
       builder: (context, child) => MediaQuery(
         data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)), child: child!,
       ),
-      home: MangaGlobalSearchPage(runtime: MangaTestRuntime(service), service: service,
+      home: MangaGlobalSearchPage(detailBuilder: MangaDetailPage.new, runtime: MangaTestRuntime(service), service: service,
           initialQuery: 'Alpha Beta C3 Delta', searchOnOpen: false),
     ));
     await tester.pumpAndSettle();

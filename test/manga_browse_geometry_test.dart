@@ -28,6 +28,7 @@ import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_brand_icons.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
 import 'package:superxd/toolbox/manga/manga_catalog.dart';
+import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
@@ -1141,6 +1142,7 @@ void main() {
           final browse = tester.element(find.byType(MangaBrowseView));
           unawaited(Navigator.push(browse, CampusPageRoute<void>(
             builder: (_) => MangaMigrationPage(
+              detailBuilder: MangaDetailPage.new,
               runtime: MangaTestRuntime(service), service: service, incognito: true,
               book: MangaRecord(id: 1, data: BackupManga(source: MihonSourceId.local, url: 'local', title: '星图')),
             ),

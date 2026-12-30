@@ -437,7 +437,7 @@ void _integration() {
       '浏览': ['全局搜源', '图源体检', '图源筛选'],
       '更多': <String>[],
     };
-    const menu = ['刷新书架', '随机来一本', '批量选择', '封面布局'];
+    const menu = ['检查更新', '重扫本地漫画', '随机来一本', '批量选择', '封面布局'];
     const more = [
       '仅限已下载', '无痕模式', '设置', '下载队列', '分类管理', '阅读统计', '追踪服务',
       'WebDAV 加密同步', '导入与备份', '公开书单分享', '后台维护与自动备份', '清除漫画数据',
@@ -600,7 +600,9 @@ void _integration() {
     await _tap(tester, find.byTooltip('搜索'));
     await tester.enterText(find.byType(TextField), 'author:作者乙');
     await tester.pump(const Duration(milliseconds: 300));
-    await _see(tester, find.text('没有符合条件的漫画'));
+    await _see(tester, find.text('书架里没有找到'));
+    expect(find.text('在图源中搜索'), findsNothing);
+    expect(find.text('清除搜索'), findsOneWidget);
     expect(find.text(_title), findsNothing);
     await tester.enterText(find.byType(TextField), 'author:作者甲 AND unread:>=2');
     await tester.pump(const Duration(milliseconds: 300));
@@ -700,11 +702,11 @@ void _integration() {
   checkPage('批量移出前可取消，未收藏中可重新加入书架', (tester) async {
     await open(tester);
     await tester.longPress(cover(_title));
-    await _tap(tester, find.text('移出'));
+    await _tap(tester, find.byTooltip('移出书架'));
     await _tap(tester, find.text('取消'));
     await _see(tester, find.text('已选 1 本'));
-    await _tap(tester, find.text('移出'));
-    await _tap(tester, find.text('移出书架'));
+    await _tap(tester, find.byTooltip('移出书架'));
+    await _tap(tester, find.widgetWithText(FilledButton, '移出书架'));
     await _see(tester, find.text('已更新 1 本漫画'));
     await _see(tester, find.text(_other));
     expect(find.text(_title), findsNothing);
@@ -715,10 +717,10 @@ void _integration() {
     await _see(tester, find.text(_title));
     expect(find.text(_other), findsNothing);
     await tester.longPress(cover(_title));
-    await _tap(tester, find.text('加入'));
-    await _tap(tester, find.text('加入书架'));
-    await _see(tester, find.text('没有符合条件的漫画'));
-    await _tap(tester, find.text('清除筛选'));
+    await _tap(tester, find.byTooltip('加入书架'));
+    await _tap(tester, find.widgetWithText(FilledButton, '加入书架'));
+    await _see(tester, find.text('没有未收藏的漫画'));
+    await _tap(tester, find.text('返回书架'));
     await _see(tester, find.text(_title));
     expect(find.text(_other), findsOneWidget);
   });
@@ -734,7 +736,8 @@ void _integration() {
   checkPage('详情编辑笔记、自定义封面和章节预览，标记后重开仍保留', (tester) async {
     await open(tester);
     await _tap(tester, cover(_title));
-    await _tap(tester, find.text('添加笔记'));
+    await _tap(tester, find.byTooltip('漫画操作'));
+    await _tap(tester, find.text('编辑笔记'));
     await _see(tester, find.text('编辑笔记'));
     await tester.enterText(find.byType(TextField), '合成的笔记');
     await _tap(tester, find.text('保存'));
@@ -743,28 +746,33 @@ void _integration() {
     await _tap(tester, find.text('自定义封面'));
     await _until(tester, () => discarded, '封面设置结束后释放系统图片副本');
     await chapterMenu(tester, _part);
-    await _see(tester, find.text('章节预览'));
-    await _tap(tester, find.text('标记已读'));
+    await _tap(tester, find.byTooltip('章节操作'));
+    await _tap(tester, find.text('章节信息'));
+    await _see(tester, find.byType(MangaSheet));
+    expect(findDotted('未读', containing: true), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await _tap(tester, find.byTooltip('标记已读'));
     await _see(tester, find.text('已标记已读'));
     // 提示成功时已回读最新章节，顶栏操作始终可用。
     expect(find.byTooltip('漫画操作'), findsOneWidget);
     await chapterMenu(tester, _part);
-    await _see(tester, find.text('标记未读'));
-    await _tap(tester, find.text('添加书签'));
+    await _see(tester, find.byTooltip('标记未读'));
+    await _tap(tester, find.byTooltip('添加书签'));
     await _see(tester, find.text('已添加书签'));
     expect(find.byTooltip('漫画操作'), findsOneWidget);
     await _tap(tester, find.byTooltip('返回'));
     await _see(tester, find.byTooltip('筛选与排序'));
     await _tap(tester, cover(_title));
     await chapterMenu(tester, _part);
-    await _see(tester, find.text('取消书签'));
-    expect(find.text('标记未读'), findsOneWidget);
+    await _see(tester, find.byTooltip('取消书签'));
+    expect(find.byTooltip('标记未读'), findsOneWidget);
     final books = await _resolve(tester, service().workspace.library(query: _title));
     expect(books.single.coverPath, isNotNull);
     expect(books.single.notes, '合成的笔记');
     expect(books.single.bookmarkCount, 1);
     expect(books.single.readCount, 1);
-    await _tap(tester, find.text('标记未读'));
+    await _tap(tester, find.byTooltip('标记未读'));
     await _see(tester, find.text('标记未读？'));
     await _tap(tester, find.text('标记未读'));
     await _see(tester, find.text('已标记未读'));
@@ -990,21 +998,24 @@ void _integration() {
     final session = beginSelection();
     await open(tester, seed: false);
     await _tap(tester, find.text('导入本地漫画'));
-    for (final (label, file) in [('导入图片', 'page.png'), ('导入归档', '《星图》第2话.zip')]) {
+    for (final (label, file) in [('图片', 'page.png'), ('导入归档', '《星图》第2话.zip')]) {
       selectFiles(session, [file]);
       await _tap(tester, find.text(label));
       await _see(tester, find.text('漫画名'));
       if (file == 'page.png') {
         expect(find.byTooltip('选择本地漫画'), findsNothing);
         await tester.enterText(importFields.first, '星海');
+        await tester.pump();
+        expect(find.text('核对书名中'), findsOneWidget);
       } else {
         expect(tester.widget<TextField>(importFields.first).controller!.text, '星图');
         expect(tester.widget<TextField>(importFields.last).controller!.text, '第2话');
         await _tap(tester, find.byTooltip('选择本地漫画'));
         await _tap(tester, find.text('星海'));
         await _see(tester, find.text('星海'));
+        await _see(tester, find.text('将追加到已有的这本书'));
       }
-      await _tap(tester, find.text('导入'));
+      await _tap(tester, find.text(file == 'page.png' ? '导入' : '追加导入'));
       await _until(tester, () => !session.existsSync(), '释放本次选择器副本');
       if (file == 'page.png') {
         await _see(tester, find.text('星海'));
@@ -1017,11 +1028,13 @@ void _integration() {
     await _tap(tester, find.byTooltip('返回'));
     await _tap(tester, find.text('书架'));
     await _tap(tester, find.byTooltip('书架操作'));
-    await _tap(tester, find.text('刷新书架'));
+    await _tap(tester, find.text('重扫本地漫画'));
     await _see(tester, find.text('共 1 本，2 章'));
     await _tap(tester, cover('星海'));
     await chapterMenu(tester, '第1话');
-    await _see(tester, find.text('章节预览'));
+    await _tap(tester, find.byTooltip('章节操作'));
+    await _tap(tester, find.text('章节信息'));
+    await _see(tester, find.byType(MangaSheet));
     expect(findDotted('1 页', containing: true), findsOneWidget);
   });
 
@@ -1034,10 +1047,10 @@ void _integration() {
     await _tap(tester, find.byTooltip('导入'));
     final copying = Completer<void>();
     selectFiles(session, ['星河_010.zip', '星河_002.zip'], waitForCopy: copying.future);
-    await _tap(tester, find.text('导入归档'));
+    await _tap(tester, find.text('归档文件'));
     await _see(tester, find.text('读取文件中'));
     copying.complete();
-    await _see(tester, find.text('已选 2 个归档，将按章节顺序导入'));
+    await _see(tester, find.text('2 个归档将合为一本'));
     expect(tester.widget<TextField>(importFields).controller!.text, '星河');
     expect(find.text('章节名'), findsNothing);
     await _tap(tester, find.text('导入'));
@@ -1070,6 +1083,7 @@ void _integration() {
     await _tap(tester, find.text('导入文件夹'));
     await _see(tester, find.text('漫画名'));
     await tester.enterText(importFields, '星河');
+    await tester.pump();
     await _tap(tester, find.text('导入'));
     await _until(tester, () => !session.existsSync(), '导入后释放目录');
     await _see(tester, find.text('共 1 本，1 章'));

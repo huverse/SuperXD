@@ -143,6 +143,7 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
       }
     }
     await show(enabled, list: true);
+    expect(find.text('11'), findsOneWidget);
     final progress = tester.widget<DotSeparatedText>(find.byType(DotSeparatedText));
     expect(progress.text, '第66话 · 第 2 页');
     expect(progress.style!.color, CampusPalette.of(tester.element(find.byType(DotSeparatedText))).onSurfaceVariant);
@@ -256,19 +257,54 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     await tester.tapWhenReady(find.byTooltip('搜索'));
     final field = find.byType(TextField);
     await tester.see(field);
+    expect(tester.widget<TextField>(field).decoration?.hintText, '搜索书名或章节');
     Future<void> query(String text) async {
       await tester.enterText(field, text);
+      await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
     }
     await query('title:星图');
+    await tester.until(() => find.text('潮汐').evaluate().isEmpty, '等待本机表达式生效');
+    await tester.see(find.text('星图'));
+    expect(find.textContaining('在图源中搜索'), findsNothing);
+    await query('title:深空');
+    await tester.see(find.text('书架里没有找到'));
+    expect(find.textContaining('在图源中搜索'), findsNothing);
+    expect(find.text('清除搜索').hitTestable(), findsOneWidget);
+    // 每次在命中和空结果之间切换，确保核对的是本次查询落地后的入口。
+    for (final (hit, miss) in [
+      ('星 AND 图', '星 AND 海'),
+      ('星 && 图', '星 && 海'),
+      ('title：星图', 'title：深空'),
+      ('星 ＡＮＤ 图', 'notes:私密 AND'),
+    ]) {
+      await query(hit);
+      await tester.see(find.text('星图'));
+      expect(find.text('潮汐'), findsNothing);
+      expect(find.textContaining('在图源中搜索'), findsNothing, reason: hit);
+      await query(miss);
+      await tester.see(find.text('书架里没有找到'));
+      expect(find.textContaining('在图源中搜索'), findsNothing, reason: miss);
+      expect(find.text('清除搜索').hitTestable(), findsOneWidget);
+    }
+    await query('星 图');
+    await tester.see(find.text('在图源中搜索「星 图」'));
+    expect(find.text('星图'), findsOneWidget);
+    await query('星 海');
+    await tester.see(find.text('书架里没有找到'));
+    expect(find.text('在图源中搜索').hitTestable(), findsOneWidget);
+    // 不完整的条件会在本机退回原文匹配。即使命中笔记，也不能带出搜索词。
+    final book = (await tester.resolve(workspace.library(query: '星图'))).single;
+    await tester.resolve(workspace.setNotes(book.id, 'notes:私密 AND'));
+    await query('notes:私密 AND');
     await tester.see(find.text('星图'));
     expect(find.textContaining('在图源中搜索'), findsNothing);
     await query('星');
     await tester.see(find.text('在图源中搜索「星」'));
     expect(find.text('星图'), findsOneWidget);
     await query('深空');
-    await tester.see(find.text('没有符合条件的漫画'));
-    await tester.tapWhenReady(find.text('在图源中搜索「深空」'));
+    await tester.see(find.text('书架里没有找到'));
+    await tester.tapWhenReady(find.text('在图源中搜索'));
     await tester.see(find.byType(MangaGlobalSearchPage));
     expect(tester.widget<MangaGlobalSearchPage>(find.byType(MangaGlobalSearchPage)).initialQuery, '深空');
   });
@@ -342,10 +378,16 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     await tester.tapWhenReady(find.byTooltip('筛选与排序'));
     await tester.see(find.text('筛选'));
     final top = tester.getTopLeft(find.text('筛选')).dy;
+    final header = find.descendant(of: find.byType(MangaFilterPanel), matching: find.text('筛选与排序'));
+    final origin = tester.getTopLeft(header);
+    final clear = find.descendant(of: find.byType(MangaFilterPanel), matching: find.text('清除筛选'));
+    expect(tester.widget<MangaFilterPanel>(find.byType(MangaFilterPanel)).onReset, isNull);
     for (final tab in ['排序', '显示']) {
       await tester.tapWhenReady(find.text(tab));
       await tester.pumpAndSettle();
       expect(tester.getTopLeft(find.text('筛选')).dy, top);
+      expect(tester.getTopLeft(header), origin);
+      expect(clear.hitTestable(), findsNothing);
     }
     Offset center(String label) => tester.getCenter(find.text(label));
     expect(center('紧凑网格').dy, center('宽松网格').dy);
@@ -357,9 +399,19 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     await tester.until(() => find.text('星图').evaluate().isEmpty, '实时切换纯封面');
     await tester.tapWhenReady(find.byTooltip('增加列数'));
     await tester.tapWhenReady(find.text('本地角标'));
+    // M3 显示页把分类栏和书架数量作为独立开关，必须与布局字段一起差量保存。
+    await tester.see(find.text('分类栏'));
+    await tester.see(find.text('分类标签栏'));
+    await tester.see(find.text('数量'));
+    await tester.tapWhenReady(find.text('分类标签栏'));
+    await tester.tapWhenReady(find.text('数量'));
+    await tester.tapWhenReady(find.text('列表'));
+    expect(find.text('竖屏列数'), findsNothing);
+    await tester.tapWhenReady(find.text('纯封面'));
     await tester.tapWhenReady(find.text('快捷续读按钮'));
     await tester.until(() => find.byTooltip('继续阅读').evaluate().length == 2, '书架仍在弹层下方实时刷新');
     expect(find.byIcon(CampusIcons.folder), findsNothing);
+    expect(find.descendant(of: find.byType(AppBar), matching: find.text('2')), findsNothing);
     final grid = tester.widget<SliverGrid>(find.byType(SliverGrid));
     expect((grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount).crossAxisCount, 2);
     await tester.tapWhenReady(find.text('筛选'));
@@ -371,7 +423,7 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     expect(find.text('排除'), findsNothing);
     await tester.tapWhenReady(find.text('已完结'));
     await tester.see(find.text('没有符合条件的漫画'));
-    await tester.tapWhenReady(find.text('重置'));
+    await tester.tapWhenReady(clear);
     await tester.until(() => find.byTooltip('继续阅读').evaluate().length == 2, '清除筛选后恢复书目');
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
@@ -382,6 +434,8 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     expect(settings.portraitColumns, 2);
     expect(settings.showLocalBadge, isFalse);
     expect(settings.showContinueButton, isTrue);
+    expect(settings.showCategoryTabs, isFalse);
+    expect(settings.showLibraryCount, isFalse);
   });
 
   checkShelf('高级重置同时清除临时分类和未收藏范围', (tester, runtime, workspace) async {
@@ -397,7 +451,10 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
     await tester.tapWhenReady(find.byTooltip('筛选与排序'));
     await tester.tapWhenReady(find.text('未收藏'));
     await tester.binding.handlePopRoute();
-    await tester.see(find.text('没有符合条件的漫画'));
+    await tester.see(find.text('没有未收藏的漫画'));
+    final top = find.byType(AppBar);
+    expect(find.descendant(of: top, matching: find.text('未收藏')), findsOneWidget);
+    expect(find.descendant(of: top, matching: find.text('2')), findsNothing);
     runtime.manga.resetLibraryFilters();
     await tester.see(find.text('潮汐'));
     expect(find.text('星图'), findsOneWidget);
@@ -494,10 +551,11 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
       ));
       await tester.tapWhenReady(find.text('加入书架'));
       if (ask) {
-        await tester.see(find.text('分配分类'));
+        final sheet = find.byWidgetPredicate((w) => w is MangaSheet && w.title == '加入书架');
+        await tester.see(sheet);
         expect((await tester.resolve(workspace.manga(book.id)))!.favorite, isFalse);
         await tester.tapWhenReady(find.text('短篇'));
-        await tester.tapWhenReady(find.descendant(of: find.byType(MangaSheet), matching: find.text('加入书架')));
+        await tester.tapWhenReady(find.descendant(of: sheet, matching: find.widgetWithText(FilledButton, '加入书架')));
       }
       await tester.see(find.text('已入架'));
       expect((await tester.resolve(workspace.manga(book.id)))!.categoryIds, {category});

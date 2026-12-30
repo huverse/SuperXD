@@ -198,6 +198,7 @@ class _MangaBookLookupState extends State<_MangaBookLookup> {
         return MangaGlobalSearchPage(
           runtime: widget.runtime,
           service: widget.service,
+          detailBuilder: MangaDetailPage.new,
           initialQuery: widget.target.initialQuery,
           searchOnOpen: false,
         );
@@ -599,6 +600,7 @@ class _MangaHomeState extends State<_MangaHome> implements MangaShellHost {
   final _pressed = <int>{};
   final _scroll = [for (final _ in _Section.values) ScrollController(keepScrollOffset: false)];
   final _batch = MangaLibraryBatch();
+  final _libraryKey = GlobalKey<MangaLibraryViewState>();
   final _updates = GlobalKey<MangaUpdatesPageState>();
   final _history = GlobalKey<MangaHistoryViewState>();
   final _more = GlobalKey<MangaMoreViewState>();
@@ -960,7 +962,11 @@ class _MangaHomeState extends State<_MangaHome> implements MangaShellHost {
 
   void _reselect(int index) {
     if (_selecting || _clearing) return;
-    final controller = index == _Section.browse.index ? _browseKey.currentState?.activeController : _scroll[index];
+    final controller = switch (_Section.values[index]) {
+      _Section.library => _libraryKey.currentState?.activeController,
+      _Section.browse => _browseKey.currentState?.activeController,
+      _ => _scroll[index],
+    };
     if (controller == null || !controller.hasClients) return;
     if (MediaQuery.disableAnimationsOf(context)) {
       controller.jumpTo(0);
@@ -1004,6 +1010,7 @@ class _MangaHomeState extends State<_MangaHome> implements MangaShellHost {
     final service = widget.service;
     return switch (section) {
       _Section.library => MangaLibraryView(
+        key: _libraryKey,
         host: this,
         onDownloadedOnlyChanged: _showDownloadedOnly,
         runtime: runtime,

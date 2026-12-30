@@ -35,6 +35,7 @@ class MangaGlobalSearchPage extends MangaCatalogView {
     super.key,
     required super.runtime,
     required super.service,
+    required super.detailBuilder,
     this.initialQuery,
     this.searchOnOpen = true,
   });
@@ -178,7 +179,7 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
   Future<void> _openRoot(MangaRemoteServerSummary server) async {
     if (!await directoryAccess() || !mounted) return;
     await openMangaCatalog(context, widget.service, widget.runtime, server.instanceId, server.displayName,
-        server: server, remember: false);
+        detailBuilder: widget.detailBuilder, server: server, remember: false);
   }
 
   Future<void> _filter(List<MangaSourceDescriptor> sources, MangaSourceDescriptor source) async {
@@ -386,6 +387,7 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     final source = group.source;
     unawaited(openMangaCatalog(
       context, widget.service, widget.runtime, group.id, source.name,
+      detailBuilder: widget.detailBuilder,
       initialQuery: group.query, initialFilters: group.filters, initialDefinitions: group.definitions,
       dynamicFilters: source.dynamicFilters, remember: !widget.service.confirmedIncognito,
       server: source.remoteKind == null ? null : MangaRemoteServerSummary(

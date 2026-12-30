@@ -24,7 +24,7 @@ import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/endpoint_route_sheet.dart';
-import 'package:superxd/toolbox/manga/manga_detail_page.dart';
+import 'package:superxd/toolbox/manga/manga_catalog.dart' show MangaDetailBuilder;
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_search_progress.dart';
@@ -45,6 +45,7 @@ class MangaMigrationPage extends StatefulWidget {
     required this.runtime,
     required this.service,
     required this.book,
+    required this.detailBuilder,
     this.incognito = false,
     this.onRouteChanged,
   });
@@ -54,6 +55,7 @@ class MangaMigrationPage extends StatefulWidget {
   final ValueChanged<String>? onRouteChanged;
   final MangaService service;
   final MangaRecord book;
+  final MangaDetailBuilder detailBuilder;
 
   @override
   State<MangaMigrationPage> createState() => _MangaMigrationPageState();
@@ -234,6 +236,7 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
                           constraints: const BoxConstraints(maxWidth: 720),
                           child: MangaExtensionsPage(
                             key: extensionsKey,
+                            detailBuilder: widget.detailBuilder,
                             runtime: runtime, service: service, controller: PrimaryScrollController.of(page),
                             incognito: incognito, onSources: () => Navigator.pop(page, true),
                             onRouteChanged: onRouteChanged,
@@ -1014,7 +1017,7 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
                 FilledButton.icon(
                   style: campusProminent, icon: const CampusIcon(CampusIcons.course), label: const Text('打开目标书'),
                   onPressed: _busy ? null : () => Navigator.push(context, CampusPageRoute<void>(
-                    builder: (_) => MangaDetailPage(
+                    builder: (_) => widget.detailBuilder(
                       runtime: widget.runtime, service: widget.service, mangaId: result.targetId,
                     ),
                   )),

@@ -3,7 +3,6 @@ import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import 'package:superxd/domain/campus_log.dart';
@@ -423,7 +422,7 @@ class MangaProgressRing extends StatelessWidget {
   );
 }
 
-/// 分类可横向滚动，浏览的三项等分。下划线按选中态字宽画，触区延伸到下一行前。
+/// 分类栏自身可横滚。浏览的三个等宽标签才把横拖交给正文。
 class MangaTabs extends StatelessWidget {
   const MangaTabs({
     super.key,
@@ -432,23 +431,32 @@ class MangaTabs extends StatelessWidget {
     required this.onSelected,
     this.equal = false,
     this.progress,
-  }) : assert(progress == null || equal);
+    this.counts,
+  }) : assert(counts == null || counts.length == labels.length);
 
   final List<String> labels;
   final int selected;
   final ValueChanged<int> onSelected;
   final bool equal;
   final PageController? progress;
+  final List<int>? counts;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => equal
+      ? _tabs(context)
+      : MediaQuery.withClampedTextScaling(maxScaleFactor: 1.3, child: Builder(builder: _tabs));
+
+  Widget _tabs(BuildContext context) {
     final palette = CampusPalette.of(context);
     final idle = Theme.of(context).textTheme.bodyMedium!;
     final active = idle.copyWith(
-      color: progress == null ? palette.onSurface : palette.primary,
+      color: equal && progress == null ? palette.onSurface : palette.primary,
       fontWeight: FontWeight.w600,
     );
-    final height = math.max(kMinInteractiveDimension, campusTextHeight(context, '字', style: active) + CampusGap.large);
+    final digits = idle.copyWith(fontFeatures: const [FontFeature.tabularFigures()]);
+    final height = equal
+        ? math.max(kMinInteractiveDimension, campusTextHeight(context, '字', style: active) + CampusGap.large)
+        : kMinInteractiveDimension + math.max(0.0, campusLineGrowth(context, style: active));
     final duration = MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 260);
     final names = [
       for (final label in labels)
@@ -458,11 +466,27 @@ class MangaTabs extends StatelessWidget {
       height: height,
       child: LayoutBuilder(
         builder: (context, bounds) {
-          final widths = [for (final name in names) campusTextWidth(context, name, style: active)];
-          final slots = [
-            for (final width in widths)
-              equal ? bounds.maxWidth / names.length : math.max(kMinInteractiveDimension, width + CampusGap.section),
-          ];
+          // 数量单独测量，不占用分类名的截断额度。先累计槽宽，跟手时只需取相邻两个中心。
+          final slots = <double>[];
+          final widths = <double>[];
+          final centers = <double>[];
+          var offset = 0.0;
+          for (var i = 0; i < names.length; i++) {
+            final count = counts?[i] ?? 0;
+            final name = campusTextWidth(context, names[i], style: active);
+            final number = count > 0 ? CampusGap.tight + campusTextWidth(context, '$count', style: digits) : 0.0;
+            final width = name + number;
+            final slot = equal
+                ? bounds.maxWidth / names.length
+                : math.max(
+                    kMinInteractiveDimension,
+                    math.min(bounds.maxWidth - 2 * CampusGap.tight, width + CampusGap.section),
+                  );
+            slots.add(slot);
+            widths.add(math.min(width, equal ? slot : slot - CampusGap.section));
+            centers.add(offset + slot / 2);
+            offset += slot;
+          }
           final indicator = IgnorePointer(
             key: const ValueKey('manga-tabs-indicator'),
             child: DecoratedBox(
@@ -475,15 +499,31 @@ class MangaTabs extends StatelessWidget {
             return ListenableBuilder(listenable: pages, builder: (_, _) => build(_tabProgress(pages, names.length)));
           }
 
-          Widget label(int i) => followPage((page) => Text(
-            names[i],
-            semanticsLabel: labels[i],
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: progress == null
-                ? (i == selected ? active : idle)
-                : TextStyle.lerp(idle, active, (1 - (i - page).abs()).clamp(0.0, 1.0)),
-          ));
+          Widget label(int i) {
+            Widget nameWith(TextStyle style) => Text(
+              names[i],
+              semanticsLabel: labels[i],
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: style,
+            );
+            final resting = nameWith(idle);
+            final name = followPage((page) {
+              final distance = (i - page).abs();
+              if (distance >= 1) return resting;
+              return nameWith(distance == 0 ? active : TextStyle.lerp(idle, active, 1 - distance)!);
+            });
+            final count = counts?[i] ?? 0;
+            if (count <= 0) return name;
+            return Row(
+              mainAxisSize: MainAxisSize.min,
+              spacing: CampusGap.tight,
+              children: [
+                Flexible(child: name),
+                Text('$count', style: digits, maxLines: 1, semanticsLabel: '$count本'),
+              ],
+            );
+          }
 
           final child = Stack(
             children: [
@@ -497,20 +537,17 @@ class MangaTabs extends StatelessWidget {
                       child: Semantics(
                         selected: selected == i,
                         button: true,
-                        child: Builder(
-                          builder: (tab) => InkWell(
-                            enableFeedback: false,
-                            borderRadius: BorderRadius.circular(CampusGap.medium),
-                            onTap: () {
-                              if (!equal) {
-                                Scrollable.ensureVisible(tab, duration: duration, curve: Curves.easeOutCubic, alignment: .5);
-                              }
-                              onSelected(i);
-                            },
-                            child: Padding(
-                              padding: const EdgeInsets.only(bottom: CampusGap.medium),
-                              child: Center(child: label(i)),
+                        child: InkWell(
+                          enableFeedback: false,
+                          borderRadius: BorderRadius.circular(CampusGap.medium),
+                          onTap: () => onSelected(i),
+                          child: Padding(
+                            padding: EdgeInsets.only(
+                              left: equal ? 0 : CampusGap.medium,
+                              right: equal ? 0 : CampusGap.medium,
+                              bottom: CampusGap.medium,
                             ),
+                            child: Center(child: label(i)),
                           ),
                         ),
                       ),
@@ -518,48 +555,117 @@ class MangaTabs extends StatelessWidget {
                 ],
               ),
               followPage((page) {
-                if (equal && progress != null) {
-                  final from = page.floor();
-                  final to = page.ceil();
-                  final line = math.min(slots.first, widths[from] + (widths[to] - widths[from]) * (page - from));
+                final from = page.floor();
+                final to = page.ceil();
+                final line = widths[from] + (widths[to] - widths[from]) * (page - from);
+                final center = centers[from] + (centers[to] - centers[from]) * (page - from);
+                if (progress != null) {
                   return Positioned.directional(
                     textDirection: Directionality.of(context),
-                    start: (page + .5) * slots.first - line / 2,
+                    start: center - line / 2,
                     width: line,
                     bottom: CampusGap.medium,
                     height: 3,
                     child: indicator,
                   );
                 }
-                final line = math.min(slots[selected], widths[selected]);
-                final start = slots.take(selected).fold(0.0, (sum, width) => sum + width) + (slots[selected] - line) / 2;
                 return AnimatedPositionedDirectional(
                   duration: duration,
                   curve: Curves.easeOutCubic,
-                  start: start,
+                  start: center - line / 2,
                   width: line,
                   bottom: CampusGap.medium,
-                  height: CampusGap.hairline,
+                  height: equal ? CampusGap.hairline : 3,
                   child: indicator,
                 );
               }),
             ],
           );
+          if (!equal) {
+            return _CategoryTabs(
+              selected: selected,
+              center: centers[selected] + CampusGap.tight,
+              viewport: bounds.maxWidth,
+              duration: duration,
+              child: child,
+            );
+          }
           if (progress case final pages?) {
             return _PageTabs(
               pages: pages, count: names.length, width: bounds.maxWidth, onSelected: onSelected, child: child,
             );
           }
-          if (equal) return child;
-          return SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: CampusGap.tight),
-            child: Material(type: MaterialType.transparency, child: child),
-          );
+          return child;
         },
       ),
     );
   }
+}
+
+class _CategoryTabs extends StatefulWidget {
+  const _CategoryTabs({
+    required this.selected,
+    required this.center,
+    required this.viewport,
+    required this.duration,
+    required this.child,
+  });
+  final int selected;
+  final double center;
+  final double viewport;
+  final Duration duration;
+  final Widget child;
+
+  @override
+  State<_CategoryTabs> createState() => _CategoryTabsState();
+}
+
+class _CategoryTabsState extends State<_CategoryTabs> {
+  final _scroll = ScrollController(keepScrollOffset: false);
+
+  @override
+  void initState() {
+    super.initState();
+    _showSelected(animate: false);
+  }
+
+  @override
+  void didUpdateWidget(_CategoryTabs oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.selected != widget.selected ||
+        oldWidget.center != widget.center ||
+        oldWidget.viewport != widget.viewport) {
+      _showSelected(animate: oldWidget.selected != widget.selected);
+    }
+  }
+
+  void _showSelected({required bool animate}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      final position = _scroll.position;
+      if (!position.hasContentDimensions) return;
+      final target = (widget.center - position.viewportDimension / 2).clamp(0.0, position.maxScrollExtent);
+      if (animate && widget.duration != Duration.zero) {
+        unawaited(_scroll.animateTo(target, duration: widget.duration, curve: Curves.easeOutCubic));
+      } else {
+        _scroll.jumpTo(target);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+    controller: _scroll,
+    scrollDirection: Axis.horizontal,
+    padding: const EdgeInsets.symmetric(horizontal: CampusGap.tight),
+    child: Material(type: MaterialType.transparency, textStyle: DefaultTextStyle.of(context).style, child: widget.child),
+  );
 }
 
 double _tabProgress(PageController pages, int count) {
@@ -651,23 +757,6 @@ class _PageTabsState extends State<_PageTabs> {
   );
 }
 
-/// 插画中心落在可视区 42%，矮屏先保证下方的操作完整可见，剩余高度不足时由外层列表滚动。
-class _EmptyPosition extends SingleChildRenderObjectWidget {
-  const _EmptyPosition({required super.child});
-
-  @override
-  RenderPositionedBox createRenderObject(BuildContext context) => _EmptyPositionBox();
-}
-
-class _EmptyPositionBox extends RenderPositionedBox {
-  @override
-  void alignChild() {
-    final content = child!;
-    final top = (size.height * .42 - 66).clamp(0.0, size.height - content.size.height);
-    (content.parentData! as BoxParentData).offset = Offset((size.width - content.size.width) / 2, top);
-  }
-}
-
 class MangaLibraryEmpty extends StatelessWidget {
   const MangaLibraryEmpty({super.key, required this.onImport, required this.onBrowse});
   final VoidCallback onImport;
@@ -704,29 +793,18 @@ class MangaLibraryEmpty extends StatelessWidget {
 
     final local = action(CampusIcons.folder, '导入本地漫画', 'CBZ、ZIP、EPUB 或图片', onImport);
     final browse = action(CampusIcons.compass, '接入图源', '自托管服务或扩展', onBrowse);
-    return _EmptyPosition(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            CampusIllustratedEmpty.illustration(icon: CampusIcons.manga),
-            const SizedBox(height: CampusGap.large),
-            Text('书架还是空的', style: text.titleLarge),
-            const SizedBox(height: CampusGap.section),
-            if (MediaQuery.sizeOf(context).width >= 600)
-              IntrinsicHeight(
-                child: Row(
-                  spacing: CampusGap.medium,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [Expanded(child: local), Expanded(child: browse)],
-                ),
-              )
-            else
-              Column(spacing: CampusGap.medium, children: [local, browse]),
-          ],
-        ),
-      ),
+    return CampusActivityEmpty(
+      icon: CampusIcons.manga,
+      title: '书架还是空的',
+      action: MediaQuery.sizeOf(context).width >= 600
+          ? IntrinsicHeight(
+              child: Row(
+                spacing: CampusGap.medium,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [Expanded(child: local), Expanded(child: browse)],
+              ),
+            )
+          : Column(spacing: CampusGap.medium, children: [local, browse]),
     );
   }
 }

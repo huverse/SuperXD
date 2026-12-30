@@ -13,6 +13,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
+import 'package:superxd/toolbox/manga/manga_ui.dart';
 
 const _target = kMinInteractiveDimension;
 
@@ -50,10 +51,9 @@ Widget mangaLibraryTiles(
   }) {
     final checked = selected?.contains(entry.id);
     final title = entry.title.isEmpty ? '未命名漫画' : entry.title;
-    final name = Text(
-      title, maxLines: 2, overflow: TextOverflow.ellipsis, style: titleStyle,
-      textAlign: narrow ? TextAlign.center : null,
-    );
+    final name = narrow
+        ? Text(title, maxLines: 2, overflow: TextOverflow.ellipsis, style: titleStyle, textAlign: TextAlign.center)
+        : MangaBookTitle(title, maxLines: 2, style: titleStyle);
     final unread = settings.showUnreadBadge ? entry.unreadCount : 0;
     final offline = settings.showDownloadedBadge ? entry.offlineCount : 0;
     final local = settings.showLocalBadge && entry.source.isLocal;
@@ -64,7 +64,7 @@ Widget mangaLibraryTiles(
       '共 $total 章',
       if (offline > 0) '已离线 $offline',
       if (local) '本地',
-      if (language.isNotEmpty) language,
+      if (language.isNotEmpty) mangaLanguageLabel(language),
     ];
     final chapter = list ? entry.recentChapterName?.trim() ?? '' : '';
     final page = chapter.isEmpty ? null : '第 ${entry.lastPageRead + 1} 页';
@@ -77,8 +77,10 @@ Widget mangaLibraryTiles(
       path: entry.coverPath,
       title: mode == MangaViewMode.compactGrid && titleGap == 0 ? title : null,
       titleInset: resume ? _target : 0,
-      fallbackTitle: list || mode == MangaViewMode.coverOnly && titleGap == 0 ? title : null,
-      // 小图收紧圆角，给角标留出连续底色，空封面不再叠一枚占位图标。
+      // 纯封面沿用藏书印渐变，密集列把书名挪到图外，避开续读触区。
+      sealTitle: title,
+      useSeal: mode == MangaViewMode.coverOnly ? false : null,
+      fallbackTitle: mode == MangaViewMode.coverOnly && titleGap == 0 ? title : null,
       plainPlaceholder: narrow,
       unread: list ? 0 : unread,
       offline: list ? 0 : offline,
@@ -90,6 +92,66 @@ Widget mangaLibraryTiles(
       onTap: list ? null : tap,
       onLongPress: list ? null : longPress,
     );
+    Widget listProgress() {
+      const gap = 6.0;
+      const iconSize = 14.0;
+      const badgeHeight = 21.0;
+      final count = unread > 999 ? '999+' : '$unread';
+      final style = subtitleStyle?.copyWith(color: Colors.white, fontWeight: FontWeight.w700);
+      final progress = page == null ? '共 $total 章' : '$brief · $page';
+      final description = DotSeparatedText(progress, style: subtitleStyle);
+      if (unread == 0 && offline == 0 && !local && language.isEmpty) return description;
+      final shortLanguage = mangaShortLanguageLabel(language);
+      final countWidth = unread > 0
+          ? 2 * gap + campusTextWidth(context, count, style: style, textScaler: TextScaler.noScaling)
+          : 0.0;
+      final badges = <Widget>[
+        if (unread > 0)
+          Container(
+            width: countWidth,
+            height: badgeHeight,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: palette.accent,
+              borderRadius: BorderRadius.circular(badgeHeight / 2),
+            ),
+            child: Text(count, style: style, textScaler: TextScaler.noScaling),
+          ),
+        if (offline > 0) CampusIcon(CampusIcons.download, size: iconSize, color: palette.onSurfaceVariant),
+        if (local) CampusIcon(CampusIcons.folder, size: iconSize, color: palette.onSurfaceVariant),
+        if (shortLanguage.isNotEmpty) Text(shortLanguage, style: subtitleStyle),
+      ];
+      return LayoutBuilder(builder: (context, bounds) {
+        final used = countWidth + (offline > 0 ? iconSize : 0) + (local ? iconSize : 0) +
+            (shortLanguage.isEmpty ? 0 : campusTextWidth(context, shortLanguage, style: subtitleStyle)) +
+            badges.length * gap;
+        final longest = page == null
+            ? campusTextWidth(context, progress, style: subtitleStyle)
+            : max(campusTextWidth(context, '$brief\u00A0· ', style: subtitleStyle),
+                  campusTextWidth(context, page, style: subtitleStyle));
+        // 章名和页码各自能放下时只在分隔点处换行，角标始终对齐第一行。
+        if (used + longest <= bounds.maxWidth) {
+          final line = campusTextHeight(context, '字', style: subtitleStyle);
+          return Row(
+            spacing: gap,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                height: max(line, badgeHeight),
+                child: Row(mainAxisSize: MainAxisSize.min, spacing: gap, children: badges),
+              ),
+              Expanded(child: description),
+            ],
+          );
+        }
+        return Wrap(
+          spacing: gap,
+          runSpacing: CampusGap.hairline,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [...badges, description],
+        );
+      });
+    }
     final content = list
         ? Padding(
             padding: EdgeInsetsDirectional.fromSTEB(
@@ -107,7 +169,7 @@ Widget mangaLibraryTiles(
                     spacing: CampusGap.tight,
                     children: [
                       name,
-                      DotSeparatedText(page == null ? summary.join(' · ') : '$brief · $page', style: subtitleStyle),
+                      listProgress(),
                     ],
                   ),
                 ),
@@ -128,15 +190,11 @@ Widget mangaLibraryTiles(
                   name,
                   if (comfortable) ...[
                     const SizedBox(height: CampusGap.hairline),
-                    LayoutBuilder(
-                      builder: (context, bounds) {
-                        final count = narrow ? '$total章' : '共 $total 章';
-                        final text = Text(count, style: subtitleStyle, textAlign: narrow ? TextAlign.center : null);
-                        // 和封面角标一样，极窄时可横向读完整数字，避免章数被省略。
-                        return campusTextWidth(context, count, style: subtitleStyle) > bounds.maxWidth
-                            ? SingleChildScrollView(scrollDirection: Axis.horizontal, child: text)
-                            : text;
-                      },
+                    // 密集列仍给章数保留一行，横向手势交给分类翻页。
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: narrow ? Alignment.center : AlignmentDirectional.centerStart,
+                      child: Text(narrow ? '$total章' : '共 $total 章', style: subtitleStyle),
                     ),
                   ],
                 ],
@@ -230,8 +288,12 @@ Widget mangaLibraryTiles(
         : SliverLayoutBuilder(
             builder: (context, constraints) {
               final width = constraints.crossAxisExtent;
+              // 宽松网格按两行书名量六字。窄屏两列仍放得下时不因目标封面宽度退为单列。
               final minimum = comfortable
-                  ? max(152.0, campusTextWidth(context, '漫画书架标题测量', style: titleStyle) + CampusGap.small)
+                  ? max(
+                      min(152.0, (width - gap) / 2),
+                      campusTextWidth(context, '漫画书架标题', style: titleStyle) + CampusGap.tight,
+                    )
                   : max(104.0, campusTextWidth(context, '漫画书标题', style: titleStyle) + CampusGap.large);
               final preferred = MediaQuery.orientationOf(context) == Orientation.landscape
                   ? settings.landscapeColumns : settings.portraitColumns;
@@ -239,8 +301,8 @@ Widget mangaLibraryTiles(
               final columns = max(1, min(desired, (width / _target).floor()));
               final pitch = width / columns;
               final narrow = pitch < 72;
-              // 横向间距收进格内。72dp 临界处封面至少宽 68，中心在角落热区上方。
-              final inset = min(gap, max(0.0, pitch - (narrow ? 40 : 68))) / 2;
+              // 密集列给角标下的双行藏书印保留 36dp。72dp 临界处封面至少宽 68，中心在角落热区上方。
+              final inset = min(gap, max(0.0, pitch - (narrow ? 44 : 68))) / 2;
               final coverWidth = pitch - 2 * inset;
               final height = coverWidth * 1.5;
               // [人工决策-2026-12-22 19:24:52] 密集网格续读骑缝，上方至少留 48dp 进入详情。

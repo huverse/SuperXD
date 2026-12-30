@@ -21,6 +21,7 @@ import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/local/manga_source_vault.dart';
+import 'package:superxd/theme/campus_batch_bar.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_theme.dart';
@@ -451,6 +452,14 @@ void main() {
     return workspace.syncRemoteManga(instance, catalog.items.single);
   }
 
+  Future<void> downloadChapter(WidgetTester tester, int id) async {
+    final published = workspace.watchDownloads().firstWhere(
+      (tasks) => tasks.any((task) => task.chapterId == id && task.status == MangaDownloadStatus.published),
+    );
+    await tester.resolve(workspace.enqueueDownloads([id]));
+    await tester.resolve(published);
+  }
+
   Future<String> renderedCover(WidgetTester tester) async {
     final cover = find.byType(MangaRemoteCover);
     final image = find.descendant(of: cover, matching: find.byType(RawImage));
@@ -526,11 +535,7 @@ void main() {
       readDuration: 1200,
     )));
     if (session.onClose case final close?) await tester.resolve(close());
-    final published = workspace.watchDownloads().firstWhere(
-      (tasks) => tasks.any((task) => task.chapterId == first.id && task.status == MangaDownloadStatus.published),
-    );
-    await tester.resolve(workspace.enqueueDownloads([first.id]));
-    await tester.resolve(published);
+    await downloadChapter(tester, first.id);
     await tester.resolve(workspace.saveReaderPreferences(const MangaReaderPreferences(keepScreenOn: false)));
     final prefs = await tester.resolve(workspace.preferences());
     await tester.resolve(workspace.savePreferences(prefs.copyWith(downloadedOnly: true)));
@@ -580,14 +585,14 @@ void main() {
     expect((await tester.resolve(workspace.library())).single.title, _title);
   });
 
-  checkPage('详情刷新章节保留章节身份，下载自动更新标识，确认前后核对离线文件', (tester) async {
+  checkPage('详情下拉刷新保留章节身份，下载自动更新标识，确认前后核对离线文件', (tester) async {
     final book = await tester.resolve(seed());
     final id = (await tester.resolve(workspace.chapters(book))).single.id;
     await open(tester);
     await tester.tapWhenReady(find.byType(MangaCoverTile));
     await tester.see(find.text(server.chapterName));
     server.chapterName = '第一话 归航';
-    await tester.tapWhenReady(find.byTooltip('刷新章节'));
+    await tester.dragFrom(const Offset(145, 192), const Offset(0, 345));
     await tester.see(find.text(server.chapterName));
     expect((await tester.resolve(workspace.chapters(book))).single.id, id);
     await tester.tapWhenReady(find.byTooltip('下载'));
@@ -608,6 +613,52 @@ void main() {
     expect(await tester.resolve(workspace.offlineChapterIds(book)), isEmpty);
     expect(cbz.existsSync(), isFalse);
     expect((await tester.resolve(workspace.chapters(book))).single.id, id);
+  });
+
+  checkPage('图源移除后详情禁止刷新与下载，混选仅删除已离线章，保留另一章的选择和书签', (tester) async {
+    server.chapters = 2;
+    final book = await tester.resolve(seed());
+    final chapters = await tester.resolve(workspace.chapters(book));
+    final first = chapters.singleWhere((c) => c.name == server.chapterName);
+    final second = chapters.singleWhere((c) => c.name == '第2话');
+    await tester.resolve(workspace.setChapter(second.id, bookmark: true));
+    await downloadChapter(tester, first.id);
+    await tester.resolve(workspace.removeRemoteServer('synthetic-komga'));
+    expect((await tester.resolve(workspace.manga(book)))!.remoteInstanceId, '');
+    expect(await tester.resolve(workspace.offlineChapterIds(book)), {first.id});
+    server.requests.clear();
+    await open(tester);
+    await tester.tapWhenReady(find.byType(MangaCoverTile));
+    await tester.see(find.text(first.name));
+    await tester.dragFrom(const Offset(145, 192), const Offset(0, 345));
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tapWhenReady(find.byTooltip('漫画操作'));
+    await tester.see(find.text('删除全书离线'));
+    expect(find.text('刷新章节'), findsNothing);
+    expect(find.text('网页打开'), findsNothing, reason: '服务内部书键不能当公开网址');
+    await tester.binding.handlePopRoute();
+    await tester.until(() => find.text('删除全书离线').evaluate().isEmpty, '关闭断源漫画操作菜单');
+    await tester.longPress(find.text(first.name));
+    await tester.see(find.byType(CampusBatchBar));
+    await tester.tapWhenReady(find.text(second.name));
+    CampusBatchBar bar() => tester.widget<CampusBatchBar>(find.byType(CampusBatchBar));
+    expect(bar().count, 2);
+    expect(bar().actions.map((item) => item.label), ['下载', '标已读', '标未读', '书签', '删除离线']);
+    expect(bar().actions.first.onTap, isNull);
+    expect(bar().actions.last.onTap, isNotNull);
+    await tester.tapWhenReady(find.byTooltip('删除离线'));
+    await tester.see(find.textContaining('删除所选中 1 章的离线副本，其余 1 章不受影响'));
+    await tester.tapWhenReady(find.text('删除'));
+    await tester.see(find.text('已删除离线副本'));
+    expect(await tester.resolve(workspace.offlineChapterIds(book)), isEmpty);
+    expect(bar().count, 1);
+    expect(bar().actions[3].action, '取消书签');
+    expect(bar().actions.first.onTap, isNull);
+    expect(bar().actions.last.onTap, isNull);
+    final remaining = await tester.resolve(workspace.chapters(book));
+    expect(remaining.map((c) => c.id), chapters.map((c) => c.id));
+    expect(remaining.singleWhere((c) => c.id == second.id).bookmark, isTrue);
+    expect(server.requests, isEmpty);
   });
 
   checkPage('下载页暂停、继续、手动重试与清空已结束，离线文件仍可打开', (tester) async {
@@ -656,7 +707,9 @@ void main() {
     await open(tester);
     await tester.tapWhenReady(find.byType(MangaCoverTile));
     await tester.tapWhenReady(find.byTooltip('下载未读章节'));
+    await tester.tapWhenReady(find.text('全部未读'));
     await tester.see(find.textContaining('下载 2 章'));
+    expect(await tester.resolve(workspace.downloads()), isEmpty);
     await tester.tapWhenReady(find.text('下载'));
     await tester.until(() => find.byTooltip('重试下载').evaluate().length == 2, '两章下载失败后等待手动重试');
     await tester.tapWhenReady(find.byTooltip('返回'));
@@ -965,11 +1018,13 @@ void main() {
     await tester.resolve(seed());
     await open(tester);
     await tester.tapWhenReady(find.byType(MangaCoverTile));
-    await tester.see(find.byTooltip('刷新章节'));
+    await tester.tapWhenReady(find.byTooltip('漫画操作'));
+    await tester.see(find.text('刷新章节'));
+    expect(find.text('网页打开'), findsNothing, reason: 'Komga 书键不是公开的绝对地址');
     server.requests.clear();
     server.verifyPath = '/api/v1/series/s1/books';
     server.chapterName = '第一话 云间';
-    await tester.tapWhenReady(find.byTooltip('刷新章节'));
+    await tester.tapWhenReady(find.text('刷新章节'));
     await tester.see(find.text(server.chapterName));
     expect(find.text('图源需要验证'), findsNothing);
     expect(opens, 1);

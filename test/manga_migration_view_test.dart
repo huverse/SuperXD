@@ -11,6 +11,7 @@ import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_migration_view.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -217,6 +218,7 @@ void main() {
     await tester.pumpWidget(MaterialApp(
       theme: campusTheme(),
       home: MangaMigrationPage(
+        detailBuilder: MangaDetailPage.new,
         runtime: runtime,
         service: runtime.manga,
         book: MangaRecord(id: 7, data: BackupManga(source: MihonSourceId.local, url: '/book', title: '星图')),

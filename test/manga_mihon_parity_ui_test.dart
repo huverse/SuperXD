@@ -518,7 +518,7 @@ void _settings() {
       home: MangaSharedListPage(runtime: runtime, card: card),
     ));
     expect(find.text(title), findsOneWidget);
-    await tester.tapWhenReady(find.text('在全局搜源中查找'));
+    await tester.tapWhenReady(find.byTooltip('在全局搜源中查找'));
     await tester.see(find.text('漫画已锁定'));
     expect(find.byType(MangaGlobalSearchPage, skipOffstage: false), findsNothing);
     await pin(tester, '57182');
