@@ -1,10 +1,10 @@
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
-import 'package:superxd/domain/anime_catalog.dart' show AnimeBangumiHostMode;
+import 'package:superxd/domain/anime_catalog.dart' show AnimeBangumiHostMode, BangumiCandidate;
 import 'package:superxd/domain/anime_media_resolve.dart' show campusPublicUrl;
 
-export 'package:superxd/domain/anime_catalog.dart' show AnimeBangumiHostMode;
+export 'package:superxd/domain/anime_catalog.dart' show AnimeBangumiHostMode, BangumiCandidate;
 
 enum CinemaMode { normal, anime }
 enum CinemaStartupMode { normal, anime, rememberLast }
@@ -802,6 +802,10 @@ final class AnimeSettings {
     this.startupMode = CinemaStartupMode.normal,
     this.bangumiHostMode = AnimeBangumiHostMode.auto,
     this.bangumiMirror = '',
+    this.bangumiPinnedApiCandidate = '',
+    this.bangumiPinnedCoverCandidate = '',
+    bool coverRelayEnabled = false,
+    this.coverRelayConsentGiven = false,
     this.showNsfw = false,
     this.kazumiRepository = '',
     this.filterHlsAds = false,
@@ -816,7 +820,7 @@ final class AnimeSettings {
     this.danmakuArea = 0.5,
     this.offlineQuotaBytes = defaultOfflineQuotaBytes,
     this._defaults = const AnimeDefaultValues._({}),
-  });
+  }) : coverRelayEnabled = coverRelayEnabled && coverRelayConsentGiven;
 
   // [人工决策-2026-12-23 19:05:06] D8 动漫离线内容独立计量，私有目录默认 8 GiB。
   static const defaultOfflineQuotaBytes = 8 << 30;
@@ -824,6 +828,18 @@ final class AnimeSettings {
   // 路径仅作用于本机公共目录，不随同步快照传播，也不用于追踪和授权。
   final AnimeBangumiHostMode bangumiHostMode;
   final String bangumiMirror;
+  final String bangumiPinnedApiCandidate;
+  final String bangumiPinnedCoverCandidate;
+  // [人工决策-2026-12-30 17:31:23] 动漫单独同意后才可经 wsrv.nl 代取公开封面。手选和授权都只留本机。
+  final bool coverRelayEnabled;
+  final bool coverRelayConsentGiven;
+  (AnimeBangumiHostMode, String, String, bool) get catalogConfiguration =>
+      (bangumiHostMode, bangumiMirror, bangumiPinnedApiCandidate, showNsfw);
+  (bool, bool, String) get coverConfiguration =>
+      (coverRelayEnabled, coverRelayConsentGiven, bangumiPinnedCoverCandidate);
+  bool get allowCoverRelay =>
+      bangumiHostMode != AnimeBangumiHostMode.official && coverRelayEnabled && coverRelayConsentGiven;
+
   // [人工决策-2026-12-24 17:20:00] 成人用户可在本机主动开启 Bangumi 分级条目，默认隐藏。
   final bool showNsfw;
   final String kazumiRepository;
@@ -852,6 +868,10 @@ final class AnimeSettings {
     CinemaStartupMode? startupMode,
     AnimeBangumiHostMode? bangumiHostMode,
     String? bangumiMirror,
+    String? bangumiPinnedApiCandidate,
+    String? bangumiPinnedCoverCandidate,
+    bool? coverRelayEnabled,
+    bool? coverRelayConsentGiven,
     bool? showNsfw,
     String? kazumiRepository,
     bool? filterHlsAds,
@@ -870,6 +890,14 @@ final class AnimeSettings {
     startupMode: startupMode ?? this.startupMode,
     bangumiHostMode: bangumiHostMode ?? this.bangumiHostMode,
     bangumiMirror: bangumiMirror ?? this.bangumiMirror,
+    // 改址不能把旧镜像的手选意图转给新站。
+    bangumiPinnedApiCandidate: bangumiPinnedApiCandidate ?? switch (this.bangumiPinnedApiCandidate) {
+      BangumiCandidate.custom when bangumiMirror != null && bangumiMirror != this.bangumiMirror => '',
+      final id => id,
+    },
+    bangumiPinnedCoverCandidate: bangumiPinnedCoverCandidate ?? this.bangumiPinnedCoverCandidate,
+    coverRelayEnabled: coverRelayEnabled ?? this.coverRelayEnabled,
+    coverRelayConsentGiven: coverRelayConsentGiven ?? this.coverRelayConsentGiven,
     showNsfw: showNsfw ?? this.showNsfw,
     kazumiRepository: kazumiRepository ?? this.kazumiRepository,
     filterHlsAds: filterHlsAds ?? this.filterHlsAds,
@@ -890,6 +918,10 @@ final class AnimeSettings {
     'startupMode': startupMode.name,
     'bangumiHostMode': bangumiHostMode.name,
     if (bangumiMirror.isNotEmpty) 'bangumiMirror': bangumiMirror,
+    'bangumiPinnedApiCandidate': _checkedPin(bangumiPinnedApiCandidate, BangumiCandidate.apiIds),
+    'bangumiPinnedCoverCandidate': _checkedPin(bangumiPinnedCoverCandidate, BangumiCandidate.coverIds),
+    'coverRelayEnabled': coverRelayEnabled,
+    'coverRelayConsentGiven': coverRelayConsentGiven,
     'showNsfw': showNsfw,
     if (kazumiRepository.isNotEmpty) 'kazumiRepository': kazumiRepository,
     'filterHlsAds': filterHlsAds,
@@ -906,6 +938,19 @@ final class AnimeSettings {
     if (_defaults._values.isNotEmpty) 'defaults': {for (final item in _defaults._values.entries) item.key.name: item.value},
   };
 
+  static String _pin(Object? id, Set<String> allowed, String mirror) => switch (id) {
+    BangumiCandidate.custom when mirror.trim().isEmpty => '',
+    String value when allowed.contains(value) => value,
+    _ => '',
+  };
+
+  String _checkedPin(String id, Set<String> allowed) {
+    if (_pin(id, allowed, bangumiMirror) != id) {
+      throw const FormatException('Bangumi 线路无效');
+    }
+    return id;
+  }
+
   factory AnimeSettings.fromJson(Map<String, Object?> json) {
     const defaults = AnimeSettings();
     T option<T extends Enum>(String key, List<T> values, T fallback) =>
@@ -915,14 +960,20 @@ final class AnimeSettings {
       _ => fallback,
     };
 
+    final mirror = switch (json['bangumiMirror']) {
+      String raw when raw.length <= 512 => raw,
+      _ => '',
+    };
     return AnimeSettings(
       defaults: AnimeDefaultValues._decode(json['defaults']),
       startupMode: option('startupMode', CinemaStartupMode.values, defaults.startupMode),
       bangumiHostMode: option('bangumiHostMode', AnimeBangumiHostMode.values, defaults.bangumiHostMode),
-      bangumiMirror: switch (json['bangumiMirror']) {
-        String raw when raw.length <= 512 => raw,
-        _ => '',
-      },
+      bangumiMirror: mirror,
+      // 旧版或已下线的候选回落自动，保留其余本机偏好。
+      bangumiPinnedApiCandidate: _pin(json['bangumiPinnedApiCandidate'], BangumiCandidate.apiIds, mirror),
+      bangumiPinnedCoverCandidate: _pin(json['bangumiPinnedCoverCandidate'], BangumiCandidate.coverIds, mirror),
+      coverRelayEnabled: json['coverRelayEnabled'] == true,
+      coverRelayConsentGiven: json['coverRelayConsentGiven'] == true,
       showNsfw: json['showNsfw'] == true,
       kazumiRepository: switch (json['kazumiRepository']) {
         String raw when raw.length <= 2048 => raw,

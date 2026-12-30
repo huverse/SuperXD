@@ -93,6 +93,9 @@ void main() {
           },
         });
       }
+      if (url.path == '/api/v1/series/k/thumbnail') {
+        return http.Response.bytes(await _png.readAsBytes(), 200, headers: {'content-type': 'image/png'});
+      }
       if (url.path.endsWith('/books')) {
         return _json({
           'content': [
@@ -342,8 +345,15 @@ void main() {
       expect(progress.map((item) => (item.completed, item.total)), [(0, 1), (1, 1)]);
       expect(calls, isEmpty);
       await workspace.refreshRemoteManga(id);
-      expect(calls.single.path, '/api/v1/series/k/books');
-      expect((await workspace.manga(id))!.favorite, isFalse);
+      const series = '/api/v1/series/k';
+      expect(calls.map((u) => u.path), ['$series/books', series, '$series/thumbnail']);
+      final repaired = (await workspace.manga(id))!;
+      expect(repaired.favorite, isFalse);
+      expect(repaired.title, '候选书');
+      expect(repaired.coverPath, isNotNull);
+      calls.clear();
+      await workspace.refreshRemoteManga(id);
+      expect(calls.single.path, '$series/books');
     });
 
     test('${due ? '到期' : '手动'}更新在途移出单书，取消请求并保留同源其他书的进度', () async {

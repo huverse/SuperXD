@@ -1,9 +1,10 @@
+import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
+import 'package:superxd/domain/endpoint_route.dart';
+import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
@@ -26,13 +27,14 @@ import 'package:superxd/toolbox/manga/manga_plugin_icon.dart';
 import 'package:superxd/toolbox/manga/manga_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
+import 'package:superxd/toolbox/plugin_hub_sheet.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 // [人工决策-2026-12-24 17:20:00] 插件中心只固定这一个目录与公钥，其他仓库不继承信任。
-final _hubUrl = Uri.parse('https://huverse.github.io/superxd-plugins-hub/catalog.json');
+final _hubUrl = Uri.parse(kOfficialPluginHubMangaCatalogUrl);
 final _hubKey = MangaRepoSigningKey(
-  keyId: 'superxd-community',
-  publicKey: 'Rz30NFUGnOG-ST3GVoIUroxaAcTOUdfHuFMNsx8pHuY',
+  keyId: kOfficialPluginHubKeyId,
+  publicKey: kOfficialPluginHubPublicKey,
 );
 
 class MangaExtensionsPage extends StatefulWidget {
@@ -183,6 +185,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
 
   @override
   void dispose() {
+    _flash?.cancel();
     final host = widget.host;
     if (_selecting && host != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) => host.clearReplacement(this));
@@ -536,15 +539,81 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
   }
 
   Future<void> _repoDetails(MangaExtensionRepoSummary repo) async {
-    if (_changing) return;
-    final revision = _batchRevision;
-    final service = widget.service;
-    final action = await showCampusSheet<_RepoAction>(
-      context: context,
-      builder: (_) => _RepoDetailSheet(repo),
+    if (!mounted || _changing || _catalogLoading || _shown?.repos.contains(repo) != true || !_foreground(widget.service)) return;
+    final service = widget.service, workspace = service.workspace;
+    var revision = _batchRevision;
+    bool stale() => !mounted || !widget.active || widget.service != service || revision != _batchRevision;
+    bool active() => !stale() && mangaRouteForeground(service);
+    // PIN 遮罩不改变当前路由。只撤销本次打开的两层，解锁后须从重读的仓库重新进入。
+    final changes = Listenable.merge([service.lockChanges, service]);
+    Future<T?> showRepoSheet<T>(BuildContext owner, WidgetBuilder builder) => showCampusSheet<T>(
+      context: owner,
+      builder: (sheet) => ListenableBuilder(
+        listenable: changes,
+        child: Builder(builder: builder),
+        builder: (_, child) {
+          if (stale()) {
+            final route = ModalRoute.of(sheet)!;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (route.isActive && stale()) route.navigator?.removeRoute(route);
+            });
+          }
+          return child!;
+        },
+      ),
     );
-    if (!mounted || action == null || !_foreground(service) || revision != _batchRevision) return;
-    await _changeRepo(repo, action);
+    final hub = repo.url == _hubUrl && repo.signingKey == _hubKey;
+    PluginCatalogInfo info(MangaExtensionRepoSummary r) {
+      final key = r.signingKey ?? r.verifiedSigner;
+      return (
+        version: r.version, count: r.verifiedSigner == null || r.verifiedSigner != key ? null : r.plugins.length,
+        fingerprint: key?.formattedFingerprint, keyId: key?.keyId,
+      );
+    }
+    final remove = await showRepoSheet<bool>(
+      context,
+      (_) => PluginRepoSheet(
+        repoId: repo.id, url: repo.url, name: hub ? 'SuperXD 插件中心' : repo.name ?? repo.url.host,
+        trust: hub ? '已固定公钥' : repo.official ? '官方签名' : '第三方 · 已固定公钥',
+        initial: info(repo),
+        service: service.lockChanges, active: active,
+        routes: hub && workspace is EndpointRouteProvider ? (workspace as EndpointRouteProvider).endpointRoutes : null,
+        probe: workspace is PluginCatalogProbe ? workspace as PluginCatalogProbe : null,
+        pushSheet: showRepoSheet<void>,
+        classifyFailure: (error) => switch (error) {
+          MangaPluginDigestMismatch() || MangaRepoErrors.keyConflict || MangaRepoErrors.expired ||
+              MangaRemoteException(code: MangaErrorCode.corrupt) =>
+              EndpointFailureClass.signatureOrHashInvalid,
+          MangaRemoteException(code: MangaErrorCode.timeout) => EndpointFailureClass.timeout,
+          MangaRemoteException(code: MangaErrorCode.rateLimited) => EndpointFailureClass.rateLimited,
+          MangaRemoteException(code: MangaErrorCode.restricted) => EndpointFailureClass.policyDenied,
+          _ => EndpointFailureClass.transportError,
+        },
+        refresh: (current) async {
+          if (!current() || _changing) throw StateError('仓库已变化');
+          try {
+            await service.changeExtension(() => workspace.refreshExtensionRepo(repo.id));
+          } finally {
+            revision = (revision.$1, revision.$2, revision.$3 + 1);
+          }
+          if (!current()) throw StateError('仓库已变化');
+          final saved = (await _catalog).repos.singleWhere((r) =>
+              r.id == repo.id && r.url == repo.url && r.signingKey == repo.signingKey);
+          return info(saved);
+        },
+        remove: (sheet) async {
+          final ok = await showCampusConfirm(
+            sheet, title: '移除仓库？',
+            message: '${repo.url.host}\n移除后不再接收此仓库更新，已安装扩展仍保留并可随时卸载。',
+            action: '移除', destructive: true,
+          );
+          if (ok && active() && sheet.mounted && ModalRoute.isCurrentOf(sheet) == true) Navigator.pop(sheet, true);
+        },
+      ),
+    );
+    if (!mounted || widget.service != service) return;
+    if (service.lockRevision != revision.$1) _reload();
+    if (remove == true && active() && _foreground(service)) await _changeRepo(repo, _RepoAction.remove);
   }
 
   Future<void> _changeRepo(MangaExtensionRepoSummary repo, _RepoAction action) async {
@@ -598,6 +667,47 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
     if (mounted) setState(() {});
   }
 
+  String? _highlight;
+  Timer? _flash;
+  final _target = GlobalKey();
+
+  // 列表按需构建。回到开头后逐屏定位，避免假设每个扩展标题等高。
+  Future<void> revealPlugin(String id) async {
+    final revision = _batchRevision;
+    final service = widget.service;
+    bool active() => mounted && _foreground(service) && _batchRevision == revision && _highlight == id;
+    _flash?.cancel();
+    _search.clear();
+    _filterLanguage('');
+    setState(() => _highlight = id);
+    try {
+      await _catalog;
+    } catch (_) {
+      // readMangaData 已记录失败，保留页面的重试入口。
+      if (mounted && _highlight == id) setState(() => _highlight = null);
+      return;
+    }
+    if (!mounted) return;
+    final scroll = widget.controller;
+    if (active() && scroll.hasClients) scroll.jumpTo(0);
+    while (active()) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!active() || !scroll.hasClients) break;
+      if (_target.currentContext case final target? when target.mounted) {
+        await scroll.position.ensureVisible(target.findRenderObject()!, alignment: .35);
+        if (active()) {
+          _flash = Timer(const Duration(milliseconds: 550), () => setState(() => _highlight = null));
+          return;
+        }
+        break;
+      }
+      final position = scroll.position;
+      if (position.extentAfter <= 0 || position.viewportDimension <= 0) break;
+      scroll.jumpTo(math.min(position.maxScrollExtent, position.pixels + position.viewportDimension));
+    }
+    if (mounted && _highlight == id) setState(() => _highlight = null);
+  }
+
   Widget _plugin(MangaInstalledPluginSummary plugin, _Offer? offer, {required bool busy}) {
     final pending = plugin.pendingUpgrade;
     final version = plugin.revoked ? plugin.manifest.version : pending?.version ?? plugin.manifest.version;
@@ -612,7 +722,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
     };
     final operable = _operable(plugin);
     final selected = _selecting && operable && _selected.contains(plugin.id);
-    return _row(
+    final row = _row(
       plugin.corrupted ? plugin.id : plugin.manifest.name,
       plugin.corrupted ? '' : '$version',
       state,
@@ -626,6 +736,8 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
       selecting: _selecting,
       selected: selected,
     );
+    return plugin.id == _highlight
+        ? ColoredBox(key: _target, color: CampusPalette.of(context).selectedFill, child: row) : row;
   }
 
   static final _titleNote = RegExp(r'^(.+?)（([^（）]+)）$');
@@ -985,7 +1097,7 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
                         label: repo.name ?? repo.url.host,
                         icon: repo.official ? CampusIcons.privacy : CampusIcons.lock,
                         subtitle: [
-                          repo.official || repo.url == _hubUrl && repo.signingKey == _hubKey ? '官方' : '第三方',
+                          repo.official ? '官方' : repo.url == _hubUrl && repo.signingKey == _hubKey ? '插件中心' : '第三方',
                           'v${repo.version}',
                           if (repo.signingKey?.fingerprint case final fp?) '指纹 ${fp.substring(0, 4)}…${fp.substring(60)}',
                         ].join(' · '),
@@ -1104,9 +1216,9 @@ Future<bool> promptAddMangaExtensionRepo(
     await showCampusWaiting(
       context,
       label: existing == null ? '正在添加仓库' : '正在刷新仓库',
-      operation: () => service.changeExtension(() => existing == null
-          ? service.workspace.addExtensionRepo(url, consent: true, pinnedKey: preview.official ? null : preview.signingKey)
-          : service.workspace.refreshExtensionRepo(existing)),
+      operation: () => service.changeExtension(() => service.workspace.addExtensionRepo(
+        url, consent: true, pinnedKey: preview.official ? null : preview.signingKey, preview: preview,
+      )),
     );
     if (context.mounted && canContinue?.call() != false) {
       showCampusToast(context, existing == null ? '已添加扩展仓库' : '仓库已刷新');
@@ -1126,15 +1238,7 @@ Future<bool> _confirmRepoTrust(BuildContext context, MangaExtensionRepoPreview p
       builder: (dialog) => CampusGlassDialog(
         title: const Text('信任第三方扩展仓库？'),
         scrollable: true,
-        content: _RepoIdentity(
-          name: preview.name,
-          url: preview.url,
-          version: preview.version,
-          pluginCount: preview.pluginCount,
-          signer: preview.signingKey,
-          official: preview.official,
-          preview: true,
-        ),
+        content: _RepoIdentity(preview),
         actions: [
           TextButton(onPressed: () => Navigator.pop(dialog, false), child: const Text('取消')),
           FilledButton(
@@ -1146,140 +1250,41 @@ Future<bool> _confirmRepoTrust(BuildContext context, MangaExtensionRepoPreview p
     ) == true;
 
 class _RepoIdentity extends StatelessWidget {
-  const _RepoIdentity({
-    required this.name,
-    required this.url,
-    required this.version,
-    required this.pluginCount,
-    required this.signer,
-    required this.official,
-    required this.preview,
-  });
-
-  final String? name;
-  final Uri url;
-  final int version;
-  final int? pluginCount;
-  final MangaRepoSigningKey? signer;
-  final bool official;
-  final bool preview;
+  const _RepoIdentity(this.preview);
+  final MangaExtensionRepoPreview preview;
 
   @override
   Widget build(BuildContext context) {
-    final palette = CampusPalette.of(context);
+    final status = CampusPalette.of(context).attentionText;
     final text = Theme.of(context).textTheme;
-    final hub = url == _hubUrl && signer == _hubKey;
-    final status = official || hub ? palette.onSurfaceVariant : palette.attentionText;
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       spacing: CampusGap.small,
       children: [
-        Wrap(
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: CampusGap.small,
-          runSpacing: CampusGap.tight,
-          children: [
-            DecoratedBox(
-              decoration: ShapeDecoration(color: status.withValues(alpha: .08), shape: const StadiumBorder()),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: CampusGap.small, vertical: CampusGap.tight),
-                child: Text(hub ? '插件中心已固定公钥' : official ? '官方签名' : preview ? '第三方仓库' : '第三方已固定公钥', style: TextStyle(color: status)),
-              ),
-            ),
-            if (!official && preview) Text('非官方审核', style: TextStyle(color: status)),
-          ],
-        ),
-        Text(name ?? url.host, style: text.titleMedium),
-        SelectableText(url.toString(), textDirection: TextDirection.ltr, style: text.bodyMedium),
-        Wrap(
-          spacing: CampusGap.medium,
-          runSpacing: CampusGap.tight,
-          children: [
-            Text('目录版本 v$version'),
-            Text(pluginCount == null ? '扩展数量未知' : '包含 $pluginCount 个扩展'),
-          ],
-        ),
-        if (signer case final key?) ...[
-          Text('密钥 ID  ${key.keyId}'),
-          const Divider(height: CampusGap.medium),
-          Text('Ed25519 公钥指纹（SHA-256）', style: text.titleSmall),
-          SelectableText(
-            key.formattedFingerprint,
-            textDirection: TextDirection.ltr,
-            style: const TextStyle(fontFamily: 'monospace', fontSize: CampusFontSize.body),
-          ),
-          if (preview && !official) const BalancedText('请通过其他渠道向维护者核对指纹。添加后将固定此公钥。'),
-        ] else
-          const Text('刷新仓库后可查看签名公钥'),
-        if (preview) const BalancedText('已吊销的扩展会停用，未完成的下载会取消。'),
+        Wrap(spacing: 8, runSpacing: 4, children: [
+          Text('第三方仓库', style: TextStyle(color: status)),
+          Text('非官方审核', style: TextStyle(color: status)),
+        ]),
+        Text(preview.name ?? preview.url.host, style: text.titleMedium),
+        SelectableText(preview.url.toString(), textDirection: TextDirection.ltr, style: text.bodyMedium),
+        Wrap(spacing: 12, runSpacing: 4, children: [
+          Text('目录版本 v${preview.version}'),
+          Text('包含 ${preview.pluginCount} 个扩展'),
+        ]),
+        Text('密钥 ID  ${preview.signingKey.keyId}'),
+        const Divider(height: CampusGap.medium),
+        Text('Ed25519 公钥指纹（SHA-256）', style: text.titleSmall),
+        SelectableText(preview.signingKey.formattedFingerprint, textDirection: TextDirection.ltr,
+            style: const TextStyle(fontFamily: 'monospace', fontSize: CampusFontSize.body)),
+        const BalancedText('请通过其他渠道向维护者核对指纹。添加后将固定此公钥。'),
+        const BalancedText('已吊销的扩展会停用，未完成的下载会取消。'),
       ],
     );
   }
 }
 
 enum _RepoAction { refresh, remove }
-
-class _RepoDetailSheet extends StatelessWidget {
-  const _RepoDetailSheet(this.repo);
-
-  final MangaExtensionRepoSummary repo;
-
-  Future<void> _copy(BuildContext context, MangaRepoSigningKey key) async {
-    try {
-      await Clipboard.setData(ClipboardData(text: key.formattedFingerprint));
-      if (context.mounted) showCampusToast(context, '已复制公钥指纹');
-    } catch (error, stack) {
-      if (context.mounted) showMangaError(context, error, stack, message: '复制公钥指纹失败');
-    }
-  }
-
-  Future<void> _remove(BuildContext context) async {
-    final ok = await showCampusConfirm(
-      context,
-      title: '移除仓库？',
-      message: '${repo.url.host}\n移除后不再接收此仓库更新，已安装扩展仍保留并可随时卸载。',
-      action: '移除',
-      destructive: true,
-    );
-    if (ok && context.mounted && ModalRoute.isCurrentOf(context) == true) Navigator.pop(context, _RepoAction.remove);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final key = repo.signingKey ?? repo.verifiedSigner;
-    final danger = CampusPalette.of(context).danger;
-    return MangaSheet(
-      title: '仓库详情',
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: CampusGap.small,
-          children: [
-            _RepoIdentity(
-              name: repo.name,
-              url: repo.url,
-              version: repo.version,
-              pluginCount: repo.verifiedSigner == null ? null : repo.plugins.length,
-              signer: key,
-              official: repo.official,
-              preview: false,
-            ),
-            if (key != null) mangaAction('复制指纹', CampusIcons.copy, () => _copy(context, key)),
-            mangaAction('刷新仓库', CampusIcons.sync, () => Navigator.pop(context, _RepoAction.refresh)),
-            TextButton.icon(
-              style: TextButton.styleFrom(foregroundColor: danger, iconColor: danger),
-              onPressed: () => _remove(context),
-              icon: const CampusIcon(CampusIcons.delete),
-              label: const Text('移除仓库'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
 
 class _ExtensionSheet extends StatefulWidget {
   const _ExtensionSheet({
@@ -1355,14 +1360,17 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
     if (!_ready) return;
     FocusScope.of(context).unfocus();
     final address = _address.trim();
+    final Uri url;
     try {
       mangaHttpsOrigin(address);
+      url = parsePluginCatalogUrl(address);
+    } on FormatException {
+      showCampusToast(context, '请核对插件中心地址');
+      return;
     } on MangaRemoteException {
       showCampusToast(context, '请填写不含凭据或查询参数的公网 HTTPS 地址');
       return;
     }
-    // 仓库按完整地址绑定，不能用图源地址去掉尾斜杠后的路径。
-    final url = Uri.parse(address);
     final expected = _fingerprint.trim();
     setState(() => _busy = 'inspect');
     try {
@@ -1429,10 +1437,12 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
       await display?.setPrivacyCaptureSuppressed(owner, true);
       try {
         if (!mounted || _stale || ModalRoute.of(context)?.isCurrent != true) return;
-        final result = await showMangaSourceForm(context, source.name, source.preferences, prefs);
+        final result = await showMangaSourceForm(context, source.name, source.preferences, prefs,
+            incognito: widget.service.confirmedIncognito);
         if (result == null || !mounted || _stale || ModalRoute.of(context)?.isCurrent != true) return;
-        if (mapEquals(prefs, result)) return;
-        await workspace.saveSourcePreferences(source.instanceId, result, expectedVersion: version);
+        final changes = Map.of(result)..removeWhere((key, value) => prefs[key] == value);
+        if (changes.isEmpty) return;
+        await workspace.saveSourcePreferences(source.instanceId, changes, expectedVersion: version);
         onRouteChanged?.call(source.instanceId);
         if (mounted) showCampusToast(context, '图源偏好已保存');
       } finally {

@@ -203,12 +203,26 @@ void main() {
     await configure();
     final key = await keys.generate();
     await seed();
+    await workspace.updateSettings((s) => s.copyWith(
+      bangumiHostMode: AnimeBangumiHostMode.mainlandFirst, bangumiMirror: 'https://catalog.example.org',
+      bangumiPinnedApiCandidate: BangumiCandidate.custom, bangumiPinnedCoverCandidate: BangumiCandidate.wsrv,
+      coverRelayEnabled: true, coverRelayConsentGiven: true,
+    ));
+    final local = workspace.currentSettings.toJson();
     expect((await port.syncWebDav() as AnimeWebDavReport).status, AnimeWebDavStatus.uploaded);
     expect(ascii.decode(server.bytes!.take(5).toList()), 'SXDW1');
     final uploaded = await dav.AnimeWebDavCodec.decode(server.bytes!, key: key, remotePath: _remotePath);
     expect(uploaded.collections.single.subjectId, 42);
     expect(uploaded.progress.single.positionMs, 9000);
     expect(jsonEncode(uploaded), isNot(contains('device-only')));
+    expect(jsonEncode(uploaded), isNot(contains('catalog.example.org')));
+    expect(uploaded.preferences.map((item) => item.name), unorderedEquals(['followLayout', 'danmakuOpacity']));
+    for (final field in [
+      'bangumiHostMode', 'bangumiMirror', 'bangumiPinnedApiCandidate', 'bangumiPinnedCoverCandidate',
+      'coverRelayEnabled', 'coverRelayConsentGiven',
+    ]) {
+      expect(() => AnimeSyncPreference(name: field, value: local[field]!, updatedAt: _date), throwsFormatException);
+    }
     await workspace.close();
     await open();
     expect((await port.syncWebDav() as AnimeWebDavReport).status, AnimeWebDavStatus.upToDate);
@@ -226,6 +240,7 @@ void main() {
     expect((await workspace.listFollows()).single.subject?.title, '合成番剧');
     expect(workspace.currentSettings.danmakuOpacity, .7);
     expect(workspace.currentSettings.followLayout, const AnimeSettings().followLayout);
+    expect(workspace.currentSettings.toJson(), {...local, 'danmakuOpacity': .7, 'followLayout': 'grid'});
     expect((await port.syncWebDav() as AnimeWebDavReport).status, AnimeWebDavStatus.upToDate);
     expect(await workspace.listHistory(), isEmpty);
     expect(server.version, 2);

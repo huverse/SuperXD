@@ -9,7 +9,7 @@ import 'anime_ui_extensions.dart' show extensionsTests;
 import 'anime_ui_hero.dart' show heroTests;
 import 'anime_ui_image.dart' show imageTests;
 import 'anime_ui_search.dart' show searchTests;
-import 'anime_ui_settings.dart' show settingsTests;
+import 'anime_ui_settings.dart' show bangumiRouteTests, settingsTests;
 import 'anime_ui_shell.dart' show shellTests;
 import 'anime_ui_source.dart' show sourceTests;
 import 'anime_ui_sync.dart' show syncTests;
@@ -32,5 +32,6 @@ void main() {
   group('Bangumi', syncTests);
   group('加密WebDAV', webdavTests);
   group('动漫设置', settingsTests);
+  group('Bangumi 线路与测速', bangumiRouteTests);
   group('字体与布局', typographyTests);
 }

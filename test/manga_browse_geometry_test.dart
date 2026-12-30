@@ -6,6 +6,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
@@ -14,6 +15,7 @@ import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_route_probe.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
+import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -22,6 +24,7 @@ import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_brand_icons.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
 import 'package:superxd/toolbox/manga/manga_catalog.dart';
@@ -42,6 +45,7 @@ MangaInstalledPluginSummary _plugin(
   String name, {
   bool latest = false,
   bool routes = false,
+  bool hasLabel = false,
   bool pending = false,
   bool enabled = true,
   String language = 'zh',
@@ -59,6 +63,7 @@ MangaInstalledPluginSummary _plugin(
         if (routes)
           'preferences': [
             {'id': 'line', 'type': 'choice', 'label': '线路', 'options': ['primary', 'backup']},
+            if (hasLabel) {'id': 'label', 'type': 'text', 'label': '备注'},
           ],
       },
     ],
@@ -96,10 +101,13 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   final recent = <String>[];
   final catalogs = <(String, bool)>[];
   final routes = <String, String>{};
+  final edits = <Map<String, String>>[];
   final saved = {_id(_saved)};
   Completer<void>? sessionPause;
   StreamController<MangaSourceHealthSummary>? probes;
   bool failSession = false;
+  bool failLoad = false;
+  int checks = 0;
   int savedReads = 0;
   final pinned = {_id(_pinned)};
 
@@ -123,7 +131,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
       ),
   ];
   @override
-  Future<List<MangaRemoteServerSummary>> remoteServers() async => const [
+  Future<List<MangaRemoteServerSummary>> remoteServers() async => failLoad ? throw StateError('读取失败') : const [
     MangaRemoteServerSummary(instanceId: 'server', kind: MangaRemoteKind.opds, displayName: '家中书库'),
   ];
   @override
@@ -142,7 +150,18 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   }
 
   @override
-  Stream<MangaSourceHealthSummary> probeEnabledSources({Future<void>? cancel}) => probes?.stream ?? Stream.value(_available(_pinned));
+  Stream<MangaSourceHealthSummary> probeEnabledSources({Future<void>? cancel}) {
+    checks++;
+    return probes?.stream ?? Stream.value(_available(_pinned));
+  }
+
+  @override
+  Future<MangaSourceRoutes> sourceRoutes(String instanceId) async {
+    final manifest = plugins.firstWhere((plugin) => _id(plugin) == instanceId).manifest;
+    final source = manifest.sources.single;
+    return MangaSourceRoutes(source: source, groups: mangaSourceRouteChoices(manifest, source),
+        values: await sourcePreferences(instanceId), version: manifest.version);
+  }
 
   @override
   Future<void> touchSource(String instanceId) async {
@@ -156,6 +175,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     String? cursor,
     Map<String, String> filters = const {},
     bool latest = false,
+    bool readOnlyReplay = false,
     Future<void>? cancel,
   }) async {
     catalogs.add((instanceId, latest));
@@ -171,7 +191,8 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     Map<String, String> values, {
     MangaPluginVersion? expectedVersion,
   }) async {
-    routes[instanceId] = values['line']!;
+    edits.add(values);
+    if (values['line'] case final line?) routes[instanceId] = line;
   }
 
   @override
@@ -198,6 +219,27 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   Future<void> close() async {}
 }
 
+class _HubWorkspace extends _Workspace implements MangaEndpointPort {
+  _HubWorkspace(super.plugins);
+
+  @override
+  final EndpointRouteHub endpointRoutes = EndpointRouteHub();
+
+  EndpointRouteKey key(String id) => EndpointRouteKey(
+    scope: EndpointScope.mangaSource, serviceId: id, operation: 'metadata', protocol: 'https',
+    groupId: 'entry', candidateId: 'entry', networkGeneration: endpointRoutes.networkGeneration,
+  );
+
+  @override
+  List<EndpointGroupSnapshot> routeSnapshots(String instanceId) => [
+    endpointRoutes.snapshot(key(instanceId), currentCandidateId: 'entry', label: '主站',
+        declared: const [('entry', '主站', 'books.example.org')]),
+  ];
+
+  @override
+  Future<void> close() async => endpointRoutes.dispose();
+}
+
 Finder _row(String id) => find.byKey(ValueKey(id));
 Finder _in(String id, Finder target) => find.descendant(of: _row(id), matching: target);
 Finder _menu(String id) => _in(id, find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '图源操作'));
@@ -217,7 +259,7 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
 
 Future<void> _health(WidgetTester tester) async {
   await _tap(tester, find.byTooltip('图源体检'));
-  expect(find.text('142 ms'), findsOneWidget);
+  expect(find.text('142ms'), findsOneWidget);
   hideCampusToast();
   await tester.pumpAndSettle();
 }
@@ -287,6 +329,36 @@ void _fit(WidgetTester tester) {
   final issues = scanTexts(tester);
   expect(issues.where((e) => e.kind.contains('clip') || e.kind == 'truncate'), isEmpty);
   expect(issues.where((e) => e.kind == 'orphan' && _annotatedName.contains(e.text)), isEmpty);
+}
+
+void _fourTargets(WidgetTester tester, String id, String name) {
+  final title = _in(id, find.text(name));
+  final catalog = _ink(title);
+  final pill = _in(id, find.byType(EndpointHealthPill));
+  final latest = _ink(_in(id, find.text('最新')));
+  final menu = _menu(id);
+  final row = tester.getRect(catalog);
+  // 目录占据图标、标题和其余空白。取贯穿行高的图标区，另验标题点按与三个子按钮的实际命中路径。
+  final catalogArea = Rect.fromLTRB(row.left, row.top, tester.getTopLeft(title).dx, row.bottom);
+  final targets = {catalog: catalogArea, for (final button in [pill, latest, menu]) button: tester.getRect(button)};
+  final handlers = <Finder, RenderObject>{};
+  for (final target in targets.keys) {
+    final detector = find.descendant(of: target, matching: find.byType(GestureDetector)).first;
+    expect(tester.widget<GestureDetector>(detector).onTap, isNotNull, reason: '$target');
+    handlers[target] = tester.renderObject(detector);
+  }
+  for (final MapEntry(key: target, value: rect) in targets.entries) {
+    expect(rect.shortestSide, greaterThanOrEqualTo(kMinInteractiveDimension - precisionErrorTolerance), reason: '$target $rect');
+    for (final other in targets.keys.where((other) => other != target)) {
+      expect(rect.overlaps(targets[other]!), isFalse, reason: '$target $rect 与 $other ${targets[other]}');
+    }
+    final inner = rect.deflate(1);
+    for (final point in [inner.center, inner.centerLeft, inner.centerRight, inner.topCenter, inner.bottomCenter,
+        if (target == catalog) tester.getCenter(title)]) {
+      final hit = tester.hitTestOnBinding(point).path.firstWhere((hit) => handlers.containsValue(hit.target));
+      expect(hit.target, handlers[target], reason: '$target 未独立命中 $point');
+    }
+  }
 }
 
 // 横屏和大字号下列表是懒加载的。逐屏检查，不能只测首屏几个可见元素。
@@ -450,20 +522,34 @@ void main() {
       final latestIcon = find.descendant(of: _ink(latest), matching: _icon(CampusIcons.today));
       expect(tester.widget<CampusIcon>(latestIcon).size, 16);
       _touch(tester, _ink(latest));
-      expect(_in(_id(_saved), findDotted('已保存会话', containing: true)), findsOneWidget);
+      expect(_in(_id(_saved), find.bySemanticsLabel('已保存会话')), findsOneWidget);
+      expect(tester.widget<CampusIcon>(_in(_id(_saved), _icon(CampusIcons.key))).size, 16);
       expect(find.text('已置顶'), findsOneWidget);
-      await _health(tester);
-      final latency = _in(pinned, find.text('142 ms'));
-      expect(tester.getSemantics(latency), isSemantics(label: '142 ms', isButton: false, hasTapAction: false));
-      await _tap(tester, latency);
-      expect(latency.hitTestable(), findsOneWidget);
-      expect(ModalRoute.isCurrentOf(tester.element(latency)), isTrue);
-
-      // ValueKey 的范围还含有分隔线。只量整行 InkWell 和实际绘制的省略号。
       Rect bounds(String id) => tester.getRect(_in(id, find.byType(InkWell)).first);
+      final initial = bounds(pinned);
+      await _health(tester);
+      expect(bounds(pinned), initial);
+      final pill = _in(pinned, find.byType(EndpointHealthPill));
+      final rect = tester.getRect(pill);
+      _touch(tester, pill);
+      _fourTargets(tester, pinned, _pinned.manifest.name);
+      expect(rect.bottom, closeTo(initial.bottom, .01));
+      for (final target in [_ink(latest), _menu(pinned), _in(pinned, find.text(_pinned.manifest.name))]) {
+        expect(rect.overlaps(tester.getRect(target)), isFalse);
+      }
+      expect(tester.getSemantics(pill).label, contains('142毫秒，查看线路与测速'));
+      await _tap(tester, pill);
+      final panel = find.byType(EndpointRouteSheet);
+      expect(panel, findsOneWidget);
+      expect(find.descendant(of: panel, matching: find.textContaining('142ms', findRichText: true)), findsWidgets);
+      expect(workspace.checks, 1);
+      expect(workspace.catalogs, isEmpty);
+      expect(workspace.recent, isEmpty);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+
       final ordinary = bounds(plain);
-      expect(ordinary.height, greaterThanOrEqualTo(64));
-      if (scale == 1) expect(ordinary.height, closeTo(64, 1));
+      expect(ordinary.height, (28 + scale * 44).ceilToDouble());
       final glyphs = {
         'local': _icon(CampusIcons.folder),
         'server': find.byType(MangaServerBrandIcon),
@@ -485,7 +571,7 @@ void main() {
       }
 
       await _tap(tester, _menu(plain));
-      expect(find.text('线路与测速'), findsNothing);
+      expect(find.text('线路与测速'), findsOneWidget);
       expect(find.text('置顶'), findsOneWidget);
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
@@ -517,6 +603,145 @@ void main() {
       expect(bounds(pinned).size, before.size);
     });
   }
+
+  testWidgets('360dp 1.3× 已保存会话长标题经 Hub 首测、重测到联网受限，四触区独立且行高变化为零', (tester) async {
+    const title = '有点长的图源标题';
+    final source = _plugin('long', title, latest: true);
+    final id = _id(source);
+    final workspace = _HubWorkspace([source, _plain])
+      ..saved.add(id)
+      ..pinned.addAll([id, _id(_plain)]);
+    await _open(tester, workspace, scale: 1.3);
+    final hub = workspace.endpointRoutes;
+    final pill = _in(id, find.byType(EndpointHealthPill));
+    final latest = _ink(_in(id, find.text('最新')));
+    final initial = tester.getRect(_row(id));
+    final next = tester.getTopLeft(_row(_id(_plain)));
+    final latestRect = tester.getRect(latest);
+    expect(pill, findsNothing);
+    expect(hub.snapshot(workspace.key(id)).candidates, isEmpty);
+    void stable(String label, {bool probing = false}) {
+      expect(_in(id, find.text(label)), findsOneWidget);
+      expect(_in(id, find.bySemanticsLabel('已保存会话')), findsOneWidget);
+      expect(tester.widget<EndpointHealthPill>(pill).snapshot.isProbing, probing);
+      expect(tester.getRect(_row(id)), initial, reason: label);
+      expect(tester.getTopLeft(_row(_id(_plain))), next, reason: label);
+      expect(tester.getRect(latest), latestRect, reason: label);
+      _fourTargets(tester, id, title);
+      _fit(tester);
+    }
+
+    for (final (during, observation, after) in [
+      ('测速中', const EndpointObservation(rttMs: 142, evidence: EndpointEvidenceLevel.protocolValid), '142ms'),
+      ('142ms', const EndpointObservation(failureClass: EndpointFailureClass.policyDenied), '联网受限'),
+      ('联网受限', const EndpointObservation(failureClass: EndpointFailureClass.challengeRequired), '需验证'),
+      ('需验证', const EndpointObservation(failureClass: EndpointFailureClass.corruptContent), '校验失败'),
+      ('校验失败', const EndpointObservation(rttMs: 5120, evidence: EndpointEvidenceLevel.connectivity), '5120ms'),
+    ]) {
+      final pending = Completer<EndpointObservation>();
+      final reading = hub.probe(workspace.key(id), host: 'books.example.org', budget: const Duration(seconds: 6),
+          run: (_, _) => pending.future);
+      await tester.until(() => _in(id, find.byType(CampusLoader)).evaluate().isNotEmpty, '等待 Hub 探测快照上屏');
+      stable(during, probing: true);
+      await tester.pump(const Duration(milliseconds: 200));
+      stable(during, probing: true);
+      pending.complete(observation);
+      await reading;
+      await tester.pumpAndSettle();
+      stable(after);
+    }
+  });
+
+  for (final scale in [1.0, 1.3, 2.0]) {
+    testWidgets('360dp @$scale 需验证且会话读取失败时，测速前后两项提示与读数不重叠，行高不变', (tester) async {
+      final id = _id(_verify);
+      final workspace = _HubWorkspace([_verify, _plain])
+        ..saved.add(id)
+        ..failSession = true
+        ..pinned.addAll([id, _id(_plain)]);
+      await _open(tester, workspace, scale: scale);
+      final initial = tester.getRect(_row(id));
+      final next = tester.getTopLeft(_row(_id(_plain)));
+      final verification = _in(id, find.text('需要网页验证'));
+      final failed = _in(id, find.text('会话读取失败'));
+      final pill = _in(id, find.byType(EndpointHealthPill));
+      expect(verification, findsOneWidget);
+      expect(failed, findsOneWidget);
+      expect(pill, findsNothing);
+      for (final (failure, label) in [
+        (EndpointFailureClass.none, '142ms'),
+        (EndpointFailureClass.policyDenied, '联网受限'),
+      ]) {
+        workspace.endpointRoutes.record(workspace.key(id), rttMs: 142, failureClass: failure);
+        await tester.pumpAndSettle();
+        expect(_in(id, find.text(label)), findsOneWidget);
+        expect(tester.getRect(_row(id)), initial, reason: label);
+        expect(tester.getTopLeft(_row(_id(_plain))), next, reason: label);
+        expect(tester.getRect(verification).overlaps(tester.getRect(failed)), isFalse);
+        for (final message in [verification, failed]) {
+          expect(tester.getRect(message).overlaps(tester.getRect(pill)), isFalse);
+        }
+        _fit(tester);
+      }
+    });
+  }
+
+  for (final scale in [1.0, 1.3]) {
+    testWidgets('360dp @$scale 长状态先舍语言，再收起最新，最后折行且预留高度', (tester) async {
+      final id = _id(_pinned);
+      final workspace = _Workspace([_pinned])..saved.add(id)..failSession = true;
+      await _open(tester, workspace, scale: scale);
+      final height = tester.getSize(_row(id)).height;
+      await _health(tester);
+      expect(tester.getSize(_row(id)).height, height);
+      expect(_in(id, find.text('中文')), findsNothing);
+      expect(_in(id, find.text('最新')), findsNothing);
+      final failed = tester.getCenter(_in(id, find.text('会话读取失败')));
+      final latency = tester.getCenter(_in(id, find.text('142ms')));
+      expect(latency.dy, scale == 1 ? closeTo(failed.dy, 1) : greaterThan(failed.dy + 20));
+      await _tap(tester, _menu(id));
+      expect(find.text('最新'), findsOneWidget);
+    });
+  }
+
+  testWidgets('360dp 1.3× 仅舍语言，体检逐条计数，停止保留结果', (tester) async {
+    final workspace = _Workspace([_pinned, _plain]);
+    final probes = workspace.probes = StreamController<MangaSourceHealthSummary>.broadcast();
+    await _open(tester, workspace, scale: 1.3);
+    final id = _id(_pinned);
+    expect(_in(id, find.text('中文')), findsOneWidget);
+    await tester.tap(find.byTooltip('图源体检'));
+    await tester.pump();
+    probes.add(_available(_pinned));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('体检中 1/3'), findsOneWidget);
+    expect(_in(id, find.text('中文')), findsNothing);
+    expect(_in(id, find.text('最新')), findsOneWidget);
+    _fourTargets(tester, id, _pinned.manifest.name);
+    expect(tester.getSize(_in(id, find.byType(InkWell)).first).height, 86);
+    await tester.tap(find.text('停止'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('已停止，完成 1/3'), findsOneWidget);
+    expect(_in(id, find.text('142ms')), findsOneWidget);
+    await probes.close();
+  });
+
+  testWidgets('没有图源可安装扩展，回读失败保留旧列表和重试按钮', (tester) async {
+    final workspace = _Workspace([]);
+    final service = await _open(tester, workspace);
+    expect(find.text('安装扩展'), findsOneWidget);
+    workspace.failLoad = true;
+    service.refreshExtensions();
+    await tester.pumpAndSettle();
+    expect(find.text('安装扩展'), findsOneWidget);
+    expect(find.byType(MangaRefreshBanner), findsOneWidget);
+    workspace.failLoad = false;
+    await _tap(tester, find.text('重试'));
+    expect(find.byType(MangaRefreshBanner), findsNothing);
+    await _tap(tester, find.text('安装扩展'));
+    expect(find.byType(MangaExtensionsPage), findsOneWidget);
+  });
 
   testWidgets('320dp 双倍字号下标题和验证提示折行，最新收进菜单且验证源无此捷径', (tester) async {
     final workspace = _Workspace([_pinned, _verify]);
@@ -618,17 +843,18 @@ void main() {
     service.setNeedsVerification(id, true);
     await _health(tester);
     final height = tester.getSize(_in(id, find.byType(InkWell)).first).height;
-    final next = tester.getTopLeft(_row(_id(_plain))).dy;
-    final session = _in(id, findDotted('已保存会话', containing: true));
-    final latency = _in(id, find.text('142 ms'));
+    double nextOffset() => tester.getTopLeft(_row(_id(_plain))).dy - tester.getTopLeft(_row(id)).dy;
+    final next = nextOffset();
+    final session = _in(id, find.bySemanticsLabel('已保存会话'));
+    final latency = _in(id, find.text('142ms'));
     expect(height, greaterThan(64));
-    expect(tester.getTopLeft(latency).dy, greaterThan(tester.getTopLeft(session).dy));
+    expect(tester.getRect(latency).overlaps(tester.getRect(session)), isFalse);
     void stable() {
       expect(_in(id, find.text('需要网页验证')), findsOneWidget);
       expect(session, findsOneWidget);
       expect(latency, findsOneWidget);
       expect(tester.getSize(_in(id, find.byType(InkWell)).first).height, closeTo(height, .01));
-      expect(tester.getTopLeft(_row(_id(_plain))).dy, closeTo(next, .01));
+      expect(nextOffset(), closeTo(next, .01));
     }
 
     final probes = workspace.probes = StreamController<MangaSourceHealthSummary>();
@@ -647,7 +873,7 @@ void main() {
     stable();
   });
 
-  for (final end in ['正常结束', '手动停止', '切到后台', '扩展修订变化']) {
+  for (final end in ['正常结束', '手动停止', '切到后台', '锁定再解锁', '扩展修订变化']) {
     testWidgets('重测$end时清除未返回的上轮结果，不接受取消后的回填', (tester) async {
       final workspace = _Workspace([_pinned, _plain]);
       final service = await _open(tester, workspace);
@@ -655,8 +881,8 @@ void main() {
       final probes = workspace.probes = StreamController<MangaSourceHealthSummary>.broadcast();
       await tester.tap(find.byTooltip('图源体检'));
       await tester.pump();
-      final old = _in(_id(_pinned), find.text('142 ms'));
-      final fresh = _in(_id(_plain), find.text('142 ms'));
+      final old = _in(_id(_pinned), find.text('142ms'));
+      final fresh = _in(_id(_plain), find.text('142ms'));
       expect(old, findsOneWidget);
       probes.add(_available(_plain));
       await tester.pump(const Duration(milliseconds: 16));
@@ -667,6 +893,12 @@ void main() {
         } else if (end == '切到后台') {
           tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
           tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        } else if (end == '锁定再解锁') {
+          final owner = Object();
+          service.mangaPinEnabled = true;
+          service.reportAccess(owner, unlocked: true);
+          service.reportAccess(owner, unlocked: false);
+          service.reportAccess(owner, unlocked: true);
         } else {
           service.refreshExtensions();
         }
@@ -692,7 +924,7 @@ void main() {
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     await _tap(tester, find.text('图源'));
-    expect(_in(_id(_pinned), find.text('142 ms')), findsOneWidget);
+    expect(_in(_id(_pinned), find.text('142ms')), findsOneWidget);
     expect(workspace.writes, isEmpty);
   });
 
@@ -711,14 +943,28 @@ void main() {
     await tester.pumpAndSettle();
     await _tap(tester, find.text('图源'));
     expect(_row(_id(_pinned)), findsOneWidget);
-    expect(find.text('142 ms'), findsNothing);
+    expect(find.text('142ms'), findsNothing);
+  });
+
+  testWidgets('偏好表单打开后其他入口已换线，只改备注不会写回旧线路', (tester) async {
+    final plugin = _plugin('editing', '编辑图源', routes: true, hasLabel: true);
+    final workspace = _Workspace([plugin]);
+    await _open(tester, workspace, extensions: true);
+    await _tap(tester, _row(plugin.id));
+    await _tap(tester, find.byTooltip('图源偏好'));
+    expect(find.text('primary'), findsOneWidget);
+    workspace.routes[_id(plugin)] = 'backup';
+    await tester.enterText(find.byType(TextFormField), '新备注');
+    await _tap(tester, find.text('保存'));
+    expect(workspace.edits.single, {'label': '新备注'});
+    expect(workspace.routes[_id(plugin)], 'backup');
   });
 
   testWidgets('会话回读仅在等待时沿用已保存状态，失败时菜单只能重读会话', (tester) async {
     final workspace = _Workspace([_saved]);
     final service = await _open(tester, workspace);
     final id = _id(_saved);
-    final saved = _in(id, findDotted('已保存会话', containing: true));
+    final saved = _in(id, find.bySemanticsLabel('已保存会话'));
     expect(saved, findsOneWidget);
     final pause = workspace.sessionPause = Completer<void>();
     service.refreshExtensions();
@@ -755,7 +1001,7 @@ void main() {
     final workspace = _Workspace([_saved, _plain]);
     final service = await _open(tester, workspace);
     final id = _id(_saved);
-    final saved = _in(id, findDotted('已保存会话', containing: true));
+    final saved = _in(id, find.bySemanticsLabel('已保存会话'));
     expect(saved, findsOneWidget);
     final old = workspace.sessionPause = Completer<void>();
     service.refreshExtensions();
@@ -790,7 +1036,7 @@ void main() {
     await _tap(tester, _menu(id));
     await _tap(tester, find.text('重新读取会话'));
     expect(workspace.savedReads, 2);
-    expect(_in(id, findDotted('已保存会话', containing: true)), findsOneWidget);
+    expect(_in(id, find.bySemanticsLabel('已保存会话')), findsOneWidget);
     expect(find.byType(MangaBrowseView), findsOneWidget);
   });
 

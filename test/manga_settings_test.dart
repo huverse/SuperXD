@@ -19,6 +19,9 @@ import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/local/manga_source_vault.dart';
 import 'package:superxd/local/manga_sync_vault.dart';
 import 'package:superxd/local/manga_workspace.dart';
+import 'package:superxd/toolbox/manga/manga_service.dart';
+
+import 'toolbox_test_support.dart';
 
 const _settings = MangaModuleSettings(
   portraitColumns: 6,
@@ -40,6 +43,8 @@ const _settings = MangaModuleSettings(
   defaultSourceLanguages: {'zh', 'ja'},
   globalSearchConcurrency: 1,
   autoSwitchFastestRoute: true,
+  coverRelayEnabled: true,
+  coverRelayConsentGiven: true,
   secureScreenMode: MangaSecureScreenMode.always,
   lockTimeoutMinutes: 30,
 );
@@ -64,6 +69,24 @@ void main() {
     expect(MangaModuleSettings.fromJson(standard.toJson()).defaultCategoryId, 0);
     final ask = standard.copyWith(defaultCategoryId: null);
     expect(MangaModuleSettings.fromJson(ask.toJson()).defaultCategoryId, isNull);
+  });
+
+  test('漫画中继默认关闭，仅本机明确同意后读取开关，关闭保留同意', () {
+    const defaults = MangaModuleSettings();
+    expect((defaults.coverRelayEnabled, defaults.coverRelayConsentGiven), (false, false));
+    for (final badConsent in [null, 'true', 1, false]) {
+      expect(MangaModuleSettings.fromJson({
+        'coverRelayEnabled': true, 'coverRelayConsentGiven': badConsent,
+      }), defaults);
+    }
+    final restored = MangaModuleSettings.fromJson(jsonDecode(jsonEncode(_settings.toJson())));
+    expect(restored, _settings);
+    expect(restored.hashCode, _settings.hashCode);
+    final off = restored.copyWith(coverRelayEnabled: false);
+    expect(off, isNot(restored));
+    expect(off.coverRelayConsentGiven, isTrue);
+    expect(MangaModuleSettings.fromJson(off.toJson()), off);
+    expect(off.copyWith(coverRelayConsentGiven: false), isNot(off));
   });
 
   test('章节下载和全局搜源并发数均可保存一到八路', () {
@@ -201,6 +224,25 @@ void main() {
     await db.raw.update('manga_app_pref', {'settings': '{'}, where: 'id=1');
     await expectLater(db.moduleSettings(), throwsFormatException);
     expect((await db.raw.query('manga_app_pref')).single['settings'], '{');
+  });
+
+  test('中继同意只能显式提交，排队的旧设置不能关闭、重开或撤销同意', () async {
+    final workspace = await openMangaGatewayWorkspace(base, network: null, vault: MemoryMangaRemoteVault());
+    final service = MangaService(workspace: workspace, publisher: FakePublisher());
+    addTearDown(service.close);
+    final off = await workspace.moduleSettings();
+    final on = off.copyWith(coverRelayEnabled: true, coverRelayConsentGiven: true);
+    await expectLater(service.setCoverRelayEnabled(true), throwsStateError);
+    expect(await workspace.moduleSettings(), off);
+    await service.saveModuleSettings(on);
+    expect(await workspace.moduleSettings(), off);
+    await Future.wait([service.setCoverRelayEnabled(true, consented: true), service.saveModuleSettings(off)]);
+    expect(await workspace.moduleSettings(), on);
+    await Future.wait([service.setCoverRelayEnabled(false), service.saveModuleSettings(on)]);
+    expect(await workspace.moduleSettings(), off.copyWith(coverRelayConsentGiven: true));
+    await service.setCoverRelayEnabled(true);
+    expect(await workspace.moduleSettings(), on);
+    expect(service.coverRelayRevision, 3);
   });
 
   test('设置跨工作区重开保留，删除分类同步移除该分类的三个规则', () async {

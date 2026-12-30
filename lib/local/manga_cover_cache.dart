@@ -122,13 +122,16 @@ abstract base class MangaPreviewCache {
     return null;
   }
 
-  Future<String> storeVerified(String key, String digest, String extension, Uint8List bytes, int generation) {
+  Future<String> storeVerified(String key, String digest, String extension, Uint8List bytes, int generation,
+      {bool Function()? allowed}) {
     if (!_key.hasMatch(key) || !_key.hasMatch(digest) || !const {'jpg', 'png', 'webp'}.contains(extension) ||
         bytes.isEmpty || bytes.length > _limit || bytes.length > _fileLimit) {
       throw _invalid;
     }
     return _run(() async {
-      if (generation != _generation) throw const MangaNativeException(MangaNativeStatus.cancelled);
+      const revoked = MangaNativeException(MangaNativeStatus.cancelled);
+      bool current() => generation == _generation && (allowed?.call() ?? true);
+      if (!current()) throw revoked;
       final hit = await _lookup(key);
       if (hit != null) return hit;
       if (_lru.length >= _maxEntries) _lru.remove(_lru.keys.first);
@@ -140,7 +143,12 @@ abstract base class MangaPreviewCache {
       await temp.create(exclusive: true);
       try {
         await temp.writeAsBytes(bytes, flush: true);
+        if (!current()) throw revoked;
         await temp.rename(file.path);
+        if (!current()) {
+          await file.delete();
+          throw revoked;
+        }
       } finally {
         if (await temp.exists()) await temp.delete();
       }
@@ -162,11 +170,11 @@ final class MangaCoverCache extends MangaPreviewCache {
   /// 无痕模式只交付内存缩略图，不写缓存或书库。
   Future<Uint8List> preview(Uint8List bytes, {Future<void>? cancel}) async => (await _decode(bytes, cancel)).$1;
 
-  Future<String> store(String key, Uint8List bytes, {Future<void>? cancel}) async {
+  Future<String> store(String key, Uint8List bytes, {Future<void>? cancel, bool Function()? allowed}) async {
     if (!_key.hasMatch(key)) throw _invalid;
     final generation = _generation;
     final (preview, digest, extension) = await _decode(bytes, cancel);
-    return storeVerified(key, digest, extension, preview, generation);
+    return storeVerified(key, digest, extension, preview, generation, allowed: allowed);
   }
 
   /// 调用方持有工作区串行锁。只填补探测封面，不覆盖用户在请求期间设定的封面。

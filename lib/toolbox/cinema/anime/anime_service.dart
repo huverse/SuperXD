@@ -4,6 +4,7 @@ import 'dart:collection';
 import 'package:flutter/material.dart';
 import 'package:uuid/uuid.dart';
 
+import 'package:superxd/domain/anime_bangumi_routes.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
@@ -16,6 +17,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_downloads_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_play_launch.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_shelf.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_ports.dart';
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 import 'package:superxd/toolbox/toolbox_image.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 
@@ -95,6 +97,17 @@ class AnimeService extends ChangeNotifier {
       barrierOnTapHint: labels.scrimOnTapHint(labels.bottomSheetLabel),
       sheetAnimationStyle: MediaQuery.disableAnimationsOf(context) ? AnimationStyle.noAnimation : campusOverlay,
     ));
+  }
+
+  bool coverRelayPrompted = false;
+
+  Future<bool> confirmCoverRelay(BuildContext context, {bool prompt = false}) async {
+    if (_closing != null || settings.bangumiHostMode == AnimeBangumiHostMode.official) return false;
+    if (!prompt && settings.coverRelayConsentGiven) return true;
+    final generation = dataGeneration;
+    final agreed = await showCoverRelayConsentSheet(context, pushSheet: pushSheet<bool>);
+    return agreed && _closing == null && generation == dataGeneration &&
+        settings.bangumiHostMode != AnimeBangumiHostMode.official;
   }
 
   void dismissPages() {
@@ -611,6 +624,8 @@ class AnimeService extends ChangeNotifier {
     });
   }
 
+  StreamSubscription<void>? _routeChanges;
+
   void _refreshSettings() {
     if (_workspace case final AnimeSettingsUpdater updater) {
       _settings = _modePrefStore == null
@@ -695,6 +710,14 @@ class AnimeService extends ChangeNotifier {
     final saved = await _workspace.loadSettings();
     final mode = await _modePrefStore?.loadStartupMode();
     _settings = mode == null ? saved : saved.copyWith(startupMode: mode);
+    if (_workspace case final AnimeRouteSettingsChanges changes when _closing == null) {
+      _routeChanges ??= changes.externalRouteSettings.listen((_) {
+        if (_closing != null) return;
+        _refreshSettings();
+        notifyListeners();
+      });
+      _refreshSettings();
+    }
     await _follows.read(_readFollows);
     await _refreshOverview();
     await _history.read(_readHistory);
@@ -892,9 +915,10 @@ class AnimeService extends ChangeNotifier {
   });
 
   Future<void> _save(AnimeSettings Function(AnimeSettings) change) async {
-    late final AnimeSettings next;
+    final AnimeSettings next;
     if (_workspace case final AnimeSettingsUpdater updater) {
-      await updater.updateSettings((latest) => next = change(latest));
+      await updater.updateSettings(change);
+      next = updater.currentSettings;
     } else {
       next = change(settings);
       await _workspace.saveSettings(next);
@@ -1004,6 +1028,7 @@ class AnimeService extends ChangeNotifier {
   }
 
   Future<void> _release() async {
+    await _routeChanges?.cancel();
     await _pending;
     // 播放页与工作区共用句柄。路由撤回时先让播放器提交末次进度，再关闭本机库。
     if (_launcher != null) await _playing;

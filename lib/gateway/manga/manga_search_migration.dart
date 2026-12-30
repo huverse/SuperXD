@@ -80,6 +80,65 @@ mixin _SearchMigration on _ExtensionService {
     ];
   }
 
+  // 同一次失败只能换线一次。连接器对象随包、授权或线路改变，A→B→A 也不能复用。
+  final _failovers = Expando<WeakReference<_ScriptConnector>>();
+
+  Future<MangaRemoteCatalogPage> _browseScript(
+    _ScriptConnector script, String query, String? cursor, Map<String, String> filters, bool latest, Future<void> stop, {
+    required bool readOnlyReplay,
+  }) async {
+    final hub = _routeHub;
+    final auth = _distributionGeneration;
+    final network = hub.networkGeneration;
+    final workspace = hub.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath);
+    final request = script._request(MangaPurpose.browse, stop);
+    final trace = _http.traceCatalog(request, readOnlyReplay: readOnlyReplay);
+    final source = script.source;
+    final configuration = _configuration(script);
+    EndpointRouteKey? route() {
+      final origin = trace.origin;
+      // 单纯换线沿用配置代次。旧连接器仍能证明本次 GET 的来源，但不能凭它再次触发换线。
+      final current = _bindings[source.instanceId]?.connector;
+      if (origin == null || auth != _distributionGeneration || network != hub.networkGeneration ||
+          workspace != hub.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath) ||
+          current == null || configuration != _configuration(current) || !_http.allowsProbe) {
+        return null;
+      }
+      final match = [
+        for (final group in deriveMangaSourceRouteGroups(script.package.manifest, source))
+          for (final option in group.options)
+            if (option.purpose == 'metadata' && option.probeUri?.origin == origin) (group, option),
+      ];
+      if (match.length != 1) return null;
+      final (group, option) = match.single;
+      if (group.kind == MangaPluginRouteKind.reader || group.kind == MangaPluginRouteKind.image ||
+          script.preferences[group.prefId] != option.value) {
+        return null;
+      }
+      return _routeKey(hub, script.package, source.instanceId, group, option, script);
+    }
+    MangaCatalogProvenance provenance({bool transportFailure = false}) => MangaCatalogProvenance(
+      script._catalogOperation(query, latest), script.package.sha256, configuration, route(),
+      transportFailure: transportFailure,
+    );
+    try {
+      final page = await script.browse(query: query, cursor: cursor, filters: filters, latest: latest, catalogRequest: request);
+      return MangaRemoteCatalogPage(items: page.items, nextCursor: page.nextCursor,
+          provenance: provenance(), sendPhase: trace.phase, hasPost: request.hasPost);
+    } on MangaRemoteException catch (error, stack) {
+      final origin = _http.failedCatalogOrigin(error);
+      final proof = provenance(transportFailure: !request.hasPost && origin != null && origin == trace.origin);
+      final current = !readOnlyReplay && _bindings[source.instanceId]?.connector == script;
+      final failed = MangaRemoteException(
+        error.message, code: error.code, statusCode: error.statusCode, retryAt: error.retryAt, challenge: error.challenge,
+        provenance: proof, sendPhase: trace.phase, hasPost: request.hasPost,
+        failoverRoute: current && proof.transportFailure ? proof.route : null,
+      );
+      if (failed.canFailoverRoute) _failovers[failed] = WeakReference(script);
+      Error.throwWithStackTrace(failed, stack);
+    }
+  }
+
   @override
   Future<MangaRemoteCatalogPage> browseSource(
     String instanceId, {
@@ -87,6 +146,7 @@ mixin _SearchMigration on _ExtensionService {
     String? cursor,
     Map<String, String> filters = const {},
     bool latest = false,
+    bool readOnlyReplay = false,
     Future<void>? cancel,
   }) async {
     // 全局搜源也经过这里。网址只能交给声明了对应站点的扩展，不转发给自托管书库。
@@ -133,9 +193,10 @@ mixin _SearchMigration on _ExtensionService {
     }
     final binding = await _binding(instanceId);
     final connector = binding.connector;
+    if (readOnlyReplay && connector is! _ScriptConnector) throw _cancelled;
     return binding.use((stop) async {
       final page = connector is _ScriptConnector
-          ? await connector.browse(query: query, cursor: cursor, filters: filters, latest: latest, cancel: stop)
+          ? await _browseScript(connector, query, cursor, filters, latest, stop, readOnlyReplay: readOnlyReplay)
           : await connector.browse(query: query, cursor: cursor, cancel: stop);
       final source = connector is _ScriptConnector ? connector.source.sourceId : binding.config!.summary.sourceId;
       return _gate(() => _catalogStatus(binding, source, page));
@@ -169,6 +230,7 @@ mixin _SearchMigration on _ExtensionService {
     if (known.isEmpty) return page;
     return MangaRemoteCatalogPage(
       nextCursor: page.nextCursor,
+      provenance: page.provenance, sendPhase: page.sendPhase, hasPost: page.hasPost,
       items: [
         for (final item in page.items)
           if (known[item.id] case final record? when item.navigationCursor == null)
@@ -408,7 +470,7 @@ mixin _SearchMigration on _ExtensionService {
         }
       }
     }
-    await _invalidate(affected, () => _db.saveUpdatePreferences(preferences));
+    await _invalidate(affected, () => _db.saveUpdatePreferences(preferences), commitFirst: true);
   });
 
   @override

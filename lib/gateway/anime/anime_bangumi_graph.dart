@@ -64,13 +64,9 @@ Future<AnimeBangumiRelationGraph> _relationGraph(
       return await fetch(id);
     } on AnimeGatewayException catch (error, stack) {
       // 根失败没有可信数据。限流、权限与取消必须通知上层，不再请求后续节点。
-      if (id == subjectId ||
-          !const {
-            AnimeGatewayError.http,
-            AnimeGatewayError.timeout,
-            AnimeGatewayError.network,
-            AnimeGatewayError.invalidResponse,
-          }.contains(error.code)) {
+      if (id == subjectId || !error.failureClass.transient &&
+          error.failureClass != EndpointFailureClass.notFound &&
+          error.code != AnimeGatewayError.invalidResponse) {
         rethrow;
       }
       campusLog(

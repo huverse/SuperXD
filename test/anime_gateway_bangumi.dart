@@ -356,12 +356,13 @@ void registerBangumiTests() {
 
     test('限流保留 Retry-After，不重试也不缓存失败', () async {
       var calls = 0;
+      var now = DateTime.utc(2026);
       final client = _client((request) {
         calls++;
         return calls == 1
             ? http.Response('', 429, headers: {'retry-after': '20'})
             : _reply({'id': 1});
-      });
+      }, now: () => now);
       await expectLater(
         client.fetchSubjectDetail(1),
         throwsA(
@@ -374,8 +375,11 @@ void registerBangumiTests() {
               ),
         ),
       );
+      await expectLater(client.fetchSubjectDetail(1), _failure(AnimeGatewayError.rateLimited));
       expect(calls, 1);
+      now = now.add(const Duration(seconds: 20));
       expect((await client.fetchSubjectDetail(1)).id, 1);
+      expect(calls, 2);
     });
 
     test('网络故障、非 JSON 和条目身份不符各自分类，坏响应不污染缓存', () async {

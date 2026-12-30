@@ -1192,6 +1192,9 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort, An
   @override
   Future<void> savePluginRepo(AnimePluginRepo repo) => _put('anime_plugin_repo', {'repo_id': repo.repoId}, repo);
 
+  Future<AnimePluginRepo?> loadPluginRepo(String repoId) =>
+      _get('anime_plugin_repo', AnimePluginRepo.fromJson, 'repo_id=?', [repoId]);
+
   @override
   Future<List<AnimePluginRepo>> listPluginRepos() => _list('anime_plugin_repo', AnimePluginRepo.fromJson, 'repo_id');
 

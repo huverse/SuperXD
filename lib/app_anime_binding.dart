@@ -5,6 +5,7 @@ import 'package:superxd/app_anime_player.dart';
 import 'package:superxd/app_anime_widgets.dart';
 import 'package:superxd/device/anime_external_export.dart';
 import 'package:superxd/device/anime_widget_publisher.dart';
+import 'package:superxd/domain/anime_bangumi_routes.dart';
 import 'package:superxd/domain/anime_kazumi_rule.dart'
     show AnimeKazumiRule, AnimeRuleChaptersResult, AnimeRuleSearchResult;
 import 'package:superxd/domain/anime_models.dart';
@@ -15,6 +16,7 @@ import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_bangumi_client.dart' as catalog;
 import 'package:superxd/gateway/anime/anime_bangumi_sync.dart';
@@ -59,7 +61,10 @@ AnimeUiPorts bindAnimeGatewayUi(
     images: catalog,
     sources: sources,
     extensions: extensions,
-    officialCenter: Uri.parse('https://huverse.github.io/superxd-plugins-hub/anime/catalog.json'),
+    officialCenter: Uri.parse(kOfficialPluginHubAnimeCatalogUrl),
+    pluginIcons: extensions,
+    endpointRoutes: port.endpointRoutes,
+    bangumiRoutes: port,
     ruleTest: extensions,
     runRuleSample: runAnimeParser,
     downloads: AnimeDownloadBinding(port, sources),
@@ -135,7 +140,7 @@ final class _AnimeCardBinding {
   Future<bool> open() async => active && await _publisher.openFormManager();
 }
 
-final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, AnimeImagePort {
+final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, AnimeImagePort, AnimePosterRoutePort {
   const AnimeCatalogBinding(this.workspace, {this.onCalendar});
 
   final AnimeGatewayWorkspace workspace;
@@ -148,7 +153,23 @@ final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, Ani
   @override
   bool get browseAllowed => workspace.allows(NetworkService.animeBrowse);
 
-  String _image(String raw) => raw.isNotEmpty && browseAllowed ? animePublicUri(raw)?.toString() ?? '' : '';
+  @override
+  AnimeSettings get currentSettings => workspace.coverPolicySettings;
+  @override
+  Future<void> get coverCancel => workspace.coverCancel;
+  @override
+  bool canSendCover(Uri target) => workspace.canSendCover(target);
+  @override
+  AnimeCoverObservation get onCoverNetwork => workspace.onCoverNetwork;
+  @override
+  bool get relayFirst => currentSettings.allowCoverRelay &&
+      currentSettings.bangumiPinnedCoverCandidate == BangumiCandidate.wsrv;
+
+  String _image(String raw) {
+    if (raw.isEmpty || !browseAllowed) return '';
+    final target = animePublicUri(raw);
+    return target != null && allowAnimePoster(target, currentSettings) ? target.toString() : '';
+  }
 
   static DateTime? _airDate(String date) {
     final validDate =
@@ -615,7 +636,7 @@ final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, Ani
 }
 
 /// 将扩展包映射为授权摘要。脚本和归档不会交给页面，确认的版本在服务持锁期间复查。
-final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestPort, AnimeKazumiShopPort {
+final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestPort, AnimeKazumiShopPort, AnimePluginIconPort {
   const AnimeExtensionBinding(this.workspace);
   final AnimeGatewayWorkspace workspace;
 
@@ -638,6 +659,10 @@ final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestP
   @override
   Future<AnimeExtensionRepoPreview> inspectExtensionRepo(Uri url, {String? expectedFingerprint}) =>
       workspace.extensions.inspectExtensionRepo(url, expectedFingerprint: expectedFingerprint);
+
+  @override
+  Future<Uint8List?> resolvePluginIcon(String repoId, String pluginId, String expectedPackageSha, {Future<void>? cancel}) =>
+      workspace.extensions.resolvePluginIcon(repoId, pluginId, expectedPackageSha, cancel: cancel);
 
   AnimeExtensionVersion? _version(AnimePluginPackage? package) {
     if (package == null) return null;
@@ -756,7 +781,7 @@ final class AnimeExtensionBinding implements AnimeExtensionsPort, AnimeRuleTestP
     summary: item.summary,
     changelog: item.changelog,
     lang: item.lang,
-    iconUrl: item.iconUrl,
+    iconUrl: item.iconSha256 == null ? null : item.iconUrl,
     maxContentRating: item.maxContentRating,
     compatible: item.minAppBuild <= workspace.extensions.appBuild,
   );

@@ -91,11 +91,13 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
       final owner = await ownership.openResource(() async {
         final workspace = await openAnimeWorkspace(support);
         try {
-          final settings = await workspace.loadSettings();
+          final saved = await workspace.loadSettings();
+          final settings = AnimeBangumiClient.restoredSettings(saved);
           final bangumi = AnimeBangumiClient(
             client: client,
             hostMode: settings.bangumiHostMode,
             mirror: settings.bangumiMirror,
+            pinnedApiCandidate: settings.bangumiPinnedApiCandidate,
             showNsfw: settings.showNsfw,
             onBeforeRequest: () async {
               if (!proceed() || prefs.wifiOnly && !await onWifi() ||
@@ -104,13 +106,10 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
               }
               // 维护与前台各持一个客户端。用户切回仅官方后，旧请求不得再向镜像回退。
               final current = await workspace.loadSettings();
-              return current.bangumiHostMode == settings.bangumiHostMode &&
-                  current.bangumiMirror == settings.bangumiMirror &&
-                  current.showNsfw == settings.showNsfw &&
-                  proceed();
+              return current.catalogConfiguration == saved.catalogConfiguration && proceed();
             },
           );
-          return _CheckOwner(workspace, bangumi);
+          return _CheckOwner(workspace, bangumi, saved.catalogConfiguration);
         } catch (_) {
           await workspace.close();
           rethrow;
@@ -118,6 +117,22 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
       });
       if (owner == null || !proceed()) return;
       _active = owner;
+      var configValid = true;
+      bool keepGoing() => configValid && proceed();
+      Future<bool> checkConfig() async {
+        if (!keepGoing()) {
+          configValid = false;
+          owner.cancel();
+          return false;
+        }
+        final current = await owner.workspace.loadSettings();
+        if (current.catalogConfiguration != owner.catalogConfiguration || !proceed()) {
+          configValid = false;
+          owner.cancel();
+          return false;
+        }
+        return true;
+      }
       final page = await owner.workspace.watchingBangumiPage(old.cursor, batchSize + 1);
       pageCurrent = page.current;
       final aired = Map.of(old.aired);
@@ -134,7 +149,7 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
       var count = 0;
       var checked = 0;
       for (final key in page.keys.take(batchSize)) {
-        if (!proceed()) return;
+        if (!await checkConfig()) return;
         // 预留写盘和通知时间，慢请求不应吞掉本轮已完成的进度。
         final budget = deadline.difference(_now()) - const Duration(seconds: 2);
         if (budget <= Duration.zero) {
@@ -144,17 +159,17 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
         final id = int.parse(key.substring(4));
         try {
           final next = await _watermark(owner.bangumi, id, airedToday).timeout(budget);
-          if (!proceed()) return;
+          if (!await checkConfig()) return;
           final last = aired.remove(key);
           if (last != null && next > last) count++;
           aired[key] = last != null && last > next ? last : next;
           if (aired.length > AnimeMaintenanceStore.limit) aired.remove(aired.keys.first);
         } on TimeoutException {
           owner.cancel();
-          if (!proceed() || checked == 0) return;
+          if (!keepGoing() || checked == 0) return;
           break;
         } on AnimeGatewayException catch (error, stack) {
-          if (!proceed() || error.code == AnimeGatewayError.denied || error.code == AnimeGatewayError.cancelled) return;
+          if (!keepGoing() || error.code == AnimeGatewayError.denied || error.code == AnimeGatewayError.cancelled) return;
           campusLog('[Anime] action=check_episodes errorType=${error.code.name}\n$stack');
           if (error.statusCode != 404 && error.code != AnimeGatewayError.invalidResponse) {
             cursor = key;
@@ -164,7 +179,7 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
         cursor = key;
         checked++;
       }
-      if (!proceed()) return;
+      if (!await checkConfig()) return;
       final next = AnimeCheckState(
         prefs.copyWith(lastCheckedAt: startedAt),
         cursor: checked == page.keys.length ? '' : cursor,
@@ -173,10 +188,11 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
       final committed = await store.commit(
         old,
         next,
-        proceed,
-        notify: count > 0 ? () => notify(count, keepGoing: proceed) : null,
+        keepGoing,
+        verify: checkConfig,
+        notify: count > 0 ? () => notify(count, keepGoing: keepGoing) : null,
       );
-      if (committed && proceed()) await onChecked?.call();
+      if (committed && keepGoing()) await onChecked?.call();
     } finally {
       _active = null;
       _running = false;
@@ -215,9 +231,10 @@ final class AnimeBackgroundRunner implements BackgroundTaskRunner {
 }
 
 final class _CheckOwner implements BackgroundResourceOwner {
-  _CheckOwner(this.workspace, this.bangumi);
+  _CheckOwner(this.workspace, this.bangumi, this.catalogConfiguration);
   final AnimeWorkspace workspace;
   final AnimeBangumiClient bangumi;
+  final Object catalogConfiguration;
   @override
   void cancel() => bangumi.cancelPending();
   @override

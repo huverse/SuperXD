@@ -195,15 +195,266 @@ void animeExtensionTests() {
 
     test('官方签名包允许发行站重定向，验签安装后直接启用', () async {
       await publish(1, first);
+      const signed = 'https://cdn.example.test/asset?scope=release&sig=sample%2Bvalue';
+      beforeResponse = () async {
+        response = requests.length == 1
+            ? http.Response('跳转', 302, headers: {'Location': signed, 'content-type': 'text/plain; charset=utf-8'})
+            : http.Response.bytes(first, 200);
+      };
       await service.install(repo, id);
-      expect(requests.single.url.toString(), _animePackageUrl);
-      expect(requests.single.followRedirects, isTrue);
+      expect(requests.map((r) => r.url.toString()), [_animePackageUrl, signed]);
+      expect(requests.every((r) => !r.followRedirects && !r.headers.containsKey('authorization') &&
+          !r.headers.containsKey('cookie')), isTrue);
       final item = await source();
       expect(item.id, id);
       expect(item.package!.sha256, sha256.convert(first).toString());
       expect(item.enabled, isTrue);
       expect(item.revoked, isFalse);
       expect(item.pending, isNull);
+    });
+
+    test('逐跳拒绝降级、内网、循环和跳数超限，途中撤权后不发下一跳', () async {
+      await publish(1, first);
+      final denied = throwsA(isA<AnimeGatewayException>().having((e) => e.code, 'code', AnimeGatewayError.denied));
+      for (final next in ['http://cdn.example.test/download', 'https://127.0.0.1/', 'https://[fe80::1]/',
+          'https://169.254.169.254/', 'https://192.168.1.2/', _animePackageUrl]) {
+        requests.clear();
+        response = http.Response('', 307, headers: {'location': next});
+        await expectLater(service.install(repo, id), denied);
+        expect(requests, hasLength(1));
+      }
+      requests.clear();
+      beforeResponse = () async { response = http.Response('', 302, headers: {'location': '/${requests.length}'}); };
+      await expectLater(service.install(repo, id), denied);
+      expect(requests, hasLength(6));
+      beforeResponse = () async { online = false; };
+      await expectLater(service.install(repo, id), denied);
+      expect(requests, hasLength(7));
+      online = true;
+      response = http.Response.bytes(first, 200);
+      await expectLater(service.install(repo, id), denied);
+      expect(await service.installed(), isEmpty);
+    });
+
+    test('签名目录限流透传 Retry-After，禁止换线', () async {
+      response = http.Response('', 429, headers: {'Retry-After': '91'});
+      await expectLater(
+        service.inspectExtensionRepo(Uri.parse(kOfficialPluginHubAnimeCatalogUrl)),
+        throwsA(isA<AnimeGatewayException>().having((e) => e.statusCode, 'status', 429)
+            .having((e) => e.retryAfter, 'retry', const Duration(seconds: 91))),
+      );
+      expect(requests, hasLength(1));
+    });
+
+    test('图标绑定包和目录，缺摘要不联网，损图、换代、撤权均不可交付', () async {
+      final png = base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQCYgCAAE6AL8OBzgfAAAAAElFTkSuQmCC');
+      final sha = sha256.convert(first).toString();
+      Future<void> icons(int serial, [Uint8List? bytes]) async => service.refreshRepository(repo, await seal(serial, [
+        {..._animeOffer(first), 'iconUrl': 'https://source.example.test/icon.png',
+          if (bytes != null) 'iconSha256': sha256.convert(bytes).toString()},
+      ]));
+      Future<Uint8List?> read() => service.resolvePluginIcon(repo, id, sha);
+      await icons(1);
+      expect(await read(), isNull);
+      await icons(2, png);
+      expect(await service.resolvePluginIcon(repo, id, 'f' * 64), isNull);
+      expect(requests, isEmpty);
+      await expectLater(read(), throwsFormatException);
+      response = http.Response.bytes(png, 200);
+      expect(await read(), png);
+      beforeResponse = () => icons(3, png);
+      expect(await read(), isNull);
+      beforeResponse = () async { online = false; };
+      await expectLater(read(), throwsA(isA<AnimeGatewayException>()));
+      beforeResponse = null;
+      online = true;
+      // 保持 PNG 静态容器及 CRC 有效，破坏 IDAT 中的压缩流，只能由真实解码拒绝。
+      final broken = Uint8List.fromList(png)..[41] ^= 1;
+      ByteData.sublistView(broken).setUint32(53, getCrc32(Uint8List.sublistView(broken, 37, 53)));
+      expect(animePluginIconExtension(broken), 'png');
+      await icons(4, broken);
+      response = http.Response.bytes(broken, 200);
+      await expectLater(read(), throwsFormatException);
+    });
+
+    test('同仓已装图标优先于当前更新目录，未联网也可核验，撤回后不可用', () async {
+      final png = File('test/fixtures/manga_native/page.png').readAsBytesSync();
+      final bytes = packAnimePlugin(manifest: animeManifest(), script: 'defineAnimeSource({});', license: 'MIT', icon: png);
+      await install(1, bytes);
+      final second = pack(2);
+      await publish(2, second);
+      online = false;
+      for (final package in [bytes, second]) {
+        expect(await service.resolvePluginIcon(repo, id, sha256.convert(package).toString()), png);
+      }
+      await service.refreshRepository(repo, await seal(3, [withdrawn(1), _animeOffer(second)]));
+      expect(await service.resolvePluginIcon(repo, id, sha256.convert(bytes).toString()), isNull);
+      expect(requests, isEmpty);
+    });
+
+    test('同一代图标目录只验签一次，缺失条目直接占位，过期或换代不复用', () async {
+      var checks = 0;
+      final verifier = AnimeEd25519Verifier({'official': officialKey});
+      final local = AnimeExtensionService(
+        store: store,
+        appBuild: 42,
+        now: () => now,
+        verify: (bytes, {pinnedPublicKeyBase64}) {
+          checks++;
+          return verifier.call(bytes, pinnedPublicKeyBase64: pinnedPublicKeyBase64);
+        },
+      );
+      addTearDown(local.close);
+      final sha = sha256.convert(first).toString();
+      final expiry = now.add(const Duration(minutes: 1));
+      await service.refreshRepository(repo, await seal(1, [_animeOffer(first)], expiresAt: expiry));
+      for (final key in ['missing', id, 'other']) {
+        expect(await local.resolvePluginIcon(repo, key, sha), isNull);
+      }
+      expect(checks, 1);
+      now = expiry;
+      await expectLater(local.resolvePluginIcon(repo, id, sha), throwsFormatException);
+      await service.refreshRepository(repo, await seal(2, [_animeOffer(first)]));
+      expect(await local.resolvePluginIcon(repo, id, sha), isNull);
+      expect(checks, 2);
+      await service.removePluginRepo(repo);
+      expect(await local.resolvePluginIcon(repo, id, sha), isNull);
+    });
+
+    test('中心先核身份与结构，已过期的旧镜像回退，过期新版和错用途资源停止', () async {
+      const center = kOfficialPluginHubAnimeRepoId;
+      final key = AnimeRepoKey(keyId: kOfficialPluginHubKeyId, publicKey: kOfficialPluginHubPublicKey);
+      final url = Uri.parse(kOfficialPluginHubAnimeCatalogUrl);
+      final png = File('test/fixtures/manga_native/page.png').readAsBytesSync();
+      final sha = sha256.convert(first).toString(), iconSha = sha256.convert(png).toString();
+      Uint8List catalog(int version, {String keyId = kOfficialPluginHubKeyId, bool expired = false, bool swapped = false, bool withdrawn = false}) =>
+          utf8.encode(jsonEncode({
+        'signers': [{'keyId': keyId, 'publicKey': key.publicKey}],
+        'signatures': [{'keyId': keyId}],
+        'format': 1, 'version': version, 'repoId': center,
+        'publishedAt': clock.subtract(const Duration(days: 1)).toIso8601String(),
+        if (expired) 'expiresAt': clock.toIso8601String(),
+        'plugins': [{..._animeOffer(first), if (withdrawn) 'withdrawn': true, 'url': swapped
+            ? '${kOfficialPluginHubCanonicalBase}anime/icons/$sha.png'
+            : '${kOfficialPluginHubCanonicalBase}anime/plugins/$sha.sxdanime',
+          'iconUrl': '${kOfficialPluginHubCanonicalBase}anime/icons/$iconSha.png', 'iconSha256': iconSha}],
+      }));
+      var primary = catalog(1, expired: true);
+      final hub = EndpointRouteHub();
+      addTearDown(hub.dispose);
+      final local = AnimeExtensionService(store: store, appBuild: 42, now: () => now, onBeforeRequest: () => true,
+        routeHub: hub,
+        verify: (bytes, {pinnedPublicKeyBase64}) async {
+          expect(pinnedPublicKeyBase64, key.publicKey);
+          return bytes;
+        },
+        client: MockClient((request) async {
+          requests.add(request);
+          final url = request.url;
+          final firstMirror = url.host == 'testingcf.jsdelivr.net';
+          if (url.path.endsWith('catalog.json')) return http.Response.bytes(firstMirror ? primary : catalog(3), 200);
+          if (firstMirror) return http.Response('', 404);
+          return http.Response.bytes(url.path.endsWith('.png') ? png : first, 200);
+        }),
+      );
+      addTearDown(local.close);
+      await local.refreshRepository(center, catalog(2), pinnedKey: key);
+      await local.fetchRepository(center, url, pinnedKey: key);
+      expect(await local.resolvePluginIcon(center, id, sha), png);
+      await local.install(center, id);
+      expect(requests.map((r) => r.url.host), [for (var i = 0; i < 3; i++) ...['testingcf.jsdelivr.net', 'cdn.jsdelivr.net']]);
+      expect(requests.every((r) => r.url.path.contains('/dist/anime/')), isTrue);
+      for (final changed in [true, false]) {
+        requests.clear();
+        primary = catalog(4, keyId: changed ? 'changed' : kOfficialPluginHubKeyId);
+        await local.probeCatalog(center, EndpointHubMirrorId.testingCf, Completer<void>().future);
+        expect(requests.single.url.host, 'testingcf.jsdelivr.net');
+        expect(hub.mirrorSnapshot.candidates.first.status,
+            changed ? EndpointHealthStatus.verificationFailed : EndpointHealthStatus.available);
+        expect(hub.mirrorSnapshot.activeMirrorId, EndpointHubMirrorId.cdn);
+        expect(await local.verifiedCatalogVersion(center), 3);
+      }
+      for (final invalid in [
+        catalog(4, expired: true), catalog(1, expired: true, swapped: true), catalog(1, swapped: true, withdrawn: true),
+      ]) {
+        requests.clear();
+        primary = invalid;
+        await expectLater(local.fetchRepository(center, url, pinnedKey: key), throwsFormatException);
+        expect(requests, hasLength(1));
+        expect((await store.readRegistry())['repos'][center]['version'], 3);
+      }
+      requests.clear();
+      await expectLater(local.inspectExtensionRepo(url), throwsFormatException);
+      expect(requests, hasLength(1));
+      requests.clear();
+      response = http.Response.bytes(catalog(4, keyId: 'changed'), 200);
+      await expectLater(service.inspectExtensionRepo(url), throwsFormatException);
+      expect(requests, hasLength(1));
+    });
+
+    test('动漫中心验签通过后写入失败不污染镜像，不重放到其他镜像', () async {
+      const center = kOfficialPluginHubAnimeRepoId;
+      final key = AnimeRepoKey(keyId: kOfficialPluginHubKeyId, publicKey: kOfficialPluginHubPublicKey);
+      final url = Uri.parse(kOfficialPluginHubAnimeCatalogUrl);
+      final hub = EndpointRouteHub();
+      addTearDown(hub.dispose);
+      final local = AnimeExtensionService(
+        store: store,
+        appBuild: 42,
+        routeHub: hub,
+        now: () => now,
+        onBeforeRequest: () => true,
+        verify: (bytes, {pinnedPublicKeyBase64}) async => bytes,
+        client: MockClient((request) async {
+          requests.add(request);
+          return http.Response(jsonEncode({
+            'signatures': [{'keyId': key.keyId}],
+            'format': 1, 'version': 2, 'repoId': center,
+            'publishedAt': clock.toIso8601String(), 'plugins': <Object?>[],
+          }), 200);
+        }),
+      );
+      addTearDown(local.close);
+      // 暂存文件被目录占用，写入报 FormatException，与验签错误的外部异常类型相同。
+      await Directory('${root.path}/toolbox/anime/extensions/.writing').create(recursive: true);
+      await expectLater(local.fetchRepository(center, url, pinnedKey: key), throwsFormatException);
+      expect(requests, hasLength(1));
+      expect(hub.mirrorSnapshot.lastFailureClass, isNull);
+      await hub.selectMirror(EndpointHubMirrorId.testingCf);
+      expect(await store.readRegistry(), isEmpty);
+    });
+
+    test('动漫中心首镜像 503 挑战头或验证页立即停止，不重放到后续镜像', () async {
+      final url = Uri.parse(kOfficialPluginHubAnimeCatalogUrl);
+      final hub = EndpointRouteHub();
+      addTearDown(hub.dispose);
+      final local = AnimeExtensionService(
+        store: store,
+        appBuild: 42,
+        routeHub: hub,
+        onBeforeRequest: () => true,
+        verify: (bytes, {pinnedPublicKeyBase64}) async => fail('验证页不进入验签'),
+        client: MockClient((request) async {
+          requests.add(request);
+          return response;
+        }),
+      );
+      addTearDown(local.close);
+      for (final challenge in [
+        http.Response('', 503, headers: {'cf-mitigated': 'challenge'}),
+        http.Response('<html><body>captcha</body></html>', 503),
+      ]) {
+        response = challenge;
+        requests.clear();
+        await expectLater(
+          local.inspectExtensionRepo(url),
+          throwsA(isA<AnimeGatewayException>()
+              .having((error) => error.statusCode, 'status', 503)
+              .having((error) => error.requiresVerification, 'challenge', isTrue)),
+        );
+        expect(requests.single.url.host, 'testingcf.jsdelivr.net');
+        expect(hub.mirrorSnapshot.lastFailureClass, EndpointFailureClass.challengeRequired);
+      }
     });
 
     test('移仓会拦截在途安装，离线重开后仍不可运行，重新添加保留上版与最高版本', () async {
@@ -232,7 +483,7 @@ void animeExtensionTests() {
       expect((await source()).enabled, isFalse);
     });
 
-    test('联网拒绝不发请求，传输层未完成重定向时不能把响应当包安装', () async {
+    test('联网拒绝不发请求，跳转循环时不能把响应当包安装', () async {
       await publish(1, first);
       online = false;
       await expectLater(
@@ -250,7 +501,7 @@ void animeExtensionTests() {
         service.install(repo, id),
         throwsA(isA<AnimeGatewayException>()),
       );
-      expect(requests, hasLength(1));
+      expect(requests.map((r) => r.url.host), ['source.example.test', 'redirect.example.test']);
       expect(await service.installed(), isEmpty);
     });
 
@@ -300,7 +551,7 @@ void animeExtensionTests() {
       online = true;
       await service.fetchRepository(repo, endpoint);
       expect(requests.single.url, endpoint);
-      expect(requests.single.followRedirects, isTrue);
+      expect(requests.single.followRedirects, isFalse);
       final plugin = (await service.catalog(repo)).single;
       expect(plugin.id, id);
       expect(plugin.sha256, sha256.convert(first).toString());

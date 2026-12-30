@@ -5,15 +5,18 @@
 
 # 文件职责
 
+- endpoint_route.dart 定义工作区线路键、健康与验证证据、选择事件、共享镜像端口和插件中心规范身份。快照的 currentKey 用于核对临时读数。目录签名域独立，只对插件中心命名空间核对规范化前后的原文路径。
+- PluginCatalogProbe 只测速验签。PluginCatalogVersion 读取已核验版本，PluginHubCatalogHistory 按签名域区分目录刷新记录。
 - anime_ohos_media_port.dart 定义单路播放会话，setRate 返回生效倍速。anime_cast_port.dart 定义外播、投屏和播放状态。anime_export.dart 仅按任务键和文件种类授权导出。
 - anime_offline_playlist.dart 为回环播放和 ZIP 导出共用 HLS 标签与属性白名单，重建本地引用并去掉分片标题。导出拒绝含密钥的清单。
 - anime_maintenance_models.dart 定义默认关闭的追番检查、允许的间隔和后台需求。AnimeNoticeResult 区分未发送、结果未知和已发送。
 - share_card.dart 的公开番单和一起看邀请按 maxItems、maxBytes 限制，拒绝凭据和私有链接。番名复用 AnimeSyncLocalFollow.isPortableTitle。anime_workspace_port.dart 的 AnimeWatchListPort 只接受已验证番单，见 anime_share_card_test.dart。
 - anime_plugin_models.dart 的 parseAnimeAddRepoLink 与 parseAnimeBangumiCallback 校验模块、地址、指纹和授权参数。漫画链接由 mangaRepoLinkFromPluginCenter 复用既有通路。
-- anime_catalog.dart 定义公共目录主机策略、结构化检索、错误分类和日历来源与完整性。镜像仅随本机 AnimeSettings 保存。
+- anime_catalog.dart 定义公共目录模式、候选标识、结构化检索、错误分类和日历来源。anime_models.dart 的 AnimeSettings 只在本机保留目录与封面手选、镜像和中继授权。
+- anime_bangumi_routes.dart 定义测速与海报观察端口。allowAnimePoster 逐跳约束目标，animeCoverRelayUri 只接收无查询参数和片段的官方公开图片。
 - anime_models.dart 的 AnimeWatchProgress 分开记录播放和同步时间。分集类型保持旧预告键，来源版本只存摘要。
 - anime_models.dart 定义影院启动模式、番季集身份、追番状态与 Bangumi 编号、进度和剪辑校准。AnimeSettings 管设备偏好与离线配额，AnimeDefault 限制播放、弹幕和下载选项的类型与范围。
-- anime_plugin_models.dart 区分规则格式与安装信任来源，保存授权范围与仓库公钥。解析请求与候选播放地址只在内存传递。
+- anime_plugin_models.dart 区分规则格式与安装信任来源，保存授权范围与仓库公钥。解析请求与候选播放地址只在内存传递。同版摘要变化由 AnimePluginDigestMismatch 和漫画的 MangaPluginDigestMismatch 分别报告。
 - anime_workspace_port.dart 定义设备级 AnimeWorkspacePort。工厂返回扩展了嗅探与弹幕的 AnimeGatewayPort。CinemaModePrefStore 独立于两种影院的数据库。
 - AnimeSettingsUpdater 供多入口共享偏好读改写。AnimeWorkspaceResets 通知其他入口撤回旧页面，清除后重新开库。
 - anime_kazumi_rule.dart 管 Kazumi 规则导入、脱敏分享、请求构造与 HTML 和 API 响应解析。规则脚本字段仅保留作往返和告警。anime_xpath.dart 限制表达式与 DOM 规模，同一响应共用查询预算。
@@ -54,8 +57,9 @@
 - manga_chapter_recognition.dart 从标题识别章节号，提供自然排序 compareNatural。splitMangaFileName 和 inferCommonMangaTitle 为单章与批量导入推断书名和章名。
 - manga_plugin_models.dart 定义扩展清单、签名目录与验签端口、分级、偏好、筛选、迁源和更新数据。聚合搜索保留图源的 retryAt。MangaPluginScope 计算升级新增权限，开启 includeSubdomains 需重审，共享后缀限制见 _wildcardHost。
 - manga_plugin_models.dart 的 MangaUpcomingDaySummary 表示校园日计数，MangaUpcomingDayPage 按 MangaUpcomingCursor 续页。书目附本机封面、图源名和可选更新周期。
-- manga_plugin_models.dart 校验可选线路、只读探测目标与静态请求头。manga_route_probe.dart 按已有授权推导旧包线路，定义偏好快照、测速报告与体检摘要，端口见 MangaExtensionWorkspacePort。清单回归见 manga_route_probe_test.dart。
-- manga_ports.dart 的 MangaRequest 跟踪当前操作是否请求 POST。manga_remote_models.dart 的 canFailoverRoute 仅允许没有 POST 的临时目录故障触发自动换线。
+- manga_plugin_models.dart 校验可选线路、只读探测目标、responseFormat 与静态请求头。manga_route_probe.dart 按已有授权推导旧包线路，统一体检与面板的当前候选和独立入口，MangaEndpointPort 补充当前快照、复测与恢复自动。清单回归见 manga_route_probe_test.dart。
+- manga_ports.dart 的 MangaRequest 跟踪当前操作是否请求 POST。manga_remote_models.dart 的 MangaCatalogProvenance 关联目录操作、实际派发和唯一线路。历史 GET 来源和一次性故障转移资格分开，自动重读经 manga_workspace_port.dart 的 readOnlyReplay 禁用 POST。
+- manga_plugin_models.dart 仅为封面解析 alternates，宿主为合格图源和引用附加安装证明。manga_remote_models.dart 的 MangaPageOwner 核对书章及正文目录，checkMangaImageDigest 拒绝已知二维码。
 - manga_plugin_models.dart 的 MangaPluginFilterDef.parseList 共用静态与动态筛选校验，动态项可继承清单标签。偏好和筛选由 optionLabels 映射显示名、hint 提供提示，提交仍用选项原值。
 - manga_plugin_models.dart 的 parseMangaAddRepoLink 校验 superxd-manga://add-repo 的公网 HTTPS 目录地址和可选公钥指纹。MangaExtensionCatalog.decode 去重 languages，MangaCatalogPlugin.parseMetadata 校验可选简介和更新说明。
 - manga_plugin_models.dart 的 MangaExtensionRepoSummary.isCompatible 读取当前仓库的兼容结果，缺省按构建号零判断。构建与 API 判定见 MangaCatalogPlugin.supportsAppBuild。
@@ -86,7 +90,7 @@
 - ohos_selector_copy.dart 限定鸿蒙文件选择器缓存副本的清理范围，教务插件和手写文档共用，campus_platform_test.dart 守护。
 - campus_platform.dart：鸿蒙独立更新渠道，百宝箱下载由系统托管。跨三端（Android / iOS / HarmonyOS NEXT）纯 Dart 平台判别与能力口径（[人工决策-2026-12-10 20:20:00]）：基于 Platform.operatingSystem == 'ohos' 提供 campusOs、campusIsAndroid/Ios/Ohos、campusRelayPlatform、campusSupportsInAppPackageInstall 与 campusUsesInProcessDownload（带 debugCampusOsOverride 供测试），禁止共享代码直接引用官方 Flutter 3.47.2 不存在的 TargetPlatform.ohos。
 - campus_http.dart：对外请求共用的有界请求内核 CampusHttp（一个模块一份，底层 http.Client 可注入，没注入时可给 keepIdle 让空闲连接留得久一些（生活两个子模块用，见 toolbox/life/life_http_brake.dart 的 lifeKeepIdle），[人工决策] 在类上方；CampusHttp.publicOnly 只连公网，连上后、发请求前按真实地址核对（campusPublicPeer：公网或代理软件的 fake-ip 段），是本机或内网就断开抛 CampusHttpPrivateAddress，给替第三方地址取东西的用，现在是电影院的本机代理；CampusHttp.traced 另按主机记新连接，超时改抛 CampusHttpTimeout（TimeoutException 的子类）带卡在哪一步 stage：reused、connect、response、body；别的内核照旧抛 TimeoutException，各模块日志的 errorType 不变；现在只有电影院的接口请求用，11-24 取证用）。公网地址的判定 campusPublicAddress 只在这里一份（百宝箱的 toolboxPublicUrl 也用它；映射 IPv4 与 NAT64 合成的按里面的 IPv4 认）。一次请求给定超时（管到读完响应体，到点中断连接，抛 TimeoutException；可另给无进展超时 idleTimeout，发出或收到一块就重新计时）、响应字节上限（声明的长度或读到的超了就停、中断连接，抛 CampusHttpTooLarge）与外部取消（抛 http.RequestAbortedException）；send 在底层不理会中断时也按时返回；断网等其余异常原样抛出，堆栈接上调用方那一串；每个请求经 campusRequestLog 记一条。只管机制，各模块的请求头、会话、错误码映射与日志文案在各自的封装里。请求体可以是 body、bodyBytes、multipart 或边读边发的 bodyStream（声明长度、不分块）。collect 让调用方自己累加响应体（教务成绩那条性能观察项、字体包下载的进度）。lib 里自己构造 http 客户端或请求的只许是它与还没迁过来的 iOS 下载传输（toolbox/download/http_transfer.dart，原因写在守护测试里），test/project_structure_test.dart 守护。
-- CampusHttp.sendStream 在订阅前交给 onHeaders 决定是否接收，逐块等待 onChunk。取消或超时会中断传输，已开始的回调和清理完成后才退出。日志按实收字节计，见 campus_http_stream_test.dart。
+- CampusHttp.sendStream 在订阅前交给 onHeaders 决定接收、拒绝或仅读取 prefixLimit 字节，逐块等待 onChunk。取消或超时会中断传输，已开始的回调和清理完成后才退出。日志按实收字节计，见 campus_http_stream_test.dart。
 - china_coordinates.dart：国内坐标系换算（纯计算，几个工具共用）：WGS-84 换 GCJ-02 wgs84ToGcj02 与国内范围判断 chinaOutOfRange；学习通签到、胖乖生活的附近门店与下单位置都用它，各工具自己的口径（学习通提交用的 BD-09）留在各自文件。
 - campus_crypto.dart：各模块共用的密码学小工具，只在这里实现一遍：base64UrlNoPad 与严格解码 tryDecodeBase64UrlNoPad（只认无填充的规范写法、可要求字节数，不合格返回 null）、secureRandomBytes、verifyEd25519（长度不对算验不过）。私信、签名信封、诊断包、学习通代签包与发版工具都用它；各协议自己的布局、域前缀与加密构造留在各自文件。
 - compact_storage.dart：运行期本机数据透明压缩与 SQLite 空间回收（[人工决策] 在文件头）：encodeCompactText/decodeCompactText 对超过阈值的大段 JSON 用 `SXZ\x01` + zlib 二进制直存（兼容旧版明文行并带流式解压上限），encodeCompactFileBytes/decodeCompactFileBytes 为本机 JSON 文件提供双向兼容的 gzip 压缩，configureCompactSqlite 与 reclaimCompactSqlite 统一管理增量页回收与 WAL 截断。

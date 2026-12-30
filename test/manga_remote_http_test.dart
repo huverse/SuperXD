@@ -51,6 +51,154 @@ void main() {
     await expectLater(fetch(Uri.parse('http://public.example.org/')), throwsA(isA<CampusHttpPrivateAddress>()));
   });
 
+  test('同主机排队耗尽不签发重放资格，只有实际发送后的超时保留来源证据', () async {
+    final manifest = MangaPluginManifest.decode({
+      'id': 'example.routes', 'name': '线路', 'version': '1.0.0', 'apiVersion': 1, 'license': 'MIT',
+      'network': [
+        {'origin': 'https://a.example.org', 'pathPrefix': '/', 'methods': ['GET'], 'purpose': 'metadata'},
+      ],
+      'sources': [
+        {'stableId': 'main', 'name': '书库', 'language': 'zh', 'rating': 'teen', 'capabilities': ['popular']},
+      ],
+    });
+    final first = Completer<void>(), release = Completer<void>();
+    var calls = 0;
+    final transport = MangaRemoteHttp(
+      network: const OnlineNetworkPolicy(),
+      client: MockClient((request) async {
+        if (++calls == MangaRemoteHttp.perSourceLimit) first.complete();
+        if (request.url.path == '/timeout') throw TimeoutException('已发出');
+        await release.future;
+        return http.Response('{}', 200);
+      }),
+    );
+    addTearDown(transport.close);
+    Future<MangaRemoteResponse> send(String path, Duration timeout) => transport.script(
+      mangaLocalRequest(MangaPurpose.browse), manifest,
+      MangaHttpPlan(method: 'GET', uri: Uri.https('a.example.org', path)),
+      image: false, timeout: timeout, authorize: (_, _, _) => null, challenge: (_, _) => null,
+    );
+    const wait = Duration(seconds: 5);
+    final busy = List.generate(MangaRemoteHttp.perSourceLimit, (_) => send('/busy', wait));
+    Matcher timeout(String? origin) => throwsA(isA<MangaRemoteException>()
+        .having((e) => e.code, 'code', MangaErrorCode.timeout)
+        .having((e) => e.sendPhase, 'phase', origin == null ? MangaSendPhase.preSend : MangaSendPhase.postSend)
+        .having((e) => e.replayEligible, 'qualified before route match', isFalse)
+        .having(transport.failedCatalogOrigin, 'origin', origin));
+    try {
+      await first.future.timeout(wait);
+      await expectLater(send('/timeout', const Duration(milliseconds: 20)), timeout(null));
+      expect(calls, MangaRemoteHttp.perSourceLimit);
+    } finally {
+      release.complete();
+      await Future.wait(busy);
+    }
+    await expectLater(send('/timeout', wait), timeout('https://a.example.org'));
+    expect(calls, MangaRemoteHttp.perSourceLimit + 1);
+  });
+
+  test('图片 403 或 503 没有验证头且错误正文断流，不按临时网络错误补图', () async {
+    final server = _server('books.example.org');
+    for (final status in [403, 503]) {
+      final client = MangaRemoteHttp(network: _Policy(), client: MockClient.streaming((request, _) async =>
+          http.StreamedResponse(Stream.error(const SocketException('断流')), status)));
+      addTearDown(client.close);
+      await expectLater(client.page(server, server.origin, purpose: MangaPurpose.browse),
+          throwsA(isA<MangaRemoteException>()
+            .having((e) => e.statusCode, 'status', status)
+            .having((e) => e.code, 'code', status == 403 ? MangaErrorCode.unauthorized : MangaErrorCode.challengeRequired)));
+    }
+  });
+
+  test('图片 200 的挑战头优先于截断、挂起和拒收清理超时，仍交回验证入口', () async {
+    final server = _server('books.example.org');
+    for (final mode in ['truncated', 'stalled', 'cleanup']) {
+      var stopped = false;
+      final client = MangaRemoteHttp(network: _Policy(), client: MockClient.streaming((request, _) async {
+        final body = StreamController<List<int>>(onCancel: () async {
+          stopped = true;
+          if (mode == 'cleanup') throw TimeoutException('清理超时');
+        });
+        body.add(_page);
+        if (mode == 'truncated') unawaited(body.close());
+        return http.StreamedResponse(body.stream, 200, contentLength: 512, headers: {'cf-mitigated': 'challenge'});
+      }));
+      addTearDown(client.close);
+      await expectLater(client.page(server, server.origin, purpose: MangaPurpose.browse).timeout(const Duration(seconds: 2)),
+          throwsA(isA<MangaRemoteException>()
+            .having((e) => e.code, 'code', MangaErrorCode.challengeRequired)
+            .having((e) => e.statusCode, 'status', 200)
+            .having((e) => e.challenge?.targetUrl, '验证入口', server.origin)), reason: mode);
+      expect(stopped, isTrue, reason: mode);
+    }
+  });
+
+  test('明确挑战头优先于重定向和原图缺失，不跟随到其他站点', () async {
+    final server = _server('books.example.org');
+    for (final status in [302, 404]) {
+      var calls = 0;
+      final client = MangaRemoteHttp(network: _Policy(), client: MockClient((request) async {
+        calls++;
+        return http.Response('', status, headers: {'cf-mitigated': 'challenge', 'location': '/other'});
+      }));
+      addTearDown(client.close);
+      await expectLater(client.page(server, server.origin, purpose: MangaPurpose.browse),
+          throwsA(isA<MangaRemoteException>()
+            .having((e) => e.code, 'code', MangaErrorCode.challengeRequired)
+            .having((e) => e.statusCode, 'status', status)));
+      expect(calls, 1);
+    }
+  });
+
+  test('自动重读每一步派发前阻止 POST，手动刷新使用独立权限', () async {
+    final manifest = MangaPluginManifest.decode({
+      'id': 'example.routes', 'name': '线路', 'version': '1.0.0', 'apiVersion': 1, 'license': 'MIT',
+      'network': [
+        {'origin': 'https://a.example.org', 'pathPrefix': '/', 'methods': ['GET', 'POST'], 'purpose': 'metadata'},
+      ],
+      'sources': [
+        {'stableId': 'main', 'name': '书库', 'language': 'zh', 'rating': 'teen', 'capabilities': ['popular']},
+      ],
+    });
+    final methods = <String>[];
+    final client = MangaRemoteHttp(network: _Policy(), client: MockClient((request) async {
+      methods.add(request.method);
+      return http.Response('{}', 200);
+    }));
+    addTearDown(client.close);
+    Future<MangaRemoteResponse> send(MangaRequest request, String method) => client.script(
+      request, manifest, MangaHttpPlan(method: method, uri: Uri.https('a.example.org', '/graphql')),
+      image: false, timeout: const Duration(seconds: 2), authorize: (_, _, _) => null, challenge: (_, _) => null,
+    );
+    final replay = mangaLocalRequest(MangaPurpose.browse);
+    client.traceCatalog(replay, readOnlyReplay: true);
+    await send(replay, 'GET');
+    await expectLater(send(replay, 'POST'), _restricted);
+    expect(replay.hasPost, isTrue);
+    expect(methods, ['GET']);
+    final manual = mangaLocalRequest(MangaPurpose.browse);
+    client.traceCatalog(manual);
+    await send(manual, 'POST');
+    expect(methods, ['GET', 'POST']);
+  });
+
+  test('私服图片首跳和跳转均不能借常规通道进入中继', () async {
+    var calls = 0;
+    final server = _server('books.example.org');
+    for (final host in ['wsrv.nl', 'cdn.wsrv.nl', 'images.weserv.nl', 'wsrv.nl.']) {
+      final forbidden = Uri.https(host, '/');
+      final client = MangaRemoteHttp(network: _Policy(), client: MockClient((request) async {
+        calls++;
+        expect(request.url.host, server.origin.host);
+        return http.Response('', 302, headers: {'location': forbidden.toString()});
+      }));
+      addTearDown(client.close);
+      await expectLater(client.page(server, forbidden), _restricted);
+      await expectLater(client.page(server, server.origin), _restricted);
+    }
+    expect(calls, 4);
+  });
+
   test('全局最多 16 个请求，每个实际主机与图源至多 6 个', () async {
     final ready = Completer<void>();
     final release = Completer<void>();
@@ -110,6 +258,25 @@ void main() {
     policy.disabled = NetworkService.mangaExtensions;
     await expectLater(transport.extensionFile(source, 4096, stop.future), _restricted);
     expect(requests, hasLength(5));
+  });
+
+  test('分发只对正常 200 应用包大小限制，跳转拒收正文', () async {
+    final source = Uri.https('repo.example.org', '/plugins/file');
+    final stop = Completer<void>();
+    final transport = MangaRemoteHttp(
+      network: const OnlineNetworkPolicy(),
+      client: MockClient.streaming((request, _) async {
+        if (request.url == source) {
+          return http.StreamedResponse(Stream.value([0, 1, 2, 3]), 302, contentLength: 4,
+              headers: {'location': 'https://cdn.example.org/file'});
+        }
+        return http.StreamedResponse(Stream.value(_page), 200, contentLength: _page.length);
+      }),
+    );
+    addTearDown(transport.close);
+    expect(await transport.extensionFile(source, _page.length, stop.future), _page);
+    await expectLater(transport.extensionFile(source, _page.length - 1, stop.future),
+        throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.budgetExceeded)));
   });
 
   test('403/503 HTML 和常见验证标记引导手动验证，自动请求不生成入口', () async {

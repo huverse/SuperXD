@@ -1026,6 +1026,7 @@ void _integration() {
   });
 
   checkPage('本地图源直接批量导入，同一本书按章入库并刷新当前目录', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     final session = beginSelection();
     await open(tester, seed: false, narrow: true);
     await _tap(tester, find.text('浏览'));

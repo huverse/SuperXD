@@ -11,6 +11,7 @@ import 'package:uuid/uuid.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
@@ -52,7 +53,7 @@ enum MangaReaderSource { local, offline, online }
 typedef MangaReaderFiles = ({List<MangaLocalPage> pages, MangaReaderSource source});
 
 abstract interface class MangaWorkspaceRemote
-    implements MangaDownloadReceiptPort, MangaExtensionWorkspacePort, MangaExtensionUpdatePort,
+    implements MangaEndpointPort, PluginCatalogProbe, MangaDownloadReceiptPort, MangaExtensionWorkspacePort, MangaExtensionUpdatePort,
         MangaTrackerWorkspacePort, MangaM6RemotePort {
   Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing});
   void cancelMaintenance();
@@ -189,8 +190,8 @@ Future<void> _prepareDirectory(Directory directory, {bool reset = false}) async 
   await directory.create(recursive: true);
 }
 
-final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspacePort,
-    MangaDownloadReceiptPort, MangaExtensionUpdatePort {
+final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspacePort, MangaEndpointPort,
+    MangaDownloadReceiptPort, MangaExtensionUpdatePort, PluginCatalogProbe {
   _LocalWorkspace(
     this._base,
     this._storage,
@@ -217,6 +218,32 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
 
   final Future<void> Function()? _clearRemote;
   MangaWorkspaceRemote? _remote;
+
+  @override
+  EndpointRoutePort? get endpointRoutes => _closing == null ? _remote?.endpointRoutes : null;
+
+  @override
+  Future<void> probeCatalog(String repoId, EndpointHubMirrorId mirror, Future<void> cancel) =>
+      _gateway.probeCatalog(repoId, mirror, cancel);
+
+  @override
+  Future<void> prepareRouteSnapshots(String instanceId) => _gateway.prepareRouteSnapshots(instanceId);
+
+  @override
+  List<EndpointGroupSnapshot> routeSnapshots(String instanceId) =>
+      _closing == null ? _remote?.routeSnapshots(instanceId) ?? const [] : const [];
+
+  @override
+  Future<void> probeRouteCandidate(String instanceId, String groupId, String candidateId, {Future<void>? cancel}) =>
+      _gateway.probeRouteCandidate(instanceId, groupId, candidateId, cancel: cancel);
+
+  @override
+  Future<void> resetSourceRoutes(String instanceId, {required MangaPluginVersion expectedVersion}) =>
+      _gateway.resetSourceRoutes(instanceId, expectedVersion: expectedVersion);
+
+  @override
+  int coverRevision(String instanceId) => _closing == null ? _remote?.coverRevision(instanceId) ?? 0 : 0;
+
   (Object, StackTrace)? _remoteError;
   final _readers = <int, int>{};
   final _completed = <int>{};
@@ -524,8 +551,13 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
       _gateway.inspectExtensionRepo(url, expectedFingerprint: expectedFingerprint);
 
   @override
-  Future<void> addExtensionRepo(Uri url, {required bool consent, MangaRepoSigningKey? pinnedKey}) =>
-      _gateway.addExtensionRepo(url, consent: consent, pinnedKey: pinnedKey);
+  Future<void> addExtensionRepo(
+    Uri url, {
+    required bool consent,
+    MangaRepoSigningKey? pinnedKey,
+    MangaExtensionRepoPreview? preview,
+  }) =>
+      _gateway.addExtensionRepo(url, consent: consent, pinnedKey: pinnedKey, preview: preview);
 
   @override
   Future<void> removeExtensionRepo(String repoId) => _gateway.removeExtensionRepo(repoId);
@@ -568,8 +600,8 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
       _gateway.probeSourceRoutes(instanceId, cancel: cancel);
 
   @override
-  Future<MangaSourceRouteProbeReport?> tryAutoFailoverRoute(String instanceId, {Future<void>? cancel}) =>
-      _gateway.tryAutoFailoverRoute(instanceId, cancel: cancel);
+  Future<MangaSourceRouteProbeReport?> tryAutoFailoverRoute(String instanceId, {MangaRemoteException? failure, Future<void>? cancel}) =>
+      _gateway.tryAutoFailoverRoute(instanceId, failure: failure, cancel: cancel);
 
   @override
   Future<void> revertSourceRoutes(MangaSourceRouteProbeReport report) => _gateway.revertSourceRoutes(report);
@@ -611,9 +643,11 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
     String? cursor,
     Map<String, String> filters = const {},
     bool latest = false,
+    bool readOnlyReplay = false,
     Future<void>? cancel,
   }) =>
-      _gateway.browseSource(instanceId, query: query, cursor: cursor, filters: filters, latest: latest, cancel: cancel);
+      _gateway.browseSource(instanceId, query: query, cursor: cursor, filters: filters, latest: latest,
+          readOnlyReplay: readOnlyReplay, cancel: cancel);
 
   @override
   Future<List<MangaAggregateSearchHit>> aggregateSearch(
@@ -635,9 +669,11 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
     MangaRemoteCoverRef cover, {
     Future<void>? cancel,
     void Function(Uint8List)? onPreview,
+    void Function()? onRelayAvailable,
   }) =>
       _closing == null && _remote != null
-          ? _gateway.resolveRemoteCover(instanceId, cover, cancel: cancel, onPreview: onPreview)
+          ? _gateway.resolveRemoteCover(instanceId, cover, cancel: cancel, onPreview: onPreview,
+              onRelayAvailable: onRelayAvailable)
           : Future.value();
 
   @override
@@ -853,7 +889,13 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
   Future<void> saveModuleSettings(MangaModuleSettings settings) async {
     final normalized = MangaModuleSettings.fromJson(settings.toJson());
     await _run(() async {
+      final previous = await _db.moduleSettings();
       await _db.saveModuleSettings(normalized);
+      if (normalized.coverRelayEnabled != previous.coverRelayEnabled ||
+          normalized.coverRelayConsentGiven != previous.coverRelayConsentGiven) {
+        // 先在存储锁内作废旧授权，不能等页缓存驱逐或队列调度完成。
+        _remote?.cancelCovers();
+      }
       await _offline.setPageCacheLimit(normalized.pageCacheLimitBytes);
     });
     // 队列调度可再次访问数据库，必须等工作区串行锁释放后再通知。

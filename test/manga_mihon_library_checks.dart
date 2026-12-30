@@ -73,6 +73,7 @@ class _CatalogWorkspace extends Fake implements MangaWorkspacePort {
     String? cursor,
     Map<String, String> filters = const {},
     bool latest = false,
+    bool readOnlyReplay = false,
     Future<void>? cancel,
   }) async {
     expect(instanceId, manifest.sources.first.instanceId);
@@ -501,6 +502,7 @@ void registerMihonLibraryChecks() => group('漫画书架与目录', () {
   });
 
   testWidgets('默认图源语言、最新快捷入口、热门切换、状态和标签筛选、标题排序与重置', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     narrow(tester);
     final workspace = _CatalogWorkspace();
     final service = MangaService(workspace: workspace, publisher: FakePublisher());

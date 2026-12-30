@@ -34,7 +34,7 @@ String? mangaPluginIconExtension(Uint8List bytes) {
 }
 
 /// 不落盘解包。中央目录和本地文件头都检查原始路径，先限额，再使用带长度限制和 CRC 校验的解码器。
-MangaPluginPackage parseMangaPluginPackage(List<int> input) {
+MangaPluginPackage parseMangaPluginPackage(List<int> input, {bool verifiedPluginHub = false}) {
   if (input.length > mangaPluginByteLimit) throw _invalid;
   final bytes = Uint8List.fromList(input);
   try {
@@ -92,11 +92,13 @@ MangaPluginPackage parseMangaPluginPackage(List<int> input) {
       }
     }
     if (files.length != _limits.length || directory.numberOfThisDisk != 0) throw _invalid;
+    final digest = sha256.convert(bytes).toString();
     return MangaPluginPackage(
-      manifest: MangaPluginManifest.decode(jsonDecode(files['manifest.json']!)),
+      manifest: MangaPluginManifest.decode(jsonDecode(files['manifest.json']!),
+          verifiedPluginHubDigest: verifiedPluginHub ? digest : null),
       script: files['index.js']!,
       license: files['LICENSE']!,
-      sha256: sha256.convert(bytes).toString(),
+      sha256: digest,
       bytes: bytes,
       iconBytes: iconBytes,
       iconExtension: iconExtension,

@@ -89,6 +89,7 @@ class CampusSettingRow extends StatelessWidget {
     required this.title,
     this.icon,
     this.subtitle,
+    this.subtitleWarning = false,
     this.status,
     this.statusWarning = false,
     this.destructive = false,
@@ -101,6 +102,7 @@ class CampusSettingRow extends StatelessWidget {
   final String title;
   final IconData? icon;
   final String? subtitle;
+  final bool subtitleWarning;
   final String? status;
   final bool statusWarning;
   final bool destructive;
@@ -136,7 +138,9 @@ class CampusSettingRow extends StatelessWidget {
       spacing: CampusGap.hairline,
       children: [
         BalancedText(title, style: titleStyle),
-        if (detail != null) _description(detail, secondary),
+        if (detail != null)
+          _description(detail, subtitleWarning && unavailable == null
+              ? secondary?.copyWith(color: palette.attentionText) : secondary),
         ?below,
       ],
     );

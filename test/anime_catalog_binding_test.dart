@@ -9,6 +9,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:superxd/app_anime_binding.dart';
 import 'package:superxd/app_background_sync.dart' show HeadlessClaim;
+import 'package:superxd/domain/anime_bangumi_routes.dart';
 import 'package:superxd/domain/anime_maintenance_models.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_clock.dart';
@@ -409,12 +410,46 @@ void main() {
     );
   });
 
-  for (final mode in AnimeBangumiHostMode.values) {
-    test('后台追番遵循 ${mode.name} 和镜像前缀，切回仅官方后停止回退', () async {
+  test('手选目录能清空，绑定只向页面提供当前许可的封面', () async {
+    const native = 'https://lain.bgm.tv/pic/cover/m/42.jpg';
+    final relay = animeCoverRelayUri(Uri.parse(native))!.toString();
+    reply = (_) => {
+      ..._subject,
+      'images': {'large': relay, 'medium': native},
+    };
+    final workspace = catalog.workspace;
+    await workspace.updateSettings((s) => s.copyWith(
+      bangumiPinnedApiCandidate: BangumiCandidate.builtin, coverRelayEnabled: true,
+    ));
+    Future<AnimeSubject> detail() => catalog.fetchSubjectDetail(42, refresh: true);
+    expect((await detail()).coverLargeUrl, isNot(relay));
+    expect(requests.last.url.host, 'api.bgmapi.com');
+    await workspace.updateSettings((s) => s.copyWith(
+      bangumiPinnedApiCandidate: '', coverRelayEnabled: true, coverRelayConsentGiven: true,
+      bangumiPinnedCoverCandidate: BangumiCandidate.wsrv,
+    ));
+    expect((await detail()).coverLargeUrl, relay);
+    expect(requests.last.url.host, 'next.bgm.tv');
+    expect(catalog.relayFirst, isTrue);
+    final revoked = catalog.coverCancel;
+    await workspace.updateSettings((s) => s.copyWith(bangumiHostMode: AnimeBangumiHostMode.official));
+    await revoked.timeout(const Duration(seconds: 2));
+    final item = await detail();
+    expect(item.coverLargeUrl, isNot(relay));
+    expect(item.coverMediumUrl, native);
+    expect(catalog.relayFirst, isFalse);
+  });
+
+  for (final (mode, pin) in [
+    for (final mode in AnimeBangumiHostMode.values) (mode, ''),
+    (AnimeBangumiHostMode.mainlandFirst, BangumiCandidate.custom),
+    (AnimeBangumiHostMode.official, BangumiCandidate.custom),
+  ]) {
+    test('后台追番遵循 ${mode.name} 和手选「$pin」，切回仅官方后停止回退', () async {
       final now = DateTime.utc(2026, 12, 24, 4);
       final workspace = catalog.workspace;
       await workspace.updateSettings((s) => s.copyWith(
-        bangumiHostMode: mode, bangumiMirror: 'https://proxy.example/bgm/',
+        bangumiHostMode: mode, bangumiMirror: 'https://proxy.example/bgm/', bangumiPinnedApiCandidate: pin,
       ));
       await workspace.saveFollow(AnimeFollowRecord(
         subjectId: 'bgm:42', updatedAt: now, status: AnimeFollowStatus.watching,
@@ -437,6 +472,13 @@ void main() {
           if (mode == AnimeBangumiHostMode.auto && requests.length == 1) {
             await workspace.updateSettings((s) => s.copyWith(bangumiHostMode: AnimeBangumiHostMode.official));
           }
+          if (mode == AnimeBangumiHostMode.mainlandFirst && pin.isEmpty) {
+            return switch (request.url.path) {
+              '/v0/episodes' => http.Response('{"data":[{"id":1,"type":0,"airdate":"2026-12-24"}]}', 200),
+              '/p1/calendar' => http.Response('{"4":[{"id":42,"air_time":"01:00"}]}', 200),
+              _ => http.Response('', 503),
+            };
+          }
           return switch (request.url.path) {
             '/bgm/v0/episodes' => http.Response('{"data":[{"id":1,"type":0,"airdate":"2026-12-24"}]}', 200),
             '/bgm/calendar' => http.Response('[{"weekday":{"id":4},"items":[{"id":42,"air_time":"01:00"}]}]', 200),
@@ -448,14 +490,22 @@ void main() {
         deadline: now.add(const Duration(seconds: 30)), keepGoing: () => true, ownership: claim,
       );
       final endpoints = requests.map((r) => '${r.url.origin}${r.url.path}');
-      if (mode == AnimeBangumiHostMode.apiFirst) {
-        expect(endpoints, ['https://proxy.example/bgm/v0/episodes', 'https://proxy.example/bgm/calendar']);
+      final expected = switch (mode) {
+        AnimeBangumiHostMode.official || AnimeBangumiHostMode.auto => ['https://api.bgm.tv/v0/episodes'],
+        // 已核验的大陆条目查询不能推断出分集和日历可用。
+        AnimeBangumiHostMode.mainlandFirst when pin.isEmpty => [
+          'https://api.bgm.tv/v0/episodes', 'https://next.bgm.tv/p1/calendar',
+        ],
+        AnimeBangumiHostMode.apiFirst || AnimeBangumiHostMode.mainlandFirst => [
+          'https://proxy.example/bgm/v0/episodes', 'https://proxy.example/bgm/calendar',
+        ],
+      };
+      expect(endpoints, expected);
+      if (expected.length > 1) {
         expect((await store.snapshot()).aired['bgm:42'], greaterThan(0));
-      } else {
-        expect(endpoints, ['https://api.bgm.tv/v0/episodes']);
       }
       expect(requests.first.url.queryParameters['subject_id'], '42');
-      expect(requests.every((r) => !r.headers.containsKey('authorization')), isTrue);
+      expect(requests.every((r) => !r.headers.containsKey('authorization') && !r.headers.containsKey('cookie')), isTrue);
     });
   }
 }

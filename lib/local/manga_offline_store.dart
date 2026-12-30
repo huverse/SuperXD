@@ -40,6 +40,7 @@ String _number(int index) => (index + 1).toString().padLeft(4, '0');
 
 typedef _Part = ({String name, String path, int size, String digest, int tail, MangaImageDescrambleSpec? layout});
 typedef MangaCachedPageLease = ({File file, Future<void> Function() release});
+typedef MangaPageDigestCheck = void Function(int length, String sha256Hex);
 
 String _partDigest(String image, Uint8List tail) =>
     tail.isEmpty ? image : sha256.convert([...image.codeUnits, ...tail]).toString();
@@ -51,6 +52,7 @@ final class MangaOfflineStore {
     Directory baseDirectory, {
     int cacheLimit = pageCacheLimit,
     int nativeCbzBytes = _nativeCbzBytes,
+    this._checkImageDigest = checkMangaImageDigest,
     MangaExternalStoragePort? externalStorage,
     MangaExternalCache? externalCache,
   }) : _external = externalStorage,
@@ -76,6 +78,7 @@ final class MangaOfflineStore {
   final MangaExternalStoragePort? _external;
   final MangaExternalCache? _bridge;
   final int _nativeLimit;
+  final MangaPageDigestCheck _checkImageDigest;
   final _packing = Lock();
   final _storage = Lock();
   final _cacheLock = Lock();
@@ -310,7 +313,7 @@ final class MangaOfflineStore {
     }
     await checkLocalDirectory(stage);
     final digest = _hash(revision);
-    final parts = await _resume(stage.path, digest, cancel);
+    final parts = await _resume(stage.path, digest, _checkImageDigest, cancel);
     _revisions[chapterId] = digest;
     _parts[chapterId] = parts;
     _layoutBytes[chapterId] = parts.fold(0, (sum, page) => sum + page.tail);
@@ -338,6 +341,7 @@ final class MangaOfflineStore {
     final temp = await _temporaryPage(stage, bytes);
     try {
       final image = await _verify(temp.path, cancel, descramble: descramble);
+      _checkImageDigest(bytes.length, image.digest);
       final name = '${_number(index)}.${image.extension}';
       final digest = _partDigest(image.digest, tail);
       final suffix = tail.isEmpty ? '' : '.${tail.length}';
@@ -771,6 +775,12 @@ final class MangaOfflineStore {
     await checkLocalDirectory(_cache.parent);
     await checkLocalDirectory(_cache);
     if (await localType(file.path) == FileSystemEntityType.file) {
+      // 旧缓存只存原始请求键。私服也可能跳转到图床，不能靠首跳或脚本身份豁免。
+      final length = await file.length();
+      if (mangaImageNeedsDigest(length)) {
+        final digest = await sha256.bind(file.openRead(0, length)).first;
+        _checkImageDigest(length, digest.toString());
+      }
       if (!_pins.containsKey(key)) await file.setLastModified(DateTime.now().toUtc());
       return _pin(key, file);
     }
@@ -797,6 +807,7 @@ final class MangaOfflineStore {
     File? staged;
     try {
       final bytes = await fetch();
+      if (mangaImageNeedsDigest(bytes.length)) _checkImageDigest(bytes.length, sha256.convert(bytes).toString());
       await checkLocalDirectory(_staging);
       final temp = staged = await _temporaryPage(_staging, bytes);
       await _verify(temp.path, cancel, download: false);
@@ -943,7 +954,9 @@ Future<({String extension, String digest})> _verify(
       giant: true,
     );
 
-Future<List<_Part>> _resume(String path, String revision, Future<void>? cancel) => MangaNativeImageService.run(
+Future<List<_Part>> _resume(
+  String path, String revision, MangaPageDigestCheck checkImageDigest, Future<void>? cancel,
+) => MangaNativeImageService.run(
   mangaLocalRequest(MangaPurpose.download, cancel: cancel, timeout: const Duration(minutes: 5)),
   (bridge) async {
     final stage = Directory(path);
@@ -969,11 +982,13 @@ Future<List<_Part>> _resume(String path, String revision, Future<void>? cancel) 
           name.startsWith('${_number(parts.length)}.') &&
           size > 0 && size <= _pageLimit &&
           tailSize <= MangaOfflineStore.maxStagedLayoutBytes && layoutBytes + tailSize <= MangaPageLayouts.maxBytes) {
-        final image = await sha256.bind(file.openRead(0, size)).first;
+        final image = (await sha256.bind(file.openRead(0, size)).first).toString();
+        // 摘要取自实际图像，不含尾部布局。暂存文件没有最终跳转地址。
+        checkImageDigest(size, image);
         final tail = BytesBuilder(copy: false);
         if (tailSize > 0) await file.openRead(size, size + tailSize).forEach(tail.add);
         final bytes = tail.takeBytes();
-        if (bytes.length == tailSize && _partDigest(image.toString(), bytes) == digest) {
+        if (bytes.length == tailSize && _partDigest(image, bytes) == digest) {
           final layout = bytes.isEmpty ? null : MangaImageDescrambleSpec.fromJson(jsonDecode(utf8.decode(bytes)));
           parts.add((name: name, path: file.path, size: size, digest: digest, tail: tailSize, layout: layout));
           layoutBytes += tailSize;

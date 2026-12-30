@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import 'package:superxd/domain/anime_catalog.dart';
 import 'package:superxd/domain/anime_kazumi_rule.dart';
 import 'package:superxd/domain/anime_plugin_models.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
@@ -30,7 +33,8 @@ import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
-import 'package:superxd/toolbox/toolbox_image.dart';
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
+import 'package:superxd/toolbox/plugin_hub_sheet.dart';
 
 class AnimeExtensionsPage extends StatefulWidget {
   const AnimeExtensionsPage({
@@ -56,6 +60,45 @@ enum _Action { permissions, edit, copy, rollback, uninstall, pin, moveUp, moveDo
 enum _Batch { select, all, enable, disable, done, enableAll, sort }
 
 typedef _Update = ({String repoId, AnimeExtensionOffer offer});
+
+// 按仓库和目录条目保留读取任务。换版或离屏即取消，失败时只画首字。
+class _VerifiedIcon extends StatefulWidget {
+  const _VerifiedIcon({super.key, required this.port, required this.request, required this.fallback});
+  final AnimePluginIconPort port;
+  final _Update request;
+  final Widget fallback;
+
+  @override
+  State<_VerifiedIcon> createState() => _VerifiedIconState();
+}
+
+class _VerifiedIconState extends State<_VerifiedIcon> {
+  final _cancel = Completer<void>();
+  late final _future = _load();
+
+  Future<Uint8List?> _load() async {
+    final offer = widget.request.offer;
+    try {
+      return await widget.port.resolvePluginIcon(widget.request.repoId, offer.id, offer.sha256, cancel: _cancel.future);
+    } catch (error, stack) {
+      if (!_cancel.isCompleted) campusLog('[AnimeExtensions] action=icon errorType=${error.runtimeType}\n$stack');
+      return null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _cancel.complete();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder(
+    future: _future,
+    builder: (_, snapshot) => snapshot.data == null ? widget.fallback :
+        Image.memory(snapshot.data!, fit: BoxFit.contain, cacheWidth: 96, errorBuilder: (_, _, _) => widget.fallback),
+  );
+}
 
 class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
   late AnimeExtensionsTab _tab = widget.initialTab;
@@ -679,18 +722,55 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
   }
 
   // [人工决策-2026-12-24 17:20:00] 已信任的仓库可直接刷新、检查更新与安装，保留撤回和权限扩大的复核。
-  Future<void> _refresh(AnimePluginRepo repo) async {
-    await _change(
-      'repo:${repo.repoId}',
-      () async {
-        await _port.fetchRepository(repo, isCurrent: _isCurrent);
-        if (!_isCurrent()) return;
-        await _readCatalog(repo.repoId, reportFailure: true);
-        _expanded.add(repo.repoId);
+  Future<void> _repoDetails(AnimePluginRepo repo) async {
+    if (!_canAdd() || _busy) return;
+    final service = widget.service, workspace = service.workspace;
+    final id = repo.repoId, key = repo.pinnedPublicKey;
+    final fingerprint = key == null ? null : animeRepoFingerprint(key);
+    Future<PluginCatalogInfo> info() async {
+      final count = _catalogs[id]?.length;
+      final version = count != null && workspace is PluginCatalogVersion
+          ? await (workspace as PluginCatalogVersion).verifiedCatalogVersion(id) : null;
+      return (version: version, count: count, fingerprint: fingerprint, keyId: null);
+    }
+    PluginCatalogInfo initial;
+    try {
+      initial = await info();
+    } catch (error, stack) {
+      _log('catalogVersion', error, stack);
+      initial = (version: null, count: null, fingerprint: fingerprint, keyId: null);
+    }
+    if (!mounted || !_canAdd() || _busy || !_repos.contains(repo) || ModalRoute.isCurrentOf(context) != true) return;
+    // catalog() 成功才证明本机注册表的 keyId、固定公钥与签名域也已核对。
+    final hub = _center(repo);
+    final remove = await service.pushSheet<bool>(context, (_) => PluginRepoSheet(
+      repoId: id, url: repo.url, name: hub ? 'SuperXD 插件中心' : repo.name, initial: initial,
+      trust: hub ? '已固定公钥' : key != null ? '第三方 · 已固定公钥' : '官方签名',
+      classifyFailure: (error) => switch (error) {
+        FormatException() || AnimePluginDigestMismatch() => EndpointFailureClass.signatureOrHashInvalid,
+        AnimeCatalogFailure(code: AnimeGatewayError.timeout) => EndpointFailureClass.timeout,
+        AnimeCatalogFailure(code: AnimeGatewayError.rateLimited) => EndpointFailureClass.rateLimited,
+        AnimeCatalogFailure(code: AnimeGatewayError.denied) => EndpointFailureClass.policyDenied,
+        _ => EndpointFailureClass.transportError,
       },
-      success: '目录已刷新',
-      failure: '刷新失败，请核对签名和网络',
-    );
+      active: _canAdd, service: service, pushSheet: service.pushSheet<void>,
+      routes: hub ? service.ports.endpointRoutes : null,
+      probe: workspace is PluginCatalogProbe ? workspace as PluginCatalogProbe : null,
+      remove: key == null ? null : (sheet) => Navigator.pop(sheet, true),
+      refresh: (current) async {
+        if (_busy || !current()) throw const AnimeSourceChanged();
+        setState(() => _operation = 'repo:$id');
+        try {
+          await _port.fetchRepository(repo, isCurrent: current);
+          if (!current()) throw const AnimeSourceChanged();
+          await _readCatalog(id, reportFailure: true);
+          return await info();
+        } finally {
+          if (_isCurrent()) await _reload();
+        }
+      },
+    ));
+    if (mounted && remove == true && _canAdd() && ModalRoute.isCurrentOf(context) == true) await _removeRepo(repo);
   }
 
   Future<void> _repoActions(BuildContext anchor) async {
@@ -702,7 +782,10 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
           CampusMenuItem(value: repo, label: '移除${repo.name}', icon: CampusIcons.delete, destructive: true),
       ],
     );
-    if (repo == null || _busy || !mounted) return;
+    if (repo != null && mounted && !_busy) await _removeRepo(repo);
+  }
+
+  Future<void> _removeRepo(AnimePluginRepo repo) async {
     final affected = _installed.values.where((item) => item.repoId == repo.repoId).toList();
     final uninstall = await confirmAnimeRepoRemoval(
       context,
@@ -874,7 +957,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
     );
   }
 
-  Widget _avatar(String name, [AnimeExtensionItem? item, Uri? iconUrl]) {
+  Widget _avatar(String name, [AnimeExtensionItem? item, _Update? request]) {
     final palette = CampusPalette.of(context);
     final color = palette.tagColors[name.hashCode % palette.tagColors.length];
     final fallback = DecoratedBox(
@@ -882,16 +965,16 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
       child: Center(child: Text(name.characters.first, style: Theme.of(context).textTheme.titleMedium)),
     );
     final bytes = item?.icon;
+    final port = widget.service.ports.pluginIcons;
     return ExcludeSemantics(
       child: SizedBox.square(
         dimension: 40,
         child: ClipRRect(
           borderRadius: BorderRadius.circular(CampusGap.medium),
-          child: iconUrl != null
-              ? Image(
-                  image: ToolboxRemoteImage(iconUrl.toString(), module: 'Anime', publicOnly: true, side: 96),
-                  fit: BoxFit.contain,
-                  errorBuilder: (_, _, _) => fallback,
+          child: request != null && port != null && (bytes != null || request.offer.iconUrl != null)
+              ? _VerifiedIcon(
+                  key: ValueKey((port, _catalogs[request.repoId], request, item?.current?.sha256)),
+                  port: port, request: request, fallback: fallback,
                 )
               : bytes == null
               ? fallback
@@ -1201,53 +1284,38 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
 
   Widget _empty(String message) => CampusActivityEmpty(icon: CampusIcons.puzzle, title: message);
 
+  bool _center(AnimePluginRepo repo) => repo.url.toString() == kOfficialPluginHubAnimeCatalogUrl &&
+      repo.repoId == kOfficialPluginHubAnimeRepoId && repo.pinnedPublicKey == kOfficialPluginHubPublicKey;
+
   Widget _repository(AnimePluginRepo repo, int count) {
     final id = repo.repoId;
-    final key = repo.pinnedPublicKey;
     final expanded = _expanded.contains(id);
     final trust = switch (repo.trust) {
       AnimeExtensionTrust.officialSigned => '官方签名',
-      AnimeExtensionTrust.thirdPartyPinned => '第三方固定公钥',
+      AnimeExtensionTrust.thirdPartyPinned => _center(repo) && _catalogs.containsKey(id) ? '插件中心 · 已固定公钥' : '第三方 · 已固定公钥',
       AnimeExtensionTrust.userImported => '用户导入',
     };
     return CampusSurface(
       key: ValueKey(id),
+      onTap: _busy || repo.trust == AnimeExtensionTrust.userImported ? null : () => _repoDetails(repo),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         spacing: CampusGap.small,
         children: [
-          Row(
-            children: [
-              Expanded(child: Text(repo.name, style: Theme.of(context).textTheme.titleMedium)),
-              if (repo.trust != AnimeExtensionTrust.userImported)
-                IconButton(
-                  tooltip: '刷新${repo.name}',
-                  onPressed: _busy ? null : () => _refresh(repo),
-                  icon: _icon('repo:$id', CampusIcons.sync),
-                ),
-            ],
-          ),
-          Text(repo.url.host),
-          DotSeparatedText('$trust · $count 个扩展'),
-          if (_unavailable.contains(id)) const Text('目录不可用，请刷新'),
-          Wrap(
-            spacing: CampusGap.small,
-            runSpacing: CampusGap.small,
-            children: [
-              if (key != null)
-                TextButton.icon(
-                  onPressed: () => showCampusNotice(context, animeRepoFingerprint(key), title: 'SHA-256 公钥指纹'),
-                  icon: const CampusIcon(CampusIcons.key),
-                  label: const Text('查看指纹'),
-                ),
-              if (count > 0)
-                FilledButton.tonalIcon(
-                  onPressed: () => setState(() => expanded ? _expanded.remove(id) : _expanded.add(id)),
-                  icon: CampusIcon(expanded ? CampusIcons.collapse : CampusIcons.expand),
-                  label: Text(expanded ? '收起目录' : '浏览目录'),
-                ),
-            ],
-          ),
+          Row(spacing: 8, children: [
+            Expanded(child: Text(repo.name, style: Theme.of(context).textTheme.titleMedium)),
+            if (repo.trust != AnimeExtensionTrust.userImported) const CampusIcon(CampusIcons.next),
+          ]),
+          Wrap(spacing: 8, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+            EndpointTag(trust),
+            Text(_unavailable.contains(id) ? '目录不可用，请刷新' : '$count 个扩展'),
+          ]),
+          if (count > 0)
+            FilledButton.tonalIcon(
+              onPressed: () => setState(() => expanded ? _expanded.remove(id) : _expanded.add(id)),
+              icon: CampusIcon(expanded ? CampusIcons.collapse : CampusIcons.expand),
+              label: Text(expanded ? '收起目录' : '浏览目录'),
+            ),
         ],
       ),
     );
@@ -1273,7 +1341,7 @@ class _AnimeExtensionsPageState extends State<AnimeExtensionsPage> {
           Row(
             spacing: CampusGap.medium,
             children: [
-              _avatar(name, sameRepo ? prior : null, offer.iconUrl),
+              _avatar(name, sameRepo ? prior : null, (repoId: repoId, offer: offer)),
               Expanded(child: Text(name, style: Theme.of(context).textTheme.titleMedium)),
             ],
           ),

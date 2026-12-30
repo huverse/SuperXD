@@ -10,9 +10,12 @@ import 'package:superxd/domain/anime_kazumi_rule.dart';
 import 'package:superxd/domain/anime_plugin_models.dart';
 import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
+import 'package:superxd/domain/endpoint_route.dart';
+import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/gateway/anime/anime_extension_service.dart';
 import 'package:superxd/local/anime_plugin_store.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
@@ -22,6 +25,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_rule_test_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 
 import 'anime_ui_support.dart';
 import 'text_fit_support.dart';
@@ -96,7 +100,7 @@ class _Workspace extends FakeAnimeWorkspace
   final unavailable = <String>{};
   Completer<void>? refreshing;
   String? approved, rolledBack;
-  bool reject = false;
+  Object? reject;
   VoidCallback? atWrite;
   Completer<void>? fetching;
 
@@ -184,7 +188,7 @@ class _Workspace extends FakeAnimeWorkspace
     required bool Function() isCurrent,
   }) async {
     fetched.add((repo.repoId, keyId));
-    if (reject) throw const FormatException();
+    if (reject case final error?) throw error;
     await fetching?.future;
     if (!isCurrent()) throw const AnimeSourceChanged();
     if (adding) repos.add(repo);
@@ -199,7 +203,7 @@ class _Workspace extends FakeAnimeWorkspace
       changelog: '新增线路测速',
       lang: 'zh-CN',
       maxContentRating: 'teen',
-      iconUrl: null,
+      iconUrl: Uri.https('cdn.example.test', '/alpha.png'),
       version: offeredVersion,
       sha256: 'digest-$offeredVersion',
       compatible: true,
@@ -312,6 +316,18 @@ class _DiskWorkspace extends FakeAnimeWorkspace implements AnimeExtensionsPort {
   Future<void> close() async => engine.close();
 }
 
+class _IconWorkspace extends _Workspace implements AnimePluginIconPort {
+  final calls = <(String, String, String)>[];
+  int cancelled = 0;
+  @override
+  Future<Uint8List?> resolvePluginIcon(String repoId, String pluginId, String expectedPackageSha, {Future<void>? cancel}) async {
+    calls.add((repoId, pluginId, expectedPackageSha));
+    await cancel;
+    cancelled++;
+    return null;
+  }
+}
+
 class _Scene {
   _Scene(this.tester, {_Workspace? workspace}) : workspace = workspace ?? _Workspace();
 
@@ -323,6 +339,7 @@ class _Scene {
   Future<void> open({
     bool offline = false,
     Uri? center,
+    EndpointRoutePort? routes,
     double width = 360,
     String? incoming,
     AnimeAddRepoLink? link,
@@ -336,7 +353,7 @@ class _Scene {
     addTearDown(() => platform.setMockMethodCallHandler(SystemChannels.platform, null));
     service = AnimeService(
       workspace: offline ? FakeAnimeWorkspace() : workspace,
-      bindUi: center == null ? null : (_) => AnimeUiPorts(extensions: workspace, officialCenter: center),
+      bindUi: center == null ? null : (_) => AnimeUiPorts(extensions: workspace, officialCenter: center, endpointRoutes: routes),
     );
     addTearDown(service.dispose);
     await animePump(
@@ -418,6 +435,94 @@ void extensionsTests() {
     await scene.tap('SuperXD 插件中心');
     expect(scene.workspace.fetched, hasLength(1));
     expect(find.text('收起目录'), findsOneWidget);
+  });
+
+  testWidgets('动漫插件中心使用共享下载线路，两级面板同时随灰度撤回', (tester) async {
+    final scene = _Scene(tester);
+    final hub = EndpointRouteHub();
+    addTearDown(hub.dispose);
+    final center = Uri.parse(kOfficialPluginHubAnimeCatalogUrl);
+    await hub.selectMirror(EndpointHubMirrorId.cdn);
+    scene.workspace.repos.add(AnimePluginRepo(
+      repoId: kOfficialPluginHubAnimeRepoId, url: center, name: '示例中心',
+      trust: AnimeExtensionTrust.thirdPartyPinned, pinnedPublicKey: kOfficialPluginHubPublicKey,
+      enabled: true, updatedAt: DateTime.utc(2026),
+    ));
+    await scene.open(center: center, routes: hub);
+    await scene.tap('仓库');
+    await scene.tap('示例中心');
+    await scene.tap('下载线路');
+    expect(tester.widget<EndpointRouteSheet>(find.byType(EndpointRouteSheet)).groups.single.currentCandidateId, 'cdn');
+    expect(find.text('huverse.github.io/…'), findsOneWidget);
+    expect(scene.workspace.fetched, isEmpty);
+    final pending = scene.workspace.fetching = Completer<void>();
+    final refreshButton = find.descendant(of: find.byType(EndpointRouteSheet), matching: find.text('刷新目录'));
+    await tester.ensureVisible(refreshButton);
+    await tester.pumpAndSettle();
+    await tester.tap(refreshButton.hitTestable());
+    await tester.pump();
+    expect(find.descendant(of: find.byType(EndpointRouteSheet), matching: find.text('正在刷新')), findsOneWidget);
+    expect(scene.workspace.fetched, [(kOfficialPluginHubAnimeRepoId, null)]);
+    scene.service.dismissPages();
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(find.byType(EndpointRouteSheet), findsNothing);
+    expect(find.text('下载线路'), findsNothing);
+    expect(find.text('目录已刷新'), findsNothing);
+  });
+
+  testWidgets('第三方动漫仓库验签失败在详情原位标红，刷新成功后清除错误', (tester) async {
+    final scene = _Scene(tester);
+    scene.workspace.repos.add(AnimePluginRepo(
+      repoId: 'sample', url: Uri.https('catalog.example.test', '/anime'), name: '示例仓库',
+      trust: AnimeExtensionTrust.thirdPartyPinned, pinnedPublicKey: _publicKey,
+      enabled: true, updatedAt: DateTime.utc(2026),
+    ));
+    await scene.open();
+    await scene.tap('仓库');
+    await scene.tap('示例仓库');
+    final rejected = find.text('校验未通过，已拒绝新目录');
+    for (final failure in [const FormatException(), AnimePluginDigestMismatch(), StateError('本机写入失败')]) {
+      scene.workspace.reject = failure;
+      await scene.tap('刷新目录');
+      if (failure is FormatException || failure is AnimePluginDigestMismatch) {
+        expect(tester.widget<Text>(rejected).style?.color, CampusPalette.of(tester.element(rejected)).danger);
+      } else {
+        expect(rejected, findsNothing);
+      }
+      expect(find.text('下载线路'), findsNothing);
+      await scene.tap('刷新目录失败');
+    }
+    scene.workspace.reject = null;
+    await scene.tap('刷新目录');
+    expect(rejected, findsNothing);
+    expect(find.text('目录已刷新'), findsOneWidget);
+    await scene.tap('目录已刷新');
+    await scene.tap('公钥指纹');
+    expect(find.text(_fingerprint), findsOneWidget);
+  });
+
+  testWidgets('扩展图标按仓库和包摘要读取，刷新同版目录时取消旧请求并重验', (tester) async {
+    final workspace = _IconWorkspace();
+    final scene = _Scene(tester, workspace: workspace);
+    workspace.repos.add(AnimePluginRepo(
+      repoId: 'sample', url: Uri.https('catalog.example.test', '/anime'), name: '示例仓库',
+      trust: AnimeExtensionTrust.thirdPartyPinned, pinnedPublicKey: _publicKey,
+      enabled: true, updatedAt: DateTime.utc(2026),
+    ));
+    await scene.open();
+    await scene.tap('仓库');
+    await scene.tap('浏览目录');
+    const target = ('sample', 'alpha', 'digest-2');
+    expect(workspace.calls.where((call) => call == target), hasLength(1));
+    expect(workspace.calls.where((call) => call.$2 == 'star'), isEmpty);
+    await scene.tap('示例仓库');
+    expect(find.text('下载线路'), findsNothing);
+    await scene.tap('刷新目录');
+    await scene.tap('目录已刷新');
+    await scene.tap('关闭', tooltip: true);
+    expect(workspace.calls.where((call) => call == target), hasLength(2));
+    expect(workspace.cancelled, greaterThan(0));
   });
 
   testWidgets('外部链接无法替换插件中心指纹，拒绝时不能提交', (tester) async {
@@ -656,7 +761,11 @@ void extensionsTests() {
     expect(scene.workspace.refreshed, 1);
     expect(find.text('1 个可更新'), findsOneWidget);
     await scene.tap('仓库');
-    await scene.tap('刷新示例仓库', tooltip: true);
+    await scene.tap('示例仓库');
+    expect(find.text('下载线路'), findsNothing);
+    await scene.tap('刷新目录');
+    await scene.tap('目录已刷新');
+    await scene.tap('关闭', tooltip: true);
     expect(scene.workspace.fetched, [('sample', null)]);
     await scene.tap('仓库管理', tooltip: true);
     await scene.tap('移除示例仓库');
@@ -879,12 +988,14 @@ void extensionsTests() {
     final repo = scene.workspace.repos.single;
     expect(repo.trust, AnimeExtensionTrust.thirdPartyPinned);
     expect(repo.pinnedPublicKey, _publicKey);
-    expect(find.text('查看指纹'), findsOneWidget);
+    await scene.tap('示例仓库');
+    await scene.tap('公钥指纹');
+    expect(find.text(_fingerprint), findsOneWidget);
   });
 
   testWidgets('签名验证失败不记录仓库', (tester) async {
     final scene = _Scene(tester);
-    scene.workspace.reject = true;
+    scene.workspace.reject = const FormatException();
     await scene.open();
     await scene.repo();
     await scene.tap('确认添加');

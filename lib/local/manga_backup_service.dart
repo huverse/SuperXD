@@ -188,6 +188,7 @@ final class MangaBackupService {
     if (await FileSystemEntity.isLink(_shadow.path)) throw StateError('影子目录无效');
     // 鸿蒙 worker 用文件名索引连接，不能仅换目录。
     final copy = File(p.join(_shadow.path, 'manga_shadow_${_uuid.v4()}.db'));
+    // 从本机整库复制，只合并标准书库与侧车白名单，保留签名水位、待办、选线修订和封面中继授权。
     await _main.copy(copy.path);
     // 鸿蒙 RDB 自管日志。关闭后如仍有 WAL，须与数据库文件作为一组搬移。
     await _copySideFiles(_main, copy);

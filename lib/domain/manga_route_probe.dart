@@ -1,5 +1,46 @@
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+
+/// 按当前绑定读取匿名测速记录。准备绑定只访问本机，不交付服务器凭据。
+abstract interface class MangaEndpointPort implements EndpointRouteProvider {
+  Future<void> prepareRouteSnapshots(String instanceId);
+  List<EndpointGroupSnapshot> routeSnapshots(String instanceId);
+  Future<void> probeRouteCandidate(String instanceId, String groupId, String candidateId, {Future<void>? cancel});
+  Future<void> resetSourceRoutes(String instanceId, {required MangaPluginVersion expectedVersion});
+  int coverRevision(String instanceId);
+}
+
+/// 目录体检与图源行共用入口判定。读取章节的 metadata 请求不属于目录。
+bool mangaCatalogProbeGroup(MangaPluginRouteGroupDef group, {String? candidateId}) =>
+    group.kind != MangaPluginRouteKind.reader && group.kind != MangaPluginRouteKind.image &&
+    group.options.any((o) => (candidateId == null || o.value == candidateId) && o.purpose == 'metadata' && o.probeUri != null);
+
+/// 体检与图源行只认同一个当前候选。目录优先，全部仅手动时单列授权入口。
+MangaPluginRouteGroupDef? mangaHealthGroup(
+  List<MangaPluginRouteGroupDef> groups,
+  String? Function(String) current,
+) {
+  MangaPluginRouteGroupDef? first, active;
+  for (final group in groups) {
+    if (!group.options.any((o) => o.probeUri != null)) continue;
+    first ??= group;
+    final id = current(group.prefId);
+    if (!group.options.any((o) => o.value == id && o.probeUri != null)) continue;
+    if (mangaCatalogProbeGroup(group, candidateId: id)) return group;
+    active ??= group;
+  }
+  // 有声明的目标但当前项仅手选时，未测速归属该项，不擅自探测其他地址。
+  return active ?? first;
+}
+
+/// 旧包的手选偏好也可能叫 entry，诊断组不能覆盖真实偏好。
+String mangaEntryGroup(List<MangaPluginRouteGroupDef> groups) =>
+    groups.any((group) => group.prefId == 'entry') ? '@entry' : 'entry';
+
+// 手选项没有探测协议，沿用同组的协议构建线路键，不借用它的地址发请求。
+MangaPluginRouteOptionDef mangaRouteProtocol(MangaPluginRouteGroupDef group, MangaPluginRouteOptionDef option) =>
+    option.probeUri != null ? option : group.options.where((o) => o.probeUri != null).firstOrNull ?? option;
 
 /// 已声明时只采用扩展给出的探测目标。旧包按规则的原始路径前缀探测，不猜业务接口。
 List<MangaPluginRouteGroupDef> deriveMangaSourceRouteGroups(
@@ -119,11 +160,13 @@ final class MangaSourceRoutes {
 }
 
 enum MangaRouteHealth {
+  unprobed('未测速'),
   available('可用'),
   challengeRequired('需验证'),
   rateLimited('限流'),
   timeout('超时'),
   unavailable('不可用'),
+  unfinished('未测完'),
   blocked('联网已限制');
 
   const MangaRouteHealth(this.label);
@@ -141,6 +184,8 @@ final class MangaRouteProbeResult {
     this.reason = '',
     this.isCurrent = false,
     this.isRecommended = false,
+    this.evidence = EndpointEvidenceLevel.none,
+    this.failureClass = EndpointFailureClass.none,
     required this.checkedAt,
   });
 
@@ -153,6 +198,8 @@ final class MangaRouteProbeResult {
   final String reason;
   final bool isCurrent;
   final bool isRecommended;
+  final EndpointEvidenceLevel evidence;
+  final EndpointFailureClass failureClass;
   final DateTime checkedAt;
 
   MangaRouteProbeResult copyWith({bool? isCurrent, bool? isRecommended}) => MangaRouteProbeResult(
@@ -165,6 +212,8 @@ final class MangaRouteProbeResult {
     reason: reason,
     isCurrent: isCurrent ?? this.isCurrent,
     isRecommended: isRecommended ?? this.isRecommended,
+    evidence: evidence,
+    failureClass: failureClass,
     checkedAt: checkedAt,
   );
 }
@@ -195,6 +244,8 @@ final class MangaSourceRouteProbeReport {
     required this.checkedAt,
     this.autoSwitched = false,
     this.version,
+    this.packageRevision,
+    this.selectionRevision,
   });
 
   final String instanceId;
@@ -203,6 +254,8 @@ final class MangaSourceRouteProbeReport {
   final DateTime checkedAt;
   final bool autoSwitched;
   final MangaPluginVersion? version;
+  final String? packageRevision;
+  final int? selectionRevision;
 }
 
 final class MangaSourceHealthSummary {
@@ -215,6 +268,7 @@ final class MangaSourceHealthSummary {
     required this.totalRoutes,
     required this.summary,
     required this.checkedAt,
+    this.routeKey,
   });
 
   final String instanceId;
@@ -225,4 +279,5 @@ final class MangaSourceHealthSummary {
   final int totalRoutes;
   final String summary;
   final DateTime checkedAt;
+  final EndpointRouteKey? routeKey;
 }

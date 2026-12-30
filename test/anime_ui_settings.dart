@@ -3,10 +3,14 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:superxd/domain/anime_bangumi_routes.dart';
+import 'package:superxd/domain/anime_catalog.dart' show AnimeCatalogFailure, AnimeGatewayError;
 import 'package:superxd/domain/anime_maintenance_models.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/endpoint_route.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -14,6 +18,8 @@ import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_settings_page.dart';
@@ -24,6 +30,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_port.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_shader_assets.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 import 'package:superxd/toolbox/cinema/cinema_player_controls.dart' show CinemaFit;
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 
 import 'anime_ui_settings_shield.dart' show shieldTests;
 import 'anime_ui_support.dart';
@@ -99,6 +106,69 @@ class _Store extends Fake implements AnimeGatewayPort, CinemaModePrefStore, Anim
   Future<void> close() async {}
 }
 
+class _NetworkStore extends _Store implements AnimeBangumiRoutePort, AnimeExtensionsPort, AnimeSettingsUpdater {
+  @override
+  AnimeSettings get currentSettings => saved;
+  @override
+  Future<void> updateSettings(AnimeSettings Function(AnimeSettings) change) => saveSettings(change(saved));
+
+  DateTime? cooldown;
+  final observations = StreamController<void>.broadcast();
+  final probes = <String?>[];
+  int cancelled = 0;
+  bool denied = false;
+  (int, DateTime)? measured;
+
+  void observe(int latency) {
+    measured = (latency, DateTime.now().toUtc());
+    observations.add(null);
+  }
+
+  @override
+  Future<List<AnimeExtensionItem>> installedSources() async =>
+      List.generate(12, (i) => AnimeExtensionItem(id: 'source$i', name: '番源$i', enabled: true));
+
+  @override
+  Stream<void> get changes => observations.stream;
+
+  @override
+  List<EndpointGroupSnapshot> get bangumiGroups {
+    final groups = defaultBangumiGroups(saved);
+    if (measured == null) return groups;
+    final catalog = groups.first;
+    final (latency, now) = measured!;
+    return [
+      EndpointGroupSnapshot(
+        scope: catalog.scope, serviceId: catalog.serviceId, groupId: catalog.groupId, label: catalog.label,
+        currentCandidateId: catalog.currentCandidateId, selectionOrigin: catalog.selectionOrigin,
+        selectionRevision: catalog.selectionRevision, lastProbedAt: now,
+        candidates: [
+          for (final c in catalog.candidates)
+            if (c.candidateId == catalog.currentCandidateId)
+              EndpointCandidateSnapshot(
+                candidateId: c.candidateId, label: c.label, host: c.host, retryAfter: cooldown,
+                status: cooldown == null ? EndpointHealthStatus.available : EndpointHealthStatus.rateLimited,
+                rttMs: latency, evidence: EndpointEvidenceLevel.contentVerified, probedAt: now,
+              )
+            else c,
+        ],
+      ),
+      groups.last,
+    ];
+  }
+
+  @override
+  Future<void> probeBangumiRoutes({String? candidateId, required Future<void> cancel}) async {
+    probes.add(candidateId);
+    if (denied) throw const AnimeCatalogFailure(AnimeGatewayError.denied);
+    await cancel;
+    cancelled++;
+  }
+
+  @override
+  Future<void> close() => observations.close();
+}
+
 class _ClearingStore extends _Store {
   final clearing = Completer<void>();
   bool inProgress = false;
@@ -156,8 +226,7 @@ class _CoverService extends AnimeService {
   }
 }
 
-Future<_Store> _open(WidgetTester tester, {bool dark = false}) async {
-  final store = _Store();
+Future<void> _open(WidgetTester tester, _Store store, {bool dark = false}) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(360, 720);
   addTearDown(tester.view.reset);
@@ -172,7 +241,6 @@ Future<_Store> _open(WidgetTester tester, {bool dark = false}) async {
     ),
   );
   await tester.pumpAndSettle();
-  return store;
 }
 
 Future<void> _select(WidgetTester tester, String label, [String? option]) async {
@@ -203,10 +271,18 @@ void _settingsTest(
   String name,
   Future<void> Function(WidgetTester tester, _Store store) exercise, {
   bool dark = false,
+}) => _testWithStore(name, _Store.new, exercise, dark: dark);
+
+void _testWithStore<T extends _Store>(
+  String name,
+  T Function() create,
+  Future<void> Function(WidgetTester tester, T store) exercise, {
+  bool dark = false,
 }) {
   testWidgets(name, (tester) async {
-    final store = await _open(tester, dark: dark);
+    final store = create();
     try {
+      await _open(tester, store, dark: dark);
       await exercise(tester, store);
     } finally {
       if (store.pending case final pending? when !pending.isCompleted) pending.complete();
@@ -216,7 +292,303 @@ void _settingsTest(
   });
 }
 
-void main() => settingsTests();
+void main() {
+  settingsTests();
+  bangumiRouteTests();
+}
+
+void bangumiRouteTests() {
+  const entry = 'Bangumi 线路与测速';
+  const disabled = '仅官方模式下停用';
+  final sheet = find.byType(EndpointRouteSheet);
+  Finder inside(Finder finder) => find.descendant(of: sheet, matching: finder);
+  Finder option(AnimeBangumiHostMode mode) => inside(find.byKey(ValueKey(mode)));
+  void networkTest(
+    String name,
+    Future<void> Function(WidgetTester, _NetworkStore) exercise, {
+    bool dark = false,
+  }) => _testWithStore(name, _NetworkStore.new, (tester, store) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await exercise(tester, store);
+  }, dark: dark);
+
+  networkTest('搜索按别名定位线路和中继，两张卡间隔 12dp，打开不测速', (tester, store) async {
+    for (final (words, target) in [
+      ('Bangumi 线路 测速 接口 镜像 API CDN 大陆优先', 'bangumiRoutes'),
+      ('封面 海报 中继 图床 wsrv', 'coverRelay'),
+    ]) {
+      for (final word in words.split(' ')) {
+        await tester.enterText(find.byType(TextField), word);
+        await tester.pumpAndSettle();
+        expect(find.byKey(ValueKey('setting-hit-$target')), findsOneWidget, reason: word);
+      }
+    }
+    await _select(tester, '封面大陆中继');
+    final cards = find.byType(CampusSettingGroup);
+    expect(cards, findsNWidgets(2));
+    expect(tester.getTopLeft(cards.last).dy - tester.getBottomLeft(cards.first).dy, 12);
+    expect(find.descendant(of: cards.first, matching: find.text('番源管理')), findsOneWidget);
+    expect(find.text('12个'), findsOneWidget);
+    for (final label in [entry, '访问方式', '公共目录镜像', '封面大陆中继']) {
+      expect(find.descendant(of: cards.last, matching: find.text(label)), findsOneWidget);
+    }
+    expect(findDotted('自动 · 未测速'), findsOneWidget);
+    expect(find.text('官方图床连不上时使用'), findsOneWidget);
+    expect(store.probes, isEmpty);
+    expect(store.writes, 0);
+  });
+
+  networkTest('360dp 大字号访问方式四格同步，官方模式保留并停用镜像与中继', (tester, store) async {
+    const mirror = 'https://catalog.example.org/bgm/api';
+    await store.service.updateSettings((s) => s.copyWith(bangumiMirror: mirror));
+    await _select(tester, '番源与网络');
+    await _select(tester, '访问方式', '大陆优先');
+    await _select(tester, entry);
+    expect(tester.widget<EndpointRouteSheet>(sheet).subtitle, 'Bangumi');
+    expect(inside(find.text('优先用已核验的大陆可达线路')), findsOneWidget);
+    expect(inside(find.text('镜像可收到搜索词和筛选条件，账号授权只发给官方')), findsOneWidget);
+    expect(inside(find.textContaining('不支持评论，评论仍走官方')), findsOneWidget);
+    expect(inside(find.textContaining('部分接口未核实')), findsWidgets);
+    expect(tester.widget<EndpointRouteSheet>(sheet).groups.map((g) => g.label), ['公共目录', '封面']);
+    final boxes = [for (final m in AnimeBangumiHostMode.values) tester.getRect(option(m))];
+    expect(boxes.map((b) => b.height), everyElement(48));
+    expect(boxes.map((b) => b.width), everyElement(152));
+    for (final m in AnimeBangumiHostMode.values) {
+      final surface = find.descendant(of: option(m), matching: find.byType(CampusGlassButtonSurface));
+      expect(tester.getSize(surface).height, 38);
+    }
+    expect(boxes[0].top, boxes[1].top);
+    expect(boxes[2].top, boxes[3].top);
+    expect(boxes[2].left, boxes[0].left);
+    expect(boxes[3].left - boxes[2].right, 8);
+    expect(boxes[2].top - boxes[0].bottom, 8);
+    expect(store.probes, isEmpty);
+    await tester.tap(option(AnimeBangumiHostMode.official));
+    await tester.pumpAndSettle();
+    expect(store.saved.bangumiHostMode, AnimeBangumiHostMode.official);
+    expect(inside(find.text('只连 Bangumi 官方，不用镜像和中继')), findsOneWidget);
+    expect(inside(find.text(disabled)), findsNWidgets(3));
+    for (final name in ['内置镜像', '自选镜像', '大陆中继']) {
+      final probe = inside(find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '重新测速 $name'));
+      expect(tester.widget<IconButton>(probe).onPressed, isNull);
+      final row = inside(find.text(name));
+      await tester.ensureVisible(row);
+      await tester.pumpAndSettle();
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+      expect(find.text('开启封面大陆中继？'), findsNothing);
+      expect(store.saved.bangumiPinnedApiCandidate, isEmpty);
+      expect(store.saved.bangumiPinnedCoverCandidate, isEmpty);
+    }
+    await tester.tap(inside(find.text('重新测速')));
+    await tester.pump();
+    expect(inside(find.text('停止 0/3')), findsOneWidget);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(store.cancelled, 1);
+    await _back(tester);
+    expect(find.text('仅官方'), findsOneWidget);
+    expect(find.text(disabled), findsNWidgets(2));
+    expect(store.saved.bangumiMirror, mirror);
+    expect(store.probes, [null]);
+    await _select(tester, '访问方式', '自动');
+    expect(find.text(mirror), findsOneWidget);
+  }, dark: true);
+
+  networkTest('摘要只接收观察流，300ms 和 950ms 都用提示色，无胶囊且不写偏好', (tester, store) async {
+    await _select(tester, '番源与网络');
+    for (final latency in [299, 300, 950]) {
+      store.observe(latency);
+      await tester.pumpAndSettle();
+      final summary = findDotted('自动 · 官方 next · ${latency}ms');
+      final palette = CampusPalette.of(tester.element(summary));
+      final style = tester.widget<DotSeparatedText>(summary).style!;
+      expect(style.color, latency < 300 ? palette.onSurfaceVariant : palette.attentionText);
+      expect(tester.getTopLeft(summary).dy, greaterThanOrEqualTo(tester.getBottomLeft(find.text(entry)).dy));
+      expect(find.byType(EndpointHealthPill), findsNothing);
+    }
+    expect(store.probes, isEmpty);
+    expect(store.writes, 0);
+  });
+
+  networkTest('切线路和封面分开保存，未启用的中继要确认，恢复自动同时清除手选', (tester, store) async {
+    await _select(tester, '番源与网络');
+    await _select(tester, entry);
+    await _select(tester, '内置镜像');
+    expect(store.saved.bangumiPinnedApiCandidate, BangumiCandidate.builtin);
+    await _select(tester, '大陆中继');
+    expect(find.text('开启封面大陆中继？'), findsOneWidget);
+    await _select(tester, '取消');
+    expect(store.saved.bangumiPinnedCoverCandidate, isEmpty);
+    expect(store.saved.coverRelayConsentGiven, isFalse);
+    await _select(tester, '大陆中继');
+    await _select(tester, '开启');
+    expect(store.saved.coverRelayConsentGiven && store.saved.coverRelayEnabled, isTrue);
+    expect(store.saved.bangumiPinnedCoverCandidate, BangumiCandidate.wsrv);
+    expect(store.saved.bangumiPinnedApiCandidate, BangumiCandidate.builtin);
+    for (final (group, candidate, api, cover) in [
+      ('公共目录', '内置镜像', '', BangumiCandidate.wsrv),
+      ('封面', '大陆中继', BangumiCandidate.builtin, ''),
+    ]) {
+      final reset = inside(find.byTooltip('恢复自动 · $group'));
+      await tester.ensureVisible(reset);
+      await tester.pumpAndSettle();
+      await tester.tap(reset);
+      await tester.pumpAndSettle();
+      expect(store.saved.bangumiPinnedApiCandidate, api);
+      expect(store.saved.bangumiPinnedCoverCandidate, cover);
+      expect(store.saved.coverRelayEnabled, isTrue);
+      await _select(tester, candidate);
+    }
+    await tester.tap(inside(find.text('恢复自动')).hitTestable());
+    await tester.pumpAndSettle();
+    expect(store.saved.bangumiPinnedApiCandidate, isEmpty);
+    expect(store.saved.bangumiPinnedCoverCandidate, isEmpty);
+    expect(store.saved.coverRelayEnabled, isTrue);
+    expect(store.probes, isEmpty);
+  });
+
+  networkTest('当前目录限流时仍可测其它候选，冷却站不进入进度分母', (tester, store) async {
+    store.cooldown = DateTime.now().add(const Duration(minutes: 1));
+    store.observe(150);
+    await _select(tester, '番源与网络');
+    await _select(tester, entry);
+    await tester.tap(inside(find.text('重新测速')));
+    await tester.pump();
+    expect(inside(find.text('停止 0/3')), findsOneWidget);
+    await tester.tap(inside(find.text('停止 0/3')));
+    await tester.pumpAndSettle();
+    expect(store.cancelled, 1);
+  });
+
+  networkTest('排队写入时另一入口改址，不把旧自选手选交给新站', (tester, store) async {
+    await store.service.updateSettings((s) => s.copyWith(bangumiMirror: 'https://catalog.example.org/bgm/api'));
+    await _select(tester, '番源与网络');
+    await _select(tester, entry);
+    final row = inside(find.text('自选镜像'));
+    await tester.ensureVisible(row);
+    await tester.pumpAndSettle();
+    store.saved = store.saved.copyWith(bangumiMirror: 'https://new.example.org');
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    expect(store.saved.bangumiPinnedApiCandidate, isEmpty);
+    expect(store.saved.bangumiMirror, 'https://new.example.org');
+    expect(find.text('设置未保存，请重试'), findsOneWidget);
+  });
+
+  networkTest('联网受限时明确反馈，退出测速进度，偏好不变', (tester, store) async {
+    store.denied = true;
+    await _select(tester, '番源与网络');
+    await _select(tester, entry);
+    await tester.tap(inside(find.text('重新测速')));
+    await tester.pumpAndSettle();
+    expect(find.text('联网受限'), findsOneWidget);
+    expect(inside(find.text('重新测速')), findsOneWidget);
+    expect(store.probes, [null]);
+    expect(store.writes, 0);
+  });
+
+  networkTest('手选写入未完成时阻止关闭，失败后保留原线路并可重试', (tester, store) async {
+    await _select(tester, '番源与网络');
+    await _select(tester, entry);
+    final row = inside(find.text('官方 API'));
+    await tester.ensureVisible(row);
+    await tester.pumpAndSettle();
+    final pending = store.pending = Completer<void>();
+    store.reject = true;
+    await tester.tap(row);
+    await tester.pump();
+    expect(tester.widget<EndpointRouteSheet>(sheet).savingCandidate, ('catalog', BangumiCandidate.api));
+    await tester.binding.handlePopRoute();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(tester.widget<EndpointRouteSheet>(sheet).groups.first.currentCandidateId, BangumiCandidate.next);
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(store.saved.bangumiPinnedApiCandidate, isEmpty);
+    expect(find.text('设置未保存，请重试'), findsOneWidget);
+    store.reject = false;
+    await _select(tester, '官方 API');
+    expect(store.saved.bangumiPinnedApiCandidate, BangumiCandidate.api);
+    expect(store.writes, 2);
+  });
+
+  networkTest('中继开关只反映已提交的授权，关闭后再次开启无需确认', (tester, store) async {
+    bool enabled() => tester.widget<CampusSwitchTile>(find.byType(CampusSwitchTile)).value;
+    await _select(tester, '番源与网络');
+    expect(enabled(), isFalse);
+    await _select(tester, '封面大陆中继');
+    expect(store.writes, 0);
+    expect(find.text('你的 IP 地址和公开图片路径'), findsOneWidget);
+    await _select(tester, '取消');
+    expect(enabled(), isFalse);
+    expect(store.writes, 0);
+    await _select(tester, '封面大陆中继');
+    store.reject = true;
+    await _select(tester, '开启');
+    expect(store.saved.coverRelayConsentGiven, isFalse);
+    expect(enabled(), isFalse);
+    store.reject = false;
+    await _select(tester, '封面大陆中继');
+    final pending = store.pending = Completer<void>();
+    await tester.tap(find.text('开启'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(store.writes, 2);
+    expect(enabled(), isFalse);
+    expect(store.saved.coverRelayConsentGiven, isFalse);
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(enabled(), isTrue);
+    await _select(tester, '封面大陆中继');
+    expect(enabled(), isFalse);
+    expect(store.saved.coverRelayConsentGiven, isTrue);
+    await _select(tester, '封面大陆中继');
+    expect(enabled(), isTrue);
+    expect(store.writes, 4);
+  });
+
+  networkTest('整组测速与单行复测可取消，灰度撤回同时收起线路和同意弹层', (tester, store) async {
+    await _select(tester, '番源与网络');
+    await _select(tester, entry);
+    int changes = 0;
+    store.service.addListener(() => changes++);
+    await tester.tap(inside(find.text('重新测速')));
+    await tester.pump();
+    expect(store.probes, [null]);
+    expect(inside(find.text('停止 0/4')), findsOneWidget);
+    store.observe(142);
+    await tester.pump();
+    await tester.pump();
+    expect(inside(find.text('停止 1/4')), findsOneWidget);
+    expect(store.writes, 0);
+    await tester.tap(inside(find.textContaining('停止 ')));
+    await tester.pumpAndSettle();
+    expect(store.cancelled, 1);
+    final single = inside(find.byTooltip('重新测速 官方 API'));
+    await tester.ensureVisible(single);
+    await tester.pumpAndSettle();
+    await tester.tap(single);
+    await tester.pump();
+    expect(store.probes, [null, BangumiCandidate.api]);
+    expect(changes, 0);
+    store.service.dismissPages();
+    await tester.pumpAndSettle();
+    expect(store.cancelled, 2);
+    expect(sheet, findsNothing);
+    expect(find.text('动漫设置'), findsOneWidget);
+    await _select(tester, '番源与网络');
+    await _select(tester, entry);
+    await _select(tester, '大陆中继');
+    expect(find.text('开启封面大陆中继？'), findsOneWidget);
+    store.service.dismissPages();
+    await tester.pumpAndSettle();
+    expect(sheet, findsNothing);
+    expect(find.text('开启封面大陆中继？'), findsNothing);
+    expect(store.writes, 0);
+  });
+}
 
 void settingsTests() {
   shieldTests();
@@ -434,9 +806,9 @@ void settingsTests() {
     expect(store.clears, 0);
   });
 
-  _settingsTest('公共目录按设备选择访问方式，无效镜像不写入', (tester, store) async {
+  _settingsTest('公共目录按设备选择访问方式，无效镜像不写入，保存失败保留草稿和行内错误', (tester, store) async {
     await _select(tester, '番源与网络');
-    await _select(tester, '访问方式', 'API 优先');
+    await _select(tester, '访问方式', 'API优先');
     expect(store.saved.bangumiHostMode, AnimeBangumiHostMode.apiFirst);
     await _select(tester, '公共目录镜像');
     await tester.enterText(find.byType(TextFormField), 'http://example.org');
@@ -445,6 +817,13 @@ void settingsTests() {
     expect(find.text('请检查公网 HTTPS 地址和镜像路径'), findsOneWidget);
     expect(store.saved.bangumiMirror, isEmpty);
     await tester.enterText(find.byType(TextFormField), 'https://catalog.example.org/bgm/api');
+    store.reject = true;
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(store.saved.bangumiMirror, isEmpty);
+    expect(tester.widget<EditableText>(find.byType(EditableText)).controller.text, 'https://catalog.example.org/bgm/api');
+    expect(find.descendant(of: find.byType(TextFormField), matching: find.text('设置未保存，请重试')), findsOneWidget);
+    store.reject = false;
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
     expect(store.saved.bangumiMirror, 'https://catalog.example.org/bgm/api');
@@ -574,7 +953,7 @@ void settingsTests() {
     }
   });
 
-  _settingsTest('带副标题的访问方式按整行居中，文字和图标沿用分组网格', (tester, store) async {
+  _settingsTest('访问方式按整行居中，文字和图标沿用分组网格', (tester, store) async {
     await _select(tester, '番源与网络');
     final row = find.byKey(const ValueKey('setting-host'));
     final arrow = find.descendant(

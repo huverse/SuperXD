@@ -3,29 +3,42 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/foundation.dart' show ChangeNotifier, TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/services.dart' show MethodCall, MethodChannel, PlatformException;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:path/path.dart' as path;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:superxd/app_anime_binding.dart';
 import 'package:superxd/device/anime_media_resolver.dart';
 import 'package:superxd/device/anime_signed_verifier.dart';
 import 'package:superxd/device/signed_content.dart';
+import 'package:superxd/domain/anime_bangumi_routes.dart' show allowAnimePoster, animeCoverRelayUri;
 import 'package:superxd/domain/anime_media_resolve.dart';
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_plugin_models.dart' show AnimeExtensionTrust, AnimePluginRepo;
 import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_download_queue.dart';
+import 'package:superxd/gateway/anime/anime_extension_service.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
 import 'package:superxd/gateway/anime/anime_source_router.dart';
 import 'package:superxd/gateway/anime/anime_syncplay_client.dart';
+import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/local/anime_offline_store.dart';
+import 'package:superxd/local/anime_plugin_package.dart';
+import 'package:superxd/local/anime_plugin_store.dart';
 import 'package:superxd/local/anime_sync_vault.dart';
 import 'package:superxd/local/anime_tracker_vault.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 
+import 'anime_extension_router_test.dart' show animeManifest;
 import 'content_signing_support.dart';
 
 class _Policy extends ChangeNotifier implements NetworkPolicy {
@@ -147,6 +160,303 @@ void main() {
     addTearDown(workspace.close);
     return workspace;
   }
+
+  test('测速走 Hub，覆盖双组且只访问授权目标，进入和测速都不改偏好', () async {
+    final hub = EndpointRouteHub();
+    addTearDown(hub.dispose);
+    final png = await File('test/fixtures/manga_native/page.png').readAsBytes();
+    final calls = <Uri>[];
+    final workspace = await openAnimeGatewayWorkspace(root, network: policy, routeHub: hub,
+        createClient: () => MockClient((request) async {
+      final uri = request.url;
+      calls.add(uri);
+      expect(request.headers.containsKey('Authorization'), isFalse);
+      expect(request.headers.containsKey('Cookie'), isFalse);
+      expect(request.followRedirects, isFalse);
+      if (uri.host == 'wsrv.nl' || uri.host == 'lain.bgm.tv') return http.Response.bytes(png, 200);
+      return http.Response('{"id":8,"type":2,"name":"demo"}', 200);
+    }));
+    addTearDown(workspace.close);
+    final routes = bindAnimeGatewayUi(workspace).bangumiRoutes!;
+    expect(routes, same(workspace));
+    expect(AnimeUiPorts.fromWorkspace(workspace).bangumiRoutes, same(routes));
+    expect(routes.bangumiGroups.map((group) => group.label), ['公共目录', '封面']);
+    expect(calls, isEmpty);
+    final observations = <List<EndpointCandidateSnapshot>>[];
+    final subscription = routes.changes.listen((_) {
+      observations.add(routes.bangumiGroups.expand((group) => group.candidates).toList());
+    });
+    addTearDown(subscription.cancel);
+    final stop = Completer<void>();
+    Future<void> probe(AnimeSettings settings, List<String> hosts) async {
+      await workspace.saveSettings(settings);
+      final before = workspace.currentSettings;
+      calls.clear();
+      observations.clear();
+      await routes.probeBangumiRoutes(cancel: stop.future);
+      await Future<void>.delayed(Duration.zero);
+      expect(workspace.currentSettings, same(before));
+      expect(calls.map((url) => url.host), unorderedEquals(hosts));
+      expect(observations.any((rows) => rows.any((row) => row.isProbing)), isTrue);
+      final finalRows = observations.last.where((row) => hosts.contains(row.host));
+      expect(finalRows.every((row) => !row.isProbing && row.evidence == EndpointEvidenceLevel.contentVerified), isTrue);
+    }
+
+    const official = ['next.bgm.tv', 'api.bgm.tv', 'lain.bgm.tv'];
+    final extended = [
+      ...official, 'api.bgmapi.com', 'mirror.example.org',
+      for (final row in routes.bangumiGroups.first.candidates)
+        if (row.candidateId == BangumiCandidate.edge) row.host,
+    ];
+    const initial = AnimeSettings(bangumiMirror: 'https://mirror.example.org', bangumiPinnedApiCandidate: 'custom',
+        bangumiPinnedCoverCandidate: 'wsrv', coverRelayEnabled: true);
+    await probe(initial, extended);
+    final enabled = initial.copyWith(coverRelayEnabled: true, coverRelayConsentGiven: true);
+    await probe(enabled, [...extended, 'wsrv.nl']);
+    expect(routes.bangumiGroups.map((group) => group.currentCandidateId), ['custom', 'wsrv']);
+    final url = calls.singleWhere((url) => url.host == 'wsrv.nl');
+    expect(url.queryParameters['url'], calls.singleWhere((url) => url.host == 'lain.bgm.tv').toString());
+    await probe(enabled.copyWith(bangumiHostMode: AnimeBangumiHostMode.official), official);
+    expect(routes.bangumiGroups.map((group) => group.currentCandidateId), ['next', 'lain']);
+    calls.clear();
+    for (final id in ['custom', 'edge', 'builtin', 'wsrv', 'invalid']) {
+      await routes.probeBangumiRoutes(candidateId: id, cancel: stop.future);
+    }
+    await routes.probeBangumiRoutes(cancel: Future<void>.value());
+    expect(calls, isEmpty);
+    policy.deny(NetworkService.animeBrowse);
+    await expectLater(routes.probeBangumiRoutes(cancel: stop.future), _denied);
+    expect(calls, isEmpty);
+  });
+
+  test('另一入口手选后同步设置与海报授权，单独收到健康读数不刷新服务或桌面卡', () async {
+    final first = await open(), second = await open();
+    var publications = 0, notifications = 0;
+    final service = AnimeService(workspace: first, bindUi: (_) => AnimeUiPorts(
+      bangumiRoutes: first, publishAnimeWidget: () async { publications++; },
+    ));
+    addTearDown(service.close);
+    expect(await service.load(), isTrue);
+    service.addListener(() { notifications++; });
+    final initialPublications = publications;
+    await second.updateSettings((s) => s.copyWith(
+      bangumiPinnedApiCandidate: BangumiCandidate.builtin,
+      bangumiPinnedCoverCandidate: BangumiCandidate.wsrv,
+      coverRelayEnabled: true, coverRelayConsentGiven: true,
+    ));
+    await Future<void>.delayed(Duration.zero);
+    expect(service.settings.bangumiPinnedApiCandidate, BangumiCandidate.builtin);
+    expect(service.settings.allowCoverRelay, isTrue);
+    final afterSelection = notifications;
+    expect(afterSelection, greaterThan(0));
+    second.onCoverNetwork(Uri.parse('https://lain.bgm.tv/pic/m/1.jpg'),
+        const Duration(milliseconds: 20), EndpointFailureClass.none, 200, null);
+    await Future<void>.delayed(Duration.zero);
+    expect(notifications, afterSelection);
+    await second.updateSettings((s) => s.copyWith(bangumiHostMode: AnimeBangumiHostMode.official));
+    await Future<void>.delayed(Duration.zero);
+    expect(service.settings.allowCoverRelay, isFalse);
+    expect(publications, initialPublications);
+  });
+
+  test('封面测速拒绝跨站跳转和坏首帧，不接受已失效的图片读数', () async {
+    final hub = EndpointRouteHub();
+    addTearDown(hub.dispose);
+    final calls = <Uri>[];
+    final workspace = await openAnimeGatewayWorkspace(root, network: policy, routeHub: hub,
+        createClient: () => MockClient((request) async {
+      calls.add(request.url);
+      if (calls.length == 1) {
+        return http.Response('', 302, headers: {'location': 'https://wsrv.nl/'}, isRedirect: true);
+      }
+      if (calls.length == 3) return http.Response('', 403);
+      if (calls.length == 4) return http.Response('<html>captcha</html>', 503);
+      return http.Response('invalid image', 200);
+    }));
+    addTearDown(workspace.close);
+    await workspace.saveSettings(const AnimeSettings(bangumiHostMode: AnimeBangumiHostMode.official));
+    final stop = Completer<void>();
+    Future<void> probe() => workspace.probeBangumiRoutes(candidateId: 'lain', cancel: stop.future);
+    EndpointCandidateSnapshot reading() => workspace.bangumiGroups.last.candidates.first;
+    await probe();
+    expect(reading().failureClass, EndpointFailureClass.httpRejected);
+    await probe();
+    expect(reading().failureClass, EndpointFailureClass.corruptContent);
+    await probe();
+    expect(reading().failureClass, EndpointFailureClass.authRejected);
+    await probe();
+    expect(reading().failureClass, EndpointFailureClass.challengeRequired);
+    expect(calls.map((url) => url.host), List.filled(4, 'lain.bgm.tv'));
+    final previous = workspace.onCoverNetwork;
+    hub.onNetworkChanged();
+    previous(calls.first, const Duration(milliseconds: 10), EndpointFailureClass.none, 200, null);
+    expect(reading().invalidated, isTrue);
+    workspace.onCoverNetwork(calls.first, const Duration(milliseconds: 950), EndpointFailureClass.none, 200, null);
+    expect(reading().isSlow, isTrue);
+    expect(reading().evidence, EndpointEvidenceLevel.contentVerified);
+    await workspace.saveSettings(const AnimeSettings(coverRelayEnabled: true, coverRelayConsentGiven: true));
+    await workspace.probeBangumiRoutes(candidateId: 'wsrv', cancel: stop.future);
+    expect(workspace.bangumiGroups.last.candidates.last.status, EndpointHealthStatus.verificationFailed);
+    await workspace.updateSettings((s) => s.copyWith(coverRelayEnabled: false));
+    expect(workspace.bangumiGroups.last.candidates.last.status, EndpointHealthStatus.unknown);
+  });
+
+  test('封面 429 的冷却沿用 Retry-After，同站在途成功不重置冷却', () async {
+    var now = DateTime.utc(2026);
+    final hub = EndpointRouteHub(clock: () => now);
+    addTearDown(hub.dispose);
+    final sent = Completer<void>(), reply = Completer<http.Response>();
+    final workspace = await openAnimeGatewayWorkspace(root, network: policy, routeHub: hub,
+        createClient: () => MockClient((request) async {
+      sent.complete();
+      return reply.future;
+    }));
+    addTearDown(workspace.close);
+    final catalog = AnimeCatalogBinding(workspace);
+    final probe = workspace.probeBangumiRoutes(candidateId: 'lain', cancel: Completer<void>().future);
+    await sent.future.timeout(_deadline);
+    final target = Uri.parse('https://lain.bgm.tv/pic/m/1.jpg');
+    expect(catalog.canSendCover(target), isTrue);
+    catalog.onCoverNetwork(target, Duration.zero, EndpointFailureClass.rateLimited, 429, '80');
+    catalog.onCoverNetwork(target, Duration.zero, EndpointFailureClass.none, 200, null);
+    catalog.onCoverNetwork(target, Duration.zero, EndpointFailureClass.rateLimited, 429, '30');
+    reply.complete(http.Response.bytes(await File('test/fixtures/manga_native/page.png').readAsBytes(), 200));
+    await probe.timeout(_deadline);
+    expect(workspace.bangumiGroups.last.candidates.first.isProbing, isFalse);
+    await workspace.saveSettings(const AnimeSettings(coverRelayEnabled: true, coverRelayConsentGiven: true));
+    now = now.add(const Duration(seconds: 79));
+    expect(catalog.canSendCover(target.replace(path: '/pic/l/2.jpg')), isFalse);
+    expect(workspace.bangumiGroups.last.candidates.first.retryAfter, now.add(const Duration(seconds: 1)));
+    now = now.add(const Duration(seconds: 1));
+    expect(catalog.canSendCover(target), isTrue);
+  });
+
+  test('另一句柄停用中继立即取消在途测速，迟到结果不能复活读数', () async {
+    final sent = Completer<void>(), reply = Completer<http.Response>();
+    http.Client client() => MockClient((request) async {
+      expect(request.url.host, 'wsrv.nl');
+      sent.complete();
+      return reply.future;
+    });
+    final first = await openAnimeGatewayWorkspace(root, network: policy, createClient: client);
+    final second = await openAnimeGatewayWorkspace(root, network: policy, createClient: client);
+    addTearDown(first.close);
+    addTearDown(second.close);
+    await first.saveSettings(const AnimeSettings(coverRelayEnabled: true, coverRelayConsentGiven: true));
+    final stopped = first.coverCancel;
+    final observation = first.onCoverNetwork;
+    final pending = first.probeBangumiRoutes(candidateId: 'wsrv', cancel: Completer<void>().future);
+    await sent.future.timeout(_deadline);
+    await second.updateSettings((s) => s.copyWith(coverRelayEnabled: false));
+    await Future.wait([stopped, pending]).timeout(_deadline);
+    reply.complete(http.Response('', 503));
+    await second.updateSettings((s) => s.copyWith(coverRelayEnabled: true));
+    observation(Uri.parse('https://lain.bgm.tv/pic/m/1.jpg'), Duration.zero, EndpointFailureClass.none, 200, null);
+    await Future<void>.delayed(Duration.zero);
+    expect(first.bangumiGroups.last.candidates.every((row) => row.status == EndpointHealthStatus.unknown), isTrue);
+  });
+
+  test('停用中继或切仅官方时在写盘完成前立即撤回在途请求，写盘失败自动恢复旧策略与代次', () async {
+    final hub = EndpointRouteHub();
+    addTearDown(hub.dispose);
+    var wsrvRequests = 0;
+    final sent = Completer<void>(), reply = Completer<http.Response>();
+    Completer<void>? saveGate;
+    var failSave = false;
+    final workspace = await openAnimeGatewayWorkspace(
+      root,
+      network: policy,
+      routeHub: hub,
+      createClient: () => MockClient((request) async {
+        if (request.url.host == 'wsrv.nl') wsrvRequests++;
+        if (!sent.isCompleted) sent.complete();
+        return reply.future;
+      }),
+      onSaveSettings: (_) async {
+        if (saveGate case final gate?) await gate.future;
+        if (failSave) throw StateError('disk full');
+      },
+    );
+    addTearDown(workspace.close);
+    await workspace.saveSettings(const AnimeSettings(coverRelayEnabled: true, coverRelayConsentGiven: true));
+    final catalog = AnimeCatalogBinding(workspace);
+    final wsrv = animeCoverRelayUri(Uri.parse('https://lain.bgm.tv/r/800/pic/cover/l/13/c5/400602_ZI8Y9.jpg'))!;
+    expect(catalog.canSendCover(wsrv), isTrue);
+    expect(allowAnimePoster(wsrv, catalog.currentSettings), isTrue);
+
+    final stopped = workspace.coverCancel;
+    final observation = workspace.onCoverNetwork;
+    final probe = workspace.probeBangumiRoutes(candidateId: 'wsrv', cancel: Completer<void>().future);
+    await sent.future.timeout(_deadline);
+    expect(wsrvRequests, 1);
+
+    // 延迟写盘：关闭中继必须在保存完成前立刻撤权与发取消信号。
+    saveGate = Completer<void>();
+    final saving = workspace.updateSettings((s) => s.copyWith(coverRelayEnabled: false));
+    await stopped.timeout(_deadline);
+    expect(catalog.canSendCover(wsrv), isFalse);
+    expect(allowAnimePoster(wsrv, catalog.currentSettings), isFalse);
+    observation(wsrv, const Duration(milliseconds: 50), EndpointFailureClass.none, 200, null);
+    expect(workspace.bangumiGroups.last.candidates.last.status, EndpointHealthStatus.unknown);
+
+    // 写盘失败：回滚旧策略并建立新的有效代次。
+    failSave = true;
+    saveGate.complete();
+    await expectLater(saving, throwsStateError);
+    expect(workspace.currentSettings.coverRelayEnabled, isTrue);
+    expect(catalog.canSendCover(wsrv), isTrue);
+    expect(allowAnimePoster(wsrv, catalog.currentSettings), isTrue);
+    expect(wsrvRequests, 1);
+
+    // 写盘成功切仅官方：保存前同样立即撤权，保存后保持一致。
+    failSave = false;
+    saveGate = Completer<void>();
+    final officialStopped = workspace.coverCancel;
+    final officialSave = workspace.updateSettings((s) => s.copyWith(bangumiHostMode: AnimeBangumiHostMode.official));
+    await officialStopped.timeout(_deadline);
+    expect(catalog.canSendCover(wsrv), isFalse);
+    expect(allowAnimePoster(wsrv, catalog.currentSettings), isFalse);
+    saveGate.complete();
+    await officialSave.timeout(_deadline);
+    reply.complete(http.Response('', 503));
+    await probe.timeout(_deadline);
+    expect(workspace.currentSettings.bangumiHostMode, AnimeBangumiHostMode.official);
+    expect(catalog.canSendCover(wsrv), isFalse);
+    expect(wsrvRequests, 1);
+  });
+
+  test('同目录句柄共用线路作用域，清除和最后释放换代，撤权立即终止签名分发', () async {
+    final hub = EndpointRouteHub();
+    addTearDown(hub.dispose);
+    final sent = Completer<void>(), blocked = Completer<http.Response>();
+    http.Client client() => MockClient((_) async {
+      sent.complete();
+      return blocked.future;
+    });
+    Future<AnimeGatewayWorkspace> handle() async {
+      final workspace = await openAnimeGatewayWorkspace(root, network: policy, createClient: client, routeHub: hub);
+      addTearDown(workspace.close);
+      return workspace;
+    }
+    final first = await handle(), second = await handle();
+    expect(first.endpointRoutes, same(hub));
+    expect(second.endpointRoutes, same(hub));
+    int generation() => hub.workspaceGeneration(EndpointScope.animeBangumi, root.absolute.path);
+    final initial = generation();
+    await first.close();
+    expect(generation(), initial);
+    final fetch = second.extensions.fetchRepository('demo', Uri.parse('https://repo.example.test/catalog'));
+    final result = expectLater(fetch, _cancelled);
+    await sent.future.timeout(_deadline);
+    policy.deny(NetworkService.animeExtensions);
+    await result.timeout(_deadline);
+    blocked.complete(http.Response('', 200));
+    await second.clearAll();
+    expect(generation(), greaterThan(initial));
+    final cleared = generation();
+    await second.close();
+    expect(generation(), greaterThan(cleared));
+  });
 
   // 只拦一次对下载目录的本机查询，让首屏与写入测试不依赖机器快慢。
   Future<void> duringReconcile(Future<void> Function(AnimeGatewayWorkspace, Completer<void>) run) {
@@ -419,6 +729,110 @@ void main() {
     final hit = await workspace.router.retrySource(id, '合成', workspace.extensionSearch.source(id));
     expect(hit.status, AnimeSearchStatus.denied);
     expect(policy.checks.last, NetworkService.animeBrowse);
+  });
+
+  test('图标交付前复核另一句柄修改的 SQLite pin、注册表和授权代次', () async {
+    final signing = await TestSigning.create();
+    final verifier = DeviceAnimeSignedVerifier(keys: signing.keys);
+    final png = File('test/fixtures/manga_native/page.png').readAsBytesSync();
+    const sha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    final pin = signing.keys.singleWhere((key) => key.keyId == 'offline-test');
+    final repo = AnimePluginRepo(repoId: 'demo', url: Uri.parse('https://repo.example.test/catalog'),
+        name: '合成仓库', updatedAt: DateTime.now().toUtc(), trust: AnimeExtensionTrust.thirdPartyPinned,
+        pinnedPublicKey: pin.publicKey, enabled: true);
+    final catalog = await signing.seal({
+      'format': 1, 'version': 1, 'repoId': 'demo', 'publishedAt': '2025-01-01T00:00:00Z',
+      'plugins': [{'id': 'sample', 'version': 1, 'url': 'https://repo.example.test/1.sxdanime',
+          'size': 1024, 'sha256': sha, 'iconUrl': 'https://repo.example.test/1.png',
+          'iconSha256': sha256.convert(png).toString()}],
+    }, SignedContent.animePlugin, [signing.offline]);
+    Future<void> Function()? during;
+    http.Client client() => MockClient((_) async {
+      await during?.call();
+      return http.Response.bytes(png, 200);
+    });
+    Future<AnimeGatewayWorkspace> handle() async {
+      final target = await openAnimeGatewayWorkspace(root, network: policy, createClient: client,
+          envelopeVerifier: verifier.verify);
+      addTearDown(target.close);
+      return target;
+    }
+    final first = await handle(), second = await handle();
+    await first.extensions.refreshRepository('demo', utf8.encode(jsonEncode(catalog)),
+        pinnedKey: AnimeRepoKey(keyId: pin.keyId, publicKey: pin.publicKey), registration: repo);
+    Future<Uint8List?> icon() => first.extensions.resolvePluginIcon('demo', 'sample', sha);
+    expect(await icon(), png);
+    during = () => second.savePluginRepo(
+        AnimePluginRepo.fromJson({...repo.toJson(), 'pinnedPublicKey': signing.keys.first.publicKey}));
+    expect(await icon(), isNull);
+    await second.savePluginRepo(repo);
+    during = () async {
+      policy.deny(NetworkService.animeExtensions);
+      policy.denied.remove(NetworkService.animeExtensions);
+    };
+    await expectLater(icon(), _cancelled);
+    during = () async {
+      final store = AnimePluginStore(root);
+      final data = await store.readRegistry();
+      data['repos']['demo']['pin']['keyId'] = 'other';
+      await store.writeRegistry(data);
+    };
+    expect(await icon(), isNull);
+  });
+
+  test('关闭最后一个动漫句柄时首镜像在途分发按取消收尾，不污染共用镜像', () async {
+    final hub = EndpointRouteHub();
+    addTearDown(hub.dispose);
+    final sent = Completer<void>(), blocked = Completer<http.Response>();
+    final workspace = await openAnimeGatewayWorkspace(root, network: policy, routeHub: hub,
+        createClient: () => MockClient((_) async {
+          sent.complete();
+          return blocked.future;
+        }));
+    addTearDown(workspace.close);
+    final fetch = workspace.extensions.inspectExtensionRepo(Uri.parse(kOfficialPluginHubAnimeCatalogUrl));
+    final cancelled = expectLater(fetch, _cancelled);
+    await sent.future.timeout(_deadline);
+    await workspace.close().timeout(_deadline);
+    blocked.complete(http.Response('invalid', 200));
+    await cancelled.timeout(_deadline);
+    expect(hub.mirrorSnapshot.lastFailureClass, isNull);
+    expect(hub.mirrorSnapshot.candidates.first.status, EndpointHealthStatus.unknown);
+    await hub.selectMirror(EndpointHubMirrorId.testingCf);
+  });
+
+  test('已登记仓库须同时核对 SQLite 公钥和签名注册表 keyId，任一不符都不交付目录', () async {
+    final signing = await TestSigning.create();
+    final workspace = await open(verifier: DeviceAnimeSignedVerifier(keys: signing.keys));
+    final bytes = packAnimePlugin(manifest: animeManifest(), script: 'defineAnimeSource({});', license: 'MIT');
+    final catalog = await signing.seal({
+      'format': 1, 'version': 1, 'repoId': 'demo', 'publishedAt': '2025-01-01T00:00:00Z',
+      'plugins': [{'id': 'sample', 'version': 1, 'url': 'https://repo.example.test/1.sxdanime',
+          'size': bytes.length, 'sha256': parseAnimePluginPackage(bytes).sha256}],
+    }, SignedContent.animePlugin, [signing.offline]);
+    final pin = signing.keys.singleWhere((key) => key.keyId == 'offline-test');
+    final repo = AnimePluginRepo(repoId: 'demo', url: Uri.parse('https://repo.example.test/catalog'),
+        name: '合成仓库', updatedAt: DateTime.now().toUtc(), trust: AnimeExtensionTrust.thirdPartyPinned,
+        pinnedPublicKey: pin.publicKey, enabled: true);
+    await workspace.extensions.refreshRepository('demo', utf8.encode(jsonEncode(catalog)),
+        pinnedKey: AnimeRepoKey(keyId: pin.keyId, publicKey: pin.publicKey), registration: repo);
+    await workspace.extensions.install('demo', 'sample', bytes: bytes);
+    final store = AnimePluginStore(root);
+    final registry = await store.readRegistry();
+    registry['repos']['demo'].remove('registered'); // 旧版没有来源标记，仍须核对 SQLite。
+    await store.writeRegistry(registry);
+    await workspace.extensions.requireEnabled('sample');
+    Future<void> rejected() async {
+      await expectLater(workspace.extensions.catalog('demo'), throwsFormatException);
+      await expectLater(workspace.extensions.requireEnabled('sample'), throwsFormatException);
+      await expectLater(workspace.extensions.setEnabled('sample', true), throwsStateError);
+    }
+    await workspace.savePluginRepo(AnimePluginRepo.fromJson({...repo.toJson(), 'pinnedPublicKey': signing.keys.first.publicKey}));
+    await rejected();
+    await workspace.savePluginRepo(repo);
+    registry['repos']['demo']['pin']['keyId'] = 'other';
+    await store.writeRegistry(registry);
+    await rejected();
   });
 
   test('扩展目录通过设备验签，官方与固定公钥都拒绝同一把钥签的漫画或影院信封', () async {

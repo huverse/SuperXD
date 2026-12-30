@@ -233,13 +233,14 @@ final class AnimePluginStore {
     return temp;
   }
 
-  Future<void> _write(File file, Uint8List bytes) async {
+  Future<void> _write(File file, Uint8List bytes, [void Function()? beforeCommit]) async {
     final type = await _type(file.path);
     if (type != FileSystemEntityType.notFound && type != FileSystemEntityType.file) throw _invalid;
     final temp = await _cleanStage();
     await temp.create(exclusive: true);
     try {
       await temp.writeAsBytes(bytes, flush: true);
+      beforeCommit?.call();
       await temp.rename(file.path);
     } catch (_) {
       await _cleanStage();
@@ -248,6 +249,20 @@ final class AnimePluginStore {
   }
 
   File get _registry => File(p.join(_root, 'registry.json'));
+
+  // 多个句柄即使在文件时间戳精度内连续提交，也不能复用提交前的图标目录。
+  // 跨进程替换或删除另核对文件状态。序号只用于判定内存缓存，不作持久水位。
+  static int _registryWrites = 0;
+
+  Future<Object> registryRevision() => _serialize(() async {
+    final file = _registry;
+    final type = await _type(file.path);
+    if (type == FileSystemEntityType.notFound) return (_registryWrites, type);
+    if (type != FileSystemEntityType.file) throw _invalid;
+    final stat = await file.stat();
+    if (stat.type != FileSystemEntityType.file) throw _invalid;
+    return (_registryWrites, stat.changed, stat.modified, stat.size);
+  });
 
   Future<Map<String, dynamic>> readRegistry() => _serialize(() async {
     final bytes = await _read(_registry, _registryLimit);
@@ -259,10 +274,11 @@ final class AnimePluginStore {
     }
   });
 
-  Future<void> writeRegistry(Map<String, dynamic> data) => _serialize(() {
+  Future<void> writeRegistry(Map<String, dynamic> data, {void Function()? beforeCommit}) => _serialize(() async {
     final bytes = utf8.encode(jsonEncode(data));
     if (bytes.length > _registryLimit) throw _invalid;
-    return _write(_registry, bytes);
+    await _write(_registry, bytes, beforeCommit);
+    _registryWrites++;
   });
 
   Future<AnimePluginState?> read(String id) => _serialize(() => _load(id));
@@ -272,11 +288,13 @@ final class AnimePluginStore {
     return bytes == null ? null : AnimePluginState._decode(id, bytes);
   }
 
-  Future<void> _save(AnimePluginState state) => _write(_file(state.current.manifest.id), state._encode());
+  Future<void> _save(AnimePluginState state, [void Function()? beforeCommit]) =>
+      _write(_file(state.current.manifest.id), state._encode(), beforeCommit);
 
   Future<AnimePluginState> _require(String id) async => await _load(id) ?? (throw StateError('动漫扩展未安装'));
 
-  Future<void> install(AnimePluginPackage package, {required String repoId}) => _serialize(() async {
+  Future<void> install(AnimePluginPackage package, {required String repoId, void Function()? beforeCommit}) =>
+      _serialize(() async {
     if (!validAnimePluginId(repoId)) throw _invalid;
     final id = package.manifest.id;
     final old = await _load(id);
@@ -290,7 +308,7 @@ final class AnimePluginStore {
         enabled: true,
         highest: version,
         digest: package.sha256,
-      ));
+      ), beforeCommit);
     }
     if (old.repoId != repoId || version < old._highest || version == old._highest && package.sha256 != old._digest) {
       throw StateError('扩展来源或版本不符');
@@ -307,10 +325,10 @@ final class AnimePluginStore {
           revoked: old.revoked,
           highest: version,
           digest: package.sha256,
-        ),
+        ), beforeCommit,
       );
     }
-    await _save(old._activate(package));
+    await _save(old._activate(package), beforeCommit);
   });
 
   Future<void> approvePending(String id, {required String expectedSha256}) => _serialize(() async {

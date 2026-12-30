@@ -177,7 +177,8 @@ Future<Object?> _call(
       decodeMangaScriptLink(manifest, value);
     case 'pages':
       // decodePage 同时检查图片权限、请求头、解密和重组声明。
-      decodeMangaScriptPages(manifest, value);
+      decodeMangaScriptPages(manifest, value, source: source,
+          mangaKey: args['mangaKey'] as String, chapterKey: args['chapterKey'] as String);
   }
   return value;
 }

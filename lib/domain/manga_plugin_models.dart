@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:superxd/domain/campus_crypto.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
@@ -587,6 +588,8 @@ final class MangaPluginFilterDef {
 
 enum MangaPluginRouteKind { api, site, reader, image, other }
 
+enum MangaPluginProbeFormat { jsonItems }
+
 final class MangaPluginRouteOptionDef {
   const MangaPluginRouteOptionDef({
     required this.value,
@@ -595,6 +598,7 @@ final class MangaPluginRouteOptionDef {
     this.headers = const {},
     this.purpose = 'metadata',
     this.expectedStatuses = const {},
+    this.responseFormat,
   });
 
   final String value;
@@ -608,6 +612,9 @@ final class MangaPluginRouteOptionDef {
   /// 空集接受任意 2xx/3xx。图床授权路径可另接受 404，仅代表边缘可达。
   final Set<int> expectedStatuses;
 
+  /// 只有声明了成功正文格式的元数据 GET 才能参与推荐，缺省只检查连通性。
+  final MangaPluginProbeFormat? responseFormat;
+
   Map<String, Object?> toJson() => {
     'value': value,
     'probeUri': ?probeUri?.toString(),
@@ -615,6 +622,7 @@ final class MangaPluginRouteOptionDef {
     if (headers.isNotEmpty) 'headers': headers,
     'purpose': purpose,
     if (expectedStatuses.isNotEmpty) 'expectedStatuses': expectedStatuses.toList(),
+    'responseFormat': ?responseFormat?.name,
   };
 }
 
@@ -631,6 +639,10 @@ final class MangaPluginRouteGroupDef {
   final MangaPluginRouteKind kind;
   final List<MangaPluginRouteOptionDef> options;
 
+  // 老清单将封面和正文都标为 image，按明确的封面选项识别，避免刷新无关图片。
+  bool get isCover => prefId.toLowerCase().startsWith('cover') || label.contains('封面') ||
+      kind == MangaPluginRouteKind.image && label.contains('图床') && !label.contains('正文');
+
   Map<String, Object?> toJson() => {
     'prefId': prefId,
     'label': label,
@@ -643,6 +655,7 @@ final class MangaPluginSourceDef {
   MangaPluginSourceDef({
     required this.pluginId,
     required this.stableId,
+    this.verifiedPluginHub = false,
     required this.name,
     required this.language,
     required this.rating,
@@ -655,6 +668,8 @@ final class MangaPluginSourceDef {
 
   final String pluginId;
   final String stableId;
+  final bool verifiedPluginHub;
+  bool get allowsCoverRelay => verifiedPluginHub && _publicCoverPlugins.contains(pluginId);
   final String name;
   final String language;
   final ContentRating rating;
@@ -835,9 +850,12 @@ final class MangaPluginPacingRule {
   final Duration window;
 }
 
+const _publicCoverPlugins = {'community.zh.manhuazhijia', 'community.zh.komiic', 'community.zh.baozimanhua'};
+
 final class MangaPluginManifest {
   MangaPluginManifest._({
     required this.id,
+    this.verifiedPluginHubDigest,
     required this.name,
     required this.version,
     required this.minAppBuild,
@@ -850,6 +868,9 @@ final class MangaPluginManifest {
     sources = List.unmodifiable([for (final raw in rawSources) _source(this, _object(raw), seen)]);
   }
 
+  // 只从宿主已验证的安装记录取得，脚本清单不能声明或导出此资格。
+  final String? verifiedPluginHubDigest;
+  bool get verifiedPluginHub => verifiedPluginHubDigest != null;
   final String id;
   final String name;
   final MangaPluginVersion version;
@@ -944,39 +965,78 @@ final class MangaPluginManifest {
       throw const MangaRemoteException('扩展返回的图片地址无效', code: MangaErrorCode.corrupt);
     }
     final uri = Uri.tryParse(value);
-    if (uri == null || !network.any((rule) => rule.allows(uri, 'GET', 'image'))) {
+    if (uri == null || !validMangaHttpAuthority(value) || !network.any((rule) => rule.allows(uri, 'GET', 'image'))) {
       throw const MangaRemoteException('图片地址超出扩展授权', code: MangaErrorCode.restricted);
     }
     return uri;
   }
 
-  MangaRemoteCoverRef? decodeCover(Object? value) {
+  // 只接纳已确认的公开封面路径。图片权限本身也可能涵盖正文或需要会话的地址。
+  bool allowsPublicCover(String instanceId, Uri uri) {
+    if (!verifiedPluginHub || uri.scheme != 'https' || uri.hasPort ||
+        uri.hasQuery || uri.hasFragment || uri.userInfo.isNotEmpty ||
+        !sources.any((s) => s.instanceId == instanceId && s.allowsCoverRelay) ||
+        !network.any((rule) => rule.allows(uri, 'GET', 'image'))) {
+      return false;
+    }
+    return switch ((id, uri.host)) {
+      ('community.zh.komiic', 'public.komiic.cc' || 'public.komiic.com') =>
+        RegExp(r'^/comics/[\w-]{1,128}/cover\.(?:jpe?g|png|webp)$').hasMatch(uri.path),
+      ('community.zh.manhuazhijia', 'lain.bgm.tv') =>
+        RegExp(r'^/pic/cover/(?:[\w-]+/)*[\w-]+\.(?:jpe?g|png|webp)$').hasMatch(uri.path),
+      ('community.zh.baozimanhua', 's1.baozicdn.com' || 's.baozicdn.com' || 's1.bzcdn.net') =>
+        RegExp(r'^/(?:baozimhapp/)?cover/[\w-]+\.(?:jpe?g|png|webp)$').hasMatch(uri.path),
+      _ => false,
+    };
+  }
+
+  MangaRemoteCoverRef? decodeCover(Object? value) => _imageRef(value, cover: true);
+
+  MangaRemoteCoverRef? _imageRef(Object? value, {bool cover = false}) {
     if (value == null) return null;
-    if (value is String) return MangaRemoteCoverRef(uri: imageUri(value));
+    final digest = cover ? verifiedPluginHubDigest : null;
+    if (value is String) return MangaRemoteCoverRef(uri: imageUri(value), verifiedPluginHubDigest: digest);
     if (value is! Map<String, Object?> || value.containsKey('uri') == value.containsKey('url')) {
       throw const MangaRemoteException('扩展返回的图片引用无效', code: MangaErrorCode.corrupt);
     }
     final uri = imageUri(value['url'] ?? value['uri']);
-    final headers = validateHeaders(
+    Map<String, String> headersFor(Uri target) => validateHeaders(
       value['headers'],
       allowReferer: true,
-      extraHeaders: allowedHeadersFor(uri, 'GET', 'image'),
+      extraHeaders: allowedHeadersFor(target, 'GET', 'image'),
     );
+    final headers = headersFor(uri);
     final MangaImageDecryptSpec? decrypt;
     try {
       decrypt = value.containsKey('decrypt') ? MangaImageDecryptSpec.fromJson(value['decrypt']) : null;
     } on FormatException {
       throw const MangaRemoteException('扩展返回的图片引用无效', code: MangaErrorCode.corrupt);
     }
-    return MangaRemoteCoverRef(uri: uri, headers: headers, decrypt: decrypt);
+    final alternatives = <MangaRemoteCoverRef>[];
+    if (cover && value.containsKey('alternates')) {
+      final raw = value['alternates'];
+      const invalid = MangaRemoteException('扩展返回的备用封面无效', code: MangaErrorCode.corrupt);
+      if (raw is! List || raw.length > 2) throw invalid;
+      for (final address in raw) {
+        final alternate = imageUri(address);
+        if (alternate.scheme != 'https') throw invalid;
+        alternatives.add(MangaRemoteCoverRef(
+          uri: alternate, headers: headersFor(alternate), decrypt: decrypt, verifiedPluginHubDigest: digest,
+        ));
+      }
+    }
+    return MangaRemoteCoverRef(uri: uri, headers: headers, decrypt: decrypt,
+        alternates: List.unmodifiable(alternatives), verifiedPluginHubDigest: digest);
   }
 
-  MangaRemotePageItem decodePage(Object? value) {
+  MangaRemotePageItem decodePage(Object? value, {MangaPageOwner? owner}) {
     try {
-      final ref = decodeCover(value) ?? _invalid();
+      final ref = _imageRef(value) ?? _invalid();
       final data = value is Map<String, Object?> ? value : const <String, Object?>{};
+      owner?.check(ref.uri, data);
       return MangaRemotePageItem(
         uri: ref.uri,
+        owner: owner,
         headers: ref.headers,
         decrypt: ref.decrypt,
         descramble: data.containsKey('descramble') ? MangaImageDescrambleSpec.fromJson(data['descramble']) : null,
@@ -986,7 +1046,7 @@ final class MangaPluginManifest {
     }
   }
 
-  factory MangaPluginManifest.decode(Object? input, {int? appBuild}) {
+  factory MangaPluginManifest.decode(Object? input, {int? appBuild, String? verifiedPluginHubDigest}) {
     final data = _payload(input, 64 << 10);
     final id = _pluginId(data['id']);
     final build = _integer(data['minAppBuild'] ?? 0);
@@ -996,6 +1056,7 @@ final class MangaPluginManifest {
     final pacing = _object(data['pacing'] ?? const <String, Object?>{});
     return MangaPluginManifest._(
       id: id,
+      verifiedPluginHubDigest: verifiedPluginHubDigest,
       name: _text(data['name'], 80),
       version: MangaPluginVersion.parse(data['version']),
       minAppBuild: build,
@@ -1127,7 +1188,7 @@ final class MangaExtensionCatalog {
   final Map<String, MangaCatalogPlugin> current;
 
   bool withdrawn(String id, MangaPluginVersion version) =>
-      plugins.any((p) => p.id == id && p.version == version && p.withdrawn);
+      plugins.any((p) => p.id == id && p.withdrawn && p.version.compareTo(version) == 0);
 
   factory MangaExtensionCatalog.decode(Object? input) {
     final data = _payload(input, 1 << 20);
@@ -1290,6 +1351,7 @@ DateTime _time(Object? value) {
 
 Uri _publicUri(Object? value, {bool image = false}) {
   final input = _text(value, 2048);
+  checkPluginHubRawUrl(input);
   try {
     final uri = parseMangaRemoteOrigin(
       input, allowPrivateNetwork: false, preserveDirectory: true, allowPublicHttpImage: image,
@@ -1424,9 +1486,11 @@ MangaPluginSourceDef _source(MangaPluginManifest manifest, Map<String, Object?> 
     if (!pref.accepts(pref.defaultValue)) _invalid();
     preferences.add(pref);
   }
+  final stableId = _unique(row['stableId'], seen, _stable);
   return MangaPluginSourceDef(
     pluginId: manifest.id,
-    stableId: _unique(row['stableId'], seen, _stable),
+    stableId: stableId,
+    verifiedPluginHub: manifest.verifiedPluginHub && manifest.id == 'community.zh.$stableId',
     name: _text(row['name'], 80),
     language: _text(row['language'], 24),
     rating: _enum(ContentRating.values, row['rating']),
@@ -1493,6 +1557,8 @@ MangaPluginRouteOptionDef _routeOption(
   } on MangaRemoteException {
     _invalid();
   }
+  final format = row.containsKey('responseFormat') ? _enum(MangaPluginProbeFormat.values, row['responseFormat']) : null;
+  if (format != null && (method != 'GET' || purpose != 'metadata')) _invalid();
   final statuses = <int>{};
   if (row.containsKey('expectedStatuses')) {
     for (final raw in _list(row['expectedStatuses'], 201, min: 1)) {
@@ -1512,5 +1578,6 @@ MangaPluginRouteOptionDef _routeOption(
     purpose: purpose,
     headers: headers,
     expectedStatuses: Set.unmodifiable(statuses),
+    responseFormat: format,
   );
 }

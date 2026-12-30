@@ -44,6 +44,9 @@ defineMangaSource({popular:(input,state)=>state ? {type:"Done",value:input.respo
 
 MangaPluginPackage _package({
   int requests = 30,
+  String stableId = 'feed',
+  String pluginId = 'example.test',
+  bool verifiedPluginHub = false,
   int windowMs = 10000,
   List<String> capabilities = const ['popular', 'pages', 'resolveImage', 'resolveLink'],
   String script = _plan,
@@ -55,7 +58,7 @@ MangaPluginPackage _package({
   List<Map<String, Object>> extraRules = const [],
 }) => MangaPluginPackage(
   manifest: MangaPluginManifest.decode({
-    'id': 'example.test',
+    'id': pluginId,
     'name': '合成源',
     'version': '1.0.0',
     'apiVersion': 1,
@@ -80,7 +83,7 @@ MangaPluginPackage _package({
     ],
     'sources': [
       {
-        'stableId': 'feed',
+        'stableId': stableId,
         'name': '合成源',
         'language': 'zh',
         'rating': 'teen',
@@ -89,7 +92,7 @@ MangaPluginPackage _package({
         'preferences': preferences,
       },
     ],
-  }),
+  }, verifiedPluginHubDigest: verifiedPluginHub ? 'a' * 64 : null),
   script: script,
   license: 'MIT',
   sha256: '',
@@ -608,6 +611,173 @@ defineMangaSource({getPageList:() => ({type:'Done', value:[
     expect(revision(manifest.decodePage('$url?signature=short')), revision(pages.first));
     expect(() => manifest.decodePage({'url': 'https://example.com/feed/p', 'descramble': grid.toJson()}),
         _error(MangaErrorCode.restricted));
+  });
+
+  test('包子图床从首图核对书、卷和章号，动态解析和后续各页不可换目录', () async {
+    const cdn = 'https://s2.bzcdn.net';
+    const page = '$cdn/scomic/demo/0/12-a/1.jpg';
+    const other = '$cdn/scomic/other/0/12-a/1.jpg';
+    final executor = MangaScriptExecutor(network: const OnlineNetworkPolicy());
+    addTearDown(executor.close);
+    final indirect = _package(extraRules: [
+      {'origin': cdn, 'pathPrefix': '/', 'methods': ['GET'], 'purpose': 'image'},
+    ]).manifest;
+    final pageRef = decodeMangaScriptPages(indirect, ['https://example.com/pics/ref'],
+        source: indirect.sources.single, mangaKey: 'demo', chapterKey: '123').single;
+    expect(pageRef.guardRevision, isNotEmpty);
+    expect(() => indirect.decodePage(other, owner: pageRef.owner), _error(MangaErrorCode.corrupt));
+    for (final verified in [false, true]) {
+      final package = _package(
+        stableId: 'baozimanhua',
+        pluginId: 'community.zh.baozimanhua',
+        verifiedPluginHub: verified,
+        extraRules: [
+          {'origin': cdn, 'pathPrefix': '/', 'methods': ['GET'], 'purpose': 'image'},
+        ],
+        script: "defineMangaSource({resolveImage:()=>({type:'Done',value:'$other'})});",
+      );
+      final manifest = package.manifest;
+      final source = manifest.sources.single;
+      List<MangaRemotePageItem> pages(List<Object> raw) => decodeMangaScriptPages(
+        manifest, raw, source: source, mangaKey: 'demo', chapterKey: '0_11',
+      );
+      final valid = pages([page, page.replaceFirst('1.jpg', '2.jpg')]);
+      expect(valid.every((item) => item.guarded), isTrue);
+      for (final invalid in [
+        [other], [page, other], ['$cdn/cover/demo.jpg'], [page.replaceFirst('/demo/', '/demo-next/')],
+        [page.replaceFirst('12-a', '13-b')], [page.replaceFirst('12-a', '120-a')],
+        [page.replaceFirst('/0/', '/1/')], [page, page.replaceFirst('12-a', '12-b')],
+        [page, page.replaceFirst('12-a', '13-b')], [{'url': page, 'chapterKey': '0_12'}],
+        [{'url': page.replaceFirst('12-a', '13-b'), 'mangaKey': 'demo', 'chapterKey': '0_11'}],
+      ]) {
+        expect(() => pages(invalid), _error(MangaErrorCode.corrupt));
+      }
+      expect(() => decodeMangaScriptPages(manifest, [page], source: source, mangaKey: 'demo', chapterKey: '123'),
+          _error(MangaErrorCode.corrupt));
+      await expectLater(executor.resolveImage(mangaLocalRequest(MangaPurpose.read), package, source, valid.first),
+          _error(MangaErrorCode.corrupt));
+    }
+  });
+
+  test('未核验的同名扩展和其他包内同名图源不套用漫画之家或包子的规则', () {
+    for (final stableId in ['manhuazhijia', 'baozimanhua']) {
+      for (final (pluginId, verified) in [('community.zh.$stableId', false), ('example.test', true)]) {
+        final manifest = _package(pluginId: pluginId, stableId: stableId, verifiedPluginHub: verified).manifest;
+        final page = decodeMangaScriptPages(manifest, ['https://example.com/pics/1.jpg'],
+            source: manifest.sources.single, mangaKey: 'demo', chapterKey: '123').single;
+        expect(page.guarded, isFalse);
+        expect(page.guardRevision, isEmpty);
+      }
+    }
+  });
+
+  test('漫画之家仅采信实际章节 GET 的书章、同书回链别名与正文目录，拒绝脚本首图自证', () async {
+    const origin = 'https://www.manhuazhijia.cc';
+    const cdn = 'https://s2.bzcdn.net';
+    const page = '$cdn/scomic/tide-demo/0/0-abc/10.jpg';
+    const other = '$cdn/scomic/tide-demo/0/1-xyz/10.jpg';
+    const cover = '<img src="https://static-tw.baozimh.com/cover/tide-demo.jpg">';
+    const valid = '<a href="/comic/tide-1">$cover</a>'
+        '<div id="reader-container"><img class="manga-img" data-src="$page"></div>';
+    var body = valid;
+    final executor = MangaScriptExecutor(
+      network: const OnlineNetworkPolicy(),
+      client: MockClient((request) async => http.Response(body, 200)),
+    );
+    addTearDown(executor.close);
+    MangaPluginPackage plugin(String address, {String chapter = '1'}) => _package(
+      pluginId: 'community.zh.manhuazhijia',
+      stableId: 'manhuazhijia',
+      verifiedPluginHub: true,
+      network: [
+        {'origin': origin, 'pathPrefix': '/chapter', 'methods': ['GET'], 'purpose': 'metadata'},
+        {'origin': cdn, 'pathPrefix': '/', 'methods': ['GET'], 'purpose': 'image'},
+      ],
+      script: '''
+defineMangaSource({
+  pages: (input, state) => state ? {type:'Done', value:['$address']}
+    : {type:'NeedHttp', plan:{method:'GET',uri:'$origin/chapter/$chapter'}, continuation:{ok:true}},
+  resolveImage: () => ({type:'Done',value:'$other'})
+});
+''',
+    );
+    Future<List<MangaRemotePageItem>> load(MangaPluginPackage package, {String book = 'tide-1', String chapter = '1'}) =>
+        executor.pages(mangaLocalRequest(MangaPurpose.read), package, package.manifest.sources.single, book, chapter);
+    final package = plugin(page);
+    final manifest = package.manifest;
+    final source = manifest.sources.single;
+    final verified = (await load(package)).single;
+    expect(verified.uri.toString(), page);
+    await expectLater(executor.resolveImage(mangaLocalRequest(MangaPurpose.read), package, source, verified),
+        _error(MangaErrorCode.corrupt));
+    expect(() => decodeMangaScriptPages(manifest, [page], source: source, mangaKey: 'tide-1', chapterKey: '1'),
+        _error(MangaErrorCode.corrupt));
+    await expectLater(load(plugin(other)), _error(MangaErrorCode.corrupt));
+    await expectLater(load(plugin(page, chapter: '2')), _error(MangaErrorCode.corrupt));
+    for (final invalid in [
+      valid.replaceFirst(cover, '') + cover,
+      valid.replaceFirst('/comic/tide-1', '/comic/other'),
+      valid.replaceFirst('id="reader-container"', 'id="reader-container" data-chapter-id="2"'),
+      valid.replaceFirst('tide-demo.jpg', 'tide.jpg'),
+      valid.replaceFirst('</div>', '<img class="manga-img" src="$other"></div>'),
+    ]) {
+      body = invalid;
+      await expectLater(load(package), _error(MangaErrorCode.corrupt));
+    }
+
+    const exact = '$cdn/scomic/light/0/6-demo/1.jpg';
+    const numeric = '<a href="/comic/42"></a><div id="reader-container" data-chapter-id="59">'
+        '<img class="manga-img" src="$exact"></div>';
+    Future<List<MangaRemotePageItem>> read(String address) =>
+        load(plugin(address, chapter: '59'), book: 'light', chapter: '59');
+    body = numeric;
+    expect((await read(exact)).single.uri.toString(), exact);
+    for (final invalid in [
+      numeric.replaceFirst('/comic/42', '/comic/166026'),
+      numeric.replaceFirst('data-chapter-id="59"', ''),
+      numeric.replaceFirst('/light/', '/light-unknown/'),
+    ]) {
+      body = invalid;
+      final address = invalid.contains('light-unknown') ? exact.replaceFirst('/light/', '/light-unknown/') : exact;
+      await expectLater(read(address), _error(MangaErrorCode.corrupt));
+    }
+  });
+
+  test('正文跳转串书或同书换章即拒绝，不缓存、不重试或发布离线章', () async {
+    const host = 'https://s1.baozicdn.com';
+    var reads = 0;
+    final (workspace, id) = await _install(
+      capabilities: ['chapters', 'pages'],
+      network: [
+        {'origin': host, 'pathPrefix': '/', 'methods': ['GET'], 'purpose': 'image'},
+      ],
+      script: '''
+defineMangaSource({
+  chapters: () => ({type:'Done', value:[{key:'0_0',title:'第一话'}]}),
+  pages: () => ({type:'Done',value:['$host/scomic/demo/0/1/1.jpg']})
+});
+''',
+      handler: (request) async {
+        expect(request.url.path, '/scomic/demo/0/1/1.jpg');
+        reads++;
+        return http.Response('', 302, headers: {
+          'location': reads == 1 ? '$host/scomic/other/0/1/1.jpg' : '$host/scomic/demo/0/2/1.jpg',
+        });
+      },
+    );
+    final book = await workspace.syncSourceManga(id, const MangaRemoteMangaItem(id: 'demo', title: '合成漫画'));
+    final chapter = (await workspace.chapters(book)).single.id;
+    for (var i = 0; i < 2; i++) {
+      await expectLater(workspace.openReaderPage(chapter, 0, mangaLocalRequest(MangaPurpose.read)),
+          _error(MangaErrorCode.corrupt));
+    }
+    final failed = workspace.watchDownloads().firstWhere((tasks) => tasks.any((t) => !t.running));
+    await workspace.enqueueDownloads([chapter]);
+    final result = (await failed.timeout(const Duration(seconds: 10))).single;
+    expect(result.failureReason, MangaDownloadFailureReason.corrupt);
+    expect(result.completedPages, 0);
+    expect(await workspace.offlineChapterIds(book), isEmpty);
+    expect(reads, 3);
   });
 
   test('脚本页声明拒绝超界、非双射、混用种子、非法变换和非整数', () async {

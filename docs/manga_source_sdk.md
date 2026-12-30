@@ -138,7 +138,8 @@ dart run tool/manga_runner.dart "$DEMO"
 - 每组 `prefId` 唯一，指向本图源的非敏感 `choice` 偏好。每个 `value` 必须是该偏好的选项，组内不能重复。显示名沿用偏好的 `optionLabels`。组名填 `label`，`kind` 可选 `api`、`site`、`reader`、`image` 或 `other`。
 - 每项的 `probeUri` 选稳定、公开、无副作用的 HTTPS 地址。方法 `method` 默认 `GET`，也可填 `HEAD`。两者都按 `GET` 校验已有 `network` 规则，主机、端口、路径与 `purpose`（`metadata` 或 `image`）均须匹配。可选 `headers` 遵循上述请求头授权。地址和请求头均不得携带凭据。
 - 默认将 2xx 和 3xx 视为可用。显式填写 `expectedStatuses` 时只接受列出的状态码。优先用小型样图。若图床没有固定公开样图，可在图片授权路径（不带查询参数）上加入 404，表示能连到图床节点。实际图片是否存在仍需读图时确认。
-- 省略 `routes` 时，宿主从普通选择偏好和已有授权推导线路。无法匹配探测地址的线路只供手动切换。测速仅由前台操作触发，仅本机模式下禁用。自动切换默认关闭。
+- 只有在 `metadata` 的 `GET` 目标上声明 `"responseFormat":"jsonItems"`，才会校验目录响应并参与推荐。要求 HTTP 200、完整且小于 32 KiB 的 UTF-8 JSON 对象，`items` 为数组，每项须有非空字符串 `key` 和 `title`。顶层另可含 `"code":0` 和 `"success":true`，例如 `{"items":[],"code":0}`。其他格式、登录页和业务错误均不参与推荐。
+- 省略 `routes` 时，宿主从普通选择偏好和已有授权推导线路。未声明响应格式的探测只检查连通性，无法匹配探测地址的线路只供手动切换。测速仅由前台操作触发，自动切换默认关闭。换线后的目录自动重读只允许 GET，脚本需要 POST 时由用户手动刷新。
 
 ## QuickJS 调用约定
 
@@ -168,6 +169,7 @@ dart run tool/manga_runner.dart "$DEMO"
 - 书目必填 `key`、`title`。书章键均使用稳定字符串 `[a-zA-Z0-9_:.~-]{1,512}`。标题等展示字段用纯文本，避免 HTML、地址和凭据。书目还可填 `author`、`status`（如 `ongoing`）、`tags`（字符串数组，兼容 `genre`）、`description`（兼容 `synopsis`，最多 4096 字符，可换行）、`cover`（兼容 `coverUrl`）。
 - `chapters[].scanlator` 是汉化组或分组名，例如“默认”“单行本”“番外”。缺失或为 `null` 时兼容 `group`。使用最长 120 字符的纯文本，去除首尾空白后为空则视为未分组。同步时按章节键更新分组，详情页可按组筛选。
 - 封面与页面均可返回绝对 HTTPS 地址字符串或 `{url,headers?,decrypt?}`。`uri` 可代替 `url`，二者只填一个。单张封面最多 8 MiB，直接给出最终地址，封面不调用 `resolveImage`。页面还可加 `descramble`，由宿主根据图像尺寸核验并重组。`resolveImage` 返回的同名请求头和分块声明覆盖页面原有值。发送前按最终地址校验合并后的请求头，越权时拒绝取图。
+- 仅封面对象支持可选的 `alternates`，按顺序提供最多两个 HTTPS 地址字符串。每个地址均须满足清单的 `image` GET 和请求头权限。正文页不解释这个字段。手选图床后，原图仍参加原生回退。中继资格由宿主根据仓库、签名和安装包核验，扩展无法自行声明。
 
 ### 加密图片
 

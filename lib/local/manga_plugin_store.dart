@@ -107,6 +107,28 @@ final class MangaPluginStore {
     }
   });
 
+  // 整个工作区一次只提交一个安装。注册前只写这份隔离副本，不挤占旧版或待审槽。
+  File get _registration => _markerFile('.registration');
+
+  Future<void> stageRegistration(MangaPluginPackage package) async {
+    await validateIcon(package);
+    await _lock.synchronized(() async {
+      await _prepare();
+      final ids = await _ids(false);
+      if (!ids.contains(package.manifest.id) && ids.length >= mangaPluginInstallLimit) {
+        throw StateError('漫画扩展存储已满');
+      }
+      await _stage(_registration, package.bytes);
+    });
+  }
+
+  Future<Uint8List> stagedRegistration() => _lock.synchronized(() async {
+    await checkLocalDirectory(_directory);
+    return readLocalFile(_registration, mangaPluginByteLimit);
+  });
+
+  Future<void> discardRegistration() => removeMarker('.registration');
+
   Future<void> writePackage(MangaPluginPackage package, {String slot = 'current'}) async {
     if (!_slots.contains(slot)) throw const FormatException('漫画扩展槽位无效');
     await validateIcon(package);

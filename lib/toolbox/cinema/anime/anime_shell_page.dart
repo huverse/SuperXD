@@ -79,7 +79,7 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
   Widget? _batch;
   bool _selecting = false;
   int _generation = 0;
-  (AnimeBangumiHostMode, String, bool)? _catalog;
+  (AnimeBangumiHostMode, String, String, bool)? _catalog;
   AnimeService? _service;
   bool _loading = true;
   StreamSubscription<void>? _features, _externalClears;
@@ -154,7 +154,7 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
         setState(() {
           _service = service;
           _generation = service!.dataGeneration;
-          _catalog = (service.settings.bangumiHostMode, service.settings.bangumiMirror, service.settings.showNsfw);
+          _catalog = service.settings.catalogConfiguration;
           service.addListener(_changed);
           _loading = false;
         });
@@ -195,7 +195,7 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
       _generation = service.dataGeneration;
       _resetSections();
     }
-    final catalog = (service.settings.bangumiHostMode, service.settings.bangumiMirror, service.settings.showNsfw);
+    final catalog = service.settings.catalogConfiguration;
     // 改目录来源或内容分级后旧游标不能继续使用。隐藏的页面在下一次进入时取新数据。
     if (catalog != _catalog) {
       _catalog = catalog;
@@ -255,6 +255,7 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
         excluding: !active,
         child: AnimePosterScope(
           key: ObjectKey(service.ports),
+          browseService: service,
           detail: service.ports.detail,
           automatic: service.ports.browse,
           active: active,

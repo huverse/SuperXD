@@ -42,6 +42,7 @@ abstract interface class MangaRemoteWorkspacePort {
     MangaRemoteCoverRef cover, {
     Future<void>? cancel,
     void Function(Uint8List)? onPreview,
+    void Function()? onRelayAvailable,
   });
   Future<int> syncRemoteManga(String instanceId, MangaRemoteMangaItem item, {bool favorite = true});
   Future<void> refreshRemoteManga(int mangaId, {bool automatic = false});
@@ -84,7 +85,12 @@ abstract interface class MangaExtensionWorkspacePort {
   /// 只解析已确认仓库当前签名目录的图标。仅本机时限已有缓存。
   Future<String?> resolvePluginIcon(String repoId, MangaCatalogPlugin plugin, {Future<void>? cancel});
   Future<MangaExtensionRepoPreview> inspectExtensionRepo(Uri url, {String? expectedFingerprint});
-  Future<void> addExtensionRepo(Uri url, {required bool consent, MangaRepoSigningKey? pinnedKey});
+  Future<void> addExtensionRepo(
+    Uri url, {
+    required bool consent,
+    MangaRepoSigningKey? pinnedKey,
+    MangaExtensionRepoPreview? preview,
+  });
   Future<void> removeExtensionRepo(String repoId);
   Future<void> refreshExtensionRepo(String repoId);
   Future<void> installPlugin(String repoId, String pluginId, {MangaPluginVersion? expectedVersion});
@@ -97,7 +103,7 @@ abstract interface class MangaExtensionWorkspacePort {
   /// 线路面板只读非敏感偏好。测速和体检仅由前台操作发起，体检不会修改线路。
   Future<MangaSourceRoutes> sourceRoutes(String instanceId);
   Future<MangaSourceRouteProbeReport> probeSourceRoutes(String instanceId, {Future<void>? cancel});
-  Future<MangaSourceRouteProbeReport?> tryAutoFailoverRoute(String instanceId, {Future<void>? cancel});
+  Future<MangaSourceRouteProbeReport?> tryAutoFailoverRoute(String instanceId, {MangaRemoteException? failure, Future<void>? cancel});
   Future<void> revertSourceRoutes(MangaSourceRouteProbeReport report);
   Stream<MangaSourceHealthSummary> probeEnabledSources({Future<void>? cancel});
 
@@ -113,12 +119,15 @@ abstract interface class MangaExtensionWorkspacePort {
   Future<void> clearSourceSession(String sourceId);
   Future<bool> hasSourceSession(String sourceId);
   Future<List<MangaSourceDescriptor>> allSources();
+
+  /// 换线重读只能执行 GET，即使新线路上的脚本计划发生变化。
   Future<MangaRemoteCatalogPage> browseSource(
     String instanceId, {
     String query = '',
     String? cursor,
     Map<String, String> filters = const {},
     bool latest = false,
+    bool readOnlyReplay = false,
     Future<void>? cancel,
   });
   Future<List<MangaAggregateSearchHit>> aggregateSearch(

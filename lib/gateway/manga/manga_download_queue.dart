@@ -313,6 +313,15 @@ final class MangaDownloadQueue {
     cancel: true,
   );
 
+  // 撤回目录提交后在存储锁内同步停掉整批下载，不能等队列锁或单个任务收尾。
+  // 任务状态、暂存及尚未启动的队列由 cancelServerPersisted 在锁外逐源处理。
+  void interruptServers(Set<String> instances) {
+    for (final job in _active.values) {
+      if (instances.contains(job.instance)) job.stop(cancel: true);
+    }
+    _wakeWaiters();
+  }
+
   /// 即使队列尚未启动（例如后台维护首次开库），也按数据库持久取消该实例全部未完成任务并清理暂存目录，
   /// 严格保留已发布的离线章节记录与文件。
   Future<void> cancelServerPersisted(String instanceId) async {
@@ -693,7 +702,7 @@ final class MangaDownloadQueue {
       if (pages.isEmpty || pages.length >= mangaLocalEntries) {
         throw const MangaRemoteException('章节页数异常', code: MangaErrorCode.corrupt);
       }
-      // 清单、请求头、解密声明或解析方式变化时从头开始。旧页面保持原有续传摘要。
+      // 旧暂存没有记录最终跳转地址，无法证明未串书。只隔离受影响的续传，不改阅读锚点。
       final resolver = switch (source) {
         MangaImageResolver resolver when resolver.resolvesImages => resolver,
         _ => null,
@@ -702,7 +711,8 @@ final class MangaDownloadQueue {
       final addressHash = await sha256.bind(Stream.fromIterable(pages.map((page) =>
           utf8.encode('${page.headers.isEmpty && page.decrypt == null ? page.uri : page.cacheKey(job.instance)}\n')))).single;
       final revision = '$addressHash${initial == null ? '' : ':${initial.digest}'}${resolver == null ? '' : ':resolve'}';
-      final count = await _store.resumePages(id, revision, cancel: job.signal.future);
+      final guard = pages.where((page) => page.guarded).firstOrNull;
+      final count = await _store.resumePages(id, revision + (guard?.guardRevision ?? ''), cancel: job.signal.future);
       if (count > pages.length) throw const FormatException('续传页数异常');
       await _progress(job, MangaDownloadStatus.downloading, completed: count, total: pages.length);
       await _downloadPages(job, source, resolver, purpose, pages, count);
@@ -767,7 +777,11 @@ final class MangaDownloadQueue {
       if (_store.usedBytes + _store.stagingBytes + MangaDownloadPreferences.headroomBytes > _preferences.quotaBytes) {
         throw _noSpace;
       }
-      await _gate(() => _db.publishOfflineChapter(offline, task));
+      await _gate(() {
+        // 等待存储锁期间可能已有目录提交撤回。确认取消后走下方未发布文件清理。
+        job.check();
+        return _db.publishOfflineChapter(offline, task);
+      });
     } catch (error, stack) {
       // SQLite 返回写错时先核实事务结果，确认未生效才清除刚才发布的文件。
       final current = await _gate(() => _db.offlineChapter(id));

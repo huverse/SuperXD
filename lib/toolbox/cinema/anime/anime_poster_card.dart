@@ -2,9 +2,13 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderAbstractViewport;
+import 'package:http/http.dart' show RequestAbortedException;
 
+import 'package:superxd/domain/anime_bangumi_routes.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/domain/campus_http.dart' show CampusHttpPrivateAddress;
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_motion.dart';
@@ -13,6 +17,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_bangumi_sheet.dart' show setAnimeCoverRelay;
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart' show AnimeService;
@@ -23,10 +28,14 @@ export 'package:superxd/toolbox/cinema/anime/anime_shelf.dart' show AnimePosterD
 
 /// 每个页面或栏只持有一个检查函数，头图和封面共用缓存。图片缓存仅弱引用页面。
 class AnimePosterScope extends StatefulWidget {
-  const AnimePosterScope({super.key, required this.detail, this.automatic, this.active = true, required this.child});
+  const AnimePosterScope({
+    super.key, required this.detail, this.automatic, this.browseService, this.active = true, required this.child,
+  });
 
   final AnimeDetailPort? detail;
   final AnimeBrowsePort? automatic;
+  /// 只在浏览列表统计整页失败，头像、预览和详情单图不提示。
+  final AnimeService? browseService;
   final bool active;
   final Widget child;
 
@@ -35,8 +44,20 @@ class AnimePosterScope extends StatefulWidget {
 }
 
 class _AnimePosterScopeState extends State<AnimePosterScope> {
-  late final _canRequest = _guard(WeakReference(this));
+  late final _owner = WeakReference(this);
+  late final _canRequest = _guard(_owner);
+  late final _allowTarget = _targetGuard(_owner);
+  late final _canSend = _sendGuard(_owner);
   ModalRoute<Object?>? _route;
+  final _posters = <_AnimePosterImageState>{};
+  bool _scheduled = false;
+
+  AnimePosterRoutePort? get _routes {
+    if (widget.detail case final AnimePosterRoutePort port) return port;
+    if (widget.automatic case final AnimePosterRoutePort port) return port;
+    return null;
+  }
+  AnimeSettings get _settings => _routes?.currentSettings ?? widget.browseService?.settings ?? const AnimeSettings();
 
   static bool Function() _guard(WeakReference<_AnimePosterScopeState> owner) => () {
     final page = owner.target;
@@ -44,42 +65,113 @@ class _AnimePosterScopeState extends State<AnimePosterScope> {
     return page.widget.detail?.browseAllowed ?? page.widget.automatic?.autoBrowseAllowed ?? false;
   };
 
+  static bool Function(Uri) _sendGuard(WeakReference<_AnimePosterScopeState> owner) => (target) {
+    final page = owner.target;
+    return page != null && page.mounted && (page._routes?.canSendCover(target) ?? true);
+  };
+
+  static bool Function(Uri) _targetGuard(WeakReference<_AnimePosterScopeState> owner) => (target) {
+    final page = owner.target;
+    return page != null && page.mounted && allowAnimePoster(target, page._settings);
+  };
+
+  bool get _canOffer => mounted && _canRequest() && widget.browseService?.coverRelayPrompted == false &&
+      _settings.bangumiHostMode != AnimeBangumiHostMode.official && !_settings.allowCoverRelay;
+
+  // Sliver 预取区域和保留状态但隐藏的分栏不计入当前页。
+  static bool _visible(RenderObject? box, Rect screen) {
+    if (box is! RenderBox || !box.attached || !box.hasSize || box.size.isEmpty) return false;
+    RenderObject child = box;
+    for (var parent = child.parent; parent != null; parent = child.parent) {
+      if (!parent.paintsChild(child)) return false;
+      if (parent is RenderAbstractViewport &&
+          !parent.paintBounds.overlaps(box.localToGlobal(Offset.zero, ancestor: parent) & box.size)) {
+        return false;
+      }
+      child = parent;
+    }
+    return screen.overlaps(box.localToGlobal(Offset.zero) & box.size);
+  }
+
+  bool _allFailed() {
+    final screen = Offset.zero & MediaQuery.sizeOf(context);
+    final epoch = _routes?.coverCancel;
+    var canRelay = false;
+    for (final poster in _posters) {
+      if (!_visible(poster.context.findRenderObject(), screen)) continue;
+      // 加载中、命中缓存和成功显示都阻止提示。
+      if (poster._provider?.cancel != epoch || poster._loaded != false) return false;
+      canRelay |= poster._relayCandidate;
+    }
+    return canRelay;
+  }
+
+  // [人工决策-2026-12-30 17:33:36] 可见页的原生封面全都失败才提示。本次进入动漫只提示一次，仍须确认后才开启。
+  void _checkFailures() {
+    if (_scheduled || !_posters.any((p) => p._loaded == false) || !_canOffer) return;
+    _scheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scheduled = false;
+      if (!_canOffer || WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed || !_allFailed()) return;
+      final service = widget.browseService!;
+      final generation = service.dataGeneration;
+      service.coverRelayPrompted = true;
+      showCampusToast(context, '封面图床连不上', action: '开启中继', onAction: () async {
+        if (!_canRequest() || generation != service.dataGeneration || _settings.allowCoverRelay ||
+            _settings.bangumiHostMode == AnimeBangumiHostMode.official) {
+          return;
+        }
+        final saved = await setAnimeCoverRelay(context, service, true, prompt: true);
+        if (!mounted || !_canRequest() || generation != service.dataGeneration) return;
+        if (!saved) {
+          showCampusToast(context, '保存中继设置失败');
+        } else if (_settings.allowCoverRelay) {
+          setState(() {});
+        }
+      });
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     _route = ModalRoute.of(context);
+    final settings = _settings;
+    final active = _canRequest();
     return _PosterAccess(
-      canRequest: _canRequest,
-      active: _canRequest(),
-      child: widget.child,
+      scope: this,
+      active: active,
+      configuration: (settings.bangumiHostMode, settings.allowCoverRelay, settings.bangumiPinnedCoverCandidate,
+          active ? _routes?.coverCancel : null),
+      child: NotificationListener<ScrollEndNotification>(
+        onNotification: (_) {
+          _checkFailures();
+          return false;
+        },
+        child: widget.child,
+      ),
     );
   }
 }
 
 class _PosterAccess extends InheritedWidget {
-  const _PosterAccess({required this.canRequest, required this.active, required super.child});
-  final bool Function() canRequest;
+  const _PosterAccess({required this.scope, required this.active, required this.configuration, required super.child});
+
+  final _AnimePosterScopeState scope;
   final bool active;
+  final Record configuration;
+
   @override
   bool updateShouldNotify(_PosterAccess oldWidget) =>
-      active != oldWidget.active || canRequest != oldWidget.canRequest;
+      active != oldWidget.active || scope != oldWidget.scope || configuration != oldWidget.configuration;
 }
 
 bool _denyPoster() => false;
 
-// [人工决策-2026-12-24 21:00:00] Bangumi 公开图片直连连续失败后在本次会话优先用可达图床。
-const _posterHosts = ['lain.bgm.tv', 'wsrv.nl', 'images.weserv.nl'];
-final _posterRoutes = ToolboxImageRoutes(_posterHosts);
+// [人工决策-2026-12-30 14:20:13] 取代原自动图床回退。未单独同意前，只走原生图片，备选和每跳均复核。
+bool _nativePoster(Uri target) => allowAnimePoster(target, const AnimeSettings());
 
-Iterable<String> _posterMirrors(String url) sync* {
-  if (url.length > 8192) return;
-  final uri = Uri.tryParse(url);
-  if (uri == null || uri.scheme != 'https' || uri.authority != _posterHosts.first || uri.path.isEmpty) return;
-  // 仅交付公开路径，查询串、片段与其他主机的图片不发往图床。
-  final path = Uri.encodeQueryComponent(uri.path).replaceAll('%2F', '/');
-  for (final host in _posterHosts.skip(1)) {
-    yield 'https://$host/?url=${uri.host}$path';
-  }
-}
+// 中继只能直接交付图片；原生候选的跳转仍由 allowTarget 按当前权限逐跳复核。
+bool _posterRedirect(Uri from, Uri to) => from.host != 'wsrv.nl' && to.host != 'wsrv.nl';
 
 ToolboxRemoteImage animePosterProvider(
   BuildContext context, {
@@ -90,25 +182,53 @@ ToolboxRemoteImage animePosterProvider(
 }) {
   final ratio = MediaQuery.devicePixelRatioOf(context);
   final access = context.dependOnInheritedWidgetOfExactType<_PosterAccess>();
-  final mirrors = List<String>.unmodifiable({
-    ..._posterMirrors(url),
-    if (fallbackUrl != null && fallbackUrl != url) ..._posterMirrors(fallbackUrl),
-  });
+  final scope = access?.scope;
+  final settings = scope?._settings ?? const AnimeSettings();
+  final routes = access?.active == true ? scope?._routes : null;
+  final native = <String>[], relay = <String>{};
+  for (final raw in {url, ?fallbackUrl}) {
+    if (raw.length > 8192) continue;
+    final uri = Uri.tryParse(raw);
+    if (uri == null || !allowAnimePoster(uri, settings)) continue;
+    if (uri.host == 'wsrv.nl') {
+      relay.add(raw);
+    } else {
+      if (settings.bangumiPinnedCoverCandidate == BangumiCandidate.lain && uri.authority == 'lain.bgm.tv' &&
+          native.isNotEmpty && Uri.parse(native.first).authority != 'lain.bgm.tv') {
+        native.insert(0, raw);
+      } else {
+        native.add(raw);
+      }
+      if (settings.allowCoverRelay) {
+        final mirror = animeCoverRelayUri(uri);
+        if (mirror != null) relay.add(mirror.toString());
+      }
+    }
+  }
+  final relayFirst = relay.isNotEmpty && (routes?.relayFirst ??
+      settings.bangumiPinnedCoverCandidate == BangumiCandidate.wsrv);
+  final useRelay = relayFirst || native.isEmpty;
+  final first = useRelay ? relay : native;
   return ToolboxRemoteImage(
-    url,
-    fallbackUrl: fallbackUrl,
-    fallbackUrls: mirrors,
-    routes: mirrors.isEmpty ? null : _posterRoutes,
+    first.firstOrNull ?? '',
+    fallbackUrl: first.elementAtOrNull(1),
+    fallbackUrls: List.unmodifiable(useRelay ? native : relay),
+    allowTarget: scope?._allowTarget ?? _nativePoster,
+    allowRedirect: _posterRedirect,
+    canSend: scope?._canSend,
+    shareTransportBudget: true,
     module: 'Anime',
     publicOnly: true,
-    canRequest: access?.canRequest ?? _denyPoster,
+    canRequest: scope?._canRequest ?? _denyPoster,
+    cancel: routes?.coverCancel,
+    onNetwork: routes?.onCoverNetwork,
     targetWidth: (width * ratio).ceil(),
     targetHeight: (height * ratio).ceil(),
   );
 }
 
 /// 父级给尺寸和裁剪形状，同一张海报的占位、加载和失败态保持布局不变。
-class AnimePosterImage extends StatelessWidget {
+class AnimePosterImage extends StatefulWidget {
   const AnimePosterImage({super.key, required this.url, this.fallbackUrl});
 
   factory AnimePosterImage.cover(AnimeSubject? subject, {bool large = false}) {
@@ -131,20 +251,60 @@ class AnimePosterImage extends StatelessWidget {
       animePosterProvider(context, url: url, fallbackUrl: fallbackUrl, width: width, height: height);
 
   @override
+  State<AnimePosterImage> createState() => _AnimePosterImageState();
+}
+
+class _AnimePosterImageState extends State<AnimePosterImage> {
+  _AnimePosterScopeState? _page;
+  ToolboxRemoteImage? _provider;
+  bool? _loaded;
+  bool _relayCandidate = false;
+
+  void _register(_AnimePosterScopeState? page) {
+    if (page == _page) return;
+    _page?._posters.remove(this);
+    _loaded = null;
+    _page = page;
+    page?._posters.add(this);
+  }
+
+  @override
+  void dispose() {
+    _register(null);
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final placeholder = ColoredBox(
       color: palette.outlineSubtle,
       child: Center(child: CampusIcon(CampusIcons.cinema, size: 24, color: palette.onSurfaceVariant)),
     );
-    if (url.isEmpty || context.dependOnInheritedWidgetOfExactType<_PosterAccess>()?.active != true) return placeholder;
-    return LayoutBuilder(
-      builder: (context, box) => Image(
-        image: provider(context, box.maxWidth, box.maxHeight),
+    final access = context.dependOnInheritedWidgetOfExactType<_PosterAccess>();
+    if (widget.url.isEmpty || access == null || !access.active || !TickerMode.valuesOf(context).enabled) {
+      _register(null);
+      return placeholder;
+    }
+    final scope = access.scope;
+    return LayoutBuilder(builder: (context, box) {
+      final provider = widget.provider(context, box.maxWidth, box.maxHeight);
+      if (_provider != provider) {
+        _provider = provider;
+        _loaded = null;
+      }
+      final urls = [provider.url, ?provider.fallbackUrl];
+      final native = scope._canOffer && urls.any((raw) => Uri.tryParse(raw)?.authority == 'lain.bgm.tv');
+      _relayCandidate = native && urls.any((raw) => animeCoverRelayUri(Uri.parse(raw)) != null);
+      _register(native ? scope : null);
+      if (provider.url.isEmpty) return placeholder;
+      return Image(
+        image: provider,
         fit: BoxFit.cover,
         excludeFromSemantics: true,
         frameBuilder: (context, child, frame, synchronous) {
           if (frame == null) return placeholder;
+          _loaded = true;
           if (synchronous || !CampusMotion.allowed(context)) return child;
           return TweenAnimationBuilder<double>(
             duration: const Duration(milliseconds: 160),
@@ -161,9 +321,14 @@ class AnimePosterImage extends StatelessWidget {
             child: child,
           );
         },
-        errorBuilder: (_, _, _) => placeholder,
-      ),
-    );
+        errorBuilder: (_, error, _) {
+          if (error is RequestAbortedException || error is CampusHttpPrivateAddress) return placeholder;
+          _loaded ??= false;
+          _page?._checkFailures();
+          return placeholder;
+        },
+      );
+    });
   }
 }
 

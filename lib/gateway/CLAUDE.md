@@ -2,6 +2,14 @@
 
 - 教务网关组合 edu 和 local，实现 domain 端口 CampusGateway 并管理账号生命周期。对上层返回 GatewayResult，按类型把异常转为 GatewayCode。漫画工作区独立于教务账号，见下文。
 
+# 线路与插件中心
+
+- endpoint_route_hub.dart 按完整业务键合并主动探测，订阅者独立计时，EndpointProbeProgress 保留派发与拒绝响应头，未发出不熔断。传输收尾后归还并发槽。Bangumi 的在途旧结果不能提前解除限流。纯速度推荐和切线共用 faster。回归见 endpoint_route_hub_test.dart。
+- plugin_hub_distribution.dart 仅对固定地址、签名者和仓库身份匹配的中心重写传输地址，按用途核对摘要路径，按响应头与有界错误前缀分类。旧签名目录和同摘要资源缺失可切镜像，本机提交失败不影响验签状态。见 plugin_hub_distribution_test.dart。
+- 单条镜像测速只核验目录和防回退水位，不提交新目录。镜像校验失败按签名域、用途与资源分别保留，同资源通过复核后解除。每镜像超出 _verificationLimit 时，本次 Hub 生命周期禁止手选。
+- manga_extension_service.dart 启动先重放注册与撤回，旧安装由重验目录中的版本和包摘要证明归属。提交撤回后在存储锁内先失效整批租约与下载，再逐包清理，失败保留待办。
+- anime_extension_service.dart 逐跳复核 HTTPS 和授权。图标交付前复核 SQLite 公钥、注册表身份与授权代次，复用同代已验签目录，上限见 _iconCatalogLimit。
+
 # 动漫工作区 anime
 
 - anime_background_runner.dart 按 batchSize 轮转在看条目，请求和提交前复核追番代次、灰度、联网、校园安静期与预算。首次仅记基线，单轮合并提醒，见 anime_maintenance_test.dart。
@@ -14,7 +22,9 @@
 - anime_gateway_http.dart 为浏览、图搜与弹幕封装公网请求、取消、超时和错误分类。AnimeTtlCache 限时、限条数与总权重。重定向逐跳复核，图搜上传和弹幕签名不转发。
 - AnimeSourceCookieJar 只在工作区内按番源和精确 origin 保存交互验证结果。过期、来源变更或退出清理，供搜源、播放与下载共用。导入的 API Cookie 仅用于原站原阶段，不随规则持久化。
 - anime_bangumi_client.dart 管发现、搜索和条目，作品和分集按上游原始页长翻页，主动刷新绕过缓存。showNsfw 默认关闭，变更后取消旧请求并清空缓存。anime_bangumi_query.dart 兼容导出领域查询条件。
-- 公开目录按 _routes 切换，_probe 限制非末站时长，季度共用整轮预算。普通目录和评论分别记本次会话的可用入口。仅官方模式排除所有镜像，后台追番沿用设备偏好。见 anime_catalog_gateway_test.dart 和 anime_catalog_binding_test.dart。
+- 公开目录按操作、分页协议、手选与模式选线。_probe 限制非末站时长，季度共用整轮预算。评论只走 p1。仅连接失败、传输超时和临时服务错误可换线，见 anime_catalog_gateway_test.dart 和 anime_catalog_binding_test.dart。
+- anime_gateway_workspace.dart 写入成功才应用选线并取消旧请求。probeBangumiRoutes 经 EndpointRouteHub 调度匿名公开样本，缓存命中不计健康。其它句柄只接收已提交的设置变更。后台维护每次请求前复核目录模式、镜像与手选。
+- anime_bangumi_covers.dart 校验测速样本首帧，按工作区、授权和网络代次接收海报读数。限流期间允许命中缓存，暂停同站取图。停用中继或切回仅官方时撤回在途图片和探测，见 anime_integration_wiring_test.dart。
 - 自选镜像及 SUPERXD_ANIME_BANGUMI_MIRROR 可带 HTTPS 路径前缀，边缘转发见 server/edge/bangumi_forward.ts。内置公开镜像只接收 v0 和旧日历。镜像不带认证，账号同步只走官方。
 - anime_bangumi_graph.dart 排列前传与续集，anime_bangumi_people.dart 解析人物、吐槽与分集。
 - anime_trace_moe_client.dart 支持单次取消解码与传输，仅上传校正方向并脱敏的 JPEG 或用户选择的公网图片链接。anime_dandan_client.dart 管弹弹play 选集与弹幕缓存。构建时缺 SUPERXD_DANDAN_APPID 或 SUPERXD_DANDAN_SECRET 即停用该来源。
@@ -47,26 +57,29 @@
 
 - manga_gateway_workspace.dart 的 openMangaGatewayWorkspace 组合本地工作区、安全存储、连接器和章节下载队列。先读本地源或已发布的离线章节，仅限已下载时禁止读页回落远端，仅手动重试的阅读请求可跳过单页缓存。清除数据同时清理凭据和工作区文件。MangaExternalStoragePort 由组合根注入，下载队列与本地源共用工作区的目录及物化缓存。
 - manga_gateway_workspace.dart 的 readerPages 将离线或在线来源随清单交回。邻章预读与切换共用同一章的索引查询，有离线记录而原件缺失时禁止回落远端。
-- resolveRemoteCover 合并相同请求，最后一个订阅者离开时取消。前台浏览可取图，仅限已下载只读缓存。无痕命中不续期，未命中交付内存缩略图。普通单书同步经 mangaCoverPath 核验后补齐缺失或失效封面，失败保留书目。并发换图见 manga_gateway_workspace_test.dart。
+- resolveRemoteCover 按同书预览、详情、搜索及原生备选补图，候选共用 _coverPool 和 MangaRemoteCoverRef.timeout。换图床保留原生候选，遇到挑战即停止。仅允许验签仓库、当前包及封面引用均匹配的公开图源经 manga_remote_http.dart 的 relayCover 匿名直连 wsrv.nl。
+- _coverRevisions 按图源有界保留，撤权后失效。resolveRemoteCover 合并相同请求，最后一个订阅者离开时取消。前台浏览可取图，仅限已下载只读缓存。无痕命中不续期，未命中交付内存缩略图。普通单书同步经 mangaCoverPath 核验后补齐缺失或失效封面，失败保留书目。并发换图见 manga_gateway_workspace_test.dart。
 - resolvePluginIcon 复用封面调度与取消，仅接受已绑定仓库的有效签名条目，刷新或移除时撤销。manga_remote_http.dart 的 pluginIcon 检查 mangaBrowse 和 mangaExtensions，与 extensionFile 共用无凭据的公网 HTTPS 逐跳校验。安装和缓存测试见 manga_plugin_icon_test.dart。
 - manga_tracker_service.dart 处理六家直连追踪。验证账号后才保存令牌，授权挑战限时单用，仅接受本应用回调。MangaBaka 的个人令牌与 OAuth 使用不同请求头。自动追踪先回读，禁止创建收藏或回退进度，结果未知留待核对。见 manga_tracker_service_test.dart。
 - manga_enhanced_tracker.dart 复用自托管实例绑定与凭据回写章节进度，见 manga_m6_trackers_test.dart。
 - manga_webdav_sync.dart 经 CampusHttp 访问同源 HTTPS 或局域网 HTTP 目录，不跟随重定向。只保留一份 SXDW1 加密快照与公开计数清单。限制见 _snapshotLimit，优先强 ETag 和条件写入。显式兼容模式预检密文，条件头被拒后仅允许手动再次比对再降级，写后逐字节回读。快照已确认时保留同步结果，并单独报告本机记录或排程故障。见 manga_webdav_sync_test.dart。
 - manga_background_runner.dart 先读维护快照，启用且到期才经所有权协调器开库。前台借用工作区，交还时只打断本轮。停机和交接见 manga_background_sync_test.dart。
 - manga_maintenance.dart 在本轮预算内依次处理书架、追踪、私有备份和可选的加密同步。自动同步按追踪周期检查，版本冲突时停写。仅本机允许到期的本地备份。摘要分别报告私有备份和外部副本登记结果，排程失败时保留摘要并回读偏好。书架以游标轮转，每轮最多更新 20 本、自动入队 20 章，自动下载逐跳检查 mangaAuto，iOS 入队前复核前台状态。
-- manga_extension_service.dart 的 inspectExtensionRepo 验签并匹配已有信任。首次添加第三方仓库固定公钥。目录刷新、缓存回读和安装均按仓库验签。移除后保留已安装包，停止目录更新和待审升级。
+- manga_extension_service.dart 的 inspectExtensionRepo 验签并匹配已有信任。每个地址只保留最近一次预览，上限见 mangaRepositoryLimit。确认绑定签名身份和授权代次，同版要求同信封摘要。移除后保留已安装包，停止目录更新和待审升级。
 - manga_extension_service.dart 的 checkExtensionUpdates 在写锁外限并发取目录，提交前复核仓库、签名与版本。启动只查已安装扩展所属仓库，手动检查全部，不自动安装。上限见 mangaRepositoryLimit。
 - manga_extension_service.dart 的 extensionRepos 保留不兼容条目与原图标授权，按当前构建和 API 标记兼容性。安装与批准待审升级时复核，人工决策见 extensionRepos，回归见 manga_extension_catalog_test.dart。
-- manga_extension_service.dart 在停用落库后逐源清理验证会话，单源失败继续处理其余图源，最后传回首个错误。回归见 manga_extension_catalog_test.dart。
+- manga_extension_service.dart 在停用落库后逐源清理验证会话。分级收紧提交后先摘除全部越级绑定，再逐源关闭连接、取消下载并汇总错误。回归见 manga_extension_catalog_test.dart。
 - manga_extension_service.dart 校验签名目录、版本、撤回、构建号、SPDX 声明与包摘要，拒绝 `superxd.builtin.` 保留前缀，并在打开或读取时幂等清理旧版已退役的 `superxd.builtin.json_catalog` 遗留记录、未完成下载（含后台未启动队列时的 `cancelServerPersisted`）与偏好（保留书架与离线章）；外围安全库或包文件清理失败时经 `.retire_builtin_pending` 待办标记隔离记录并在下次开库自动续清，不毒化网关与其他扩展。外部扩展新装即启用，同仓升级保留启停状态，权限扩大只暂存，批准后生效。损坏包单独隔离。敏感偏好不进脚本。更改授权后撤销在途任务，已发布的离线章仍可读。
-- manga_route_workspace.dart 只在前台手动测速或目录故障时使用当前图源租约。体检只测一个入口，切线复核偏好和授权，撤销核对版本与现值。manga_extension_service.dart 对单纯换线只替换连接器，保留下载队列。
-- manga_route_probe_service.dart 按组推荐可用线路，自动切换阈值见 shouldSwitch。manga_remote_http.dart 的 probe 与脚本共用请求窗口和冷却，限时及验证页前缀见 _probeTimeout、_probePrefix。前台探测检查 mangaBrowse 和 mangaRemote。
+- manga_route_workspace.dart 通过当前绑定提供只读快照。单项复测与图源体检都不改选线。首次绑定恢复选择，切线在提交前复核工作区、网络、授权与偏好，撤销核对包摘要、版本、现值与持久选择修订。manga_extension_service.dart 对单纯换线只替换连接器，保留下载队列。
+- manga_route_probe_service.dart 只推荐通过格式校验的线路，未派发的探测单列为未测完。manga_remote_http.dart 的 probe 与脚本共用请求窗口和冷却，限时及验证页前缀见 probeTimeout、_probePrefix。前台探测检查 mangaBrowse 和 mangaRemote。
 - manga_route_probe_test.dart 守护并发、限流、脱敏、取消和切换阈值。manga_route_workspace_test.dart 覆盖授权、存储、故障转移、体检与前后台门禁。
+- manga_script_arbiter.dart 对漫画之家按实际章节响应核实书籍别名和正文目录。包子按书键与卷章槽位校验。清单、动态解析和逐跳请求共用同一归属。manga_download_queue.dart 对受影响的暂存页隔离守卫版本，保留已发布的章节和阅读锚点。
 - manga_script_arbiter.dart 每次只持有一个纯计算步骤的漫画优先级租约，交还后由 MangaScriptExecutor 与 manga_remote_http.dart 共用请求队列和主机冷却。_Budget 区分章节和普通入口的累计时限、步数和请求次数。教务抢占只重算本步，见 manga_script_arbiter_test.dart。
 - manga_extension_service.dart 的 snapshot 仅在同一本书的一次同步内复用成功 GET，退出即清理。manga_remote_http.dart 的 MangaSnapshotCache 按地址、实际请求头与编码区分，单次上限同 metadataLimit，响应体合计最多 16 MiB。
 - manga_extension_service.dart 的 _FilterCache 按实例与普通偏好指纹保留最近 32 项。打开筛选时按需执行，成功缓存 6 小时，失败沿用旧值或清单，30 秒或限流冷却后再试。
 - manga_search_migration.dart 的 browseSource 只把网址交给扩展分支，manga_extension_service.dart 按元数据站点和 resolveLink 能力路由，不回退关键词搜索。
 - manga_script_arbiter.dart 与 CLI 共用目录、详情、章节、页面、resolveLink 和 resolveImage 校验。章节 scanlator 兼容 group，pages 兼容 getPageList。按授权规则及命中子域生成验证入口，后台和下载不生成入口。宿主助手、响应头及编码见 docs/manga_source_sdk.md。
+- manga_search_migration.dart 只对真实首跳 GET 的临时故障签发一次换线资格，限唯一匹配的当前目录组及原连接器。换线仍保留历史 GET 来源，manga_remote_http.dart 在实际派发前拒绝自动重读中的 POST。验证见 manga_route_workspace_test.dart。
 - manga_search_migration.dart 合并图源置顶状态，按 globalSearchConcurrency 并行搜源。迁源保留成功候选，无候选且搜索不完整时报告图源错误和限流截止时间。只对唯一章号匹配，执行前重验预览。扩展目录与安装检查 mangaExtensions。
 - manga_search_migration.dart 手动更新检查 mangaBrowse，到期检查 mangaAuto，抓取和通知新章前复核收藏。移出书架后取消该书的排队和在途请求，计入跳过并推进游标。未取消时记录最近检查。跳过规则与元数据刷新见 MangaUpdatePreferences，自动下载的分类排除只影响入队。
 - manga_script_runtime_test.dart 覆盖真实脚本、教务优先、千章分页、逐跳请求头和响应头、单书 GET 复用、链接路由、动态筛选和 Next.js 提取边界。manga_extension_catalog_test.dart 守护签名域、吊销、权限复审、回滚、分组筛选及扩展封面入架和在线、离线重组。manga_search_migration_update_test.dart 覆盖搜索、迁源、日历与离线阅读。

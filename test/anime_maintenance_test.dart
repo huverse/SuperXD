@@ -91,6 +91,7 @@ void main() {
 
   Future<void> run({
     Future<void> Function()? during,
+    List<Uri>? destinations,
     Future<AnimeNoticeResult> Function(bool Function() current)? deliver,
     int seconds = 30,
   }) async {
@@ -109,6 +110,7 @@ void main() {
         return AnimeNoticeResult.sent;
       },
       client: MockClient((request) async {
+        destinations?.add(request.url);
         if (request.url.path == '/p1/calendar') {
           calendars++;
           return http.Response(
@@ -153,6 +155,49 @@ void main() {
       await scope.release();
     }
   }
+
+  test('后台在分集与日历之间复核手选，同模式清空 pin 也立即停止旧轮', () async {
+    await store.save(enabled);
+    await workspace.saveSettings(const AnimeSettings(
+      bangumiHostMode: AnimeBangumiHostMode.mainlandFirst,
+      bangumiPinnedApiCandidate: BangumiCandidate.custom,
+      bangumiMirror: 'https://example.org',
+    ));
+    final destinations = <Uri>[];
+    await run(destinations: destinations, during: () async {
+      final settings = await workspace.loadSettings();
+      await workspace.saveSettings(settings.copyWith(bangumiPinnedApiCandidate: ''));
+    });
+    expect(destinations.single.host, 'example.org');
+    expect(calendars, 0);
+    expect((await store.read()).lastCheckedAt, isNull);
+  });
+
+  test('仅官方后台即使保留镜像和中继手选也只访问官方分集与日历', () async {
+    await store.save(enabled);
+    await workspace.saveSettings(const AnimeSettings(
+      bangumiHostMode: AnimeBangumiHostMode.official,
+      bangumiMirror: 'https://example.org',
+      bangumiPinnedApiCandidate: BangumiCandidate.custom,
+      bangumiPinnedCoverCandidate: BangumiCandidate.wsrv,
+      coverRelayEnabled: true, coverRelayConsentGiven: true,
+    ));
+    final destinations = <Uri>[];
+    await run(destinations: destinations);
+    expect(destinations.map((uri) => uri.host), ['api.bgm.tv', 'next.bgm.tv', 'api.bgm.tv']);
+  });
+
+  test('旧设置把中继当作镜像时，后台丢弃失效地址并保留仅官方模式', () async {
+    await store.save(enabled);
+    await workspace.saveSettings(const AnimeSettings(
+      bangumiHostMode: AnimeBangumiHostMode.official,
+      bangumiMirror: 'https://wsrv.nl',
+      bangumiPinnedApiCandidate: BangumiCandidate.custom,
+    ));
+    final destinations = <Uri>[];
+    await run(destinations: destinations);
+    expect(destinations.map((uri) => uri.host), ['api.bgm.tv', 'next.bgm.tv', 'api.bgm.tv']);
+  });
 
   test('只查在追正片，首次建基线，校园日界后汇总且不重复', () async {
     await store.save(enabled);
@@ -373,5 +418,36 @@ void main() {
     gate = true;
     await run();
     expect((await store.read()).lastCheckedAt, now);
+  });
+
+  test('自选镜像分集响应在途时切回仅官方，丢弃旧结果不写水位也不提醒', () async {
+    await workspace.saveSettings(
+      const AnimeSettings(bangumiHostMode: AnimeBangumiHostMode.apiFirst, bangumiMirror: 'https://mirror.example.org'),
+    );
+    await store.save(enabled);
+    final old = await store.snapshot();
+    final mirrorHosts = <Uri>[];
+    await run(
+      destinations: mirrorHosts,
+      during: () async {
+        if (requests.length == 1) {
+          await workspace.saveSettings(const AnimeSettings(bangumiHostMode: AnimeBangumiHostMode.official));
+        }
+      },
+    );
+    expect(mirrorHosts.first.host, 'mirror.example.org');
+    final afterSwitch = await store.snapshot();
+    expect(afterSwitch.aired, old.aired);
+    expect(afterSwitch.revision, old.revision);
+    expect(notices, isEmpty);
+
+    // 未再切换配置时，官方线路正常提交一次。
+    requests.clear();
+    mirrorHosts.clear();
+    await run(destinations: mirrorHosts);
+    expect(mirrorHosts.every((uri) => uri.host == 'api.bgm.tv' || uri.host == 'next.bgm.tv'), isTrue);
+    final committed = await store.snapshot();
+    expect(committed.aired['bgm:1'], isNotNull);
+    expect(committed.revision, isNot(old.revision));
   });
 }

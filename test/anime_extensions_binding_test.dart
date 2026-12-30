@@ -18,6 +18,7 @@ import 'package:superxd/domain/anime_rule_origins.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/anime/anime_gateway_http.dart';
 import 'package:superxd/gateway/anime/anime_gateway_workspace.dart';
+import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/local/anime_plugin_package.dart';
 import 'package:superxd/local/anime_plugin_store.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
@@ -109,6 +110,7 @@ void main() {
   late Directory root;
   late _Transport transport;
   late AnimeGatewayWorkspace workspace;
+  late EndpointRouteHub routes;
   late AnimeExtensionBinding binding;
   final changed = throwsA(isA<AnimeSourceChanged>());
   final denied = throwsA(isA<AnimeGatewayException>().having((e) => e.code, 'code', AnimeGatewayError.denied));
@@ -122,6 +124,7 @@ void main() {
     workspace = await openAnimeGatewayWorkspace(
       root,
       network: transport,
+      routeHub: routes,
       appBuild: 1,
       createClient: transport.createClient,
       envelopeVerifier: const DeviceAnimeSignedVerifier(keys: []).verify,
@@ -134,6 +137,8 @@ void main() {
     root = await Directory.systemTemp.createTemp('anime-extension-binding-');
     addTearDown(() => root.delete(recursive: true));
     transport = _Transport();
+    routes = EndpointRouteHub();
+    addTearDown(routes.dispose);
     await open();
   });
 
@@ -158,9 +163,30 @@ void main() {
     await port.fetchRepository(preview.repo, adding: true, keyId: preview.keyId, isCurrent: () => true);
     final offer = (await port.catalog(repo.repoId)).single;
     expect((offer.name, offer.summary, offer.changelog), ('合成星河', '合成目录摘要', '新增线路'));
-    expect(offer.iconUrl, Uri.parse('$_origin/icon.png'));
+    expect(offer.iconUrl, isNull);
+    expect(ports.endpointRoutes, same(routes));
+    expect(await ports.pluginIcons!.resolvePluginIcon(repo.repoId, offer.id, offer.sha256), isNull);
     expect(transport.requests, [repo.url]);
     expect((await workspace.listPluginRepos()).single.pinnedPublicKey, repo.pinnedPublicKey);
+  });
+
+  test('第三方动漫仓库同版本有效签名换摘要，保留原目录并区分普通回退', () async {
+    final signing = await TestSigning.create();
+    final repo = await transport.publish(signing, 2);
+    await addRepo(repo);
+    final before = (await binding.catalog(repo.repoId)).single;
+    transport.files['/catalog'] = utf8.encode(jsonEncode(await signing.seal({
+      'format': 1, 'version': 2, 'repoId': repo.repoId,
+      'publishedAt': '2025-01-01T00:00:00Z', 'plugins': <Object>[],
+    }, SignedContent.animePlugin, [signing.offline])));
+    transport.requests.clear();
+    Future<void> refresh() => binding.fetchRepository(repo, isCurrent: () => true);
+    await expectLater(refresh(), throwsA(allOf(isA<StateError>(), isA<AnimePluginDigestMismatch>())));
+    expect(transport.requests, [repo.url]);
+    expect((await binding.catalog(repo.repoId)).single, before);
+    expect((await binding.refreshAllRepos())[repo.repoId], AnimeRepoRefreshStatus.invalid);
+    await transport.publish(signing, 1);
+    await expectLater(refresh(), throwsA(allOf(isA<StateError>(), isNot(isA<AnimePluginDigestMismatch>()))));
   });
 
   test('移除仓库撤销已装来源和待审包，保留当前版与防回退水位，重新添加需再次授权', () async {

@@ -1,8 +1,17 @@
 import 'dart:collection';
 
-/// auto 优先官方 p1，apiFirst 优先自选镜像或官方 v0。两者可切换公开目录。
-/// official 只访问官方 next 与 api，忽略自选、编译期和内置镜像。
-enum AnimeBangumiHostMode { auto, official, apiFirst }
+/// auto 优先官方 p1，apiFirst 优先自选镜像或官方 v0。
+/// [人工决策-2026-12-30 17:31:12] mainlandFirst 按操作优先已核验的大陆线路。
+/// official 禁用全部镜像和中继，包括手选、测速和后台任务。
+enum AnimeBangumiHostMode { auto, official, apiFirst, mainlandFirst }
+
+/// 只持久化稳定候选标识。空串恢复自动，分页协议另由 AnimeCatalogSource 表示。
+abstract final class BangumiCandidate {
+  static const next = 'next', api = 'api', builtin = 'builtin', custom = 'custom', edge = 'edge';
+  static const lain = 'lain', wsrv = 'wsrv';
+  static const apiIds = {next, api, builtin, custom, edge};
+  static const coverIds = {lain, wsrv};
+}
 
 /// 标明本批实际使用的接口，翻页时不要混用趋势和按热度排序的搜索。
 enum AnimeCatalogSource { next, api, mirror }
