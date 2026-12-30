@@ -124,6 +124,10 @@ class MangaService extends ChangeNotifier implements ToolboxService {
 
   final _access = <Object, bool>{};
   bool get mangaUnlocked => _shutdown == null && _access.isNotEmpty && !_access.containsValue(false);
+  final _authorization = StreamController<String>.broadcast(sync: true);
+  Stream<String> get authorizationChanges => _authorization.stream;
+  void authorizationChanged(String id) => _authorization.add(id);
+
   // 原生确认可能比锁屏遮罩更晚返回。重新解锁也不沿用锁定前的批量授权。
   final _lockRevision = ValueNotifier(0);
   int get lockRevision => _lockRevision.value;
@@ -438,6 +442,10 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   ValueListenable<bool> get checkingExtensions => _checkingExtensions;
   bool get canCheckExtensions => workspace is MangaExtensionUpdatePort;
   bool _checkedOnOpen = false;
+  bool _checkInterrupted = false;
+  bool _hadFailedChecks = false;
+
+  bool canBatchUpdate(MangaExtensionRepoSummary repo) => !_checkInterrupted && repo.batchEligible;
 
   // [人工决策-2026-12-24 17:20:00] 每次打开工作区至多自动核对一次已安装扩展的目录，手动可随时查全部。
   Future<MangaExtensionCheck?> checkExtensionUpdates({bool automatic = false}) async {
@@ -449,16 +457,25 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     if (automatic && (_checkedOnOpen || !mangaUnlocked)) return null;
     _checkedOnOpen = true;
     _checkingExtensions.value = true;
+    var reload = _checkInterrupted || _hadFailedChecks;
     try {
       final result = await (port as MangaExtensionUpdatePort).checkExtensionUpdates(automatic: automatic);
-      if (result.changed && _shutdown == null) refreshExtensions();
+      _checkInterrupted = false;
+      _hadFailedChecks = result.failed > 0;
+      // 支持仓库级核验时，检查首次成功或失败后恢复，即使版本未变也可能新获批更资格。
+      reload = reload || result.changed || _hadFailedChecks ||
+          result.total > 0 && port is MangaExtensionReviewPort;
       return result;
     } catch (error, stack) {
+      reload = _checkInterrupted = true;
       if (!automatic) rethrow;
       campusLog('[Manga] action=checkExtensions errorType=${error.runtimeType}\n$stack');
       return null;
     } finally {
-      if (_shutdown == null) _checkingExtensions.value = false;
+      if (_shutdown == null) {
+        _checkingExtensions.value = false;
+        if (reload) refreshExtensions();
+      }
     }
   }
 
@@ -469,14 +486,36 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   final _togglingAll = ValueNotifier<({bool enabled, int done, int total})?>(null);
   ValueListenable<({bool enabled, int done, int total})?> get extensionToggles => _togglingAll;
 
+  Future<void> installCatalogPlugin(String repoId, MangaCatalogPlugin plugin, {bool batch = false}) {
+    final port = workspace;
+    if (port is MangaExtensionReviewPort) {
+      return (port as MangaExtensionReviewPort).installCatalogPlugin(repoId, plugin, batch: batch);
+    }
+    return port.installPlugin(repoId, plugin.id, expectedVersion: plugin.version);
+  }
+
+  Future<void> reviewPlugin(MangaInstalledPluginSummary installed, {required bool rollback}) {
+    final port = workspace;
+    if (port is MangaExtensionReviewPort) {
+      return (port as MangaExtensionReviewPort).reviewPlugin(installed, rollback: rollback);
+    }
+    return rollback
+        ? port.rollbackPlugin(installed.id)
+        : port.approvePluginUpgrade(installed.id, expectedVersion: installed.pendingUpgrade?.version);
+  }
+
   Future<void> updateExtensions(List<({String repoId, MangaCatalogPlugin plugin})> offers) async {
-    if (_shutdown != null || _updatingAll.value != null || _togglingAll.value != null || offers.isEmpty) return;
+    if (_shutdown != null || _checkingExtensions.value || _checkInterrupted ||
+        _updatingAll.value != null || _togglingAll.value != null || offers.isEmpty) {
+      return;
+    }
+    final revision = (lockRevision, restoreRevision);
     _updatingAll.value = (done: 0, total: offers.length);
     try {
       for (final (index, offer) in offers.indexed) {
-        if (_shutdown != null) break;
+        if (_shutdown != null || revision != (lockRevision, restoreRevision)) break;
         try {
-          await workspace.installPlugin(offer.repoId, offer.plugin.id, expectedVersion: offer.plugin.version);
+          await installCatalogPlugin(offer.repoId, offer.plugin, batch: true);
         } catch (error, stack) {
           // 单个仓库失败不阻断其他扩展。批次结束后按本机版本与待审版本核对结果。
           campusLog('[Manga] action=updateExtension errorType=${error.runtimeType}\n$stack');
@@ -538,7 +577,10 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     List<MangaInstalledPluginSummary> plugins, {
     required bool enabled,
   }) async {
-    if (_shutdown != null || _updatingAll.value != null || _togglingAll.value != null || plugins.isEmpty) return const {};
+    if (_shutdown != null || _checkingExtensions.value ||
+        _updatingAll.value != null || _togglingAll.value != null || plugins.isEmpty) {
+      return const {};
+    }
     final failedDisables = <String>{};
     _togglingAll.value = (enabled: enabled, done: 0, total: plugins.length);
     try {
@@ -834,6 +876,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
         await workspace.close();
       }
     } finally {
+      await _authorization.close();
       _lockRevision.dispose();
       _relay.dispose();
       _checkingExtensions.dispose();

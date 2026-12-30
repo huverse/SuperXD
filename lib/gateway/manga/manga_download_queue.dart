@@ -25,6 +25,7 @@ final class MangaDownloadQueue {
     required this._gate,
     required this._store,
     required this._connector,
+    required this._serverGeneration,
     required this._host,
     required this._isReading,
     required this._wifi,
@@ -41,6 +42,7 @@ final class MangaDownloadQueue {
   final MangaStorageGate _gate;
   final MangaOfflineStore _store;
   final Future<MangaRemoteConnector> Function(String) _connector;
+  final String? Function(String) _serverGeneration;
   final Future<String> Function(String) _host;
   final bool Function(int) _isReading;
   final Future<bool> Function() _wifi;
@@ -60,6 +62,9 @@ final class MangaDownloadQueue {
   final _active = <int, _Run>{};
   // 自动入队的章节逐跳检查 mangaAuto。暂停后由用户手动继续，恢复手动下载权限。
   final _automatic = <int>{};
+  // 只记提交前仍在运行的任务及原有联网用途。核对期间手动继续也不能跨授权代次。
+  final _held = <String, Map<int, bool>>{};
+  static const _changingServer = MangaRemoteException('图源配置正在核对', code: MangaErrorCode.conflict);
   final _events = StreamController<List<MangaDownloadTask>>.broadcast();
   late MangaDownloadPreferences _preferences;
   late MangaModuleSettings _settings;
@@ -222,6 +227,7 @@ final class MangaDownloadQueue {
       if (ids.length != chapters.length) {
         throw const MangaRemoteException('部分章节不可下载，请先刷新图源', code: MangaErrorCode.sourceMissing);
       }
+      if (chapters.values.any((chapter) => _held.containsKey(chapter.instanceId))) throw _changingServer;
       if (_tasks.length + ids.where((id) => !_tasks.containsKey(id)).length > MangaDownloadPreferences.maxTasks) {
         throw _capacityError;
       }
@@ -250,7 +256,11 @@ final class MangaDownloadQueue {
     });
   }
 
-  Future<void> pauseAutomatic() => _stop((task) => _automatic.contains(task.chapterId));
+  Future<void> pauseAutomatic() => _stop((task) {
+    final held = _held[task.instanceId];
+    if (held?[task.chapterId] == true) held!.remove(task.chapterId);
+    return _automatic.contains(task.chapterId);
+  });
 
   Future<void> waitAutomatic(Future<void> cancel) async {
     if (_automatic.isEmpty) return;
@@ -285,7 +295,10 @@ final class MangaDownloadQueue {
     _notify();
   });
 
-  Future<void> pauseAll() => _stop((_) => true);
+  Future<void> pauseAll() => _stop((task) {
+    _held[task.instanceId]?.remove(task.chapterId);
+    return true;
+  });
   Future<void> resumeAll() => _resume(null, {MangaDownloadStatus.paused});
   Future<void> resumeDownload(int chapterId) => _resume(chapterId, {MangaDownloadStatus.paused});
 
@@ -294,10 +307,11 @@ final class MangaDownloadQueue {
 
   Future<void> _resume(int? chapterId, Set<MangaDownloadStatus> allowed) => _serial.synchronized(() async {
     final tasks = chapterId == null ? _tasks.values : [?_tasks[chapterId]];
+    if (chapterId != null && _held.containsKey(_tasks[chapterId]?.instanceId)) throw _changingServer;
     final now = DateTime.now().toUtc();
     final changes = [
       for (final task in tasks)
-        if (allowed.contains(task.status))
+        if (allowed.contains(task.status) && !_held.containsKey(task.instanceId))
           task.copyWith(status: MangaDownloadStatus.queued, updatedAt: now, clearError: true),
     ];
     if (changes.isEmpty) return;
@@ -305,9 +319,37 @@ final class MangaDownloadQueue {
     await _schedule();
   });
 
-  Future<void> pauseDownload(int chapterId) => _stop((t) => t.chapterId == chapterId);
+  Future<void> pauseDownload(int chapterId) => _stop((task) {
+    if (task.chapterId != chapterId) return false;
+    _held[task.instanceId]?.remove(chapterId);
+    return true;
+  });
   Future<void> cancelDownload(int chapterId) => _stop((t) => t.chapterId == chapterId, cancel: true);
-  Future<void> pauseServer(String instanceId) => _stop((t) => t.instanceId == instanceId);
+  void blockServer(String instanceId) => _held.putIfAbsent(instanceId, () => <int, bool>{});
+
+  Future<void> holdServer(String instanceId) {
+    final held = _held[instanceId] = <int, bool>{};
+    return _stop((task) {
+      if (task.instanceId != instanceId || !task.running) return false;
+      held[task.chapterId] = _automatic.contains(task.chapterId);
+      return true;
+    });
+  }
+
+  Future<void> releaseServer(String instanceId, {required bool restore}) => _serial.synchronized(() async {
+    final held = _held.remove(instanceId);
+    if (!restore || held == null || _closing != null) return;
+    final now = DateTime.now().toUtc();
+    final changes = [
+      for (final id in held.keys)
+        if (_tasks[id] case final task? when task.status == MangaDownloadStatus.paused)
+          task.copyWith(status: MangaDownloadStatus.queued, updatedAt: now, clearError: true),
+    ];
+    await _save(changes);
+    _automatic.addAll(changes.map((task) => task.chapterId).where((id) => held[id]!));
+    if (changes.isNotEmpty) await _schedule();
+  });
+
   Future<void> cancelServer(String instanceId, {bool keepFailures = false}) => _stop(
     (t) => t.instanceId == instanceId && (!keepFailures || t.running || t.status == MangaDownloadStatus.paused),
     cancel: true,
@@ -404,6 +446,7 @@ final class MangaDownloadQueue {
         continue;
       }
       final instance = task.instanceId;
+      if (_held.containsKey(instance)) continue;
       final jobs = _active.values;
       if (jobs.where((j) => j.instance == instance).length >= MangaRemoteHttp.perSourceLimit) {
         continue;
@@ -416,6 +459,7 @@ final class MangaDownloadQueue {
       try {
         host = hosts[instance] ??= await _host(instance);
       } catch (error, stack) {
+        if (_held.containsKey(instance)) continue;
         _logError('host', error, stack);
         unavailable[instance] = error;
         failed.add(_failed(task, error));
@@ -678,6 +722,7 @@ final class MangaDownloadQueue {
       throw const MangaRemoteException('图源授权已变化');
     }
     final source = await _connector(job.instance);
+    final generation = _serverGeneration(job.instance);
     final purpose = _automatic.contains(id) ? MangaPurpose.maintenance : MangaPurpose.download;
     job.check();
     // OPDS 可能一次取回整本临时归档，直到释放其租约才归还预留。
@@ -712,7 +757,10 @@ final class MangaDownloadQueue {
           utf8.encode('${page.headers.isEmpty && page.decrypt == null ? page.uri : page.cacheKey(job.instance)}\n')))).single;
       final revision = '$addressHash${initial == null ? '' : ':${initial.digest}'}${resolver == null ? '' : ':resolve'}';
       final guard = pages.where((page) => page.guarded).firstOrNull;
-      final count = await _store.resumePages(id, revision + (guard?.guardRevision ?? ''), cancel: job.signal.future);
+      // 即使换凭据提交后进程在清理暂存前中断，同 URL 的页面也不能跨账号拼接。
+      final authorization = generation == null || generation.isEmpty ? '' : ':server:$generation';
+      final count = await _store.resumePages(id, revision + (guard?.guardRevision ?? '') + authorization,
+          cancel: job.signal.future);
       if (count > pages.length) throw const FormatException('续传页数异常');
       await _progress(job, MangaDownloadStatus.downloading, completed: count, total: pages.length);
       await _downloadPages(job, source, resolver, purpose, pages, count);

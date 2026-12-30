@@ -20,6 +20,7 @@ import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_catalog.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
+import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 
@@ -45,17 +46,6 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   Future<List<MangaSourceDescriptor>> allSources() async => const [_source];
 
   @override
-  Future<List<MangaAggregateSearchHit>> aggregateSearch(
-    String query, {
-    Set<String>? instanceIds,
-    Future<void>? cancel,
-    void Function(MangaAggregateSearchHit)? onResult,
-  }) async {
-    if (pendingSearch case final pending?) await pending;
-    return const [MangaAggregateSearchHit(source: _source, items: _books)];
-  }
-
-  @override
   Future<MangaRemoteCatalogPage> browseSource(
     String instanceId, {
     String query = '',
@@ -64,7 +54,10 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     bool latest = false,
     bool readOnlyReplay = false,
     Future<void>? cancel,
-  }) async => const MangaRemoteCatalogPage(items: _books);
+  }) async {
+    if (pendingSearch case final pending?) await pending;
+    return const MangaRemoteCatalogPage(items: _books);
+  }
 }
 
 double _contrast(Color ink, Color fill) {
@@ -147,6 +140,43 @@ void _checkBadge(WidgetTester tester, CampusPalette palette, String scene, doubl
 }
 
 void main() {
+  testWidgets('迁移警告、低置信和将覆盖按八套实际合成底色核对文字及图标', (tester) async {
+    const warning = '可能是不同作品，请核对书名与话号';
+    const palettes = [...CampusPalette.values, ...CampusPalette.darkValues];
+    expect(palettes, hasLength(8));
+    for (final palette in palettes) {
+      for (final high in [false, true]) {
+        await tester.pumpWidget(MaterialApp(
+          theme: campusTheme(palette: palette), themeAnimationDuration: Duration.zero,
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(highContrast: high), child: child!,
+          ),
+          home: Scaffold(body: Column(children: [
+            const MangaMigrationWarning(reasons: [warning]),
+            EndpointStatusPill('低置信', tone: palette.attentionText, icon: CampusIcons.warning),
+            EndpointStatusPill('将覆盖', tone: palette.danger, icon: CampusIcons.warning),
+          ])),
+        ));
+        for (final (label, tone) in [(warning, palette.attentionText), ('低置信', palette.attentionText),
+            ('将覆盖', palette.danger)]) {
+          final scene = '${palette.id} ${palette.brightness} $high $label';
+          final target = find.text(label);
+          final ink = tester.renderObject<RenderParagraph>(target).text.style!.color!;
+          final box = find.ancestor(of: target, matching: find.byType(DecoratedBox)).first;
+          final decoration = tester.widget<DecoratedBox>(box).decoration;
+          final icon = tester.widget<CampusIcon>(find.descendant(of: box, matching: find.byType(CampusIcon)));
+          final fill = label == warning ? (decoration as BoxDecoration).color! : (decoration as ShapeDecoration).color!;
+          final tint = label == warning ? palette.attention.withValues(alpha: .14) : tone.withValues(alpha: .08);
+          expect(fill, Color.alphaBlend(tint, palette.surface), reason: scene);
+          if (high || label == warning) expect(ink, palette.onSurface, reason: scene);
+          expect(icon.color, tone, reason: scene);
+          expect(_contrast(ink, fill), greaterThanOrEqualTo(4.5), reason: scene);
+          expect(_contrast(icon.color!, fill), greaterThanOrEqualTo(3), reason: scene);
+        }
+      }
+    }
+  });
+
   testWidgets('四套深浅配色中，分栏、实底横幅、标签及每种读数的静息与按压对比度达标', (tester) async {
     await loadCampusFonts(tester);
     final pages = PageController();
@@ -316,7 +346,7 @@ void main() {
     }
   });
 
-  testWidgets('全局搜源大字号下按提示和较宽按钮切换横竖排，搜索与取消保持同一临界宽度', (tester) async {
+  testWidgets('全局搜源大字号下按提示和搜索按钮切换横竖排，固定区保持同一临界宽度', (tester) async {
     await loadCampusFonts(tester);
     final pending = Completer<void>();
     final workspace = _Workspace()..pendingSearch = pending.future;
@@ -335,7 +365,7 @@ void main() {
     ));
     await tester.pumpAndSettle();
 
-    // 从宽屏实测值扣掉提示余量，保留输入框装饰、页面留白和两种按钮中较宽的一个。
+    // 从宽屏实测值扣掉提示余量，保留输入框装饰、页面留白和搜索按钮。
     final hint = find.text('搜索漫画');
     final paragraph = tester.renderObject<RenderParagraph>(hint);
     final hintWidth = paragraph.getMaxIntrinsicWidth(double.infinity);
@@ -343,8 +373,7 @@ void main() {
     final fixedWidth = tester.view.physicalSize.width - paragraph.size.width - searchWidth;
     await tester.tap(find.byTooltip('搜索'));
     await tester.pump();
-    final cancelWidth = tester.getSize(find.widgetWithText(FilledButton, '取消')).width;
-    final threshold = fixedWidth + hintWidth + math.max(searchWidth, cancelWidth);
+    final threshold = fixedWidth + hintWidth + searchWidth;
 
     Future<void> checkLayout(String label) async {
       for (final delta in [-.25, .25]) {
@@ -363,9 +392,12 @@ void main() {
       }
     }
 
-    await checkLayout('取消');
+    expect(find.text('停止'), findsOneWidget);
+    expect(find.text('取消'), findsNothing);
+    await checkLayout('搜索');
     pending.complete();
     await tester.pumpAndSettle();
+    expect(find.text('停止'), findsNothing);
     await checkLayout('搜索');
   });
 

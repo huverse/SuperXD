@@ -43,6 +43,26 @@ class EndpointTag extends StatelessWidget {
   }
 }
 
+/// 非测速的只读状态沿用健康胶囊的实底、图标和文字对比度。
+class EndpointStatusPill extends StatelessWidget {
+  const EndpointStatusPill(this.label, {super.key, required this.tone, required this.icon});
+  final String label;
+  final Color tone;
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: ShapeDecoration(color: _fill(CampusPalette.of(context), tone), shape: const StadiumBorder()),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+      child: Row(mainAxisSize: MainAxisSize.min, spacing: CampusGap.tight, children: [
+        CampusIcon(icon, size: 14, color: tone),
+        Flexible(child: BalancedText(label, style: _style(context, tone))),
+      ]),
+    ),
+  );
+}
+
 class EndpointHealthPill extends StatefulWidget {
   const EndpointHealthPill(this.snapshot, {super.key, this.onTap, this.semanticsLabel});
   final EndpointCandidateSnapshot snapshot;

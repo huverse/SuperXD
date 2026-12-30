@@ -41,7 +41,8 @@ final class _ExtensionCleanupFailure implements Exception {
 }
 
 /// 脚本由已授权的摘要定位。目录中的新包、待审包、仅存在磁盘上的包都不能直接执行。
-abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaExtensionUpdatePort, PluginCatalogProbe {
+abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaExtensionUpdatePort,
+    MangaExtensionReviewPort, PluginCatalogProbe {
   _ExtensionService(
     this._db,
     this._gate,
@@ -58,6 +59,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   final MangaRemoteHttp _http;
   final MangaPluginStore _packages;
   final MangaSourceVault _preferences;
+  MangaRemoteVaultPort get _vault;
   final MangaSignedEnvelopeVerifier? _verifier;
   final int _appBuild;
   final EndpointRouteHub _routeHub;
@@ -73,6 +75,8 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   final _changes = Lock();
   final _checks = Lock();
   final _checkingRepos = <String, Completer<void>>{};
+  // 旧目录仍可查看。批更只使用本工作区中最近一次刷新成功的仓库。
+  final _batchChecked = <String>{};
   final _probingRepos = <Completer<void>, String>{};
   final _removing = <String>{};
   (String, Completer<void>)? _manual;
@@ -85,9 +89,10 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   bool _closed = false;
   bool _legacyBuiltinClean = false;
 
-  // 只给已验签目录交出的不可变条目授权，避免每行重复读盘验签或接收界面拼装的地址。
+  // 图标与安装共用验签目录给不可变条目的授权。移除、换仓或换版后，旧页面不能提交。
   final _iconScopes = <String, Object>{};
   final _iconGrants = Expando<({Object scope, DateTime? expiresAt, PluginHubDistribution distribution})>();
+  final _reviewGrants = Expando<int>();
   void _invalidateIcons(String repoId);
 
   // 每个地址只接受本工作区最近一次展示的预览，最多保留仓库数量上限，不缓存信封正文。
@@ -292,12 +297,14 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
         final distribution = _distribution(repo);
         for (final item in catalog.current.values) {
           if (item.supportsAppBuild(_appBuild)) compatiblePluginIds.add(item.id);
-          if (item.iconUrl != null) _iconGrants[item] = (scope: scope, expiresAt: catalog.expiresAt, distribution: distribution);
+          _iconGrants[item] = (scope: scope, expiresAt: catalog.expiresAt, distribution: distribution);
         }
         repos.add(
           MangaExtensionRepoSummary(
             id: repo.id,
             url: repo.url,
+            repoIdentityKey: repo.repoIdentityKey,
+            batchEligible: _batchChecked.contains(repo.id),
             name: repo.name,
             signingKey: repo.signingKey,
             verifiedSigner: repo.signingKey ?? signer,
@@ -421,6 +428,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
         _invalidateIcons(repoId);
         await _packages.removeCatalog(repo.id);
         await _gate(() => _db.removePluginRepo(repo.id), write: true);
+        _batchChecked.remove(repo.id);
       });
     } finally {
       _removing.remove(repoId);
@@ -481,6 +489,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     // 和移除仓库共用写锁登记本轮请求，排队中撤销的仓库不再发请求，重新添加也不恢复旧检查。
     final repos = await _changeExtension(() => _gate(() async {
       final all = await _db.pluginRepos();
+      _batchChecked.retainAll(all.map((repo) => repo.id));
       if (automatic && all.isNotEmpty) {
         final installed = {for (final source in await _db.pluginSources()) source.repoIdentityKey};
         all.removeWhere((repo) => !installed.contains(_repoIdentity(repo)));
@@ -498,6 +507,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
         final repo = repos[index++];
         final cancel = _checkingRepos[repo.id];
         if (cancel == null) {
+          _batchChecked.remove(repo.id);
           failed++;
           continue;
         }
@@ -506,6 +516,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
           await _refresh(repo, automatic: automatic, cancel: cancel, onChange: () => changed = true);
         } catch (error, stack) {
           if (_closed) return;
+          _batchChecked.remove(repo.id);
           failed++;
           if (!cancel.isCompleted) campusLog('[Manga] action=check_extension errorType=${error.runtimeType}\n$stack');
         } finally {
@@ -530,6 +541,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     bool automatic = false, Completer<void>? cancel, void Function()? onChange,
     _CatalogPreview? expectedPreview,
   }) async {
+    _batchChecked.remove(repo.id);
     final distribution = _distribution(repo);
     await _fetch(distribution, PluginHubPurpose.catalog, repo.url, 2 << 20, (bytes, check) async {
       MangaRepoSigningKey? signer = repo.signingKey;
@@ -610,6 +622,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
       // 批量检查时到提交才取写锁。仓库被移除或授权换代后，迟到结果不能恢复信任。
       await _changeExtension(apply, distributing: true);
     }, automatic: automatic, cancel: cancel, repoId: repo.id);
+    _batchChecked.add(repo.id);
   }
 
   Future<void> _recoverCatalog() async {
@@ -940,7 +953,10 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     return true;
   }
 
-  Future<_Installation?> _load(String id, [List<MangaSavedPluginSource>? rows]) async {
+  Future<_Installation?> _load(String id, {
+    List<MangaSavedPluginSource>? rows,
+    MangaInstalledPluginSummary? reviewed,
+  }) async {
     if (id == _retiredBuiltinId) {
       await _retireLegacyBuiltin(rows);
       return null;
@@ -948,6 +964,13 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     return _gate(() async {
       final row = (rows ?? await _db.pluginSources()).where((s) => s.pluginId == id).firstOrNull;
       if (row == null) return null;
+      // 权限差基于当前包和目标包，回退还会舍弃待审槽。三个槽必须仍属本次确认。
+      if (reviewed != null && (_reviewGrants[reviewed] != _distributionGeneration ||
+          row.repoIdentityKey != reviewed.repoIdentityKey || row.enabled != reviewed.enabled ||
+          row.sha256 != reviewed.sha256 || row.previousSha256 != reviewed.previousSha256 ||
+          row.pendingSha256 != reviewed.pendingSha256 || row.revoked != reviewed.revoked)) {
+        throw _changed;
+      }
       // 后台开库可能没有构建号。列举、迁移与撤回只验包身份，不能把构建不兼容当作损坏。
       Future<MangaPluginPackage?> read(String slot, String? digest) => _read(id, slot, digest,
           metadataOnly: rows != null, verifiedPluginHub: slot == 'current' && _fromPluginHub(row));
@@ -965,7 +988,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   // 损坏包必须停止运行，但不能阻断其余图源的搜索和撤回。保留卸载入口。
   Future<_Installation?> _inspect(String id, List<MangaSavedPluginSource> rows) async {
     try {
-      return await _load(id, rows);
+      return await _load(id, rows: rows);
     } catch (error, stack) {
       if (rows.any((s) => s.pluginId == id && s.revoked && s.previousSha256 == null && s.pendingSha256 == null)) {
         return null;
@@ -987,10 +1010,10 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     var rows = await _gate(_db.pluginSources);
     if (await _retireLegacyBuiltin(rows)) rows = await _gate(_db.pluginSources);
     // 移除仓库后仍保留已安装的扩展，但没有可复验的目录就不能确认待审升级。
-    final unbound = {for (final row in rows) if (row.repoIdentityKey == null) row.pluginId};
+    final identities = {for (final row in rows) row.pluginId: row.repoIdentityKey};
     final activeRepos = rows.any((row) => row.pendingSha256 != null)
-        ? {for (final repo in await _gate(_db.pluginRepos)) repo.id}
-        : const <String>{};
+        ? {for (final repo in await _gate(_db.pluginRepos)) repo.id: repo.repoIdentityKey}
+        : const <String, String?>{};
     final ids = {
       for (final row in rows)
         if (row.pluginId != _retiredBuiltinId) row.pluginId,
@@ -1003,8 +1026,9 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
         continue;
       }
       final current = state.current.manifest;
-      final repoId = unbound.contains(id) ? null : state.repoId;
-      final pending = activeRepos.contains(repoId) ? state.pending?.manifest : null;
+      final identity = identities[id];
+      final repoId = identity == null ? null : state.repoId;
+      final pending = identity != null && activeRepos[repoId] == identity ? state.pending?.manifest : null;
       result.add(
         MangaInstalledPluginSummary(
           manifest: current,
@@ -1012,13 +1036,22 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
               await _packages.iconPath(state.current, slot: 'previous'),
           pendingIconPath: pending == null ? null : await _packages.iconPath(state.pending!, slot: 'pending'),
           repoId: repoId,
+          repoIdentityKey: identity,
+          sha256: state.current.sha256,
+          previousSha256: state.previous?.sha256,
+          pendingSha256: state.pending?.sha256,
           enabled: state.enabled && current.minAppBuild <= _appBuild,
           revoked: state.revoked,
           previousVersion: state.previous?.manifest.version,
+          previousManifest: state.previous?.manifest,
+          previousCompatible: state.previous == null ||
+              state.previous!.manifest.apiVersion == 1 && state.previous!.manifest.minAppBuild <= _appBuild,
           pendingUpgrade: pending,
+          pendingVersion: state.pending?.manifest.version,
           pendingExpandedScope: pending?.scope.difference(current.scope),
         ),
       );
+      _reviewGrants[result.last] = _distributionGeneration;
     }
     return result;
   }
@@ -1221,8 +1254,21 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
 
   @override
   Future<void> installPlugin(String repoId, String pluginId, {MangaPluginVersion? expectedVersion}) =>
+      _install(repoId, pluginId, expectedVersion);
+
+  @override
+  Future<void> installCatalogPlugin(String repoId, MangaCatalogPlugin plugin, {bool batch = false}) =>
+      _install(repoId, plugin.id, plugin.version, offer: plugin, batch: batch);
+
+  Future<void> _install(String repoId, String pluginId, MangaPluginVersion? expectedVersion,
+      {MangaCatalogPlugin? offer, bool batch = false}) =>
       _changeExtension(() async {
         if (pluginId.startsWith(_reservedBuiltinPrefix)) throw _restricted;
+        if (batch && (_checkingRepos.isNotEmpty || !_batchChecked.contains(repoId))) throw _changed;
+        if (offer != null) {
+          final grant = _iconGrants[offer];
+          if (grant == null || grant.scope != _iconScopes[repoId]) throw _changed;
+        }
         final repo = await _repo(repoId);
         final catalog = await _catalog(repo);
         final offered = catalog.current[pluginId];
@@ -1230,7 +1276,9 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
           throw _restricted;
         }
         if (expectedVersion != null && expectedVersion != offered.version) throw _changed;
+        if (offer != null && offer.sha256 != offered.sha256) throw _changed;
         final old = await _load(pluginId);
+        if (batch && (old == null || old.revoked || old.pending?.sha256 == offered.sha256)) throw _changed;
         if (old != null && (offered.version.compareTo(old.current.manifest.version) <= 0 ||
             !await _gate(() => _db.pluginBelongsToRepo(pluginId, repoId)))) {
           throw _changed;
@@ -1279,30 +1327,49 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   ), authorized: authorized);
 
   @override
+  Future<void> reviewPlugin(MangaInstalledPluginSummary installed, {required bool rollback}) => rollback
+      ? _rollback(installed.id, installed)
+      : _approve(installed.id, installed.pendingUpgrade?.version, installed);
+
+  void _checkReview(String repoId, MangaInstalledPluginSummary? reviewed) {
+    if (_closed || _removing.contains(repoId)) throw _cancelled;
+    if (reviewed != null && _reviewGrants[reviewed] != _distributionGeneration) throw _changed;
+  }
+
+  @override
   Future<void> approvePluginUpgrade(String pluginId, {MangaPluginVersion? expectedVersion}) =>
+      _approve(pluginId, expectedVersion, null);
+
+  Future<void> _approve(String pluginId, MangaPluginVersion? expectedVersion, MangaInstalledPluginSummary? reviewed) =>
       _changeExtension(() async {
-        final old = await _load(pluginId) ?? (throw _missing);
+        final old = await _load(pluginId, reviewed: reviewed) ?? (throw _missing);
         final pending = old.pending ?? (throw _missing);
+        if (reviewed != null && expectedVersion == null) throw _changed;
         if (expectedVersion != null && expectedVersion != pending.manifest.version) throw _changed;
         if (!await _gate(() => _db.pluginBelongsToRepo(pluginId, old.repoId))) throw _changed;
         final catalog = await _catalog(await _repo(old.repoId));
         final offered = catalog.current[pluginId];
         if (offered == null ||
+            offered.version != pending.manifest.version ||
             offered.sha256 != pending.sha256 ||
             catalog.withdrawn(pluginId, pending.manifest.version)) {
           throw _changed;
         }
         if (!offered.supportsAppBuild(_appBuild)) throw _restricted;
         await _activate(old, pending, old.repoId, authorized: () {
-          if (_closed || _removing.contains(old.repoId)) throw _cancelled;
+          _checkReview(old.repoId, reviewed);
           _checkExpiry(catalog);
         });
       });
 
   @override
-  Future<void> rollbackPlugin(String pluginId) => _changeExtension(() async {
-    final old = await _load(pluginId) ?? (throw _missing);
+  Future<void> rollbackPlugin(String pluginId) => _rollback(pluginId, null);
+
+  Future<void> _rollback(String pluginId, MangaInstalledPluginSummary? reviewed) => _changeExtension(() async {
+    final old = await _load(pluginId, reviewed: reviewed) ?? (throw _missing);
     final previous = old.previous ?? (throw _restricted);
+    if (reviewed != null && reviewed.previousManifest?.version != previous.manifest.version) throw _changed;
+    if (reviewed != null && !reviewed.previousCompatible) throw _restricted;
     await _persist(old, (
       current: previous,
       previous: null,
@@ -1310,7 +1377,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
       repoId: old.repoId,
       enabled: old.enabled,
       revoked: false,
-    ));
+    ), authorized: () => _checkReview(old.repoId, reviewed));
   });
 
   @override
@@ -1381,11 +1448,18 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     return result;
   }
 
+  Future<String?> _sessionGeneration(String id) async {
+    if (_isJs(id)) return '';
+    if (_revoking.contains(id)) return null;
+    return (await _vault.read(id))?.cacheId;
+  }
+
   @override
   Future<void> saveSourceSession(String sourceId, MangaChallengeSession session) => _gate(() async {
     _invalidateSourceCovers(sourceId);
     _renewSessionRoute(sourceId);
-    await _preferences.saveSession(sourceId, session);
+    final generation = await _sessionGeneration(sourceId) ?? (throw _missing);
+    await _preferences.saveSession(sourceId, session, cacheId: generation);
   }, write: true);
 
   @override
@@ -1396,7 +1470,10 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   }, write: true);
 
   @override
-  Future<bool> hasSourceSession(String sourceId) => _gate(() => _preferences.hasSession(sourceId));
+  Future<bool> hasSourceSession(String sourceId) => _gate(() async {
+    final generation = await _sessionGeneration(sourceId);
+    return generation != null && await _preferences.peekSession(sourceId, cacheId: generation) != null;
+  });
 
   @override
   Future<void> saveSourcePreferences(

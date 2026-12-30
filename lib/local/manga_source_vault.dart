@@ -50,34 +50,37 @@ abstract base class MangaSourceVault {
     await _remove(_sessionKey(sourceId));
   }
 
-  Future<MangaChallengeSession?> readSession(String sourceId, {DateTime? now}) async {
-    final key = _sessionKey(sourceId);
+  Future<MangaChallengeSession?> peekSession(String sourceId, {DateTime? now, String cacheId = ''}) =>
+      _loadSession(sourceId, now, cacheId, cleanup: false);
+
+  Future<MangaChallengeSession?> readSession(String sourceId, {DateTime? now, String cacheId = ''}) =>
+      _loadSession(sourceId, now, cacheId, cleanup: true);
+
+  Future<MangaChallengeSession?> _loadSession(String id, DateTime? now, String cacheId, {required bool cleanup}) async {
+    final key = _sessionKey(id);
     final data = await _read(key);
     if (data == null) return null;
     try {
-      if (data.length > 32 << 10) {
-        await _remove(key);
-        return null;
+      if (data.length <= 32 << 10) {
+        final row = jsonDecode(data) as Map<String, Object?>;
+        // 旧请求不能清掉另一授权代次刚保存的会话。
+        if ((row['cacheId'] ?? '') != cacheId) return null;
+        final session = MangaChallengeSession.fromJson(row);
+        if (session != null && session.isValidAt(now ?? DateTime.now())) return session;
       }
-      final row = jsonDecode(data) as Map<String, Object?>;
-      final session = MangaChallengeSession.fromJson(row);
-      if (session == null || !session.isValidAt(now ?? DateTime.now())) {
-        await _remove(key);
-        return null;
-      }
-      return session;
     } catch (_) {
-      await _remove(key);
-      return null;
+      // 格式错误视作失效。预览只读，不清理原件。
     }
+    if (cleanup) await _remove(key);
+    return null;
   }
 
-  Future<void> saveSession(String sourceId, MangaChallengeSession session) async {
+  Future<void> saveSession(String sourceId, MangaChallengeSession session, {String cacheId = ''}) async {
     if (session.isEmpty) {
       await _remove(_sessionKey(sourceId));
       return;
     }
-    final data = jsonEncode(session.toJson());
+    final data = jsonEncode({...session.toJson(), if (cacheId.isNotEmpty) 'cacheId': cacheId});
     if (data.length > 32 << 10) throw _invalid;
     await _save(_sessionKey(sourceId), data);
   }

@@ -66,6 +66,42 @@ abstract interface class MangaRemoteWorkspacePort {
   Future<Set<int>> offlineChapterIds(int mangaId);
 }
 
+abstract interface class MangaServerEditorPort implements MangaRemoteWorkspacePort {
+  @override
+  Future<void> testRemoteServer(MangaRemoteServerConfig config, {Future<void>? cancel, MangaChallengeSession? session});
+  Future<bool> checkRemoteServer(MangaRemoteServerConfig config);
+}
+
+/// 确认时传回弹层核对过的安装槽和目录包，拒绝同版本换包或换仓。
+abstract interface class MangaExtensionReviewPort {
+  Future<void> installCatalogPlugin(String repoId, MangaCatalogPlugin plugin, {bool batch = false});
+  Future<void> reviewPlugin(MangaInstalledPluginSummary installed, {required bool rollback});
+}
+
+typedef MangaMigrationCandidatePage = ({MangaAggregateSearchHit hit, List<MangaMigrationCandidate> candidates});
+
+abstract interface class MangaMigrationContinuationPort {
+  Future<MangaMigrationCandidatePage> continueMigrationSearch(MangaAggregateSearchHit hit, {Future<void>? cancel});
+}
+
+abstract interface class MangaMigrationSessionPort implements MangaExtensionWorkspacePort {
+  Future<List<MangaMigrationCandidate>> searchMigration(
+    int mangaId, {
+    String? instanceId,
+    String? query,
+    Future<void>? cancel,
+    void Function(MangaAggregateSearchHit hit, List<MangaMigrationCandidate> candidates)? onResult,
+  });
+  @override
+  Future<MangaMigrationDiff> previewMigration(
+    int mangaId, MangaMigrationCandidate candidate, {
+    Future<void>? cancel, MangaChallengeSession? session, bool Function()? authorized,
+  });
+
+  /// 核对本次事务回执，按需补齐 OPDS 安全库发布。明确未提交时返回空，无法核实时抛错。
+  Future<MangaMigrationResult?> checkMigrationResult(MangaMigrationDiff diff);
+}
+
 /// 可选的入队回执。串行去重并落库后、调度前同步交回本次新增的章节，调度失败不撤销回执。
 abstract interface class MangaDownloadReceiptPort implements MangaRemoteWorkspacePort {
   @override

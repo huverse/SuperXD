@@ -288,6 +288,7 @@ Future<bool> confirmMangaInteraction(
   MangaChallengeRequest request, {
   VoidCallback? onUnlocked,
   VoidCallback? onSessionSaved,
+  ValueChanged<MangaChallengeSession>? stageSession,
 }) async {
   final service = access.service;
   final bridge = service.challengeBridge;
@@ -351,8 +352,12 @@ Future<bool> confirmMangaInteraction(
       return false;
     }
     if (outcome.session case final session?) {
-      await service.workspace.saveSourceSession(access.instanceId, session);
-      onSessionSaved?.call();
+      if (stageSession != null) {
+        stageSession(session);
+      } else {
+        await service.workspace.saveSourceSession(access.instanceId, session);
+        onSessionSaved?.call();
+      }
     }
   } catch (error, stack) {
     if (context.mounted && current()) {
@@ -378,17 +383,24 @@ Future<T> mangaManualRead<T>(
   Future<T> Function() read, {
   VoidCallback? onUnlocked,
   VoidCallback? onSessionSaved,
+  ValueChanged<MangaChallengeSession>? stageSession,
+  ValueChanged<bool>? onVerifying,
 }) async {
   try {
     return await read();
   } on MangaRemoteException catch (error) {
     final request = error.challenge;
-    if (request == null ||
-        !context.mounted ||
-        !await confirmMangaInteraction(
-          context, access, display, request, onUnlocked: onUnlocked, onSessionSaved: onSessionSaved,
-        ) || !context.mounted || !access.current(context)) {
-      rethrow;
+    if (request == null || !context.mounted) rethrow;
+    onVerifying?.call(true);
+    try {
+      if (!await confirmMangaInteraction(
+        context, access, display, request, onUnlocked: onUnlocked, onSessionSaved: onSessionSaved,
+        stageSession: stageSession,
+      ) || !context.mounted || !access.current(context)) {
+        rethrow;
+      }
+    } finally {
+      onVerifying?.call(false);
     }
     return request.retry(read);
   }

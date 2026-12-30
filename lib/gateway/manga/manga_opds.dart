@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
+import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -32,6 +33,33 @@ const _opds = 'application/opds+json';
 const _searchDescription = 'application/opensearchdescription+xml';
 
 String _key(String text) => sha256.convert(utf8.encode(text)).toString();
+
+// 每实例复用一个安全槽。槽的读取代次同时绑定回执、授权和书号，进程中断不会积累孤儿键。
+final class OpdsMigrationLink {
+  OpdsMigrationLink(this.id, this.key, this.cacheId, this.receipt);
+
+  final String id, key, cacheId, receipt;
+  static final _slot = _key('opds-migration-stage');
+  String get _generation => _key(jsonEncode([receipt, cacheId, key]));
+  static const pending = MangaRemoteException('OPDS 目录入口待恢复', code: MangaErrorCode.writeUnknown);
+
+  Future<void> _save(MangaRemoteLinkVaultPort vault, String name, String generation, Uri uri) async {
+    try {
+      await vault.saveLink(id, name, uri, cacheId: generation);
+    } catch (error, stack) {
+      campusLog('[Manga] action=verifyOpdsLink errorType=${error.runtimeType}\n$stack');
+    }
+    if (await vault.readLink(id, name, cacheId: generation) != uri) throw pending;
+  }
+
+  Future<void> stage(MangaRemoteLinkVaultPort vault, Uri uri) => _save(vault, _slot, _generation, uri);
+
+  Future<void> publish(MangaRemoteLinkVaultPort vault) async {
+    final uri = await vault.readLink(id, _slot, cacheId: _generation);
+    if (uri == null) throw pending;
+    if (await vault.readLink(id, key, cacheId: cacheId) != uri) await _save(vault, key, cacheId, uri);
+  }
+}
 
 // 原始 URL（包括 OpenSearch 查询和签名参数）只留在内存或图源凭据库。
 // 只保存用户明确同步过的目录入口，重开后重读该目录，获取最新的下载地址。
@@ -120,6 +148,7 @@ final class OpdsConnector extends MangaRemoteConnector {
         MangaRemoteMangaItem(
           id: entry.key,
           title: title,
+          chapterCount: directory == null ? 1 : null,
           cover: entry.cover,
           navigationCursor: directory == null ? null : _cursor(directory, 'd'),
         ),
@@ -132,7 +161,10 @@ final class OpdsConnector extends MangaRemoteConnector {
     );
   }
 
-  Future<_Entry> _resolve(String key, MangaPurpose purpose, Future<void>? cancel, {bool refresh = false}) async {
+  Future<_Entry> _resolve(String key, MangaPurpose purpose, Future<void>? cancel, {
+    bool refresh = false,
+    void Function(Uri)? deferLink,
+  }) async {
     if (_closed) throw _expired;
     final source = purpose == MangaPurpose.browse ? _pending[key] : null;
     var feed = _recent;
@@ -142,9 +174,11 @@ final class OpdsConnector extends MangaRemoteConnector {
     }
     final entry = feed.books[key];
     if (entry == null || entry.navigation != null || _closed) throw _expired;
-    if (refresh && source != null) {
+    if (deferLink != null) {
+      deferLink(feed.uri);
+    } else if (refresh && source != null) {
       await _links?.saveLink(_config.instanceId, key, feed.uri, cacheId: _config.cacheId);
-      _pending.remove(key);
+      if (_pending[key] == source) _pending.remove(key);
     }
     _recent = feed;
     return entry;
@@ -155,8 +189,9 @@ final class OpdsConnector extends MangaRemoteConnector {
     String mangaKey, {
     MangaPurpose purpose = MangaPurpose.browse,
     Future<void>? cancel,
+    void Function(Uri)? deferLink,
   }) async {
-    final entry = await _resolve(mangaKey, purpose, cancel, refresh: true);
+    final entry = await _resolve(mangaKey, purpose, cancel, refresh: true, deferLink: deferLink);
     return [
       MangaRemoteChapterItem(
         id: mangaKey,

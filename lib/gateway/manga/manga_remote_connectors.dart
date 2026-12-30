@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:superxd/domain/manga_chapter_recognition.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -69,7 +70,9 @@ int _integer(Object? value) {
   return n;
 }
 
-double _number(Object? value) {
+double _number(Object? value, Object? name) {
+  // 只有缺号才从章名推断。图源明确给出的负数代表不可配对。
+  if (value == null && name is String) return recognizeChapter(name).chapterNumber;
   final n = value is num
       ? value.toDouble()
       : value is String
@@ -212,6 +215,7 @@ final class _Komga extends _JsonConnector {
     return MangaRemoteMangaItem(
       id: id,
       title: label(metadata['title'] ?? book['name']),
+      chapterCount: _count(book['booksCount']),
       cover: MangaRemoteCoverRef(uri: uri('api/v1/series/$id/thumbnail')),
       status: status(metadata['status']),
       tags: tags(metadata['tags']),
@@ -239,7 +243,7 @@ final class _Komga extends _JsonConnector {
     return MangaRemoteChapterItem(
       id: _key(book['id']),
       name: label(meta['title'] ?? book['name']),
-      number: _number(meta['numberSort'] ?? meta['number'] ?? book['number']),
+      number: _number(meta['numberSort'] ?? meta['number'] ?? book['number'], meta['title'] ?? book['name']),
       pageCount: _count(_optionalObject(book['media'])['pagesCount']),
     );
   }
@@ -319,6 +323,7 @@ final class _Suwayomi extends _JsonConnector {
   MangaRemoteMangaItem _item(_Json book) => MangaRemoteMangaItem(
     id: _integer(book['id']).toString(),
     title: label(book['title']),
+    chapterCount: _count(book['chapterCount']),
     status: status(book['status']),
     author: book['author'] == null ? null : label(book['author']),
     cover: _thumbnail(book['thumbnailUrl']),
@@ -374,7 +379,7 @@ final class _Suwayomi extends _JsonConnector {
   MangaRemoteChapterItem _chapter(_Json entry) => MangaRemoteChapterItem(
     id: _integer(config.useRest ? entry['index'] : entry['id']).toString(),
     name: label(entry['name']),
-    number: _number(entry['chapterNumber']),
+    number: _number(entry['chapterNumber'], entry['name']),
     pageCount: _count(entry['pageCount']),
   );
 
@@ -558,6 +563,7 @@ final class _Kavita extends _JsonConnector {
     return MangaRemoteMangaItem(
       id: id,
       title: label(book['name'] ?? book['originalName']),
+      chapterCount: _count(book['chapterCount']),
       cover: MangaRemoteCoverRef(uri: uri('api/image/series-cover', {'seriesId': id})),
     );
   }
@@ -615,7 +621,7 @@ final class _Kavita extends _JsonConnector {
           MangaRemoteChapterItem(
             id: _integer(chapter['id']).toString(),
             name: label(title is String && title.trim().isNotEmpty ? title : '第 ${number ?? chapters.length + 1} 话'),
-            number: _number(number),
+            number: _number(number, title),
             pageCount: _count(chapter['pages']),
           ),
         );
