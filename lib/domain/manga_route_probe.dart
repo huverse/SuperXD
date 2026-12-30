@@ -2,6 +2,20 @@ import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 
+/// 按当前绑定读取匿名测速记录。准备绑定只访问本机，不交付服务器凭据。
+abstract interface class MangaEndpointPort implements EndpointRouteProvider {
+  Future<void> prepareRouteSnapshots(String instanceId);
+  List<EndpointGroupSnapshot> routeSnapshots(String instanceId);
+  Future<void> probeRouteCandidate(String instanceId, String groupId, String candidateId, {Future<void>? cancel});
+  Future<void> resetSourceRoutes(String instanceId, {required MangaPluginVersion expectedVersion});
+  int coverRevision(String instanceId);
+}
+
+/// 目录体检与图源行共用入口判定。读取章节的 metadata 请求不属于目录。
+bool mangaCatalogProbeGroup(MangaPluginRouteGroupDef group, {String? candidateId}) =>
+    group.kind != MangaPluginRouteKind.reader && group.kind != MangaPluginRouteKind.image &&
+    group.options.any((o) => (candidateId == null || o.value == candidateId) && o.purpose == 'metadata' && o.probeUri != null);
+
 /// 已声明时只采用扩展给出的探测目标。旧包按规则的原始路径前缀探测，不猜业务接口。
 List<MangaPluginRouteGroupDef> deriveMangaSourceRouteGroups(
   MangaPluginManifest manifest,

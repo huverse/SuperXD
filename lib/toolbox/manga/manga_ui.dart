@@ -5,7 +5,6 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
@@ -17,6 +16,7 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_route_probe.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
@@ -31,6 +31,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 
 /// 阅读器切换系统栏时保留下层页面的安全区，窗口变化后重新采样。
@@ -184,6 +185,28 @@ final class MangaInteraction {
   Future<MangaSourceDescriptor?> _source() async {
     final sources = await service.workspace.allSources();
     return sources.where((s) => s.instanceId == instanceId).firstOrNull;
+  }
+}
+
+Future<bool> toggleMangaCoverRelay(BuildContext context, MangaService service, bool enabled, {bool prompt = false}) async {
+  final lock = service.lockRevision, restore = service.restoreRevision;
+  bool current() => context.mounted && service.lockRevision == lock && service.restoreRevision == restore &&
+      !service.applyingPrivacy && (!service.mangaPinEnabled || service.mangaUnlocked) &&
+      ModalRoute.isCurrentOf(context) == true && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+  try {
+    var consented = false;
+    if (enabled && (prompt || !(await service.workspace.moduleSettings()).coverRelayConsentGiven)) {
+      if (!context.mounted || !current()) return false;
+      consented = await showCoverRelayConsentSheet(context);
+      if (!consented) return false;
+    }
+    if (!current()) return false;
+    await service.setCoverRelayEnabled(enabled, consented: consented);
+    return true;
+  } catch (error, stack) {
+    campusLog('[Manga] action=coverRelay errorType=${error.runtimeType}\n$stack');
+    if (context.mounted && current()) showCampusToast(context, '保存失败，请核对中继设置');
+    return false;
   }
 }
 
@@ -371,6 +394,8 @@ class MangaRemoteCover extends StatefulWidget {
     this.instanceId,
     this.remote,
     this.cacheScope,
+    this.revision,
+    this.onNativeFailure,
     this.paused = false,
     this.builder,
   });
@@ -380,6 +405,8 @@ class MangaRemoteCover extends StatefulWidget {
   final String? instanceId;
   final MangaRemoteCoverRef? remote;
   final State<StatefulWidget>? cacheScope;
+  final int? revision;
+  final VoidCallback? onNativeFailure;
   final bool paused;
   final Widget Function(String? path, Uint8List? preview)? builder;
 
@@ -390,7 +417,26 @@ class MangaRemoteCover extends StatefulWidget {
 class _MangaRemoteCoverState extends State<MangaRemoteCover> {
   // 目录与搜源离页后释放路径，键为图源、地址、请求头与解密声明的摘要。磁盘淘汰和清理由工作区核对。
   static const _maxPaths = 256;
-  static final _paths = Expando<LinkedHashMap<String, String>>();
+  static final _paths = Expando<LinkedHashMap<Record, String>>();
+  Record? _identity;
+  MangaRemoteCoverRef? _lastRef;
+  String? _lastSource, _digest;
+
+  Record? _key() {
+    final remote = widget.remote, id = widget.instanceId;
+    if (widget.localPath != null || remote == null || id == null) return null;
+    final revision = switch (widget.service.workspace) {
+      MangaEndpointPort port => port.coverRevision(id),
+      _ => 0,
+    };
+    if (_lastRef != remote || _lastSource != id) {
+      _lastSource = id;
+      _lastRef = remote;
+      _digest = remote.cacheKey(id);
+    }
+    return (_digest, revision, widget.service.coverRelayRevision, widget.revision);
+  }
+
   Completer<void>? _cancel;
   String? _path;
   Uint8List? _preview;
@@ -406,9 +452,7 @@ class _MangaRemoteCoverState extends State<MangaRemoteCover> {
     super.didUpdateWidget(oldWidget);
     if (widget.service.workspace != oldWidget.service.workspace || widget.cacheScope != oldWidget.cacheScope ||
         widget.localPath != oldWidget.localPath || widget.instanceId != oldWidget.instanceId ||
-        widget.paused != oldWidget.paused || widget.remote?.uri != oldWidget.remote?.uri ||
-        widget.remote?.decrypt != oldWidget.remote?.decrypt ||
-        !mapEquals(widget.remote?.headers, oldWidget.remote?.headers)) {
+        widget.paused != oldWidget.paused || _identity != _key()) {
       unawaited(_load());
     }
   }
@@ -420,24 +464,28 @@ class _MangaRemoteCoverState extends State<MangaRemoteCover> {
     _preview = null;
     final remote = widget.remote;
     final instanceId = widget.instanceId;
-    if (_path != null || remote == null || instanceId == null) return;
+    final key = _identity = _key();
+    if (key == null || remote == null || instanceId == null) return;
     final workspace = widget.service.workspace;
-    final paths = _paths[widget.cacheScope ?? workspace] ??= LinkedHashMap<String, String>();
-    final key = remote.cacheKey(instanceId);
+    final paths = _paths[widget.cacheScope ?? workspace] ??= LinkedHashMap<Record, String>();
     if (paths.remove(key) case final cached?) _path = paths[key] = cached;
     if (widget.paused) return;
     final cancel = _cancel = Completer<void>();
     String? path;
     Uint8List? preview;
+    var relayAvailable = false;
     try {
       path = await workspace.resolveRemoteCover(
         instanceId, remote, cancel: cancel.future, onPreview: (bytes) => preview = bytes,
+        onRelayAvailable: () => relayAvailable = true,
       );
     } catch (error, stack) {
       if (!cancel.isCompleted) campusLog('[Manga] action=resolveCover errorType=${error.runtimeType}\n$stack');
     }
     if (cancel.isCompleted || !mounted) return;
     _cancel = null;
+    if (key != _key()) return;
+    if (relayAvailable && path == null && preview == null) widget.onNativeFailure?.call();
     paths.remove(key);
     if (path != null) {
       paths[key] = path;

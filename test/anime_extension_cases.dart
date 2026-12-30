@@ -340,7 +340,10 @@ void animeExtensionTests() {
           'iconUrl': '${kOfficialPluginHubCanonicalBase}anime/icons/$iconSha.png', 'iconSha256': iconSha}],
       }));
       var primary = catalog(1, expired: true);
+      final hub = EndpointRouteHub();
+      addTearDown(hub.dispose);
       final local = AnimeExtensionService(store: store, appBuild: 42, now: () => now, onBeforeRequest: () => true,
+        routeHub: hub,
         verify: (bytes, {pinnedPublicKeyBase64}) async {
           expect(pinnedPublicKeyBase64, key.publicKey);
           return bytes;
@@ -361,6 +364,16 @@ void animeExtensionTests() {
       await local.install(center, id);
       expect(requests.map((r) => r.url.host), [for (var i = 0; i < 3; i++) ...['testingcf.jsdelivr.net', 'cdn.jsdelivr.net']]);
       expect(requests.every((r) => r.url.path.contains('/dist/anime/')), isTrue);
+      for (final changed in [true, false]) {
+        requests.clear();
+        primary = catalog(4, keyId: changed ? 'changed' : kOfficialPluginHubKeyId);
+        await local.probeCatalog(center, EndpointHubMirrorId.testingCf, Completer<void>().future);
+        expect(requests.single.url.host, 'testingcf.jsdelivr.net');
+        expect(hub.mirrorSnapshot.candidates.first.status,
+            changed ? EndpointHealthStatus.verificationFailed : EndpointHealthStatus.available);
+        expect(hub.mirrorSnapshot.activeMirrorId, EndpointHubMirrorId.cdn);
+        expect(await local.verifiedCatalogVersion(center), 3);
+      }
       for (final invalid in [
         catalog(4, expired: true), catalog(1, expired: true, swapped: true), catalog(1, swapped: true, withdrawn: true),
       ]) {

@@ -16,12 +16,12 @@ import 'package:superxd/domain/manga_route_probe.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_loading.dart';
-import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
-import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
 import 'package:superxd/toolbox/manga/manga_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -65,7 +65,7 @@ final _manifest = MangaPluginManifest.decode({
   ],
 });
 final _source = _manifest.sources.single;
-final _now = DateTime.utc(2026, 12, 21);
+DateTime get _now => DateTime.now().toUtc();
 
 class _Local implements NetworkPolicy {
   @override
@@ -85,7 +85,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   final reads = <String>[];
   final writes = <Map<String, String>>[];
   final failures = <MangaErrorCode>[];
-  Completer<void>? holdRead;
+  Completer<void>? holdRead, holdWrite;
   int itemCount = 1;
   final synced = <(String, bool)>[];
   int probes = 0, cancelled = 0, failovers = 0, checks = 0, reverts = 0, fullReads = 0;
@@ -131,6 +131,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   }) async {
     expect(instanceId, _source.instanceId);
     expect(expectedVersion, _manifest.version);
+    await holdWrite?.future;
     writes.add({...values});
     current = values['apiHost'] ?? current;
   }
@@ -144,17 +145,21 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     bool latest = false,
     Future<void>? cancel,
   }) async {
-    reads.add(current);
+    final candidate = current;
+    reads.add(candidate);
     if (holdRead case final hold?) await hold.future;
+    final key = EndpointRouteKey(
+      scope: EndpointScope.mangaSource, serviceId: instanceId, operation: 'metadata', protocol: 'https',
+      groupId: 'apiHost', candidateId: candidate, networkGeneration: 0,
+    );
+    final provenance = MangaCatalogProvenance('metadata', '', 0, key);
     if (failures.isNotEmpty) {
-      throw MangaRemoteException('模拟失败', code: failures.removeAt(0), failoverRoute: EndpointRouteKey(
-        scope: EndpointScope.mangaSource, serviceId: instanceId, operation: 'metadata', protocol: 'https',
-        groupId: 'apiHost', candidateId: current, networkGeneration: 0,
-      ));
+      throw MangaRemoteException('模拟失败', code: failures.removeAt(0), sendPhase: MangaSendPhase.postSend,
+          failoverRoute: key, provenance: provenance);
     }
-    return MangaRemoteCatalogPage(items: [
+    return MangaRemoteCatalogPage(sendPhase: MangaSendPhase.postSend, provenance: provenance, items: [
       MangaRemoteMangaItem(
-        id: '1', title: current == _primary ? '星图' : '潮汐', tags: const {'科幻'}, status: MangaStatus.completed,
+        id: '1', title: candidate == _primary ? '星图' : '潮汐', tags: const {'科幻'}, status: MangaStatus.completed,
       ),
       for (var i = 2; i <= itemCount; i++) MangaRemoteMangaItem(id: '$i', title: '卷$i'),
     ]);
@@ -191,6 +196,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
             MangaRouteProbeResult(
               prefId: 'apiHost', optionValue: _backup, optionLabel: '备用线路', isCurrent: initial == _backup,
               health: MangaRouteHealth.available, isRecommended: true, statusCode: 200, rttMs: 142, checkedAt: _now,
+              evidence: EndpointEvidenceLevel.protocolValid,
             ),
           ],
         ),
@@ -235,12 +241,44 @@ class _Workspace extends Fake implements MangaWorkspacePort {
       instanceId: _source.instanceId, sourceName: _source.name,
       health: skipped ? MangaRouteHealth.unfinished : MangaRouteHealth.available,
       bestRttMs: skipped ? null : 142, availableRoutes: skipped ? 0 : 1, totalRoutes: 1,
-      summary: skipped ? '未测完' : '142 ms', checkedAt: _now,
+      summary: skipped ? '未测完' : '142ms', checkedAt: _now,
     );
     if (waitForCancel) {
       await cancel!;
       cancelled++;
     }
+  }
+}
+
+class _LiveWorkspace extends _Workspace implements MangaEndpointPort {
+  @override
+  final EndpointRouteHub endpointRoutes = EndpointRouteHub();
+  final singles = <(String, String)>[];
+  static const server = MangaRemoteServerSummary(instanceId: 'server', kind: MangaRemoteKind.komga, displayName: '合成私服');
+
+  EndpointRouteKey key(String id, String candidate) => EndpointRouteKey(
+    scope: EndpointScope.mangaSource, serviceId: id, operation: 'metadata', protocol: 'https',
+    groupId: id == server.instanceId ? 'entry' : 'apiHost', candidateId: candidate, networkGeneration: 0,
+  );
+
+  @override
+  Future<void> prepareRouteSnapshots(String instanceId) async {}
+  @override
+  int coverRevision(String instanceId) => 0;
+  @override
+  List<EndpointGroupSnapshot> routeSnapshots(String instanceId) => [
+    if (instanceId == server.instanceId)
+      endpointRoutes.snapshot(key(instanceId, 'entry'), label: '局域网', currentCandidateId: 'entry',
+          declared: [('entry', server.displayName, 'books.lan')])
+    else
+      endpointRoutes.snapshot(key(instanceId, current), label: 'API 线路', currentCandidateId: current,
+          declared: [(_primary, '主线路', _primary), (_backup, '备用线路', _backup)]),
+  ];
+
+  @override
+  Future<void> probeRouteCandidate(String instanceId, String groupId, String candidateId, {Future<void>? cancel}) async {
+    singles.add((groupId, candidateId));
+    endpointRoutes.record(key(instanceId, candidateId), rttMs: 95, evidence: EndpointEvidenceLevel.protocolValid);
   }
 }
 
@@ -278,10 +316,81 @@ void main() {
   Future<void> routes(WidgetTester tester, {_Display? display}) async {
     await open(tester, display: display);
     await tester.tapWhenReady(find.byTooltip('线路与测速'));
-    await tester.see(find.byType(MangaRouteSheet));
+    await tester.see(find.byType(EndpointRouteSheet));
     expect(find.text('API 线路'), findsOneWidget);
     expect(workspace.probes, 0);
   }
+
+  testWidgets('面板零请求读取 Hub，单条复测只更新对应读数并保留其他候选', (tester) async {
+    final live = _LiveWorkspace();
+    workspace = live;
+    addTearDown(live.endpointRoutes.dispose);
+    live.endpointRoutes.record(live.key(_source.instanceId, _primary), rttMs: 735);
+    await routes(tester);
+    expect(find.text('735ms'), findsWidgets);
+    expect(live.singles, isEmpty);
+    await tester.tapWhenReady(find.byTooltip('重新测速 备用线路'));
+    await tester.pumpAndSettle();
+    expect(find.text('95ms'), findsOneWidget);
+    expect(find.text('735ms'), findsWidgets);
+    await tester.tapWhenReady(find.byTooltip('关闭'));
+    await tester.tapWhenReady(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    final row = find.byKey(ValueKey(_source.instanceId));
+    expect(find.descendant(of: row, matching: find.text('735ms')), findsOneWidget);
+    live.endpointRoutes.select(live.key(_source.instanceId, _backup), previousCandidateId: _primary);
+    await tester.tapWhenReady(find.descendant(of: row, matching: find.text('95ms')));
+    await tester.see(find.byType(EndpointRouteSheet));
+    expect(find.text('恢复自动'), findsOneWidget);
+    expect(find.descendant(of: find.byType(EndpointRouteSheet), matching: find.text('95ms')), findsOneWidget);
+    expect(live.singles, [('apiHost', _backup)]);
+    expect(live.probes, 0);
+    expect(live.checks, 0);
+    expect(live.reads, [_primary]);
+  });
+
+  testWidgets('自托管使用单端点匿名诊断，编辑先关闭面板', (tester) async {
+    final live = _LiveWorkspace();
+    workspace = live;
+    addTearDown(live.endpointRoutes.dispose);
+    await open(tester, catalog: false);
+    final browse = tester.widget<MangaBrowseView>(find.byType(MangaBrowseView));
+    var edited = false;
+    const server = _LiveWorkspace.server;
+    final sheet = showMangaRouteSheet(tester.element(find.byType(MangaBrowseView)), browse.service,
+        server.instanceId, server.displayName, server: server, onEdit: () => edited = true);
+    await tester.see(find.text('只检查能否连上，不验证账号'));
+    expect(find.textContaining('局域网', findRichText: true), findsOneWidget);
+    expect(find.text('books.lan'), findsOneWidget);
+    expect(find.text('恢复自动'), findsNothing);
+    expect(live.singles, isEmpty);
+    await tester.tapWhenReady(find.text('重新测速'));
+    await tester.see(find.text('95ms'));
+    expect(live.singles, [('entry', 'entry')]);
+    await tester.tapWhenReady(find.text('编辑图源'));
+    await tester.pumpAndSettle();
+    await sheet;
+    expect(edited, isTrue);
+    expect(find.byType(EndpointRouteSheet), findsNothing);
+  });
+
+  testWidgets('保存中阻止整层下滑和系统返回，提交后才更新当前行', (tester) async {
+    await routes(tester);
+    final save = workspace.holdWrite = Completer<void>();
+    await tester.tapWhenReady(find.text('备用线路'));
+    await tester.pump();
+    expect(workspace.current, _primary);
+    await tester.flingFrom(tester.getCenter(find.text('主线路')), const Offset(0, 520), 1800);
+    await tester.binding.handlePopRoute();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.byType(EndpointRouteSheet), findsOneWidget);
+    save.complete();
+    await tester.pumpAndSettle();
+    expect(workspace.current, _backup);
+    await tester.tapWhenReady(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    expect(find.byType(EndpointRouteSheet), findsNothing);
+  });
 
   testWidgets('目录直达线路，测速后只写所选偏好并原地重读', (tester) async {
     await routes(tester);
@@ -290,11 +399,11 @@ void main() {
     expect(find.text('当前'), findsOneWidget);
     expect(find.text('更多图源设置'), findsOneWidget);
     expect(tester.widget<CampusSwitchTile>(find.byType(CampusSwitchTile)).value, isFalse);
-    await tester.tapWhenReady(find.text('全部测速'));
-    await tester.see(find.text('142 ms'));
-    expect(find.text('最快'), findsOneWidget);
+    await tester.tapWhenReady(find.text('重新测速'));
+    await tester.see(find.text('142ms'));
+    expect(find.text('推荐'), findsOneWidget);
     expect(find.text('需验证'), findsOneWidget);
-    expect(find.text('403'), findsOneWidget);
+    expect(find.text('需要网页验证（403）'), findsOneWidget);
     expect(workspace.probes, 1);
     expect(workspace.writes, isEmpty);
     expect(workspace.reads, [_primary]);
@@ -358,9 +467,11 @@ void main() {
     await tester.tapWhenReady(find.text('主线路'));
     await tester.tapWhenReady(find.byTooltip('关闭'));
     await tester.pumpAndSettle();
-    expect(workspace.reads, [_primary, _backup, _primary]);
+    // 在途请求的读写性质仍未知，确认其为可重放的目录 GET 后再按最新选择重读。
+    expect(workspace.reads, [_primary, _backup]);
     first.complete();
     await tester.pumpAndSettle();
+    expect(workspace.reads, [_primary, _backup, _primary]);
     expect(Scrollable.of(tester.element(title)), same(scroll));
     expect(scroll.position.pixels, offset);
     expect(badge, findsOneWidget);
@@ -442,14 +553,15 @@ void main() {
     workspace.failures.add(MangaErrorCode.network);
     await tester.tap(find.text('搜索'));
     await tester.pumpAndSettle();
-    expect(find.text('无法读取目录'), findsOneWidget);
+    expect(find.text('刷新失败，仍显示上次结果'), findsOneWidget);
     expect(badge, findsOneWidget);
     final row = find.ancestor(of: badge, matching: find.byType(CampusSurface)).first;
     expect(tester.widget<CampusSurface>(row).onTap, isNull);
     final retry = workspace.holdRead = Completer<void>();
     await tester.tap(find.text('重试'));
     await tester.pump();
-    expect(find.text('无法读取目录'), findsNothing);
+    expect(find.text('刷新失败，仍显示上次结果'), findsOneWidget);
+    expect(find.text('停止'), findsOneWidget);
     expect(find.text('重试'), findsNothing);
     expect(badge, findsOneWidget);
     workspace.failures.add(MangaErrorCode.network);
@@ -457,6 +569,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('重试'), findsOneWidget);
     expect(badge, findsOneWidget);
+    await tester.tapWhenReady(find.text('重试'));
+    await tester.pumpAndSettle();
+    expect(find.text('刷新失败，仍显示上次结果'), findsNothing);
     final changed = workspace.holdRead = Completer<void>();
     await tester.enterText(find.byType(TextField), '新词');
     await tester.tap(find.text('搜索'));
@@ -546,7 +661,7 @@ void main() {
     expect(workspace.settings.autoSwitchFastestRoute, isTrue);
     expect(workspace.settings.globalSearchConcurrency, 2);
     expect(workspace.probes, 0);
-    await tester.tapWhenReady(find.text('全部测速'));
+    await tester.tapWhenReady(find.text('重新测速'));
     await tester.tapWhenReady(find.text('切回'));
     await tester.pumpAndSettle();
     expect(workspace.reverts, 1);
@@ -569,23 +684,41 @@ void main() {
   testWidgets('停止与退到后台都取消在途测速，恢复前台不重启', (tester) async {
     workspace.waitForCancel = true;
     await routes(tester);
-    await tester.tapWhenReady(find.text('全部测速'));
-    await tester.see(find.text('停止'));
-    expect(tester.getSemantics(find.text('停止')), isSemantics(hasTapAction: true));
-    await stopProbe(tester, '停止');
-    await tester.see(find.text('全部测速'));
+    await tester.tapWhenReady(find.text('重新测速'));
+    await tester.see(find.text('停止 0/2'));
+    expect(tester.getSemantics(find.text('停止 0/2')), isSemantics(hasTapAction: true));
+    await tester.tapWhenReady(find.text('停止 0/2'));
+    await tester.see(find.text('重新测速'));
     expect(workspace.cancelled, 1);
-    await tester.tapWhenReady(find.text('全部测速'));
-    await tester.see(find.text('停止'));
+    await tester.tapWhenReady(find.text('重新测速'));
+    await tester.see(find.text('停止 0/2'));
     final change = tester.binding.handleAppLifecycleStateChanged;
     change(AppLifecycleState.inactive);
     change(AppLifecycleState.hidden);
     change(AppLifecycleState.inactive);
     change(AppLifecycleState.resumed);
-    await tester.see(find.text('全部测速'));
+    await tester.see(find.text('重新测速'));
     expect(workspace.cancelled, 2);
     expect(workspace.probes, 2);
     expect(workspace.reads, [_primary]);
+  });
+
+  testWidgets('锁屏与关闭都取消测速，解锁不恢复旧任务', (tester) async {
+    workspace.waitForCancel = true;
+    await routes(tester);
+    final service = tester.widget<MangaRouteSheet>(find.byType(MangaRouteSheet)).service;
+    service.mangaPinEnabled = true;
+    service.reportAccess(service, unlocked: true);
+    await tester.tapWhenReady(find.text('重新测速'));
+    service.reportAccess(service, unlocked: false);
+    await tester.see(find.text('重新测速'));
+    expect(workspace.cancelled, 1);
+    service.reportAccess(service, unlocked: true);
+    await tester.tapWhenReady(find.text('重新测速'));
+    await tester.tapWhenReady(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    expect(workspace.cancelled, 2);
+    expect(workspace.probes, 2);
   });
 
   testWidgets('同一目录回读超时保留旧行，顶栏可以停止测速', (tester) async {
@@ -640,8 +773,8 @@ void main() {
     expect(workspace.reverts, 1);
     expect(workspace.failovers, 1);
     expect(workspace.reads, [_primary, _backup, _primary]);
-    await tester.tapWhenReady(find.text('线路与测速'));
-    await tester.see(find.byType(MangaRouteSheet));
+    await tester.tapWhenReady(find.text('切线'));
+    await tester.see(find.byType(EndpointRouteSheet));
   });
 
   testWidgets('限流后保留原线路，不自动探测或重读', (tester) async {
@@ -694,11 +827,11 @@ void main() {
     await open(tester, catalog: false);
     await tester.tapWhenReady(find.byTooltip('图源体检'));
     final row = find.byKey(ValueKey(_source.instanceId));
-    await tester.see(find.descendant(of: row, matching: find.text('142 ms')));
-    expect(find.byType(MangaRouteSheet), findsNothing);
+    await tester.see(find.descendant(of: row, matching: find.text('142ms')));
+    expect(find.byType(EndpointRouteSheet), findsNothing);
     await tester.tapWhenReady(find.descendant(of: row, matching: find.byTooltip('图源操作')));
     await tester.tapWhenReady(find.text('线路与测速'));
-    await tester.see(find.byType(MangaRouteSheet));
+    await tester.see(find.byType(EndpointRouteSheet));
     expect(find.text('API 线路'), findsOneWidget);
     expect(workspace.checks, 1);
     expect(workspace.probes, 0);
@@ -720,68 +853,11 @@ void main() {
     workspace.waitForCancel = true;
     await open(tester, catalog: false);
     await tester.tapWhenReady(find.byTooltip('图源体检'));
-    await tester.see(find.text('142 ms'));
+    await tester.see(find.text('142ms'));
     await tester.tapWhenReady(find.byTooltip('停止体检'));
     await tester.see(find.byTooltip('图源体检'));
     expect(workspace.cancelled, 1);
-    expect(find.text('142 ms'), findsOneWidget);
-  });
-
-  testWidgets('线路状态在八套深浅配色和高对比度下文字清晰，圆点保留延迟分档', (tester) async {
-    double contrast(Color a, Color b) {
-      final x = a.computeLuminance() + .05;
-      final y = b.computeLuminance() + .05;
-      return x > y ? x / y : y / x;
-    }
-
-    for (final palette in [...CampusPalette.values, ...CampusPalette.darkValues]) {
-      final tones = {
-        299: palette.tagColors[2],
-        300: palette.attentionText,
-        900: palette.attentionText,
-        901: palette.attentionText,
-      };
-      for (final high in [false, true]) {
-        await tester.pumpWidget(MaterialApp(
-          theme: campusTheme(palette: palette),
-          themeAnimationDuration: Duration.zero,
-          builder: (context, child) => MediaQuery(
-            data: MediaQuery.of(context).copyWith(highContrast: high),
-            child: child!,
-          ),
-          home: Scaffold(
-            body: Column(children: [
-              for (final ms in tones.keys)
-                MangaRouteHealthBadge(health: MangaRouteHealth.available, rttMs: ms),
-              for (final health in MangaRouteHealth.values)
-                MangaRouteHealthBadge(health: health, statusCode: health == MangaRouteHealth.challengeRequired ? 403 : null),
-            ]),
-          ),
-        ));
-        await tester.pumpAndSettle();
-        for (final badge in tester.widgetList<MangaRouteHealthBadge>(find.byType(MangaRouteHealthBadge))) {
-          final scene = '${palette.id} ${palette.brightness} high=$high ${badge.health} ${badge.rttMs}';
-          final boxes = tester.widgetList<DecoratedBox>(
-            find.descendant(of: find.byWidget(badge), matching: find.byType(DecoratedBox)),
-          );
-          final fill = (boxes.first.decoration as ShapeDecoration).color!;
-          final dot = (boxes.last.decoration as BoxDecoration).color!;
-          expect(fill.a, 1, reason: scene);
-          expect(contrast(dot, fill), greaterThanOrEqualTo(3), reason: scene);
-          if (badge.rttMs != null) expect(dot, tones[badge.rttMs], reason: scene);
-          for (final label in [
-            if (badge.rttMs != null) '${badge.rttMs} ms' else badge.health.label,
-            if (badge.statusCode != null) '403',
-          ]) {
-            final style = tester.renderObject<RenderParagraph>(find.text(label)).text.style!;
-            expect(style.fontSize, CampusFontSize.secondary, reason: scene);
-            expect(style.color!.a, 1, reason: scene);
-            expect(contrast(style.color!, fill), greaterThanOrEqualTo(4.5), reason: scene);
-            if (high) expect(style.color, palette.onSurface, reason: scene);
-          }
-        }
-      }
-    }
+    expect(find.text('142ms'), findsOneWidget);
   });
 
   testWidgets('线路面板在真实字体和窄屏大字下完整展示域名、测速和验证状态', (tester) async {
@@ -810,11 +886,11 @@ void main() {
             ),
           ));
           await tester.pumpAndSettle();
-          await tester.tap(find.text('全部测速'));
+          await tester.tap(find.text('重新测速'));
           await tester.pumpAndSettle();
           for (final (host, labels) in [
-            (_primary, ['主线路', '当前', '需验证', '403']),
-            (_backup, ['备用线路', '最快', '142 ms']),
+            (_primary, ['主线路', '当前', '需验证', '需要网页验证（403）']),
+            (_backup, ['备用线路', '推荐', '142ms']),
           ]) {
             final row = find.byKey(ValueKey(('apiHost', host)));
             await tester.scrollUntilVisible(row, 120);
@@ -822,10 +898,13 @@ void main() {
             final rect = tester.getRect(row);
             expect(rect.height, greaterThanOrEqualTo(kMinInteractiveDimension), reason: scene);
             for (final label in [host, ...labels]) {
-              final item = find.descendant(of: row, matching: find.text(label));
+              final item = find.descendant(of: row, matching: find.byWidgetPredicate(
+                (w) => w is Text && w.data?.replaceAll('\u200b', '') == label,
+              ));
               final box = tester.getRect(item);
               expect(rect.contains(box.topLeft) && rect.contains(box.bottomRight), isTrue, reason: '$scene $label');
-              expect(tester.renderObject<RenderParagraph>(item).didExceedMaxLines, isFalse, reason: '$scene $label');
+              final paragraph = find.descendant(of: item, matching: find.byType(RichText));
+              expect(tester.renderObject<RenderParagraph>(paragraph).didExceedMaxLines, isFalse, reason: '$scene $label');
             }
             expect(scanTexts(tester).where((issue) => issue.text == host || labels.contains(issue.text)), isEmpty, reason: scene);
           }

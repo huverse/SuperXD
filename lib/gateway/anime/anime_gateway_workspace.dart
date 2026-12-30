@@ -397,7 +397,8 @@ final class _Engines {
 }
 
 /// 工作区开关和本机操作均不联网，不受设备联网偏好变更影响。
-final class AnimeGatewayWorkspace implements EndpointRouteProvider, AnimeGatewayPort, AnimeSettingsUpdater, AnimeWorkspaceResets, AnimeWatchListPort, AnimeUndoPort {
+final class AnimeGatewayWorkspace implements EndpointRouteProvider, PluginCatalogProbe, PluginCatalogVersion,
+    AnimeGatewayPort, AnimeSettingsUpdater, AnimeWorkspaceResets, AnimeWatchListPort, AnimeUndoPort {
   AnimeGatewayWorkspace._(this._device, this._resolver);
 
   final _DeviceWorkspace _device;
@@ -422,6 +423,13 @@ final class AnimeGatewayWorkspace implements EndpointRouteProvider, AnimeGateway
 
   @override
   EndpointRoutePort? get endpointRoutes => _active.routeHub;
+
+  @override
+  Future<int> verifiedCatalogVersion(String repoId) => extensions.verifiedCatalogVersion(repoId);
+
+  @override
+  Future<void> probeCatalog(String repoId, EndpointHubMirrorId mirror, Future<void> cancel) =>
+      extensions.probeCatalog(repoId, mirror, cancel);
 
   AnimeWorkspace get _local => _active.local;
   _Engines get _engines => _active.engines;

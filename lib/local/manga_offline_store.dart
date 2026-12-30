@@ -302,7 +302,7 @@ final class MangaOfflineStore {
   }
 
   /// 页清单变化或任一页摘要不符时，只复用从首页起连续核验成功的部分。
-  Future<int> resumePages(int chapterId, String revision, {Future<void>? cancel}) async {
+  Future<int> resumePages(int chapterId, String revision, {bool guarded = false, Future<void>? cancel}) async {
     await checkLocalDirectory(_staging);
     final stage = _stage(chapterId);
     if (await localType(stage.path) == FileSystemEntityType.notFound) {
@@ -310,7 +310,7 @@ final class MangaOfflineStore {
     }
     await checkLocalDirectory(stage);
     final digest = _hash(revision);
-    final parts = await _resume(stage.path, digest, cancel);
+    final parts = await _resume(stage.path, digest, guarded, cancel);
     _revisions[chapterId] = digest;
     _parts[chapterId] = parts;
     _layoutBytes[chapterId] = parts.fold(0, (sum, page) => sum + page.tail);
@@ -320,7 +320,7 @@ final class MangaOfflineStore {
 
   Future<void> stagePage(
     int chapterId, int index, Uint8List bytes, {
-    MangaImageDescrambleSpec? descramble, bool persistLayout = false, Future<void>? cancel,
+    bool guarded = false, MangaImageDescrambleSpec? descramble, bool persistLayout = false, Future<void>? cancel,
   }) async {
     final parts = _parts[chapterId];
     if (parts == null || index != parts.length) throw StateError('暂存页序不连续');
@@ -338,6 +338,7 @@ final class MangaOfflineStore {
     final temp = await _temporaryPage(stage, bytes);
     try {
       final image = await _verify(temp.path, cancel, descramble: descramble);
+      if (guarded) checkMangaImageDigest(bytes.length, image.digest);
       final name = '${_number(index)}.${image.extension}';
       final digest = _partDigest(image.digest, tail);
       final suffix = tail.isEmpty ? '' : '.${tail.length}';
@@ -943,7 +944,7 @@ Future<({String extension, String digest})> _verify(
       giant: true,
     );
 
-Future<List<_Part>> _resume(String path, String revision, Future<void>? cancel) => MangaNativeImageService.run(
+Future<List<_Part>> _resume(String path, String revision, bool guarded, Future<void>? cancel) => MangaNativeImageService.run(
   mangaLocalRequest(MangaPurpose.download, cancel: cancel, timeout: const Duration(minutes: 5)),
   (bridge) async {
     final stage = Directory(path);
@@ -969,11 +970,12 @@ Future<List<_Part>> _resume(String path, String revision, Future<void>? cancel) 
           name.startsWith('${_number(parts.length)}.') &&
           size > 0 && size <= _pageLimit &&
           tailSize <= MangaOfflineStore.maxStagedLayoutBytes && layoutBytes + tailSize <= MangaPageLayouts.maxBytes) {
-        final image = await sha256.bind(file.openRead(0, size)).first;
+        final image = (await sha256.bind(file.openRead(0, size)).first).toString();
+        if (guarded) checkMangaImageDigest(size, image);
         final tail = BytesBuilder(copy: false);
         if (tailSize > 0) await file.openRead(size, size + tailSize).forEach(tail.add);
         final bytes = tail.takeBytes();
-        if (bytes.length == tailSize && _partDigest(image.toString(), bytes) == digest) {
+        if (bytes.length == tailSize && _partDigest(image, bytes) == digest) {
           final layout = bytes.isEmpty ? null : MangaImageDescrambleSpec.fromJson(jsonDecode(utf8.decode(bytes)));
           parts.add((name: name, path: file.path, size: size, digest: digest, tail: tailSize, layout: layout));
           layoutBytes += tailSize;

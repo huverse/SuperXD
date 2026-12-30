@@ -169,6 +169,7 @@ dart run tool/manga_runner.dart "$DEMO"
 - 书目必填 `key`、`title`。书章键均使用稳定字符串 `[a-zA-Z0-9_:.~-]{1,512}`。标题等展示字段用纯文本，避免 HTML、地址和凭据。书目还可填 `author`、`status`（如 `ongoing`）、`tags`（字符串数组，兼容 `genre`）、`description`（兼容 `synopsis`，最多 4096 字符，可换行）、`cover`（兼容 `coverUrl`）。
 - `chapters[].scanlator` 是汉化组或分组名，例如“默认”“单行本”“番外”。缺失或为 `null` 时兼容 `group`。使用最长 120 字符的纯文本，去除首尾空白后为空则视为未分组。同步时按章节键更新分组，详情页可按组筛选。
 - 封面与页面均可返回绝对 HTTPS 地址字符串或 `{url,headers?,decrypt?}`。`uri` 可代替 `url`，二者只填一个。单张封面最多 8 MiB，直接给出最终地址，封面不调用 `resolveImage`。页面还可加 `descramble`，由宿主根据图像尺寸核验并重组。`resolveImage` 返回的同名请求头和分块声明覆盖页面原有值。发送前按最终地址校验合并后的请求头，越权时拒绝取图。
+- 仅封面对象支持可选的 `alternates`，按顺序提供最多两个 HTTPS 地址字符串。每个地址均须满足清单的 `image` GET 和请求头权限。正文页不解释这个字段。
 
 ### 加密图片
 

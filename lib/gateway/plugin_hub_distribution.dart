@@ -76,6 +76,42 @@ final class PluginHubDistribution {
   int get minimumVersion => isOfficial ? _type.floor : 0;
   String get signatureDomain => _type.signatureDomain;
 
+  /// 复测只取指定镜像的签名目录。与正式分发共用冷却和验签记录，不提交也不回退。
+  Future<void> probeCatalog(EndpointHubMirrorId mirror, Future<void> cancel, {
+    required int authGeneration, required EndpointFailureClass Function(Object) classify,
+    required Future<void> Function(Uri, Duration, Future<void>) request,
+  }) async {
+    final hub = _hub;
+    if (hub == null || !isOfficial) throw StateError('没有可测速的插件中心');
+    final key = hub.mirrorKey(mirror, '${_type.name}/catalog', authGeneration: authGeneration,
+        workspaceId: _workspaceId, workspaceGeneration: _workspaceGeneration);
+    final uri = Uri.parse(mirror.baseUrl + _type.catalog.substring(kOfficialPluginHubCanonicalBase.length));
+    await hub.probe(key, host: uri.host, budget: const Duration(seconds: 15), cancel: cancel, run: (remaining, stop) async {
+      try {
+        await request(uri, remaining, stop);
+        return const EndpointObservation(statusCode: 200, evidence: EndpointEvidenceLevel.contentVerified);
+      } catch (error, stack) {
+        if (error is _LocalFailure) {
+          campusLog('[PluginHub] action=probeLocal errorType=${error.cause.runtimeType}\n$stack');
+          return const EndpointObservation(failureClass: EndpointFailureClass.cancelled);
+        }
+        final category = error is PluginHubRollback ? EndpointFailureClass.rollbackDetected : classify(error);
+        if (category != EndpointFailureClass.cancelled) {
+          campusLog('[PluginHub] action=probeCatalog errorType=${error.runtimeType}\n$stack');
+        }
+        final (status, retry) = _responseInfo(error, hub);
+        return EndpointObservation(statusCode: status, retryAfter: retry,
+            failureClass: category == EndpointFailureClass.corruptContent ? EndpointFailureClass.signatureOrHashInvalid : category);
+      }
+    });
+  }
+
+  static (int?, DateTime?) _responseInfo(Object error, EndpointRouteHub hub, {bool received = false}) => switch (error) {
+    MangaRemoteException() => (error.statusCode, error.retryAt),
+    AnimeCatalogFailure() => (error.statusCode, error.statusCode == 429 ? hub.retryAt(error.retryAfter) : null),
+    _ => (received ? 200 : null, null),
+  };
+
   void validateResource(String raw, PluginHubPurpose purpose, {String? sha256}) {
     checkPluginHubRawUrl(raw);
     if (purpose == PluginHubPurpose.catalog) {
@@ -151,12 +187,8 @@ final class PluginHubDistribution {
           _ => category,
         };
         if (key != null) {
-          final (status, retry) = switch (error) {
-            MangaRemoteException() => (error.statusCode, error.retryAt),
-            AnimeCatalogFailure() => (error.statusCode, error.statusCode == 429 ? hub!.retryAt(error.retryAfter) : null),
-            _ => (received ? 200 : null, null),
-          };
-          hub!.record(key, rttMs: watch.elapsedMilliseconds, failureClass: failure, statusCode: status, retryAfter: retry);
+          final (status, retry) = _responseInfo(error, hub!, received: received);
+          hub.record(key, rttMs: watch.elapsedMilliseconds, failureClass: failure, statusCode: status, retryAfter: retry);
         }
         last = (error is PluginHubRollback ? error.cause : error, stack);
         if (!failure.transient && failure != EndpointFailureClass.rollbackDetected &&

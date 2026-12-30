@@ -592,20 +592,22 @@ final class AnimeExtensionService {
         cancelled: () => _closed || cancel.isCompleted || _pending[cancel]?.generation != _authGeneration,
         fetch: (uri, remaining) => _fetch(uri, limit, cancel, remaining),
         verify: verify,
-        classify: (error) => switch (error) {
-          AnimeGatewayException(code: AnimeGatewayError.network) => EndpointFailureClass.transportError,
-          AnimeGatewayException(code: AnimeGatewayError.timeout) => EndpointFailureClass.timeout,
-          AnimeGatewayException(code: AnimeGatewayError.cancelled) => EndpointFailureClass.cancelled,
-          AnimeGatewayException(code: AnimeGatewayError.denied) => EndpointFailureClass.policyDenied,
-          AnimeGatewayException(requiresVerification: true) => EndpointFailureClass.challengeRequired,
-          AnimeGatewayException(statusCode: 401 || 403) => EndpointFailureClass.authRejected,
-          AnimeGatewayException(statusCode: 404) => EndpointFailureClass.notFound,
-          AnimeGatewayException(statusCode: 429) => EndpointFailureClass.rateLimited,
-          AnimeGatewayException(statusCode: 408 || 500 || 502 || 503 || 504) => EndpointFailureClass.serverTransient,
-          AnimeGatewayException(statusCode: final int status) when status >= 400 => EndpointFailureClass.httpRejected,
-          _ => EndpointFailureClass.corruptContent,
-        },
+        classify: _classify,
       );
+
+  EndpointFailureClass _classify(Object error) => switch (error) {
+    AnimeGatewayException(code: AnimeGatewayError.network) => EndpointFailureClass.transportError,
+    AnimeGatewayException(code: AnimeGatewayError.timeout) => EndpointFailureClass.timeout,
+    AnimeGatewayException(code: AnimeGatewayError.cancelled) => EndpointFailureClass.cancelled,
+    AnimeGatewayException(code: AnimeGatewayError.denied) => EndpointFailureClass.policyDenied,
+    AnimeGatewayException(requiresVerification: true) => EndpointFailureClass.challengeRequired,
+    AnimeGatewayException(statusCode: 401 || 403) => EndpointFailureClass.authRejected,
+    AnimeGatewayException(statusCode: 404) => EndpointFailureClass.notFound,
+    AnimeGatewayException(statusCode: 429) => EndpointFailureClass.rateLimited,
+    AnimeGatewayException(statusCode: 408 || 500 || 502 || 503 || 504) => EndpointFailureClass.serverTransient,
+    AnimeGatewayException(statusCode: final int status) when status >= 400 => EndpointFailureClass.httpRejected,
+    _ => EndpointFailureClass.corruptContent,
+  };
 
   Future<_Registry> _loadRegistry() async {
     _checkOpen();
@@ -1024,6 +1026,34 @@ final class AnimeExtensionService {
 
   Future<List<AnimeCatalogPlugin>> catalog(String repoId) =>
       _run((registry) async => List.unmodifiable((await _cached(registry, repoId)).$1.current.values));
+
+  Future<int> verifiedCatalogVersion(String repoId) =>
+      _run((registry) async => (await _cached(registry, repoId)).$1.version);
+
+  Future<void> probeCatalog(String repoId, EndpointHubMirrorId mirror, Future<void> cancel) async {
+    final generation = _authGeneration;
+    final entry = await _store.withRegistry(() => _iconCatalog(repoId));
+    if (entry == null) throw _invalid;
+    await entry.distribution.probeCatalog(mirror, cancel, authGeneration: generation, classify: _classify,
+      request: (uri, timeout, signal) => _request(repoId, (stop) async {
+        unawaited(signal.then((_) { if (!stop.isCompleted) stop.complete(); }));
+        if (generation != _authGeneration || !await _iconCurrent(repoId, entry)) {
+          throw const AnimeGatewayException(AnimeGatewayError.cancelled);
+        }
+        final bytes = await _fetch(uri, _maxEnvelope, stop, timeout);
+        await _run((registry) async {
+          _checkRequest(stop);
+          if (!await _iconCurrent(repoId, entry)) throw const AnimeGatewayException(AnimeGatewayError.cancelled);
+          final old = _object(registry.repos[repoId]);
+          final catalog = await _open(repoId, bytes, AnimeRepoKey._read(old['pin']), entry.distribution);
+          catalog.checkVersion(old, _digest(bytes), entry.distribution);
+          catalog.checkExpiry(_now());
+          catalog.advance(old['latest']);
+          _checkRequest(stop);
+        }, distributing: true);
+      }),
+    );
+  }
 
   Future<(AnimeCatalogPlugin, PluginHubDistribution)> _offer(_Registry registry, String repoId, String id) async {
     final (catalog, distribution) = await _cached(registry, repoId);

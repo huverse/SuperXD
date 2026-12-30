@@ -445,7 +445,7 @@ class MangaTabs extends StatelessWidget {
     final palette = CampusPalette.of(context);
     final idle = Theme.of(context).textTheme.bodyMedium!;
     final active = idle.copyWith(
-      color: progress == null ? palette.onSurface : palette.accentText,
+      color: progress == null ? palette.onSurface : palette.primary,
       fontWeight: FontWeight.w600,
     );
     final height = math.max(kMinInteractiveDimension, campusTextHeight(context, '字', style: active) + CampusGap.large);
@@ -527,7 +527,7 @@ class MangaTabs extends StatelessWidget {
                     start: (page + .5) * slots.first - line / 2,
                     width: line,
                     bottom: CampusGap.medium,
-                    height: CampusGap.hairline,
+                    height: 3,
                     child: indicator,
                   );
                 }

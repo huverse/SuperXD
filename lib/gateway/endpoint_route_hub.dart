@@ -70,7 +70,7 @@ final class _Probe {
 }
 
 /// 只调度主动探测。阅读、下载和签名分发保持原传输池，通过 tryBegin 和 record 回报真实结果。
-final class EndpointRouteHub implements EndpointRoutePort {
+final class EndpointRouteHub implements EndpointRoutePort, PluginHubCatalogHistory {
   EndpointRouteHub({
     DateTime Function()? clock, this.capacity = 256, this._readMirror, this._writeMirror,
   }) : assert(capacity > 0), _clock = clock ?? DateTime.now;
@@ -124,6 +124,7 @@ final class EndpointRouteHub implements EndpointRoutePort {
       _network++; // 换代后才能复用已遗忘的工作区编号。
     }
     _workspace[id] = ++_serial;
+    _catalogs.remove(scope);
     _cache.removeWhere((key, _) => _owner(key) == scope && key.workspaceId == workspaceId);
     _invalidate();
   }
@@ -157,6 +158,14 @@ final class EndpointRouteHub implements EndpointRoutePort {
   EndpointFailureClass? _failure;
   DateTime? _success;
   EndpointSelectionEvent? _mirrorSelection;
+  final _catalogs = <EndpointScope, PluginCatalogStatus>{};
+
+  @override
+  PluginCatalogStatus? catalogStatus(Uri url) => switch (url.toString()) {
+    kOfficialPluginHubMangaCatalogUrl => _catalogs[EndpointScope.mangaSource],
+    kOfficialPluginHubAnimeCatalogUrl => _catalogs[EndpointScope.animeBangumi],
+    _ => null,
+  };
 
   // 不随普通健康读数淘汰。operation 含签名域，包和图标再按摘要区分。
   // 单镜像超过上限时保留末次失败，本次 Hub 生命周期内继续禁止手选。
@@ -276,7 +285,7 @@ final class EndpointRouteHub implements EndpointRoutePort {
   void record(EndpointRouteKey key, {
     required int rttMs, EndpointEvidenceLevel evidence = EndpointEvidenceLevel.none,
     EndpointFailureClass failureClass = EndpointFailureClass.none, int? statusCode, DateTime? retryAfter,
-    String? label, String? host,
+    String? label, String? host, bool probing = false,
   }) {
     _halfOpen.remove(key);
     if (!_current(key) || failureClass == EndpointFailureClass.cancelled) return;
@@ -303,10 +312,15 @@ final class EndpointRouteHub implements EndpointRoutePort {
       if (key.scope == EndpointScope.pluginHub) {
         final mirror = EndpointHubMirrorId.values.byName(key.candidateId);
         _verifyMirror(mirror, item);
-        if (failureClass == EndpointFailureClass.none) {
+        if (!probing && (key.operation == 'manga/catalog' || key.operation == 'anime/catalog')) {
+          final scope = _owner(key);
+          _catalogs[scope] = (success: failureClass == EndpointFailureClass.none ? now : _catalogs[scope]?.success,
+              mirror: mirror, failure: failureClass);
+        }
+        if (!probing && failureClass == EndpointFailureClass.none) {
           _active = mirror;
           _success = now;
-        } else {
+        } else if (!probing) {
           _failure = failureClass;
           _failed = mirror;
         }
@@ -322,12 +336,16 @@ final class EndpointRouteHub implements EndpointRoutePort {
   }
 
   @override
-  EndpointGroupSnapshot snapshot(EndpointRouteKey key, {String? currentCandidateId}) {
+  EndpointGroupSnapshot snapshot(EndpointRouteKey key, {String? currentCandidateId, String? label,
+    Iterable<(String, String, String)>? declared,
+  }) {
     if (_cache.containsKey(key)) _touch(key);
-    return _snapshot(key, currentCandidateId: currentCandidateId);
+    return _snapshot(key, currentCandidateId: currentCandidateId, label: label, declared: declared);
   }
 
-  EndpointGroupSnapshot _snapshot(EndpointRouteKey key, {bool mirrors = false, String? currentCandidateId}) {
+  EndpointGroupSnapshot _snapshot(EndpointRouteKey key, {bool mirrors = false, String? currentCandidateId,
+    String? label, Iterable<(String, String, String)>? declared,
+  }) {
     final now = _now;
     bool included(EndpointRouteKey other) => mirrors ? other.scope == EndpointScope.pluginHub : key.group == other.group;
     final rows = <String, _Reading>{};
@@ -379,7 +397,7 @@ final class EndpointRouteHub implements EndpointRoutePort {
           invalidated: item != null && !_current(item.key));
     }
     return EndpointGroupSnapshot(scope: key.scope, serviceId: key.serviceId, groupId: key.groupId,
-        label: mirrors ? 'SuperXD 插件中心' : key.groupId, currentCandidateId: current,
+        label: mirrors ? 'SuperXD 插件中心' : label ?? key.groupId, currentCandidateId: current,
         selectionOrigin: pluginHub && _preferred != null ? EndpointSelectionOrigin.manual : selected?.origin ?? EndpointSelectionOrigin.auto,
         selectionRevision: selected?.selectionRevision ?? 0,
         lastProbedAt: last?.at, lastSuccessAt: mirrors ? _success : null, activeMirrorId: mirrors ? _active : null,
@@ -387,7 +405,10 @@ final class EndpointRouteHub implements EndpointRoutePort {
         candidates: mirrors ? [
           for (final mirror in EndpointHubMirrorId.values) candidate(mirror.name, mirror.label, Uri.parse(mirror.baseUrl).host),
         ] : [
-          for (final r in rows.values.toList()..sort((a, b) => a.order.compareTo(b.order))) candidate(r.key.candidateId, r.label, r.host),
+          if (declared != null)
+            for (final (id, name, host) in declared) candidate(id, name, host)
+          else
+            for (final r in rows.values.toList()..sort((a, b) => a.order.compareTo(b.order))) candidate(r.key.candidateId, r.label, r.host),
         ]);
   }
 
@@ -506,7 +527,7 @@ final class EndpointRouteHub implements EndpointRoutePort {
     }
     job.subscribers.clear();
     record(job.key, rttMs: result.rttMs ?? elapsed, evidence: result.evidence, failureClass: result.failureClass,
-        statusCode: result.statusCode, retryAfter: result.retryAfter, host: job.host);
+        statusCode: result.statusCode, retryAfter: result.retryAfter, host: job.host, probing: true);
     if (!_disposed && result == _cancelled) _changes.add(null);
   }
 }

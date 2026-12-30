@@ -6,6 +6,7 @@
 # 文件职责
 
 - endpoint_route.dart 定义工作区线路键、健康与验证证据、选择事件、共享镜像端口和插件中心规范身份。目录签名域独立，只对插件中心命名空间核对规范化前后的原文路径。
+- PluginCatalogProbe 只测速验签。PluginCatalogVersion 读取已核验版本，PluginHubCatalogHistory 按签名域区分目录刷新记录。
 - anime_ohos_media_port.dart 定义单路播放会话，setRate 返回生效倍速。anime_cast_port.dart 定义外播、投屏和播放状态。anime_export.dart 仅按任务键和文件种类授权导出。
 - anime_offline_playlist.dart 为回环播放和 ZIP 导出共用 HLS 标签与属性白名单，重建本地引用并去掉分片标题。导出拒绝含密钥的清单。
 - anime_maintenance_models.dart 定义默认关闭的追番检查、允许的间隔和后台需求。AnimeNoticeResult 区分未发送、结果未知和已发送。
@@ -55,8 +56,9 @@
 - manga_chapter_recognition.dart 从标题识别章节号，提供自然排序 compareNatural。splitMangaFileName 和 inferCommonMangaTitle 为单章与批量导入推断书名和章名。
 - manga_plugin_models.dart 定义扩展清单、签名目录与验签端口、分级、偏好、筛选、迁源和更新数据。聚合搜索保留图源的 retryAt。MangaPluginScope 计算升级新增权限，开启 includeSubdomains 需重审，共享后缀限制见 _wildcardHost。
 - manga_plugin_models.dart 的 MangaUpcomingDaySummary 表示校园日计数，MangaUpcomingDayPage 按 MangaUpcomingCursor 续页。书目附本机封面、图源名和可选更新周期。
-- manga_plugin_models.dart 校验可选线路、只读探测目标、responseFormat 与静态请求头。manga_route_probe.dart 按已有授权推导旧包线路，定义偏好快照、测速报告与体检摘要，端口见 MangaExtensionWorkspacePort。清单回归见 manga_route_probe_test.dart。
-- manga_ports.dart 的 MangaRequest 跟踪当前操作是否请求 POST。manga_remote_models.dart 的 canFailoverRoute 要求真实目录 GET 的故障线路键，含 POST 的操作不重读。
+- manga_plugin_models.dart 校验可选线路、只读探测目标、responseFormat 与静态请求头。manga_route_probe.dart 按已有授权推导旧包线路，定义偏好快照、测速报告与体检摘要，MangaEndpointPort 补充当前快照、复测与恢复自动。清单回归见 manga_route_probe_test.dart。
+- manga_ports.dart 的 MangaRequest 跟踪当前操作是否请求 POST。manga_remote_models.dart 的 MangaCatalogProvenance 关联目录操作、实际派发和唯一线路。脚本自报、排队耗尽及含 POST 的操作不重放。
+- manga_plugin_models.dart 仅为封面解析 alternates 并校验公开图床。manga_remote_models.dart 的 MangaPageOwner 核对包子正文归属，checkMangaImageDigest 拒绝已知二维码。
 - manga_plugin_models.dart 的 MangaPluginFilterDef.parseList 共用静态与动态筛选校验，动态项可继承清单标签。偏好和筛选由 optionLabels 映射显示名、hint 提供提示，提交仍用选项原值。
 - manga_plugin_models.dart 的 parseMangaAddRepoLink 校验 superxd-manga://add-repo 的公网 HTTPS 目录地址和可选公钥指纹。MangaExtensionCatalog.decode 去重 languages，MangaCatalogPlugin.parseMetadata 校验可选简介和更新说明。
 - manga_plugin_models.dart 的 MangaExtensionRepoSummary.isCompatible 读取当前仓库的兼容结果，缺省按构建号零判断。构建与 API 判定见 MangaCatalogPlugin.supportsAppBuild。

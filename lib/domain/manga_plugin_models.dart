@@ -639,6 +639,10 @@ final class MangaPluginRouteGroupDef {
   final MangaPluginRouteKind kind;
   final List<MangaPluginRouteOptionDef> options;
 
+  // 老清单将封面和正文都标为 image，按明确的封面选项识别，避免刷新无关图片。
+  bool get isCover => prefId.toLowerCase().startsWith('cover') || label.contains('封面') ||
+      kind == MangaPluginRouteKind.image && label.contains('图床') && !label.contains('正文');
+
   Map<String, Object?> toJson() => {
     'prefId': prefId,
     'label': label,
@@ -843,6 +847,8 @@ final class MangaPluginPacingRule {
   final Duration window;
 }
 
+const mangaPublicCoverPlugins = {'community.zh.manhuazhijia', 'community.zh.komiic', 'community.zh.baozimanhua'};
+
 final class MangaPluginManifest {
   MangaPluginManifest._({
     required this.id,
@@ -952,39 +958,74 @@ final class MangaPluginManifest {
       throw const MangaRemoteException('扩展返回的图片地址无效', code: MangaErrorCode.corrupt);
     }
     final uri = Uri.tryParse(value);
-    if (uri == null || !network.any((rule) => rule.allows(uri, 'GET', 'image'))) {
+    if (uri == null || !validMangaHttpAuthority(value) || !network.any((rule) => rule.allows(uri, 'GET', 'image'))) {
       throw const MangaRemoteException('图片地址超出扩展授权', code: MangaErrorCode.restricted);
     }
     return uri;
   }
 
-  MangaRemoteCoverRef? decodeCover(Object? value) {
+  // 只接纳已确认的公开封面路径。图片权限本身也可能涵盖正文或需要会话的地址。
+  bool allowsPublicCover(String instanceId, Uri uri) {
+    if (!mangaPublicCoverPlugins.contains(id) || uri.scheme != 'https' || uri.hasPort ||
+        uri.hasQuery || uri.hasFragment || uri.userInfo.isNotEmpty ||
+        !sources.any((s) => s.instanceId == instanceId && 'community.zh.${s.stableId}' == id) ||
+        !network.any((rule) => rule.allows(uri, 'GET', 'image'))) {
+      return false;
+    }
+    return switch ((id, uri.host)) {
+      ('community.zh.komiic', 'public.komiic.cc' || 'public.komiic.com') =>
+        RegExp(r'^/comics/[\w-]{1,128}/cover\.(?:jpe?g|png|webp)$').hasMatch(uri.path),
+      ('community.zh.manhuazhijia', 'lain.bgm.tv') =>
+        RegExp(r'^/pic/cover/(?:[\w-]+/)*[\w-]+\.(?:jpe?g|png|webp)$').hasMatch(uri.path),
+      ('community.zh.baozimanhua', 's1.baozicdn.com' || 's.baozicdn.com' || 's1.bzcdn.net') =>
+        RegExp(r'^/(?:baozimhapp/)?cover/[\w-]+\.(?:jpe?g|png|webp)$').hasMatch(uri.path),
+      _ => false,
+    };
+  }
+
+  MangaRemoteCoverRef? decodeCover(Object? value) => _imageRef(value, cover: true);
+
+  MangaRemoteCoverRef? _imageRef(Object? value, {bool cover = false}) {
     if (value == null) return null;
     if (value is String) return MangaRemoteCoverRef(uri: imageUri(value));
     if (value is! Map<String, Object?> || value.containsKey('uri') == value.containsKey('url')) {
       throw const MangaRemoteException('扩展返回的图片引用无效', code: MangaErrorCode.corrupt);
     }
     final uri = imageUri(value['url'] ?? value['uri']);
-    final headers = validateHeaders(
+    Map<String, String> headersFor(Uri target) => validateHeaders(
       value['headers'],
       allowReferer: true,
-      extraHeaders: allowedHeadersFor(uri, 'GET', 'image'),
+      extraHeaders: allowedHeadersFor(target, 'GET', 'image'),
     );
+    final headers = headersFor(uri);
     final MangaImageDecryptSpec? decrypt;
     try {
       decrypt = value.containsKey('decrypt') ? MangaImageDecryptSpec.fromJson(value['decrypt']) : null;
     } on FormatException {
       throw const MangaRemoteException('扩展返回的图片引用无效', code: MangaErrorCode.corrupt);
     }
-    return MangaRemoteCoverRef(uri: uri, headers: headers, decrypt: decrypt);
+    final alternatives = <MangaRemoteCoverRef>[];
+    if (cover && value.containsKey('alternates')) {
+      final raw = value['alternates'];
+      const invalid = MangaRemoteException('扩展返回的备用封面无效', code: MangaErrorCode.corrupt);
+      if (raw is! List || raw.length > 2) throw invalid;
+      for (final address in raw) {
+        final alternate = imageUri(address);
+        if (alternate.scheme != 'https') throw invalid;
+        alternatives.add(MangaRemoteCoverRef(uri: alternate, headers: headersFor(alternate), decrypt: decrypt));
+      }
+    }
+    return MangaRemoteCoverRef(uri: uri, headers: headers, decrypt: decrypt, alternates: List.unmodifiable(alternatives));
   }
 
-  MangaRemotePageItem decodePage(Object? value) {
+  MangaRemotePageItem decodePage(Object? value, {MangaPageOwner? owner}) {
     try {
-      final ref = decodeCover(value) ?? _invalid();
+      final ref = _imageRef(value) ?? _invalid();
       final data = value is Map<String, Object?> ? value : const <String, Object?>{};
+      owner?.check(ref.uri, data);
       return MangaRemotePageItem(
         uri: ref.uri,
+        owner: owner,
         headers: ref.headers,
         decrypt: ref.decrypt,
         descramble: data.containsKey('descramble') ? MangaImageDescrambleSpec.fromJson(data['descramble']) : null,

@@ -144,3 +144,19 @@ abstract interface class EndpointRoutePort {
 abstract interface class EndpointRouteProvider {
   EndpointRoutePort? get endpointRoutes;
 }
+
+/// 仅验证指定镜像的目录，不改本机版本、水位和选择。
+abstract interface class PluginCatalogProbe {
+  Future<void> probeCatalog(String repoId, EndpointHubMirrorId mirror, Future<void> cancel);
+}
+
+abstract interface class PluginCatalogVersion {
+  Future<int> verifiedCatalogVersion(String repoId);
+}
+
+typedef PluginCatalogStatus = ({DateTime? success, EndpointHubMirrorId mirror, EndpointFailureClass failure});
+
+/// 共享镜像测速，但只显示本签名域的目录结果，不把包或图标下载算作刷新。
+abstract interface class PluginHubCatalogHistory {
+  PluginCatalogStatus? catalogStatus(Uri url);
+}

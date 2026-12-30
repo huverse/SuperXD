@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,9 +12,13 @@ import 'package:http/testing.dart';
 import 'package:image/image.dart' as image;
 import 'package:path/path.dart' as path;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:superxd/device/manga_signed_verifier.dart';
+import 'package:superxd/device/signed_content.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
+import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
@@ -27,6 +32,8 @@ import 'package:superxd/local/manga_library_query.dart' show mangaCoverPath;
 import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/local/manga_source_vault.dart';
+
+import 'content_signing_support.dart';
 
 const _instance = 'opds-test';
 const _origin = 'books.example.org';
@@ -306,6 +313,196 @@ void main() {
     });
   });
 
+  group('公开封面候选', () {
+    const plugin = 'community.zh.komiic', host = 'public.komiic.cc', backup = 'public.komiic.com';
+    const imagePath = '/comics/0123456789abcdef0123456789abcdef/cover.jpg';
+    final native = Uri.https(host, imagePath), alternate = Uri.https(backup, imagePath);
+    final cover = MangaRemoteCoverRef(uri: native);
+    final manifest = MangaPluginManifest.decode({
+      'id': plugin, 'name': '合成图源', 'version': '1.0.0', 'apiVersion': 1, 'license': 'MIT',
+      'network': [
+        for (final domain in [host, backup, 'cdn.example.org'])
+          {'origin': 'https://$domain', 'pathPrefix': '/', 'purpose': 'image', 'methods': ['GET']},
+      ],
+      'sources': [
+        {'stableId': 'komiic', 'language': 'zh', 'name': '样本', 'rating': 'teen',
+          'preferences': [
+            {'id': 'coverHost', 'label': '封面图床', 'type': 'choice', 'options': ['auto', host, backup]},
+          ],
+          'capabilities': ['popular', 'details', 'chapters']},
+      ],
+    });
+    final id = manifest.sources.single.instanceId;
+    final repo = Uri.https('repo.example.org', '/catalog.json');
+    final package = ZipEncoder().encode(Archive()
+      ..add(ArchiveFile.string('manifest.json', jsonEncode(manifest.toJson())))
+      ..add(ArchiveFile.string('LICENSE', 'MIT'))
+      ..add(ArchiveFile.string('index.js', '''
+const done = value => ({type:'Done', value});
+const book = {key:'book',title:'漫画',cover:'$alternate'};
+defineMangaSource({
+  popular:() => done({items:[book]}),
+  details:() => done({...book,cover:'$native'}),
+  chapters:() => done([{key:'chapter',title:'第1话'}])
+});
+''')));
+    late _Policy policy;
+    late Future<http.Response> Function(Uri) respond;
+    Future<http.Response> ok() async => http.Response.bytes(
+      await File('test/fixtures/manga_native/page.png').readAsBytes(), 200, headers: {'content-type': 'image/png'},
+    );
+    Future<void> relay(bool enabled) => workspace.saveModuleSettings(
+      MangaModuleSettings(coverRelayEnabled: enabled, coverRelayConsentGiven: true),
+    );
+    setUp(() async {
+      await workspace.close();
+      policy = _Policy();
+      final keys = await TestSigning.create();
+      final catalog = await keys.seal({
+        'format': 1, 'version': 1, 'publishedAt': '2025-01-01T00:00:00Z',
+        'plugins': [
+          {'id': plugin, 'version': '1.0.0', 'url': repo.resolve('sample.sxdmanga').toString(),
+            'sha256': sha256.convert(package).toString(), 'size': package.length},
+        ],
+      }, SignedContent.mangaPlugin, [keys.offline]);
+      respond = (_) async => http.Response('', 404);
+      workspace = await openMangaGatewayWorkspace(root, network: policy, vault: vault,
+        envelopeVerifier: DeviceMangaSignedVerifier(keys: keys.keys), client: MockClient((request) async {
+          if (request.url == repo) return http.Response.bytes(utf8.encode(jsonEncode(catalog)), 200);
+          if (request.url.host == repo.host) return http.Response.bytes(package, 200);
+          requests.add(request);
+          return respond(request.url);
+        }));
+      addTearDown(workspace.close);
+      await workspace.addExtensionRepo(repo, consent: true);
+      await workspace.installPlugin((await workspace.extensionRepos()).single.id, plugin);
+    });
+
+    test('备选逐一校验，只用于封面，原图损坏时优先原生备选', () async {
+      final data = {'url': native.toString(), 'alternates': [alternate.toString()]};
+      final ref = manifest.decodeCover(data)!;
+      expect(ref.alternates.single.uri, alternate);
+      expect(ref.cacheKey(id), isNot(cover.cacheKey(id)));
+      for (final invalid in [
+        ['http://$backup$imagePath'], ['https://unlisted.example.org/a'], List.filled(3, alternate.toString()),
+      ]) {
+        final bad = {...data, 'alternates': invalid};
+        expect(() => manifest.decodeCover(bad), throwsA(isA<MangaRemoteException>()));
+        expect(manifest.decodePage(bad).uri, native);
+      }
+      await relay(true);
+      respond = (uri) async => uri == alternate ? await ok() : http.Response('bad image', 200);
+      expect(await workspace.resolveRemoteCover(id, ref), isNotNull);
+      expect(requests.map((r) => r.url), [native, alternate]);
+    });
+
+    test('切换图床后旧目录引用走新线路，授权拒绝或限流均不转发给中继', () async {
+      await relay(true);
+      respond = (_) => ok();
+      expect(await workspace.resolveRemoteCover(id, cover), isNotNull);
+      await workspace.saveSourcePreferences(id, const {'coverHost': backup});
+      for (final status in [401, 403, 429]) {
+        respond = (_) async => http.Response('', status);
+        expect(await workspace.resolveRemoteCover(id, cover), isNull);
+      }
+      expect(requests.map((r) => r.url), [native, alternate, alternate, alternate]);
+    });
+
+    test('详情 404 后复用同书搜索封面，手动刷新可修补遗失封面', () async {
+      final book = (await workspace.browseSource(id)).items.single;
+      respond = (uri) async => uri == alternate ? await ok() : http.Response('', 404);
+      final manga = await workspace.syncSourceManga(id, book);
+      expect(requests.map((r) => r.url), [native, alternate]);
+      await File((await workspace.manga(manga))!.coverPath!).delete();
+      await workspace.clearCoverCache();
+      respond = (_) => ok();
+      await workspace.refreshRemoteManga(manga);
+      expect(requests.last.url, native);
+      expect((await workspace.manga(manga))!.coverPath, isNotNull);
+    });
+
+    test('默认关闭只提示，确认后只向 wsrv.nl 提交公开地址，不带凭据也不跟随跳转', () async {
+      var prompts = 0;
+      expect(await workspace.resolveRemoteCover(id, cover, onRelayAvailable: () => prompts++), isNull);
+      expect(prompts, 1);
+      expect(requests.single.url, native);
+      await relay(true);
+      respond = (uri) async => uri.host == 'wsrv.nl' ? await ok() : http.Response('', 404);
+      expect(await workspace.resolveRemoteCover(id, cover), isNotNull);
+      expect(requests.map((r) => r.url.host), [host, host, 'wsrv.nl']);
+      final sent = requests.last;
+      expect(sent.url.scheme, 'https');
+      expect(sent.url.queryParameters, {'url': native.toString()});
+      expect(sent.followRedirects, isFalse);
+      const forbidden = {'cookie', 'authorization', 'user-agent', 'referer'};
+      expect(sent.headers.keys.where((name) => forbidden.contains(name.toLowerCase())), isEmpty);
+      await workspace.clearCoverCache();
+      await relay(false);
+      requests.clear();
+      respond = (_) async => http.Response('', 302, headers: {'location': 'https://wsrv.nl/'});
+      expect(await workspace.resolveRemoteCover(id, cover), isNull);
+      expect(requests.single.url, native);
+    });
+
+    test('私服、正文、非授权图床、带参数或凭据的图片、无痕和联网受限均不送中继', () async {
+      await relay(true);
+      await workspace.saveRemoteServer(_config(host: host));
+      await workspace.resolveRemoteCover(_instance, cover);
+      for (final ref in [
+        MangaRemoteCoverRef(uri: native.replace(scheme: 'http')),
+        MangaRemoteCoverRef(uri: native.replace(userInfo: 'synthetic')),
+        MangaRemoteCoverRef(uri: native.replace(path: '/comics/page.jpg')),
+        MangaRemoteCoverRef(uri: native.replace(host: 'cdn.example.org')),
+        MangaRemoteCoverRef(uri: native.replace(query: 'size=1')),
+        MangaRemoteCoverRef(uri: native.replace(fragment: 'test')),
+        MangaRemoteCoverRef(uri: native, headers: const {'accept': 'image/jpeg'}),
+        MangaRemoteCoverRef(uri: native, headers: {'referer': 'https://$host/'}),
+        MangaRemoteCoverRef(uri: native, decrypt: MangaImageDecryptSpec.fromJson(
+          {'algorithm': 'aes-cbc', 'ivPrefixBytes': 16, 'key': 'fixture'},
+        )),
+      ]) {
+        expect(await workspace.resolveRemoteCover(id, ref), isNull);
+      }
+      await workspace.saveSourceSession(id, MangaChallengeSession.sanitize(
+        rawCookies: {host: 'fixture=test'}, allowedHosts: {host}, rawUserAgent: 'fixture-browser',
+      )!);
+      await workspace.resolveRemoteCover(id, cover);
+      expect(requests.last.headers['cookie'], 'fixture=test');
+      await workspace.clearSourceSession(id);
+      await workspace.saveReaderPreferences((await workspace.readerPreferences()).copyWith(incognito: true));
+      await workspace.resolveRemoteCover(id, cover);
+      expect(requests.every((r) => r.url.host != 'wsrv.nl'), isTrue);
+      await workspace.saveReaderPreferences((await workspace.readerPreferences()).copyWith(incognito: false));
+      requests.clear();
+      await workspace.savePreferences((await workspace.preferences()).copyWith(downloadedOnly: true));
+      await workspace.resolveRemoteCover(id, cover);
+      await workspace.savePreferences((await workspace.preferences()).copyWith(downloadedOnly: false));
+      for (final denied in [NetworkService.mangaBrowse, NetworkService.mangaRemote]) {
+        policy.denied = denied;
+        await workspace.resolveRemoteCover(id, cover);
+      }
+      expect(requests, isEmpty);
+    });
+
+    test('关闭中继再开启，迟到的一次响应仍不可发布', () async {
+      await relay(true);
+      final sent = Completer<void>(), done = Completer<void>();
+      respond = (uri) async {
+        if (uri == native) return http.Response('', 404);
+        sent.complete();
+        await done.future;
+        return ok();
+      };
+      final pending = workspace.resolveRemoteCover(id, cover);
+      await sent.future.timeout(const Duration(seconds: 8));
+      await relay(false);
+      await relay(true);
+      done.complete();
+      expect(await pending, isNull);
+      expect((await workspace.storageBreakdown()).coverCacheBytes, 0);
+    });
+  });
+
   group('到期书架更新', () {
     late _Policy policy;
     late bool wifi;
@@ -333,6 +530,8 @@ void main() {
         );
       }
       if (segments.last == 'pages') return http.Response('[{"number":1}]', 200);
+      // 维护占槽测试的手动刷新会按需补图，模拟私服没有可补的元数据。
+      if (segments.length == 4 && segments[2] == 'series') return http.Response('', 404);
       imageRequests++;
       await onImage?.call();
       return http.Response.bytes(
@@ -707,6 +906,13 @@ void main() {
 }
 
 void cacheTests() {
+  test('封面排队占用整组预算，原生慢图给备选与中继保留时间，快速失败不浪费余量', () {
+    const second = Duration(seconds: 1);
+    expect(MangaRemoteCoverRef.requestBudget(second * 3, 3), second * 14);
+    expect(MangaRemoteCoverRef.requestBudget(second * 5, 2), second * 20);
+    expect(MangaRemoteCoverRef.requestBudget(second * 25, 1), second * 20);
+    expect(MangaRemoteCoverRef.requestBudget(second * 46, 1), Duration.zero);
+  });
   group('远端封面缓存', () {
     late Directory root;
     late MangaCoverCache cache;

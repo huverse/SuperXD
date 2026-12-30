@@ -120,7 +120,7 @@ final class MangaRouteProbeService {
 
     final reports = await Future.wait([
       for (final group in groups)
-        if (!failover || _catalogGroup(group) && group.prefId == failedGroup) measure(group),
+        if (!failover || mangaCatalogProbeGroup(group) && group.prefId == failedGroup) measure(group),
     ]);
     if (stop.isCompleted || online && !allowed) throw _cancelled;
     // 工作区共用序号，其他图源可能已在本轮测速期间换线。
@@ -137,9 +137,22 @@ final class MangaRouteProbeService {
     );
   });
 
-  static bool _catalogGroup(MangaPluginRouteGroupDef group) =>
-      group.kind != MangaPluginRouteKind.reader && group.kind != MangaPluginRouteKind.image &&
-      group.options.any((o) => o.purpose == 'metadata' && o.probeUri != null);
+  static MangaPluginRouteOptionDef? entryOption(MangaPluginManifest? manifest) {
+    if (manifest == null) return null;
+    final rules = manifest.network.where((r) => r.methods.contains('GET'));
+    final rule = rules.where((r) => r.purpose == 'metadata').firstOrNull ?? rules.firstOrNull;
+    return rule == null ? null : MangaPluginRouteOptionDef(
+      value: 'entry', purpose: rule.purpose, probeUri: rule.origin.replace(path: rule.pathPrefix),
+    );
+  }
+
+  Future<void> probeOne(String id, {required int configurationRevision, required int authGeneration,
+    required String packageRevision, MangaPluginManifest? manifest, MangaPluginPreferenceDef? field,
+    MangaPluginRouteOptionDef? option, MangaRemoteServerConfig? server, Future<void>? cancel,
+  }) => _run(cancel, (stop, online) async {
+    await _measure(stop, online, id, manifest: manifest, field: field, option: option, server: server,
+        packageRevision: packageRevision, configurationRevision: configurationRevision, authGeneration: authGeneration);
+  });
 
   /// 体检只测一个当前入口。优先目录组，再选阅读或图片组，无线路的包取授权前缀。
   Future<MangaSourceHealthSummary> inspect(
@@ -161,7 +174,7 @@ final class MangaRouteProbeService {
         final current = values[field.id] ?? field.defaultValue;
         final route = group.options.where((o) => o.value == current && o.probeUri != null).firstOrNull;
         if (route == null) continue;
-        if (_catalogGroup(group) && route.purpose == 'metadata') {
+        if (mangaCatalogProbeGroup(group, candidateId: route.value)) {
           option = route;
           selected = field;
           break;
@@ -170,13 +183,7 @@ final class MangaRouteProbeService {
         selected ??= field;
       }
       if (option == null && !groups.any((g) => g.options.any((o) => o.probeUri != null))) {
-        final rules = manifest.network.where((r) => r.methods.contains('GET'));
-        final rule = rules.where((r) => r.purpose == 'metadata').firstOrNull ?? rules.firstOrNull;
-        if (rule != null) {
-          option = MangaPluginRouteOptionDef(
-            value: '', purpose: rule.purpose, probeUri: rule.origin.replace(path: rule.pathPrefix),
-          );
-        }
+        option = entryOption(manifest);
       }
     }
     final (:result, key: _) = await _measure(stop, online, descriptor.instanceId, field: selected, budget: budget,
@@ -191,7 +198,7 @@ final class MangaRouteProbeService {
       bestRttMs: available ? result.rttMs : null,
       availableRoutes: available ? 1 : 0,
       totalRoutes: option == null && server == null ? 0 : 1,
-      summary: available ? '${result.rttMs} ms' : result.reason,
+      summary: available ? '${result.rttMs}ms' : result.reason,
       checkedAt: result.checkedAt,
     );
   });
@@ -252,7 +259,7 @@ final class MangaRouteProbeService {
       scope: EndpointScope.mangaSource, serviceId: source, workspaceId: _workspaceId,
       workspaceGeneration: _hub.workspaceGeneration(EndpointScope.mangaSource, _workspaceId),
       operation: option?.purpose ?? 'server', protocol: uri?.scheme ?? '', groupId: field?.id ?? 'entry',
-      candidateId: field == null ? uri?.host ?? 'entry' : option!.value,
+      candidateId: field == null ? 'entry' : option!.value,
       packageRevision: packageRevision, configurationRevision: configurationRevision,
       authGeneration: authGeneration, networkGeneration: _hub.networkGeneration,
     );
@@ -262,6 +269,9 @@ final class MangaRouteProbeService {
       _ when budget <= Duration.zero => const EndpointObservation(failureClass: EndpointFailureClass.localQueueExhausted),
       _ => await _hub.probe(key, host: uri.host, budget: budget, cancel: stop.future, sent: () => sent, run: run),
     };
+    if (uri == null || !online || budget <= Duration.zero) {
+      _hub.record(key, host: uri?.host, rttMs: 0, failureClass: result.failureClass);
+    }
     final health = switch (result.failureClass) {
       EndpointFailureClass.cancelled => throw _cancelled,
       EndpointFailureClass.none => MangaRouteHealth.available,

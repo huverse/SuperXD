@@ -2,6 +2,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -1243,6 +1244,44 @@ void main() {
       expect(original, _png);
     });
   }
+
+  test('包子二维码核对完整明文摘要，同长度真图隔离旧缓存并保留续传和阅读锚点', () async {
+    const digest = 'b39b317830a84c66321467c184b967d39907815255bb6282730c3d7cc3aee2d4';
+    expect(() => checkMangaImageDigest(35264, digest),
+        throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.corrupt)));
+    checkMangaImageDigest(39714, digest);
+    checkMangaImageDigest(35264, '${digest.substring(0, 63)}0');
+    // 插入合法的 JPEG 注释段，生成与已知 WebP 提示图等长的合成页面。
+    final size = 35264 - _jpg.length - 2;
+    final image = Uint8List.fromList([
+      ..._jpg.take(2), 255, 254, size >> 8, size & 255, ...Uint8List(size - 2), ..._jpg.skip(2),
+    ]);
+    expect(image.length, 35264);
+    final page = MangaRemotePageItem(uri: Uri.https('s1.baozicdn.com', '/scomic/demo/0/1/1.jpg'));
+    checkMangaImageBytes(image, page.uri);
+    final normal = MangaRemotePageItem(uri: page.uri.replace(host: 'baozicdn.com.example.org'));
+    expect(normal.guardRevision, isEmpty);
+    final anchor = mangaRemoteRevision('sample', 'demo', '0_0', [normal]);
+    expect(mangaRemoteRevision('sample', 'demo', '0_0', [page]), anchor);
+    await base.create();
+    final store = MangaOfflineStore(base);
+    await store.initialize(keepStaging: {}, published: []);
+    await (await store.acquirePage(anchor, () async => _png, incognito: false)).release();
+    final key = '$anchor${page.guardRevision}';
+    final fresh = await store.acquirePage(key, () async => image, incognito: false);
+    expect(await fresh.file.readAsBytes(), image);
+    await fresh.release();
+    await store.resumePages(1, 'revision');
+    await store.stagePage(1, 0, image);
+    store.releaseStaging(1);
+    final revision = 'revision${page.guardRevision}';
+    expect(await store.resumePages(1, revision, guarded: true), 0);
+    await store.stagePage(1, 0, image, guarded: true);
+    store.releaseStaging(1);
+    expect(await store.resumePages(1, revision, guarded: true), 1);
+    await store.stagePage(1, 1, image, guarded: true);
+    expect(store.stagedBytes(1), 2 * image.length);
+  });
 
   test('暂存布局损坏时只复用之前连续核验通过的原图', () async {
     await base.create();

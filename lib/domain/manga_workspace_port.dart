@@ -42,6 +42,7 @@ abstract interface class MangaRemoteWorkspacePort {
     MangaRemoteCoverRef cover, {
     Future<void>? cancel,
     void Function(Uint8List)? onPreview,
+    void Function()? onRelayAvailable,
   });
   Future<int> syncRemoteManga(String instanceId, MangaRemoteMangaItem item, {bool favorite = true});
   Future<void> refreshRemoteManga(int mangaId, {bool automatic = false});

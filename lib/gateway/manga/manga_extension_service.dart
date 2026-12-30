@@ -32,7 +32,7 @@ final class _CatalogCleanupFailure implements Exception {
 }
 
 /// 脚本由已授权的摘要定位。目录中的新包、待审包、仅存在磁盘上的包都不能直接执行。
-abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaExtensionUpdatePort {
+abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaExtensionUpdatePort, PluginCatalogProbe {
   _ExtensionService(
     this._db,
     this._gate,
@@ -51,10 +51,11 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   final MangaSourceVault _preferences;
   final MangaSignedEnvelopeVerifier? _verifier;
   final int _appBuild;
-  final EndpointRouteHub? _routeHub;
+  final EndpointRouteHub _routeHub;
   final MangaScriptExecutor _executor;
   final _filterCache = _FilterCache();
   final _bindings = <String, _Binding>{};
+  void _invalidateSourceCovers(String id);
   // 换包和授权会替换连接器。按对象分配修订号，避免把偏好值或令牌写进线路键。
   final _configurations = Expando<int>();
   int _nextConfiguration = 0;
@@ -63,6 +64,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   final _changes = Lock();
   final _checks = Lock();
   final _checkingRepos = <String, Completer<void>>{};
+  final _probingRepos = <Completer<void>, String>{};
   final _removing = <String>{};
   (String, Completer<void>)? _manual;
   var _stop = Completer<void>();
@@ -389,6 +391,9 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     if (!_removing.add(repoId)) throw _changed;
     try {
       if (_manual case (final id, final stop) when id == repoId && !stop.isCompleted) stop.complete();
+      for (final probe in _probingRepos.entries) {
+        if (probe.value == repoId && !probe.key.isCompleted) probe.key.complete();
+      }
       _checkingRepos.remove(repoId)?.complete();
       _invalidateIcons(repoId);
       await _changeExtension(() async {
@@ -406,6 +411,45 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
 
   @override
   Future<void> refreshExtensionRepo(String repoId) => _changeExtension(() async => _refresh(await _repo(repoId)));
+
+  @override
+  Future<void> probeCatalog(String repoId, EndpointHubMirrorId mirror, Future<void> cancel) async {
+    final generation = _distributionGeneration;
+    final (repo, scope) = await _changeExtension(() async {
+      final repo = await _repo(repoId);
+      if (!_iconScopes.containsKey(repoId)) await _catalog(repo);
+      return (repo, _iconScopes.putIfAbsent(repoId, Object.new));
+    });
+    final distribution = _distribution(repo);
+    await distribution.probeCatalog(mirror, cancel, authGeneration: generation, classify: _classify,
+      request: (uri, timeout, signal) async {
+        final stop = Completer<void>();
+        _probingRepos[stop] = repoId;
+        _Binding._forward(signal, WeakReference(stop));
+        _Binding._forward(_stop.future, WeakReference(stop));
+        void check() {
+          if (stop.isCompleted || _removing.contains(repoId) || scope != _iconScopes[repoId]) throw _cancelled;
+          _checkAccess(generation);
+        }
+        try {
+          check();
+          final bytes = await _http.extensionFile(uri, 2 << 20, stop.future, timeout: timeout);
+          check();
+          final catalog = await _verify(bytes, pinnedKey: repo.signingKey);
+          check();
+          _checkResources(distribution, catalog);
+          await _checkCatalog(repo, distribution, repo.signingKey, catalog, bytes);
+          _checkExpiry(catalog);
+          check();
+        } catch (_) {
+          check();
+          rethrow;
+        } finally {
+          _probingRepos.remove(stop);
+        }
+      },
+    );
+  }
 
   // [人工决策-2026-12-24 17:20:00] 启动检查只取已安装扩展的可信目录。手动可检查全部，不下载包。
   @override
@@ -961,10 +1005,23 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     return result;
   }
 
-  Future<void> _invalidate(Set<String> ids, Future<void> Function() change) async {
-    _revoking.addAll(ids);
+  Future<void> _invalidate(Set<String> ids, Future<void> Function() change, {bool commitFirst = false}) async {
     try {
+      if (commitFirst) {
+        // 收紧分级落库后才可打断任务。锁内同步拒绝整批旧连接，锁外再等队列收尾。
+        await _gate(() async {
+          await change();
+          _revoking.addAll(ids);
+          for (final id in ids) {
+            _bindings[id]?.revoke();
+          }
+          if (ids.isNotEmpty) _queue.interruptServers(ids);
+        }, write: true);
+      } else {
+        _revoking.addAll(ids);
+      }
       for (final id in ids) {
+        _invalidateSourceCovers(id);
         await _bindings.remove(id)?.close();
         if (_pendingCommit) {
           await _queue.cancelServerPersisted(id);
@@ -972,7 +1029,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
           await _queue.cancelServer(id);
         }
       }
-      await _gate(change, write: true);
+      if (!commitFirst) await _gate(change, write: true);
     } finally {
       _revoking.removeAll(ids);
     }
@@ -1289,11 +1346,15 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
 
   @override
   Future<void> saveSourceSession(String sourceId, MangaChallengeSession session) => _gate(() async {
+    _invalidateSourceCovers(sourceId);
+    _renewSessionRoute(sourceId);
     await _preferences.saveSession(sourceId, session);
   }, write: true);
 
   @override
   Future<void> clearSourceSession(String sourceId) => _gate(() async {
+    _invalidateSourceCovers(sourceId);
+    _renewSessionRoute(sourceId);
     await _preferences.clearSession(sourceId);
   }, write: true);
 
@@ -1332,14 +1393,16 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
 
   // 在工作区存储锁内更新。线路不改变授权，保留绑定和下载队列，已取到旧连接器的任务继续用原快照。
   Future<int> _saveRoutes(MangaPluginPackage package, MangaPluginSourceDef source, Map<String, String> changes,
-      {void Function()? check, int? expectedRevision, bool mixed = false}) async {
+      {void Function()? check, int? expectedRevision, bool mixed = false, bool reset = false}) async {
     final id = source.instanceId;
     final (:values, :revision) = await _db.pluginPreferenceSnapshot(id);
     if (expectedRevision != null && revision != expectedRevision) throw _changed;
     final routes = mangaSourceRouteChoices(package.manifest, source).where((group) =>
         changes.containsKey(group.prefId) && (!mixed || changes[group.prefId] != values[group.prefId]));
     check?.call();
-    final committed = await _db.savePluginPreferences(id, {...values, ...changes},
+    final updated = {...values, ...changes};
+    if (reset) updated.removeWhere((key, _) => changes.containsKey(key));
+    final committed = await _db.savePluginPreferences(id, updated,
         routeSelection: routes.isNotEmpty, check: check);
     final binding = _bindings[id];
     if (binding?.connector case final _ScriptConnector previous) {
@@ -1355,27 +1418,31 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
       }
       _configurations[next] = _configuration(previous);
       binding!.connector = next;
+      if (routes.any((group) => group.isCover)) _invalidateSourceCovers(id);
     }
     final hub = _routeHub;
-    if (hub == null) return committed;
     for (final group in routes) {
       final pref = group.prefId;
       final option = group.options.firstWhere((item) => item.value == changes[pref]);
-      hub.select(_routeKey(hub, package, id, pref, option, binding?.connector), selectionRevision: committed,
-          origin: check == null ? EndpointSelectionOrigin.manual : EndpointSelectionOrigin.autoSwitched,
+      hub.select(_routeKey(hub, package, id, group, option, binding?.connector), selectionRevision: committed,
+          origin: reset ? EndpointSelectionOrigin.auto : check == null ? EndpointSelectionOrigin.manual : EndpointSelectionOrigin.autoSwitched,
           previousCandidateId: values[pref] ?? source.preferences.firstWhere((p) => p.id == pref).defaultValue);
     }
     return committed;
   }
 
-  EndpointRouteKey _routeKey(EndpointRouteHub hub, MangaPluginPackage package, String id, String pref,
-      MangaPluginRouteOptionDef option, MangaRemoteConnector? connector) => EndpointRouteKey(
-    scope: EndpointScope.mangaSource, serviceId: id, workspaceId: _db.dbPath,
-    workspaceGeneration: hub.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath),
-    operation: option.purpose, protocol: option.probeUri?.scheme ?? '', groupId: pref, candidateId: option.value,
-    packageRevision: package.sha256, configurationRevision: connector == null ? 0 : _configuration(connector),
-    authGeneration: _distributionGeneration, networkGeneration: hub.networkGeneration,
-  );
+  EndpointRouteKey _routeKey(EndpointRouteHub hub, MangaPluginPackage package, String id, MangaPluginRouteGroupDef group,
+      MangaPluginRouteOptionDef option, MangaRemoteConnector? connector, {int? auth}) {
+    // 纯手选项沿用同组探测协议，选择和读数才能落在同一组。
+    final target = option.probeUri != null ? option : group.options.where((o) => o.probeUri != null).firstOrNull ?? option;
+    return EndpointRouteKey(
+      scope: EndpointScope.mangaSource, serviceId: id, workspaceId: _db.dbPath,
+      workspaceGeneration: hub.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath),
+      operation: target.purpose, protocol: target.probeUri?.scheme ?? '', groupId: group.prefId, candidateId: option.value,
+      packageRevision: package.sha256, configurationRevision: connector == null ? 0 : _configuration(connector),
+      authGeneration: auth ?? _distributionGeneration, networkGeneration: hub.networkGeneration,
+    );
+  }
 
   Future<_Binding> _scriptBinding(String id) async {
     final (package, source) = await _source(id, running: true);
@@ -1383,16 +1450,36 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     final preferences = await _values(source, includeSensitive: false, stored: values);
     final script = _ScriptConnector(_executor, package, source, preferences, _filterCache);
     // 手选可能早于首次联网。绑定新连接器时恢复其选择，不重发提交事件。
-    final hub = _routeHub;
-    if (hub != null && !_closed && !_revoking.contains(id) && !_withdrawing.contains(id)) {
-      for (final group in mangaSourceRouteChoices(package.manifest, source)) {
-        final pref = group.prefId;
-        final option = group.options.firstWhere((item) => item.value == preferences[pref]);
-        hub.restoreSelection(_routeKey(hub, package, id, pref, option, script), selectionRevision: revision,
-            origin: values.containsKey(pref) ? EndpointSelectionOrigin.manual : EndpointSelectionOrigin.auto);
-      }
+    for (final key in _selectionKeys(script)) {
+      _routeHub.restoreSelection(key, selectionRevision: revision,
+          origin: values.containsKey(key.groupId) ? EndpointSelectionOrigin.manual : EndpointSelectionOrigin.auto);
     }
     return _Binding.script(script, package.manifest.network.firstOrNull?.origin.host ?? id);
+  }
+
+  Iterable<EndpointRouteKey> _selectionKeys(_ScriptConnector script, {int? auth}) sync* {
+    final hub = _routeHub, id = script.source.instanceId;
+    if (_closed || _revoking.contains(id) || _withdrawing.contains(id)) return;
+    for (final group in script.routes) {
+      final option = group.options.firstWhere((item) => item.value == script.preferences[group.prefId]);
+      yield _routeKey(hub, script.package, id, group, option, script, auth: auth);
+    }
+  }
+
+  // 会话改变后原测速、失败凭据和在途自动切换均失效。只保留已提交的选择。
+  void _renewSessionRoute(String id, {int? auth}) {
+    final connector = _bindings[id]?.connector;
+    if (connector == null) return;
+    final previous = {
+      if (connector is _ScriptConnector)
+        for (final key in _selectionKeys(connector, auth: auth)) key.groupId: _routeHub.snapshot(key),
+    };
+    _configurations[connector] = ++_nextConfiguration;
+    if (connector is! _ScriptConnector) return;
+    for (final key in _selectionKeys(connector)) {
+      final stored = previous[key.groupId]!;
+      _routeHub.restoreSelection(key, selectionRevision: stored.selectionRevision, origin: stored.selectionOrigin);
+    }
   }
 }
 
@@ -1426,6 +1513,7 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
   final MangaPluginSourceDef source;
   final Map<String, String> preferences;
   final _FilterCache _filterCache;
+  late final routes = mangaSourceRouteChoices(package.manifest, source);
   late final _filterLock = Lock();
   // _values 按清单顺序填充默认值，且只包含脚本可见的偏好。
   late final _filterKey = (source.instanceId, sha256.convert(utf8.encode(jsonEncode(preferences))).toString());
@@ -1460,9 +1548,9 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
       image && !resolvesImages ||
       !package.manifest.network.any((rule) => rule.purpose == 'metadata' && rule.methods.contains('POST'));
 
-  MangaRequest _request(MangaPurpose purpose, Future<void>? cancel) {
+  MangaRequest _request(MangaPurpose purpose, Future<void>? cancel, {Duration timeout = const Duration(seconds: 45)}) {
     if (_closed) throw _cancelled;
-    return mangaLocalRequest(purpose, cancel: cancel, timeout: const Duration(seconds: 45));
+    return mangaLocalRequest(purpose, cancel: cancel, timeout: timeout);
   }
 
   Future<Object?> _run(
@@ -1480,6 +1568,7 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
     Future<void>? cancel,
     bool latest = false,
     Map<String, String> filters = const {},
+    MangaRequest? catalogRequest,
   }) async {
     final text = query.trim();
     final link = _linkPrefix.hasMatch(text);
@@ -1495,37 +1584,27 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
         if (!source.filters.any(accepts) && cached?.any(accepts) != true) throw _invalid;
       }
     }
-    final request = _request(purpose, cancel);
-    try {
-      if (uri != null) {
-        final resolved = decodeMangaScriptLink(manifest, await _run(request, 'resolveLink', {
-          'url': uri.toString(),
-          'cursor': ?cursor,
-        }));
-        if (resolved.catalog case final catalog?) return catalog;
-        final key = resolved.mangaKey!;
-        final book = await _details(request, MangaRemoteMangaItem(id: key, title: key));
-        return MangaRemoteCatalogPage(items: [book]);
-      }
-      final action = query.isNotEmpty
-          ? 'search'
-          : latest
-          ? 'latest'
-          : 'popular';
-      final result = await _run(request, action, {
-        'query': query,
-        'cursor': cursor,
-        'filters': filters,
-      });
-      return decodeMangaScriptCatalog(manifest, result);
-    } on MangaRemoteException catch (error, stack) {
-      if (!request.hasPost) rethrow;
-      Error.throwWithStackTrace(MangaRemoteException(
-        error.message, code: error.code, statusCode: error.statusCode, retryAt: error.retryAt,
-        challenge: error.challenge, hasPost: true,
-      ), stack);
+    final request = catalogRequest ?? _request(purpose, cancel);
+    if (uri != null) {
+      final resolved = decodeMangaScriptLink(manifest, await _run(request, 'resolveLink', {
+        'url': uri.toString(),
+        'cursor': ?cursor,
+      }));
+      if (resolved.catalog case final catalog?) return catalog;
+      final key = resolved.mangaKey!;
+      final book = await _details(request, MangaRemoteMangaItem(id: key, title: key));
+      return MangaRemoteCatalogPage(items: [book]);
     }
+    final result = await _run(request, _catalogOperation(query, latest), {
+      'query': query,
+      'cursor': cursor,
+      'filters': filters,
+    });
+    return decodeMangaScriptCatalog(manifest, result);
   }
+
+  String _catalogOperation(String query, bool latest) =>
+      _linkPrefix.hasMatch(query.trimLeft()) ? 'resolveLink' : query.isNotEmpty ? 'search' : latest ? 'latest' : 'popular';
 
   Future<MangaRemoteMangaItem> _details(
     MangaRequest request,
@@ -1579,7 +1658,7 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
     Future<void>? cancel,
   }) async {
     final raw = await _run(_request(purpose, cancel), 'pages', {'mangaKey': mangaKey, 'chapterKey': chapterKey});
-    return decodeMangaScriptPages(package.manifest, raw);
+    return decodeMangaScriptPages(package.manifest, raw, source: source, mangaKey: mangaKey, chapterKey: chapterKey);
   }
 
   @override
@@ -1597,7 +1676,7 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
   }) => _image(_request(purpose, cancel), page);
 
   Future<Uint8List> _image(MangaRequest request, MangaRemotePageItem page) =>
-      executor.image(request, package, source, page.uri, headers: page.headers, decrypt: page.decrypt);
+      executor.image(request, package, source, page.uri, headers: page.headers, decrypt: page.decrypt, owner: page.owner);
 
   @override
   Future<Uint8List> page(
@@ -1610,14 +1689,31 @@ final class _ScriptConnector implements MangaRemoteConnector, MangaImageResolver
     return _image(request, resolved);
   }
 
+  // 切封面线路不重读目录。只替换清单已声明的同组图床，禁止跨主机转交请求头或签名参数。
+  MangaRemoteCoverRef coverRoute(MangaRemoteCoverRef ref) {
+    final uri = ref.uri;
+    if (ref.headers.isNotEmpty || uri.scheme != 'https' || uri.hasQuery || uri.hasFragment || uri.hasPort) return ref;
+    for (final group in routes) {
+      if (!group.isCover || !group.options.any((o) => o.value == uri.host)) continue;
+      final host = preferences[group.prefId];
+      if (host == uri.host || host == null || !validMangaDnsHost(host)) return ref;
+      final next = uri.replace(host: host);
+      if (package.manifest.network.any((rule) => rule.allows(next, 'GET', 'image'))) {
+        return MangaRemoteCoverRef(uri: next, decrypt: ref.decrypt);
+      }
+    }
+    return ref;
+  }
+
   // 封面声明已经给出最终地址，不调用仅针对章节页的 resolveImage。
   @override
   Future<Uint8List> cover(
     MangaRemoteCoverRef cover, {
     MangaPurpose purpose = MangaPurpose.browse,
     Future<void>? cancel,
+    Duration timeout = MangaRemoteCoverRef.timeout,
   }) => executor.image(
-    _request(purpose, cancel),
+    _request(purpose, cancel, timeout: timeout),
     package,
     source,
     cover.uri,

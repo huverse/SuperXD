@@ -761,7 +761,6 @@ final class MangaScriptExecutor {
           return decodeMangaRemoteJson(value);
         case NeedHttp(:final plan):
           continuation = result.continuation;
-          if (plan.method == 'POST') request.markPost();
           final response = await _send(
             budget, manifest, source, plan, 'metadata', cache: cache,
             waitForWindow: const {'details', 'chapters', 'pages', 'resolveImage'}.contains(entrypoint),
@@ -806,9 +805,10 @@ final class MangaScriptExecutor {
       'uri': page.uri.toString(), 'preferences': preferences,
     });
     final manifest = package.manifest;
-    final resolved = manifest.decodePage(result);
+    final resolved = manifest.decodePage(result, owner: page.owner);
     return MangaRemotePageItem(
       uri: resolved.uri,
+      owner: page.owner,
       headers: Map.unmodifiable({...page.headers, ...resolved.headers}),
       decrypt: resolved.decrypt ?? page.decrypt,
       descramble: resolved.descramble ?? page.descramble,
@@ -822,6 +822,7 @@ final class MangaScriptExecutor {
     Uri uri, {
     Map<String, String> headers = const {},
     MangaImageDecryptSpec? decrypt,
+    MangaPageOwner? owner,
   }) async {
     const catalog = {
       MangaPluginCapability.popular, MangaPluginCapability.latest,
@@ -833,6 +834,8 @@ final class MangaScriptExecutor {
     }
     final plan = MangaHttpPlan(method: 'GET', uri: uri, headers: headers, image: true);
     final result = await _send(_Budget(request), package.manifest, source, plan, 'image', decrypt: decrypt);
+    if (result.uri != uri) owner?.check(result.uri);
+    checkMangaImageBytes(result.bytes, uri, stableId: source.stableId, finalUri: result.uri);
     return result.bytes;
   }
 
@@ -1004,7 +1007,11 @@ List<MangaRemoteChapterItem> decodeMangaScriptChapters(
   return result;
 }
 
-List<MangaRemotePageItem> decodeMangaScriptPages(MangaPluginManifest manifest, Object? raw) {
+List<MangaRemotePageItem> decodeMangaScriptPages(MangaPluginManifest manifest, Object? raw, {
+  required MangaPluginSourceDef source, required String mangaKey, required String chapterKey,
+}) {
   if (raw is! List<Object?> || raw.isEmpty || raw.length >= mangaLocalEntries) throw _invalidResult;
-  return raw.map(manifest.decodePage).toList(growable: false);
+  final owner = MangaPageOwner(source.stableId, mangaKey, chapterKey, manifest.network
+      .where((rule) => rule.purpose == 'image' && rule.methods.contains('GET')).map((rule) => rule.origin));
+  return raw.map((item) => manifest.decodePage(item, owner: owner)).toList(growable: false);
 }

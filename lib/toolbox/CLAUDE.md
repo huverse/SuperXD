@@ -4,6 +4,9 @@
 
 # 文件职责
 
+- endpoint_route_sheet.dart 提供共用线路面板、状态胶囊、只读标签与封面中继同意弹层。打开只读快照，保存时拦截返回和下滑。
+- plugin_hub_sheet.dart 供漫画和动漫原位刷新仓库、核对指纹。已核验的插件中心才有共用下载线路，镜像选择不改变签名身份。
+
 - toolbox_catalog.dart 经影院的共享入口打开公开番单。channel_file_publisher.dart 复用文件通道进行系统文本分享，鸿蒙碰一碰只在分享预览内生效。
 - toolbox_catalog.dart 经工具门禁分发一起看邀请。toolbox_models.dart 的 MangaBookTarget 从路由接收原作书名和 Bangumi 编号，解锁后再定位。
 - toolbox_runtime.dart 分别接收影院模式偏好、动漫工作区工厂、界面绑定和播放入口。动漫走独立队列，见 cinema/CLAUDE.md。

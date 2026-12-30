@@ -125,8 +125,9 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   final _access = <Object, bool>{};
   bool get mangaUnlocked => _shutdown == null && _access.isNotEmpty && !_access.containsValue(false);
   // 原生确认可能比锁屏遮罩更晚返回。重新解锁也不沿用锁定前的批量授权。
-  int _lockRevision = 0;
-  int get lockRevision => _lockRevision;
+  final _lockRevision = ValueNotifier(0);
+  int get lockRevision => _lockRevision.value;
+  ValueListenable<int> get lockChanges => _lockRevision;
   ValueChanged<bool>? _onUnlock;
   Completer<bool>? _pendingUnlock;
 
@@ -150,8 +151,9 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     if (unlocked == null) {
       if (_access.remove(owner) != null && _access.isEmpty) _readerRevision++;
     } else {
-      if (!unlocked && mangaPinEnabled && mangaUnlocked) _lockRevision++;
+      final locking = !unlocked && mangaPinEnabled && mangaUnlocked;
       _access[owner] = unlocked;
+      if (locking) _lockRevision.value++;
     }
     if (!_access.containsValue(false)) {
       _finishUnlock(mangaUnlocked);
@@ -238,9 +240,23 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   Future<void> setSecureScreenMode(MangaSecureScreenMode mode) =>
       _saveModuleSettings((latest) => latest.copyWith(secureScreenMode: mode), privacy: true);
 
-  // 普通设置面板可能早于安全设置，禁止用旧副本覆盖当前防截屏策略。
+  int _coverRelayRevision = 0;
+  int get coverRelayRevision => _coverRelayRevision;
+
+  Future<void> setCoverRelayEnabled(bool enabled, {bool consented = false}) =>
+      _saveModuleSettings((latest) {
+        final allowed = latest.coverRelayConsentGiven || enabled && consented;
+        if (enabled && !allowed) throw StateError('请先确认封面中继授权');
+        return latest.copyWith(coverRelayEnabled: enabled, coverRelayConsentGiven: allowed);
+      });
+
+  // 普通设置面板可能早于安全设置，禁止用旧副本覆盖防截屏策略、封面中继开关或同意记录。
   Future<void> saveModuleSettings(MangaModuleSettings settings) =>
-      _saveModuleSettings((latest) => settings.copyWith(secureScreenMode: latest.secureScreenMode));
+      _saveModuleSettings((latest) => settings.copyWith(
+        secureScreenMode: latest.secureScreenMode,
+        coverRelayEnabled: latest.coverRelayEnabled,
+        coverRelayConsentGiven: latest.coverRelayConsentGiven,
+      ));
 
   Future<void> _saveModuleSettings(
     MangaModuleSettings Function(MangaModuleSettings) edit, {
@@ -252,6 +268,10 @@ class MangaService extends ChangeNotifier implements ToolboxService {
     if (privacy) _beforePrivacyWrite();
     try {
       await workspace.saveModuleSettings(next);
+      if (next.coverRelayEnabled != latest.coverRelayEnabled) {
+        _coverRelayRevision++;
+        refresh();
+      }
     } catch (error, stack) {
       // SQLite 提交后，缓存驱逐或队列调整仍可能失败。先按库中策略核对所有窗口，禁止重放写入。
       try {
@@ -778,6 +798,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
         await workspace.close();
       }
     } finally {
+      _lockRevision.dispose();
       _checkingExtensions.dispose();
       _updatingAll.dispose();
       _togglingAll.dispose();

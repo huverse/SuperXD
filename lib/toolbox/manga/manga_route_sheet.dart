@@ -12,12 +12,8 @@ import 'package:superxd/domain/manga_route_probe.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
-import 'package:superxd/theme/campus_palette.dart';
-import 'package:superxd/theme/campus_surface.dart';
-import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
-import 'package:superxd/theme/campus_typesetting.dart';
-import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
@@ -31,27 +27,58 @@ Future<void> showMangaRouteSheet(
   String instanceId,
   String sourceName, {
   MangaPluginSourceDef? source,
+  MangaRemoteServerSummary? server,
+  EndpointCandidateSnapshot? initial,
+  String? initialGroupId,
+  VoidCallback? onEdit,
+  VoidCallback? onVerify,
   VoidCallback? onRouteChanged,
+  ValueChanged<MangaPluginRouteKind>? onGroupChanged,
+  ValueChanged<MangaSourceRouteProbeReport?>? onSwitchReport,
   DisplayOrientationPort? display,
 }) => showCampusSheet<void>(
   context: context,
   builder: (_) => MangaRouteSheet(
-    service: service, instanceId: instanceId, sourceName: sourceName,
-    source: source, onRouteChanged: onRouteChanged, display: display,
+    service: service, instanceId: instanceId, sourceName: sourceName, server: server,
+    source: source, onRouteChanged: onRouteChanged, display: display, initial: initial,
+    onEdit: onEdit, onVerify: onVerify, initialGroupId: initialGroupId,
+    onGroupChanged: onGroupChanged, onSwitchReport: onSwitchReport,
   ),
 );
 
-String _switchedLabel(String label, int? latency) {
-  final name = label.contains('线路') || label.contains('線路') ? label : '$label 线路';
-  return latency == null ? '已切至 $name' : '已切至 $name（${latency}ms）';
+String _switchedLabel(String label, int? latency) =>
+    latency == null ? '已切至 $label' : '已切至 $label（${latency}ms）';
+
+MangaPluginRouteKind _impact(Iterable<MangaPluginRouteGroupDef> groups) {
+  var impact = MangaPluginRouteKind.reader;
+  for (final group in groups) {
+    if (group.isCover) {
+      impact = MangaPluginRouteKind.image;
+    } else if (group.kind != MangaPluginRouteKind.reader && group.kind != MangaPluginRouteKind.image) {
+      return group.kind;
+    }
+  }
+  return impact;
 }
 
-/// 多组一次保存，切回也只提交一次。工作区核对版本和当前线路，不能覆盖后来的手选。
+/// 无共享线路端口的工作区才用回调。有端口时只处理已提交选线事件，防止重读两次。
+void _changed(MangaService service, VoidCallback? callback, ValueChanged<MangaPluginRouteKind>? group,
+    Iterable<MangaPluginRouteGroupDef> changed) {
+  if (service.workspace case EndpointRouteProvider provider when provider.endpointRoutes != null) return;
+  if (group != null) {
+    group(_impact(changed));
+  } else {
+    callback?.call();
+  }
+}
+
 void showMangaRouteSwitchToast(
   BuildContext context,
   MangaService service,
   MangaSourceRouteProbeReport report, {
   VoidCallback? onRouteChanged,
+  ValueChanged<MangaPluginRouteKind>? onGroupChanged,
+  ValueChanged<MangaSourceRouteProbeReport?>? onSwitchReport,
 }) {
   final changed = report.groups.where((g) => g.switchedToValue != null).toList();
   if (!report.autoSwitched || changed.isEmpty || !context.mounted || !mangaRouteForeground(service)) return;
@@ -59,121 +86,114 @@ void showMangaRouteSwitchToast(
   final first = changed.first;
   final result = first.results.where((r) => r.optionValue == first.switchedToValue).firstOrNull;
   final label = _switchedLabel(result?.optionLabel ?? first.switchedToValue!, result?.rttMs);
+  final lock = service.lockRevision;
   showCampusToast(
     context, changed.length == 1 ? label : '$label 等 ${changed.length} 组',
     action: '切回',
     onAction: () async {
-      if (!context.mounted || !mangaRouteForeground(service)) return;
-      try {
-        await service.workspace.revertSourceRoutes(report);
-        service.setNeedsVerification(report.instanceId, false);
-        if (!context.mounted) return;
-        onRouteChanged?.call();
-        if (mangaRouteForeground(service)) showCampusToast(context, '已切回原线路');
-      } catch (error, stack) {
-        if (context.mounted && mangaRouteForeground(service)) {
-          showMangaError(context, error, stack, message: mangaRemoteError(error, '切回失败'));
-        }
-      }
+      if (!context.mounted || !mangaRouteForeground(service) || service.lockRevision != lock) return;
+      await revertMangaRoutes(context, service, report, onRouteChanged: onRouteChanged,
+          onGroupChanged: onGroupChanged, onSwitchReport: onSwitchReport);
     },
   );
 }
 
-/// 图源列表与线路面板共用。只显示分类、状态码和延迟，不展示请求或异常原文。
-class MangaRouteHealthBadge extends StatelessWidget {
-  const MangaRouteHealthBadge({super.key, required this.health, this.rttMs, this.statusCode});
-
-  final MangaRouteHealth health;
-  final int? rttMs;
-  final int? statusCode;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = CampusPalette.of(context);
-    final tone = switch (health) {
-      MangaRouteHealth.available => switch (rttMs ?? 0) {
-        >= EndpointCandidateSnapshot.slowThresholdMs => palette.attentionText,
-        _ => palette.tagColors[2],
-      },
-      MangaRouteHealth.challengeRequired || MangaRouteHealth.rateLimited => palette.attentionText,
-      MangaRouteHealth.blocked || MangaRouteHealth.unfinished => palette.onSurfaceVariant,
-      _ => palette.danger,
-    };
-    // 体检列表、选中行与浮层的底色不同，先合成实底。小圆点保留分档色，文字向正文色收深或提亮。
-    final fill = Color.alphaBlend(tone.withValues(alpha: .08), palette.surface);
-    final color = MediaQuery.highContrastOf(context) ? palette.onSurface : Color.lerp(tone, palette.onSurface, .22)!;
-    final available = health == MangaRouteHealth.available;
-    final style = Theme.of(context).textTheme.bodyMedium?.copyWith(
-      color: color, fontWeight: FontWeight.w600, fontFeatures: const [FontFeature.tabularFigures()],
-    );
-    return DecoratedBox(
-      decoration: ShapeDecoration(color: fill, shape: const StadiumBorder()),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: CampusGap.small, vertical: CampusGap.tight),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          spacing: CampusGap.tight,
-          children: [
-            DecoratedBox(
-              decoration: BoxDecoration(color: tone, shape: BoxShape.circle),
-              child: const SizedBox.square(dimension: CampusGap.small),
-            ),
-            Flexible(
-              child: Wrap(
-                spacing: CampusGap.tight,
-                runSpacing: CampusGap.hairline,
-                alignment: WrapAlignment.center,
-                children: [
-                  BalancedText(available && rttMs != null ? '$rttMs ms' : health.label, style: style),
-                  if (!available && statusCode != null) Text('$statusCode', style: style),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
+Future<void> revertMangaRoutes(
+  BuildContext context,
+  MangaService service,
+  MangaSourceRouteProbeReport report, {
+  VoidCallback? onRouteChanged,
+  ValueChanged<MangaPluginRouteKind>? onGroupChanged,
+  ValueChanged<MangaSourceRouteProbeReport?>? onSwitchReport,
+}) async {
+  if (!context.mounted || !mangaRouteForeground(service)) return;
+  final lock = service.lockRevision;
+  hideCampusToast();
+  try {
+    await service.workspace.revertSourceRoutes(report);
+    if (!context.mounted || !mangaRouteForeground(service) || service.lockRevision != lock) return;
+    service.setNeedsVerification(report.instanceId, false);
+    onSwitchReport?.call(null);
+    _changed(service, onRouteChanged, onGroupChanged,
+        report.groups.where((g) => g.switchedToValue != null).map((g) => g.group));
+    showCampusToast(context, '已切回原线路');
+  } catch (error, stack) {
+    if (context.mounted && mangaRouteForeground(service) && service.lockRevision == lock) {
+      showMangaError(context, error, stack, message: mangaRemoteError(error, '切回失败'));
+    }
   }
 }
 
+// 未注入 Hub 的工作区沿用本轮体检或本次测速报告，不另建持久健康缓存。
+EndpointCandidateSnapshot mangaHealthSnapshot(MangaRouteHealth health, {
+  DateTime? checkedAt, int? rttMs, String id = 'entry', String label = '', String host = '',
+  MangaRouteProbeResult? result,
+}) => EndpointCandidateSnapshot(
+  candidateId: id, label: label, host: host, rttMs: result?.rttMs ?? rttMs,
+  status: switch (health) {
+    MangaRouteHealth.available => EndpointHealthStatus.available,
+    MangaRouteHealth.challengeRequired => EndpointHealthStatus.challengeRequired,
+    MangaRouteHealth.rateLimited => EndpointHealthStatus.rateLimited,
+    MangaRouteHealth.timeout => EndpointHealthStatus.timeout,
+    MangaRouteHealth.unavailable => EndpointHealthStatus.unreachable,
+    MangaRouteHealth.unfinished => EndpointHealthStatus.unknown,
+    MangaRouteHealth.blocked => EndpointHealthStatus.blocked,
+  },
+  failureClass: health == MangaRouteHealth.unfinished ? EndpointFailureClass.localQueueExhausted :
+      result?.failureClass ?? EndpointFailureClass.none,
+  probedAt: result?.checkedAt ?? checkedAt, statusCode: result?.statusCode,
+  evidence: result?.evidence ?? EndpointEvidenceLevel.none, isRecommended: result?.isRecommended == true,
+);
+
 class MangaRouteSheet extends StatefulWidget {
   const MangaRouteSheet({
-    super.key,
-    required this.service,
-    required this.instanceId,
-    required this.sourceName,
-    this.source,
-    this.onRouteChanged,
-    this.display,
+    super.key, required this.service, required this.instanceId, required this.sourceName,
+    this.source, this.server, this.initial, this.initialGroupId, this.onEdit, this.onVerify,
+    this.onRouteChanged, this.onGroupChanged, this.onSwitchReport, this.display,
   });
 
   final MangaService service;
-  final String instanceId;
-  final String sourceName;
+  final String instanceId, sourceName;
   final MangaPluginSourceDef? source;
-  final VoidCallback? onRouteChanged;
+  final MangaRemoteServerSummary? server;
+  final EndpointCandidateSnapshot? initial;
+  final String? initialGroupId;
+  final VoidCallback? onEdit, onVerify, onRouteChanged;
+  final ValueChanged<MangaPluginRouteKind>? onGroupChanged;
+  final ValueChanged<MangaSourceRouteProbeReport?>? onSwitchReport;
   final DisplayOrientationPort? display;
 
   @override
   State<MangaRouteSheet> createState() => _MangaRouteSheetState();
 }
 
-class _MangaRouteSheetState extends State<MangaRouteSheet> with WidgetsBindingObserver {
+typedef _Candidate = (String, String);
+
+class _MangaRouteSheetState extends State<MangaRouteSheet> {
   MangaSourceRoutes? _routes;
   String? _error;
-  bool _auto = false;
+  bool _auto = false, _relay = false, _loaded = false;
   final _values = <String, String>{};
-  final _results = <(String, String), MangaRouteProbeResult>{};
-  Completer<void>? _stop;
+  final _results = <_Candidate, MangaRouteProbeResult>{};
+  final _probes = <_Candidate?, Completer<void>>{};
+  DateTime? _started;
+  StreamSubscription<void>? _changes;
+  late EndpointCandidateSnapshot? _initial = widget.initial;
   Object? _saving;
-  bool get _busy => _stop != null || _saving != null;
+  late final _service = widget.service;
+  int? _savingLock;
+  late final _port = switch (_service.workspace) {MangaEndpointPort port => port, _ => null};
+  String get _id => widget.instanceId;
   bool get _foreground => mounted && ModalRoute.isCurrentOf(context) == true &&
-      mangaRouteForeground(widget.service);
+      (_savingLock == null || _service.lockRevision == _savingLock) && mangaRouteForeground(_service);
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
+    _service.lockChanges.addListener(_cancel);
+    _changes = _port?.endpointRoutes?.changes.listen((_) {
+      if (mounted) setState(() {});
+    });
     unawaited(_load());
   }
 
@@ -183,35 +203,35 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> with WidgetsBindingOb
     if (ModalRoute.isCurrentOf(context) == false) _cancel();
   }
 
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) _cancel();
-  }
-
   void _cancel() {
-    final stop = _stop;
-    if (stop != null && !stop.isCompleted) stop.complete();
+    for (final stop in _probes.values) {
+      if (!stop.isCompleted) stop.complete();
+    }
   }
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
+    _service.lockChanges.removeListener(_cancel);
+    unawaited(_changes?.cancel());
     _cancel();
     super.dispose();
   }
 
   Future<void> _load() async {
     if (_error != null) setState(() => _error = null);
-    final workspace = widget.service.workspace;
+    final workspace = _service.workspace;
     try {
-      // 以工作区核对后的版本为准，打开面板只读本机非敏感偏好。
-      final routes = await workspace.sourceRoutes(widget.instanceId);
+      if (_port?.routeSnapshots(_id).isEmpty == true) await _port!.prepareRouteSnapshots(_id);
+      final routes = widget.server == null && (widget.source != null || _id.startsWith('js_'))
+          ? await workspace.sourceRoutes(_id) : null;
       final settings = await workspace.moduleSettings();
       if (!mounted) return;
       setState(() {
         _routes = routes;
-        _values..clear()..addAll(routes.values);
+        _values..clear()..addAll(routes?.values ?? const {});
         _auto = settings.autoSwitchFastestRoute;
+        _relay = settings.coverRelayEnabled;
+        _loaded = true;
       });
     } catch (error, stack) {
       campusLog('[Manga] action=loadRoutes errorType=${error.runtimeType}\n$stack');
@@ -219,86 +239,96 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> with WidgetsBindingOb
     }
   }
 
-  Future<void> _probe() async {
-    if (_busy || !_foreground) return;
+  Future<void> _probe([_Candidate? key]) async {
+    if (!_foreground || _saving != null || _probes.containsKey(key) || _probes.containsKey(null) ||
+        key == null && _probes.isNotEmpty) {
+      return;
+    }
     hideCampusToast();
     final stop = Completer<void>();
-    setState(() => _stop = stop);
-    final service = widget.service;
-    final changed = widget.onRouteChanged;
-    final navigator = Navigator.of(context);
+    setState(() {
+      if (key == null) _started = DateTime.now().toUtc();
+      _probes[key] = stop;
+    });
     try {
-      final report = await service.workspace.probeSourceRoutes(widget.instanceId, cancel: stop.future);
-      if (!mounted || !_foreground) {
-        if (report.autoSwitched && navigator.mounted && mangaRouteForeground(service)) {
-          changed?.call();
-          showMangaRouteSwitchToast(navigator.context, service, report, onRouteChanged: changed);
-        }
+      if (key != null || _routes == null || _routes!.groups.isEmpty) {
+        await _port!.probeRouteCandidate(_id, key?.$1 ?? 'entry', key?.$2 ?? 'entry', cancel: stop.future);
         return;
       }
-      if (stop.isCompleted && !report.autoSwitched) return;
-      setState(() {
-        _results.clear();
+      final report = await _service.workspace.probeSourceRoutes(_id, cancel: stop.future);
+      if (!mounted || !_foreground || stop.isCompleted) return;
+      if (_port == null) {
         for (final group in report.groups) {
           _values[group.group.prefId] = group.switchedToValue ?? group.currentValue;
           for (final result in group.results) {
             _results[(group.group.prefId, result.optionValue)] = result;
           }
         }
-      });
+      }
       if (!report.autoSwitched) return;
-      changed?.call();
-      // 提示条在根浮层，面板先关闭也能从原目录切回。
-      showMangaRouteSwitchToast(navigator.context, service, report, onRouteChanged: () {
-        if (mounted) {
-          setState(() {
-            for (final group in report.groups) {
-              if (group.previousValue case final previous?) _values[group.group.prefId] = previous;
-            }
-          });
-        }
-        changed?.call();
-      });
+      widget.onSwitchReport?.call(report);
+      _changed(_service, widget.onRouteChanged, widget.onGroupChanged,
+          report.groups.where((g) => g.switchedToValue != null).map((g) => g.group));
+      final notify = widget.onSwitchReport;
+      showMangaRouteSwitchToast(Navigator.of(context).context, _service, report,
+        onRouteChanged: widget.onRouteChanged, onGroupChanged: widget.onGroupChanged, onSwitchReport: (value) {
+          notify?.call(value);
+          if (mounted && _port == null) unawaited(_load());
+        });
     } catch (error, stack) {
       if (stop.isCompleted || error is MangaRemoteException && error.code == MangaErrorCode.cancelled) return;
       if (mounted && _foreground) showMangaError(context, error, stack, message: mangaRemoteError(error, '测速失败'));
     } finally {
-      if (mounted) setState(() => _stop = null);
+      if (mounted) setState(() => _probes.remove(key));
     }
   }
 
   Future<void> _save(Object key, Future<void> Function() action) async {
-    if (_busy || !_foreground) return;
+    if (_saving != null || !_foreground) return;
+    _cancel();
     if (key != 'auto') hideCampusToast();
+    _savingLock = _service.lockRevision;
     setState(() => _saving = key);
     try {
       await action();
     } catch (error, stack) {
       if (mounted && _foreground) showMangaError(context, error, stack, message: mangaRemoteError(error, '无法保存图源设置'));
     } finally {
+      _savingLock = null;
       if (mounted) setState(() => _saving = null);
     }
   }
 
   Future<void> _toggle(bool value) => _save('auto', () async {
-    final service = widget.service;
-    final settings = await service.workspace.moduleSettings();
-    await service.saveModuleSettings(settings.copyWith(autoSwitchFastestRoute: value));
-    if (mounted) setState(() => _auto = value);
+    final settings = await _service.workspace.moduleSettings();
+    if (!_foreground) return;
+    await _service.saveModuleSettings(settings.copyWith(autoSwitchFastestRoute: value));
+    if (_foreground) setState(() => _auto = value);
   });
 
-  Future<void> _select(MangaPluginPreferenceDef field, String value) => _save((field.id, value), () async {
-    await widget.service.workspace.saveSourcePreferences(
-      widget.instanceId, {field.id: value}, expectedVersion: _routes!.version,
-    );
-    if (!mounted) return;
-    setState(() => _values[field.id] = value);
-    if (!_foreground) return;
-    final rtt = _results[(field.id, value)];
+  Future<void> _select(String id, String value) => _save((id, value), () async {
+    final routes = _routes!;
+    final field = routes.source.preferences.firstWhere((field) => field.id == id);
+    final group = _groups.firstWhere((g) => g.groupId == id);
+    final item = group.candidates.firstWhere((c) => c.candidateId == value);
+    await _service.workspace.saveSourcePreferences(_id, {id: value}, expectedVersion: routes.version);
+    if (!mounted || !_foreground) return;
+    _values[id] = value;
+    _initial = null;
     showCampusToast(context, _switchedLabel(field.labelOf(value),
-        rtt?.health == MangaRouteHealth.available ? rtt?.rttMs : null));
-    widget.service.setNeedsVerification(widget.instanceId, false);
-    widget.onRouteChanged?.call();
+        item.status == EndpointHealthStatus.available ? item.rttMs : null));
+    _service.setNeedsVerification(_id, false);
+    widget.onSwitchReport?.call(null);
+    _changed(_service, widget.onRouteChanged, widget.onGroupChanged, routes.groups.where((g) => g.prefId == id));
+  });
+
+  Future<void> _reset() => _save('reset', () async {
+    final routes = _routes!;
+    await _port!.resetSourceRoutes(_id, expectedVersion: routes.version);
+    if (!mounted || !_foreground) return;
+    widget.onSwitchReport?.call(null);
+    _changed(_service, widget.onRouteChanged, widget.onGroupChanged, routes.groups);
+    showCampusToast(context, '已恢复自动选择');
   });
 
   Future<void> _more(List<MangaPluginPreferenceDef> fields) => _save('more', () async {
@@ -309,6 +339,7 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> with WidgetsBindingOb
     final owner = Object();
     try {
       await display?.setPrivacyCaptureSuppressed(owner, true);
+      if (!_foreground) return;
       final sensitive = fields.any((field) => field.sensitive);
       final values = sensitive ? await workspace.sourcePreferences(id) : null;
       // 不可将新版本的敏感值交给旧版本的普通输入框。
@@ -330,175 +361,130 @@ class _MangaRouteSheetState extends State<MangaRouteSheet> with WidgetsBindingOb
       if (!mounted || !_foreground) return;
       showCampusToast(context, '图源偏好已保存');
       widget.onRouteChanged?.call();
+      await _load();
     } finally {
       await display?.setPrivacyCaptureSuppressed(owner, false);
     }
   });
 
-  Widget _content(MangaSourceRoutes data) {
-    final fields = {for (final field in data.source.preferences) field.id: field};
-    final groups = {for (final group in data.groups) group.prefId: group};
-    final other = fields.values.where((f) => !groups.containsKey(f.id) && (!f.sensitive || widget.display != null)).toList();
-    final canProbe = groups.values.any((g) => g.options.any((o) => o.probeUri != null));
-    final running = _stop != null;
-    final text = Theme.of(context).textTheme;
-    return ListView(
-      shrinkWrap: true,
-      padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
-      children: [
-        if (canProbe) ...[
-          mangaAction(
-            running ? '停止' : '全部测速', running ? CampusIcons.stop : CampusIcons.speed,
-            running ? _cancel : _busy ? null : _probe, primary: !running, busy: running,
-          ),
-          const SizedBox(height: CampusGap.small),
-          CampusReloadGuard(
-            loading: _busy,
-            child: CampusSwitchTile(
-              title: BalancedText('自动切至最快线路', style: text.bodyLarge),
-              subtitle: BalancedText('测速或当前线路失败时自动切换，并提示可切回', style: text.bodyMedium),
-              leading: _saving == 'auto' ? const CampusLoader(size: 20) : null,
-              contentPadding: EdgeInsets.zero,
-              value: _auto,
-              onChanged: _toggle,
-            ),
-          ),
-        ],
-        for (final group in groups.values) ...[
-          Padding(
-            padding: const EdgeInsets.only(top: CampusGap.large, bottom: CampusGap.small),
-            child: Semantics(header: true, child: BalancedText(group.label, style: text.titleMedium)),
-          ),
-          for (final option in group.options)
-            _RouteRow(
-              key: ValueKey((group.prefId, option.value)),
-              option: option,
-              label: fields[group.prefId]!.labelOf(option.value),
-              current: (_values[group.prefId] ?? fields[group.prefId]!.defaultValue) == option.value,
-              result: _results[(group.prefId, option.value)],
-              saving: _saving == (group.prefId, option.value),
-              onTap: _busy ? null : () => _select(fields[group.prefId]!, option.value),
-            ),
-        ],
-        if (other.isNotEmpty) ...[
-          const SizedBox(height: CampusGap.large),
-          mangaAction('更多图源设置', CampusIcons.settings, _busy ? null : () => _more(other), busy: _saving == 'more'),
-        ],
-        if (groups.isEmpty && other.isEmpty) const Text('暂无可切换的线路'),
-      ],
-    );
+  EndpointCandidateSnapshot _at(String id, String label, String host, EndpointCandidateSnapshot? initial) =>
+      EndpointCandidateSnapshot(candidateId: id, label: label, host: host,
+          status: initial?.status ?? EndpointHealthStatus.unknown, rttMs: initial?.rttMs, probedAt: initial?.probedAt,
+          failureClass: initial?.failureClass ?? EndpointFailureClass.none);
+
+  List<EndpointGroupSnapshot> get _groups {
+    final groups = _port?.routeSnapshots(_id) ?? const [];
+    if (groups.isNotEmpty) {
+      final first = groups.indexWhere((g) => g.groupId == widget.initialGroupId);
+      final rows = first > 0 ? [groups[first], ...groups.take(first), ...groups.skip(first + 1)] : groups;
+      // 整轮未能发出请求时 Hub 仍保留上一次读数。此时先呈现用户点按的受限或未测完状态。
+      final reading = _initial, g = rows.first;
+      final row = g.candidates.where((c) => c.candidateId == g.currentCandidateId).firstOrNull;
+      if (row == null || row.isProbing || reading == null || widget.initialGroupId != null ||
+          row.probedAt != null && reading.probedAt?.isAfter(row.probedAt!) != true) {
+        return rows;
+      }
+      return [EndpointGroupSnapshot(
+        scope: g.scope, serviceId: g.serviceId, groupId: g.groupId, label: g.label,
+        currentCandidateId: g.currentCandidateId, selectionOrigin: g.selectionOrigin,
+        selectionRevision: g.selectionRevision, lastProbedAt: g.lastProbedAt,
+        candidates: [for (final c in g.candidates) if (c != row) c else _at(c.candidateId, c.label, c.host, reading)],
+      ), ...rows.skip(1)];
+    }
+    if (!_loaded && _initial == null) return const [];
+    final routes = _routes;
+    if (routes == null || routes.groups.isEmpty) {
+      final item = _at('entry', widget.sourceName, '', _initial);
+      return [EndpointGroupSnapshot(
+        scope: EndpointScope.mangaSource, serviceId: _id, groupId: 'entry', label: '',
+        currentCandidateId: item.candidateId, selectionOrigin: EndpointSelectionOrigin.auto,
+        selectionRevision: 0, lastProbedAt: item.probedAt, candidates: [item],
+      )];
+    }
+    return routes.groups.map((g) {
+      final field = routes.source.preferences.firstWhere((f) => f.id == g.prefId);
+      final current = _values[field.id] ?? field.defaultValue;
+      EndpointCandidateSnapshot candidate(MangaPluginRouteOptionDef option) {
+        final id = option.value, label = field.labelOf(option.value), host = option.probeUri?.host ?? '';
+        final result = _results[(g.prefId, id)];
+        if (result != null) return mangaHealthSnapshot(result.health, id: id, label: label, host: host, result: result);
+        return _at(id, label, host, current == id && g == routes.groups.first ? _initial : null);
+      }
+      return EndpointGroupSnapshot(
+        scope: EndpointScope.mangaSource, serviceId: _id, groupId: g.prefId, label: g.label,
+        currentCandidateId: current, selectionOrigin: EndpointSelectionOrigin.auto,
+        selectionRevision: 0, lastProbedAt: null, candidates: g.options.map(candidate),
+      );
+    }).toList();
   }
 
-  @override
-  Widget build(BuildContext context) => PopScope<void>(
-    canPop: _saving == null,
-    onPopInvokedWithResult: (popped, _) {
-      if (popped) _cancel();
-    },
-    child: MangaSheet(
-      title: _routes?.source.name ?? widget.source?.name ?? widget.sourceName,
-      child: _error != null
-          ? CampusLoadError(message: _error!, onRetry: _load)
-          : _routes == null
-          ? const Padding(padding: EdgeInsets.all(CampusGap.section), child: Center(child: CampusLoader()))
-          : _content(_routes!),
-    ),
-  );
-}
-
-class _RouteRow extends StatelessWidget {
-  const _RouteRow({
-    super.key,
-    required this.option,
-    required this.label,
-    required this.current,
-    required this.result,
-    required this.saving,
-    required this.onTap,
-  });
-
-  final MangaPluginRouteOptionDef option;
-  final String label;
-  final bool current;
-  final MangaRouteProbeResult? result;
-  final bool saving;
-  final VoidCallback? onTap;
-
-  Widget _details(BuildContext context) {
-    final text = Theme.of(context).textTheme;
-    final subtitle = option.probeUri?.host ?? option.value;
-    final markers = [if (current) '当前', if (result?.isRecommended == true) '最快'];
-    // 按真实线路名、域名和测速结果排版。放不下时整块结果另起一行，保留状态码和完整域名。
-    return Wrap(
-      alignment: WrapAlignment.spaceBetween,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      spacing: CampusGap.medium,
-      runSpacing: CampusGap.tight,
-      children: [
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          spacing: CampusGap.hairline,
-          children: [
-            Wrap(
-              spacing: CampusGap.small,
-              runSpacing: CampusGap.tight,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                BalancedText(label, style: text.bodyLarge, expandWhenWrapped: true),
-                if (markers.isNotEmpty)
-                  DotSeparatedText(markers.join(' · '), style: text.bodyMedium?.copyWith(fontWeight: FontWeight.w600)),
-              ],
-            ),
-            if (subtitle != label) Text(subtitle, style: text.bodyMedium),
-          ],
-        ),
-        if (option.probeUri == null)
-          Text('手动', style: text.bodyMedium)
-        else if (result case final probe?)
-          MangaRouteHealthBadge(health: probe.health, rttMs: probe.rttMs, statusCode: probe.statusCode),
-      ],
-    );
-  }
+  VoidCallback? _leave(VoidCallback? action) => action == null ? null : () {
+    if (!_foreground || _saving != null) return;
+    final lock = _service.lockRevision;
+    Navigator.pop(context);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (lock == _service.lockRevision && mangaRouteForeground(_service)) action();
+    });
+  };
 
   @override
   Widget build(BuildContext context) {
-    final palette = CampusPalette.of(context);
-    final radius = BorderRadius.circular(CampusGap.medium);
-    final icon = current
-        ? MediaQuery.highContrastOf(context) ? CampusIcons.check : CampusIcons.web
-        : CampusIcons.swapDevice;
-    return Semantics(
-      button: true,
-      selected: current,
-      enabled: !current && onTap != null,
-      child: Material(
-        color: current ? campusSurfaceFill(context, selected: true, solid: true) : Colors.transparent,
-        shape: RoundedRectangleBorder(
-          borderRadius: radius,
-          side: current ? palette.selectedEdge(width: 1) : BorderSide.none,
-        ),
-        child: InkWell(
-          borderRadius: radius,
-          onTap: current ? null : onTap,
-          child: Container(
-            constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
-            padding: const EdgeInsets.all(CampusGap.medium),
-            child: Row(
-              spacing: CampusGap.small,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: EdgeInsets.only(top: campusLineInset(context, 20, style: Theme.of(context).textTheme.bodyLarge)),
-                  child: saving
-                      ? const CampusLoader(size: 20)
-                      : CampusIcon(icon, size: 20, color: current ? palette.onSurfaceVariant : palette.primary),
-                ),
-                Expanded(child: _details(context)),
-              ],
-            ),
-          ),
-        ),
-      ),
+    final routes = _routes;
+    final groups = _groups;
+    final script = routes?.source ?? widget.source;
+    final diagnostic = groups.length == 1 && groups.first.groupId == 'entry' && routes?.groups.isNotEmpty != true;
+    final targets = <_Candidate>{
+      if (diagnostic && groups.first.candidates.first.host.isNotEmpty) ('entry', 'entry'),
+      for (final group in routes?.groups ?? const <MangaPluginRouteGroupDef>[])
+        for (final option in group.options)
+          if (option.probeUri != null) (group.prefId, option.value),
+    };
+    final other = [
+      for (final field in script?.preferences ?? const <MangaPluginPreferenceDef>[])
+        if (!groups.any((g) => g.groupId == field.id) && (!field.sensitive || widget.display != null)) field,
+    ];
+    final ready = _loaded && _error == null;
+    final progress = _probes.containsKey(null) ? (
+      groups.expand((g) => g.candidates).where((c) =>
+          !c.isProbing && c.probedAt != null && !c.probedAt!.isBefore(_started!)).length,
+      targets.length,
+    ) : null;
+    final text = Theme.of(context).textTheme;
+    return EndpointRouteSheet(
+      subtitle: script?.name ?? widget.sourceName,
+      groups: groups,
+      onProbe: ready && targets.isNotEmpty && (!diagnostic || _port != null) ? _probe : null,
+      onCancel: _cancel, progress: progress,
+      probingCandidate: _probes.keys.firstOrNull,
+      canProbe: (group, id) => !ready || diagnostic || targets.contains((group, id)),
+      onProbeOne: ready && _port != null && !diagnostic ? (group, id) => _probe((group, id)) : null,
+      onSelect: ready && !diagnostic ? _select : null,
+      onReset: ready && _port != null && !diagnostic ? _reset : null,
+      saving: _saving != null, savingCandidate: _saving is _Candidate ? _saving as _Candidate : null,
+      diagnostic: diagnostic ? groups.first.label : null,
+      onEdit: diagnostic && ready ? other.isNotEmpty ? () => _more(other) : _leave(widget.onEdit) : null,
+      onVerify: ready ? _leave(widget.onVerify) : null,
+      footer: _error != null ? CampusLoadError(message: _error!, onRetry: _load)
+          : !ready ? const Center(child: CampusLoader())
+          : Column(children: [
+              if (!diagnostic && targets.isNotEmpty) CampusSwitchTile(
+                title: Text('自动切至最快线路', style: text.bodyLarge),
+                subtitle: Text('作用于全部图源', style: text.bodyMedium),
+                contentPadding: EdgeInsets.zero, value: _auto, onChanged: _toggle,
+              ),
+              if (mangaPublicCoverPlugins.contains(script?.pluginId)) CampusSwitchTile(
+                title: Text('封面大陆中继', style: text.bodyLarge),
+                contentPadding: EdgeInsets.zero, value: _relay,
+                onChanged: (value) => _save('relay', () async {
+                  if (await toggleMangaCoverRelay(context, _service, value) && _foreground) setState(() => _relay = value);
+                }),
+              ),
+              if (!diagnostic && other.isNotEmpty) ListTile(
+                contentPadding: EdgeInsets.zero, leading: const CampusIcon(CampusIcons.settings),
+                title: const Text('更多图源设置'), trailing: const CampusIcon(CampusIcons.next),
+                onTap: () => _more(other),
+              ),
+            ]),
     );
   }
 }

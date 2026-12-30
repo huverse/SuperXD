@@ -82,6 +82,8 @@ void main() {
     final busy = List.generate(MangaRemoteHttp.perSourceLimit, (_) => send('/busy', wait));
     Matcher timeout(String? origin) => throwsA(isA<MangaRemoteException>()
         .having((e) => e.code, 'code', MangaErrorCode.timeout)
+        .having((e) => e.sendPhase, 'phase', origin == null ? MangaSendPhase.preSend : MangaSendPhase.postSend)
+        .having((e) => e.replayEligible, 'qualified before route match', isFalse)
         .having(transport.failedCatalogOrigin, 'origin', origin));
     try {
       await first.future.timeout(wait);
@@ -93,6 +95,36 @@ void main() {
     }
     await expectLater(send('/timeout', wait), timeout('https://a.example.org'));
     expect(calls, MangaRemoteHttp.perSourceLimit + 1);
+  });
+
+  test('图片 403 或 503 没有验证头且错误正文断流，不按临时网络错误补图', () async {
+    final server = _server('books.example.org');
+    for (final status in [403, 503]) {
+      final client = MangaRemoteHttp(network: _Policy(), client: MockClient.streaming((request, _) async =>
+          http.StreamedResponse(Stream.error(const SocketException('断流')), status)));
+      addTearDown(client.close);
+      await expectLater(client.page(server, server.origin, purpose: MangaPurpose.browse),
+          throwsA(isA<MangaRemoteException>()
+            .having((e) => e.statusCode, 'status', status)
+            .having((e) => e.code, 'code', status == 403 ? MangaErrorCode.unauthorized : MangaErrorCode.challengeRequired)));
+    }
+  });
+
+  test('私服图片首跳和跳转均不能借常规通道进入中继', () async {
+    var calls = 0;
+    final server = _server('books.example.org');
+    for (final host in ['wsrv.nl', 'cdn.wsrv.nl', 'images.weserv.nl', 'wsrv.nl.']) {
+      final forbidden = Uri.https(host, '/');
+      final client = MangaRemoteHttp(network: _Policy(), client: MockClient((request) async {
+        calls++;
+        expect(request.url.host, server.origin.host);
+        return http.Response('', 302, headers: {'location': forbidden.toString()});
+      }));
+      addTearDown(client.close);
+      await expectLater(client.page(server, forbidden), _restricted);
+      await expectLater(client.page(server, server.origin), _restricted);
+    }
+    expect(calls, 4);
   });
 
   test('全局最多 16 个请求，每个实际主机与图源至多 6 个', () async {

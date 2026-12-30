@@ -47,6 +47,33 @@ void main() {
     expect((settings.downloadConcurrency, settings.globalSearchConcurrency), (8, 8));
   });
 
+  check('封面中继先确认再开启，锁屏使确认失效，关闭和再次开启都不重复询问', (tester, runtime) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final service = runtime.manga..mangaPinEnabled = true;
+    service.reportAccess(runtime, unlocked: true);
+    await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: MangaBrowseSettingsPage(runtime: runtime, service: service)));
+    final label = find.text('封面大陆中继');
+    final tile = find.ancestor(of: label, matching: find.byType(CampusSwitchTile));
+    bool enabled() => tester.widget<CampusSwitchTile>(tile).value;
+    await tester.tapWhenReady(label);
+    await tester.see(find.text('你的 IP 地址和公开图片路径'));
+    service.reportAccess(runtime, unlocked: false);
+    service.reportAccess(runtime, unlocked: true);
+    await tester.tapWhenReady(find.text('开启'));
+    await tester.pumpAndSettle();
+    expect((await tester.resolve(service.workspace.moduleSettings())).coverRelayConsentGiven, isFalse);
+    await tester.tapWhenReady(label);
+    await tester.see(find.text('账号凭据、私服封面和漫画正文'));
+    expect(enabled(), isFalse);
+    await tester.tapWhenReady(find.text('开启'));
+    await tester.until(enabled, '开启中继');
+    for (final expected in [false, true]) {
+      await tester.tapWhenReady(label);
+      await tester.until(() => enabled() == expected, '直接切换');
+      expect(find.text('开启封面大陆中继？'), findsNothing);
+    }
+  });
+
   check('新章自动下载联动书架更新，自动追踪独立生效，均无需二次确认', (tester, runtime) async {
     Future<void> toggle(String label, bool value) async {
       await tester.tapWhenReady(find.text(label));

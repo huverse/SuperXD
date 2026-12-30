@@ -88,36 +88,47 @@ mixin _SearchMigration on _ExtensionService {
   ) async {
     final hub = _routeHub;
     final auth = _distributionGeneration;
-    final network = hub?.networkGeneration;
-    final workspace = hub?.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath);
-    try {
-      return await script.browse(query: query, cursor: cursor, filters: filters, latest: latest, cancel: stop);
-    } on MangaRemoteException catch (error, stack) {
-      final origin = _http.failedCatalogOrigin(error);
-      if (origin == null || error.hasPost || auth != _distributionGeneration || network != hub?.networkGeneration ||
-          workspace != hub?.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath)) {
-        rethrow;
+    final network = hub.networkGeneration;
+    final workspace = hub.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath);
+    final request = script._request(MangaPurpose.browse, stop);
+    final trace = _http.traceCatalog(request);
+    final source = script.source;
+    final configuration = _configuration(script);
+    EndpointRouteKey? route() {
+      final origin = trace.origin;
+      if (origin == null || auth != _distributionGeneration || network != hub.networkGeneration ||
+          workspace != hub.workspaceGeneration(EndpointScope.mangaSource, _db.dbPath) ||
+          _bindings[source.instanceId]?.connector != script || configuration != _configuration(script) || !_http.allowsProbe) {
+        return null;
       }
-      final source = script.source;
       final match = [
         for (final group in deriveMangaSourceRouteGroups(script.package.manifest, source))
-          if (group.kind != MangaPluginRouteKind.reader && group.kind != MangaPluginRouteKind.image)
-            for (final option in group.options)
-              if (option.purpose == 'metadata' && option.probeUri?.origin == origin) (group.prefId, option),
+          for (final option in group.options)
+            if (option.purpose == 'metadata' && option.probeUri?.origin == origin) (group, option),
       ];
-      if (match.length != 1) rethrow;
-      final (pref, option) = match.single;
-      if (script.preferences[pref] != option.value) rethrow;
+      if (match.length != 1) return null;
+      final (group, option) = match.single;
+      if (group.kind == MangaPluginRouteKind.reader || group.kind == MangaPluginRouteKind.image ||
+          script.preferences[group.prefId] != option.value) {
+        return null;
+      }
+      return _routeKey(hub, script.package, source.instanceId, group, option, script);
+    }
+    MangaCatalogProvenance provenance() =>
+        MangaCatalogProvenance(script._catalogOperation(query, latest), script.package.sha256, configuration, route());
+    try {
+      final page = await script.browse(query: query, cursor: cursor, filters: filters, latest: latest, catalogRequest: request);
+      return MangaRemoteCatalogPage(items: page.items, nextCursor: page.nextCursor,
+          provenance: provenance(), sendPhase: trace.phase, hasPost: request.hasPost);
+    } on MangaRemoteException catch (error, stack) {
+      final proof = provenance();
+      final origin = _http.failedCatalogOrigin(error);
       final failed = MangaRemoteException(
-        error.message, code: error.code, statusCode: error.statusCode,
-        failoverRoute: EndpointRouteKey(
-          scope: EndpointScope.mangaSource, serviceId: source.instanceId, workspaceId: _db.dbPath,
-          workspaceGeneration: workspace ?? 0, operation: 'metadata', protocol: option.probeUri!.scheme,
-          groupId: pref, candidateId: option.value, packageRevision: script.package.sha256,
-          configurationRevision: _configuration(script), authGeneration: auth, networkGeneration: network ?? 0,
-        ),
+        error.message, code: error.code, statusCode: error.statusCode, retryAt: error.retryAt, challenge: error.challenge,
+        provenance: proof, sendPhase: trace.phase, hasPost: request.hasPost,
+        failoverRoute: !request.hasPost && origin != null && origin == trace.origin ? proof.route : null,
       );
-      _failovers[failed] = WeakReference(script);
+      if (failed.replayEligible) _failovers[failed] = WeakReference(script);
       Error.throwWithStackTrace(failed, stack);
     }
   }
@@ -211,6 +222,7 @@ mixin _SearchMigration on _ExtensionService {
     if (known.isEmpty) return page;
     return MangaRemoteCatalogPage(
       nextCursor: page.nextCursor,
+      provenance: page.provenance, sendPhase: page.sendPhase, hasPost: page.hasPost,
       items: [
         for (final item in page.items)
           if (known[item.id] case final record? when item.navigationCursor == null)
@@ -450,7 +462,7 @@ mixin _SearchMigration on _ExtensionService {
         }
       }
     }
-    await _invalidate(affected, () => _db.saveUpdatePreferences(preferences));
+    await _invalidate(affected, () => _db.saveUpdatePreferences(preferences), commitFirst: true);
   });
 
   @override

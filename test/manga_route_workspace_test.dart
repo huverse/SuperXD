@@ -51,7 +51,8 @@ final _manifest = MangaPluginManifest.decode({
   ],
   'sources': [
     {
-      'stableId': 'main', 'name': '合成图源', 'language': 'zh', 'rating': 'teen', 'capabilities': ['popular', 'latest', 'search'],
+      'stableId': 'main', 'name': '合成图源', 'language': 'zh', 'rating': 'teen',
+      'capabilities': ['popular', 'latest', 'search', 'chapters'],
       'preferences': [
         {'id': 'api', 'type': 'choice', 'label': '目录', 'options': _lines},
         {'id': 'variant', 'type': 'text', 'label': '文字'},
@@ -74,12 +75,19 @@ final _manifest = MangaPluginManifest.decode({
 });
 final _id = _manifest.sources.single.instanceId;
 const _script = '''
+const done = {type:"Done",value:{items:[{key:"book",title:"样本"}]}};
+const get = line => ({type:"NeedHttp",plan:{method:"GET",uri:"https://"+line+".example.org/api/cate"},continuation:true});
+const post = {type:"NeedHttp",plan:{method:"POST",uri:"https://primary.example.org/api/graphql",
+  body:JSON.stringify({query:"query { list }"})},continuation:true};
 defineMangaSource({
   popular:input=>({type:"Done",value:{items:[{key:"book",title:input.preferences.api}]}}),
-  search:input=>input.query==="fake" ? {type:"Fail",code:"network"} :
-    {type:"NeedHttp",plan:{method:"GET",uri:"https://"+input.query+".example.org/api/cate"},continuation:true},
-  latest:()=>({type:"NeedHttp",plan:{method:"POST",uri:"https://primary.example.org/api/cate",body:"{}"},
-    continuation:{loaded:true}})
+  search:({query},state)=>{
+    if (query==="fake" || state && query==="reported") return {type:"Fail",code:"network"};
+    if (query==="mixed" || query==="graph") return state ? get("primary") : query==="mixed" ? get("backup") : post;
+    return state ? done : get(query==="reported" ? "primary" : query);
+  },
+  latest:(_,state)=>state ? done : post,
+  chapters:()=>({type:"Done",value:[{key:"first",title:"样本章"}]})
 });
 ''';
 
@@ -149,6 +157,7 @@ void main() {
   late bool foreground;
   final probes = <http.Request>[];
   Future<void> Function(Uri)? onRequest;
+  http.Response Function(http.Request)? onCatalog;
   Future<void> Function()? onWidget;
 
   EndpointGroupSnapshot currentRoute() {
@@ -174,6 +183,7 @@ void main() {
         if (request.url == _plainPackage) return http.Response.bytes(plainPackage, 200);
         probes.add(request);
         await onRequest?.call(request.url);
+        if (onCatalog != null && request.url.path != '/api/ping') return onCatalog!(request);
         if (request.url == _server) return http.Response('', 200);
         return http.Response('{"items":[]}', request.url.host == 'backup.example.org' ? 200 : 502);
       }),
@@ -193,6 +203,7 @@ void main() {
     foreground = true;
     probes.clear();
     onRequest = null;
+    onCatalog = null;
     onWidget = null;
     await open();
     await workspace.addExtensionRepo(_repo, consent: true);
@@ -226,6 +237,39 @@ void main() {
       expect(request.bodyBytes, isEmpty);
     }
   }
+
+  test('打开只读本机快照，复测只请求选中行，恢复自动清除手选且保留其它偏好', () async {
+    await addServer();
+    await workspace.installPlugin((await workspace.extensionRepos()).single.id, _plainManifest.id);
+    final port = workspace as MangaEndpointPort;
+    for (final id in [_id, 'shelf', _plainManifest.sources.single.instanceId]) {
+      await port.prepareRouteSnapshots(id);
+    }
+    expect(probes, isEmpty);
+    EndpointGroupSnapshot group() => port.routeSnapshots(_id).single;
+    expect(group().candidates.map((e) => e.candidateId), _lines);
+    await port.probeRouteCandidate(_id, 'api', 'backup');
+    expect(probes.single.url.host, 'backup.example.org');
+    expect(group().candidates[1].status, EndpointHealthStatus.available);
+    expect(group().candidates.first.status, EndpointHealthStatus.unknown);
+    for (final id in ['shelf', _plainManifest.sources.single.instanceId]) {
+      expect(port.routeSnapshots(id).single.label, '公网');
+      await port.probeRouteCandidate(id, 'entry', 'entry');
+      expect(port.routeSnapshots(id).single.candidates.single.probedAt, isNotNull);
+    }
+    checkAnonymous();
+    await workspace.saveSourcePreferences(_id, {'api': 'backup'});
+    expect(group().selectionOrigin, EndpointSelectionOrigin.manual);
+    await port.resetSourceRoutes(_id, expectedVersion: _manifest.version);
+    expect(group().currentCandidateId, 'primary');
+    await workspace.close();
+    await open();
+    final restored = workspace as MangaEndpointPort;
+    await restored.prepareRouteSnapshots(_id);
+    expect(restored.routeSnapshots(_id).single.selectionOrigin, EndpointSelectionOrigin.auto);
+    expect((await workspace.sourcePreferences(_id))['variant'], '简体');
+    expect(probes, hasLength(3));
+  });
 
   test('手动测速默认只推荐，开启后切换重建连接器，重开库保留线路且可切回', () async {
     expect((workspace as EndpointRouteProvider).endpointRoutes, same(hub));
@@ -281,6 +325,82 @@ void main() {
     }
   }
 
+  test('真实目录读取保留操作、包和线路，GraphQL 成功也不具备自动重放资格', () async {
+    onCatalog = (_) => http.Response('{}', 200);
+    final page = await workspace.browseSource(_id, query: 'primary');
+    expect(page.replayEligible, isTrue);
+    expect(page.sendPhase, MangaSendPhase.postSend);
+    expect(page.provenance?.operation, 'search');
+    expect(page.provenance?.packageRevision, sha256.convert(package).toString());
+    expect(page.provenance?.configurationRevision, greaterThan(0));
+    expect(page.provenance?.uniqueRouteGroup, 'api');
+    expect(page.provenance?.candidateId, 'primary');
+    await workspace.syncSourceManga(_id, page.items.single);
+    final known = await workspace.browseSource(_id, latest: true);
+    expect(known.items.single.inLibrary, isTrue);
+    expect(known.hasPost, isTrue);
+    expect(known.provenance?.operation, 'latest');
+    expect(known.replayEligible, isFalse);
+    expect((await failedSearch('reported')).replayEligible, isFalse);
+  });
+
+  test('跨组和先 POST 再 GET 的临时故障不自动重读', () async {
+    await enableAuto();
+    onCatalog = (r) => http.Response('{}', r.url.host == 'backup.example.org' || r.method == 'POST' ? 200 : 502);
+    for (final query in ['graph', 'mixed']) {
+      final failed = await failedSearch(query);
+      expect(failed.statusCode, 502);
+      expect(failed.hasPost, query == 'graph');
+      if (query == 'mixed') expect(failed.provenance?.uniqueRouteGroup, isNull);
+      expect(failed.replayEligible, isFalse);
+      expect(await workspace.tryAutoFailoverRoute(_id, failure: failed), isNull);
+    }
+    expect(probes, hasLength(4));
+  });
+
+  test('收到认证、验证、限流或策略拒绝时不给换线凭据', () async {
+    await enableAuto();
+    for (final status in [401, 403, 500, 502, 503, 429]) {
+      onCatalog = (_) => http.Response(switch (status) {
+        500 => '<title>Just a moment</title>',
+        503 => '<html>Verify</html>',
+        _ => '',
+      }, status, headers: {if (status == 502) 'cf-mitigated': 'challenge'});
+      final failed = await failedSearch('primary');
+      expect(failed.statusCode, status);
+      expect(failed.sendPhase, MangaSendPhase.postSend);
+      if (status >= 500) expect(failed.code, MangaErrorCode.challengeRequired);
+      expect(failed.replayEligible, isFalse);
+      expect(await workspace.tryAutoFailoverRoute(_id, failure: failed), isNull);
+    }
+    policy.denyBrowse();
+    final denied = await failedSearch('primary');
+    expect(denied.sendPhase, MangaSendPhase.preSend);
+    expect(denied.replayEligible, isFalse);
+    expect(probes, hasLength(6));
+  });
+
+  test('用户取消已发出的目录 GET，迟到的 502 不可触发重放', () async {
+    await enableAuto();
+    final sent = Completer<void>(), release = Completer<void>(), stop = Completer<void>();
+    onRequest = (_) {
+      sent.complete();
+      return release.future;
+    };
+    final reading = workspace.browseSource(_id, query: 'primary', cancel: stop.future);
+    const wait = Duration(seconds: 5);
+    try {
+      await sent.future.timeout(wait);
+      stop.complete();
+      await expectLater(reading.timeout(wait), throwsA(isA<MangaRemoteException>()
+          .having((e) => e.code, 'code', MangaErrorCode.cancelled)
+          .having((e) => e.replayEligible, 'replayEligible', isFalse)));
+    } finally {
+      release.complete();
+    }
+    expect(probes, hasLength(1));
+  });
+
   test('脚本自报、非当前线路和无凭据的故障不能发起测速', () async {
     await enableAuto();
     final fake = await failedSearch('fake');
@@ -294,6 +414,23 @@ void main() {
     expect(wrong.canFailoverRoute, isFalse);
     expect(await workspace.tryAutoFailoverRoute(_id, failure: wrong), isNull);
     expect(probes, hasLength(1));
+  });
+
+  test('清会话保留手选，旧读数和旧 GET 的故障凭据失效', () async {
+    final port = workspace as MangaEndpointPort;
+    EndpointGroupSnapshot snapshot() => port.routeSnapshots(_id).single;
+    await enableAuto();
+    await workspace.saveSourcePreferences(_id, {'api': 'spare'});
+    await port.probeRouteCandidate(_id, 'api', 'spare');
+    final failure = await failedSearch('spare');
+    expect(failure.replayEligible, isTrue);
+    expect(snapshot().candidates.last.probedAt, isNotNull);
+    await workspace.clearSourceSession(_id);
+    expect(snapshot().selectionOrigin, EndpointSelectionOrigin.manual);
+    expect(snapshot().currentCandidateId, 'spare');
+    expect(snapshot().candidates.last.probedAt, isNull);
+    expect(await workspace.tryAutoFailoverRoute(_id, failure: failure), isNull);
+    expect(probes, hasLength(2));
   });
 
   test('网络换代、配置换代和手动回切都作废旧 GET 的故障凭据', () async {

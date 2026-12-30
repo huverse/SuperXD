@@ -44,6 +44,7 @@ defineMangaSource({popular:(input,state)=>state ? {type:"Done",value:input.respo
 
 MangaPluginPackage _package({
   int requests = 30,
+  String stableId = 'feed',
   int windowMs = 10000,
   List<String> capabilities = const ['popular', 'pages', 'resolveImage', 'resolveLink'],
   String script = _plan,
@@ -80,7 +81,7 @@ MangaPluginPackage _package({
     ],
     'sources': [
       {
-        'stableId': 'feed',
+        'stableId': stableId,
         'name': '合成源',
         'language': 'zh',
         'rating': 'teen',
@@ -608,6 +609,82 @@ defineMangaSource({getPageList:() => ({type:'Done', value:[
     expect(revision(manifest.decodePage('$url?signature=short')), revision(pages.first));
     expect(() => manifest.decodePage({'url': 'https://example.com/feed/p', 'descramble': grid.toJson()}),
         _error(MangaErrorCode.restricted));
+  });
+
+  test('漫画之家和包子按宿主书章身份校验整章、动态解析和目录归属', () async {
+    const cdn = 'https://s2.bzcdn.net';
+    const page = '$cdn/scomic/demo/0/12-a/1.jpg';
+    const other = '$cdn/scomic/other/0/12-a/1.jpg';
+    final executor = MangaScriptExecutor(network: const OnlineNetworkPolicy());
+    addTearDown(executor.close);
+    final indirect = _package(extraRules: [
+      {'origin': cdn, 'pathPrefix': '/', 'methods': ['GET'], 'purpose': 'image'},
+    ]).manifest;
+    final pageRef = decodeMangaScriptPages(indirect, ['https://example.com/pics/ref'],
+        source: indirect.sources.single, mangaKey: 'demo', chapterKey: '123').single;
+    expect(pageRef.guardRevision, isNotEmpty);
+    expect(() => indirect.decodePage(other, owner: pageRef.owner), _error(MangaErrorCode.corrupt));
+    for (final stable in ['manhuazhijia', 'baozimanhua']) {
+      final package = _package(
+        stableId: stable,
+        extraRules: [
+          {'origin': cdn, 'pathPrefix': '/', 'methods': ['GET'], 'purpose': 'image'},
+        ],
+        script: "defineMangaSource({resolveImage:()=>({type:'Done',value:'$other'})});",
+      );
+      final manifest = package.manifest;
+      final source = manifest.sources.single;
+      List<MangaRemotePageItem> pages(List<Object> raw) => decodeMangaScriptPages(
+        manifest, raw, source: source, mangaKey: 'demo', chapterKey: '123',
+      );
+      final valid = pages([page, page.replaceFirst('1.jpg', '2.jpg')]);
+      expect(valid.every((item) => item.guarded), isTrue);
+      for (final invalid in [
+        [other], [page, other], ['$cdn/cover/demo.jpg'], [page.replaceFirst('/demo/', '/demo-next/')],
+        [page, page.replaceFirst('12-a', '13-b')], [{'url': page, 'chapterKey': '124'}],
+      ]) {
+        expect(() => pages(invalid), _error(MangaErrorCode.corrupt));
+      }
+      await expectLater(executor.resolveImage(mangaLocalRequest(MangaPurpose.read), package, source, valid.first),
+          _error(MangaErrorCode.corrupt));
+    }
+  });
+
+  test('正文跳转串书即使 HTTP 200 也不交付、不缓存、不重试或发布离线章', () async {
+    const host = 'https://s1.baozicdn.com';
+    var reads = 0;
+    final (workspace, id) = await _install(
+      capabilities: ['chapters', 'pages'],
+      network: [
+        {'origin': host, 'pathPrefix': '/', 'methods': ['GET'], 'purpose': 'image'},
+      ],
+      script: '''
+defineMangaSource({
+  chapters: () => ({type:'Done', value:[{key:'one',title:'第一话'}]}),
+  pages: () => ({type:'Done',value:['$host/scomic/demo/0/1/1.jpg']})
+});
+''',
+      handler: (request) async {
+        if (request.url.pathSegments[1] == 'demo') {
+          reads++;
+          return http.Response('', 302, headers: {'location': '$host/scomic/other/0/1/1.jpg'});
+        }
+        return http.Response.bytes(await File('test/fixtures/manga_native/page.png').readAsBytes(), 200);
+      },
+    );
+    final book = await workspace.syncSourceManga(id, const MangaRemoteMangaItem(id: 'demo', title: '合成漫画'));
+    final chapter = (await workspace.chapters(book)).single.id;
+    for (var i = 0; i < 2; i++) {
+      await expectLater(workspace.openReaderPage(chapter, 0, mangaLocalRequest(MangaPurpose.read)),
+          _error(MangaErrorCode.corrupt));
+    }
+    final failed = workspace.watchDownloads().firstWhere((tasks) => tasks.any((t) => !t.running));
+    await workspace.enqueueDownloads([chapter]);
+    final result = (await failed.timeout(const Duration(seconds: 10))).single;
+    expect(result.failureReason, MangaDownloadFailureReason.corrupt);
+    expect(result.completedPages, 0);
+    expect(await workspace.offlineChapterIds(book), isEmpty);
+    expect(reads, 3);
   });
 
   test('脚本页声明拒绝超界、非双射、混用种子、非法变换和非整数', () async {

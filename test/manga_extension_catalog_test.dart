@@ -1010,6 +1010,29 @@ void main() {
       expect((await state()).revoked, isTrue);
     });
 
+    test('收紧分级写入失败保留下载任务，写入成功才取消', () async {
+      await workspace.installPlugin(await add(), _id);
+      final instance = (await state()).manifest.sources.single.instanceId;
+      await workspace.close();
+      final db = database();
+      await db.open();
+      final book = await db.syncPluginManga(instance, const MangaRemoteMangaItem(id: 'b', title: '合成书'),
+          [const MangaRemoteChapterItem(id: 'c', name: '合成章')]);
+      await db.saveDownloadTasks([
+        MangaDownloadTask(chapterId: (await db.chapters(book)).single.id, mangaId: book, instanceId: instance,
+            title: '合成书', chapterName: '合成章', updatedAt: DateTime.utc(2026), status: MangaDownloadStatus.paused),
+      ]);
+      await db.close();
+      await open();
+      const next = MangaUpdatePreferences(maxContentRating: ContentRating.everyone);
+      final oversized = next.copyWith(excludedCategoryIds: {for (var i = 100000; i < 120000; i++) i});
+      await expectLater(workspace.saveUpdatePreferences(oversized), throwsFormatException);
+      expect((await workspace.updatePreferences()).maxContentRating, ContentRating.teen);
+      expect((await workspace.downloads()).single.status, MangaDownloadStatus.paused);
+      await workspace.saveUpdatePreferences(next);
+      expect((await workspace.downloads()).single.status, MangaDownloadStatus.cancelled);
+    });
+
     test('撤回下载中的扩展时，同队列下一图源仍能取图并发布', () async {
       const other = 'org.example.next';
       const cdn = 'https://a.cdn.example.com';
@@ -1274,6 +1297,16 @@ defineMangaSource({
         for (var i = 0; i < 4; i++) ...['testingcf.jsdelivr.net', 'cdn.jsdelivr.net'],
       ]);
       expect(calls.every((url) => url.path.contains('/dist/')), isTrue);
+      final before = hub.catalogStatus(center);
+      calls.clear();
+      final probe = workspace as PluginCatalogProbe;
+      await probe.probeCatalog(repo.id, EndpointHubMirrorId.pages, Future<void>.value());
+      expect(calls, isEmpty);
+      await probe.probeCatalog(repo.id, EndpointHubMirrorId.testingCf, Completer<void>().future);
+      expect(calls.single.host, 'testingcf.jsdelivr.net');
+      expect(hub.mirrorSnapshot.candidates.first.status, EndpointHealthStatus.rollbackRejected);
+      expect(hub.catalogStatus(center), before);
+      expect((await workspace.extensionRepos()).single.version, kOfficialPluginHubMangaFloor);
       await workspace.uninstallPlugin(_id);
       calls.clear();
       tamper = true;

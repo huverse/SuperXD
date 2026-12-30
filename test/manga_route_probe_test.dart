@@ -675,13 +675,13 @@ void main() {
 
     test('拒绝、限流或挑战后断流也不得把当前线路当作临时网络故障', () async {
       final manifest = _api();
-      for (final status in [401, 403, 429, 503]) {
+      for (final status in [401, 403, 429, 502, 503]) {
         final service = _service(MockClient.streaming((request, _) async {
           if (request.url.host == 'b.example.org') {
             return http.StreamedResponse(Stream.value('{"items":[]}'.codeUnits), 200);
           }
           return http.StreamedResponse(Stream.error(const SocketException('断流')), status,
-              headers: {if (status == 503) 'cf-mitigated': 'challenge'});
+              headers: {if (status >= 500) 'cf-mitigated': 'challenge'});
         }));
         final report = await service.probe(manifest, manifest.sources.single, const {},
             autoSwitch: true, save: (_) async => fail('拒绝或挑战后不可自动切线'));
@@ -694,10 +694,10 @@ void main() {
 
     test('空正文、错误 JSON 不能推荐，限流、挑战和拒绝授权不能触发换线', () async {
       final manifest = _api();
-      for (final status in [200, 401, 403, 429, 503]) {
+      for (final status in [200, 401, 403, 429, 500, 502, 503]) {
         final service = _service(MockClient((request) async {
           if (request.url.host == 'b.example.org') return http.Response('{"items":[]}', 200);
-          return http.Response(status == 503 ? '<title>Just a moment' : '', status);
+          return http.Response(status >= 500 ? '<title>Just a moment' : '', status);
         }));
         final report = await service.probe(manifest, manifest.sources.single, const {},
             autoSwitch: true, save: (_) async => fail('不应触发故障换线'));

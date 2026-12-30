@@ -5,18 +5,22 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_catalog.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
+import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 
 import 'form_layout_support.dart';
@@ -142,6 +146,104 @@ void _checkBadge(WidgetTester tester, CampusPalette palette, String scene, doubl
 }
 
 void main() {
+  testWidgets('四套深浅配色中，分栏、实底横幅、标签及每种读数的静息与按压对比度达标', (tester) async {
+    await loadCampusFonts(tester);
+    final pages = PageController();
+    addTearDown(pages.dispose);
+    for (final p in [...CampusPalette.values, ...CampusPalette.darkValues]) {
+      final scene = '${p.id} ${p.brightness.name}';
+      void check(Color color, Color fill, [double minimum = 4.5]) {
+        expect(fill.a, 1);
+        expect(_contrast(color, fill), greaterThanOrEqualTo(minimum), reason: scene);
+      }
+      EndpointHealthPill pill(EndpointHealthStatus status, {int? ms, bool probing = false, bool stale = false}) =>
+          EndpointHealthPill(EndpointCandidateSnapshot(candidateId: 'a', host: 'a.test', label: '示例',
+            status: status, rttMs: ms, invalidated: stale, isProbing: probing,
+            failureClass: status == EndpointHealthStatus.unknown
+                ? EndpointFailureClass.localQueueExhausted : EndpointFailureClass.none,
+          ), onTap: () {});
+      final tones = {
+        pill(EndpointHealthStatus.available, ms: 299): p.tagColors[2],
+        for (final ms in [300, 900, 950]) pill(EndpointHealthStatus.available, ms: ms): p.attentionText,
+        pill(EndpointHealthStatus.challengeRequired): p.attentionText,
+        pill(EndpointHealthStatus.rateLimited): p.attentionText,
+        pill(EndpointHealthStatus.rollbackRejected): p.attentionText,
+        pill(EndpointHealthStatus.verificationFailed): p.danger,
+        pill(EndpointHealthStatus.unreachable): p.danger,
+        pill(EndpointHealthStatus.timeout): p.danger,
+        pill(EndpointHealthStatus.probing): p.onSurfaceVariant,
+        pill(EndpointHealthStatus.available, ms: 142, probing: true): p.onSurfaceVariant,
+        pill(EndpointHealthStatus.available, ms: 142, stale: true): p.onSurfaceVariant,
+        pill(EndpointHealthStatus.blocked): p.onSurfaceVariant,
+        pill(EndpointHealthStatus.unknown): p.onSurfaceVariant,
+      };
+      Finder inside(Finder of, Type type) => find.descendant(of: of, matching: find.byType(type));
+      TextStyle style(Finder finder) => tester.renderObject<RenderParagraph>(inside(finder, RichText)).text.style!;
+      Color background(Type type) => (tester.widget<DecoratedBox>(
+          inside(find.byType(type), DecoratedBox).first).decoration as BoxDecoration).color!;
+      for (final high in [false, true]) {
+        await tester.pumpWidget(MaterialApp(
+          theme: campusTheme(palette: p), themeAnimationDuration: Duration.zero,
+          builder: (context, child) => MediaQuery(data: MediaQuery.of(context).copyWith(highContrast: high), child: child!),
+          home: Scaffold(body: Column(children: [
+            MangaTabs(labels: const ['图源', '扩展'], selected: 0, onSelected: (_) {}, progress: pages, equal: true),
+            const EndpointTag('响应正常'),
+            MangaRefreshBanner(reason: '连接超时', onRetry: () {}, busy: false),
+            Wrap(children: tones.keys.toList()),
+          ])),
+        ));
+        final selected = style(find.text('图源'));
+        expect(selected.color, p.primary);
+        for (final bg in [p.backgroundTop, p.backgroundBottom]) {
+          check(selected.color!, bg);
+        }
+        check(style(find.text('响应正常')).color!, background(EndpointTag));
+        final banner = background(MangaRefreshBanner);
+        expect(banner, Color.alphaBlend(p.danger.withValues(alpha: .08), p.surface));
+        check(style(find.text('刷新失败，仍显示上次结果')).color!, banner);
+        check(style(find.text('连接超时')).color!, banner);
+        check(p.danger, banner, 3);
+
+        final gestures = <TestGesture>[];
+        for (final pressed in [false, true]) {
+          if (pressed) {
+            for (final badge in tones.keys) {
+              gestures.add(await tester.startGesture(tester.getCenter(find.byWidget(badge))));
+            }
+            await tester.pump(const Duration(milliseconds: 150));
+          }
+          for (final MapEntry(key: badge, value: tone) in tones.entries) {
+            final target = find.byWidget(badge);
+            final text = style(inside(target, Text));
+            expect(text.fontSize, 14);
+            expect(text.fontWeight, FontWeight.w600);
+            if (high) expect(text.color, p.onSurface);
+            final plain = badge.snapshot.status == EndpointHealthStatus.unknown;
+            final boxes = tester.widgetList<DecoratedBox>(inside(target, DecoratedBox));
+            final bg = plain ? p.surface : (boxes.first.decoration as ShapeDecoration).color!;
+            if (!plain) expect(bg, Color.alphaBlend(tone.withValues(alpha: pressed ? .16 : .08), p.surface));
+            check(text.color!, bg);
+            for (final icon in tester.widgetList<CampusIcon>(inside(target, CampusIcon))) {
+              expect(icon.color, tone);
+              check(icon.color!, bg, 3);
+            }
+            for (final loader in tester.widgetList<CampusLoader>(inside(target, CampusLoader))) {
+              check(loader.color!, bg, 3);
+            }
+            if (boxes.length > 1) {
+              final dot = boxes.last.decoration as BoxDecoration;
+              check(dot.color ?? dot.border!.top.color, bg, 3);
+            }
+          }
+        }
+        for (final gesture in gestures) {
+          await gesture.up();
+        }
+        await tester.pump();
+      }
+    }
+  });
+
   testWidgets('全局搜源大字号下按提示和较宽按钮切换横竖排，搜索与取消保持同一临界宽度', (tester) async {
     await loadCampusFonts(tester);
     final pending = Completer<void>();

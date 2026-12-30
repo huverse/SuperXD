@@ -8,6 +8,7 @@ import 'package:synchronized/synchronized.dart';
 import 'package:superxd/application/network_preference.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/display_orientation.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
@@ -22,6 +23,7 @@ import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
+import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/local/network_mode_memory.dart';
 import 'package:superxd/theme/campus_batch_bar.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
@@ -35,6 +37,7 @@ import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/native_glass.dart';
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_backup_page.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
 import 'package:superxd/toolbox/manga/manga_categories_page.dart';
@@ -152,7 +155,17 @@ class _Bridge implements MangaChallengeBridgePort {
   }
 }
 
-class _Workspace extends Fake with MangaBatchWrites {
+class _Workspace extends Fake with MangaBatchWrites implements EndpointRouteProvider, PluginCatalogProbe {
+  @override
+  EndpointRouteHub? endpointRoutes;
+  final probes = <EndpointHubMirrorId>[];
+  @override
+  Future<void> probeCatalog(String repoId, EndpointHubMirrorId mirror, Future<void> cancel) async {
+    probes.add(mirror);
+    final hub = endpointRoutes!;
+    hub.record(hub.mirrorKey(mirror, 'manga/catalog'), probing: true,
+        rttMs: 730, evidence: EndpointEvidenceLevel.contentVerified);
+  }
   MangaUpdatePreferences settings = const MangaUpdatePreferences();
   bool enabled = false;
   bool corrupted = false;
@@ -349,7 +362,7 @@ class _Workspace extends Fake with MangaBatchWrites {
         url: url,
         name: official ? null : '合成仓库',
         signingKey: pinnedKey,
-        verifiedSigner: cached ? signer : null,
+        verifiedSigner: cached ? pinnedKey ?? signer : null,
         version: 2,
         plugins: [
           if (cached) MangaCatalogPlugin(
@@ -458,6 +471,7 @@ class _Workspace extends Fake with MangaBatchWrites {
     MangaRemoteCoverRef cover, {
     Future<void>? cancel,
     void Function(Uint8List)? onPreview,
+    void Function()? onRelayAvailable,
   }) {
     final request = covers.length;
     final result = Completer<String?>();
@@ -900,7 +914,7 @@ class _BatchExtensions extends _Extensions {
       if (index > 0 && probePause != null) await probePause!.future;
       yield MangaSourceHealthSummary(
         instanceId: source.instanceId, sourceName: source.name, health: MangaRouteHealth.available,
-        bestRttMs: 142, availableRoutes: 1, totalRoutes: 1, summary: '142 ms', checkedAt: DateTime.utc(2026),
+        bestRttMs: 142, availableRoutes: 1, totalRoutes: 1, summary: '142ms', checkedAt: DateTime.utc(2026),
       );
     }
   }
@@ -2194,6 +2208,7 @@ void main() {
     expect(workspace.expectedFingerprint, isNull);
     await tap(tester, 'repo.example.com');
     expect(find.text('官方签名'), findsOneWidget);
+    await tap(tester, '公钥指纹');
     expect(find.text(workspace.signer.formattedFingerprint), findsOneWidget);
     await tap(tester, '关闭', tooltip: true);
     await tap(tester, '刷新仓库', tooltip: true);
@@ -2241,6 +2256,40 @@ void main() {
     expect(find.text(MangaRepoErrors.fingerprintMismatch.message), findsOneWidget);
     expect(find.text('信任并添加'), findsNothing);
     expect(workspace.repos, isEmpty);
+  });
+
+  testWidgets('插件中心详情共用镜像快照，单独复测、选线和刷新分开执行', (tester) async {
+    final hub = EndpointRouteHub();
+    addTearDown(hub.dispose);
+    workspace
+      ..endpointRoutes = hub
+      ..official = false
+      ..pinnedKey = MangaRepoSigningKey(keyId: kOfficialPluginHubKeyId, publicKey: kOfficialPluginHubPublicKey)
+      ..repos.add(Uri.parse(hubAddress));
+    hub.record(hub.mirrorKey(EndpointHubMirrorId.pages, 'manga/catalog'), rttMs: 8,
+        failureClass: EndpointFailureClass.signatureOrHashInvalid);
+    await open(tester, narrow: true);
+    await tap(tester, '更多');
+    await tap(tester, '扩展仓库');
+    await tap(tester, '合成仓库');
+    expect(find.text('校验未通过，已拒绝新目录'), findsOneWidget);
+    await tap(tester, '下载线路');
+    expect(find.byType(EndpointRouteSheet), findsOneWidget);
+    expect(find.text('C97F…BA6E'), findsOneWidget);
+    expect(workspace.probes, isEmpty);
+    await tap(tester, '官方 Pages');
+    expect(hub.preferredMirror, isNull);
+    await tap(tester, '重新测速 大陆镜像 2', tooltip: true);
+    expect(workspace.probes, [EndpointHubMirrorId.cdn]);
+    expect(find.text('730ms'), findsOneWidget);
+    await tap(tester, '大陆镜像 2');
+    expect(hub.preferredMirror, EndpointHubMirrorId.cdn);
+    expect(workspace.refreshed, 0);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tap(tester, '刷新目录');
+    expect(workspace.refreshed, 1);
+    expect(find.text('下载线路'), findsOneWidget);
   });
 
   testWidgets('扩展空态一键添加插件中心，仅绑定内置指纹，不预览或自动安装', (tester) async {
@@ -2352,16 +2401,18 @@ void main() {
     await tap(tester, '更多');
     await tap(tester, '扩展仓库');
     await tap(tester, '合成仓库');
-    expect(find.text('第三方已固定公钥'), findsOneWidget);
+    expect(find.text('第三方 · 已固定公钥'), findsOneWidget);
+    expect(find.text('下载线路'), findsNothing);
+    await tap(tester, '公钥指纹');
     expect(find.textContaining('demo'), findsOneWidget);
     expect(find.text(address), findsOneWidget);
     expect(find.text(key.formattedFingerprint), findsOneWidget);
     await tap(tester, '复制指纹');
     expect(copied, key.formattedFingerprint);
     await tap(tester, '已复制公钥指纹');
-    await tap(tester, '刷新仓库');
+    await tap(tester, '刷新目录');
     expect(workspace.refreshed, 1);
-    await tap(tester, '合成仓库');
+    await tap(tester, '目录已刷新');
     await tap(tester, '移除仓库');
     final revision = runtime.manga.extensionRevision;
     await tap(tester, '取消');
@@ -2406,8 +2457,10 @@ void main() {
     await tap(tester, '浏览');
     await tap(tester, '扩展');
     await tap(tester, '合成仓库');
-    expect(find.text('第三方已固定公钥'), findsOneWidget);
-    expect(find.text('扩展数量未知'), findsOneWidget);
+    expect(find.text('第三方 · 已固定公钥'), findsOneWidget);
+    expect(find.text('下载线路'), findsNothing);
+    await tap(tester, '公钥指纹');
+    expect(find.text('未知'), findsOneWidget);
     expect(find.text(workspace.signer.formattedFingerprint), findsOneWidget);
     expect(find.text('移除仓库'), findsOneWidget);
   });
@@ -3545,7 +3598,7 @@ void main() {
     }
     await tap(tester, '图源体检', tooltip: true);
     expect(find.text('需要网页验证'), findsNWidgets(2));
-    expect(find.text('142 ms'), findsNWidgets(2));
+    expect(find.text('142ms'), findsNWidgets(2));
     await tap(tester, '合成书库');
     final revision = service.extensionRevision;
     final reads = plugins.sourceReads;
@@ -3564,7 +3617,7 @@ void main() {
     expect(find.text('合成书库'), findsOneWidget);
     expect(find.text('第二书库'), findsOneWidget);
     expect(find.text('需要网页验证'), findsNothing);
-    expect(find.text('142 ms'), findsNothing);
+    expect(find.text('142ms'), findsNothing);
   });
 
   for (final fromSource in [true, false]) {
@@ -3577,7 +3630,7 @@ void main() {
         service.setNeedsVerification(source.instanceId, true);
       }
       await tap(tester, '图源体检', tooltip: true);
-      expect(find.text('142 ms'), findsNWidgets(2));
+      expect(find.text('142ms'), findsNWidgets(2));
       if (fromSource) {
         await tap(tester, '合成书库');
         await tap(tester, '停用扩展');
@@ -3603,7 +3656,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('第二书库'), findsOneWidget);
       expect(find.text('需要网页验证'), findsNothing);
-      expect(find.text('142 ms'), findsNothing);
+      expect(find.text('142ms'), findsNothing);
     });
   }
 
@@ -3658,7 +3711,7 @@ void main() {
     final sources = twoSources(plugins).sources;
     await openSources(tester, plugins);
     await tap(tester, '图源体检', tooltip: true);
-    expect(find.text('142 ms'), findsNWidgets(2));
+    expect(find.text('142ms'), findsNWidgets(2));
     for (final label in ['迁移', '本地', '星图', '前往扩展管理', '星图']) {
       await tap(tester, label);
     }
@@ -3675,7 +3728,7 @@ void main() {
     for (final (index, source) in sources.indexed) {
       final row = find.byKey(ValueKey(source.instanceId));
       expect(row, findsOneWidget);
-      expect(find.descendant(of: row, matching: find.text('142 ms')), index == 0 ? findsNothing : findsOneWidget);
+      expect(find.descendant(of: row, matching: find.text('142ms')), index == 0 ? findsNothing : findsOneWidget);
     }
   });
 
@@ -3684,7 +3737,7 @@ void main() {
     final manifest = twoSources(plugins);
     await openSources(tester, plugins);
     await tap(tester, '图源体检', tooltip: true);
-    expect(find.text('142 ms'), findsNWidgets(2));
+    expect(find.text('142ms'), findsNWidgets(2));
     for (final label in ['迁移', '本地', '星图', '前往扩展管理', '星图', '启用扩展']) {
       await tap(tester, label);
     }
@@ -3696,7 +3749,7 @@ void main() {
     await tap(tester, '返回', tooltip: true);
     await tap(tester, '图源');
     expect(find.text('第二书库'), findsOneWidget);
-    expect(find.text('142 ms'), findsNothing);
+    expect(find.text('142ms'), findsNothing);
   });
 
   testWidgets('扩展修订到达后体检已完成项失效，迟到的旧结果也不能回填', (tester) async {
@@ -3704,14 +3757,14 @@ void main() {
     twoSources(plugins);
     await openSources(tester, plugins);
     await tester.tap(find.byTooltip('图源体检'));
-    await tester.until(() => find.text('142 ms').evaluate().length == 1, '等待第一项体检');
+    await tester.until(() => find.text('142ms').evaluate().length == 1, '等待第一项体检');
     runtime.manga.refreshExtensions();
     await tester.pump();
-    expect(find.text('142 ms'), findsNothing);
+    expect(find.text('142ms'), findsNothing);
     plugins.probePause!.complete();
     await tester.pumpAndSettle();
     expect(find.text('第二书库'), findsOneWidget);
-    expect(find.text('142 ms'), findsNothing);
+    expect(find.text('142ms'), findsNothing);
     expect(find.textContaining('图源可用'), findsNothing);
   });
 

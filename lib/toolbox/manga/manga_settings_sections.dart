@@ -234,6 +234,9 @@ class _BrowseSettingsState extends _SettingsState<MangaBrowseSettingsPage, _Brow
           value: s.autoSwitchFastestRoute,
           onChanged: (v) => save(s.copyWith(autoSwitchFastestRoute: v)),
         ),
+        toggle('封面大陆中继', CampusIcons.image, s.coverRelayEnabled,
+            (v) => run(() => toggleMangaCoverRelay(context, widget.service, v), notify: false),
+            subtitle: '官方图床连不上时使用'),
         Padding(
           padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
           child: mangaRatingField(context, update.maxContentRating,

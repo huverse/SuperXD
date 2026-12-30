@@ -53,7 +53,7 @@ enum MangaReaderSource { local, offline, online }
 typedef MangaReaderFiles = ({List<MangaLocalPage> pages, MangaReaderSource source});
 
 abstract interface class MangaWorkspaceRemote
-    implements MangaDownloadReceiptPort, MangaExtensionWorkspacePort, MangaExtensionUpdatePort,
+    implements MangaEndpointPort, PluginCatalogProbe, MangaDownloadReceiptPort, MangaExtensionWorkspacePort, MangaExtensionUpdatePort,
         MangaTrackerWorkspacePort, MangaM6RemotePort {
   Future<MangaMaintenancePreferences> runMaintenanceNow({DateTime? deadline, bool Function()? keepGoing});
   void cancelMaintenance();
@@ -190,8 +190,8 @@ Future<void> _prepareDirectory(Directory directory, {bool reset = false}) async 
   await directory.create(recursive: true);
 }
 
-final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspacePort, EndpointRouteProvider,
-    MangaDownloadReceiptPort, MangaExtensionUpdatePort {
+final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspacePort, MangaEndpointPort,
+    MangaDownloadReceiptPort, MangaExtensionUpdatePort, PluginCatalogProbe {
   _LocalWorkspace(
     this._base,
     this._storage,
@@ -220,10 +220,29 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
   MangaWorkspaceRemote? _remote;
 
   @override
-  EndpointRoutePort? get endpointRoutes => switch (_remote) {
-    EndpointRouteProvider provider when _closing == null => provider.endpointRoutes,
-    _ => null,
-  };
+  EndpointRoutePort? get endpointRoutes => _closing == null ? _remote?.endpointRoutes : null;
+
+  @override
+  Future<void> probeCatalog(String repoId, EndpointHubMirrorId mirror, Future<void> cancel) =>
+      _gateway.probeCatalog(repoId, mirror, cancel);
+
+  @override
+  Future<void> prepareRouteSnapshots(String instanceId) => _gateway.prepareRouteSnapshots(instanceId);
+
+  @override
+  List<EndpointGroupSnapshot> routeSnapshots(String instanceId) =>
+      _closing == null ? _remote?.routeSnapshots(instanceId) ?? const [] : const [];
+
+  @override
+  Future<void> probeRouteCandidate(String instanceId, String groupId, String candidateId, {Future<void>? cancel}) =>
+      _gateway.probeRouteCandidate(instanceId, groupId, candidateId, cancel: cancel);
+
+  @override
+  Future<void> resetSourceRoutes(String instanceId, {required MangaPluginVersion expectedVersion}) =>
+      _gateway.resetSourceRoutes(instanceId, expectedVersion: expectedVersion);
+
+  @override
+  int coverRevision(String instanceId) => _closing == null ? _remote?.coverRevision(instanceId) ?? 0 : 0;
 
   (Object, StackTrace)? _remoteError;
   final _readers = <int, int>{};
@@ -648,9 +667,11 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
     MangaRemoteCoverRef cover, {
     Future<void>? cancel,
     void Function(Uint8List)? onPreview,
+    void Function()? onRelayAvailable,
   }) =>
       _closing == null && _remote != null
-          ? _gateway.resolveRemoteCover(instanceId, cover, cancel: cancel, onPreview: onPreview)
+          ? _gateway.resolveRemoteCover(instanceId, cover, cancel: cancel, onPreview: onPreview,
+              onRelayAvailable: onRelayAvailable)
           : Future.value();
 
   @override
@@ -866,7 +887,13 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
   Future<void> saveModuleSettings(MangaModuleSettings settings) async {
     final normalized = MangaModuleSettings.fromJson(settings.toJson());
     await _run(() async {
+      final previous = await _db.moduleSettings();
       await _db.saveModuleSettings(normalized);
+      if (normalized.coverRelayEnabled != previous.coverRelayEnabled ||
+          normalized.coverRelayConsentGiven != previous.coverRelayConsentGiven) {
+        // 先在存储锁内作废旧授权，不能等页缓存驱逐或队列调度完成。
+        _remote?.cancelCovers();
+      }
       await _offline.setPageCacheLimit(normalized.pageCacheLimitBytes);
     });
     // 队列调度可再次访问数据库，必须等工作区串行锁释放后再通知。

@@ -131,10 +131,22 @@ enum MangaRemoteKind {
 
 enum MangaRemoteAuthKind { none, basic, bearer, apiKey }
 
+enum MangaSendPhase { preSend, postSend }
+
+/// 目录操作只交付稳定标识。多来源、跳转或无法唯一定位时不猜测线路。
+final class MangaCatalogProvenance {
+  const MangaCatalogProvenance(this.operation, this.packageRevision, this.configurationRevision, this.route);
+  final String operation, packageRevision;
+  final int configurationRevision;
+  final EndpointRouteKey? route;
+  String? get uniqueRouteGroup => route?.groupId;
+  String? get candidateId => route?.candidateId;
+}
+
 final class MangaRemoteException implements Exception {
   const MangaRemoteException(this.message, {
     this.code = MangaErrorCode.network, this.retryAt, this.statusCode, this.challenge, this.hasPost = false,
-    this.failoverRoute,
+    this.provenance, this.sendPhase = MangaSendPhase.preSend, this.failoverRoute,
   });
 
   final String message;
@@ -143,14 +155,15 @@ final class MangaRemoteException implements Exception {
   final int? statusCode;
   final MangaChallengeRequest? challenge;
   final bool hasPost;
+  final MangaSendPhase sendPhase;
+  final MangaCatalogProvenance? provenance;
 
   // 仅由真实目录 GET 的瞬态故障产生。网关还要核对原连接器和一次性授权。
   final EndpointRouteKey? failoverRoute;
-  bool get canFailoverRoute => !hasPost && failoverRoute != null && switch (code) {
-    MangaErrorCode.timeout => true,
-    MangaErrorCode.network => const {null, 408, 500, 502, 503, 504}.contains(statusCode),
-    _ => false,
-  };
+  bool get replayEligible => !hasPost && sendPhase == MangaSendPhase.postSend && challenge == null &&
+      failoverRoute != null && (code == MangaErrorCode.timeout || code == MangaErrorCode.network) &&
+      const {null, 408, 500, 502, 503, 504}.contains(statusCode);
+  bool get canFailoverRoute => replayEligible;
 
   @override
   String toString() => message;
@@ -266,9 +279,15 @@ final class MangaRemoteServerSummary {
 }
 
 final class MangaRemoteCatalogPage {
-  const MangaRemoteCatalogPage({required this.items, this.nextCursor});
+  const MangaRemoteCatalogPage({
+    required this.items, this.nextCursor, this.provenance, this.hasPost = false, this.sendPhase = MangaSendPhase.preSend,
+  });
   final List<MangaRemoteMangaItem> items;
   final String? nextCursor;
+  final MangaCatalogProvenance? provenance;
+  final bool hasPost;
+  final MangaSendPhase sendPhase;
+  bool get replayEligible => !hasPost && sendPhase == MangaSendPhase.postSend && provenance?.route != null;
 }
 
 String _imageKey(String instanceId, Uri uri, Map<String, String> headers, [MangaImageDecryptSpec? decrypt]) {
@@ -283,12 +302,21 @@ String _imageKey(String instanceId, Uri uri, Map<String, String> headers, [Manga
 
 /// 地址、请求头与解密声明只用于本次取图。缓存标识不暴露可能包含的授权或密钥参数。
 final class MangaRemoteCoverRef {
-  const MangaRemoteCoverRef({required this.uri, this.headers = const {}, this.decrypt});
+  const MangaRemoteCoverRef({required this.uri, this.headers = const {}, this.decrypt, this.alternates = const []});
   final Uri uri;
   final Map<String, String> headers;
   final MangaImageDecryptSpec? decrypt;
+  final List<MangaRemoteCoverRef> alternates;
 
-  String cacheKey(String instanceId) => _imageKey(instanceId, uri, headers, decrypt);
+  static const timeout = Duration(seconds: 45);
+  // 前一张快速失败会把剩余时间留给下一张，排队和读缓存也计入同一截止时间。
+  static Duration requestBudget(Duration elapsed, int remaining) =>
+      elapsed >= timeout ? Duration.zero : (timeout - elapsed) ~/ remaining;
+
+  // UI 和在途合并按整组候选隔离，磁盘按实际命中的图片复用目录预览。
+  String cacheKey(String instanceId) => _imageKey(alternates.isEmpty ? instanceId :
+      jsonEncode([instanceId, for (final ref in alternates) ref.imageKey(instanceId)]), uri, headers, decrypt);
+  String imageKey(String instanceId) => _imageKey(instanceId, uri, headers, decrypt);
 }
 
 final class MangaRemoteMangaItem {
@@ -330,9 +358,57 @@ final class MangaRemoteChapterItem {
   final String? scanlator;
 }
 
+const _baoziSources = {'baozimanhua', 'manhuazhijia'};
+bool _baoziHost(Uri uri) => uri.host == 'baozicdn.com' || uri.host.endsWith('.baozicdn.com') ||
+    uri.host == 'bzcdn.net' || uri.host.endsWith('.bzcdn.net');
+
+// [人工决策-2026-12-30 16:06:02] 包子图床的二维码也是可解码的 WebP，只凭完整明文摘要拦截。
+const _baoziQrLength = 35264;
+void checkMangaImageDigest(int length, String sha256Hex) {
+  if (length == _baoziQrLength && sha256Hex == 'b39b317830a84c66321467c184b967d39907815255bb6282730c3d7cc3aee2d4') {
+    throw const MangaRemoteException('图源返回了二维码占位图', code: MangaErrorCode.corrupt);
+  }
+}
+
+void checkMangaImageBytes(Uint8List bytes, Uri uri, {String? stableId, Uri? finalUri}) {
+  if (bytes.length == _baoziQrLength && (_baoziSources.contains(stableId) || _baoziHost(uri) ||
+      finalUri != null && _baoziHost(finalUri))) {
+    checkMangaImageDigest(bytes.length, sha256.convert(bytes).toString());
+  }
+}
+
+/// 一章共用一个宿主身份，清单、动态解析和重定向均不能换书。书章身份不进入离线文件。
+final class MangaPageOwner {
+  MangaPageOwner(this.stableId, this.mangaKey, this.chapterKey, Iterable<Uri> imageOrigins)
+      : _mayResolveToBaozi = imageOrigins.any(_baoziHost);
+  final String stableId, mangaKey, chapterKey;
+  final bool _mayResolveToBaozi;
+  String? _directory;
+
+  bool get _checkSlug => _directory != null || _baoziSources.contains(stableId);
+  // resolveImage 的原始地址可能尚未指向图床。隔离旧缓存时也要检查清单的图片授权。
+  bool get guarded => _checkSlug || _mayResolveToBaozi;
+
+  void check(Uri uri, [Map<String, Object?>? item]) {
+    if (!_checkSlug && !_baoziHost(uri)) return;
+    const corrupt = MangaRemoteException('正文与目标作品或章节不符', code: MangaErrorCode.corrupt);
+    // 章号和站点章节键没有通用换算关系。没有经核实的别名时不能靠书名前缀推断作者后缀。
+    final segments = uri.pathSegments;
+    if (segments.length < 3 || segments.first != 'scomic' || segments[1] != mangaKey ||
+        segments.any((s) => s.isEmpty || s.contains('/')) ||
+        item != null && (item.containsKey('mangaKey') && item['mangaKey'] != mangaKey ||
+            item.containsKey('chapterKey') && item['chapterKey'] != chapterKey)) {
+      throw corrupt;
+    }
+    final directory = uri.path.substring(0, uri.path.lastIndexOf('/'));
+    if ((_directory ??= directory) != directory) throw corrupt;
+  }
+}
+
 final class MangaRemotePageItem {
   const MangaRemotePageItem({
     required this.uri,
+    this.owner,
     this.headers = const {},
     this.decrypt,
     this.descramble,
@@ -342,6 +418,10 @@ final class MangaRemotePageItem {
     this.releaseArchive,
   });
   final Uri uri;
+  final MangaPageOwner? owner;
+  bool get guarded => owner?.guarded == true || _baoziHost(uri);
+  // 只隔离旧在线缓存和暂存页，保留原来的阅读锚点和已发布章节。
+  String get guardRevision => guarded ? ':baozi-v1' : '';
   final Map<String, String> headers;
   final MangaImageDecryptSpec? decrypt;
   final MangaImageDescrambleSpec? descramble;

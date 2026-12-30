@@ -94,6 +94,8 @@ class _Komga {
           ],
           'last': true,
         });
+      case '/api/v1/series/s1':
+        return _json({'id': 's1', 'name': _title});
       case _thumbnail:
         return http.Response.bytes(page, 200, headers: {'content-type': 'image/png'});
       case '/api/v1/series/s1/books':
@@ -211,6 +213,7 @@ void main() {
 
   void checkPage(String description, WidgetTesterCallback check) {
     testWidgets(description, (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(390, 844);
       addTearDown(tester.view.reset);
@@ -858,9 +861,15 @@ void main() {
     expect(find.text('图源需要验证'), findsNothing);
     expect(opens, 1);
     expect(await tester.resolve(workspace.hasSourceSession('synthetic-komga')), isTrue);
-    expect(server.requests, hasLength(2));
+    // 验证后只重放一次章节请求，随后在同一私服查缺失的封面。
+    expect(server.requests.map((r) => r.url.path), [
+      '/api/v1/series/s1/books', '/api/v1/series/s1/books', '/api/v1/series/s1', _thumbnail,
+    ]);
     expect(server.requests.first.headers['cookie'], isNull);
-    expect(server.requests.last.headers['cookie'], 'token=sample');
+    for (final request in server.requests.skip(1)) {
+      expect(request.url.host, 'books.example.org');
+      expect(request.headers['cookie'], 'token=sample');
+    }
   });
 
   checkPage('图源验证会话可见，取消保留，确认仅清理本图源', (tester) async {
@@ -874,13 +883,13 @@ void main() {
     await tester.resolve(workspace.saveSourceSession(id, session));
     await open(tester);
     await tester.tapWhenReady(find.text('浏览'));
-    final saved = find.descendant(of: find.byKey(const ValueKey(id)), matching: findDotted('已保存会话', containing: true));
+    final saved = find.descendant(of: find.byKey(const ValueKey(id)), matching: find.bySemanticsLabel('已保存会话'));
     await tester.see(saved);
     await tester.tapWhenReady(_sourceActions(id));
     await tester.tapWhenReady(find.text('清除验证会话'));
     await tester.tapWhenReady(find.text('取消'));
     expect(await tester.resolve(workspace.hasSourceSession(id)), isTrue);
-    expect(saved, findsOneWidget);
+    await tester.see(saved);
     await tester.tapWhenReady(_sourceActions(id));
     await tester.tapWhenReady(find.text('清除验证会话'));
     await tester.tapWhenReady(find.text('清除'));
