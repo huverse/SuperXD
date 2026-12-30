@@ -560,6 +560,34 @@ test('先收到播放回执再暂停，异步 playing 不得恢复播放或广�
   bridge.check();
 });
 
+test('准备阶段送显片头后非零跳转，未落点前清除旧首帧标记并屏蔽迟到片头帧', async () => {
+  const bridge = setup({ configure(player) {
+    const prepare = player.prepare.bind(player);
+    player.prepare = async () => {
+      await prepare();
+      player.emit('startRenderFrame');
+    };
+    player.seek = () => {};
+  } });
+  const metadata = await bridge.create();
+  assert.equal(metadata.renderedFrame, true);
+  const [player] = bridge.players;
+  await bridge.call('seek', { position: 45000 });
+  assert.equal(bridge.events.at(-1).renderedFrame, false);
+  player.emit('startRenderFrame');
+  assert.equal(bridge.events.filter(event => event.renderedFrame === true).length, 1);
+  await bridge.call('play');
+  assert.equal(player.currentTime, 0);
+  assert.equal(bridge.events.at(-1).playing, true);
+  player.currentTime = 45000;
+  player.emit('seekDone', 45000);
+  assert.equal(bridge.events.at(-1).position, 45000);
+  player.emit('startRenderFrame');
+  assert.equal(bridge.events.at(-1).renderedFrame, true);
+  await bridge.detach();
+  bridge.check();
+});
+
 test('超分失效等待错误码时暂停，普通播放器重建后保持暂停', async () => {
   const bridge = setup();
   await bridge.create();

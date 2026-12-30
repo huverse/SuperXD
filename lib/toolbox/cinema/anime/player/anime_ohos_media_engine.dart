@@ -157,6 +157,10 @@ final class AnimeOhosMediaEngine with CinemaEngineExtras implements CinemaEngine
   Future<void> seek(Duration target) {
     // AVPlayer.seek 只提交请求，真实落点由 timeUpdate 或 seekDone 回读。会话负责核对目标和等待时限。
     final ms = target.inMilliseconds.clamp(0, _duration > 0 ? _duration : 2147483647);
+    if (ms > 0 && !_disposed && !_terminated) {
+      _rendered = false;
+      _updates.add(const {'renderedFrame': false});
+    }
     return _port.command('seek', {'position': ms});
   }
 

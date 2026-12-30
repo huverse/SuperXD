@@ -162,6 +162,7 @@ class AnimeMediaSession {
   private playRevision = 0;
   private wantsPlay = false;
   private renderedFrame = false;
+  private awaitingSeek = false;
   private lastPosition = 0;
   private rate = 1;
   private volume = 1;
@@ -290,13 +291,15 @@ class AnimeMediaSession {
     player.on('timeUpdate', reportPosition);
     // 暂停时没有连续走时。seekDone 的参数只是请求值，实际落点须回读当前内核。
     player.on('seekDone', () => {
-      if (this.player === player) reportPosition(player.currentTime);
+      if (this.player !== player) return;
+      if (player.currentTime > 0) this.awaitingSeek = false;
+      reportPosition(player.currentTime);
     });
     player.on('durationUpdate', (duration: number) => {
       if (this.player === player && duration > 0) this.send({ duration: duration });
     });
     player.on('startRenderFrame', () => {
-      if (this.player !== player) return;
+      if (this.player !== player || this.awaitingSeek) return;
       this.renderedFrame = true;
       this.send({ renderedFrame: true });
     });
@@ -323,6 +326,7 @@ class AnimeMediaSession {
     }
     this.player = player;
     this.renderedFrame = false;
+    this.awaitingSeek = false;
     this.listen(player);
     const initialized = new Promise<void>((resolve) => {
       player.on('stateChange', (state: media.AVPlayerState) => {
@@ -410,7 +414,11 @@ class AnimeMediaSession {
     if (this.closed || !player) return;
     this.setRate(player, this.rate);
     player.setVolume(this.volume);
-    if (position > 0) player.seek(position);
+    if (position > 0) {
+      this.awaitingSeek = true;
+      this.renderedFrame = false;
+      player.seek(position);
+    }
     if (revision === this.playRevision && this.wantsPlay) await this.startPlayback(player);
     if (this.player !== player) return;
     state.position = position;
@@ -521,9 +529,16 @@ class AnimeMediaSession {
       case 'pause':
         if (player.state === 'playing') await player.pause();
         break;
-      case 'seek':
-        player.seek(numberArgument(call, 'position', 0, 2147483647), media.SeekMode.SEEK_CLOSEST);
+      case 'seek': {
+        const target = numberArgument(call, 'position', 0, 2147483647);
+        this.awaitingSeek = target > 0;
+        if (target > 0) {
+          this.renderedFrame = false;
+          this.send({ renderedFrame: false });
+        }
+        player.seek(target, media.SeekMode.SEEK_CLOSEST);
         break;
+      }
       case 'setRate':
         this.setRate(player, numberArgument(call, 'rate', 0.125, 4, false));
         return { appliedRate: this.rate };

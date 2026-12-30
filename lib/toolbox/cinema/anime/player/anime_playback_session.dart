@@ -429,13 +429,16 @@ final class AnimePlaybackSession {
     }
     final video = (_width ?? 0) > 0 && (_height ?? 0) > 0;
     final playing = engine.state.playing;
+    final target = _withinCut(_start);
+    final atTarget = _start == Duration.zero || _atTarget(target);
+    // 非零续播不能沿用跳转前的片头首帧，须在目标位置附近取得新画面或时钟推进。
     final rendered = switch (engine) {
-      CinemaRenderedFrame(hasRenderedFrame: true) => true,
+      CinemaRenderedFrame(hasRenderedFrame: true) => atTarget,
       _ => false,
     };
     final advanced = at != null && cinemaFirstFrame(at, start: _start, firstSeen: null);
     // 零点是 create 的默认值，纹理和尺寸都不能证明首帧已送显。
-    final paused = !playing && video && (_start == Duration.zero ? rendered : _atTarget(_withinCut(_start)));
+    final paused = !playing && video && (_start == Duration.zero ? rendered : atTarget);
     if (!_canStart && !playing && video && _start == Duration.zero && !rendered && !_pausedAtStart) {
       _pausedAtStart = true;
       onState();

@@ -22,7 +22,7 @@ class _PlayerPort implements AnimeOhosMediaPort {
   Completer<Map<Object?, Object?>>? pending;
   Completer<void>? playGate, seekGate;
   int position = 0;
-  bool reportSeek = true, reportPlayPosition = true;
+  bool reportSeek = true, reportPlayPosition = true, initialRenderedFrame = false;
   double? appliedRate;
   int releases = 0;
 
@@ -37,6 +37,7 @@ class _PlayerPort implements AnimeOhosMediaPort {
       'textureId': 37,
       'position': 0,
       'playing': false,
+      'renderedFrame': initialRenderedFrame,
       'width': 1280,
       'height': 720,
       'duration': 90000,
@@ -243,6 +244,79 @@ void main() {
         port.updates.add({'position': 700});
         await tester.pump();
         expect(candidate.state.playing, result == '播放走时');
+        expect(old.disposed, isTrue);
+        expect(flow.released, ['a/ep1']);
+        expect(flow.confirmed, ['a', 'b']);
+        expect(flow.playback, [('a', true), ('b', true)]);
+        expect(flow.workspace.routeStats[('b', 'road-b')]?.successes, 1);
+      }
+      await flow.close(tester);
+    });
+  }
+
+  for (final result in ['解码失败', '目标时钟推进', '目标落点后首帧']) {
+    testWidgets('鸿蒙非零续播换源丢弃跳转前片头首帧，等待$result', (tester) async {
+      final flow = FlowFixture();
+      final port = _PlayerPort()
+        ..initialRenderedFrame = true
+        ..reportSeek = false
+        ..reportPlayPosition = false;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(840, 480);
+      addTearDown(tester.view.reset);
+      final candidate = AnimeOhosMediaEngine(port);
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: AnimePlayerPage(
+          args: flow.args(), workspace: flow.workspace, setAwake: flow.setAwake,
+          createEngine: (kind) => flow.engines.isEmpty ? flow.createEngine(kind) : candidate,
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final old = flow.engine;
+      old.move(const Duration(seconds: 45));
+      await tester.pump();
+      await tester.tap(find.byTooltip('换源'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('乙源'));
+      await tester.tap(find.text('乙源'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(port.calls, containsAllInOrder(['create', 'seek', 'play']));
+      expect(candidate.state.position, Duration.zero);
+      expect(candidate.state.playing, isTrue);
+      expect(candidate.hasRenderedFrame, isFalse);
+      expect(old.disposed, isFalse);
+      expect(flow.confirmed, ['a']);
+      expect(flow.playback, [('a', true)]);
+      expect(flow.workspace.routeStats[('b', 'road-b')], isNull);
+      // 即使跳转尚未落点时收到迟到的片头首帧，也不得提前交接。
+      port.updates.add({'renderedFrame': true});
+      await tester.pump();
+      expect(old.disposed, isFalse);
+      expect(flow.confirmed, ['a']);
+      expect(flow.workspace.routeStats[('b', 'road-b')], isNull);
+      if (result == '解码失败') {
+        port.updates.add({'error': true, 'playing': false});
+        await tester.pumpAndSettle();
+        expect(flow.confirmed, ['a']);
+        expect(flow.playback, [('a', true), ('b', false)]);
+        expect(flow.workspace.routeStats[('b', 'road-b')]?.successes ?? 0, 0);
+        expect(flow.released, ['b/ep1']);
+        expect(old.disposed, isFalse);
+        expect(old.state.playing, isTrue);
+      } else {
+        port.updates.add({'renderedFrame': false, 'position': 45000});
+        await tester.pump();
+        expect(old.disposed, isFalse);
+        expect(flow.confirmed, ['a']);
+        if (result == '目标时钟推进') {
+          port.updates.add({'position': 45350});
+        } else {
+          port.updates.add({'renderedFrame': true});
+        }
+        await tester.pumpAndSettle();
         expect(old.disposed, isTrue);
         expect(flow.released, ['a/ep1']);
         expect(flow.confirmed, ['a', 'b']);
