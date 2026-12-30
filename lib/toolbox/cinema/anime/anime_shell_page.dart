@@ -69,13 +69,37 @@ class AnimeShellPage extends StatefulWidget {
   State<AnimeShellPage> createState() => _AnimeShellPageState();
 }
 
-class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSectionHost {
+/// 多选回调跟随分支实例。换栏后到下一帧之间，旧页仍可能收到手势或异步回执。
+class _SectionHost implements AnimeSectionHost {
+  _SectionHost(this.shell);
+
+  final _AnimeShellPageState shell;
+  final key = GlobalKey();
+
+  @override
+  void setReplacement(Widget? bar) => shell._setReplacement(this, bar);
+
+  @override
+  void select(AnimeSection section) => shell.select(section);
+
+  @override
+  ValueListenable<bool> get onlyDownloaded => shell._downloaded;
+
+  @override
+  void setOnlyDownloaded(bool value) => shell.setOnlyDownloaded(value);
+
+  @override
+  VoidCallback get switchToNormal => shell.switchToNormal;
+}
+
+class _AnimeShellPageState extends State<AnimeShellPage> {
   final _visited = {AnimeSection.discover};
   final _target = _FollowTarget();
   final _downloaded = ValueNotifier(false);
-  final _keys = {for (final section in AnimeSection.values) section: GlobalKey()};
+  final _pressed = <int>{};
+  late final _hosts = {for (final section in AnimeSection.values) section: _SectionHost(this)};
   AnimeSection _section = AnimeSection.discover;
-  AnimeSectionHandle? get _handle => _keys[_section]?.currentState as AnimeSectionHandle?;
+  AnimeSectionHandle? get _handle => _hosts[_section]!.key.currentState as AnimeSectionHandle?;
   Widget? _batch;
   bool _selecting = false;
   int _generation = 0;
@@ -95,7 +119,10 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
   @override
   void didUpdateWidget(AnimeShellPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!widget.active) _service?.cancelPreparation();
+    if (!widget.active) {
+      _cancelPointers();
+      _service?.cancelPreparation();
+    }
   }
 
   @override
@@ -185,7 +212,7 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
     _target.value = null;
     _downloaded.value = false;
     for (final section in AnimeSection.values) {
-      _keys[section] = GlobalKey();
+      _hosts[section] = _SectionHost(this);
     }
   }
 
@@ -199,28 +226,22 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
     // 改目录来源或内容分级后旧游标不能继续使用。隐藏的页面在下一次进入时取新数据。
     if (catalog != _catalog) {
       _catalog = catalog;
-      _keys[AnimeSection.discover] = GlobalKey();
-      _keys[AnimeSection.timeline] = GlobalKey();
+      _hosts[AnimeSection.discover] = _SectionHost(this);
+      _hosts[AnimeSection.timeline] = _SectionHost(this);
     }
     _downloaded.value = service.onlyDownloaded;
   }
 
-  @override
-  ValueListenable<bool> get onlyDownloaded => _downloaded;
-
   // [人工决策-2026-12-24 15:04:09] 只筛追番和历史，切回普通影院即结束本次筛选。
-  @override
   void setOnlyDownloaded(bool value) => _service?.setOnlyDownloaded(value);
 
-  @override
   VoidCallback get switchToNormal => () {
     setOnlyDownloaded(false);
     widget.onSwitchToNormal?.call();
   };
 
-  @override
-  void setReplacement(Widget? bar) {
-    if (!mounted || (!_selecting && bar == null)) return;
+  void _setReplacement(_SectionHost owner, Widget? bar) {
+    if (!mounted || owner != _hosts[_section] || (!_selecting && (bar == null || !widget.active))) return;
     setState(() {
       _selecting = bar != null;
       // 导航和操作共用同一块玻璃。保留上一个操作条，交给导航组件完成淡出。
@@ -228,9 +249,16 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
     });
   }
 
-  @override
+  void _cancelPointers() {
+    for (final pointer in _pressed) {
+      WidgetsBinding.instance.cancelPointer(pointer);
+    }
+    _pressed.clear();
+  }
+
   void select(AnimeSection section) {
-    if (_section == section || _selecting) return;
+    if (!mounted || !widget.active || _section == section || _selecting) return;
+    _cancelPointers();
     _service?.cancelPreparation();
     FocusScope.of(context).unfocus();
     setState(() {
@@ -247,7 +275,8 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
   Widget _panel(AnimeSection section, AnimeService service) {
     if (!_visited.contains(section)) return const SizedBox.shrink();
     final active = widget.active && section == _section;
-    final key = _keys[section]!;
+    final host = _hosts[section]!;
+    final key = host.key;
     void watching() => _showFollows(AnimeFollowStatus.watching);
     return TickerMode(
       enabled: active,
@@ -263,23 +292,23 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
             AnimeSection.discover => AnimeDiscoverView(
               key: key,
               service: service,
-              host: this,
+              host: host,
               active: active,
               onShowWatching: watching,
             ),
             AnimeSection.timeline => AnimeTimelineView(
               key: key,
               service: service,
-              host: this,
+              host: host,
               active: active,
               onShowWatching: watching,
             ),
-            AnimeSection.follow => AnimeFollowView(key: key, service: service, host: this, target: _target),
-            AnimeSection.history => AnimeHistoryView(key: key, service: service, host: this, active: active),
+            AnimeSection.follow => AnimeFollowView(key: key, service: service, host: host, active: active, target: _target),
+            AnimeSection.history => AnimeHistoryView(key: key, service: service, host: host, active: active),
             AnimeSection.more => AnimeMoreView(
               key: key,
               service: service,
-              host: this,
+              host: host,
               active: active,
               onShowFollows: _showFollows,
             ),
@@ -316,9 +345,14 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
                       padding: media.padding.copyWith(bottom: reserved),
                       viewPadding: media.viewPadding.copyWith(bottom: reserved),
                     ),
-              child: AnimatedBranches(
-                index: _section.index,
-                children: [for (final section in AnimeSection.values) _panel(section, service)],
+              child: Listener(
+                onPointerDown: (event) => _pressed.add(event.pointer),
+                onPointerUp: (event) => _pressed.remove(event.pointer),
+                onPointerCancel: (event) => _pressed.remove(event.pointer),
+                child: AnimatedBranches(
+                  index: _section.index,
+                  children: [for (final section in AnimeSection.values) _panel(section, service)],
+                ),
               ),
             ),
           ),
@@ -387,12 +421,12 @@ class _AnimeShellPageState extends State<AnimeShellPage> implements AnimeSection
     builder: (context, nativeHeight) {
       final service = _service;
       final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
-      final reserved = CampusFloatingBar.reservedOf(context, nativeHeight: nativeHeight);
+      final reserved = CampusFloatingBar.reservedOf(context, nativeHeight: _selecting ? null : nativeHeight);
       return Scaffold(
         appBar: widget.invitation != null
             ? const CampusModuleBar(title: Text('一起看邀请'))
             : service == null
-            ? CampusModuleBar(title: AnimeSectionTitle(host: this))
+            ? CampusModuleBar(title: AnimeSectionTitle(host: _hosts[_section]))
             : null,
         body: SafeArea(
           top: false,

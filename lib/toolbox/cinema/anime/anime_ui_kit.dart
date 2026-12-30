@@ -1,24 +1,25 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/anime_catalog.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_clock.dart';
+import 'package:superxd/theme/campus_empty.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_skeleton.dart';
-import 'package:superxd/theme/campus_surface.dart';
+import 'package:superxd/theme/campus_tabs.dart';
 import 'package:superxd/theme/campus_tokens.dart';
-import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
-import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
 import 'package:superxd/toolbox/cinema/cinema_poster.dart' show formatCinemaDuration;
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 
 export 'package:superxd/theme/campus_batch_bar.dart';
 export 'package:superxd/theme/campus_empty.dart';
@@ -38,8 +39,115 @@ abstract final class AnimeWidth {
 const kAnimeDensityItems = [
   CampusMenuItem(value: AnimePosterDensity.grid, label: '标准', icon: CampusIcons.gridView),
   CampusMenuItem(value: AnimePosterDensity.comfortable, label: '宽松', icon: CampusIcons.images),
-  CampusMenuItem(value: AnimePosterDensity.cover, label: '紧凑', icon: CampusIcons.coverView),
+  CampusMenuItem(value: AnimePosterDensity.cover, label: '纯封面', icon: CampusIcons.coverView),
 ];
+
+IconData animeDensityIcon(AnimePosterDensity density) => kAnimeDensityItems.firstWhere((e) => e.value == density).icon!;
+
+/// [人工决策-2026-12-30 23:21:28] D6 动漫分栏局部采用 navAccent，固定底色避免透明页面和头图降低按压时的对比度。
+class AnimeTabs<T> extends StatelessWidget {
+  const AnimeTabs({
+    super.key,
+    required this.values,
+    required this.label,
+    required this.selected,
+    required this.onSelected,
+    this.count,
+    this.controller,
+    this.padding = const EdgeInsets.symmetric(horizontal: CampusGap.tight),
+  });
+
+  final List<T> values;
+  final String Function(T value) label;
+  final T selected;
+  final ValueChanged<T> onSelected;
+  final int? Function(T value)? count;
+  final PageController? controller;
+  final EdgeInsetsGeometry padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final palette = CampusPalette.of(context);
+    return Theme(
+      data: theme.copyWith(extensions: [
+        ...theme.extensions.values.where((extension) => extension is! CampusPalette),
+        palette.copyWith(accent: palette.navAccent),
+      ]),
+      child: ColoredBox(
+        color: palette.backgroundTop,
+        child: ClipRect(
+          child: CampusTabs<T>(
+            values: values,
+            label: label,
+            selected: selected,
+            onSelected: onSelected,
+            count: count,
+            controller: controller,
+            padding: padding,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 仅判断可见的纵向视口。各页先核对查询代次、游标和在途操作，再占用自己的读取锁。
+bool animeShouldAppend(BuildContext context, ScrollController controller) {
+  if (!context.mounted || controller.positions.length != 1) return false;
+  final position = controller.position;
+  return position.axis == Axis.vertical &&
+      position.hasContentDimensions &&
+      position.hasViewportDimension &&
+      position.viewportDimension > 0 &&
+      position.hasPixels &&
+      position.pixels >= 0 &&
+      position.extentAfter <= position.viewportDimension * 1.5 &&
+      TickerMode.valuesOf(context).enabled &&
+      ModalRoute.isCurrentOf(context) != false;
+}
+
+class AnimePageFooter extends StatelessWidget {
+  const AnimePageFooter({super.key, required this.loading, required this.failedAppend, required this.onRetry});
+
+  final bool loading;
+  final bool failedAppend;
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    if (loading) {
+      return SizedBox(
+        height: kMinInteractiveDimension,
+        child: Center(child: Semantics(label: '正在加载', child: const CampusLoader(size: 24))),
+      );
+    }
+    if (!failedAppend) return const SizedBox.shrink();
+    return Center(
+      child: TextButton.icon(
+        onPressed: onRetry,
+        icon: const CampusIcon(CampusIcons.sync),
+        label: const BalancedText('加载失败，点按重试', textAlign: TextAlign.center),
+      ),
+    );
+  }
+}
+
+/// 两行片名、两行副文和评分胶囊共用同一行高预算，放送表骨架与实卡同步。
+double animeAiringHeight(BuildContext context) {
+  final text = Theme.of(context).textTheme;
+  final title = campusTextHeight(context, '字', style: text.titleMedium);
+  final detail = campusTextHeight(context, '字', style: text.bodyMedium);
+  return math.max(132.0, 2 * (title + detail + CampusGap.medium + CampusGap.small));
+}
+
+SliverGridDelegateWithFixedCrossAxisCount animeAiringGrid(BuildContext context, double width) =>
+    SliverGridDelegateWithFixedCrossAxisCount(
+      crossAxisCount: width >= 840 ? 2 : 1,
+      crossAxisSpacing: CampusGap.medium,
+      mainAxisSpacing: CampusGap.medium,
+      mainAxisExtent: animeAiringHeight(context),
+    );
 
 /// 内容列只负责限宽。横向留白由各自的 sliver 或横滚条提供。
 /// 使用顶部居中且 heightFactor: 1，在松高度弹层（如 CampusSheetPanel）中紧贴顶部不产生大段留白，
@@ -148,12 +256,30 @@ abstract final class AnimeSkeleton {
     String label = '正在加载放送表',
     bool loading = true,
     Widget child = const SizedBox.shrink(),
-  }) => _list(
-    label,
-    count,
-    const Padding(padding: EdgeInsets.all(CampusGap.medium), child: _CoverRow(width: 72)),
-    loading,
-    child,
+  }) => CampusSkeletonGroup(
+    label: label,
+    loading: loading,
+    skeleton: _SkeletonColumn(
+      width: AnimeWidth.grid,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final grid = animeAiringGrid(context, constraints.maxWidth);
+          return GridView.builder(
+            primary: false,
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            padding: _insets,
+            gridDelegate: grid,
+            itemCount: count * grid.crossAxisCount,
+            itemBuilder: (_, _) => const Padding(
+              padding: EdgeInsets.all(CampusGap.medium),
+              child: _CoverRow(width: 72),
+            ),
+          );
+        },
+      ),
+    ),
+    child: child,
   );
 
   static Widget rows({
@@ -278,11 +404,20 @@ typedef AnimeErrorAction = ({String label, IconData icon, VoidCallback onPressed
 
 /// 只按已知的错误分类展示文案，未知异常与服务端原文都不进入界面。
 class AnimeErrorCard extends StatefulWidget {
-  const AnimeErrorCard({super.key, required this.error, required this.onRetry, this.divert = const []});
+  const AnimeErrorCard({
+    super.key,
+    required this.error,
+    required this.onRetry,
+    this.divert = const [],
+    this.routeStatus,
+    this.onRoutes,
+  });
 
   final Object error;
   final VoidCallback onRetry;
   final List<AnimeErrorAction> divert;
+  final Widget? routeStatus;
+  final VoidCallback? onRoutes;
 
   @override
   State<AnimeErrorCard> createState() => _AnimeErrorCardState();
@@ -366,122 +501,84 @@ class _AnimeErrorCardState extends State<AnimeErrorCard> {
       AnimeGatewayError.invalidInput => ('修改条件', CampusIcons.filter),
       _ => ('重试', CampusIcons.sync),
     };
-    final text = Theme.of(context).textTheme;
-    final palette = CampusPalette.of(context);
-    final card = CampusSurface(
-      child: Column(
+    final routes = code != AnimeGatewayError.invalidInput && code != AnimeGatewayError.denied;
+    return CampusActivityEmpty(
+      icon: code == AnimeGatewayError.denied ? CampusIcons.cloudOff : CampusIcons.warning,
+      title: title,
+      subtitle: subtitle,
+      action: unsupported ? null : Column(
         mainAxisSize: MainAxisSize.min,
-        spacing: CampusGap.small,
+        spacing: CampusGap.medium,
         children: [
-          CampusIcon(
-            code == AnimeGatewayError.denied ? CampusIcons.cloudOff : CampusIcons.warning,
-            size: 32,
-            color: palette.onSurfaceVariant,
-          ),
-          BalancedText(title, style: text.titleMedium, textAlign: TextAlign.center),
-          if (subtitle != null) BalancedText(subtitle, style: text.bodyMedium, textAlign: TextAlign.center),
-          if (!unsupported)
-            Wrap(
-              spacing: CampusGap.small,
-              runSpacing: CampusGap.small,
-              alignment: WrapAlignment.center,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                FilledButton.icon(
-                  style: campusProminent.copyWith(minimumSize: const WidgetStatePropertyAll(Size(48, 52))),
-                  onPressed: _remaining == 0 ? widget.onRetry : null,
-                  icon: CampusIcon(icon),
-                  label: Text(action),
+          if (routes && widget.routeStatus != null) widget.routeStatus!,
+          Wrap(
+            spacing: CampusGap.small,
+            runSpacing: CampusGap.small,
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilledButton.icon(
+                style: campusProminent.copyWith(minimumSize: const WidgetStatePropertyAll(Size(48, 52))),
+                onPressed: _remaining == 0 ? widget.onRetry : null,
+                icon: CampusIcon(icon),
+                label: Text(action),
+              ),
+              if (routes && widget.onRoutes != null)
+                FilledButton.tonalIcon(
+                  onPressed: widget.onRoutes,
+                  icon: const CampusIcon(CampusIcons.speed),
+                  label: const Text('线路与测速'),
                 ),
-                if (code != AnimeGatewayError.invalidInput)
-                  for (final item in widget.divert.take(2))
-                    FilledButton.tonalIcon(
-                      onPressed: item.onPressed,
-                      icon: CampusIcon(item.icon),
-                      label: Text(item.label),
-                    ),
-              ],
-            ),
+              if (code != AnimeGatewayError.invalidInput)
+                for (final item in widget.divert.take(2))
+                  FilledButton.tonalIcon(
+                    onPressed: item.onPressed,
+                    icon: CampusIcon(item.icon),
+                    label: Text(item.label),
+                  ),
+            ],
+          ),
         ],
       ),
-    );
-    return AnimeContent(
-      width: 420,
-      child: Scrollable.maybeOf(context, axis: Axis.vertical) == null
-          ? SingleChildScrollView(primary: false, child: card)
-          : card,
     );
   }
 }
 
 class AnimeStaleBar extends StatelessWidget {
-  const AnimeStaleBar({super.key, required this.loadedAt, required this.onRetry});
+  const AnimeStaleBar({super.key, required this.loadedAt, required this.onRetry, this.onRoutes});
   final DateTime loadedAt;
   final VoidCallback onRetry;
+  final VoidCallback? onRoutes;
 
   @override
   Widget build(BuildContext context) => AnimeNoticeBar(
     message: '刷新失败，正在看 ${formatCampusClock(loadedAt)} 的内容',
-    action: TextButton.icon(onPressed: onRetry, icon: const CampusIcon(CampusIcons.sync), label: const Text('重试')),
-  );
-}
-
-class AnimeIncognitoBar extends StatefulWidget {
-  const AnimeIncognitoBar({super.key, required this.service, this.onTurnOff});
-  final AnimeService service;
-  final VoidCallback? onTurnOff;
-
-  @override
-  State<AnimeIncognitoBar> createState() => _AnimeIncognitoBarState();
-}
-
-class _AnimeIncognitoBarState extends State<AnimeIncognitoBar> {
-  bool _saving = false;
-
-  @override
-  void didUpdateWidget(AnimeIncognitoBar oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.service != widget.service) _saving = false;
-  }
-
-  Future<void> _turnOff() async {
-    if (_saving) return;
-    setState(() => _saving = true);
-    final service = widget.service;
-    final saved = await service.setIncognito(false);
-    if (!mounted || service != widget.service) return;
-    setState(() => _saving = false);
-    if (saved) {
-      widget.onTurnOff?.call();
-    } else {
-      showCampusToast(context, '关闭无痕模式失败');
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.service,
-    builder: (_, _) => widget.service.settings.incognito
-        ? AnimeNoticeBar(
-            message: '无痕中，不会新增记录',
-            action: TextButton.icon(
-              onPressed: _saving ? null : _turnOff,
-              icon: _saving ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.close),
-              label: const Text('关闭'),
-            ),
-          )
-        : const SizedBox.shrink(),
+    stackActions: onRoutes != null,
+    action: Wrap(
+      spacing: CampusGap.small,
+      runSpacing: CampusGap.tight,
+      children: [
+        TextButton.icon(onPressed: onRetry, icon: const CampusIcon(CampusIcons.sync), label: const Text('重试')),
+        if (onRoutes != null)
+          TextButton.icon(onPressed: onRoutes, icon: const CampusIcon(CampusIcons.speed), label: const Text('切线')),
+      ],
+    ),
   );
 }
 
 class AnimeNoticeBar extends StatelessWidget {
-  const AnimeNoticeBar({super.key, required this.message, this.action});
+  const AnimeNoticeBar({super.key, required this.message, this.action, this.stackActions = false});
   final String message;
   final Widget? action;
+  final bool stackActions;
 
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
+    final label = BalancedText(
+      message,
+      style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: palette.attentionText),
+    );
     return Container(
       constraints: const BoxConstraints(minHeight: 48),
       margin: const EdgeInsets.symmetric(horizontal: CampusGap.large),
@@ -490,18 +587,16 @@ class AnimeNoticeBar extends StatelessWidget {
         borderRadius: BorderRadius.circular(CampusGap.large),
       ),
       padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium),
-      child: Row(
-        spacing: CampusGap.small,
-        children: [
-          Expanded(
-            child: BalancedText(
-              message,
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: palette.attentionText),
-            ),
-          ),
-          ?action,
-        ],
-      ),
+      child: stackActions
+          ? Padding(
+              padding: const EdgeInsets.only(top: CampusGap.small),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [label, ?action],
+              ),
+            )
+          : Row(spacing: CampusGap.small, children: [Expanded(child: label), ?action]),
     );
   }
 }
@@ -544,9 +639,9 @@ class AnimeProgressLine extends StatelessWidget {
 }
 
 class AnimeSourceStateBadge extends StatelessWidget {
-  const AnimeSourceStateBadge({super.key, required this.state, this.rttMs});
+  const AnimeSourceStateBadge({super.key, required this.state});
 
-  factory AnimeSourceStateBadge.health(AnimeRouteHealth health, {Key? key, int? rttMs}) => AnimeSourceStateBadge(
+  factory AnimeSourceStateBadge.health(AnimeRouteHealth health, {Key? key}) => AnimeSourceStateBadge(
     key: key,
     state: switch (health) {
       AnimeRouteHealth.ok => AnimeSourceStatus.ok,
@@ -556,35 +651,25 @@ class AnimeSourceStateBadge extends StatelessWidget {
       AnimeRouteHealth.unavailable => AnimeSourceStatus.failed,
       AnimeRouteHealth.restricted => AnimeSourceStatus.denied,
     },
-    rttMs: rttMs,
   );
 
   final AnimeSourceStatus state;
-  final int? rttMs;
 
   @override
   Widget build(BuildContext context) {
-    final palette = CampusPalette.of(context);
-    final (label, icon, color) = switch (state) {
-      AnimeSourceStatus.ok => ('可用', CampusIcons.success, palette.tagColors[2]),
-      AnimeSourceStatus.timeout => ('超时', CampusIcons.timer, palette.attentionText),
-      AnimeSourceStatus.needVerify => ('需验证', CampusIcons.shieldAlert, palette.attentionText),
-      AnimeSourceStatus.rateLimited => ('限流', CampusIcons.speed, palette.attentionText),
-      AnimeSourceStatus.failed || AnimeSourceStatus.coolingDown => ('打不开', CampusIcons.failed, palette.danger),
-      AnimeSourceStatus.noMatch => ('没有这部番', CampusIcons.search, palette.onSurfaceVariant),
-      AnimeSourceStatus.denied => ('未允许访问', CampusIcons.lock, palette.onSurfaceVariant),
-      AnimeSourceStatus.cancelled => ('已停止', CampusIcons.stop, palette.onSurfaceVariant),
-      AnimeSourceStatus.reselect => ('需重选', CampusIcons.swapDevice, palette.attentionText),
+    final p = CampusPalette.of(context);
+    return switch (state) {
+      AnimeSourceStatus.noMatch => const EndpointTag('没有这部番'),
+      AnimeSourceStatus.cancelled => const EndpointTag('已停止'),
+      AnimeSourceStatus.ok => EndpointStatusPill('可用', icon: CampusIcons.success, tone: p.tagColors[2]),
+      AnimeSourceStatus.timeout => EndpointStatusPill('超时', icon: CampusIcons.timer, tone: p.danger),
+      AnimeSourceStatus.needVerify => EndpointStatusPill('需验证', icon: CampusIcons.shieldAlert, tone: p.attentionText),
+      AnimeSourceStatus.rateLimited => EndpointStatusPill('限流', icon: CampusIcons.speed, tone: p.attentionText),
+      AnimeSourceStatus.failed => EndpointStatusPill('不可达', icon: CampusIcons.failed, tone: p.danger),
+      AnimeSourceStatus.coolingDown => EndpointStatusPill('冷却中', icon: CampusIcons.timer, tone: p.attentionText),
+      AnimeSourceStatus.denied => EndpointStatusPill('联网受限', icon: CampusIcons.lock, tone: p.onSurfaceVariant),
+      AnimeSourceStatus.reselect => EndpointStatusPill('需重选', icon: CampusIcons.swapDevice, tone: p.attentionText),
     };
-    return _Badge(
-      icon: icon,
-      color: color,
-      child: Wrap(
-        spacing: CampusGap.small,
-        runSpacing: CampusGap.tight,
-        children: [Text(label), if (rttMs case final ms? when ms >= 0) Text('$ms ms')],
-      ),
-    );
   }
 }
 

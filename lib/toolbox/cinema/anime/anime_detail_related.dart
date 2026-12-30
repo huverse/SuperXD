@@ -217,12 +217,7 @@ class AnimeRelatedSliver extends StatelessWidget {
                 child: SizedBox(
                   width: 64,
                   height: 96,
-                  child: item.image.isEmpty
-                      ? ColoredBox(
-                          color: CampusPalette.of(context).surfaceSelected,
-                          child: const Center(child: CampusIcon(CampusIcons.course)),
-                        )
-                      : AnimePosterImage(url: item.image),
+                  child: AnimePosterImage(url: item.image, title: item.title),
                 ),
               ),
               Expanded(
@@ -268,13 +263,24 @@ class AnimeRelatedSliver extends StatelessWidget {
       for (final item in series.sequels) (item, '续集'),
     ];
     final ids = {for (final (item, _) in sequence) item.subjectId};
+    final orderIds = <String>{};
     final order = [
       for (final item in series.watchOrder)
-        if (item.subjectId == subject.subjectId) subject else if (ids.contains(item.subjectId)) item,
+        if ((item.subjectId == subject.subjectId || ids.contains(item.subjectId)) && orderIds.add(item.subjectId))
+          item.subjectId == subject.subjectId ? subject : item,
+    ];
+    // 单条观看建议不单独成区，不能据此隐藏前后传。后续组按展示顺序去重。
+    final shown = order.length > 1 ? orderIds : <String>{};
+    sequence.removeWhere((entry) => !shown.add(entry.$1.subjectId));
+    final specials = [
+      for (final item in series.moviesOva)
+        if (shown.add(item.subjectId)) (item, ''),
     ];
     final others = [
-      for (final item in series.sideStories) (item, '番外'),
-      for (final item in series.otherAnime) (item, '其他'),
+      for (final item in series.sideStories)
+        if (shown.add(item.subjectId)) (item, '番外'),
+      for (final item in series.otherAnime)
+        if (shown.add(item.subjectId)) (item, '其他'),
     ];
     final originals = series.books.where((item) => item.relation == '原作').toList();
     final related = series.books.where((item) => item.relation != '原作').toList();
@@ -286,7 +292,7 @@ class AnimeRelatedSliver extends StatelessWidget {
         ],
         if (series.truncated) const SliverToBoxAdapter(child: Text('系列较长，只显示一部分')),
         if (sequence.isNotEmpty) _group(context, '前传与续集', sequence),
-        if (series.moviesOva.isNotEmpty) _group(context, '剧场版与 OVA', [for (final item in series.moviesOva) (item, '')]),
+        if (specials.isNotEmpty) _group(context, '剧场版与 OVA', specials),
         if (others.isNotEmpty) _group(context, '番外与其他', others),
         for (final (heading, books) in [('原作', originals), ('关联书籍', related)])
           if (books.isNotEmpty) ...[
@@ -297,7 +303,7 @@ class AnimeRelatedSliver extends StatelessWidget {
               itemBuilder: (context, index) => _book(context, books[index]),
             ),
           ],
-        if (!series.truncated && series.books.isEmpty && sequence.isEmpty && series.moviesOva.isEmpty && others.isEmpty)
+        if (!series.truncated && series.books.isEmpty && shown.isEmpty)
           const SliverToBoxAdapter(
             child: CampusActivityEmpty(title: '暂无关联作品', icon: CampusIcons.library),
           ),

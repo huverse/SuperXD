@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_clock.dart';
@@ -9,11 +10,10 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
-import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_collection.dart';
-import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart' show animeEpisodeLabel, animePositionLabel;
 
-enum _Action { resume, detail, sources, delete, deleteSeries }
+enum _Action { detail, sources, follow, delete, deleteSeries }
 
 class AnimeHistoryRow extends StatelessWidget {
   const AnimeHistoryRow({
@@ -26,6 +26,7 @@ class AnimeHistoryRow extends StatelessWidget {
     required this.onSelect,
     required this.onDetail,
     required this.onSources,
+    this.onFollow,
     required this.onDelete,
     required this.onDeleteSeries,
   });
@@ -35,9 +36,9 @@ class AnimeHistoryRow extends StatelessWidget {
   final String source;
   // null 表示普通模式，false 才是多选模式下的未选中。
   final bool? selected;
-  final VoidCallback? onTap, onSelect, onDetail, onSources, onDelete, onDeleteSeries;
+  final VoidCallback? onTap, onSelect, onDetail, onSources, onFollow, onDelete, onDeleteSeries;
 
-  static const _cover = 56.0;
+  static const _cover = 48.0;
   static const titleInset = _cover + CampusGap.medium * 2;
 
   static String titleOf(AnimeWatchProgress row) {
@@ -56,9 +57,9 @@ class AnimeHistoryRow extends StatelessWidget {
     final item = await showCampusMenu<_Action>(
       anchor,
       items: [
-        const CampusMenuItem(value: _Action.resume, label: '继续看', icon: CampusIcons.resume),
         if (onDetail != null) const CampusMenuItem(value: _Action.detail, label: '番剧详情', icon: CampusIcons.info),
         if (onSources != null) const CampusMenuItem(value: _Action.sources, label: '换番源看', icon: CampusIcons.route),
+        if (onFollow != null) const CampusMenuItem(value: _Action.follow, label: '加入追番', icon: CampusIcons.follow),
         const CampusMenuItem(value: _Action.delete, label: '删除这条', icon: CampusIcons.delete, destructive: true),
         const CampusMenuItem(
           value: _Action.deleteSeries,
@@ -70,12 +71,12 @@ class AnimeHistoryRow extends StatelessWidget {
     );
     if (!anchor.mounted) return;
     switch (item) {
-      case _Action.resume:
-        onTap?.call();
       case _Action.detail:
         onDetail?.call();
       case _Action.sources:
         onSources?.call();
+      case _Action.follow:
+        onFollow?.call();
       case _Action.delete:
         onDelete?.call();
       case _Action.deleteSeries:
@@ -110,50 +111,23 @@ class AnimeHistoryRow extends StatelessWidget {
     );
   }
 
-  Widget _status(BuildContext context, TextStyle? style) {
+  Widget _status(TextStyle? style) {
     final position = Duration(milliseconds: progress.positionMs);
     final duration = Duration(milliseconds: progress.durationMs);
-    final complete = progress.playbackCompleted;
-    final label = complete ? '看完' : animePositionLabel(position, duration);
     final time = formatCampusClock(progress.lastPlayedAt!);
-    final line = complete || duration <= Duration.zero
-        ? null
-        : AnimeProgressLine(
-            value: progress.positionMs / progress.durationMs,
-            label: '看到 ${position.inMinutes} 分钟，共 ${duration.inMinutes} 分钟',
-          );
-    final length = Text(label, style: style);
-    final played = Text(time, style: style);
+    final played = animePositionLabel(position, Duration.zero);
+    final full = progress.playbackCompleted ? '看完 · $time' : '${animePositionLabel(position, duration)} · $time';
     return LayoutBuilder(
       builder: (context, box) {
-        final needed =
-            campusTextWidth(context, label, style: style) +
-            campusTextWidth(context, time, style: style) +
-            CampusGap.small;
-        if (needed + (line == null ? 0 : 48) <= box.maxWidth) {
-          return Row(
-            spacing: CampusGap.small,
-            children: [
-              if (line != null) Expanded(child: line),
-              length,
-              if (line == null) const Spacer(),
-              played,
-            ],
-          );
-        }
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: CampusGap.tight,
-          children: [
-            ?line,
-            Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              spacing: CampusGap.small,
-              runSpacing: CampusGap.tight,
-              children: [length, played],
-            ),
-          ],
+        final candidates = [
+          full,
+          if (!progress.playbackCompleted) ...['看到$played · $time', '$played · $time'],
+        ];
+        final label = candidates.firstWhere(
+          (value) => campusTextWidth(context, value, style: style) <= box.maxWidth,
+          orElse: () => progress.playbackCompleted ? '看完' : '看到$played',
         );
+        return Text(label, style: style, semanticsLabel: full, maxLines: 1, overflow: TextOverflow.ellipsis);
       },
     );
   }
@@ -161,8 +135,7 @@ class AnimeHistoryRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
-    final theme = Theme.of(context).textTheme;
-    final secondary = theme.bodyMedium?.copyWith(
+    final secondary = Theme.of(context).textTheme.bodyMedium?.copyWith(
       color: palette.onSurfaceVariant,
       fontFeatures: const [FontFeature.tabularFigures()],
     );
@@ -170,12 +143,22 @@ class AnimeHistoryRow extends StatelessWidget {
     final selecting = selected != null;
     final cover = Padding(
       padding: const EdgeInsets.symmetric(horizontal: CampusGap.medium),
-      child: AnimeCollectionCover(subject: progress.subject, width: _cover),
+      child: AnimeCollectionCover(
+        subject: progress.subject,
+        width: _cover,
+        progress: !progress.playbackCompleted && progress.durationMs > 0
+            ? progress.positionMs / progress.durationMs
+            : null,
+      ),
     );
-    return CampusSwipeAction(
-      label: '删除',
-      semanticLabel: '$title，$_episode',
-      onAction: selecting ? null : onDelete,
+    // [人工决策-2026-12-30 23:24:11] D2 不再左滑删除。单删的菜单和读屏操作共用撤销入口。
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      label: '$title，$_episode',
+      customSemanticsActions: selecting || onDelete == null
+          ? null
+          : {const CustomSemanticsAction(label: '删除'): onDelete!},
       child: Semantics(
         selected: selected,
         button: true,
@@ -184,9 +167,8 @@ class AnimeHistoryRow extends StatelessWidget {
           child: InkWell(
             onTap: onTap,
             onLongPress: selecting ? null : onSelect,
-            child: Container(
-              constraints: const BoxConstraints(minHeight: 88),
-              padding: const EdgeInsets.symmetric(vertical: CampusGap.small),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: CampusGap.medium),
               child: Row(
                 children: [
                   selecting || onDetail == null
@@ -199,34 +181,30 @@ class AnimeHistoryRow extends StatelessWidget {
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
-                      spacing: CampusGap.tight,
                       children: [
+                        AnimeCollectionTitle(title),
+                        const SizedBox(height: CampusGap.tight),
                         Row(
+                          spacing: CampusGap.tight,
                           children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  AnimeCollectionTitle(title),
-                                  DotSeparatedText(_episode, style: secondary),
-                                  DotSeparatedText(source, style: secondary),
-                                ],
-                              ),
-                            ),
-                            SizedBox.square(
-                              dimension: kMinInteractiveDimension,
-                              child: AnimatedSwitcher(
-                                duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : campusListDuration,
-                                child: _trailing(context),
-                              ),
-                            ),
+                            Expanded(child: Text(_episode, maxLines: 1, overflow: TextOverflow.ellipsis, style: secondary)),
+                            if (source == '已下载')
+                              CampusIcon(CampusIcons.download, size: 14, color: palette.onSurfaceVariant, semanticLabel: source)
+                            else if (source == '番源已移除')
+                              Text(source, maxLines: 1, style: secondary?.copyWith(color: palette.attentionText)),
                           ],
                         ),
-                        Padding(
-                          padding: const EdgeInsets.only(right: CampusGap.medium),
-                          child: _status(context, secondary),
-                        ),
+                        const SizedBox(height: CampusGap.hairline),
+                        _status(secondary),
                       ],
+                    ),
+                  ),
+                  const SizedBox(width: CampusGap.tight),
+                  SizedBox.square(
+                    dimension: kMinInteractiveDimension,
+                    child: AnimatedSwitcher(
+                      duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : campusListDuration,
+                      child: _trailing(context),
                     ),
                   ),
                 ],

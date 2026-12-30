@@ -12,8 +12,10 @@ import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/gateway/anime/anime_bangumi_client.dart';
 import 'package:superxd/theme/campus_hero_backdrop.dart';
+import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_character_sheet.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
@@ -25,6 +27,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_source_sheet.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_search_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+import 'package:superxd/toolbox/toolbox_cover_seal.dart';
 import 'package:superxd/toolbox/toolbox_image.dart';
 
 import 'anime_ui_detail_follow.dart';
@@ -196,6 +199,7 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
   Future<AnimeSubjectsPage> searchSubjects(
     String query, {
     int offset = 0,
+    bool refresh = false,
     AnimeBangumiSearchQuery? structured,
     Future<void>? cancel,
   }) async {
@@ -287,7 +291,7 @@ Future<void> _show(WidgetTester tester, String label) async {
 }
 
 Future<void> _tap(WidgetTester tester, String label) async {
-  final finder = label == '续集' || label == '番外'
+  final finder = label == '番外'
       ? find.ancestor(of: find.text(label), matching: find.byType(ToolboxImageButton))
       : find.text(label);
   if (finder.hitTestable().evaluate().isEmpty) {
@@ -295,6 +299,14 @@ Future<void> _tap(WidgetTester tester, String label) async {
   }
   await tester.pumpAndSettle();
   await tester.tap(finder);
+  await tester.pumpAndSettle();
+}
+
+Future<void> _episodeMenu(WidgetTester tester) async {
+  final button = find.byTooltip('分集操作').first;
+  expect(tester.getSize(button).height, greaterThanOrEqualTo(48));
+  expect(tester.getSize(button).width, greaterThanOrEqualTo(48));
+  await tester.tap(button);
   await tester.pumpAndSettle();
 }
 
@@ -354,15 +366,121 @@ void detailTests() {
     expect(find.text('暂无分集'), findsOneWidget);
   });
 
+  testWidgets('839、840 和 900 往返保留详情分栏、分页、纵向偏移与首访请求', (tester) async {
+    final workspace = _Workspace();
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.dispose);
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetViewPadding);
+    await animePump(
+      tester,
+      AnimeDetailPage(service: service, subject: _title(2), initialTab: AnimeDetailTab.reviews),
+      width: 839,
+      scale: 1,
+    );
+    final tabs = find.byType(AnimeDetailTabs);
+    final pages = tester.widget<AnimeDetailTabs>(tabs).controller;
+    final nested = find.byType(NestedScrollView);
+    final state = tester.state<NestedScrollViewState>(nested);
+    expect(pages.page, AnimeDetailTab.reviews.index);
+    expect(workspace.episodeRequests, isEmpty);
+    expect(workspace.commentRequests, [0]);
+    await tester.scrollUntilVisible(
+      find.text('加载更多吐槽'),
+      450,
+      scrollable: find.descendant(of: tabs, matching: find.byType(Scrollable)).last,
+    );
+    await _tap(tester, '加载更多吐槽');
+    expect(workspace.commentRequests, [0, 20]);
+    expect(find.text('番剧吐槽 20'), findsOneWidget);
+    state.innerController.jumpTo(260);
+    await tester.pumpAndSettle();
+    final offset = state.innerController.offset;
+    expect(offset, 260);
+    for (final (width, inset) in [(840.0, 0.0), (900.0, 0.0), (839.0, 0.0), (840.0, 1.0), (840.0, 0.0)]) {
+      tester.view.physicalSize = Size(width, 800);
+      tester.view.padding = FakeViewPadding(right: inset);
+      tester.view.viewPadding = FakeViewPadding(right: inset);
+      await tester.pumpAndSettle();
+      expect(tester.state<NestedScrollViewState>(nested), same(state));
+      expect(tester.widget<AnimeDetailTabs>(tabs).controller, same(pages));
+      expect(pages.page, AnimeDetailTab.reviews.index);
+      expect(state.innerController.offset, closeTo(offset, .01));
+      expect(workspace.commentRequests, [0, 20]);
+      expect(workspace.episodeRequests, isEmpty);
+      expect(workspace.subjects, [2]);
+      final wide = width - inset >= 840;
+      expect(tester.getRect(nested).left, wide ? greaterThan(0) : equals(0));
+      final extent = state.outerController.position.maxScrollExtent;
+      expect(extent, wide ? equals(0) : greaterThan(0));
+      expect(state.outerController.offset, closeTo(extent, .01));
+      expect(tester.takeException(), isNull);
+    }
+    await _tap(tester, '概览');
+    expect(workspace.episodeRequests, isEmpty, reason: '经过的分集页仍是骨架');
+    await _tap(tester, '分集');
+    await _tap(tester, '加载更多分集');
+    await _tap(tester, '吐槽');
+    expect(state.innerController.offset, closeTo(offset, .01));
+    tester.view.physicalSize = const Size(839, 800);
+    await tester.pumpAndSettle();
+    await _tap(tester, '分集');
+    expect(find.text('合成分集 3'), findsOneWidget);
+    expect(workspace.episodeRequests, [0, 3]);
+    expect(workspace.commentRequests, [0, 20]);
+  });
+
+  testWidgets('双栏左右独立滚动，右侧主按钮固定避让提示条', (tester) async {
+    final workspace = _Workspace();
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.dispose);
+    await animePump(
+      tester,
+      AnimeDetailPage(service: service, subject: _title(2), initialTab: AnimeDetailTab.reviews),
+      width: 900,
+      height: 260,
+    );
+    final hero = find.byType(AnimeDetailHero);
+    final primary = find.byType(AnimeDetailPrimary);
+    final nested = find.byType(NestedScrollView);
+    final state = tester.state<NestedScrollViewState>(nested);
+    final start = tester.getRect(primary);
+    expect(start.bottomRight, const Offset(884, 244));
+    expect(start.left, greaterThan(tester.getRect(nested).left));
+    final top = tester.getTopLeft(hero).dy;
+    await tester.dragFrom(Offset(tester.getCenter(hero).dx, 174), const Offset(0, -110));
+    await tester.pumpAndSettle();
+    final left = tester.getTopLeft(hero).dy;
+    expect(left, lessThan(top));
+    expect(state.innerController.offset, 0);
+    expect(tester.getRect(primary), start);
+    await tester.drag(nested, const Offset(0, -100));
+    await tester.pumpAndSettle();
+    expect(state.innerController.offset, greaterThan(0));
+    expect(tester.getTopLeft(hero).dy, left);
+    expect(tester.getSize(primary), const Size.square(52));
+    expect(tester.getRect(primary).bottomRight, start.bottomRight);
+    showCampusToast(tester.element(primary), '提示条避让');
+    await tester.pumpAndSettle();
+    expect(tester.getRect(find.text('提示条避让')).bottom, lessThan(start.top));
+    await tester.tap(find.text('提示条避让'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('详情分享只保留顶栏入口，关联作品为空显示统一插画', (tester) async {
     final workspace = await _pump(tester);
     workspace.graph = const AnimeSeries(watchOrder: [], books: [], truncated: false);
+    final original = find.text(_title(2).title);
+    expect(tester.widget<Text>(original).maxLines, 1);
+    expect(find.ancestor(of: original, matching: find.byType(TextButton)), findsNothing);
     await _tap(tester, '关联');
     expect(find.descendant(of: find.byType(CampusActivityEmpty), matching: find.text('暂无关联作品')), findsOneWidget);
     expect(find.byTooltip('分享番剧'), findsOneWidget);
     await tester.tap(find.byTooltip('更多操作'));
     await tester.pumpAndSettle();
     expect(find.text('复制番名'), findsOneWidget);
+    expect(find.text('复制原名'), findsOneWidget);
     expect(find.text('分享'), findsNothing);
   });
 
@@ -408,12 +526,12 @@ void detailTests() {
     await _tap(tester, '分集');
     expect(workspace.discussions, isEmpty);
     expect(find.text('合成简介 0'), findsOneWidget);
-    expect(find.text('00:24:00'), findsOneWidget);
+    expect(findDotted('24分', containing: true), findsOneWidget);
+    expect(findDotted('6条评论', containing: true), findsOneWidget);
     workspace.failComments = true;
-    final button = find.byTooltip('6 条评论');
-    expect(tester.getSize(button).height, greaterThanOrEqualTo(48));
-    await tester.tap(button);
-    await tester.pumpAndSettle();
+    await _episodeMenu(tester);
+    expect(workspace.discussions, isEmpty);
+    await _tap(tester, '看评论');
     expect(find.text('评论加载失败'), findsOneWidget);
     expect(errors.single, contains('action=episode_comments errorType=StateError'));
     workspace.failComments = false;
@@ -447,8 +565,10 @@ void detailTests() {
     await tester.pumpAndSettle();
     expect(opened, isEmpty);
     expect(find.byType(AnimeSourceSheet), findsNothing);
-    await tester.tap(find.byTooltip('分集评论').first);
-    await tester.pumpAndSettle();
+    await _episodeMenu(tester);
+    expect(find.text('换番源看'), findsNothing);
+    expect(find.text('下载这一集'), findsNothing);
+    await _tap(tester, '看评论');
     expect(workspace.discussions, [11]);
     expect(find.text('评论可能剧透'), findsOneWidget);
     expect(find.text('本集讨论 11'), findsNothing);
@@ -486,8 +606,8 @@ void detailTests() {
     await mark(1, '标为看过');
     expect(workspace.progress['ep:main:1']!.completed, isTrue);
     expect(workspace.progress['ep:main:1']!.lastPlayedAt, isNull);
-    await tester.tap(find.byTooltip('分集评论').first);
-    await tester.pumpAndSettle();
+    await _episodeMenu(tester);
+    await _tap(tester, '看评论');
     expect(find.text('本集讨论 1'), findsOneWidget);
     await tester.tap(find.byTooltip('关闭').first);
     await tester.pumpAndSettle();
@@ -554,6 +674,12 @@ void detailTests() {
     await animePump(tester, AnimeDetailPage(service: service, subject: _title(2)));
     await _tap(tester, '分集');
     expect(find.byTooltip('已下载'), findsNothing);
+    await tester.longPress(find.text('测试集 3'));
+    await tester.pumpAndSettle();
+    expect(find.text('换番源看'), findsOneWidget);
+    expect(find.text('下载这一集'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
     workspace.downloadTasks.add(
       AnimeDownloadItem(
         taskKey: 'saved',
@@ -569,6 +695,17 @@ void detailTests() {
     workspace.changes.add(null);
     await tester.pumpAndSettle();
     expect(find.byTooltip('已下载'), findsOneWidget);
+    await _episodeMenu(tester);
+    expect(find.text('下载这一集'), findsNothing);
+    await _tap(tester, '换番源看');
+    final target = tester.widget<AnimeSourceSheet>(find.byType(AnimeSourceSheet)).target!;
+    expect(target.episodeId, 'ep:main:3');
+    expect(target.bangumiEpisodeId, 3);
+    expect(target.seasonId, 's1');
+    expect(opened, isEmpty);
+    expect(workspace.checked, isEmpty);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
     await _tap(tester, '测试集 3');
     expect(workspace.checked, ['saved']);
     expect(opened.single.offlinePath, 'offline.mp4');
@@ -649,8 +786,10 @@ void detailTests() {
       truncated: false,
     );
     await _tap(tester, '关联');
-    expect(find.text('前传'), findsOneWidget);
-    expect(find.text('续集'), findsNothing);
+    expect(find.text('观看顺序'), findsOneWidget);
+    expect(find.text('前传与续集'), findsNothing);
+    expect(find.text(_title(1).displayTitle), findsOneWidget);
+    expect(find.text(_title(3).displayTitle), findsNothing);
     await _show(tester, '番外');
     expect(find.text('番外'), findsOneWidget);
     await _tap(tester, '番外');
@@ -699,14 +838,24 @@ void detailTests() {
     expect(find.byType(CampusHeroBackdrop), findsOneWidget);
     expect(find.descendant(of: find.byType(CampusModuleBar), matching: find.text('蓝色星轨第 2 部')), findsNothing);
     _layout(tester);
-    await _tap(tester, '展开简介');
-    expect(find.text('收起简介'), findsOneWidget);
+    final summary = find.text(_title(2).summary);
+    expect(find.byTooltip('展开简介'), findsOneWidget);
+    expect(tester.widget<Text>(summary).maxLines, 3);
+    await tester.tap(summary);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('收起简介'), findsOneWidget);
+    expect(tester.widget<Text>(summary).maxLines, isNull);
     await tester.drag(find.byType(CustomScrollView).last, const Offset(0, -260));
     await tester.pumpAndSettle();
     expect(find.descendant(of: find.byType(CampusModuleBar), matching: find.text('蓝色星轨第 2 部')), findsOneWidget);
     _layout(tester);
-    await _tap(tester, '收起简介');
-    expect(find.text('展开简介'), findsOneWidget);
+    final collapse = find.byTooltip('收起简介');
+    await Scrollable.ensureVisible(tester.element(collapse), alignment: .5);
+    await tester.pumpAndSettle();
+    await tester.tap(collapse);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('展开简介'), findsOneWidget);
+    expect(tester.widget<Text>(summary).maxLines, 3);
   });
 
   testWidgets('概览点标签进入搜索，点结果打开对应番剧', (tester) async {
@@ -758,6 +907,13 @@ void detailTests() {
     final errors = _captureErrors();
     workspace.failedProfile = true;
     await _tap(tester, '角色');
+    expect(
+      find.descendant(
+        of: find.byType(AnimePortrait),
+        matching: find.byWidgetPredicate((widget) => widget is CampusIcon && widget.icon == CampusIcons.account),
+      ),
+      findsOneWidget,
+    );
     await _tap(tester, '主角甲');
     expect(find.byType(AnimeCharacterSheet), findsOneWidget);
     expect(find.text('角色资料加载失败'), findsOneWidget);
@@ -777,9 +933,14 @@ void detailTests() {
   testWidgets('系列顺序保留前传、本篇与续集，支持直达关联番剧', (tester) async {
     final workspace = await _pump(tester);
     await _tap(tester, '关联');
-    expect(find.text('前传'), findsOneWidget);
+    expect(find.text('观看顺序'), findsOneWidget);
     expect(find.text('当前'), findsOneWidget);
-    expect(find.text('续集'), findsOneWidget);
+    expect(find.text('前传与续集'), findsNothing);
+    expect(find.text('暂无关联作品'), findsNothing);
+    for (final id in [1, 2, 3]) {
+      final title = find.descendant(of: find.byType(AnimeDetailTabs), matching: find.text(_title(id).displayTitle));
+      expect(title, findsOneWidget);
+    }
     final ys = [1, 2, 3].map(
       (id) => tester
           .getCenter(
@@ -789,8 +950,40 @@ void detailTests() {
     );
     expect(ys, orderedEquals(ys.toList()..sort()));
     _layout(tester);
-    await _tap(tester, '续集');
+    await _tap(tester, _title(3).displayTitle);
     expect(workspace.subjects, [2, 3]);
+  });
+
+  testWidgets('观看顺序未展示时不误删前传，展示时保留未排入顺序的续集并跨分区去重', (tester) async {
+    for (final showOrder in [false, true]) {
+      final workspace = _Workspace()
+        ..graph = AnimeSeries(
+          watchOrder: [_title(1), if (showOrder) _title(2)],
+          prequels: [_title(1)],
+          sequels: [_title(3)],
+          moviesOva: [_title(3), _title(4)],
+          sideStories: [_title(4)],
+          books: const [],
+          truncated: true,
+        );
+      final service = AnimeService(workspace: workspace);
+      addTearDown(service.dispose);
+      await animePump(
+        tester,
+        AnimeDetailPage(key: UniqueKey(), service: service, subject: _title(2), initialTab: AnimeDetailTab.relations),
+        height: 1500,
+        scale: 1,
+      );
+      expect(find.text('观看顺序'), showOrder ? findsOneWidget : findsNothing);
+      expect(find.text('前传与续集'), findsOneWidget);
+      expect(find.text('系列较长，只显示一部分'), findsOneWidget);
+      expect(find.text('前传'), showOrder ? findsNothing : findsOneWidget);
+      expect(find.text('续集'), findsOneWidget);
+      expect(find.text('番外与其他'), findsNothing);
+      for (final id in [1, 3, 4]) {
+        expect(find.text(_title(id).displayTitle), findsOneWidget);
+      }
+    }
   });
 
   testWidgets('漫画未开放时复制书名，原作轻小说独立展示', (tester) async {
@@ -933,11 +1126,18 @@ void detailTests() {
       );
     });
     await _tap(tester, '关联');
-    await _show(tester, '前传与续集');
-    expect(find.text('前传'), findsNWidgets(2));
+    expect(find.text('观看顺序'), findsOneWidget);
+    expect(find.text('前传与续集'), findsNothing);
+    for (final id in [4, 1, 3]) {
+      expect(find.text(_title(id).displayTitle), findsOneWidget);
+    }
     await _show(tester, '原作');
     expect(find.text('原作'), findsOneWidget);
     expect(find.text('合成原作'), findsOneWidget);
+    expect(
+      find.byWidgetPredicate((widget) => widget is ToolboxCoverSeal && widget.title == '合成原作'),
+      findsOneWidget,
+    );
     await _tap(tester, '制作人员');
     expect(find.text('制作甲'), findsNWidgets(2));
     expect(find.text('导演'), findsOneWidget);

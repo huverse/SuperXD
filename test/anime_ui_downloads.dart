@@ -879,6 +879,9 @@ void downloadsTests() {
       queue.recoveryAvailable = false;
       await _press(tester, find.byTooltip('继续下载'));
       expect(find.byTooltip('关闭选源'), findsOneWidget);
+      final close = find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '关闭选源');
+      expect(tester.getSize(close), const Size.square(kMinInteractiveDimension));
+      expect(tester.widget<AnimeSourceSheet>(find.byType(AnimeSourceSheet)).target?.episodeId, 'ep1');
       await _press(tester, find.byTooltip('关闭选源'));
       expect(queue.actions, ['recover/task1']);
     },
@@ -893,6 +896,7 @@ void downloadsTests() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
     expect(find.byTooltip('关闭选源'), findsOneWidget);
+    expect(tester.widget<AnimeSourceSheet>(find.byType(AnimeSourceSheet)).target?.episodeId, 'ep1');
     await _press(tester, find.byTooltip('关闭选源'));
     expect(queue.actions, isEmpty);
     expect(find.byTooltip('重新选源'), findsOneWidget);

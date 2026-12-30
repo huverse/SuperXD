@@ -22,6 +22,16 @@ class FakeAnimeWorkspace extends Fake implements AnimeWorkspacePort {
   Future<AnimeFollowRecord?> loadFollow(String subjectId) async => null;
 
   @override
+  Future<AnimeFollowStatus?> addWishIfMissing(AnimeSubject subject, {required DateTime requestedAt}) async {
+    final previous = await loadFollow(subject.subjectId);
+    if (previous != null && previous.status != AnimeFollowStatus.none) return previous.status;
+    await saveFollow(AnimeFollowRecord(
+      subjectId: subject.subjectId, subject: subject, status: AnimeFollowStatus.wish, updatedAt: requestedAt,
+    ));
+    return null;
+  }
+
+  @override
   Future<Map<String, AnimeFollowStatus>> loadFollowStatuses(Set<String> subjectIds) async => {
     for (final id in subjectIds) if (await loadFollow(id) case final record?) id: record.status,
   };
@@ -38,6 +48,20 @@ class FakeAnimeWorkspace extends Fake implements AnimeWorkspacePort {
 
   @override
   Future<List<AnimeWatchProgress>> listHistory({String keyword = '', int offset = 0, int limit = 50}) async => [];
+
+  @override
+  Future<Map<String, AnimeTimelineProgress>> loadTimelineProgress(Set<String> subjectIds) async {
+    final result = <String, AnimeTimelineProgress>{};
+    for (final row in await listHistory()) {
+      if (subjectIds.contains(row.subjectId) && row.lastPlayedAt != null) {
+        result.putIfAbsent(row.subjectId, () => (latest: row, resume: row.playbackCompleted ? null : row));
+      }
+    }
+    return result;
+  }
+
+  @override
+  Future<Map<String, AnimeWatchProgress?>> loadTrackingProgress(String subjectId, Set<String> episodeIds) async => {};
 
   @override
   Future<AnimeWorkspaceStats> stats() async => const AnimeWorkspaceStats();

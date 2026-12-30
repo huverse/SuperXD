@@ -22,6 +22,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart' show AnimeService;
 import 'package:superxd/toolbox/cinema/anime/anime_shelf.dart' show AnimePosterDensity;
+import 'package:superxd/toolbox/toolbox_cover_seal.dart';
 import 'package:superxd/toolbox/toolbox_image.dart';
 
 export 'package:superxd/toolbox/cinema/anime/anime_shelf.dart' show AnimePosterDensity;
@@ -229,23 +230,47 @@ ToolboxRemoteImage animePosterProvider(
 
 /// 父级给尺寸和裁剪形状，同一张海报的占位、加载和失败态保持布局不变。
 class AnimePosterImage extends StatefulWidget {
-  const AnimePosterImage({super.key, required this.url, this.fallbackUrl});
+  const AnimePosterImage({
+    super.key,
+    required this.url,
+    this.fallbackUrl,
+    this.title = '',
+    this.placeholderIcon,
+    this.fullTitle = false,
+    this.padding = EdgeInsets.zero,
+  });
 
-  factory AnimePosterImage.cover(AnimeSubject? subject, {bool large = false}) {
-    if (subject == null) return const AnimePosterImage(url: '');
-    final candidates = {
-      if (large) subject.coverLargeUrl else subject.coverMediumUrl,
-      if (large) subject.coverMediumUrl else subject.coverLargeUrl,
-      subject.coverUrl,
+  factory AnimePosterImage.cover(
+    AnimeSubject? subject, {
+    bool large = false,
+    bool allowImages = true,
+    bool fullTitle = false,
+    EdgeInsets padding = EdgeInsets.zero,
+  }) {
+    // 授权只决定能否提供候选地址。片名始终留给占位图，禁图时也能认出番剧。
+    final candidates = <String>{
+      if (subject != null && allowImages) ...[
+        if (large) subject.coverLargeUrl else subject.coverMediumUrl,
+        if (large) subject.coverMediumUrl else subject.coverLargeUrl,
+        subject.coverUrl,
+      ],
     }..remove('');
     return AnimePosterImage(
       url: candidates.firstOrNull ?? '',
       fallbackUrl: candidates.elementAtOrNull(1),
+      title: subject?.displayTitle ?? '',
+      fullTitle: fullTitle,
+      padding: padding,
     );
   }
 
   final String url;
   final String? fallbackUrl;
+  final String title;
+  final bool fullTitle;
+  final EdgeInsets padding;
+  /// 头像与截图沿用各自的图标，无需绘制片名。
+  final IconData? placeholderIcon;
 
   ToolboxRemoteImage provider(BuildContext context, double width, double height) =>
       animePosterProvider(context, url: url, fallbackUrl: fallbackUrl, width: width, height: height);
@@ -274,17 +299,75 @@ class _AnimePosterImageState extends State<AnimePosterImage> {
     super.dispose();
   }
 
+  Widget _fade(BuildContext context, Widget background, Widget child) {
+    if (!CampusMotion.allowed(context)) return child;
+    return TweenAnimationBuilder<double>(
+      key: ValueKey(('poster', widget.title)),
+      duration: const Duration(milliseconds: 160),
+      tween: Tween(begin: 0, end: 1),
+      builder: (context, opacity, image) => opacity == 1
+          ? image!
+          : Stack(
+              fit: StackFit.expand,
+              children: [background, Opacity(opacity: opacity, child: image)],
+            ),
+      child: child,
+    );
+  }
+
+  Widget _fallback(BuildContext context, Widget background) {
+    if (widget.placeholderIcon != null) return background;
+    final title = widget.title;
+    if (!widget.fullTitle || title.trim().isEmpty) {
+      return _fade(context, background, ToolboxCoverSeal(
+        title: title, fallbackGlyph: '番', largeMinWidth: 80, padding: widget.padding,
+      ));
+    }
+    final palette = CampusPalette.of(context);
+    final style = Theme.of(context).textTheme.bodyMedium!.copyWith(
+      color: palette.onSurface, fontWeight: FontWeight.w600, fontSize: CampusFontSize.secondary, height: 1.25,
+    );
+    return _fade(context, background, DecoratedBox(
+      decoration: ToolboxCoverSeal.decoration(palette, title),
+      child: Padding(
+        padding: widget.padding,
+        child: LayoutBuilder(builder: (context, bounds) {
+          final height = campusTextHeight(context, '字', style: style);
+          return Center(
+            child: Text(
+              title,
+              style: style,
+              textAlign: TextAlign.center,
+              maxLines: (bounds.maxHeight / height).floor().clamp(1, 3),
+              overflow: TextOverflow.ellipsis,
+            ),
+          );
+        }),
+      ),
+    ));
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
-    final placeholder = ColoredBox(
-      color: palette.outlineSubtle,
-      child: Center(child: CampusIcon(CampusIcons.cinema, size: 24, color: palette.onSurfaceVariant)),
-    );
+    final icon = widget.placeholderIcon;
+    final placeholder = icon == null
+        ? DecoratedBox(decoration: ToolboxCoverSeal.decoration(palette, widget.title))
+        : ColoredBox(
+            color: palette.surfaceSelected,
+            child: Center(child: CampusIcon(icon, size: 24, color: palette.onSurfaceVariant)),
+          );
     final access = context.dependOnInheritedWidgetOfExactType<_PosterAccess>();
     if (widget.url.isEmpty || access == null || !access.active || !TickerMode.valuesOf(context).enabled) {
       _register(null);
-      return placeholder;
+      _provider = null;
+      _loaded = null;
+      // 路由暂时隐藏时仍可能再次收到原图，不能闪出字层或参与失败统计。
+      if (widget.url.isNotEmpty && access != null && (!access.scope.widget.active ||
+          access.scope._route?.isCurrent == false || !TickerMode.valuesOf(context).enabled)) {
+        return placeholder;
+      }
+      return _fallback(context, placeholder);
     }
     final scope = access.scope;
     return LayoutBuilder(builder: (context, box) {
@@ -294,38 +377,27 @@ class _AnimePosterImageState extends State<AnimePosterImage> {
         _loaded = null;
       }
       final urls = [provider.url, ?provider.fallbackUrl];
-      final native = scope._canOffer && urls.any((raw) => Uri.tryParse(raw)?.authority == 'lain.bgm.tv');
+      final native = icon == null && scope._canOffer && urls.any((raw) => Uri.tryParse(raw)?.authority == 'lain.bgm.tv');
       _relayCandidate = native && urls.any((raw) => animeCoverRelayUri(Uri.parse(raw)) != null);
       _register(native ? scope : null);
-      if (provider.url.isEmpty) return placeholder;
+      if (provider.url.isEmpty) return _fallback(context, placeholder);
       return Image(
+        key: ValueKey(provider),
         image: provider,
         fit: BoxFit.cover,
         excludeFromSemantics: true,
         frameBuilder: (context, child, frame, synchronous) {
           if (frame == null) return placeholder;
           _loaded = true;
-          if (synchronous || !CampusMotion.allowed(context)) return child;
-          return TweenAnimationBuilder<double>(
-            duration: const Duration(milliseconds: 160),
-            tween: Tween(begin: 0, end: 1),
-            builder: (context, opacity, image) => opacity == 1
-                ? image!
-                : Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      placeholder,
-                      Opacity(opacity: opacity, child: image),
-                    ],
-                  ),
-            child: child,
-          );
+          return synchronous ? child : _fade(context, placeholder, child);
         },
-        errorBuilder: (_, error, _) {
-          if (error is RequestAbortedException || error is CampusHttpPrivateAddress) return placeholder;
-          _loaded ??= false;
-          _page?._checkFailures();
-          return placeholder;
+        errorBuilder: (context, error, _) {
+          if (_provider != provider || error is RequestAbortedException) return placeholder;
+          if (error is! CampusHttpPrivateAddress && scope._canRequest()) {
+            _loaded ??= false;
+            _page?._checkFailures();
+          }
+          return _fallback(context, placeholder);
         },
       );
     });
@@ -347,7 +419,6 @@ class _AnimeFollowBadgesState extends State<AnimeFollowBadges> {
   Set<String> _ids = const {};
   final _statuses = <String, AnimeFollowStatus>{};
   int _revision = -1;
-  int _loadedRevision = -1;
   int _ticket = 0;
 
   @override
@@ -363,7 +434,7 @@ class _AnimeFollowBadgesState extends State<AnimeFollowBadges> {
     if (oldWidget.service != widget.service) {
       oldWidget.service.removeListener(_changed);
       widget.service.addListener(_changed);
-      _revision = _loadedRevision = -1;
+      _revision = -1;
     }
     _read();
   }
@@ -375,28 +446,29 @@ class _AnimeFollowBadgesState extends State<AnimeFollowBadges> {
   }
 
   void _changed() {
-    if (widget.service.followRevision != _revision) _read();
+    if (widget.service.followRevision != _revision) setState(_read);
   }
 
   void _read() {
     final ids = {for (final subject in widget.subjects) subject.subjectId};
     final revision = widget.service.followRevision;
     if (revision == _revision && setEquals(ids, _ids)) return;
-    final refresh = revision != _loadedRevision;
+    // 追番变更后先撤下旧结果。未知和已确认未追不可混用，特别是历史菜单的加入入口。
+    if (revision != _revision) _statuses.clear();
     _revision = revision;
     _ids = ids;
     _statuses.removeWhere((id, _) => !ids.contains(id));
-    final missing = refresh ? ids : ids.difference(_statuses.keys.toSet());
+    final missing = ids.difference(_statuses.keys.toSet());
     final ticket = ++_ticket;
     if (missing.isNotEmpty) unawaited(_load(missing, ticket));
   }
 
   Future<void> _load(Set<String> ids, int ticket) async {
     try {
+      final generation = widget.service.dataGeneration;
       final statuses = await widget.service.followStatuses(ids);
-      if (!mounted || ticket != _ticket) return;
+      if (!mounted || ticket != _ticket || generation != widget.service.dataGeneration) return;
       setState(() {
-        _loadedRevision = _revision;
         for (final id in ids) {
           _statuses[id] = statuses[id] ?? AnimeFollowStatus.none;
         }
@@ -422,7 +494,7 @@ extension AnimeFollowStatusStyle on AnimeFollowStatus {
   };
 
   Color colorOf(CampusPalette palette) => switch (this) {
-    AnimeFollowStatus.watching => palette.accent,
+    AnimeFollowStatus.watching => palette.navAccent,
     AnimeFollowStatus.wish => palette.tagColors[1],
     AnimeFollowStatus.watched => palette.tagColors[2],
     AnimeFollowStatus.none || AnimeFollowStatus.onHold => palette.onSurfaceVariant,
@@ -484,6 +556,7 @@ class AnimePosterGrid extends StatelessWidget {
     this.onToggle,
     this.onLongPress,
     this.progressOf,
+    this.subtitleOf,
   });
 
   final AnimeService service;
@@ -497,6 +570,8 @@ class AnimePosterGrid extends StatelessWidget {
   final ValueChanged<AnimeSubject>? onToggle;
   final ValueChanged<AnimeSubject>? onLongPress;
   final String? Function(AnimeSubject)? progressOf;
+  /// 返回 null 沿用年份；空串表示此栏没有可用的副行。
+  final String? Function(AnimeSubject)? subtitleOf;
 
   @override
   Widget build(BuildContext context) {
@@ -523,6 +598,7 @@ class AnimePosterGrid extends StatelessWidget {
             selected: selection?.contains(subject.subjectId),
             status: statuses[subject.subjectId] ?? AnimeFollowStatus.none,
             progress: density == AnimePosterDensity.grid ? progressOf?.call(subject)?.trim() : null,
+            subtitle: density == AnimePosterDensity.cover ? null : subtitleOf?.call(subject),
             onTap: () => tap?.call(subject),
             onLongPress: onLongPress == null ? null : () => onLongPress!(subject),
           );
@@ -542,6 +618,7 @@ class _Poster extends StatelessWidget {
     required this.selected,
     required this.status,
     required this.progress,
+    required this.subtitle,
     required this.onTap,
     required this.onLongPress,
   });
@@ -553,6 +630,7 @@ class _Poster extends StatelessWidget {
   final bool? selected;
   final AnimeFollowStatus status;
   final String? progress;
+  final String? subtitle;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
 
@@ -562,7 +640,7 @@ class _Poster extends StatelessWidget {
     final title = subject.displayTitle.isEmpty ? '未命名番剧' : subject.displayTitle;
     final compact = density == AnimePosterDensity.cover;
     final year = compact || subject.airDate == null ? '' : campusInstant(subject.airDate).year.toString();
-    final subtitle = (progress?.isNotEmpty ?? false) ? progress! : year;
+    final caption = (progress?.isNotEmpty ?? false) ? progress! : subtitle ?? year;
     final tile = ToolboxImageButton(
       onTap: onTap,
       child: Column(
@@ -576,16 +654,17 @@ class _Poster extends StatelessWidget {
             ),
             if (density == AnimePosterDensity.grid)
               Text(
-                subtitle,
+                caption,
                 style: Theme.of(context).textTheme.bodyMedium,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               )
             else ...[
               _InfoLine([
+                if (subtitle != null && caption.isNotEmpty) caption,
                 if (subject.metaTags.isNotEmpty) subject.metaTags.first,
                 if (subject.totalEpisodes > 0) '${subject.totalEpisodes} 话',
-                if (year.isNotEmpty) year,
+                if (subtitle == null && year.isNotEmpty) year,
               ]),
               _InfoLine(subject.tags.where((tag) => tag != subject.metaTags.firstOrNull && tag != year).take(2)),
             ],
@@ -616,24 +695,35 @@ class _Poster extends StatelessWidget {
     final palette = CampusPalette.of(context);
     const radius = ToolboxImageButton.borderRadius;
     const inset = CampusGap.tight;
+    final ranked = rank != null;
+    final hasStatus = status != AnimeFollowStatus.none;
+    final selectAtBottom = ranked && selected != null;
+    final top = ranked ? _RankBadge.heightOf(context) : (hasStatus || selected != null ? 24.0 : 0.0);
+    final bottom = score.isEmpty ? 0.0 : AnimePosterScore.heightOf(context);
     return ClipRRect(
       borderRadius: radius,
       child: Stack(
         fit: StackFit.expand,
         alignment: AlignmentDirectional.centerStart,
         children: [
-          AnimePosterImage.cover(allowImages ? subject : null),
+          AnimePosterImage.cover(
+            subject,
+            allowImages: allowImages,
+            fullTitle: density == AnimePosterDensity.cover,
+            padding: EdgeInsets.fromLTRB(
+              inset, top + inset, inset,
+              selectAtBottom && bottom < 24 ? 24 + inset : bottom + inset,
+            ),
+          ),
           PositionedDirectional(
             top: inset,
             start: inset,
             end: inset,
-            child: OverflowBar(
-              alignment: MainAxisAlignment.spaceBetween,
-              overflowSpacing: CampusGap.tight,
-              overflowAlignment: OverflowBarAlignment.start,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                if (rank != null) _RankBadge(rank!) else _SelectionMark(selected: selected),
-                if (status != AnimeFollowStatus.none)
+                if (ranked) Flexible(child: _RankBadge(rank!)) else _SelectionMark(selected: selected),
+                if (hasStatus)
                   DecoratedBox(
                     decoration: BoxDecoration(color: palette.surface, shape: BoxShape.circle),
                     child: SizedBox.square(
@@ -644,19 +734,22 @@ class _Poster extends StatelessWidget {
               ],
             ),
           ),
-          if (rank != null)
-            PositionedDirectional(
-              end: inset,
-              child: _SelectionMark(selected: selected),
-            ),
-          if (score.isNotEmpty)
+          if (score.isNotEmpty || selectAtBottom)
             PositionedDirectional(
               bottom: inset,
               start: inset,
               end: inset,
-              child: Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: AnimePosterScore(score: score),
+              child: Row(
+                spacing: CampusGap.tight,
+                children: [
+                  Expanded(
+                    child: Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: score.isEmpty ? null : AnimePosterScore(score: score),
+                    ),
+                  ),
+                  if (selectAtBottom) _SelectionMark(selected: selected),
+                ],
               ),
             ),
           DecoratedBox(
@@ -703,6 +796,10 @@ class _RankBadge extends StatelessWidget {
   const _RankBadge(this.rank);
   final int rank;
 
+  static double heightOf(BuildContext context) => 24 + campusLineGrowth(
+    context, style: Theme.of(context).textTheme.bodyMedium!.copyWith(fontWeight: FontWeight.w700),
+  );
+
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
@@ -719,10 +816,10 @@ class _RankBadge extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: CampusGap.small),
         child: SizedBox(
-          height: 24 + campusLineGrowth(context, style: style),
+          height: heightOf(context),
           child: Center(
             widthFactor: 1,
-            child: Text('#$rank', style: style, maxLines: 1, overflow: TextOverflow.ellipsis),
+            child: FittedBox(fit: BoxFit.scaleDown, child: Text('#$rank', style: style, maxLines: 1)),
           ),
         ),
       ),
@@ -742,14 +839,14 @@ class _SelectionMark extends StatelessWidget {
         : DecoratedBox(
             key: ValueKey(selected),
             decoration: BoxDecoration(
-              color: selected! ? palette.accent : palette.surface,
-              border: Border.all(color: selected! ? palette.accent : palette.outline, width: CampusGap.hairline),
+              color: selected! ? palette.accent : Colors.black.withAlpha((255 * .55).ceil()),
+              border: selected! ? null : Border.all(color: Colors.white, width: 1.5),
               shape: BoxShape.circle,
             ),
             child: SizedBox.square(
               dimension: 24,
               child: selected!
-                  ? Center(child: CampusIcon(CampusIcons.check, size: 16, color: palette.onPrimary))
+                  ? Center(child: CampusIcon(CampusIcons.check, size: 16, color: Colors.white))
                   : null,
             ),
           );
@@ -766,15 +863,20 @@ class AnimePosterScore extends StatelessWidget {
   const AnimePosterScore({super.key, required this.score});
   final String score;
 
+  static TextStyle _style(BuildContext context) => Theme.of(context).textTheme.bodyMedium!.copyWith(
+    color: Colors.white,
+    fontWeight: FontWeight.w700,
+    fontSize: CampusFontSize.secondary,
+    height: 1.2,
+    fontFeatures: const [FontFeature.tabularFigures()],
+  );
+
+  static double heightOf(BuildContext context) =>
+      campusTextHeight(context, '0.0', style: _style(context)) + 2 * CampusGap.hairline;
+
   @override
   Widget build(BuildContext context) {
-    final style = Theme.of(context).textTheme.bodyMedium!.copyWith(
-      color: Colors.white,
-      fontWeight: FontWeight.w700,
-      fontSize: CampusFontSize.secondary,
-      height: 1.2,
-      fontFeatures: const [FontFeature.tabularFigures()],
-    );
+    final style = _style(context);
     return DecoratedBox(
       decoration: BoxDecoration(
         color: Colors.black.withValues(alpha: MediaQuery.highContrastOf(context) ? 1 : .74),
@@ -792,7 +894,7 @@ class AnimePosterScore extends StatelessWidget {
                 if (width + 14 + CampusGap.tight <= box.maxWidth)
                   CampusIcon(CampusIcons.favorite, size: 14, color: CampusPalette.of(context).medalGold),
                 Flexible(
-                  child: Text(score, maxLines: 1, overflow: TextOverflow.ellipsis, style: style),
+                  child: FittedBox(fit: BoxFit.scaleDown, child: Text(score, maxLines: 1, style: style)),
                 ),
               ],
             );

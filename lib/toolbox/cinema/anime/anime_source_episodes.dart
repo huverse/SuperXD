@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals, setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show SliverConstraints;
 
@@ -18,7 +19,6 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_segmented.dart';
 import 'package:superxd/theme/campus_surface.dart';
-import 'package:superxd/theme/campus_tabs.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
@@ -26,7 +26,7 @@ import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_downloads_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
-import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart' show AnimeContent, AnimeProgressLine, AnimeWidth;
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart' show AnimeContent, AnimeProgressLine, AnimeTabs, AnimeWidth;
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_overlays.dart';
 
@@ -54,6 +54,189 @@ void _revealEpisode(
   });
 }
 
+/// 只保留当前段。播放器切到批量缓存时借用同一份状态和下载订阅。
+class _EpisodePageStatus extends ChangeNotifier {
+  _EpisodePageStatus(this.workspace, this.service, {bool offline = false})
+      : _generation = service?.dataGeneration,
+        _history = service?.historyRevision {
+    service?.addListener(_serviceChanged);
+    final port = service?.ports.downloads;
+    if (!offline && port != null) unawaited(_watchDownloads(port));
+  }
+
+  final AnimeWorkspacePort workspace;
+  final AnimeService? service;
+  final int? _generation;
+  int? _history;
+  bool _closed = false, _skip = false, _hidden = false;
+  int _revision = 0;
+  (String, String?, String)? _origin;
+  List<(String, String, String)> _ids = const [];
+  Map<String, AnimeWatchProgress?> _progress = const {};
+  Set<String> downloaded = const {};
+  StreamSubscription<void>? _subscription;
+  Timer? _refresh;
+
+  bool get _current => !_closed && service?.dataGeneration == _generation;
+  bool get _private => _skip || service?.settings.incognito == true;
+
+  AnimeWatchProgress? progressFor(AnimeEpisode? episode) {
+    if (episode == null || !_current || _private) return null;
+    final record = _progress[episode.episodeId];
+    if (record == null ||
+        record.subjectId != episode.subjectId ||
+        record.episodeId != episode.episodeId ||
+        record.seasonId != null && record.seasonId != episode.seasonId) {
+      return null;
+    }
+    return record;
+  }
+
+  void show({
+    required Iterable<AnimeEpisode> episodes,
+    required String sourceId,
+    required String? sourceDigest,
+    required String roadKey,
+    required bool skip,
+  }) {
+    if (!_current) return;
+    final origin = (sourceId, sourceDigest, roadKey);
+    final ids = [for (final item in episodes) (item.subjectId, item.seasonId, item.episodeId)];
+    final changed = _origin != origin || !listEquals(_ids, ids);
+    _skip = skip;
+    if (!changed && _hidden == _private) return;
+    _ids = ids;
+    _origin = origin;
+    unawaited(_readProgress());
+    if (changed) {
+      downloaded = const {};
+      _readDownloads(notify: false);
+    }
+  }
+
+  void _serviceChanged() {
+    if (!_current) {
+      _progress = const {};
+      downloaded = const {};
+      _stopDownloads();
+    } else {
+      if (_history == service?.historyRevision && _hidden == _private) return;
+      _history = service?.historyRevision;
+      unawaited(_readProgress());
+    }
+    notifyListeners();
+  }
+
+  Future<void> _readProgress() async {
+    final revision = ++_revision;
+    _progress = const {};
+    _hidden = _private;
+    if (_hidden || _ids.isEmpty) return;
+    try {
+      final rows = await workspace.loadTrackingProgress(_ids.first.$1, {for (final id in _ids) id.$3});
+      if (!_current || _private || revision != _revision) return;
+      _progress = rows;
+      notifyListeners();
+    } catch (error, stack) {
+      campusLog('[Anime] action=episode_progress errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
+  Future<void> _watchDownloads(AnimeDownloadsPort port) async {
+    try {
+      await port.downloadsReady();
+      if (!_current) return;
+      _subscription = port.downloadChanges.listen(
+        (_) {
+          // 首次发布即时可见。下载分片密集通知时只在窗口末尾再核对一次。
+          if (!_current || _refresh != null) return;
+          _readDownloads();
+          _refresh = Timer(const Duration(milliseconds: 500), () {
+            _refresh = null;
+            _readDownloads();
+          });
+        },
+        onError: (Object error, StackTrace stack) {
+          campusLog('[Anime] action=watch_downloads errorType=${error.runtimeType}\n$stack');
+        },
+      );
+      _readDownloads();
+    } catch (error, stack) {
+      campusLog('[Anime] action=downloads_ready errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
+  void _readDownloads({bool notify = true}) {
+    if (!_current || _subscription == null || _ids.isEmpty) return;
+    final port = service?.ports.downloads;
+    if (port == null) return;
+    final (sourceId, digest, road) = _origin!;
+    try {
+      final Set<String> done;
+      if (port case final AnimeOfflineIndexPort index) {
+        final offline = index.offlineIndex;
+        final stamp = DateTime.now().toUtc();
+        done = {
+          for (final (subjectId, seasonId, episodeId) in _ids)
+            if (offline.hasEpisode(AnimeWatchProgress(
+              subjectId: subjectId,
+              seasonId: seasonId,
+              episodeId: episodeId,
+              sourceId: sourceId,
+              sourceDigest: digest,
+              roadKey: road,
+              updatedAt: stamp,
+            ))) episodeId,
+        };
+      } else {
+        final ids = {for (final id in _ids) id.$3};
+        done = {
+          for (final task in port.downloadTasks)
+            if (task.state == AnimeDownloadState.completed &&
+                task.subject.subjectId == _ids.first.$1 &&
+                task.sourceId == sourceId && task.roadKey == road &&
+                task.sourceDigest == digest && ids.contains(task.episodeId))
+              task.episodeId,
+        };
+      }
+      if (setEquals(done, downloaded)) return;
+      downloaded = done;
+      if (notify) notifyListeners();
+    } catch (error, stack) {
+      campusLog('[Anime] action=episode_downloads errorType=${error.runtimeType}\n$stack');
+    }
+  }
+
+  void _stopDownloads() {
+    _refresh?.cancel();
+    unawaited(_subscription?.cancel().catchError((Object error, StackTrace stack) {
+      campusLog('[Anime] action=unsubscribe_downloads errorType=${error.runtimeType}\n$stack');
+    }));
+    _subscription = null;
+  }
+
+  @override
+  void dispose() {
+    _closed = true;
+    service?.removeListener(_serviceChanged);
+    _stopDownloads();
+    super.dispose();
+  }
+}
+
+double _columnGap(double width) => width >= 268 && width < 280 ? CampusGap.tight : CampusGap.small;
+
+Widget _progressBar(BuildContext context, AnimeWatchProgress record) => Positioned(
+  left: CampusGap.small,
+  right: CampusGap.small,
+  bottom: CampusGap.tight,
+  child: AnimeProgressLine(
+    value: record.positionMs / record.durationMs,
+    label: '看到 ${record.positionMs ~/ 60000} 分钟，共 ${record.durationMs ~/ 60000} 分钟',
+    color: CampusPalette.of(context).primary,
+  ),
+);
+
 /// 线路与集号始终使用规则返回的原始下标。倒序、分段和多选只改变显示。
 class AnimeSourceEpisodes extends StatefulWidget {
   const AnimeSourceEpisodes({
@@ -61,14 +244,47 @@ class AnimeSourceEpisodes extends StatefulWidget {
     required this.roads,
     required this.onPlay,
     required this.onDownload,
+    required this.service,
+    required this.sourceId,
+    required this.sourceDigest,
+    required this.episodeAt,
+    required this.roadKey,
+    this.incognito = false,
     this.targetIndex,
     this.initialBatch = false,
     this.onBatchEnd,
-  });
+  }) : _shared = null;
+
+  AnimeSourceEpisodes._playing({
+    required this.service,
+    required this.incognito,
+    required AnimePlayerSource source,
+    required _BatchRoad batch,
+    required this.targetIndex,
+    required this.onPlay,
+    required this.onBatchEnd,
+    required _EpisodePageStatus status,
+  }) : _shared = status,
+       sourceId = source.sourceId,
+       sourceDigest = source.sourceDigest,
+       episodeAt = (_, index) => source.episodes[index],
+       roadKey = (_) => source.roadKey,
+       roads = [batch.road],
+       initialBatch = true,
+       onDownload = batch.enqueue;
+
+  final _EpisodePageStatus? _shared;
 
   final List<AnimeRuleRoad> roads;
   final Future<void> Function(int roadIndex, int episodeIndex) onPlay;
   final Future<bool> Function(int roadIndex, int episodeIndex)? onDownload;
+  // 只使用播放入口提供的分集和线路身份，网格下标只负责展示。
+  final AnimeService service;
+  final bool incognito;
+  final String sourceId;
+  final String? sourceDigest;
+  final AnimeEpisode Function(int roadIndex, int episodeIndex) episodeAt;
+  final String Function(int roadIndex) roadKey;
   // 分集身份由播放入口匹配。未传时自由选集，返回 null 表示该线路没有匹配目标。
   final int? Function(int roadIndex)? targetIndex;
   final bool initialBatch;
@@ -89,14 +305,18 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
   final _scroll = ScrollController();
   final _selections = <int, Set<int>>{};
   final _queued = <(int, int)>{};
-  int _size = 50, _page = 0;
+  int _page = 0;
   bool _reverse = false, _batch = false, _stop = false;
   int _processed = 0, _total = 0;
   int? _playing;
+  late _EpisodePageStatus _status;
+  List<AnimeEpisode> _items = const [];
+  int get _first => _page * _episodePageSize;
+  int get _end => math.min(_first + _episodePageSize, _episodes.length);
 
   List<AnimeRuleEpisode> get _episodes => widget.roads[_road].episodes;
   Set<int> get _selected => _selections.putIfAbsent(_road, () => <int>{});
-  int get _last => (_episodes.length - 1) ~/ _size;
+  int get _last => (_episodes.length - 1) ~/ _episodePageSize;
   bool get _busy => _total > 0 || _playing != null;
   bool get _active =>
       mounted &&
@@ -115,11 +335,44 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
         if (index == null) continue;
         _road = road;
         _target = index;
-        _page = index ~/ _size;
+        _page = index ~/ _episodePageSize;
         _locate = true;
         if (_batch) _selected.add(index);
         break;
       }
+    }
+    _bindStatus();
+  }
+
+  void _bindStatus() {
+    _status = widget._shared ?? _EpisodePageStatus(widget.service.workspace, widget.service);
+    _status.addListener(_changed);
+    _readPage();
+  }
+
+  void _changed() => setState(() {});
+
+  void _readPage() {
+    if (_road < 0) return;
+    _items = [for (var i = _first; i < _end; i++) widget.episodeAt(_road, i)];
+    _status.show(
+      episodes: _items,
+      sourceId: widget.sourceId,
+      sourceDigest: widget.sourceDigest,
+      roadKey: widget.roadKey(_road),
+      skip: widget.incognito,
+    );
+  }
+
+  @override
+  void didUpdateWidget(AnimeSourceEpisodes oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.service != widget.service || oldWidget._shared != widget._shared) {
+      _status.removeListener(_changed);
+      if (oldWidget._shared == null) _status.dispose();
+      _bindStatus();
+    } else {
+      _readPage();
     }
   }
 
@@ -131,21 +384,23 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _status.removeListener(_changed);
+    if (widget._shared == null) _status.dispose();
     _scroll.dispose();
     super.dispose();
   }
 
-  void _switchView({int? road, int? size, bool? reverse, int? page}) {
+  void _switchView({int? road, bool? reverse, int? page}) {
     if (_busy) return;
     setState(() {
       if (road != null) {
         _road = road;
         _target = widget.targetIndex?.call(road);
       }
-      _size = size ?? _size;
       _reverse = reverse ?? _reverse;
-      _locate = _target != null && (road != null || size != null);
-      _page = page ?? (_locate ? _target! ~/ _size : (_reverse ? _last : 0));
+      _locate = _target != null && road != null;
+      _page = page ?? (_locate ? _target! ~/ _episodePageSize : (_reverse ? _last : 0));
+      _readPage();
     });
     // 倒序按钮常驻，用户可能已经滚到分段末尾。切换后从新分段首集展示。
     _scroll.jumpTo(0);
@@ -242,7 +497,7 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
         );
       }
       return ClipRect(
-        child: CampusTabs<int>(
+        child: AnimeTabs<int>(
           values: _roads,
           label: _roadName,
           selected: _road,
@@ -252,37 +507,29 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
     },
   );
 
-  Widget _segments() => Row(
-    spacing: CampusGap.small,
-    children: [
-      Expanded(
-        child: ClipRect(
-          child: CampusTabs<int>(
-            values: [for (var i = 0; i <= _last; i++) _reverse ? _last - i : i],
-            label: (i) => '${i * _size + 1}–${math.min((i + 1) * _size, _episodes.length)}',
-            selected: _page,
-            onSelected: (i) => _switchView(page: i),
-          ),
-        ),
-      ),
-      TextButton.icon(
-        icon: const CampusIcon(CampusIcons.episodes, size: 16),
-        label: Text(_size == 50 ? '100 集' : '50 集'),
-        onPressed: _busy ? null : () => _switchView(size: _size == 50 ? 100 : 50),
-      ),
-    ],
+  Widget _segments() => AnimeTabs<int>(
+    values: [for (var i = 0; i <= _last; i++) _reverse ? _last - i : i],
+    label: (i) => '${i * _episodePageSize + 1}–${math.min((i + 1) * _episodePageSize, _episodes.length)}',
+    selected: _page,
+    onSelected: (i) => _switchView(page: i),
   );
 
   Widget _grid(BuildContext context, int start, int end) {
-    final style = Theme.of(context).textTheme.bodyMedium!
-        .copyWith(color: CampusPalette.of(context).onSurface, fontFeatures: const [FontFeature.tabularFigures()]);
-    final width = _episodes
-        .getRange(start, end)
-        .fold(64.0, (size, item) => math.max(size, campusTextWidth(context, item.name, style: style) + 48));
+    final style = Theme.of(context).textTheme.bodyMedium!.copyWith(fontFeatures: const [FontFeature.tabularFigures()]);
+    final labels = <String>[];
+    var width = 64.0;
+    for (var i = start; i < end; i++) {
+      final episode = _items[i - start];
+      final title = _episodes[i].name.trim().replaceAll(RegExp(r'[\r\n]+'), ' ');
+      final label = _numbered(episode) || title.isEmpty ? _episodeName(episode) : title;
+      labels.add(label);
+      width = math.max(width, campusTextWidth(context, label, style: style) + CampusGap.small);
+    }
     final height = kMinInteractiveDimension + math.max(0.0, campusLineGrowth(context, style: style));
     return SliverLayoutBuilder(
       builder: (context, constraints) {
-        final columns = math.max(1, (constraints.crossAxisExtent + CampusGap.small) ~/ (width + CampusGap.small));
+        final gap = _columnGap(constraints.crossAxisExtent);
+        final columns = math.max(1, (constraints.crossAxisExtent + gap) ~/ (width + gap));
         if (_locate) {
           _locate = false;
           _revealEpisode(
@@ -298,66 +545,84 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: columns,
             mainAxisExtent: height,
-            crossAxisSpacing: CampusGap.small,
+            crossAxisSpacing: gap,
             mainAxisSpacing: CampusGap.tight,
           ),
           itemCount: end - start,
-          itemBuilder: (context, i) => _episode(context, _reverse ? end - i - 1 : start + i, style),
+          itemBuilder: (context, i) {
+            final index = _reverse ? end - i - 1 : start + i;
+            return _episode(context, index, labels[index - start], style);
+          },
         );
       },
     );
   }
 
-  Widget _episode(BuildContext context, int index, TextStyle style) {
-    final name = _episodes[index].name;
+  Widget _episode(BuildContext context, int index, String label, TextStyle style) {
+    final episode = _items[index - _first];
+    final raw = _episodes[index].name;
+    final name = raw.trim().isEmpty ? label : raw;
     final target = _target == index;
     final selected = _batch ? _selected.contains(index) : target;
     final queued = _batch && _queued.contains((_road, index));
-    final actionIcon = !_batch
-        ? CampusIcons.resume
-        : queued
-        ? CampusIcons.success
-        : CampusIcons.download;
+    final record = _status.progressFor(episode);
+    final watched = record?.completed == true;
+    final cached = _status.downloaded.contains(episode.episodeId);
+    final partial = record != null && !record.playbackCompleted && record.positionMs > 0 && record.durationMs > 0;
+    final palette = CampusPalette.of(context);
+    final color = selected ? palette.primary : watched || queued ? palette.onSurfaceVariant : palette.onSurface;
+    final enabled = !_busy && !queued;
     return Semantics(
       key: ValueKey((_road, index)),
       selected: selected,
+      enabled: enabled,
+      button: true,
+      excludeSemantics: true,
+      onTap: enabled ? () => _tap(index) : null,
       label: [
+        name,
         if (target) '目标集',
-        !_batch
-            ? '播放'
-            : queued
-            ? '已加入'
-            : '选择下载',
+        if (watched) '看过',
+        if (cached) '已下载',
+        if (partial) '看到 ${record.positionMs ~/ 1000} 秒',
+        !_batch ? '播放' : queued ? '已加入' : '选择下载',
       ].join('，'),
       child: Tooltip(
         message: name,
-        child: FilledButton(
-          style: FilledButton.styleFrom(
-            padding: const EdgeInsets.symmetric(horizontal: CampusGap.small),
-            backgroundBuilder: (_, states, child) => CampusTonalSurface(
-              states: selected ? {...states, WidgetState.selected} : states,
-              neutral: true,
-              child: child!,
-            ),
+        child: Material(
+          color: campusSurfaceFill(context, selected: selected, solid: true),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(CampusGap.medium),
+            side: selected ? palette.selectedEdge() : BorderSide.none,
           ),
-          onPressed: _busy || queued ? null : () => _tap(index),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            spacing: CampusGap.tight,
-            children: [
-              if (_playing == index)
-                const CampusProgressRing(size: 24, child: CampusIcon(CampusIcons.resume, size: 14))
-              else
-                CampusIcon(selected && MediaQuery.highContrastOf(context) ? CampusIcons.check : actionIcon, size: 16),
-              Flexible(
-                child: Text(
-                  name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: selected ? style.copyWith(color: CampusPalette.of(context).accentText) : style,
-                ),
-              ),
-            ],
+          child: InkWell(
+            onTap: enabled ? () => _tap(index) : null,
+            borderRadius: BorderRadius.circular(CampusGap.medium),
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                if (_playing == index)
+                  const CampusProgressRing(size: 24, child: CampusIcon(CampusIcons.resume, size: 14))
+                else
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: CampusGap.tight),
+                    child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis, style: style.copyWith(color: color)),
+                  ),
+                if (watched || queued || selected && MediaQuery.highContrastOf(context))
+                  Positioned(
+                    left: CampusGap.tight,
+                    top: CampusGap.hairline,
+                    child: CampusIcon(queued ? CampusIcons.success : CampusIcons.check, size: 12, color: color),
+                  ),
+                if (cached)
+                  Positioned(
+                    right: CampusGap.tight,
+                    top: CampusGap.hairline,
+                    child: CampusIcon(CampusIcons.download, size: 12, color: palette.onSurfaceVariant),
+                  ),
+                if (partial) _progressBar(context, record),
+              ],
+            ),
           ),
         ),
       ),
@@ -446,8 +711,8 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
   @override
   Widget build(BuildContext context) {
     if (_road < 0) return const Center(child: Text('暂无可选分集'));
-    final start = _page * _size;
-    final end = math.min(start + _size, _episodes.length);
+    final start = _first;
+    final end = _end;
     return GlassPanelScope(
       opaque: true,
       child: Column(
@@ -463,7 +728,7 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
                     children: [
                       if (_roads.length > 1) _roadSelector(),
                       if (widget.targetIndex != null && _target == null) const Text('这条线路没有匹配到目标集'),
-                      if (_episodes.length > 50) _segments(),
+                      if (_episodes.length > _episodePageSize) _segments(),
                       const SizedBox(height: CampusGap.small),
                     ],
                   ),
@@ -610,6 +875,7 @@ List<_EpisodeCell> _episodeCells(AnimePlayerSource source, AnimePlayerArgs args)
   return cells;
 }
 
+// [人工决策-2026-12-30 23:35:09] 选集固定每段 50 集，网格去掉逐格播放图标。
 const _episodePageSize = 50;
 
 /// 竖屏和横屏抽屉共用。浏览线路只改变本面板的列表，点分集才向播放页提交。
@@ -650,13 +916,11 @@ class _AnimePlayerEpisodesPanelState extends State<AnimePlayerEpisodesPanel> wit
   int? _target;
   late AnimePlayerSource _road;
   late List<_EpisodeCell> _cells;
-  int _page = 0, _revision = 0;
+  int _page = 0;
   bool _list = false, _flash = false;
-  Timer? _blink, _downloadRefresh;
+  Timer? _blink;
   _BatchRoad? _batch;
-  Map<String, AnimeWatchProgress?> _progress = const {};
-  Set<String> _downloaded = const {};
-  StreamSubscription<void>? _subscription;
+  late _EpisodePageStatus _status;
   bool get _offline => widget.args.offline != null;
   int get _first => _page * _episodePageSize;
   int get _end => math.min(_first + _episodePageSize, _cells.length);
@@ -668,32 +932,31 @@ class _AnimePlayerEpisodesPanelState extends State<AnimePlayerEpisodesPanel> wit
   @override
   void initState() {
     super.initState();
+    _bindStatus();
     _showRoad(widget.current);
-    final downloads = widget.service?.ports.downloads;
-    if (!_offline && downloads != null) unawaited(_watchDownloads(downloads));
   }
 
   @override
   void didUpdateWidget(AnimePlayerEpisodesPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.current != oldWidget.current ||
+    if (widget.workspace != oldWidget.workspace || widget.service != oldWidget.service ||
+        (widget.args.offline == null) != (oldWidget.args.offline == null)) {
+      _status.dispose();
+      _bindStatus();
+      _showRoad(widget.current);
+    } else if (widget.current != oldWidget.current ||
         !_selected(oldWidget.episode) ||
         widget.sources != oldWidget.sources && _road != widget.current && !widget.sources.contains(_road)) {
       _showRoad(widget.current);
-    } else if (widget.incognito != oldWidget.incognito || oldWidget.busy && !widget.busy) {
-      unawaited(_readProgress());
+    } else if (_batch == null && (widget.incognito != oldWidget.incognito || oldWidget.busy != widget.busy)) {
+      _readPage();
     }
   }
 
   @override
   void dispose() {
     _blink?.cancel();
-    _downloadRefresh?.cancel();
-    unawaited(
-      _subscription?.cancel().catchError((Object error, StackTrace stack) {
-        campusLog('[AnimePlayer] action=unsubscribe_downloads errorType=${error.runtimeType}\n$stack');
-      }),
-    );
+    _status.dispose();
     _scroll.dispose();
     super.dispose();
   }
@@ -704,8 +967,7 @@ class _AnimePlayerEpisodesPanelState extends State<AnimePlayerEpisodesPanel> wit
     _cells = _episodeCells(road, widget.args);
     final index = _cells.indexWhere((cell) => _selected(cell.episode));
     _page = math.max(0, index) ~/ _episodePageSize;
-    unawaited(_readProgress());
-    _readDownloads();
+    _readPage();
     _target = math.max(0, index) - _first;
     _blink?.cancel();
     _flash = locate && CampusMotion.allowed(context);
@@ -718,92 +980,23 @@ class _AnimePlayerEpisodesPanelState extends State<AnimePlayerEpisodesPanel> wit
     if (page == _page) return;
     setState(() {
       _page = page;
-      unawaited(_readProgress());
-      _readDownloads();
+      _readPage();
     });
     _scroll.jumpTo(0);
   }
 
-  Future<void> _readProgress() async {
-    final revision = ++_revision;
-    _progress = const {};
-    if (widget.incognito || widget.busy) return;
-    final ids = {for (int i = _first; i < _end; i++) ?_cells[i].episode?.episodeId};
-    if (ids.isEmpty) return;
-    try {
-      final progress = await widget.workspace.loadTrackingProgress(widget.episode.subjectId, ids);
-      if (mounted && revision == _revision) setState(() => _progress = progress);
-    } catch (error, stack) {
-      campusLog('[AnimePlayer] action=episode_progress errorType=${error.runtimeType}\n$stack');
-    }
+  void _bindStatus() {
+    _status = _EpisodePageStatus(widget.workspace, widget.service, offline: _offline)
+      ..addListener(() => setState(() {}));
   }
 
-  Future<void> _watchDownloads(AnimeDownloadsPort port) async {
-    try {
-      await port.downloadsReady();
-      if (!mounted) return;
-      _subscription = port.downloadChanges.listen(
-        (_) {
-          // 队列还会推送每个分片的字节进度，角标只关心成品是否已发布。
-          _downloadRefresh ??= Timer(const Duration(milliseconds: 500), () {
-            _downloadRefresh = null;
-            _readDownloads();
-          });
-        },
-        onError: (Object error, StackTrace stack) {
-          campusLog('[AnimePlayer] action=watch_downloads errorType=${error.runtimeType}\n$stack');
-        },
-      );
-      _readDownloads();
-    } catch (error, stack) {
-      campusLog('[AnimePlayer] action=downloads_ready errorType=${error.runtimeType}\n$stack');
-    }
-  }
-
-  void _readDownloads() {
-    final port = widget.service?.ports.downloads;
-    if (port == null || _subscription == null || !mounted) return;
-    try {
-      final done = _finishedEpisodes(port);
-      if (done.length != _downloaded.length || !done.containsAll(_downloaded)) {
-        setState(() => _downloaded = done);
-      }
-    } catch (error, stack) {
-      campusLog('[AnimePlayer] action=episode_downloads errorType=${error.runtimeType}\n$stack');
-    }
-  }
-
-  Set<String> _finishedEpisodes(AnimeDownloadsPort port) {
-    final subject = widget.args.subject;
-    if (port case final AnimeOfflineIndexPort index) {
-      final offline = index.offlineIndex;
-      return {
-        for (int i = _first; i < _end; i++)
-          if (_cells[i].episode case final item?)
-            if (offline.hasEpisode(
-              AnimeWatchProgress(
-                subjectId: subject.subjectId,
-                episodeId: item.episodeId,
-                updatedAt: subject.updatedAt,
-                sourceId: _road.sourceId,
-                sourceDigest: _road.sourceDigest,
-                sourceRef: _road.sourceRef,
-                roadKey: _road.roadKey,
-              ),
-            ))
-              item.episodeId,
-      };
-    }
-    return {
-      for (final task in port.downloadTasks)
-        if (task.state == AnimeDownloadState.completed &&
-            task.subject.subjectId == subject.subjectId &&
-            task.sourceId == _road.sourceId &&
-            task.roadKey == _road.roadKey &&
-            task.sourceDigest == _road.sourceDigest)
-          task.episodeId,
-    };
-  }
+  void _readPage() => _status.show(
+    episodes: _cells.getRange(_first, _end).map((cell) => cell.episode).whereType<AnimeEpisode>(),
+    sourceId: _road.sourceId,
+    sourceDigest: _road.sourceDigest,
+    roadKey: _road.roadKey,
+    skip: widget.incognito || widget.busy,
+  );
 
   List<AnimePlayerSource> get _roads {
     final current = widget.current;
@@ -935,15 +1128,14 @@ class _AnimePlayerEpisodesPanelState extends State<AnimePlayerEpisodesPanel> wit
     final episode = cell.episode;
     final disabled = episode == null || _offline && !widget.current.canAutoPlayEpisode(episode);
     final current = _road == widget.current && _selected(episode);
-    final cached = !disabled && (_offline || _downloaded.contains(episode.episodeId));
-    final progress = _progress[episode?.episodeId];
-    final record = progress?.seasonId == null || progress?.seasonId == episode?.seasonId ? progress : null;
+    final cached = !disabled && (_offline || _status.downloaded.contains(episode.episodeId));
+    final record = _status.progressFor(episode);
     final watched = record?.completed == true;
     final palette = CampusPalette.of(context);
     final color = disabled || watched && !current
         ? palette.onSurfaceVariant
         : current
-        ? palette.accentText
+        ? palette.primary
         : palette.onSurface;
     final full = _fullEpisodeName(cell);
     final label = list ? full : cell.label;
@@ -1014,16 +1206,7 @@ class _AnimePlayerEpisodesPanelState extends State<AnimePlayerEpisodesPanel> wit
                     alignment: Alignment.bottomCenter,
                     child: Text('未下载', style: style.copyWith(color: palette.onSurfaceVariant)),
                   ),
-                if (progressLine)
-                  Positioned(
-                    left: CampusGap.small,
-                    right: CampusGap.small,
-                    bottom: CampusGap.tight,
-                    child: AnimeProgressLine(
-                      value: record.positionMs / record.durationMs,
-                      label: '看到 ${record.positionMs ~/ 60000} 分钟，共 ${record.durationMs ~/ 60000} 分钟',
-                    ),
-                  ),
+                if (progressLine) _progressBar(context, record),
               ],
             ),
           ),
@@ -1066,7 +1249,7 @@ class _AnimePlayerEpisodesPanelState extends State<AnimePlayerEpisodesPanel> wit
                 _toolbar(long),
                 if (_cells.length > _episodePageSize)
                   ClipRect(
-                    child: CampusTabs<int>(
+                    child: AnimeTabs<int>(
                       values: List.generate((_cells.length + _episodePageSize - 1) ~/ _episodePageSize, (i) => i),
                       label: (i) =>
                           '${i * _episodePageSize + 1}–${math.min((i + 1) * _episodePageSize, _cells.length)}',
@@ -1080,9 +1263,8 @@ class _AnimePlayerEpisodesPanelState extends State<AnimePlayerEpisodesPanel> wit
         ),
         SliverLayoutBuilder(
           builder: (context, bounds) {
-            final columns = list
-                ? 1
-                : math.max(1, (bounds.crossAxisExtent + CampusGap.small) ~/ (width + CampusGap.small));
+            final gap = _columnGap(bounds.crossAxisExtent);
+            final columns = list ? 1 : math.max(1, (bounds.crossAxisExtent + gap) ~/ (width + gap));
             if (_target case final index?) {
               _target = null;
               _revealEpisode(
@@ -1099,7 +1281,7 @@ class _AnimePlayerEpisodesPanelState extends State<AnimePlayerEpisodesPanel> wit
               gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: columns,
                 mainAxisExtent: extent,
-                crossAxisSpacing: CampusGap.small,
+                crossAxisSpacing: gap,
                 mainAxisSpacing: CampusGap.small,
               ),
               itemCount: entries.length,
@@ -1134,16 +1316,21 @@ class _AnimePlayerEpisodesPanelState extends State<AnimePlayerEpisodesPanel> wit
         child: Padding(
           padding: campusScrollPadding(context, const EdgeInsets.symmetric(horizontal: CampusGap.large)),
           child: _batch != null
-              ? AnimeSourceEpisodes(
-                  initialBatch: true,
-                  roads: [_batch!.road],
+              ? AnimeSourceEpisodes._playing(
+                  service: widget.service!,
+                  source: _road,
+                  batch: _batch!,
+                  status: _status,
+                  incognito: widget.incognito || widget.busy,
                   targetIndex: (_) {
                     final index = _road.episodes.indexWhere(_selected);
                     return index < 0 ? null : index;
                   },
                   onPlay: (_, index) async => widget.onPlay(_road, _road.episodes[index]),
-                  onDownload: _batch!.enqueue,
-                  onBatchEnd: () => setState(() => _batch = null),
+                  onBatchEnd: () => setState(() {
+                    _batch = null;
+                    _readPage();
+                  }),
                 )
               : _episodesView(context),
         ),

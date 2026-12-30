@@ -15,6 +15,7 @@ import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_airing_card.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_continue_strip.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_discover_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_downloads_page.dart';
@@ -35,6 +36,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_sync_webdav_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_page.dart';
+import 'package:superxd/toolbox/toolbox_mode_strip.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 import 'anime_player_flow.dart' show FlowFixture;
@@ -85,6 +87,18 @@ class _Local extends FakeAnimeWorkspace implements AnimeGatewayPort {
 
   @override
   Future<void> clearAll() async => records.clear();
+}
+
+class _PendingSettings extends _Local {
+  final writes = <bool>[];
+  Completer<void>? pending;
+
+  @override
+  Future<void> saveSettings(AnimeSettings settings) async {
+    writes.add(settings.incognito);
+    if (pending case final gate?) await gate.future;
+    await super.saveSettings(settings);
+  }
 }
 
 class _Network extends ChangeNotifier implements NetworkPolicy {
@@ -140,6 +154,7 @@ class _InviteCatalogue extends _Catalogue {
   Future<AnimeSubjectsPage> searchSubjects(
     String query, {
     int offset = 0,
+    bool refresh = false,
     AnimeBangumiSearchQuery? structured,
     Future<void>? cancel,
   }) async {
@@ -371,6 +386,99 @@ void shellTests() {
     expect(find.byType(AnimeShellPage), findsNothing);
   });
 
+  testWidgets('继续观看「全部」直达历史，切走后未完成的长按不能抢占底栏', (tester) async {
+    await animePump(tester, _shell(_Local()));
+    await tester.tap(find.descendant(of: find.byType(AnimeContinueStrip), matching: find.text('全部')));
+    await tester.pumpAndSettle();
+    expect(tester.widget<CampusNavigationBar>(_bar).selected, 3);
+    final held = await tester.startGesture(tester.getCenter(find.byType(AnimeHistoryRow).first));
+    await _tab(tester, '推荐');
+    await tester.pump(const Duration(seconds: 1));
+    await held.up();
+    await tester.pumpAndSettle();
+    expect(tester.widget<CampusNavigationBar>(_bar).selected, 0);
+    expect(find.byType(CampusBatchBar), findsNothing);
+    await _tab(tester, '历史');
+    expect(find.byType(CampusBatchBar), findsNothing);
+    expect(tester.widget<AnimeHistoryRow>(find.byType(AnimeHistoryRow).first).selected, isNull);
+  });
+
+  testWidgets('五栏双开模式条固定在顶栏下，分别关闭时不重建正文', (tester) async {
+    await loadCampusFonts(tester);
+    await animePump(tester, _shell(_Local()), height: 640);
+    final service = tester.widget<AnimeDiscoverView>(find.byType(AnimeDiscoverView)).service;
+    expect(await service.setIncognito(true), isTrue);
+    service.setOnlyDownloaded(true);
+    await tester.pumpAndSettle();
+    final private = find.byKey(const ValueKey('anime-mode-无痕模式'));
+    final downloaded = find.byKey(const ValueKey('anime-mode-仅限已下载'));
+    for (final label in ['推荐', '时间表', '追番', '历史', '更多']) {
+      await _tab(tester, label);
+      expect(find.byType(ToolboxModeStrip), findsOneWidget, reason: label);
+      final top = tester.getBottomLeft(find.byType(CampusModuleBar)).dy;
+      for (final fill in [private, downloaded]) {
+        expect(tester.getRect(fill).top, top + 8, reason: label);
+        expect(tester.getSize(fill).height, 32, reason: label);
+      }
+      final close = [for (final mode in ['无痕模式', '仅限已下载']) find.byTooltip('关闭$mode')];
+      for (final button in close) {
+        expect(tester.getSize(button), const Size.square(48), reason: label);
+        expect(button.hitTestable(), findsOneWidget, reason: label);
+      }
+      expect(tester.getRect(close.first).overlaps(tester.getRect(close.last)), isFalse);
+    }
+    final body = find.descendant(
+      of: find.byType(ToolboxModeStrip),
+      matching: find.byWidgetPredicate((widget) => widget is ScrollView && widget.scrollDirection == Axis.vertical),
+    );
+    final element = tester.element(body);
+    final y = tester.getTopLeft(private);
+    await tester.drag(body, const Offset(0, -180));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(private), y);
+    expect(tester.widget<ScrollView>(body).controller!.offset, greaterThan(0));
+    await tester.tap(find.byTooltip('关闭仅限已下载'));
+    await tester.pumpAndSettle();
+    expect(service.onlyDownloaded, isFalse);
+    expect(service.settings.incognito, isTrue);
+    expect(downloaded, findsNothing);
+    expect(tester.element(body), same(element));
+    await tester.tap(find.byTooltip('关闭无痕模式'));
+    await tester.pumpAndSettle();
+    expect(service.settings.incognito, isFalse);
+    expect(private, findsNothing);
+    expect(tester.element(body), same(element));
+    expect(tester.widget<CampusNavigationBar>(_bar).items.last.dot, isFalse);
+  });
+
+  testWidgets('关闭无痕等待写入，连点只写一次，保存失败保留橙点与关闭入口', (tester) async {
+    final local = _PendingSettings();
+    await animePump(tester, _shell(local));
+    final service = tester.widget<AnimeDiscoverView>(find.byType(AnimeDiscoverView)).service;
+    expect(await service.setIncognito(true), isTrue);
+    await tester.pumpAndSettle();
+    final close = find.byTooltip('关闭无痕模式');
+    local.pending = Completer<void>();
+    await tester.tap(close);
+    await tester.pump();
+    await tester.tap(close);
+    await tester.pump();
+    expect(local.writes, [true, false]);
+    expect(service.settings.incognito, isTrue);
+    local.pending!.completeError(StateError('模拟保存失败'));
+    await tester.pumpAndSettle();
+    expect(local.writes, [true, false]);
+    expect(tester.widget<CampusNavigationBar>(_bar).items.last.dot, isTrue);
+    expect(find.text('关闭无痕模式失败'), findsOneWidget);
+    expect(close, findsOneWidget);
+    local.pending = null;
+    await tester.tap(close);
+    await tester.pumpAndSettle();
+    expect(local.writes, [true, false, false]);
+    expect(close, findsNothing);
+    expect(service.settings.incognito, isFalse);
+  });
+
   testWidgets('仅看已下载只筛追番历史，更多指标直达状态，退出动漫时复位', (tester) async {
     final local = _Local();
     var switched = false;
@@ -489,7 +597,8 @@ void shellTests() {
     expect(more.semanticHint, contains('无痕'));
     await _tab(tester, '历史');
     expect(find.byType(AnimeHistoryRow), findsWidgets);
-    expect(find.text('无痕中，不会新增记录'), findsOneWidget);
+    expect(find.byKey(const ValueKey('anime-mode-无痕模式')), findsOneWidget);
+    expect(find.byTooltip('关闭无痕模式'), findsOneWidget);
     await _tab(tester, '推荐');
     expect(find.text('继续观看'), findsNothing);
     await tester.tap(find.byTooltip('搜索番剧'));

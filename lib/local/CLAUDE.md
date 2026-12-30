@@ -12,6 +12,7 @@
 - anime_offline_store.dart 在读锁内捕获成品代次，删除、重发和清空前先撤销租约并等传输结束。导出锁定分集至原生回执，见 anime_export_test.dart。
 - anime_tombstones.dart 在删除事务内记录追番、分集或清空历史时间，按 AnimeSyncTombstone.limit 保留最近单删，不保存原文。见 anime_tombstones_local_test.dart。
 - anime_database.dart 升级分批回填自定义分组、分集编号与实际播放时间。anime_workspace.dart 负责追番状态批查、分组与批量修改、在看时间表和续播，见 anime_storage_cases.dart、anime_follow_groups_test.dart。
+- loadTimelineProgress 按番分批查完播及未完播索引，沿用已确认下一集。addHistoryFollows 在事务内复核摘要、播放版本和删除水位，只按原编号新增想看。
 - anime_episode_bangumi 用条目和真实分集编号定位季。无明确映射沿用 AnimeSeason.legacyId，跨季冲突见 anime_season_identity_test.dart。
 - 片源检索别名仅存本机。旧离线任务保留原键，明确认领才按摘要迁移，见 anime_download_identity_test.dart。
 - anime_database.dart 管独立的 toolbox/anime/anime.db。鸿蒙物理库在 RDB 同名子目录，跳过日志与同步策略设置。索引按追番分组、最近使用和季集顺序排列。

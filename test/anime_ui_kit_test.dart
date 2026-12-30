@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -23,6 +24,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_image_search_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_routes.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_search_page.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart' show AnimeModeStrip;
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_settings_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
@@ -30,6 +32,8 @@ import 'package:superxd/toolbox/cinema/anime/anime_source_sheet.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_storage_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
+import 'package:superxd/toolbox/toolbox_cover_seal.dart';
 
 import 'anime_ui_support.dart';
 
@@ -54,11 +58,17 @@ void animeServiceTests() {
     late AnimeService service;
     late _ShelfDownloads downloads;
     late Directory root;
+    late int publications;
     Future<AnimeService> open() async {
       workspace = await openAnimeGatewayWorkspace(root, network: const OnlineNetworkPolicy());
       final current = AnimeService(
         workspace: workspace,
-        bindUi: (_) => AnimeUiPorts(downloads: downloads),
+        bindUi: (_) => AnimeUiPorts(
+          downloads: downloads,
+          publishAnimeWidget: () async {
+            publications++;
+          },
+        ),
       );
       addTearDown(current.close);
       return current;
@@ -67,6 +77,7 @@ void animeServiceTests() {
     setUp(() async {
       root = await Directory.systemTemp.createTemp('anime-shelves-');
       addTearDown(() => root.delete(recursive: true));
+      publications = 0;
       downloads = _ShelfDownloads();
       service = await open();
     });
@@ -165,6 +176,28 @@ void animeServiceTests() {
       expect(await service.setFollowFilter(kEmptyAnimeFollowFilter), isTrue);
       expect(service.followCounts[null], 85);
       expect(wish.items.single.subjectId, 'bgm:3');
+    });
+
+    test('历史按番批加想看只回读和发布一次，排队的重复请求复核现存追番', () async {
+      for (final row in [progress(1), progress(1, episode: 2), progress(2), progress(3)]) {
+        await workspace.saveProgress(row);
+      }
+      final existing = follow(2).copyWith(score: 9, customGroup: '夏季', tags: ['原创']);
+      await workspace.saveFollow(existing);
+      expect(await service.load(), isTrue);
+      final selected = service.history;
+      expect(selected, hasLength(4));
+      final revision = service.followRevision;
+      final previous = publications;
+      expect(await service.addHistoryFollows(selected), (added: 2, skipped: 1, failed: 0));
+      expect(service.followRevision, revision + 1);
+      expect(publications, previous + 1);
+      expect(service.followCounts[AnimeFollowStatus.wish], 2);
+      final repeated = await Future.wait([service.addHistoryFollows(selected), service.addHistoryFollows(selected)]);
+      expect(repeated, everyElement((added: 0, skipped: 3, failed: 0)));
+      expect(publications, previous + 3);
+      expect(existing.sameRevision(await workspace.loadFollow('bgm:2')), isTrue);
+      expect(service.follows.map((row) => row.subjectId), unorderedEquals(['bgm:1', 'bgm:2', 'bgm:3']));
     });
 
     test('批量改状态复用原同步可见性，仅改组时不推进收藏修改时刻', () async {
@@ -353,6 +386,9 @@ void animeServiceTests() {
       expect(await follows.reload(), isFalse);
       expect(await history.reload(), isFalse);
       expect(follows.failed && history.failed, isTrue);
+      expect(follows.failure, AnimeShelfFailure.refresh);
+      expect(history.failure, AnimeShelfFailure.refresh);
+      expect(follows.failedAppend || history.failedAppend, isFalse);
       expect(follows.loading || history.loading, isFalse);
       expect(follows.items.single.subjectId, 'bgm:1');
       expect(history.items.single.episodeId, 'ep:1');
@@ -474,7 +510,7 @@ void animeComponentTests() {
     expect(find.text('已加载番剧'), findsOneWidget);
   });
 
-  testWidgets('海报三档按内容列宽分列，紧凑档 1.3 倍字号在 380 以下降列', (tester) async {
+  testWidgets('海报三档按内容列宽分列，纯封面 1.3 倍字号在 380 以下降列', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(960, 800);
     addTearDown(tester.view.reset);
@@ -518,7 +554,19 @@ void animeComponentTests() {
         );
         final size = tester.getSize(find.byType(AnimePosterImage));
         expect(size.height, closeTo(size.width * 1.5, .01));
-        expect(find.text(item.title), density == AnimePosterDensity.cover ? findsNothing : findsOneWidget);
+        final cover = find.byType(AnimePosterImage);
+        final inCover = find.descendant(of: cover, matching: find.text(item.title));
+        expect(find.text(item.title), findsOneWidget);
+        if (density == AnimePosterDensity.cover) {
+          expect(inCover, findsOneWidget);
+          expect(find.byType(ToolboxCoverSeal), findsNothing);
+          final text = tester.widget<Text>(inCover);
+          expect((text.style!.fontSize, text.style!.fontWeight), (14, FontWeight.w600));
+          expect(text.maxLines, inInclusiveRange(1, 3));
+        } else {
+          expect(inCover, findsNothing);
+          expect(find.byType(ToolboxCoverSeal), findsOneWidget);
+        }
         if (density == AnimePosterDensity.grid) expect(find.text('看到 3'), findsOneWidget);
         expect(tester.takeException(), isNull);
       }
@@ -578,6 +626,73 @@ void animeComponentTests() {
     await show({'s1'});
     await tester.pumpAndSettle();
     expect(tester.getSemantics(first), isSemantics(isSelected: true));
+  });
+
+  testWidgets('纯封面缺图长片名避开排名、角标、评分与多选圆环', (tester) async {
+    final service = AnimeService(workspace: FakeAnimeWorkspace());
+    addTearDown(service.dispose);
+    final item = AnimeSubject(
+      subjectId: 's', title: '星图港口吹来的风与合成的长片名', ratingScore: 8.6, updatedAt: DateTime.utc(2026),
+    );
+    for (final (width, scale) in [(320.0, 1.3), (336.0, 1.0), (360.0, 1.3), (380.0, 1.3)]) {
+      await tester.pumpWidget(_kitFrame(
+        CustomScrollView(slivers: [
+          AnimePosterGrid(
+            service: service,
+            subjects: [item],
+            density: AnimePosterDensity.cover,
+            statuses: const {'s': AnimeFollowStatus.watching},
+            selection: const {},
+            rankFrom: 1,
+            onOpen: (_) {},
+          ),
+        ]),
+        width: width, scale: scale,
+      ));
+      await tester.pumpAndSettle();
+      final title = tester.getRect(find.text(item.title));
+      final ring = find.descendant(
+        of: find.byType(AnimePosterGrid),
+        matching: find.byWidgetPredicate((widget) =>
+            widget is DecoratedBox && widget.decoration is BoxDecoration &&
+            (widget.decoration as BoxDecoration).shape == BoxShape.circle &&
+            (widget.decoration as BoxDecoration).border != null),
+      );
+      expect(ring, findsOneWidget);
+      expect(tester.getSize(ring), const Size.square(24));
+      final circle = tester.widget<DecoratedBox>(ring).decoration as BoxDecoration;
+      expect(circle.color!.a, closeTo(.55, 1 / 255));
+      expect((circle.border! as Border).top.color, Colors.white);
+      expect(title.top, greaterThanOrEqualTo(tester.getBottomLeft(find.text('#1')).dy));
+      expect(title.top, greaterThanOrEqualTo(tester.getBottomLeft(find.byIcon(CampusIcons.resume)).dy));
+      expect(title.bottom, lessThanOrEqualTo(tester.getTopLeft(find.byType(AnimePosterScore)).dy));
+      expect(title.bottom, lessThanOrEqualTo(tester.getTopLeft(ring).dy));
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets('海报副行优先追番进度，宽松版保留放送日，纯封面无图外副行', (tester) async {
+    final service = AnimeService(workspace: FakeAnimeWorkspace());
+    addTearDown(service.dispose);
+    final item = AnimeSubject(
+      subjectId: 's', title: '星图', airDate: DateTime.utc(2026, 1, 1), updatedAt: DateTime.utc(2026),
+    );
+    for (final density in AnimePosterDensity.values) {
+      await tester.pumpWidget(_kitFrame(CustomScrollView(slivers: [
+        AnimePosterGrid(
+          service: service,
+          subjects: [item],
+          density: density,
+          statuses: const {},
+          progressOf: (_) => '看到 3',
+          subtitleOf: (_) => '周三',
+          onOpen: (_) {},
+        ),
+      ])));
+      expect(find.text('2026'), findsNothing);
+      expect(find.text('周三'), density == AnimePosterDensity.comfortable ? findsOneWidget : findsNothing);
+      expect(find.text('看到 3'), density == AnimePosterDensity.grid ? findsOneWidget : findsNothing);
+    }
   });
 
   testWidgets('T20 骨架延后 150ms 显示，至少保留 300ms，减少动画时静止且只读一次', (tester) async {
@@ -677,16 +792,18 @@ void animeComponentTests() {
       AnimeSourceStatus.timeout: '超时',
       AnimeSourceStatus.needVerify: '需验证',
       AnimeSourceStatus.rateLimited: '限流',
-      AnimeSourceStatus.failed: '打不开',
+      AnimeSourceStatus.failed: '不可达',
       AnimeSourceStatus.noMatch: '没有这部番',
-      AnimeSourceStatus.denied: '未允许访问',
+      AnimeSourceStatus.denied: '联网受限',
+      AnimeSourceStatus.cancelled: '已停止',
+      AnimeSourceStatus.coolingDown: '冷却中',
+      AnimeSourceStatus.reselect: '需重选',
     };
     await tester.pumpWidget(
       _kitFrame(
         Column(
           children: [
-            for (final state in labels.keys)
-              AnimeSourceStateBadge(state: state, rttMs: state == AnimeSourceStatus.ok ? 48 : null),
+            for (final state in labels.keys) AnimeSourceStateBadge(state: state),
             const AnimeScorePill(score: 0),
             const AnimeScorePill(score: 8.5),
             const AnimeProgressLine(value: .5, label: '看到 12 分钟，共 24 分钟'),
@@ -697,14 +814,17 @@ void animeComponentTests() {
     for (final label in labels.values) {
       expect(find.text(label), findsOneWidget);
     }
-    expect(find.text('48 ms'), findsOneWidget);
+    expect(find.byType(EndpointStatusPill), findsNWidgets(labels.length - 2));
+    expect(find.byType(EndpointTag), findsNWidgets(2));
+    expect(find.byType(EndpointHealthPill), findsNothing);
+    expect(find.textContaining(RegExp(r'\d+\s*ms')), findsNothing);
     expect(find.text('8.5'), findsOneWidget);
     expect(find.text('0.0'), findsNothing);
     expect(find.bySemanticsLabel('看到 12 分钟，共 24 分钟'), findsOneWidget);
     expect(tester.getSize(find.byType(AnimeProgressLine)).height, 3);
     final p = CampusPalette.of(tester.element(find.byType(AnimeProgressLine)));
     for (final (status, icon, color) in [
-      (AnimeFollowStatus.watching, CampusIcons.resume, p.accent),
+      (AnimeFollowStatus.watching, CampusIcons.resume, p.navAccent),
       (AnimeFollowStatus.wish, CampusIcons.bookmark, p.tagColors[1]),
       (AnimeFollowStatus.watched, CampusIcons.success, p.tagColors[2]),
       (AnimeFollowStatus.onHold, CampusIcons.pause, p.onSurfaceVariant),
@@ -714,15 +834,80 @@ void animeComponentTests() {
     }
   });
 
-  testWidgets('无痕条可直接关闭无痕', (tester) async {
+  testWidgets('模式条双开各可关闭，正文不卸载', (tester) async {
     final service = AnimeService(workspace: FakeAnimeWorkspace());
     addTearDown(service.dispose);
     await service.setIncognito(true);
-    await tester.pumpWidget(_kitFrame(AnimeIncognitoBar(service: service)));
-    expect(find.textContaining('无痕中'), findsOneWidget);
-    await tester.tap(find.text('关闭'));
+    service.setOnlyDownloaded(true);
+    await tester.pumpWidget(_kitFrame(
+      AnimeModeStrip(service: service, child: const Text('正文')),
+      width: 320,
+      scale: 1.3,
+    ));
+    await tester.pumpAndSettle();
+    final page = tester.element(find.text('正文'));
+    final hidden = find.byKey(const ValueKey('anime-mode-无痕模式'));
+    final downloaded = find.byKey(const ValueKey('anime-mode-仅限已下载'));
+    expect(tester.getSize(hidden).height, 32);
+    expect(tester.getSize(downloaded).height, 32);
+    final close = find.byWidgetPredicate((widget) => widget is IconButton && widget.tooltip == '关闭无痕模式');
+    expect(tester.getSize(close), const Size.square(48));
+    await tester.tap(close);
     await tester.pumpAndSettle();
     expect(service.settings.incognito, isFalse);
+    expect(service.onlyDownloaded, isTrue);
+    expect(hidden, findsNothing);
+    expect(downloaded, findsOneWidget);
+    await tester.tap(find.byTooltip('关闭仅限已下载'));
+    await tester.pumpAndSettle();
+    expect(service.onlyDownloaded, isFalse);
+    expect(downloaded, findsNothing);
+    expect(tester.element(find.text('正文')), same(page));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('窄屏目录错误保留当前线路与入口，陈旧内容可独立重试或切线', (tester) async {
+    var routes = 0, retries = 0;
+    await tester.pumpWidget(_kitFrame(
+      AnimeErrorCard(
+        error: const AnimeCatalogFailure(AnimeGatewayError.network),
+        routeStatus: const Text('当前目录线路'),
+        onRoutes: () => routes++,
+        onRetry: () => retries++,
+      ),
+      width: 320,
+      scale: 1.3,
+    ));
+    expect(find.byType(CampusActivityEmpty), findsOneWidget);
+    expect(find.text('当前目录线路'), findsOneWidget);
+    await tester.tap(find.text('线路与测速'));
+    expect((routes, retries), (1, 0));
+    await tester.pumpWidget(_kitFrame(
+      AnimeStaleBar(loadedAt: DateTime.utc(2026), onRetry: () => retries++, onRoutes: () => routes++),
+      width: 320,
+      scale: 1.3,
+    ));
+    await tester.tap(find.text('切线'));
+    expect((routes, retries), (2, 0));
+    await tester.tap(find.text('重试'));
+    expect((routes, retries), (2, 1));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('页尾仅在追加失败时提供重试，正常状态无占位和操作', (tester) async {
+    var retries = 0;
+    Future<void> show(bool loading, bool failed) => tester.pumpWidget(_kitFrame(
+      AnimePageFooter(loading: loading, failedAppend: failed, onRetry: () => retries++),
+    ));
+    await show(false, false);
+    expect(tester.getSize(find.byType(AnimePageFooter)).height, 0);
+    expect(find.byType(TextButton), findsNothing);
+    await show(true, true);
+    expect(find.bySemanticsLabel('正在加载'), findsOneWidget);
+    expect(find.textContaining('点按重试'), findsNothing);
+    await show(false, true);
+    await tester.tap(find.text('加载失败，点按重试'));
+    expect(retries, 1);
   });
 }
 
@@ -737,6 +922,57 @@ class _RouteWorkspace extends FakeAnimeWorkspace {
 void main() {
   animeServiceTests();
   animeComponentTests();
+
+  test('货架区分首读和追加失败，追加占锁且重试从原偏移继续', () async {
+    final offsets = <int>[];
+    final gate = Completer<void>();
+    final shelf = AnimeShelf<int>(
+      read: (offset, limit) async {
+        offsets.add(offset);
+        if (offsets.length == 1) throw StateError('首次读取失败');
+        if (offsets.length == 3) {
+          await gate.future;
+          throw StateError('翻页失败');
+        }
+        return (items: [offset], nextOffset: offset + 72, hasMore: offset == 0);
+      },
+      run: (read) async {
+        await read();
+        return true;
+      },
+    );
+    addTearDown(shelf.dispose);
+    expect(await shelf.reload(), isFalse);
+    expect(shelf.failure, AnimeShelfFailure.initial);
+    expect(await shelf.reload(), isTrue);
+    final pending = shelf.more();
+    expect(shelf.loading, isTrue);
+    expect(await shelf.more(), isFalse);
+    gate.complete();
+    expect(await pending, isFalse);
+    expect(shelf.failedAppend, isTrue);
+    expect(shelf.items, [0]);
+    expect(shelf.hasMore, isTrue);
+    expect(await shelf.more(), isTrue);
+    expect(shelf.failure, isNull);
+    expect(shelf.items, [0, 72]);
+    expect(shelf.hasMore, isFalse);
+    expect(offsets, [0, 0, 72, 72]);
+  });
+
+  test('离线筛选跳过整批空结果并保留首个未消费的原始偏移', () async {
+    final offsets = <int>[];
+    Future<List<int>> read(int offset, int limit) async {
+      offsets.add(offset);
+      return [for (var i = offset; i < offset + limit && i < 170; i++) i];
+    }
+    final first = await readAnimeShelfPage(read, 0, 2, matches: (row) => row >= 128 && row.isEven);
+    expect(first.items, [128, 130]);
+    expect((first.nextOffset, first.hasMore), (132, true));
+    final next = await readAnimeShelfPage(read, first.nextOffset, 2, matches: (row) => row.isEven);
+    expect(next.items, [132, 134]);
+    expect(offsets, [0, 128, 132]);
+  });
 
   test('首屏刷新失败保留内容，恢复后不拿旧游标拼接新筛选', () async {
     final offsets = <int>[];

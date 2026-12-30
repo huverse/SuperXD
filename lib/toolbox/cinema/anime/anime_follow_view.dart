@@ -35,15 +35,16 @@ import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 
 enum _Menu { select, add, bangumi, webDav, share }
 
-enum _Batch { selectAll, status, group, remove }
+enum _Batch { selectAll, invert, status, watched, group, remove }
 
 final _states = <AnimeFollowStatus?>[null, ...animeFollowIcons.keys];
 
 class AnimeFollowView extends StatefulWidget {
-  const AnimeFollowView({super.key, required this.service, this.host, this.target});
+  const AnimeFollowView({super.key, required this.service, this.host, this.target, this.active = true});
 
   final AnimeService service;
   final AnimeSectionHost? host;
+  final bool active;
   final ValueListenable<AnimeFollowStatus?>? target;
 
   @override
@@ -69,7 +70,10 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   final _focus = FocusNode();
   Timer? _debounce;
   bool _searching = false;
-  bool _searchFailed = false;
+  bool _querying = false;
+  String _input = '';
+  String _keyword = '';
+  AnimeShelfFailure? _searchFailure;
   int _searchRevision = 0;
   AnimeOfflineIndex? _offline;
   List<AnimeFollowRecord> _results = const [];
@@ -79,6 +83,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   final _statusAnchor = GlobalKey();
   final _contentKeys = List.generate(_states.length + 1, (_) => GlobalKey());
   final _loaded = <int>{};
+  late AnimeFollowFilter _filter;
   late bool _onlyDownloaded;
   int? _matchCount;
 
@@ -86,11 +91,14 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   AnimeShelf<AnimeFollowRecord> get _shelf => service.followShelf(_states[_index]);
   ScrollController get _scroll => _searching ? _searchScroll : _scrolls[_index];
   List<AnimeFollowRecord> get _rows => _searching ? _results : _shelf.items;
-  bool get _allSelected =>
-      _selected.isNotEmpty &&
-      !(_searching ? service.hasMoreFollows : _shelf.hasMore) &&
-      _selected.length == _rows.length;
-  bool get _canAct => _selected.isNotEmpty && _working == null;
+  bool get _hasMore => _searching ? service.hasMoreFollows : _shelf.hasMore;
+  bool get _loading => _searching ? _querying || service.loadingFollows : _shelf.loading;
+  bool get _failed => _searching ? _searchFailure != null : _shelf.failed;
+  bool get _failedAppend => _searching ? _searchFailure == AnimeShelfFailure.append : _shelf.failedAppend;
+  bool get _canRead =>
+      widget.active && !service.busy && _working == null && !_loading && _debounce?.isActive != true;
+  bool get _allSelected => _selected.isNotEmpty && !_hasMore && _selected.length == _rows.length;
+  bool get _canAct => _selecting && _selected.isNotEmpty && _canRead;
   List<String> get _filters => [
     ...animeFollowFilterLabels(service.followFilter),
     if (service.onlyDownloaded && !service.followFilter.offlineOnly) '已下载',
@@ -100,6 +108,10 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   void initState() {
     super.initState();
     _onlyDownloaded = service.onlyDownloaded;
+    _filter = service.followFilter;
+    for (final scroll in [..._scrolls, _searchScroll]) {
+      scroll.addListener(() => _maybeMore(scroll));
+    }
     service.addListener(_serviceChanged);
     _search.addListener(_changedSearch);
     widget.target?.addListener(_targetChanged);
@@ -147,9 +159,19 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   void scrollToTop() => animeScrollToTop(_scroll);
 
   void _serviceChanged() {
-    if (_onlyDownloaded == service.onlyDownloaded) return;
+    final changed = service.onlyDownloaded != _onlyDownloaded;
+    if (!changed && _filter == service.followFilter) return;
     _onlyDownloaded = service.onlyDownloaded;
-    if (_searching) {
+    _filter = service.followFilter;
+    if (_selecting) {
+      // 模式条在多选期间仍可关闭。旧范围中的选择不能随筛选变化继续执行。
+      _selection(() {
+        _selecting = false;
+        _selected.clear();
+        if (_working == _Batch.selectAll || _working == _Batch.invert) _working = null;
+      });
+    }
+    if (_searching && changed) {
       // 可能从其他栏切换了会话开关。新索引准备好前，不展示上一次的未筛选结果。
       _results = const [];
       _matchCount = null;
@@ -170,7 +192,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
       _loaded.add(index);
       final shelf = _shelf;
       // 多页内容由工作区写入后整批回读。切回时不能丢弃已翻过的页与定位。
-      if (!shelf.loading && shelf.items.length <= AnimeShelf.pageSize) {
+      if (!shelf.loading && !shelf.failed && shelf.items.length <= AnimeShelf.pageSize) {
         unawaited(shelf.reload());
       }
     });
@@ -187,7 +209,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   }
 
   void _go(AnimeFollowStatus? value) {
-    if (_selecting || !_pages.hasClients) return;
+    if (!widget.active || _selecting || !_pages.hasClients) return;
     final next = _states.indexOf(value);
     if (next == _index) return;
     if (!CampusMotion.allowed(context)) {
@@ -225,7 +247,9 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
     if (service.followKeyword.isNotEmpty) unawaited(service.searchFollows(''));
     setState(() {
       _results = const [];
-      _searchFailed = false;
+      _searchFailure = null;
+      _input = _keyword = '';
+      _querying = false;
       _offline = null;
       if (target != null) _index = target;
     });
@@ -237,51 +261,94 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
 
   void _changedSearch() {
     if (!_searching || _selecting) return;
-    _debounce?.cancel();
     final query = _search.text.trim();
-    if (query == service.followKeyword && !_searchFailed) return;
+    if (query == _input) return;
+    // 防抖期间也作废上一次的下载索引与计数，避免改回上一个词时误用旧回执。
+    _searchRevision++;
+    _input = query;
+    _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 250), () => _query(query));
   }
 
-  Future<void> _query(String input, {bool append = false}) async {
-    _debounce?.cancel();
-    final ticket = ++_searchRevision;
-    if (!append) {
-      _matchCount = null;
-      if (_searchScroll.hasClients) _searchScroll.jumpTo(0);
+  void _maybeMore(ScrollController scroll) {
+    if (scroll != _scroll || _selecting || !_canRead || _failed || !_hasMore || _animatingTo != null) return;
+    if (animeShouldAppend(context, scroll)) unawaited(_append());
+  }
+
+  Future<void> _append() async {
+    if (!_canRead || !_hasMore) return;
+    if (_searching) {
+      await _query(_search.text, append: true);
+    } else {
+      await _shelf.more();
+      if (mounted && _selecting) _selection(() {});
     }
-    var ok = append ? await service.loadMoreFollows() : await service.searchFollows(input.trim());
-    if (!mounted || ticket != _searchRevision) return;
+  }
+
+  Future<void> _query(String input, {bool append = false}) async {
+    if (!_searching || (append ? !_canRead : _selecting)) return;
+    _debounce?.cancel();
+    // 先挡住 jumpTo 和下载索引回读引发的滚动事件。追加沿用首批的成品索引和计数代次。
+    setState(() {
+      _querying = true;
+      _searchFailure = null;
+      if (!append) {
+        _searchRevision++;
+        _matchCount = null;
+        if (input.trim() != _keyword) _results = const [];
+        _input = _keyword = input.trim();
+      }
+    });
+    if (!append && _searchScroll.hasClients && _searchScroll.offset != 0) _searchScroll.jumpTo(0);
+    final ticket = _searchRevision;
+    final generation = service.dataGeneration;
+    bool current() => mounted && ticket == _searchRevision && generation == service.dataGeneration;
+    var ok = false;
+    var appending = append;
     try {
-      final offline = service.onlyDownloaded ? await animeOfflineIndex(service) : null;
-      if (!mounted || ticket != _searchRevision) return;
-      _offline = offline;
-      // 本机检索的分页游标按未过滤数据推进，当前已下载筛选可能跳过整个首屏。
-      if (offline != null) {
+      if (!append) {
+        final offline = service.onlyDownloaded ? await animeOfflineIndex(service) : null;
+        if (!current()) return;
+        _offline = offline;
+      }
+      ok = append ? await service.loadMoreFollows() : await service.searchFollows(_keyword);
+      if (!current()) return;
+      // 离线过滤可能整页无命中。按原始偏移跳过空页，首个命中即停止。
+      final offline = _offline;
+      if (offline != null && (!append || _results.isEmpty)) {
         var checked = 0;
-        while (ok && service.hasMoreFollows) {
+        while (ok && service.hasMoreFollows && widget.active && _debounce?.isActive != true) {
           final page = service.follows;
           if (page.skip(checked).any((row) => offline.hasSubject(row.subjectId))) break;
           checked = page.length;
+          appending = true;
           ok = await service.loadMoreFollows();
-          if (!mounted || ticket != _searchRevision) return;
+          if (!current()) return;
         }
       }
     } catch (error, stack) {
-      campusLog('[Anime] action=follow_offline errorType=${error.runtimeType}\n$stack');
       ok = false;
+      campusLog('[Anime] action=follow_offline errorType=${error.runtimeType}\n$stack');
     }
-    if (!mounted || ticket != _searchRevision) return;
+    if (!current()) return;
     setState(() {
-      _searchFailed = !ok;
-      if (ok) _results = _searchRows();
+      _querying = false;
+      if (ok) {
+        _results = _searchRows();
+      } else if (appending && service.failedAppendFollows) {
+        _searchFailure = AnimeShelfFailure.append;
+      } else {
+        _searchFailure = _results.isEmpty ? AnimeShelfFailure.initial : AnimeShelfFailure.refresh;
+      }
     });
-    if (ok && service.hasMoreFollows && _matchCount == null) await _countSearch(ticket);
+    if (ok && !append && service.hasMoreFollows) await _countSearch(ticket);
   }
 
   Future<void> _countSearch(int ticket) async {
     // 现有聚合只支持按状态计数。关键词检索分批只计余下命中数，不把整库塞入页面。
-    final keyword = service.followKeyword;
+    final keyword = _keyword;
+    final generation = service.dataGeneration;
+    final revision = service.followRevision;
     if (keyword.isEmpty && _offline == null) {
       setState(() => _matchCount = service.stats.followCount);
       return;
@@ -294,7 +361,13 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
         final rows = await service.workspace.listFollows(
           AnimeFollowQuery(keyword: keyword, offset: offset, limit: batch, sort: service.settings.followSort),
         );
-        if (!mounted || ticket != _searchRevision) return;
+        if (!mounted ||
+            ticket != _searchRevision ||
+            service.dataGeneration != generation ||
+            revision != service.followRevision ||
+            !service.hasMoreFollows) {
+          return;
+        }
         count += offline == null ? rows.length : rows.where((row) => offline.hasSubject(row.subjectId)).length;
         if (rows.length < batch) break;
       }
@@ -310,12 +383,15 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   ];
 
   void _selection(VoidCallback change) {
+    final wasSelecting = _selecting;
     setState(change);
-    widget.host?.setReplacement(_selecting ? _batchBar() : null);
+    if (widget.active || wasSelecting) widget.host?.setReplacement(_selecting ? _batchBar() : null);
   }
 
   void _startSelection([AnimeFollowRecord? row]) {
-    if (service.busy || _working != null) return;
+    if (!_canRead || _failed && !_failedAppend) return;
+    if (!_searching && (!_loaded.contains(_index) || _animatingTo != null)) return;
+    if (!_searching && _pages.hasClients && _pages.position.isScrollingNotifier.value) return;
     _focus.unfocus();
     _debounce?.cancel();
     _selection(() {
@@ -325,7 +401,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   }
 
   void _toggle(AnimeFollowRecord row) {
-    if (_working != null) return;
+    if (!_selecting || !_canRead) return;
     _selection(() {
       if (_selected.remove(row.subjectId) == null) {
         _selected[row.subjectId] = row;
@@ -342,18 +418,36 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
     if (_searching) _changedSearch();
   }
 
-  Future<void> _selectAll() async {
-    if (_working != null) return;
-    if (_allSelected) {
+  Future<void> _selectAll({bool invert = false}) async {
+    if (!_selecting || !_canRead || _failed) return;
+    if (!invert && _allSelected) {
       _selection(_selected.clear);
       return;
     }
-    _selection(() => _working = _Batch.selectAll);
-    while (_searching ? service.hasMoreFollows : _shelf.hasMore) {
+    final revision = _searchRevision;
+    final generation = service.dataGeneration;
+    final follows = service.followRevision;
+    final action = invert ? _Batch.invert : _Batch.selectAll;
+    _selection(() => _working = action);
+    // 只在所有页均成功且查询仍有效时替换选择。中断后保留原选区，失败页交给页尾重试。
+    while (_hasMore) {
       final ok = _searching ? await service.loadMoreFollows() : await _shelf.more();
-      if (!mounted) return;
-      if (!ok) {
+      if (!mounted || !_selecting || _working != action) return;
+      if (revision != _searchRevision ||
+          generation != service.dataGeneration ||
+          follows != service.followRevision ||
+          !widget.active) {
         _selection(() => _working = null);
+        return;
+      }
+      if (!ok) {
+        _selection(() {
+          _working = null;
+          if (_searching) {
+            _results = _searchRows();
+            _searchFailure = AnimeShelfFailure.append;
+          }
+        });
         showCampusToast(context, '读取追番失败，未更改选择');
         return;
       }
@@ -361,7 +455,13 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
     _selection(() {
       _working = null;
       if (_searching) _results = _searchRows();
-      _selected.addEntries(_rows.map((row) => MapEntry(row.subjectId, row)));
+      final next = {
+        for (final row in _rows)
+          if (!invert || !_selected.containsKey(row.subjectId)) row.subjectId: row,
+      };
+      _selected
+        ..clear()
+        ..addAll(next);
     });
   }
 
@@ -378,7 +478,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
           const CampusMenuItem(value: 'rename', label: '修改番名', icon: CampusIcons.edit),
       ],
     );
-    if (!mounted || choice == null) return;
+    if (!mounted || !_canAct || choice == null) return;
     if (choice == 'rename') {
       final saved = await AnimeFollowAddSheet.show(context, service, existing: single);
       if (saved && mounted) {
@@ -409,7 +509,8 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   }
 
   Future<void> _apply(_Batch action, {AnimeFollowStatus? status, String? group}) async {
-    _selection(() => _working = action);
+    if (!_canAct) return;
+    _selection(() => _working = status == AnimeFollowStatus.watched ? _Batch.watched : action);
     final ids = _selected.keys.toSet();
     final removing = action == _Batch.remove;
     final result = removing
@@ -448,6 +549,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
     }
   }
 
+  // [人工决策-2026-12-30 23:25:11] 追番固定五格，历史两格。看过只改追番状态，保留实际播放位置。
   CampusBatchBar _batchBar() => CampusBatchBar(
     count: _selected.length,
     actions: [
@@ -459,6 +561,14 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
         onTap: _canAct ? _chooseStatus : null,
       ),
       CampusBatchButton(
+        icon: CampusIcons.check,
+        label: '看过',
+        busy: _working == _Batch.watched,
+        onTap: _canAct && _selected.values.any((row) => row.status != AnimeFollowStatus.watched)
+            ? () => _apply(_Batch.status, status: AnimeFollowStatus.watched)
+            : null,
+      ),
+      CampusBatchButton(
         icon: CampusIcons.folder,
         label: '分组',
         busy: _working == _Batch.group,
@@ -467,11 +577,14 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
       CampusBatchButton(
         icon: CampusIcons.share,
         label: '分享',
-        onTap: _canAct ? () => showAnimeWatchListSheet(context, service, selected: _selected.values) : null,
+        onTap: _canAct && _selected.values.any((row) => (row.subject?.bangumiId ?? 0) > 0)
+            ? () => showAnimeWatchListSheet(context, service, selected: _selected.values)
+            : null,
       ),
       CampusBatchButton(
         icon: CampusIcons.delete,
-        label: '移除',
+        label: '移出追番',
+        compact: '移出',
         destructive: true,
         busy: _working == _Batch.remove,
         onTap: _canAct ? _remove : null,
@@ -527,15 +640,28 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
     if (_selecting) {
       return CampusModuleBar(
         closing: true,
-        title: Text('已选 ${_selected.length} 部', style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
+        title: Text(
+          '已选 ${_selected.length} 部',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]),
+        ),
         onBack: _leaveSelection,
         actions: [
-          TextButton.icon(
-            onPressed: _working == null ? _selectAll : null,
-            icon: _working == _Batch.selectAll
-                ? const CampusLoader(size: 20)
-                : const CampusIcon(CampusIcons.selectMultiple),
-            label: Text(_allSelected ? '取消全选' : '全选'),
+          CampusGlassCircleButton(
+            size: 44,
+            label: _allSelected ? '取消全选' : '全选',
+            active: _allSelected,
+            busy: _working == _Batch.selectAll,
+            onPressed: _canRead && !_failed ? _selectAll : null,
+            icon: const CampusIcon(CampusIcons.success),
+          ),
+          CampusGlassCircleButton(
+            size: 44,
+            label: '反选',
+            busy: _working == _Batch.invert,
+            onPressed: _canRead && !_failed ? () => _selectAll(invert: true) : null,
+            icon: const CampusIcon(CampusIcons.invertSelection),
           ),
         ],
       );
@@ -724,23 +850,23 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   }
 
   Widget _empty(AnimeFollowStatus? status) {
-    if (_searching && service.followKeyword.isNotEmpty) {
+    if (_searching && _keyword.isNotEmpty) {
       return CampusActivityEmpty(
         icon: CampusIcons.search,
-        title: '没找到「${service.followKeyword}」',
+        title: '没找到「$_keyword」',
         subtitle: '换个名字或别名试试',
         action: TextButton.icon(
-          onPressed: () => AnimeRoutes.search(context, service, query: service.followKeyword),
+          onPressed: () => AnimeRoutes.search(context, service, query: _keyword),
           icon: const CampusIcon(CampusIcons.search),
           label: const Text('去番剧库搜索'),
         ),
       );
     }
+    if (_searching ? service.onlyDownloaded : _filters.isNotEmpty) {
+      return const CampusActivityEmpty(icon: CampusIcons.filter, title: '没有符合条件的番');
+    }
     if (status != null) {
       return CampusActivityEmpty(icon: status.icon, title: '没有「${status.label}」的番');
-    }
-    if (_filters.isNotEmpty) {
-      return const CampusActivityEmpty(icon: CampusIcons.filter, title: '没有符合条件的番');
     }
     return CampusIllustratedEmpty(
       icon: CampusIcons.follow,
@@ -843,9 +969,9 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
     required List<AnimeFollowRecord> rows,
     required bool loading,
     required bool failed,
+    required bool failedAppend,
     required bool hasMore,
     required Future<void> Function() reload,
-    required VoidCallback more,
     int? page,
   }) {
     final status = page == null ? null : _states[page];
@@ -861,8 +987,11 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
           keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
           physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
           slivers: [
-            if (!_selecting) CampusRefreshControl(onRefresh: reload),
-            if (failed)
+            if (!_selecting && !failedAppend)
+              CampusRefreshControl(onRefresh: () async {
+                if (_canRead) await reload();
+              }),
+            if (failed && !failedAppend)
               SliverToBoxAdapter(
                 child: CampusLoadError(message: '读取追番失败', onRetry: reload),
               ),
@@ -873,18 +1002,12 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
                 hasScrollBody: false,
                 child: Padding(padding: campusScrollPadding(context, EdgeInsets.zero), child: _empty(status)),
               ),
-            if (rows.isNotEmpty && loading)
-              const SliverToBoxAdapter(
-                child: Center(child: CampusLoading(label: '正在加载', inline: true)),
-              )
-            else if (hasMore && !failed)
+            if (loading || failedAppend)
               SliverToBoxAdapter(
-                child: Center(
-                  child: TextButton.icon(
-                    onPressed: more,
-                    icon: const CampusIcon(CampusIcons.expand),
-                    label: const Text('加载更多'),
-                  ),
+                child: AnimePageFooter(
+                  loading: loading,
+                  failedAppend: failedAppend,
+                  onRetry: _canRead ? _append : null,
                 ),
               ),
             if (rows.isNotEmpty || failed || hasMore) const CampusScrollTail(),
@@ -906,9 +1029,9 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
             rows: shelf.items,
             loading: shelf.loading,
             failed: shelf.failed,
+            failedAppend: shelf.failedAppend,
             hasMore: shelf.hasMore,
             reload: shelf.reload,
-            more: shelf.more,
             page: index,
           );
           return _layout == AnimeFollowLayout.list
@@ -929,22 +1052,24 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   Widget build(BuildContext context) {
     final page = Scaffold(
       appBar: _bar(context),
-      bottomNavigationBar: widget.host == null && _selecting ? CampusToastAnchor(child: _batchBar()) : null,
+      bottomNavigationBar: widget.host == null && _selecting
+          ? SafeArea(top: false, child: CampusToastAnchor(child: _batchBar()))
+          : null,
       body: SafeArea(
         bottom: false,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (!_searching)
-              CampusReloadGuard(
-                loading: _selecting,
-                child: Column(
-                  children: [
-                    AnimeContent(
-                      width: AnimeWidth.grid,
-                      child: Opacity(
-                        opacity: _selecting ? .5 : 1,
-                        child: CampusTabs<AnimeFollowStatus?>(
+        child: AnimeModeStrip(
+          service: service,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (!_searching)
+                CampusReloadGuard(
+                  loading: _selecting,
+                  child: Column(
+                    children: [
+                      AnimeContent(
+                        width: AnimeWidth.grid,
+                        child: AnimeTabs<AnimeFollowStatus?>(
                           values: _states,
                           controller: _pages,
                           selected: _states[_index],
@@ -953,42 +1078,42 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
                           onSelected: _go,
                         ),
                       ),
-                    ),
-                    AnimeRestoreGuide(service: service),
-                  ],
+                      AnimeRestoreGuide(service: service),
+                    ],
+                  ),
                 ),
+              AnimeContent(
+                width: _layout == AnimeFollowLayout.list ? AnimeWidth.list : AnimeWidth.grid,
+                child: _statusBar(context, _states[_index]),
               ),
-            AnimeContent(
-              width: _layout == AnimeFollowLayout.list ? AnimeWidth.list : AnimeWidth.grid,
-              child: _statusBar(context, _states[_index]),
-            ),
-            Expanded(
-              child: _searching
-                  ? _list(
-                      context,
-                      rows: _results,
-                      loading: service.loadingFollows,
-                      failed: _searchFailed,
-                      hasMore: service.hasMoreFollows,
-                      reload: () => _query(_search.text),
-                      more: () => _query(_search.text, append: true),
-                    )
-                  : CampusSlideScope(
-                      listenable: _pages,
-                      child: PageView.builder(
-                        controller: _pages,
-                        itemCount: _states.length,
-                        physics: _selecting ? const NeverScrollableScrollPhysics() : null,
-                        onPageChanged: (index) {
-                          if (_animatingTo != null && index != _animatingTo) return;
-                          setState(() => _index = index);
-                          _readPage(index);
-                        },
-                        itemBuilder: _page,
+              Expanded(
+                child: _searching
+                    ? _list(
+                        context,
+                        rows: _results,
+                        loading: _loading,
+                        failed: _failed,
+                        failedAppend: _failedAppend,
+                        hasMore: service.hasMoreFollows,
+                        reload: () => _query(_search.text),
+                      )
+                    : CampusSlideScope(
+                        listenable: _pages,
+                        child: PageView.builder(
+                          controller: _pages,
+                          itemCount: _states.length,
+                          physics: _selecting ? const NeverScrollableScrollPhysics() : null,
+                          onPageChanged: (index) {
+                            if (_animatingTo != null && index != _animatingTo) return;
+                            setState(() => _index = index);
+                            _readPage(index);
+                          },
+                          itemBuilder: _page,
+                        ),
                       ),
-                    ),
-            ),
-          ],
+              ),
+            ],
+          ),
         ),
       ),
     );

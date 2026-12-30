@@ -89,7 +89,11 @@ class _AnimeCharacterSheetState extends State<AnimeCharacterSheet> {
             ),
           ),
         ),
-        child: SizedBox(width: 96, height: 128, child: AnimePosterImage(url: image)),
+        child: SizedBox(
+          width: 96,
+          height: 128,
+          child: AnimePosterImage(url: image, placeholderIcon: CampusIcons.account),
+        ),
       ),
     );
   }
@@ -288,7 +292,7 @@ class AnimePortrait extends StatelessWidget {
     child: SizedBox.square(
       dimension: size,
       child: url.isNotEmpty
-          ? AnimePosterImage(url: url)
+          ? AnimePosterImage(url: url, placeholderIcon: CampusIcons.account)
           : ColoredBox(
               color: CampusPalette.of(context).surfaceSelected,
               child: Center(child: CampusIcon(CampusIcons.account, size: size * .5)),

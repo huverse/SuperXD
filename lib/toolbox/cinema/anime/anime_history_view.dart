@@ -19,6 +19,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_collection.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_history_row.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart' show AnimeFollowBadges;
 import 'package:superxd/toolbox/cinema/anime/anime_routes.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
@@ -39,47 +40,54 @@ typedef _EpisodeKey = (String, String);
 
 _EpisodeKey _key(AnimeWatchProgress row) => (row.subjectId, row.episodeId);
 
-enum _Batch { selectAll, delete, clear }
+enum _Batch { selectAll, invert, follow, delete, clear }
 
 class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSectionHandle {
   AnimeService get service => widget.service;
   final _scroll = ScrollController();
   final _query = TextEditingController();
   final _focus = FocusNode();
-  final _more = GlobalKey();
   final _selected = <_EpisodeKey, AnimeWatchProgress>{};
   AnimeHistoryScope _scope = AnimeHistoryScope.all;
   AnimeShelf<AnimeWatchProgress> get _shelf => service.historyShelf(_scope);
   AnimeOfflineIndex? _offline;
-  Map<String, String>? _sources;
+  Set<String>? _sources;
   Timer? _debounce;
   String _input = '';
   String _keyword = '';
   bool _searching = false;
   bool _selecting = false;
   _Batch? _working;
-  bool _searchFailed = false;
+  AnimeShelfFailure? _searchFailure;
+  bool _readingSearch = false;
+  Future<AnimeOfflineIndex>? _readingIndex;
+  late bool _onlyDownloaded;
+  late int _historyRevision;
   List<AnimeWatchProgress> _previousResults = const [];
   bool _firstLoad = true;
   _EpisodeKey? _opening;
   int _metadataTicket = 0;
   int _queryTicket = 0;
 
-  bool get _busy => service.busy || _working != null || _opening != null;
+  bool get _busy => !widget.active || service.busy || _working != null || _opening != null;
   bool get _searchResults => _searching && _keyword.isNotEmpty;
   // 当前分段没命中时仍要保留返回「全部」的入口，不能只看筛选后的货架。
   bool get _emptyHistory =>
       !_searchResults && _shelf.items.isEmpty && !_hasMore && animePlaybackHistory(service).isEmpty;
   bool get _needsIndex => service.onlyDownloaded || _scope != AnimeHistoryScope.all;
-  bool get _loading => _searchResults ? service.loadingHistory : _firstLoad || _shelf.loading;
+  bool get _loading => _readingSearch || (_searchResults ? service.loadingHistory : _firstLoad || _shelf.loading);
+  bool get _reading => _loading || _readingIndex != null || _debounce?.isActive == true;
+  bool get _allSelected => _selected.isNotEmpty && !_hasMore && _selected.length == _rows.length;
   bool get _hasMore => _searchResults
       ? service.hasMoreHistory && !(service.onlyDownloaded && _scope == AnimeHistoryScope.online)
       : _shelf.hasMore;
-  bool get _failed => _searchResults ? _searchFailed : _shelf.failed;
+  AnimeShelfFailure? get _failure => _searchResults ? _searchFailure : _shelf.failure;
+  bool get _failed => _failure != null;
+  bool get _failedAppend => _failure == AnimeShelfFailure.append;
 
   List<AnimeWatchProgress> get _rows {
     if (!_searchResults) return _shelf.items;
-    final results = _searchFailed || service.loadingHistory && service.history.isEmpty
+    final results = _failed || service.historyKeyword != _keyword || service.loadingHistory && service.history.isEmpty
         ? _previousResults
         : service.history;
     if (!_needsIndex) return results;
@@ -94,21 +102,38 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
   @override
   void initState() {
     super.initState();
+    _onlyDownloaded = service.onlyDownloaded;
+    _historyRevision = service.historyRevision;
+    service.addListener(_serviceChanged);
     _query.addListener(_changed);
     _scroll.addListener(_page);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_refresh());
+      if (mounted && widget.active) unawaited(_refresh());
     });
   }
 
   @override
   void didUpdateWidget(AnimeHistoryView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.service != widget.service) {
+      oldWidget.service.removeListener(_serviceChanged);
+      service.addListener(_serviceChanged);
+      _serviceChanged();
+    }
     if (widget.active && !oldWidget.active) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !widget.active) return;
+        if (_firstLoad) {
+          unawaited(_refresh());
+          return;
+        }
+        if (_selecting) {
+          widget.host?.setReplacement(_batchBar());
+          return;
+        }
         unawaited(_metadata());
-        if (_needsIndex && !_shelf.loading && _shelf.items.length <= AnimeShelf.pageSize) {
+        if (!_searchResults && _needsIndex && !_shelf.loading && !_shelf.failedAppend &&
+            _shelf.items.length <= AnimeShelf.pageSize) {
           unawaited(_shelf.reload());
         }
       });
@@ -118,6 +143,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
   @override
   void dispose() {
     _debounce?.cancel();
+    service.removeListener(_serviceChanged);
     _query.dispose();
     _focus.dispose();
     _scroll.dispose();
@@ -138,52 +164,79 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
   @override
   void scrollToTop() => animeScrollToTop(_scroll);
 
+  void _serviceChanged() {
+    if (_historyRevision != service.historyRevision) {
+      _historyRevision = service.historyRevision;
+      // 续播或删除已按原词回读整批时，以这份新快照替换旧的失败页。
+      if (_searchResults && service.historyKeyword == _keyword && !service.failedAppendHistory) {
+        _searchFailure = null;
+        _previousResults = service.history;
+      }
+    }
+    if (service.onlyDownloaded == _onlyDownloaded) return;
+    _onlyDownloaded = service.onlyDownloaded;
+    if (_selecting) _leaveSelection();
+    if (_searching) {
+      _previousResults = const [];
+      if (_needsIndex) _offline = null;
+      unawaited(_search(_input));
+    }
+  }
+
   // 成品可能已经清掉下载任务。按工作区成品索引标记，旧端口则按同一集、番源和线路匹配。
   Future<void> _metadata() async {
     final ticket = ++_metadataTicket;
+    final loading = _readingIndex ??= animeOfflineIndex(service);
     final generation = service.dataGeneration;
     bool current() => mounted && ticket == _metadataTicket && generation == service.dataGeneration;
     try {
-      final index = await animeOfflineIndex(service);
+      final index = await loading;
       if (!current()) return;
       setState(() => _offline = index);
     } catch (error, stack) {
       campusLog('[Anime] action=history_downloads errorType=${error.runtimeType}\n$stack');
+    } finally {
+      if (mounted && ticket == _metadataTicket) {
+        setState(() {
+          _readingIndex = null;
+        });
+      }
     }
     if (!current()) return;
     final extensions = service.ports.extensions;
     if (extensions == null) return;
     try {
       final sources = await extensions.installedSources();
-      if (current()) setState(() => _sources = {for (final source in sources) source.id: source.name});
+      if (current()) setState(() => _sources = {for (final source in sources) source.id});
     } catch (error, stack) {
       campusLog('[Anime] action=history_sources errorType=${error.runtimeType}\n$stack');
     }
   }
 
   Future<void> _refresh() async {
-    if (_selecting) return;
+    // 从更多页切入时无痕设置可能仍在写入，首读必须进入服务队列，或跟随已开始的货架读取。
+    if (_firstLoad) {
+      setState(() => _firstLoad = false);
+    } else if (_selecting || _busy || _reading || _failedAppend) {
+      return;
+    }
     unawaited(_metadata());
     if (_searchResults) {
       await _search(_keyword);
-    } else {
+    } else if (!_shelf.loading) {
       await _shelf.reload();
-      if (mounted && _firstLoad) setState(() => _firstLoad = false);
     }
   }
 
   void _page() {
-    if (!_hasMore || _loading || _failed || !_scroll.hasClients || _busy || _debounce?.isActive == true) return;
-    final position = _scroll.position;
-    if (position.extentAfter < position.viewportDimension) unawaited(_next());
+    if (_busy || _selecting || _reading || _failed || !_hasMore) return;
+    if (animeShouldAppend(context, _scroll)) unawaited(_next());
   }
 
-  Future<void> _next() async {
-    if (_searchResults) {
-      await _search(_keyword, append: true);
-    } else {
-      await _shelf.more();
-    }
+  Future<bool> _next() async {
+    if (_reading || !_hasMore || !widget.active) return false;
+    if (!_searchResults) return _shelf.more();
+    return _search(_keyword, append: true);
   }
 
   void _changed() {
@@ -193,46 +246,67 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
     _debounce = Timer(const Duration(milliseconds: 250), () => _search(_input.trim()));
   }
 
-  Future<void> _search(String value, {bool append = false}) async {
+  Future<bool> _search(String value, {bool append = false}) async {
     if (!append) _debounce?.cancel();
-    if (!_searching || _selecting && !append) return;
+    if (!_searching || _selecting && !append) return false;
     final ticket = ++_queryTicket;
-    if (!append) {
-      if (_scroll.hasClients && _scroll.offset != 0) _scroll.jumpTo(0);
-      if (!_searchFailed && _searchResults && !service.loadingHistory) _previousResults = service.history;
-    }
+    final generation = service.dataGeneration;
+    final revision = service.historySearchRevision;
+    final query = value.trim();
+    final needMatch = !append || _rows.isEmpty;
+    var checked = append ? service.history.length : 0;
+    bool current() => mounted && ticket == _queryTicket && generation == service.dataGeneration &&
+        revision == service.historySearchRevision;
+    // 先作废旧游标，回顶产生的滚动通知不能抢先触发追加。
     setState(() {
-      _keyword = value.trim();
-      _searchFailed = false;
+      _readingSearch = true;
+      if (query != _keyword) _previousResults = const [];
+      _keyword = query;
+      _searchFailure = null;
     });
-    var ok = append ? await service.loadMoreHistory() : await service.searchHistory(_keyword);
-    if (!mounted || ticket != _queryTicket) return;
-    // 关键词在整个本机库检索，筛选后首批全落在另一范围时继续取，避免误报空态。
-    if (_needsIndex && _searchResults && _hasMore) {
-      try {
-        final offline = _offline ?? await animeOfflineIndex(service);
-        if (!mounted || ticket != _queryTicket) return;
-        _offline = offline;
-        var checked = 0;
-        while (ok && _hasMore) {
+    if (!append && _scroll.hasClients && _scroll.offset != 0) _scroll.jumpTo(0);
+    var ok = false;
+    var appending = append;
+    try {
+      if (_needsIndex && _searchResults && _offline == null) {
+        final index = await (_readingIndex ?? animeOfflineIndex(service));
+        if (!current()) return false;
+        _offline = index;
+      }
+      ok = append ? await service.loadMoreHistory() : await service.searchHistory(query);
+      if (!current()) return false;
+      // 首批全落在另一范围时按原始偏移继续，避免把尚未检查的历史报成空态。
+      if (needMatch && _needsIndex && _searchResults) {
+        final offline = _offline!;
+        while (ok && _hasMore && widget.active && _debounce?.isActive != true) {
           final rows = service.history;
-          if (rows.skip(checked).any((row) => offline.hasEpisode(row) != (_scope == AnimeHistoryScope.online))) {
-            break;
-          }
+          if (rows.skip(checked).any((row) => offline.hasEpisode(row) != (_scope == AnimeHistoryScope.online))) break;
           checked = rows.length;
+          appending = true;
           ok = await service.loadMoreHistory();
-          if (!mounted || ticket != _queryTicket) return;
+          if (!current()) return false;
         }
-      } catch (error, stack) {
-        campusLog('[Anime] action=history_filter errorType=${error.runtimeType}\n$stack');
-        if (!mounted || ticket != _queryTicket) return;
-        ok = false;
+      }
+      return ok;
+    } catch (error, stack) {
+      campusLog('[Anime] action=history_filter errorType=${error.runtimeType}\n$stack');
+      return false;
+    } finally {
+      if (mounted && ticket == _queryTicket) {
+        setState(() {
+          _readingSearch = false;
+          if (!current()) return;
+          if (ok) {
+            _previousResults = service.history;
+          } else if (appending && service.failedAppendHistory) {
+            _searchFailure = AnimeShelfFailure.append;
+            _previousResults = service.history;
+          } else {
+            _searchFailure = _previousResults.isEmpty ? AnimeShelfFailure.initial : AnimeShelfFailure.refresh;
+          }
+        });
       }
     }
-    setState(() {
-      _searchFailed = !ok;
-      if (ok || append) _previousResults = service.history;
-    });
   }
 
   void _exitSearch() {
@@ -242,24 +316,27 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
     _focus.unfocus();
     setState(() {
       _searching = false;
+      _readingSearch = false;
       _input = _keyword = '';
       _previousResults = const [];
-      _searchFailed = false;
+      _searchFailure = null;
       _query.clear();
     });
     if (service.historyKeyword.isNotEmpty) unawaited(service.searchHistory(''));
   }
 
   void _selectScope(AnimeHistoryScope scope) {
-    if (scope == _scope || _selecting) return;
+    if (scope == _scope || _selecting || _busy) return;
     setState(() => _scope = scope);
-    unawaited(_shelf.reload());
+    if (!_shelf.loading && !_shelf.failed && _shelf.items.length <= AnimeShelf.pageSize) {
+      unawaited(_shelf.reload());
+    }
   }
 
   void _updateSelection(VoidCallback change) {
     final wasSelecting = _selecting;
     setState(change);
-    if (widget.active && (wasSelecting || _selecting)) {
+    if (wasSelecting && !_selecting || widget.active && _selecting) {
       widget.host?.setReplacement(_selecting ? _batchBar() : null);
     }
   }
@@ -270,7 +347,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
   });
 
   void _toggle([AnimeWatchProgress? row]) {
-    if (_busy) return;
+    if (_busy || _reading || _failed && !_failedAppend) return;
     _debounce?.cancel();
     _focus.unfocus();
     _updateSelection(() {
@@ -279,61 +356,103 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
     });
   }
 
-  Future<void> _selectAll() async {
-    if (!_selecting || _busy || _loading) return;
-    if (!_hasMore && _selected.length == _rows.length) {
+  Future<void> _selectAll({bool invert = false}) async {
+    if (!_selecting || _busy || _reading || _failed) return;
+    if (!invert && _allSelected) {
       _updateSelection(_selected.clear);
       return;
     }
-    // 只有明确点了「全选」才取完当前范围。读取中断时不拿部分结果冒充全选。
-    _updateSelection(() => _working = _Batch.selectAll);
-    while (mounted && _selecting && _hasMore && !_loading && !_failed) {
-      await _next();
+    // 全选和反选独占游标。只有整个查询范围补齐，才一次替换组合键集合。
+    final generation = service.dataGeneration;
+    final revision = service.historyRevision;
+    final onlyDownloaded = service.onlyDownloaded;
+    bool current() => mounted && _selecting && widget.active && generation == service.dataGeneration &&
+        revision == service.historyRevision && onlyDownloaded == service.onlyDownloaded;
+    _updateSelection(() => _working = invert ? _Batch.invert : _Batch.selectAll);
+    var complete = true;
+    while (current() && _hasMore) {
+      if (!await _next()) {
+        complete = false;
+        break;
+      }
     }
     if (!mounted) return;
     _updateSelection(() {
       _working = null;
-      if (!_selecting || _failed || _loading) return;
-      for (final row in _rows) {
-        _selected[_key(row)] = row;
+      if (!complete || !current() || _reading || _failed) return;
+      final next = {
+        for (final row in _rows)
+          if (!invert || !_selected.containsKey(_key(row))) _key(row): row,
+      };
+      _selected
+        ..clear()
+        ..addAll(next);
+    });
+    if (!complete && current()) showCampusToast(context, '读取历史失败，已保留原选择');
+  }
+
+  Future<void> _follow(Iterable<AnimeWatchProgress> rows) async {
+    if (_busy || _reading || rows.isEmpty) return;
+    final generation = service.dataGeneration;
+    _updateSelection(() => _working = _Batch.follow);
+    final result = await service.addHistoryFollows(rows);
+    if (!mounted) return;
+    _updateSelection(() {
+      _working = null;
+      if (result.failed == 0 && generation == service.dataGeneration) {
+        _selected.clear();
+        _selecting = false;
       }
     });
-    if (_failed) showCampusToast(context, '读取历史失败，未能全选');
+    if (generation != service.dataGeneration) return;
+    showCampusToast(context, [
+      if (result.added > 0) '已加入追番 ${result.added} 部',
+      if (result.skipped > 0) '跳过 ${result.skipped} 部',
+      if (result.failed > 0) '加入追番失败 ${result.failed} 部',
+    ].join('，'));
   }
 
   CampusBatchBar _batchBar() => CampusBatchBar(
     count: _selected.length,
     actions: [
       CampusBatchButton(
-        icon: CampusIcons.selectMultiple,
-        busy: _working == _Batch.selectAll,
-        label: _selected.isNotEmpty && !_hasMore && _selected.length == _rows.length ? '取消全选' : '全选',
-        onTap: _busy ? null : _selectAll,
+        icon: CampusIcons.follow,
+        busy: _working == _Batch.follow,
+        label: '加入追番',
+        onTap: _selected.isEmpty || _busy ? null : () => _follow(_selected.values),
       ),
       CampusBatchButton(
         icon: CampusIcons.delete,
         busy: _working == _Batch.delete,
-        label: '删除',
+        label: '删除记录',
         onTap: _selected.isEmpty || _busy ? null : () => _remove(_selected.values.toList()),
         destructive: true,
-      ),
-      CampusBatchButton(
-        key: _more,
-        icon: CampusIcons.manage,
-        label: '更多',
-        busy: _working == _Batch.clear,
-        onTap: _busy ? null : _clear,
       ),
     ],
   );
 
-  Future<void> _clear() async {
-    if (_busy || !_selecting) return;
-    final clear = await showCampusMenu<bool>(
-      _more.currentContext!,
-      items: const [CampusMenuItem(value: true, label: '清空历史', icon: CampusIcons.delete, destructive: true)],
+  Future<void> _menu(BuildContext anchor) async {
+    if (_busy || _emptyHistory) return;
+    final generation = service.dataGeneration;
+    final action = await showCampusMenu<_Batch>(
+      anchor,
+      items: [
+        if (_rows.isNotEmpty)
+          const CampusMenuItem(value: _Batch.selectAll, label: '批量选择', icon: CampusIcons.selectMultiple),
+        const CampusMenuItem(value: _Batch.clear, label: '清空历史', icon: CampusIcons.delete, destructive: true),
+      ],
     );
-    if (clear != true || !mounted || _busy) return;
+    if (!mounted || _busy || generation != service.dataGeneration || _emptyHistory) return;
+    if (action == _Batch.selectAll) {
+      _toggle();
+    } else if (action == _Batch.clear) {
+      await _clear();
+    }
+  }
+
+  Future<void> _clear() async {
+    if (_busy || _emptyHistory) return;
+    final generation = service.dataGeneration;
     final confirmed = await showCampusConfirm(
       context,
       title: '清空全部观看历史？',
@@ -341,7 +460,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
       action: '清空',
       destructive: true,
     );
-    if (!confirmed || !mounted || _busy) return;
+    if (!confirmed || !mounted || _busy || generation != service.dataGeneration) return;
     _updateSelection(() => _working = _Batch.clear);
     final ok = await service.clearHistory();
     if (!mounted) return;
@@ -356,7 +475,9 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
   }
 
   Future<void> _remove(List<AnimeWatchProgress> rows, {String? title}) async {
-    if (_busy || rows.isEmpty) return;
+    if (_busy || _selecting && _reading || rows.isEmpty) return;
+    final generation = service.dataGeneration;
+    final onlyDownloaded = service.onlyDownloaded;
     final confirmed = await showCampusConfirm(
       context,
       title: title == null ? '删除 ${rows.length} 条历史？' : '删除这部番的全部记录？',
@@ -364,7 +485,10 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
       action: '删除',
       destructive: true,
     );
-    if (!confirmed || !mounted || _busy) return;
+    if (!confirmed || !mounted || _busy || generation != service.dataGeneration ||
+        onlyDownloaded != service.onlyDownloaded || title == null && !_selecting) {
+      return;
+    }
     _updateSelection(() => _working = _Batch.delete);
     final result = await service.removeHistory(rows);
     if (!mounted) return;
@@ -418,9 +542,9 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
       _scope == AnimeHistoryScope.offline || service.onlyDownloaded || _offline?.hasEpisode(row) == true;
 
   Future<void> _resume(AnimeWatchProgress row) async {
-    if (_busy || _selecting) return;
+    if (_busy || _reading || _selecting) return;
     _focus.unfocus();
-    if (row.subject != null && !_downloaded(row) && _sources?.containsKey(row.sourceId) == false) {
+    if (row.subject != null && !_downloaded(row) && _sources?.contains(row.sourceId) == false) {
       _sourcesFor(row);
       return;
     }
@@ -434,17 +558,14 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
 
   String _sourceLabel(AnimeWatchProgress row) {
     if (_downloaded(row)) return '已下载';
-    final name = _sources?[row.sourceId];
-    final index = row.roadKey.startsWith('road:') ? int.tryParse(row.roadKey.substring(5)) : null;
-    return [
-      name ?? (row.sourceId.isNotEmpty && _sources != null ? '番源已移除' : '未知番源'),
-      if (index != null && index >= 0) '线路 ${index + 1}',
-    ].join(' · ');
+    if (row.sourceId.isNotEmpty && _sources?.contains(row.sourceId) == false) return '番源已移除';
+    return '';
   }
 
-  Widget _row(BuildContext context, AnimeWatchProgress row) {
+  Widget _row(BuildContext context, AnimeWatchProgress row, AnimeFollowStatus? status) {
     final subject = row.subject;
-    final enabled = !_busy;
+    // 追加时同时关掉点按和长按，否则长按可能落到续播，回读会冲掉失败游标。
+    final enabled = !_busy && !_reading && (service.historyKeyword == _keyword || !_searchResults);
     return AnimeHistoryRow(
       progress: row,
       source: _sourceLabel(row),
@@ -455,15 +576,16 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
           : _selecting
           ? () => _toggle(row)
           : () => _resume(row),
-      onSelect: enabled && !_loading ? () => _toggle(row) : null,
+      onSelect: enabled ? () => _toggle(row) : null,
       onDetail: enabled && subject != null ? () => AnimeRoutes.detail(context, service, subject) : null,
       onSources: enabled && subject != null ? () => _sourcesFor(row) : null,
+      onFollow: enabled && subject != null && status == AnimeFollowStatus.none ? () => _follow([row]) : null,
       onDelete: enabled ? () => deleteAnimeHistoryRow(context, service, row) : null,
       onDeleteSeries: enabled ? () => _removeSeries(row) : null,
     );
   }
 
-  Widget _days(BuildContext context, List<AnimeWatchProgress> rows) {
+  Widget _days(BuildContext context, List<AnimeWatchProgress> rows, Map<String, AnimeFollowStatus> statuses) {
     // 工作区按真实播放时刻倒序返回。同一校园日期跨页时合并成一张卡。
     final days = <String, List<AnimeWatchProgress>>{};
     for (final row in rows) {
@@ -500,7 +622,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
                         children: [
                           if (index > 0)
                             const Divider(height: 1, indent: AnimeHistoryRow.titleInset, endIndent: CampusGap.medium),
-                          _row(context, row),
+                          _row(context, row, statuses[row.subjectId]),
                         ],
                       ),
                   ],
@@ -528,25 +650,12 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
           : _scope == AnimeHistoryScope.online
           ? '没有在线观看记录'
           : '没有离线观看记录',
-      action: service.onlyDownloaded
-          ? TextButton.icon(
-              onPressed: () {
-                if (widget.host case final host?) {
-                  host.setOnlyDownloaded(false);
-                } else {
-                  service.setOnlyDownloaded(false);
-                }
-              },
-              icon: const CampusIcon(CampusIcons.close),
-              label: const Text('关闭仅看已下载'),
-            )
-          : null,
     );
   }
 
   Widget _list(BuildContext context, List<AnimeWatchProgress> rows) => AnimeSkeleton.rows(
     label: '正在加载观看历史',
-    height: 88,
+    height: 96,
     loading: _loading && rows.isEmpty,
     child: CampusScrollFade(
       bottom: MediaQuery.paddingOf(context).bottom,
@@ -556,8 +665,8 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
         slivers: [
-          if (!_selecting) CampusRefreshControl(onRefresh: _refresh),
-          if (_failed)
+          if (!_selecting && !_failedAppend) CampusRefreshControl(onRefresh: _refresh),
+          if (_failed && !_failedAppend)
             SliverToBoxAdapter(
               child: CampusLoadError(message: '读取历史失败', onRetry: _refresh),
             )
@@ -566,17 +675,18 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
               padding: campusScrollPadding(context, EdgeInsets.zero),
               sliver: SliverFillRemaining(hasScrollBody: false, child: _empty()),
             ),
-          if (rows.isNotEmpty) _days(context, rows),
-          if (_hasMore && !_failed)
+          if (rows.isNotEmpty)
+            AnimeFollowBadges(
+              service: service,
+              subjects: rows.map((row) => row.subject).whereType<AnimeSubject>(),
+              builder: (context, statuses) => _days(context, rows, statuses),
+            ),
+          if (_hasMore || _failedAppend)
             SliverToBoxAdapter(
-              child: Center(
-                child: _loading
-                    ? const CampusLoading(label: '正在加载', inline: true)
-                    : TextButton.icon(
-                        onPressed: _next,
-                        icon: const CampusIcon(CampusIcons.expand),
-                        label: const Text('加载更多'),
-                      ),
+              child: AnimePageFooter(
+                loading: _loading,
+                failedAppend: _failedAppend,
+                onRetry: _busy || _reading ? null : _next,
               ),
             ),
           if (rows.isNotEmpty || _failed) const CampusScrollTail(),
@@ -587,7 +697,28 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
 
   PreferredSizeWidget _bar(bool empty) {
     if (_selecting) {
-      return CampusModuleBar(closing: true, title: Text('已选 ${_selected.length} 集'), onBack: _leaveSelection);
+      final disabled = _busy || _reading || _failed;
+      return CampusModuleBar(
+        closing: true,
+        title: Text('已选 ${_selected.length} 集', maxLines: 1, overflow: TextOverflow.ellipsis),
+        onBack: _leaveSelection,
+        actions: [
+          CampusGlassCircleButton(
+            label: _allSelected ? '取消全选' : '全选',
+            size: 44,
+            busy: _working == _Batch.selectAll,
+            icon: const CampusIcon(CampusIcons.success),
+            onPressed: disabled ? null : _selectAll,
+          ),
+          CampusGlassCircleButton(
+            label: '反选',
+            size: 44,
+            busy: _working == _Batch.invert,
+            icon: const CampusIcon(CampusIcons.invertSelection),
+            onPressed: disabled ? null : () => _selectAll(invert: true),
+          ),
+        ],
+      );
     }
     return CampusModuleBar(
       title: AnimeSectionTitle(host: widget.host),
@@ -602,19 +733,18 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
             )
           : null,
       actions: [
-        CampusGlassCircleButton(
-          label: '搜索历史',
-          size: 44,
-          onPressed: _busy ? null : () => setState(() => _searching = true),
-          icon: const CampusIcon(CampusIcons.search),
-        ),
         if (!empty)
           CampusGlassCircleButton(
-            label: '选择',
+            label: '搜索历史',
             size: 44,
-            onPressed: _busy || _loading ? null : _toggle,
-            icon: const CampusIcon(CampusIcons.selectMultiple),
+            onPressed: _busy ? null : () => setState(() => _searching = true),
+            icon: const CampusIcon(CampusIcons.search),
           ),
+        CampusMenuButton(
+          label: '历史操作',
+          busy: _working == _Batch.clear,
+          onOpen: _busy || empty || _reading ? null : _menu,
+        ),
       ],
     );
   }
@@ -630,34 +760,36 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
           if (!didPop && widget.host == null && _selecting) _leaveSelection();
         },
         child: Scaffold(
-          appBar: _bar(rows.isEmpty),
+          appBar: _bar(_emptyHistory),
           bottomNavigationBar: _selecting && widget.host == null
               ? CampusToastAnchor(child: SafeArea(child: _batchBar()))
               : null,
           body: SafeArea(
             bottom: false,
-            child: AnimeContent(
-              width: AnimeWidth.list,
-              child: Column(
-                children: [
-                  if (service.settings.incognito) AnimeIncognitoBar(service: service),
-                  if (!_searching && !_emptyHistory)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
-                      child: CampusSegmented<AnimeHistoryScope>(
-                        key: ValueKey(TickerMode.valuesOf(context).enabled ? null : _scope),
-                        values: AnimeHistoryScope.values,
-                        label: (scope) => switch (scope) {
-                          AnimeHistoryScope.all => '全部',
-                          AnimeHistoryScope.online => '在线',
-                          AnimeHistoryScope.offline => '离线',
-                        },
-                        selected: _scope,
-                        onSelected: _busy || _selecting ? null : _selectScope,
+            child: AnimeModeStrip(
+              service: service,
+              child: AnimeContent(
+                width: AnimeWidth.list,
+                child: Column(
+                  children: [
+                    if (!_searching && !_emptyHistory)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+                        child: CampusSegmented<AnimeHistoryScope>(
+                          key: ValueKey(TickerMode.valuesOf(context).enabled ? null : _scope),
+                          values: AnimeHistoryScope.values,
+                          label: (scope) => switch (scope) {
+                            AnimeHistoryScope.all => '全部',
+                            AnimeHistoryScope.online => '在线',
+                            AnimeHistoryScope.offline => '离线',
+                          },
+                          selected: _scope,
+                          onSelected: _busy || _selecting ? null : _selectScope,
+                        ),
                       ),
-                    ),
-                  Expanded(child: _list(context, rows)),
-                ],
+                    Expanded(child: _list(context, rows)),
+                  ],
+                ),
               ),
             ),
           ),

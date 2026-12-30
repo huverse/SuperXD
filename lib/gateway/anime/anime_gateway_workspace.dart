@@ -793,6 +793,12 @@ final class AnimeGatewayWorkspace implements EndpointRouteProvider, PluginCatalo
   @override
   Future<List<AnimeFollowRecord>> listWatchingForTimeline() => _local.listWatchingForTimeline();
   @override
+  Future<AnimeFollowStatus?> addWishIfMissing(AnimeSubject subject, {required DateTime requestedAt}) =>
+      _local.addWishIfMissing(subject, requestedAt: requestedAt);
+  @override
+  Future<int> addHistoryFollows(Iterable<AnimeWatchProgress> history, {required DateTime requestedAt}) =>
+      _local.addHistoryFollows(history, requestedAt: requestedAt);
+  @override
   Future<void> deleteFollow(String subjectId) => _local.deleteFollow(subjectId);
   @override
   Future<void> renameLocalFollow(String subjectId, String title) => _local.renameLocalFollow(subjectId, title);
@@ -829,6 +835,9 @@ final class AnimeGatewayWorkspace implements EndpointRouteProvider, PluginCatalo
       _local.listHistory(keyword: keyword, offset: offset, limit: limit);
   @override
   Future<List<AnimeWatchProgress>> listContinueWatching(int limit) => _local.listContinueWatching(limit);
+  @override
+  Future<Map<String, AnimeTimelineProgress>> loadTimelineProgress(Set<String> subjectIds) =>
+      _local.loadTimelineProgress(subjectIds);
   @override
   Future<void> deleteHistory(String subjectId, String episodeId) => _local.deleteHistory(subjectId, episodeId);
   @override

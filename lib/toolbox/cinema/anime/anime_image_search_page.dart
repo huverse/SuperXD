@@ -723,38 +723,54 @@ class _MatchCardState extends State<_MatchCard> {
     return CampusSurface(
       onTap: title.isEmpty || _cancel != null ? null : () => widget.onSearch(title),
       margin: const EdgeInsets.only(bottom: CampusGap.medium),
+      padding: const EdgeInsets.all(CampusGap.medium),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         spacing: CampusGap.small,
         children: [
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             spacing: CampusGap.small,
             children: [
+              if (_match.image case final image?)
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(CampusGap.medium),
+                  child: SizedBox(
+                    width: 128,
+                    height: 72,
+                    child: AnimePosterImage(url: image.toString(), placeholderIcon: CampusIcons.image),
+                  ),
+                ),
               Expanded(
-                child: Text(
-                  title.isEmpty ? '未知番剧' : title,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: text.titleMedium,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: CampusGap.tight,
+                  children: [
+                    Row(
+                      spacing: CampusGap.tight,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            title.isEmpty ? '未知番剧' : title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: text.titleMedium,
+                          ),
+                        ),
+                        if (title.isNotEmpty)
+                          CampusIcon(CampusIcons.search, size: 18, color: colors.primary, semanticLabel: '搜索番剧'),
+                      ],
+                    ),
+                    if (position.isNotEmpty) DotSeparatedText(position, style: note),
+                    Text(
+                      '相似度 ${percent.toStringAsFixed(1)}%',
+                      style: _match.lowConfidence ? note?.copyWith(color: colors.attentionText) : note,
+                    ),
+                  ],
                 ),
               ),
-              if (title.isNotEmpty)
-                CampusIcon(CampusIcons.search, size: 20, color: colors.primary, semanticLabel: '搜索番剧'),
             ],
           ),
-          Text(
-            '相似度 ${percent.toStringAsFixed(1)}%',
-            style: _match.lowConfidence ? note?.copyWith(color: colors.attentionText) : note,
-          ),
-          if (position.isNotEmpty) DotSeparatedText(position, style: note),
-          if (_match.image case final image?)
-            ClipRRect(
-              borderRadius: BorderRadius.circular(CampusGap.medium),
-              child: AspectRatio(
-                aspectRatio: 16 / 9,
-                child: AnimePosterImage(url: image.toString()),
-              ),
-            ),
           Wrap(
             spacing: CampusGap.small,
             runSpacing: CampusGap.small,

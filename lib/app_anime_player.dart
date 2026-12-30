@@ -287,7 +287,7 @@ const _sourceMissing = AnimeGatewayException(AnimeGatewayError.invalidResponse);
 typedef _AnimeSelection = ({String id, String ref, String query, bool Function() valid, List<rule.AnimeRuleRoad> roads});
 
 typedef _SourceMatch = ({AnimeSourceHit hit, _AnimeSelection? selection});
-typedef _Probe = ({bool Function() valid, List<AnimeRouteMeasurement> routes});
+typedef _Probe = ({bool Function() valid, List<AnimeRouteMeasurement> routes, DateTime probedAt});
 typedef _SearchGrant = ({bool Function() valid, String query});
 
 AnimeSourceHit _sourceHit(AnimeSearchHit<Object?> hit, [rule.AnimeRuleSearchResult? value]) => AnimeSourceHit(
@@ -320,9 +320,9 @@ final class AnimeSourcesBinding implements AnimeSourcePort, AnimeSourceChallenge
     maxWeight: 2048,
   );
 
-  List<AnimeRouteMeasurement> _measurements(String id) {
+  _Probe? _measurements(String id) {
     final probe = _probes.get(id);
-    return probe != null && probe.valid() ? probe.routes : const [];
+    return probe != null && probe.valid() ? probe : null;
   }
 
   @override
@@ -372,7 +372,11 @@ final class AnimeSourcesBinding implements AnimeSourcePort, AnimeSourceChallenge
           rttMs: result.rttMs,
         ),
     ];
-    _probes.put(id, (valid: valid, routes: List.unmodifiable(measurements)), weight: measurements.length);
+    _probes.put(
+      id,
+      (valid: valid, routes: List.unmodifiable(measurements), probedAt: DateTime.now().toUtc()),
+      weight: measurements.length,
+    );
     return measurements;
   }
 
@@ -619,7 +623,7 @@ final class AnimeSourcesBinding implements AnimeSourcePort, AnimeSourceChallenge
     final rtt = <String, int>{};
     final unavailable = <String>{};
     for (final id in names.keys) {
-      final routes = _measurements(id);
+      final routes = _measurements(id)?.routes ?? const <AnimeRouteMeasurement>[];
       if (routes.isEmpty) continue;
       for (final route in routes) {
         final ms = route.rttMs;
@@ -662,11 +666,12 @@ final class AnimeSourcesBinding implements AnimeSourcePort, AnimeSourceChallenge
     if (!selection.valid()) throw _sourceDenied;
     final name = installed.name;
     final router = workspace.router;
-    final routes = _measurements(selection.id);
+    final probe = _measurements(selection.id);
     final digest = animeSourceRefDigest(selection.ref);
     final sourceRef = animeResumableSourceRef(selection.ref, digest);
     bool authorized() => selection.valid() && workspace.allows(NetworkService.animeBrowse);
-    final names = {for (final route in installed.package?.manifest.routes ?? const []) route.id: route.name};
+    final sites = installed.package?.manifest.routes;
+    final multiSite = (sites?.length ?? 0) > 1;
     final options = <AnimePlayerSource>[];
     for (final (index, road) in selection.roads.indexed) {
       if (road.episodes.isEmpty) continue;
@@ -686,9 +691,16 @@ final class AnimeSourcesBinding implements AnimeSourcePort, AnimeSourceChallenge
         requests[request.episodeId] = request;
         episodes.add(request.episode);
       }
-      // 单站体检对该来源有效。多站清单只按对应线路名称或编号取值，不能借用其他站点的 RTT。
-      final matched = routes.where((r) => r.id == road.name || names[r.id] == road.name);
-      final measured = routes.length == 1 ? routes.single : matched.length == 1 ? matched.single : null;
+      // 即使还没有测速，也把唯一的清单站点带给播放器。重名和编号与别站同名均视为歧义。
+      final probeRouteId = multiSite
+          ? sites!.where((site) => site.id == road.name || site.name == road.name).singleOrNull?.id
+          : sites?.singleOrNull?.id;
+      final measured = probe == null ? null : animePlayerMeasurement(
+        probe.routes,
+        roadName: road.name,
+        probeRouteId: probeRouteId,
+        multiSite: multiSite,
+      );
       options.add(
         AnimePlayerSource(
           sourceId: selection.id,
@@ -701,7 +713,10 @@ final class AnimeSourcesBinding implements AnimeSourcePort, AnimeSourceChallenge
           ruleName: installed.rule?.name ?? installed.package?.manifest.name ?? name,
           rank: rank,
           score: router.playbackScore(selection.id),
-          rttMs: measured?.rttMs,
+          probeRouteId: probeRouteId,
+          multiSite: multiSite,
+          probedAt: measured == null ? null : probe?.probedAt,
+          rttMs: measured?.health == AnimeRouteHealth.ok ? measured?.rttMs : null,
           health: measured?.health,
           isAuthorized: authorized,
           onPlayback: (success, elapsed) {

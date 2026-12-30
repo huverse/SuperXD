@@ -321,72 +321,75 @@ class _AnimeMoreViewState extends State<AnimeMoreView> implements AnimeSectionHa
           ),
         ],
       ),
-      body: CampusScrollFade(
-        bottom: MediaQuery.paddingOf(context).bottom,
-        child: SafeArea(
-          bottom: false,
-          child: AnimeContent(
-            width: AnimeWidth.list,
-            child: ListView(
-              controller: _scroll,
-              padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
-              children: [
-                _metrics(),
-                const SizedBox(height: CampusGap.medium),
-                _switches(context),
-                const SizedBox(height: CampusGap.medium),
-                CampusSettingGroup(
-                  rows: [
-                    _row(
-                      '离线下载',
-                      CampusIcons.download,
-                      _download,
-                      () => AnimeRoutes.downloads(context, service),
-                      available: ports.downloads != null,
-                    ),
-                    _row(
-                      '扩展管理',
-                      CampusIcons.puzzle,
-                      _extensions,
-                      () => AnimeRoutes.extensions(context, service),
-                      available: ports.extensions != null,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: CampusGap.medium),
-                CampusSettingGroup(
-                  rows: [
-                    _row(
-                      'Bangumi',
-                      CampusIcons.account,
-                      _bangumi,
-                      () => AnimeRoutes.sync(context, service),
-                      available: ports.tracking != null,
-                    ),
-                    _row(
-                      'WebDAV',
-                      CampusIcons.sync,
-                      _webDav,
-                      () => AnimeRoutes.sync(context, service, tab: AnimeSyncTab.webDav),
-                      available: ports.webDav != null,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: CampusGap.medium),
-                CampusSettingGroup(
-                  rows: [
-                    _row('存储与缓存', CampusIcons.folder, _storage, () => AnimeRoutes.storage(context, service)),
-                    if (campusIsOhos && ports.openAnimeFormManager != null)
-                      CampusSettingRow(
-                        title: '添加追番桌面卡片',
-                        icon: CampusIcons.gridView,
-                        status: service.settings.incognito ? '无痕中' : null,
-                        busy: _opening,
-                        onTap: _openWidget,
+      body: AnimeModeStrip(
+        service: service,
+        child: CampusScrollFade(
+          bottom: MediaQuery.paddingOf(context).bottom,
+          child: SafeArea(
+            bottom: false,
+            child: AnimeContent(
+              width: AnimeWidth.list,
+              child: ListView(
+                controller: _scroll,
+                padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
+                children: [
+                  _metrics(),
+                  const SizedBox(height: CampusGap.medium),
+                  _switches(context),
+                  const SizedBox(height: CampusGap.medium),
+                  CampusSettingGroup(
+                    rows: [
+                      _row(
+                        '离线下载',
+                        CampusIcons.download,
+                        _download,
+                        () => AnimeRoutes.downloads(context, service),
+                        available: ports.downloads != null,
                       ),
-                  ],
-                ),
-              ],
+                      _row(
+                        '扩展管理',
+                        CampusIcons.puzzle,
+                        _extensions,
+                        () => AnimeRoutes.extensions(context, service),
+                        available: ports.extensions != null,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: CampusGap.medium),
+                  CampusSettingGroup(
+                    rows: [
+                      _row(
+                        'Bangumi',
+                        CampusIcons.account,
+                        _bangumi,
+                        () => AnimeRoutes.sync(context, service),
+                        available: ports.tracking != null,
+                      ),
+                      _row(
+                        'WebDAV',
+                        CampusIcons.sync,
+                        _webDav,
+                        () => AnimeRoutes.sync(context, service, tab: AnimeSyncTab.webDav),
+                        available: ports.webDav != null,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: CampusGap.medium),
+                  CampusSettingGroup(
+                    rows: [
+                      _row('存储与缓存', CampusIcons.folder, _storage, () => AnimeRoutes.storage(context, service)),
+                      if (campusIsOhos && ports.openAnimeFormManager != null)
+                        CampusSettingRow(
+                          title: '添加追番桌面卡片',
+                          icon: CampusIcons.gridView,
+                          status: service.settings.incognito ? '无痕中' : null,
+                          busy: _opening,
+                          onTap: _openWidget,
+                        ),
+                    ],
+                  ),
+                ],
+              ),
             ),
           ),
         ),

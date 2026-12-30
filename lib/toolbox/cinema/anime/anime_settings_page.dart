@@ -638,7 +638,7 @@ extension _SettingsSections on _SettingsData {
             format: (density) => kAnimeDensityItems.firstWhere((item) => item.value == density).label,
             save: service.setDiscoverDensity,
           ),
-          '版式 宽松 紧凑 标准',
+          '版式 宽松 纯封面 紧凑 标准',
         ),
         if (_ports.browse != null || _ports.defaults != null)
           _Setting.preference(

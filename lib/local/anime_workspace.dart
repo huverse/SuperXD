@@ -554,6 +554,105 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort, An
   );
 
   @override
+  Future<AnimeFollowStatus?> addWishIfMissing(AnimeSubject subject, {required DateTime requestedAt}) => _write(
+    (db) => db.transaction((tx) async {
+      final previous = await tx.query(
+        'anime_follow', columns: ['status'], where: 'subject_id=?', whereArgs: [subject.subjectId],
+      );
+      if (previous.isNotEmpty) return AnimeFollowStatus.values.byName(previous.single['status'] as String);
+      await _putFollow(
+        tx,
+        AnimeFollowRecord(
+          subjectId: subject.subjectId,
+          subject: subject,
+          status: AnimeFollowStatus.wish,
+          updatedAt: requestedAt.toUtc(),
+        ),
+        insertOnly: true,
+      );
+      return null;
+    }),
+    changesFollows: true,
+  );
+
+  @override
+  Future<int> addHistoryFollows(Iterable<AnimeWatchProgress> history, {required DateTime requestedAt}) {
+    final pending = <String, AnimeWatchProgress>{};
+    for (final row in history) {
+      final subject = row.subject;
+      if (row.lastPlayedAt == null || subject == null || subject.subjectId != row.subjectId) continue;
+      final title = subject.displayTitle.trim();
+      if (title.isEmpty || title == subject.subjectId) continue;
+      if (row.subjectId.startsWith('local:') && !AnimeSyncLocalFollow.isPortableTitle(title)) continue;
+      pending.putIfAbsent(row.subjectId, () => row);
+    }
+    if (pending.isEmpty) return Future.value(0);
+    final rows = pending.values.toList(growable: false);
+    final requested = requestedAt.toUtc();
+    return _write(
+      (db) => db.transaction((tx) async {
+        var added = 0;
+        // 按本机编号复用现有摘要。核对历史和摘要版本，排队期间的删除及并发追番优先。
+        for (var start = 0; start < rows.length; start += 128) {
+          final part = rows.skip(start).take(128).toList();
+          final candidates = await tx.rawQuery(
+            '''WITH wanted(subject_id, episode_id, edited, played, subject_at) AS (
+                 VALUES ${List.filled(part.length, '(?,?,?,?,?)').join(',')}
+               )
+               SELECT w.subject_id, p.data, s.data AS subject, d.updated_at AS deleted FROM wanted w
+               JOIN anime_progress p ON p.subject_id=w.subject_id AND p.episode_id=w.episode_id
+                 AND p.updated_at=w.edited AND p.last_played_at=w.played
+               JOIN anime_subject s ON s.subject_id=w.subject_id AND s.updated_at=w.subject_at
+               LEFT JOIN anime_follow f ON f.subject_id=w.subject_id
+               LEFT JOIN $_deletions d ON d.kind=? AND d.subject_id=w.subject_id AND d.episode_id=''
+               WHERE f.subject_id IS NULL AND (d.updated_at IS NULL OR d.updated_at<?)''',
+            [
+              for (final row in part) ...[
+                row.subjectId,
+                row.episodeId,
+                row.updatedAt.microsecondsSinceEpoch,
+                row.lastPlayedAt!.microsecondsSinceEpoch,
+                row.subject!.updatedAt.microsecondsSinceEpoch,
+              ],
+              AnimeSyncTombstone.follow,
+              requested.microsecondsSinceEpoch,
+            ],
+          );
+          // 同刻也允许换源、更新进度和回填摘要。旧库缺省字段先按读取规则补齐，再核对选中时的内容。
+          final missing = candidates.where((row) {
+            final before = pending[row['subject_id']]!;
+            final current = _progress(row);
+            return jsonEncode(current) == jsonEncode(before) &&
+                jsonEncode(current.subject) == jsonEncode(before.subject);
+          }).toList(growable: false);
+          if (missing.isEmpty) continue;
+          final batch = tx.batch();
+          final deleted = [for (final row in missing) if (row['deleted'] != null) row['subject_id']];
+          if (deleted.isNotEmpty) {
+            batch.delete(
+              _deletions,
+              where: "kind=? AND episode_id='' AND subject_id IN (${List.filled(deleted.length, '?').join(',')})",
+              whereArgs: [AnimeSyncTombstone.follow, ...deleted],
+            );
+          }
+          for (final row in missing) {
+            final record = AnimeFollowRecord(
+              subjectId: row['subject_id'] as String,
+              status: AnimeFollowStatus.wish,
+              updatedAt: requested,
+            );
+            batch.insert('anime_follow', _followColumns(record), conflictAlgorithm: ConflictAlgorithm.abort);
+          }
+          await batch.commit(noResult: true);
+          added += missing.length;
+        }
+        return added;
+      }),
+      changesFollows: true,
+    );
+  }
+
+  @override
   Future<void> saveFollow(AnimeFollowRecord record) {
     if (record.status == AnimeFollowStatus.none) return deleteFollow(record.subjectId);
     return _write((db) => db.transaction((tx) => _putFollow(tx, record)), changesFollows: true);
@@ -577,7 +676,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort, An
     );
   }
 
-  Future<void> _putFollow(Transaction tx, AnimeFollowRecord record) async {
+  Future<void> _putFollow(Transaction tx, AnimeFollowRecord record, {bool insertOnly = false}) async {
     if (!await _allowAfterDeletion(tx, record.subjectId, record.updatedAt)) {
       throw StateError('追番已删除，请刷新后重试');
     }
@@ -585,7 +684,11 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort, An
       if (subject.subjectId != record.subjectId) throw const FormatException('追番编号不符');
       await _saveSubject(tx, subject);
     }
-    await tx.insert('anime_follow', _followColumns(record), conflictAlgorithm: ConflictAlgorithm.replace);
+    await tx.insert(
+      'anime_follow',
+      _followColumns(record),
+      conflictAlgorithm: insertOnly ? ConflictAlgorithm.abort : ConflictAlgorithm.replace,
+    );
   }
 
   @override
@@ -990,25 +1093,71 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort, An
          ORDER BY r.last_played_at DESC, r.subject_id, r.episode_id LIMIT ?''',
       [RangeError.checkNotNegative(limit)],
     );
-    return rows.map((row) {
-      final progress = _progress(row);
-      if (!progress.playbackCompleted) return progress;
-      final episode = progress.nextEpisode!;
-      return AnimeWatchProgress(
-        subjectId: progress.subjectId,
-        subject: progress.subject,
-        episodeId: episode.episodeId,
-        seasonId: episode.seasonId,
-        episodeNumber: episode.episodeNumber,
-        episodeTitle: episode.titleCn.isEmpty ? episode.title : episode.titleCn,
-        sourceId: progress.sourceId,
-        sourceDigest: progress.sourceDigest,
-        sourceRef: progress.sourceRef,
-        roadKey: progress.roadKey,
-        updatedAt: progress.lastPlayedAt!,
-      );
-    }).toList();
+    return rows.map((row) => _resumeTarget(_progress(row))).toList();
   });
+
+  static AnimeWatchProgress _resumeTarget(AnimeWatchProgress progress) {
+    if (!progress.playbackCompleted) return progress;
+    final episode = progress.nextEpisode!;
+    return AnimeWatchProgress(
+      subjectId: progress.subjectId,
+      subject: progress.subject,
+      episodeId: episode.episodeId,
+      seasonId: episode.seasonId,
+      episodeNumber: episode.episodeNumber,
+      episodeTitle: episode.titleCn.isEmpty ? episode.title : episode.titleCn,
+      sourceId: progress.sourceId,
+      sourceDigest: progress.sourceDigest,
+      sourceRef: progress.sourceRef,
+      roadKey: progress.roadKey,
+      updatedAt: progress.lastPlayedAt!,
+    );
+  }
+
+  @override
+  Future<Map<String, AnimeTimelineProgress>> loadTimelineProgress(Set<String> subjectIds) {
+    final ids = subjectIds.toList(growable: false);
+    // 复合索引先按完播与否分区，每区只读一条。比较两区首行即得最近播放，无需排序全部分集。
+    String latest(int completed) => '''SELECT rowid FROM anime_progress
+      WHERE subject_id=w.subject_id AND playback_completed=$completed AND last_played_at IS NOT NULL
+      ORDER BY last_played_at DESC, episode_id LIMIT 1''';
+    return _run((db) async {
+      final result = <String, AnimeTimelineProgress>{};
+      for (var start = 0; start < ids.length; start += 128) {
+        final part = ids.skip(start).take(128).toList();
+        final rows = await db.rawQuery(
+          '''WITH wanted(subject_id) AS (VALUES ${List.filled(part.length, '(?)').join(',')})
+             SELECT s.data AS subject, u.data AS unfinished,
+               CASE WHEN u.rowid IS NULL OR c.last_played_at > u.last_played_at
+                 OR (c.last_played_at=u.last_played_at AND c.episode_id<u.episode_id)
+                 THEN c.data END AS finished,
+               c.next_episode_id IS NOT NULL AND n.episode_id IS NULL AS can_continue
+             FROM wanted w
+             LEFT JOIN anime_progress u ON u.rowid=(${latest(0)})
+             LEFT JOIN anime_progress c ON c.rowid=(${latest(1)})
+             LEFT JOIN anime_progress n ON n.subject_id=w.subject_id AND n.episode_id=c.next_episode_id
+             LEFT JOIN anime_subject s ON s.subject_id=w.subject_id
+             WHERE u.rowid IS NOT NULL OR c.rowid IS NOT NULL''',
+          part,
+        );
+        for (final row in rows) {
+          final subject = _subject(row);
+          AnimeWatchProgress? read(String key) =>
+              row[key] == null ? null : AnimeWatchProgress.fromJson(_decode(row[key]), subject: subject);
+          final unfinished = read('unfinished');
+          final played = read('finished') ?? unfinished!;
+          final next = played.nextEpisode;
+          var resume = unfinished;
+          if (resume == null && row['can_continue'] == 1 && next != null &&
+              next.subjectId == played.subjectId && next.seasonId == played.seasonId) {
+            resume = _resumeTarget(played);
+          }
+          result[played.subjectId] = (latest: played, resume: resume);
+        }
+      }
+      return result;
+    });
+  }
 
   @override
   Future<void> deleteHistory(String subjectId, String episodeId) =>

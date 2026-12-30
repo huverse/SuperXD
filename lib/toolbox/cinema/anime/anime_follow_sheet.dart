@@ -28,6 +28,7 @@ class AnimeFollowPill extends StatefulWidget {
     required this.subject,
     this.onChanged,
     this.iconOnly = false,
+    this.hideScore = false,
   });
 
   final AnimeService service;
@@ -36,6 +37,13 @@ class AnimeFollowPill extends StatefulWidget {
 
   /// 播放舞台顶栏使用，固定 48dp 触区并复用同一追番状态。
   final bool iconOnly;
+  final bool hideScore;
+
+  static String label(AnimeFollowRecord? record, {bool hideScore = false}) {
+    if (record == null) return '加入追番';
+    if (hideScore || record.score == 0) return record.status.label;
+    return '${record.status.label} · ${record.score} 分';
+  }
 
   @override
   State<AnimeFollowPill> createState() => _AnimeFollowPillState();
@@ -145,11 +153,7 @@ class _AnimeFollowPillState extends State<AnimeFollowPill> {
   Widget build(BuildContext context) {
     final record = _record;
     final palette = CampusPalette.of(context);
-    final label = record == null
-        ? '加入追番'
-        : record.score == 0
-        ? record.status.label
-        : '${record.status.label} · ${record.score} 分';
+    final label = AnimeFollowPill.label(record, hideScore: widget.hideScore);
     final busy = _saving || _reading;
     if (widget.iconOnly) {
       return IconButton(
@@ -176,20 +180,28 @@ class _AnimeFollowPillState extends State<AnimeFollowPill> {
     if (_failed) return CampusLoadError(message: '读取追番失败', onRetry: _read);
     return FilledButton(
       style: FilledButton.styleFrom(
-        foregroundColor: record == null ? palette.accentText : palette.primary,
+        foregroundColor: palette.primary,
+        padding: const EdgeInsets.symmetric(horizontal: CampusGap.small, vertical: CampusGap.tight),
         backgroundBuilder: (context, states, child) =>
             CampusGlassButtonSurface(states: {...states, if (record != null) WidgetState.selected}, child: child!),
       ),
       onPressed: busy ? null : _edit,
       child: Row(
-        spacing: CampusGap.small,
+        spacing: CampusGap.tight,
         mainAxisSize: MainAxisSize.min,
         children: [
           if (busy)
             const CampusProgressRing(size: 20, child: CampusIcon(CampusIcons.follow, size: 12))
           else
             const CampusIcon(CampusIcons.follow, size: 20),
-          Flexible(child: Text(label)),
+          Flexible(
+            child: Text(
+              label,
+              semanticsLabel: widget.hideScore ? AnimeFollowPill.label(record) : null,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
           if (record != null) const CampusIcon(CampusIcons.expand, size: 18),
         ],
       ),
@@ -794,7 +806,7 @@ class _ScoreBar extends StatelessWidget {
                                 fit: BoxFit.scaleDown,
                                 child: Text(
                                   '$i',
-                                  style: style?.copyWith(color: i == value ? palette.onPrimary : palette.onSurface),
+                                  style: style?.copyWith(color: i == value ? Colors.white : palette.onSurface),
                                 ),
                               ),
                             ),

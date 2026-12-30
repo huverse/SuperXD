@@ -49,18 +49,67 @@ Future<bool> setAnimeCoverRelay(
   });
 }
 
-class AnimeBangumiRouteRow extends StatefulWidget {
+Future<void> showAnimeBangumiRoutes(BuildContext context, AnimeService service) =>
+    service.pushSheet<void>(context, (_) => _BangumiSheet(service));
+
+class AnimeBangumiRouteRow extends StatelessWidget {
   const AnimeBangumiRouteRow({super.key, required this.service});
   final AnimeService service;
 
   static const title = 'Bangumi 线路与测速';
 
   @override
-  State<AnimeBangumiRouteRow> createState() => _AnimeBangumiRouteRowState();
+  Widget build(BuildContext context) => _CatalogCurrent(
+    service: service,
+    builder: (current) {
+      final mode = animeBangumiModeLabel(service.settings.bangumiHostMode);
+      final measured = current != null && (current.status != EndpointHealthStatus.unknown ||
+          current.failureClass != EndpointFailureClass.none || current.isProbing);
+      return CampusSettingRow(
+        title: title,
+        icon: CampusIcons.speed,
+        subtitle: measured ? '$mode · ${current.label} · ${EndpointHealthPill.label(current)}' : '$mode · 未测速',
+        subtitleWarning: measured && !current.isStale() && (current.isSlow || switch (current.status) {
+          EndpointHealthStatus.available || EndpointHealthStatus.probing || EndpointHealthStatus.unknown => false,
+          _ => true,
+        }),
+        onTap: service.busy ? null : () => showAnimeBangumiRoutes(context, service),
+      );
+    },
+  );
 }
 
-class _AnimeBangumiRouteRowState extends State<AnimeBangumiRouteRow> {
-  AnimeService get service => widget.service;
+/// 错误页只读公共目录当前线路，封面手选和测速结果不能替代它。
+class AnimeCatalogRouteStatus extends StatelessWidget {
+  const AnimeCatalogRouteStatus({super.key, required this.service});
+  final AnimeService service;
+
+  @override
+  Widget build(BuildContext context) => _CatalogCurrent(
+    service: service,
+    builder: (current) => current == null ? const SizedBox.shrink() : Wrap(
+      alignment: WrapAlignment.center,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: CampusGap.small,
+      runSpacing: CampusGap.tight,
+      children: [
+        Text(current.label, style: Theme.of(context).textTheme.bodyMedium),
+        EndpointHealthPill(current),
+      ],
+    ),
+  );
+}
+
+class _CatalogCurrent extends StatefulWidget {
+  const _CatalogCurrent({required this.service, required this.builder});
+  final AnimeService service;
+  final Widget Function(EndpointCandidateSnapshot?) builder;
+
+  @override
+  State<_CatalogCurrent> createState() => _CatalogCurrentState();
+}
+
+class _CatalogCurrentState extends State<_CatalogCurrent> {
   Timer? _expiry;
 
   @override
@@ -70,28 +119,25 @@ class _AnimeBangumiRouteRowState extends State<AnimeBangumiRouteRow> {
   }
 
   @override
-  Widget build(BuildContext context) => StreamBuilder<void>(
-    stream: service.ports.bangumiRoutes?.changes,
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.service,
     builder: (context, _) {
-      final mode = animeBangumiModeLabel(service.settings.bangumiHostMode);
-      final group = service.ports.bangumiRoutes?.bangumiGroups.firstOrNull;
-      final current = group?.candidates.where((c) => c.candidateId == group.currentCandidateId).firstOrNull;
-      final measured = current != null && (current.status != EndpointHealthStatus.unknown ||
-          current.failureClass != EndpointFailureClass.none || current.isProbing);
-      _expiry?.cancel();
-      final at = current?.probedAt;
-      if (at != null && !current!.isStale()) {
-        _expiry = Timer(at.add(EndpointCandidateSnapshot.ttl).difference(DateTime.now()), () => setState(() {}));
-      }
-      return CampusSettingRow(
-        title: AnimeBangumiRouteRow.title,
-        icon: CampusIcons.speed,
-        subtitle: measured ? '$mode · ${current.label} · ${EndpointHealthPill.label(current)}' : '$mode · 未测速',
-        subtitleWarning: measured && !current.isStale() && (current.isSlow || switch (current.status) {
-          EndpointHealthStatus.available || EndpointHealthStatus.probing || EndpointHealthStatus.unknown => false,
-          _ => true,
-        }),
-        onTap: service.busy ? null : () => service.pushSheet<void>(context, (_) => _BangumiSheet(service)),
+      final port = widget.service.ports.bangumiRoutes;
+      return StreamBuilder<void>(
+        stream: port?.changes,
+        builder: (context, _) {
+          final groups = port?.bangumiGroups ?? defaultBangumiGroups(widget.service.settings);
+          final group = groups.where((g) => g.scope == EndpointScope.animeBangumi && g.groupId == 'catalog').firstOrNull;
+          final current = group?.candidates.where((c) => c.candidateId == group.currentCandidateId).firstOrNull;
+          // 只读胶囊不自行计时。按原测量时间安排一次失效，重建不延长有效期。
+          _expiry?.cancel();
+          final at = current?.probedAt;
+          final now = DateTime.now().toUtc();
+          if (at != null && !current!.isStale(now)) {
+            _expiry = Timer(at.add(EndpointCandidateSnapshot.ttl).difference(now), () => setState(() {}));
+          }
+          return widget.builder(current);
+        },
       );
     },
   );

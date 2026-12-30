@@ -384,6 +384,134 @@ void animeStorageTests() {
       updatedAt: _date,
     );
 
+    test('海报加入想看多入口只新增一次，保留已有追番与删除水位', () async {
+      final workspace = await openAnimeGatewayWorkspace(root, network: _Network());
+      addTearDown(workspace.close);
+      final other = await open();
+      final id = manual(1);
+      final subject = AnimeSubject(subjectId: id, title: '样本', updatedAt: _date);
+      final requested = DateTime.now().toUtc().subtract(const Duration(minutes: 1));
+      final replies = await Future.wait([
+        workspace.addWishIfMissing(subject, requestedAt: requested),
+        other.addWishIfMissing(subject, requestedAt: requested),
+      ]);
+      expect(replies, unorderedEquals([null, AnimeFollowStatus.wish]));
+      final record = (await workspace.loadFollow(id))!;
+      expect(record.subject?.title, subject.title);
+      final edited = record.copyWith(
+        status: AnimeFollowStatus.watched, score: 10, tags: ['奇幻'], customGroup: '本季',
+      );
+      await other.saveFollow(edited);
+      final newer = AnimeSubject(subjectId: id, title: '另一部', updatedAt: requested);
+      expect(await workspace.addWishIfMissing(newer, requestedAt: requested), AnimeFollowStatus.watched);
+      final retained = await workspace.loadFollow(id);
+      expect(edited.sameRevision(retained), isTrue);
+      expect(retained?.subject?.title, subject.title);
+      await other.deleteFollow(id);
+      await expectLater(workspace.addWishIfMissing(subject, requestedAt: requested), throwsStateError);
+      expect(await workspace.loadFollow(id), isNull);
+      final afterDeletion = DateTime.now().toUtc().add(const Duration(minutes: 1));
+      expect(await workspace.addWishIfMissing(subject, requestedAt: afterDeletion), isNull);
+      expect((await other.loadFollow(id))?.status, AnimeFollowStatus.wish);
+    });
+
+    test('历史加入追番按番去重，跳过缺摘要、已追、已变更或刚删的记录，保留本机编号', () async {
+      final workspace = await openAnimeGatewayWorkspace(root, network: _Network());
+      addTearDown(workspace.close);
+      final other = await open();
+      final local = manual(1);
+      for (final id in [local, 'bgm:2', 'bgm:3', 'bgm:4', 'bgm:5', 'bgm:6', 'bgm:7', 'bgm:8']) {
+        if (id != 'bgm:3') {
+          await workspace.upsertSubject(AnimeSubject(
+            subjectId: id, title: id == 'bgm:8' ? id : '样本', updatedAt: _date,
+          ));
+        }
+        await workspace.saveProgress(_progress('ep:main:1', 1, subject: id));
+      }
+      await workspace.saveProgress(_progress('ep:main:2', 2, subject: local));
+      final selected = await workspace.listHistory();
+      final requested = DateTime.now().toUtc().subtract(const Duration(minutes: 1));
+      final existing = following('bgm:2').copyWith(score: 9, tags: ['奇幻'], customGroup: '本季');
+      await other.saveFollow(existing);
+      await other.saveProgress(_progress('ep:main:1', 10, subject: 'bgm:4'));
+      await other.deleteHistory('bgm:5', 'ep:main:1');
+      await other.saveFollow(following('bgm:6'));
+      await other.deleteFollow('bgm:6');
+      await other.upsertSubject(AnimeSubject(
+        subjectId: 'bgm:7', title: '更新的样本', updatedAt: _date.add(const Duration(minutes: 1)),
+      ));
+      expect(await workspace.addHistoryFollows(selected, requestedAt: requested), 1);
+      expect(await workspace.addHistoryFollows(selected, requestedAt: requested), 0);
+      expect((await other.listFollows()).map((row) => row.subjectId), unorderedEquals([local, 'bgm:2']));
+      expect((await other.loadFollow(local))?.status, AnimeFollowStatus.wish);
+      expect(existing.sameRevision(await other.loadFollow('bgm:2')), isTrue);
+      // 明确晚于删除水位的下一次主动加入可以恢复，上一轮跳过不能提前撤掉墓碑。
+      final newer = DateTime.now().toUtc().add(const Duration(minutes: 1));
+      expect(await workspace.addHistoryFollows(selected, requestedAt: newer), 1);
+      expect((await other.loadFollow('bgm:6'))?.status, AnimeFollowStatus.wish);
+    });
+
+    test('历史批量新增复核同刻改写的片名、线路和进度，旧格式缺省值仍可加入', () async {
+      final workspace = await open();
+      final other = await open();
+      for (var i = 1; i <= 6; i++) {
+        final id = 'bgm:$i';
+        await workspace.saveProgress(AnimeWatchProgress(
+          subjectId: id, episodeId: 'ep:main:1', updatedAt: _date,
+          subject: AnimeSubject(subjectId: id, title: '样本', updatedAt: _date),
+        ));
+      }
+      final selected = await workspace.listHistory();
+      for (final (id, title) in [('bgm:1', 'bgm:1'), ('bgm:2', ''), ('bgm:3', '新样本')]) {
+        await other.upsertSubject(AnimeSubject(subjectId: id, title: title, updatedAt: _date));
+      }
+      await other.saveProgress(AnimeWatchProgress(
+        subjectId: 'bgm:4', episodeId: 'ep:main:1', updatedAt: _date, roadKey: 'road:2',
+      ));
+      await other.saveProgress(AnimeWatchProgress(
+        subjectId: 'bgm:5', episodeId: 'ep:main:1', updatedAt: _date, positionMs: 3000,
+      ));
+      final db = await databaseFactory.openDatabase(dbPath, options: OpenDatabaseOptions(singleInstance: false));
+      try {
+        final unchanged = selected.singleWhere((row) => row.subjectId == 'bgm:6');
+        await db.update('anime_progress', {'data': jsonEncode(unchanged.toJson()..remove('lastPlayedAt'))},
+            where: 'subject_id=?', whereArgs: [unchanged.subjectId]);
+        await db.update('anime_subject', {'data': jsonEncode(unchanged.subject!.toJson()..remove('metaTags'))},
+            where: 'subject_id=?', whereArgs: [unchanged.subjectId]);
+      } finally {
+        await db.close();
+      }
+      expect(await workspace.addHistoryFollows(selected, requestedAt: _date), 1);
+      expect((await workspace.listFollows()).single.subjectId, 'bgm:6');
+    });
+
+    test('历史批量新增在后一批失败时回滚前一批', () async {
+      final workspace = await open();
+      final records = <AnimeWatchProgress>[];
+      for (var i = 1; i <= 129; i++) {
+        final id = 'bgm:$i';
+        final row = AnimeWatchProgress(
+          subjectId: id, episodeId: 'ep:main:1', updatedAt: _date,
+          subject: AnimeSubject(subjectId: id, title: '样本 $i', updatedAt: _date),
+        );
+        records.add(row);
+        await workspace.saveProgress(row);
+      }
+      final db = await databaseFactory.openDatabase(dbPath, options: OpenDatabaseOptions(singleInstance: false));
+      try {
+        await db.execute('''CREATE TRIGGER fail_later BEFORE INSERT ON anime_follow
+          WHEN NEW.subject_id='bgm:129' BEGIN SELECT RAISE(ABORT, 'fixture'); END''');
+        await expectLater(
+          workspace.addHistoryFollows(records, requestedAt: _date),
+          throwsA(isA<DatabaseException>()),
+        );
+        expect(await workspace.listFollows(), isEmpty);
+        expect((await workspace.listHistory(limit: 200)).length, records.length);
+      } finally {
+        await db.close();
+      }
+    });
+
     test('取消追番、单删最后一集和清空历史只回收失去最后关联的手工条目', () async {
       final workspace = await open();
       const online = 'bangumi:12';
@@ -505,6 +633,28 @@ void animeStorageTests() {
       await verify();
     });
 
+    test('时间表跨批查询深页历史，最近真实播放与更早未看完的续播目标独立', () async {
+      final workspace = await openAnimeGatewayWorkspace(root, network: _Network());
+      addTearDown(workspace.close);
+      expect(await workspace.loadTimelineProgress({}), isEmpty);
+      await workspace.saveProgress(_progress('ep:main:1', 1, subject: 'bgm:1'));
+      await workspace.saveProgress(_progress('ep:main:2', 2, subject: 'bgm:1', completed: true));
+      await workspace.saveProgress(_progress('ep:main:3', 3, subject: 'bgm:301', completed: true));
+      await workspace.saveProgress(AnimeWatchProgress(
+        subjectId: 'bgm:2', episodeId: 'ep:main:2', completed: true, syncedAt: _date, updatedAt: _date,
+      ));
+      for (var i = 10; i <= 65; i++) {
+        await workspace.saveProgress(_progress('ep:main:$i', i, subject: 'bgm:999'));
+      }
+      expect((await workspace.listHistory()).every((row) => row.subjectId == 'bgm:999'), isTrue);
+      final timeline = await workspace.loadTimelineProgress({for (var i = 1; i <= 301; i++) 'bgm:$i'});
+      expect(timeline.keys, unorderedEquals(['bgm:1', 'bgm:301']));
+      expect(timeline['bgm:1']!.latest.episodeId, 'ep:main:2');
+      expect(timeline['bgm:1']!.resume?.episodeId, 'ep:main:1');
+      expect(timeline['bgm:301']!.latest.episodeId, 'ep:main:3');
+      expect(timeline['bgm:301']!.resume, isNull);
+    });
+
     test('续播逐番查询，长篇不挤掉未完播，待看下一集沿用原季、线路和摘要', () async {
       final workspace = await open();
       await workspace.saveProgress(_progress('ep:main:1', 1, subject: 'bgm:15'));
@@ -536,12 +686,16 @@ void animeStorageTests() {
       expect((first.sourceId, first.roadKey, first.sourceDigest), ('sample', 'main', digest));
       expect(first.sourceRef, 'original');
       expect((first.positionMs, first.completed), (0, false));
+      final timeline = await workspace.loadTimelineProgress({'bgm:18'});
+      expect(timeline['bgm:18']!.latest.episodeId, 'ep:main:1');
+      expect(timeline['bgm:18']!.resume?.toJson(), first.toJson());
       expect(await workspace.loadProgress(next.subjectId, next.episodeId), isNull);
       expect((await workspace.listContinueWatching(1)).single.episodeId, next.episodeId);
       await workspace.saveProgress(AnimeWatchProgress(
         subjectId: next.subjectId, episodeId: next.episodeId, completed: true, syncedAt: _date, updatedAt: _date,
       ));
       expect((await workspace.listContinueWatching(10)).map((p) => p.subjectId), ['bgm:16', 'bgm:15']);
+      expect((await workspace.loadTimelineProgress({'bgm:18'}))['bgm:18']!.resume, isNull);
       expect(await workspace.listContinueWatching(0), isEmpty);
       await expectLater(workspace.listContinueWatching(-1), throwsRangeError);
     });

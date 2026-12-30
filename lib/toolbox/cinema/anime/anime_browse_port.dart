@@ -34,6 +34,7 @@ abstract interface class AnimeBrowsePort {
   Future<AnimeSubjectsPage> searchSubjects(
     String query, {
     int offset = 0,
+    bool refresh = false,
     AnimeBangumiSearchQuery? structured,
     Future<void>? cancel,
   });

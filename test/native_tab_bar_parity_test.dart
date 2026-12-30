@@ -22,6 +22,7 @@ import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/page/today_compass.dart';
+import 'package:superxd/theme/campus_batch_bar.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
@@ -32,6 +33,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_discover_view.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_history_row.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_history_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_shell_page.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
@@ -318,15 +320,17 @@ class _UndoWorkspace extends _MangaWorkspace {
 }
 
 class _AnimeWorkspace extends FakeAnimeWorkspace implements AnimeGatewayPort {
-  _AnimeWorkspace({this.incognito = false});
+  _AnimeWorkspace({this.incognito = false, this.history = const []});
 
   bool incognito;
+  final List<AnimeWatchProgress> history;
 
   @override
   Future<AnimeSettings> loadSettings() async => AnimeSettings(incognito: incognito);
 
   @override
-  Future<List<AnimeWatchProgress>> listHistory({String keyword = '', int offset = 0, int limit = 50}) async => const [];
+  Future<List<AnimeWatchProgress>> listHistory({String keyword = '', int offset = 0, int limit = 50}) async =>
+      history.skip(offset).take(limit).toList();
 
   @override
   Future<List<AnimeSearchHistoryItem>> listSearchHistory() async => const [];
@@ -1172,6 +1176,99 @@ void main() {
       }
     }
   });
+
+  for (final ios in [false, true]) {
+    testWidgets('AnimeShellPage ${ios ? 'iOS' : '鸿蒙'} 26 历史多选按替换栏留白，键盘与失活不抢回原生底栏', (tester) async {
+      if (ios) {
+        debugCampusIosVersion = 26;
+      } else {
+        debugCampusOhosOverride = true;
+        debugCampusOhosApiVersion = 26;
+      }
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.padding = const FakeViewPadding(bottom: 18);
+      tester.view.viewPadding = const FakeViewPadding(bottom: 18);
+      addTearDown(tester.view.reset);
+      final time = DateTime.utc(2026);
+      final subject = AnimeSubject(subjectId: 'bgm:9', title: '云端散步', updatedAt: time);
+      final workspace = _AnimeWorkspace(history: [
+        AnimeWatchProgress(subject: subject, subjectId: subject.subjectId, episodeId: 'ep:1', updatedAt: time),
+      ]);
+      final runtime = ToolboxRuntime(catalog: (_) => const [], openAnimeGatewayWorkspace: () async => workspace);
+      var active = true;
+      late StateSetter change;
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        home: StatefulBuilder(builder: (_, setState) {
+          change = setState;
+          return AnimeShellPage(active: active, runtime: runtime, onSwitchToNormal: () {});
+        }),
+      ));
+      await tester.pumpAndSettle();
+      await sendNativeTab('height', 117);
+      await sendNativeTab('select', 3);
+      await tester.pumpAndSettle();
+      final nav = find.byType(CampusAdaptiveNavigationBar);
+      final shell = tester.element(nav);
+      final native = CampusFloatingBar.reservedOf(shell, nativeHeight: 117);
+      final replacement = CampusFloatingBar.reservedOf(shell);
+      expect(native, isNot(replacement));
+      void checkBar({required bool selecting}) {
+        final view = tester.element(find.byType(AnimeHistoryView));
+        final expected = selecting ? replacement : native;
+        expect(MediaQuery.paddingOf(view).bottom, expected);
+        expect(MediaQuery.viewPaddingOf(view).bottom, expected);
+        final bar = tester.widget<CampusAdaptiveNavigationBar>(nav);
+        expect(bar.nativeHeight, 117);
+        expect(bar.selected, 3);
+        expect(bar.showReplacement, selecting);
+        expect(tester.widget<NativeTabBar>(find.byType(NativeTabBar)).active, !selecting);
+        expect(find.byType(CampusBatchBar), selecting ? findsOneWidget : findsNothing);
+      }
+
+      checkBar(selecting: false);
+      tabCalls.clear();
+      await tester.longPress(find.byType(AnimeHistoryRow));
+      await tester.pumpAndSettle();
+      expect(tabCalls.map((call) => call.method), contains('hide'));
+      checkBar(selecting: true);
+      expect(tester.widget<CampusBatchBar>(find.byType(CampusBatchBar)).actions.map((e) => e.label), ['加入追番', '删除记录']);
+      await sendNativeTab('select', 0);
+      await tester.pumpAndSettle();
+      checkBar(selecting: true);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 250);
+      await tester.pumpAndSettle();
+      expect(find.byType(CampusBatchBar), findsNothing);
+      expect(tester.widget<NativeTabBar>(find.byType(NativeTabBar)).active, isFalse);
+      tester.view.resetViewInsets();
+      await tester.pumpAndSettle();
+      checkBar(selecting: true);
+      change(() => active = false);
+      await tester.pumpAndSettle();
+      expect(find.byType(CampusBatchBar), findsNothing);
+      expect(tester.widget<NativeTabBar>(find.byType(NativeTabBar)).active, isFalse);
+      change(() => active = true);
+      await tester.pumpAndSettle();
+      checkBar(selecting: true);
+      expect(tester.widget<CampusBatchBar>(find.byType(CampusBatchBar)).count, 1);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      checkBar(selecting: false);
+      expect(tabCalls.map((call) => call.method), contains('show'));
+      expect(lastGeometry()['visible'], isTrue);
+
+      change(() => active = false);
+      await tester.pumpAndSettle();
+      expect(tester.widget<NativeTabBar>(find.byType(NativeTabBar)).active, isFalse);
+      await sendNativeTab('select', 0);
+      change(() => active = true);
+      await tester.pumpAndSettle();
+      checkBar(selecting: false);
+      expect(lastGeometry()['visible'], isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }, variant: TargetPlatformVariant.only(ios ? TargetPlatform.iOS : TargetPlatform.android));
+  }
 
   testWidgets('AnimeShellPage 鸿蒙 API 26 使用原生 5 栏，切普通模式(active=false)收起，返回先回推荐再退出', (tester) async {
     debugCampusOhosOverride = true;
