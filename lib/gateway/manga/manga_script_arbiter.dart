@@ -802,9 +802,23 @@ final class MangaScriptExecutor {
     String mangaKey,
     String chapterKey, {
     Map<String, String> preferences = const {},
+  }) async => (await executePages(
+    request, package, source, mangaKey, chapterKey, preferences: preferences,
+  )).items;
+
+  /// 供开发回放工具复现宿主正文归属核对，生产调用不开启 verifyManhuazhijiaReader。
+  Future<({Object? raw, List<MangaRemotePageItem> items})> executePages(
+    MangaRequest request,
+    MangaPluginPackage package,
+    MangaPluginSourceDef source,
+    String mangaKey,
+    String chapterKey, {
+    Map<String, String> preferences = const {},
+    bool verifyManhuazhijiaReader = false,
   }) async {
     // 漫画之家返回的是纯地址。独立保留本次章节 GET 的证据，不接受脚本自报的映射。
-    final verifyReader = source.verifiedPluginHub && source.pluginId == 'community.zh.manhuazhijia';
+    final verifyReader = (source.verifiedPluginHub || verifyManhuazhijiaReader) &&
+        source.pluginId == 'community.zh.manhuazhijia';
     String? reader;
     void capture(MangaHttpPlan plan, MangaRemoteResponse response, String body) {
       final target = Uri.https('www.manhuazhijia.cc', '/chapter/$chapterKey');
@@ -819,7 +833,11 @@ final class MangaScriptExecutor {
     }, onResponse: verifyReader ? capture : null);
     final directory = reader == null ? null : await _readerDirectory(reader!, mangaKey, chapterKey);
     if (_closed) throw _cancelled;
-    return _decodePages(package.manifest, raw, source, mangaKey, chapterKey, directory);
+    return (
+      raw: raw,
+      items: _decodePages(package.manifest, raw, source, mangaKey, chapterKey, directory,
+          verifyManhuazhijiaReader: verifyManhuazhijiaReader),
+    );
   }
 
   Future<MangaRemotePageItem> resolveImage(
@@ -982,6 +1000,10 @@ MangaRemoteMangaItem decodeMangaScriptItem(
     return MangaRemoteMangaItem(
       id: key,
       title: title,
+      chapterCount: switch (raw['chapterCount']) {
+        final int count when count >= 0 && count <= mangaLocalEntries => count,
+        _ => summary?.chapterCount,
+      },
       author: author is String && _validText(author) ? author : null,
       cover: manifest.decodeCover(raw['cover'] ?? raw['coverUrl']) ?? summary?.cover,
       description: _description(raw['description'] ?? raw['synopsis']) ?? summary?.description,
@@ -1043,14 +1065,18 @@ List<MangaRemotePageItem> decodeMangaScriptPages(MangaPluginManifest manifest, O
 }) => _decodePages(manifest, raw, source, mangaKey, chapterKey, null);
 
 List<MangaRemotePageItem> _decodePages(MangaPluginManifest manifest, Object? raw, MangaPluginSourceDef source,
-    String mangaKey, String chapterKey, String? readerDirectory) {
+    String mangaKey, String chapterKey, String? readerDirectory, {bool verifyManhuazhijiaReader = false}) {
   if (!manifest.sources.contains(source) || raw is! List<Object?> || raw.isEmpty ||
       raw.length >= mangaLocalEntries) {
     throw _invalidResult;
   }
+  final verifiedId = source.verifiedPluginHub ||
+      verifyManhuazhijiaReader && source.pluginId == 'community.zh.manhuazhijia'
+      ? source.pluginId
+      : null;
   final owner = MangaPageOwner(mangaKey, chapterKey, manifest.network
       .where((rule) => rule.purpose == 'image' && rule.methods.contains('GET')).map((rule) => rule.origin),
-      verifiedPluginId: source.verifiedPluginHub ? source.pluginId : null, readerDirectory: readerDirectory);
+      verifiedPluginId: verifiedId, readerDirectory: readerDirectory);
   return raw.map((item) => manifest.decodePage(item, owner: owner)).toList(growable: false);
 }
 

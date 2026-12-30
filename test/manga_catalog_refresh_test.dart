@@ -124,11 +124,20 @@ class _Opds extends _Workspace {
   );
   final visits = <(String?, String)>[];
   bool saved = false;
+  bool multi = false;
+  int otherCalls = 0;
+  Completer<void>? latePage;
+  bool cancelled = false;
+
+  @override
+  Future<void> touchSource(String instanceId) async {}
 
   @override
   Future<List<MangaSourceDescriptor>> allSources() async => [
     MangaSourceDescriptor(instanceId: config.instanceId, sourceId: config.summary.sourceId, name: config.displayName,
         kind: MangaRuntimeKind.https, remoteKind: config.kind),
+    if (multi) const MangaSourceDescriptor(instanceId: 'second', sourceId: MihonSourceId(2), name: '另一源',
+        kind: MangaRuntimeKind.https),
   ];
 
   @override
@@ -159,12 +168,21 @@ class _Opds extends _Workspace {
     String query = '', String? cursor, Map<String, String> filters = const {}, bool latest = false,
     bool readOnlyReplay = false, Future<void>? cancel,
   }) async {
+    if (instanceId == 'second') {
+      otherCalls++;
+      return const MangaRemoteCatalogPage(items: [MangaRemoteMangaItem(id: 'keep', title: '保留项')]);
+    }
     visits.add((cursor, query));
+    if (cursor == 'late') {
+      unawaited(cancel!.then((_) => cancelled = true));
+      await latePage!.future;
+      return const MangaRemoteCatalogPage(items: [MangaRemoteMangaItem(id: 'late', title: '迟到旧项')]);
+    }
     if (saved) {
       if (cursor != null) throw const MangaRemoteException('旧目录已失效', code: MangaErrorCode.sourceMissing);
       return const MangaRemoteCatalogPage(items: [MangaRemoteMangaItem(id: 'new', title: '新目录')]);
     }
-    return MangaRemoteCatalogPage(items: [
+    return MangaRemoteCatalogPage(nextCursor: multi && visits.length == 1 ? 'late' : null, items: [
       switch (cursor) {
         null => const MangaRemoteMangaItem(id: 'books', title: '书目', navigationCursor: 'books'),
         'books' => const MangaRemoteMangaItem(id: 'shelf', title: '书架目录', navigationCursor: 'shelf'),
@@ -253,6 +271,45 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(AppBar), findsNothing);
     });
+  }
+
+  for (final drill in [false, true]) {
+    for (final credentials in [false, true]) {
+      testWidgets('查看全部${drill ? "下钻" : "根页"}更换${credentials ? "凭据" : "私网授权"}只清对应组', (tester) async {
+        final workspace = _Opds()..multi = true..latePage = Completer<void>();
+        await open(tester, fake: workspace, global: true);
+        await tester.tapWhenReady(find.text('继续加载'));
+        await tester.tapWhenReady(find.text('查看全部').first);
+        await tester.see(find.text('书目'));
+        if (drill) {
+          await tester.tapWhenReady(find.text('书目'));
+          await tester.see(find.text('书架目录'));
+        }
+        await tester.tapWhenReady(find.byTooltip('线路与测速'));
+        await tester.tapWhenReady(find.text('编辑图源'));
+        await tester.see(find.text('连接并保存'));
+        if (credentials) {
+          await tester.enterText(find.byWidgetPredicate((w) => w is TextField && w.obscureText), 'updated');
+        } else {
+          await tester.tapWhenReady(find.text('允许局域网访问'));
+        }
+        await tester.tapWhenReady(find.text('连接并保存'));
+        await tester.see(find.text('新目录'));
+        expect(workspace.cancelled, isTrue);
+        expect(workspace.visits, [(null, '样本'), ('late', '样本'), (null, '样本'), if (drill) ('books', ''), (null, '')]);
+        workspace.latePage!.complete();
+        await tester.tapWhenReady(find.byTooltip('返回'));
+        await tester.pumpAndSettle();
+        expect(find.text('书目'), findsNothing);
+        expect(find.text('迟到旧项'), findsNothing);
+        expect(find.text('保留项'), findsOneWidget);
+        expect(workspace.visits.last, (null, ''));
+        await tester.tapWhenReady(find.byTooltip('搜索'));
+        await tester.see(find.text('新目录'));
+        expect(workspace.visits.last, (null, '样本'));
+        expect(workspace.otherCalls, 1);
+      });
+    }
   }
 
   testWidgets('全局搜源下钻 OPDS 换凭据，重开根页后旧的聚合结果不能回填', (tester) async {

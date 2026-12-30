@@ -21,7 +21,6 @@ import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_challenge.dart';
-import 'package:superxd/domain/manga_chapter_recognition.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
@@ -41,6 +40,7 @@ import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/gateway/maintenance_network.dart';
 import 'package:superxd/gateway/manga/manga_download_queue.dart';
+import 'package:superxd/gateway/manga/manga_opds.dart' show OpdsConnector, OpdsMigrationLink;
 import 'package:superxd/gateway/manga/manga_remote_connectors.dart';
 import 'package:superxd/gateway/manga/manga_remote_http.dart';
 import 'package:superxd/gateway/manga/manga_route_probe_service.dart';
@@ -73,7 +73,7 @@ part 'package:superxd/gateway/manga/manga_search_migration.dart';
 part 'package:superxd/gateway/manga/manga_tracker_service.dart';
 part 'package:superxd/gateway/manga/manga_webdav_sync.dart';
 
-/// 本地工作区管理数据库、影子恢复和文件生命周期。打开时只对账，不读取密钥或联系图源。
+/// 本地工作区管理数据库、影子恢复和文件生命周期。打开时只对账，未完成的 OPDS 迁移按实例核对安全库，不联网。
 Future<MangaWorkspacePort> openMangaGatewayWorkspace(
   Directory baseDirectory, {
   Directory? cacheDirectory,
@@ -137,7 +137,10 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
           network: policy,
           client: client,
           now: now,
-          readSession: (id) => preferences.readSession(id, now: (now ?? DateTime.now)()),
+          readSession: (id) => preferences.peekSession(id, now: (now ?? DateTime.now)()),
+          readBoundSession: (id, cacheId, readOnly) => readOnly
+              ? preferences.peekSession(id, cacheId: cacheId, now: (now ?? DateTime.now)())
+              : preferences.readSession(id, cacheId: cacheId, now: (now ?? DateTime.now)()),
         ),
         MangaPluginStore(base),
         preferences,
@@ -164,6 +167,7 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
       try {
         // 先重放已提交的撤回和注册，再让队列或脚本读取安装槽。
         await gateway._changeExtension(gateway._seedLegacyCatalogs);
+        if (!background) await gateway._recoverMigrationLinks();
         // 无界面维护只在确需下载新章节时对账离线文件。
         if (!background) {
           await gateway._queue.start(deferExternalCleanup: externalStorage != null);
@@ -397,6 +401,7 @@ final class _RemoteWorkspace extends _ExtensionService
   Future<({bool offline, bool incognito, bool relay})>? _coverPolicy;
   final _coverRevisions = <String, int>{};
   int _coverGeneration = 0, _nextCoverRevision = 0;
+  @override
   final MangaRemoteVaultPort _vault;
   final MangaOfflineStore _store;
   final bool Function(int) _isReading;
@@ -408,6 +413,11 @@ final class _RemoteWorkspace extends _ExtensionService
     database: _db,
     store: _store,
     connector: (id) async => (await _binding(id)).connector,
+    serverGeneration: (id) {
+      // 旧授权尚未变更时沿用原暂存修订，避免升级本身清掉半章。
+      final cacheId = _bindings[id]?.config?.cacheId;
+      return cacheId != null && cacheId.startsWith(_serverCachePrefix) ? cacheId : null;
+    },
     host: (id) async => (await _binding(id)).host,
     isReading: _isReading,
     gate: _gate,
@@ -607,7 +617,7 @@ final class _RemoteWorkspace extends _ExtensionService
       final connector = binding.connector;
       final script = connector is _ScriptConnector ? connector : null;
       final manifest = script?.package.manifest;
-      final session = script == null ? null : await _gate(() => _preferences.readSession(id, now: _clock()));
+      final session = script == null ? null : await _gate(() => _preferences.peekSession(id, now: _clock()));
       // 私服换凭据后使用新的授权代次。脚本升级或验证会话改变后不复用旧预览。
       final scope = script == null ? '$id:${binding.cacheId}' :
           '$id:${script.package.sha256}:${session?.capturedAt.microsecondsSinceEpoch ?? 0}';
@@ -675,7 +685,7 @@ final class _RemoteWorkspace extends _ExtensionService
         }
         final bytes = await _http.relayCover(relay.uri, sourceId: id, manifest: manifest,
             allowed: canRelay, timeout: MangaRemoteCoverRef.requestBudget(load.elapsed.elapsed, 1), cancel: stop);
-        if (!canRelay() || await _preferences.hasSession(id, now: _clock())) return null;
+        if (!canRelay() || await _preferences.peekSession(id, now: _clock()) != null) return null;
         final path = await _covers.store(relayKey, bytes, cancel: stop, allowed: canRelay);
         return canRelay() ? path : null;
       }, cancel: load.stop.future));
@@ -718,11 +728,38 @@ final class _RemoteWorkspace extends _ExtensionService
     }
   }
 
-  @override
-  Future<List<MangaRemoteServerSummary>> remoteServers() => _gate(_db.remoteServers);
+  // 仅在访问自托管服务时读取单个待核对槽。启动不枚举安全库，也不发起探测。
+  Future<void> _loadServerWrite() async {
+    if (_serverWriteLoaded) return;
+    final pending = await _vault.pendingWrite();
+    _unconfirmed = pending;
+    if (pending != null) {
+      _revoking.add(pending.next.instanceId);
+      _queue.blockServer(pending.next.instanceId);
+    }
+    _serverWriteLoaded = true;
+  }
+
+  Future<void> _recoverServerWrite() async {
+    if (!_serverWriteLoaded) await _gate(_loadServerWrite);
+    final pending = _unconfirmed;
+    if (pending == null || _changing.containsKey(pending.next.instanceId)) return;
+    await _checkServer(pending.next, restoreRunning: false);
+  }
 
   @override
-  Future<MangaRemoteServerConfig?> editRemoteServer(String instanceId) => _gate(() => _vault.read(instanceId));
+  Future<List<MangaRemoteServerSummary>> remoteServers() async {
+    // 后台维护只读已落库的自托管列表，不主动触发安全库恢复；实际连站时仍由 _binding 核对挂起写入。
+    if (!_background) await _recoverServerWrite();
+    return _gate(_db.remoteServers);
+  }
+
+  @override
+  Future<MangaRemoteServerConfig?> editRemoteServer(String instanceId) async {
+    await _recoverServerWrite();
+    if (_revoking.contains(instanceId)) throw _unknownServer;
+    return _gate(() => _vault.read(instanceId));
+  }
 
   _Binding _create(MangaRemoteServerConfig config, MangaRemoteVaultPort vault) =>
       _Binding(config, createMangaRemoteConnector(_http, config, cacheDirectory: _cache, vault: vault));
@@ -746,6 +783,8 @@ final class _RemoteWorkspace extends _ExtensionService
         check();
         return _bindings[instanceId] = binding;
       }
+      await _loadServerWrite();
+      check();
       final config = await _vault.read(instanceId);
       if (config == null || config.instanceId != instanceId) throw _missing;
       // 单有安全存储中的条目或单有书库记录都不能作为联网授权。
@@ -755,86 +794,169 @@ final class _RemoteWorkspace extends _ExtensionService
         throw _missing;
       }
       check();
+      if (config.kind == MangaRemoteKind.opds) {
+        await _recoverMigrationLinks(instanceId);
+        check();
+      }
       return _bindings[instanceId] = _create(config, _vault);
     });
   }
 
   @override
-  Future<void> testRemoteServer(MangaRemoteServerConfig config) async {
-    final binding = _create(config, MemoryMangaRemoteVault());
+  Future<void> testRemoteServer(
+    MangaRemoteServerConfig config, {Future<void>? cancel, MangaChallengeSession? session}
+  ) async {
+    if (!_serverWriteLoaded) await _gate(_loadServerWrite);
+    if (_closed || _changing.containsKey(config.instanceId) || _revoking.contains(config.instanceId)) {
+      throw _cancelled;
+    }
+    final old = await _gate(() => _vault.read(config.instanceId));
+    final inherit = old != null && old.origin == config.origin && old.kind == config.kind &&
+        old.useRest == config.useRest && old.sameCredentialsAs(config);
+    final draft = config.copyWith(cacheId: inherit ? old.cacheId : '');
+    final binding = _create(draft, MemoryMangaRemoteVault());
     _testing.add(binding);
     try {
-      await binding.use((stop) => binding.connector.browse(cancel: stop));
+      await _http.withTestSession(draft, session, () async {
+        await binding.use((stop) => binding.connector.browse(cancel: stop), cancel: cancel);
+      }, inherit: inherit);
     } finally {
       if (_testing.remove(binding)) await binding.close();
     }
   }
 
-  Future<void> _change(String id, MangaRemoteServerConfig? config) async {
+  // 写入和结果核对共用单一安全槽，凭据不写数据库或日志。未核实前冻结该实例。
+  final _serverWrites = Lock();
+  MangaServerWrite? _unconfirmed;
+  bool _serverWriteLoaded = false;
+  static const _serverCachePrefix = 'v2_';
+  static const _unknownServer = MangaRemoteException('图源配置状态待核对', code: MangaErrorCode.writeUnknown);
+
+  Future<T> _serverChange<T>(String id, Future<T> Function() change) async {
     if (_closed || _changing.containsKey(id)) throw _cancelled;
     final done = _changing[id] = Completer<void>();
     try {
-      final old = config == null ? null : await editRemoteServer(id);
-      // 仅剩摘要时无法确认原地址，同一编号不可重新绑定另一个书库。
-      if (config != null && old == null && await _gate(() => _db.remoteServer(id)) != null) throw _missing;
-      if (config != null &&
-          old != null &&
-          (old.origin != config.origin || old.kind != config.kind || old.useRest != config.useRest)) {
-        throw const MangaRemoteException('变更图源类型或地址请新增实例', code: MangaErrorCode.conflict);
-      }
-      // 账号变化时不能将上次授权下载的半章拼进新文件。
-      final reauthorize = old == null || config == null || !old.sameCredentialsAs(config);
-      if (reauthorize || old.allowPrivateNetwork != config.allowPrivateNetwork) {
-        _revoking.add(id);
-        _invalidateSourceCovers(id);
-        if (config == null || old != null && reauthorize) {
-          await _queue.cancelServer(id, keepFailures: config != null);
-        } else if (old != null) {
-          await _queue.pauseServer(id);
-        }
-        await _bindings.remove(id)?.close();
-      }
-      await _gate(() async {
-        if (config == null) {
-          await _vault.remove(id);
-          await _preferences.clearSession(id);
-          await _db.removeRemoteServer(id);
-          return;
-        }
-        // 文件缓存按随机授权代次隔离，文件名不含凭据或其摘要。
-        final cacheId = reauthorize ? const Uuid().v4() : old.cacheId;
-        await _vault.save(config.copyWith(cacheId: cacheId));
-        try {
-          await _db.saveRemoteServer(config.summary);
-        } catch (writeError, writeStack) {
-          // 提交后连接也可能报错，先回读摘要。只有确认未生效才撤回凭据写入。
-          try {
-            final current = await _db.remoteServer(id);
-            if (current != null &&
-                current.kind == config.kind &&
-                current.displayName == config.displayName &&
-                current.consentVersion == config.consentVersion) {
-              campusLog('[Manga] action=confirmed_server_write errorType=${writeError.runtimeType}\n$writeStack');
-              return;
-            }
-            if (old == null) {
-              await _vault.remove(id);
-            } else {
-              await _vault.save(old);
-            }
-          } catch (error, stack) {
-            campusLog('[Manga] action=restore_credentials errorType=${error.runtimeType}\n$stack');
-            throw const MangaRemoteException('图源配置状态待核对', code: MangaErrorCode.writeUnknown);
-          }
-          rethrow;
-        }
-      }, write: true);
+      return await _serverWrites.synchronized(() async {
+        if (!_serverWriteLoaded) await _gate(_loadServerWrite);
+        return change();
+      });
     } finally {
-      _revoking.remove(id);
       _changing.remove(id);
       done.complete();
     }
   }
+
+  // 核对安全存储完整配置（包含随机授权代次）和公开摘要。只在确认摘要未提交时补偿凭据。
+  Future<bool> _readServerWrite(MangaRemoteServerConfig? old, MangaRemoteServerConfig next) async {
+    final id = next.instanceId;
+    final current = await _db.remoteServer(id);
+    final saved = await _vault.read(id);
+    final written = next.sameConfigurationAs(saved) && next.cacheId == saved!.cacheId;
+    if (written && next.matchesSummary(current)) return true;
+    if (current != null && old?.matchesSummary(current) != true) throw _unknownServer;
+    if (!written) {
+      if (old == null ? saved == null : old.sameConfigurationAs(saved) && old.cacheId == saved!.cacheId) return false;
+      throw _unknownServer;
+    }
+    if (old == null) {
+      await _vault.removeUnpublished(id);
+    } else {
+      await _vault.save(old);
+    }
+    return false;
+  }
+
+  // 下载协程在 gate 外收尾。只有换凭据已经提交时，才丢弃属于旧授权的半章。
+  Future<void> _finishServerWrite(String id, bool saved, {required bool restoreRunning}) async {
+    final change = _unconfirmed!;
+    if (saved && change.old != null && !change.old!.sameCredentialsAs(change.next)) {
+      await _queue.cancelServer(id, keepFailures: true);
+    }
+    await _vault.finishWrite();
+    _unconfirmed = null;
+    _revoking.remove(id);
+    await _queue.releaseServer(id, restore: !saved && restoreRunning);
+  }
+
+  @override
+  Future<bool> checkRemoteServer(MangaRemoteServerConfig config) => _checkServer(config, restoreRunning: true);
+
+  Future<bool> _checkServer(MangaRemoteServerConfig config, {required bool restoreRunning}) =>
+      _serverChange(config.instanceId, () async {
+    final id = config.instanceId;
+    final pending = _unconfirmed;
+    if (pending == null) {
+      return _gate(() async => config.matchesSummary(await _db.remoteServer(id)) &&
+          config.sameConfigurationAs(await _vault.read(id)));
+    }
+    if (!config.sameConfigurationAs(pending.next)) throw _unknownServer;
+    final saved = await _gate(() => _readServerWrite(pending.old, pending.next));
+    await _finishServerWrite(id, saved, restoreRunning: restoreRunning);
+    return saved;
+  });
+
+  Future<void> _change(String id, MangaRemoteServerConfig? config) => _serverChange(id, () async {
+    if (_unconfirmed != null) throw _unknownServer;
+    if (config == null) {
+      _revoking.add(id);
+      try {
+        _invalidateSourceCovers(id);
+        await _queue.cancelServer(id);
+        await _bindings.remove(id)?.close();
+        await _gate(() async {
+          await _vault.remove(id);
+          await _preferences.clearSession(id);
+          await _db.removeRemoteServer(id);
+        }, write: true);
+      } finally {
+        _revoking.remove(id);
+      }
+      return;
+    }
+    final old = await _gate(() => _vault.read(id));
+    // 仅剩摘要时无法确认原地址，同一编号不可重新绑定另一个书库。
+    if (old == null && await _gate(() => _db.remoteServer(id)) != null) throw _missing;
+    if (old != null && (old.origin != config.origin || old.kind != config.kind || old.useRest != config.useRest)) {
+      throw const MangaRemoteException('变更图源类型或地址请新增实例', code: MangaErrorCode.conflict);
+    }
+    final reauthorize = old == null || !old.sameCredentialsAs(config);
+    final next = config.copyWith(cacheId: reauthorize ? '$_serverCachePrefix${const Uuid().v4()}' : old.cacheId);
+    final isolate = reauthorize || old.allowPrivateNetwork != config.allowPrivateNetwork;
+    try {
+      if (isolate) {
+        if (old != null) await _queue.holdServer(id);
+        _revoking.add(id);
+        _invalidateSourceCovers(id);
+        await _bindings.remove(id)?.close();
+      }
+    } catch (_) {
+      _revoking.remove(id);
+      await _queue.releaseServer(id, restore: true);
+      rethrow;
+    }
+    final pending = _unconfirmed = (old: old, next: next);
+    late (Object, StackTrace) failure;
+    try {
+      final saved = await _gate(() async {
+        try {
+          await _vault.prepareWrite(pending);
+          await _vault.save(next);
+          await _db.saveRemoteServer(next.summary, cacheId: next.cacheId);
+          return true;
+        } catch (error, stack) {
+          failure = (error, stack);
+          campusLog('[Manga] action=verify_server_write errorType=${error.runtimeType}\n$stack');
+          return _readServerWrite(old, next);
+        }
+      }, write: true);
+      await _finishServerWrite(id, saved, restoreRunning: true);
+      if (!saved) Error.throwWithStackTrace(failure.$1, failure.$2);
+    } catch (error, stack) {
+      if (_unconfirmed == null) rethrow;
+      _revoking.add(id);
+      Error.throwWithStackTrace(_unknownServer, stack);
+    }
+  });
 
   @override
   Future<void> saveRemoteServer(MangaRemoteServerConfig config) async {
@@ -1116,6 +1238,7 @@ final class _RemoteWorkspace extends _ExtensionService
       _http.close();
       await _executor.close();
       final bindings = [..._bindings.values, ..._testing];
+      _unconfirmed = null;
       _bindings.clear();
       _testing.clear();
       await Future.wait(bindings.map((binding) => binding.close()));

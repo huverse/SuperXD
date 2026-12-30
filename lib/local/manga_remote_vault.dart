@@ -7,6 +7,7 @@ import 'package:superxd/domain/manga_remote_models.dart';
 
 const _invalid = MangaRemoteException('保存的图源配置不可用', code: MangaErrorCode.corrupt);
 const _serverPrefix = 'server.';
+const _pendingKey = 'pendingServer';
 final _linkKeyPattern = RegExp(r'^[0-9a-f]{64}$');
 
 String _serverKey(String id) {
@@ -81,12 +82,9 @@ abstract base class _Vault implements MangaRemoteVaultPort, MangaRemoteLinkVault
     return raw == null ? null : _decode(instanceId, raw);
   }
 
-  @override
-  Future<void> save(MangaRemoteServerConfig config) async {
+  String _encode(MangaRemoteServerConfig config) {
     config.validate();
-    await _write(
-      _serverKey(config.instanceId),
-      jsonEncode({
+    return jsonEncode({
         'version': 1,
         'kind': config.kind.name,
         'displayName': config.displayName,
@@ -98,9 +96,45 @@ abstract base class _Vault implements MangaRemoteVaultPort, MangaRemoteLinkVault
         'consentVersion': config.consentVersion,
         'useRest': config.useRest,
         'cacheId': config.cacheId,
-      }),
-    );
+      });
   }
+
+  @override
+  Future<void> save(MangaRemoteServerConfig config) => _write(_serverKey(config.instanceId), _encode(config));
+
+  @override
+  Future<MangaServerWrite?> pendingWrite() async {
+    final raw = await _read(_pendingKey);
+    if (raw == null) return null;
+    try {
+      if (raw.length > 256 << 10) throw _invalid;
+      final data = jsonDecode(raw) as Map<String, Object?>;
+      final id = data['id'] as String;
+      if (data['version'] != 1 || !validMangaInstanceId(id)) throw _invalid;
+      final old = data['old'] as String?;
+      return (old: old == null ? null : _decode(id, old), next: _decode(id, data['next'] as String));
+    } catch (_) {
+      throw _invalid;
+    }
+  }
+
+  @override
+  Future<void> prepareWrite(MangaServerWrite write) async {
+    final old = write.old;
+    if (old != null && old.instanceId != write.next.instanceId) throw _invalid;
+    await _write(_pendingKey, jsonEncode({
+      'version': 1,
+      'id': write.next.instanceId,
+      'old': old == null ? null : _encode(old),
+      'next': _encode(write.next),
+    }));
+  }
+
+  @override
+  Future<void> finishWrite() => _delete(_pendingKey);
+
+  @override
+  Future<void> removeUnpublished(String instanceId) => _delete(_serverKey(instanceId));
 
   @override
   Future<Uri?> readLink(String instanceId, String key, {String cacheId = ''}) async {

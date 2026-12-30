@@ -177,6 +177,11 @@ final class MangaException extends MangaRemoteException {
   const MangaException(MangaErrorCode code, super.message) : super(code: code);
 }
 
+/// 仅用于已配置服务本身的连接被公网策略拦截。其他站点的跳转不能据此申请私网授权。
+final class MangaServerPrivateAddress extends MangaRemoteException {
+  const MangaServerPrivateAddress() : super('该地址指向局域网', code: MangaErrorCode.restricted);
+}
+
 /// 保留水位冲突码，仓库详情可单独识别同版本目录或扩展的摘要变化。
 final class MangaPluginDigestMismatch extends MangaRemoteException {
   const MangaPluginDigestMismatch() : super('同版本目录或扩展摘要已改变', code: MangaErrorCode.conflict);
@@ -217,6 +222,14 @@ final class MangaRemoteServerConfig {
 
   bool sameCredentialsAs(MangaRemoteServerConfig other) =>
       authKind == other.authKind && username == other.username && secret == other.secret;
+
+  bool matchesSummary(MangaRemoteServerSummary? saved) =>
+      saved != null && saved.instanceId == instanceId && saved.kind == kind &&
+      saved.displayName == displayName && saved.consentVersion == consentVersion;
+
+  bool sameConfigurationAs(MangaRemoteServerConfig? saved) =>
+      saved != null && matchesSummary(saved.summary) && saved.origin == origin &&
+      saved.allowPrivateNetwork == allowPrivateNetwork && saved.useRest == useRest && sameCredentialsAs(saved);
 
   // 只在内存中计算一次，同时用于 Basic 请求头和识别服务端回显。
   late final String basicToken = base64Encode(utf8.encode('$username:$secret'));
@@ -342,6 +355,7 @@ final class MangaRemoteMangaItem {
     required this.id,
     required this.title,
     this.navigationCursor,
+    this.chapterCount,
     this.status,
     this.tags = const {},
     this.author,
@@ -353,6 +367,7 @@ final class MangaRemoteMangaItem {
   final String id;
   final String title;
   final String? navigationCursor;
+  final int? chapterCount;
   final MangaStatus? status;
   final Set<String> tags;
   final String? author;
@@ -478,7 +493,14 @@ final class MangaRemotePageItem {
   String cacheKey(String instanceId) => _imageKey(instanceId, uri, headers, decrypt);
 }
 
+/// 凭据库与书库摘要跨存储提交。每个工作区只允许保留一份未核对写入。
+typedef MangaServerWrite = ({MangaRemoteServerConfig? old, MangaRemoteServerConfig next});
+
 abstract interface class MangaRemoteVaultPort {
+  Future<MangaServerWrite?> pendingWrite();
+  Future<void> prepareWrite(MangaServerWrite write);
+  Future<void> finishWrite();
+  Future<void> removeUnpublished(String instanceId);
   Future<List<MangaRemoteServerSummary>> list();
   Future<MangaRemoteServerConfig?> read(String instanceId);
   Future<void> save(MangaRemoteServerConfig config);

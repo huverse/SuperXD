@@ -123,7 +123,7 @@ void main() {
       ];
     }
     final fresh = await schema();
-    expect(await db.raw.getVersion(), 13);
+    expect(await db.raw.getVersion(), MangaDatabase.schemaVersion);
     for (final name in added) {
       expect(await db.raw.query(name), isEmpty);
       await db.raw.execute('DROP TABLE $name');
@@ -151,7 +151,7 @@ void main() {
       await db.raw.setVersion(12);
       await db.close();
       await db.open(mustExist: true);
-      expect(await db.raw.getVersion(), 13);
+      expect(await db.raw.getVersion(), MangaDatabase.schemaVersion);
       expect(await schema(), fresh);
       expect((await db.pluginRepos()).single.version, 9);
       expect((await db.pluginSources()).single.sha256, 'ab' * 32);
