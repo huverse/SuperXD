@@ -446,15 +446,17 @@ void main() {
     final gate = workspace.pageOpenGate = Completer<void>();
     workspace.pageError = Exception('reprobe failed');
     await tester.tap(find.text('重新加载'));
+    await tester.pump(kDoubleTapTimeout);
     await tester.pump();
-    // 模拟重试等待期间向下移动画面 100dp（滚轮向上）
+    // 确认已进入重新探图并挂起在 gate 上，此时再反向滚动画面 100dp。
+    expect(workspace.pageOpenGate, isNull);
+    expect(reader.pageFailed(0), isFalse);
     await tester.sendEventToBinding(PointerScrollEvent(
       position: tester.getCenter(_viewport),
       scrollDelta: const Offset(0, -100),
     ));
     await tester.pump();
     gate.complete();
-    await tester.pump(kDoubleTapTimeout);
     await settleReader(tester);
     expect(reader.pageIndex, 0);
     expect(reader.pageFailed(0), isTrue);
