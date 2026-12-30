@@ -26,8 +26,45 @@ import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_database.dart';
 import 'package:superxd/local/manga_native_adapter.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
+import 'package:superxd/local/manga_source_vault.dart';
 
 import 'manga_test_plugin_support.dart';
+
+class _Links extends Fake implements MangaRemoteVaultPort, MangaRemoteLinkVaultPort {
+  final memory = MemoryMangaRemoteVault();
+  int writes = 0;
+  bool rejectStage = false, rejectPublish = false, dropReceipt = false;
+  Completer<void>? hold;
+  final entered = Completer<void>();
+
+  @override
+  Future<MangaServerWrite?> pendingWrite() => memory.pendingWrite();
+  @override
+  Future<void> prepareWrite(MangaServerWrite write) => memory.prepareWrite(write);
+  @override
+  Future<void> finishWrite() => memory.finishWrite();
+  @override
+  Future<void> save(MangaRemoteServerConfig config) => memory.save(config);
+  @override
+  Future<MangaRemoteServerConfig?> read(String instanceId) async {
+    if (hold != null) {
+      if (!entered.isCompleted) entered.complete();
+      await hold!.future;
+    }
+    return memory.read(instanceId);
+  }
+  @override
+  Future<Uri?> readLink(String instanceId, String key, {String cacheId = ''}) =>
+      memory.readLink(instanceId, key, cacheId: cacheId);
+  @override
+  Future<void> saveLink(String instanceId, String key, Uri uri, {String cacheId = ''}) async {
+    writes++;
+    final publishing = (await memory.read(instanceId))!.cacheId == cacheId;
+    if (publishing ? rejectPublish : rejectStage) throw StateError('拒绝写入');
+    await memory.saveLink(instanceId, key, uri, cacheId: cacheId);
+    if (dropReceipt) throw TimeoutException('写后丢失回执');
+  }
+}
 
 class _Policy implements NetworkPolicy {
   NetworkMode mode = NetworkMode.online;
@@ -59,6 +96,8 @@ void main() {
   late _Policy policy;
   late DateTime predicted;
   late int count;
+  late _Links links;
+  List<Map<String, Object>>? komgaChapters;
   late bool duplicateNumber;
   late String status;
   late String seriesId;
@@ -75,6 +114,21 @@ void main() {
     final url = request.url;
     calls.add(url);
     await onRequest?.call(url);
+    if (url.host == 'opds.example.org') {
+      if (url.path == '/results') {
+        return http.Response.bytes(utf8.encode('''<feed xmlns="http://www.w3.org/2005/Atom" xmlns:pse="http://vaemendis.net/opds-pse/ns">
+          <entry><id>urn:example:1</id><title>星河</title>
+          <link rel="http://vaemendis.net/opds-pse/stream" type="image/png"
+            href="/tiles/{pageNumber}.png" pse:count="2"/></entry></feed>'''), 200,
+            headers: {'content-type': 'application/atom+xml'});
+      }
+      return _json({
+        'links': [
+          {'rel': 'search', 'href': '/results{?query}', 'type': 'application/atom+xml', 'templated': true},
+        ],
+        'publications': <Object>[],
+      });
+    }
     if (url.host == 'broken.example.org') return http.Response('', 500);
     if (url.host == 'limited.example.org') {
       return http.Response('', 429, headers: {'retry-after': HttpDate.format(retryAt)});
@@ -106,7 +160,7 @@ void main() {
       }
       if (url.path.endsWith('/books')) {
         return _json({
-          'content': [
+          'content': komgaChapters ?? [
             {'id': 'c1', 'name': '第一话', 'number': 1},
           ],
           'last': true,
@@ -136,6 +190,7 @@ void main() {
                       'key': 'ch$i',
                       'title': '第$i话',
                       'number': duplicateNumber ? '1.0' : '$i.0',
+                      if (duplicateNumber) 'scanlator': i == 1 ? '甲组' : '乙组',
                       'uploadDate': predicted.subtract(Duration(days: 7 * (3 - i))).millisecondsSinceEpoch,
                       'pages': [for (var j = 1; j <= 2; j++) 'https://$_host/$_path/$j.png'],
                     },
@@ -151,11 +206,12 @@ void main() {
     throw StateError('未声明的模拟请求');
   }
 
-  Future<void> open() async {
+  Future<void> open({bool useLinks = false}) async {
     workspace = await openMangaGatewayWorkspace(
       root,
       network: policy,
-      vault: MemoryMangaRemoteVault(),
+      vault: useLinks ? links : MemoryMangaRemoteVault(),
+      sourceVault: MemoryMangaSourceVault(),
       envelopeVerifier: feed.verifier,
       client: MockClient(send),
     );
@@ -167,6 +223,8 @@ void main() {
     addTearDown(() => root.delete(recursive: true));
     policy = _Policy();
     count = 2;
+    links = _Links();
+    komgaChapters = null;
     duplicateNumber = false;
     code = 200;
     status = 'ongoing';
@@ -683,7 +741,159 @@ void main() {
     await expectLocalOnly(db, id);
   });
 
-  test('重号不猜测配对，也不转写原书的阅读进度', () async {
+  for (final previous in [false, true]) {
+    test('整书未读后${previous ? "此前已读" : "整书已读"}和同值笔记重写跨重开保留，撤回未动书签', () async {
+      final chapter = await local();
+      await workspace.setChapter(chapter.id, read: true, bookmark: true);
+      await workspace.setNotes(chapter.mangaId, '合成笔记');
+      final candidate = (await workspace.findMigrationCandidates(chapter.mangaId)).single;
+      final diff = await workspace.previewMigration(chapter.mangaId, candidate);
+      final result = await workspace.executeMigration(diff, const MangaMigrationOptions());
+      final target = result.targetId;
+      await workspace.markAllRead({target}, false);
+      if (previous) {
+        final second = (await workspace.chapters(target)).singleWhere((c) => c.chapterNumber == 2);
+        await workspace.markPreviousRead(second.id);
+      } else {
+        await workspace.markAllRead({target}, true);
+      }
+      await workspace.setNotes(target, '合成笔记');
+      await workspace.close();
+      await open();
+      await workspace.rollbackMigration(result.migrationId);
+      final chapters = await workspace.chapters(target);
+      final first = chapters.singleWhere((c) => c.chapterNumber == 1);
+      expect((first.read, first.bookmark, first.data.lastPageRead), (true, false, 0));
+      expect(chapters.singleWhere((c) => c.chapterNumber == 2).read, !previous);
+      expect((await workspace.manga(target))!.notes, '合成笔记');
+    });
+  }
+
+  test('增量后的旧键、双译本、负号试看不配对，缺号可识别，小数与唯一话正常迁移', () async {
+    final chapter = await local();
+    final db = await observeLibrary();
+    for (final n in [62, 63, 64, 65.5, 66]) {
+      await db.insert('chapter', {
+        'manga_id': chapter.mangaId, 'remote_url': 'src$n', 'name': '第$n话', 'chapter_number': n,
+        'is_read': 1, 'bookmark': 1, 'last_page_read': 3,
+      });
+    }
+    await komga('books');
+    final candidate = (await workspace.findMigrationCandidates(chapter.mangaId, instanceId: 'books')).single;
+    komgaChapters = [{'id': 'old62', 'name': '第62话 甲', 'number': 62}];
+    final target = await workspace.syncRemoteManga('books', candidate.item);
+    komgaChapters = [
+      {'id': 'new62', 'name': '第62话 乙', 'number': 62},
+      {'id': 'a63', 'name': '第63话 甲', 'number': 63},
+      {'id': 'b63', 'name': '第63话 乙', 'number': 63},
+      {'id': 'preview', 'name': '第64话试看', 'number': -1},
+      {'id': 'decimal', 'name': '第65.5话', 'number': 65.5},
+      {'id': 'missing', 'name': '第66话'},
+      {'id': 'unique', 'name': '第1话', 'number': 1},
+    ];
+    final diff = await workspace.previewMigration(chapter.mangaId, candidate);
+    expect(diff.chapterCount, 8);
+    expect(diff.duplicateNumberCount, 2);
+    expect(diff.matches.map((m) => m.number), unorderedEquals([1, 65.5, 66]));
+    await workspace.executeMigration(diff, const MangaMigrationOptions());
+    for (final c in await workspace.chapters(target)) {
+      final migrated = c.chapterNumber == 65.5 || c.chapterNumber == 66;
+      expect((c.read, c.bookmark, c.data.lastPageRead), (migrated, migrated, migrated ? 3 : 0), reason: c.name);
+    }
+  });
+
+  for (final stage in ['写前失败', '写后丢回执', '提交后中断', '核对收尾']) {
+    test('OPDS 仅搜索返回的书目 $stage，撤掉原书后重开可读且仅提交一次', () async {
+      final id = (await local()).mangaId;
+      await workspace.close();
+      await open(useLinks: true);
+      await workspace.saveRemoteServer(MangaRemoteServerConfig(
+        instanceId: 'opds', displayName: '目录', kind: MangaRemoteKind.opds,
+        origin: Uri.https('opds.example.org', '/feed'),
+      ));
+      final candidate = (await workspace.findMigrationCandidates(id, instanceId: 'opds')).single;
+      final db = await observeLibrary();
+      final session = workspace as MangaMigrationSessionPort;
+      final cancel = Completer<void>();
+      await session.previewMigration(id, candidate, cancel: cancel.future);
+      cancel.complete();
+      expect(links.writes, 0);
+      await expectLocalOnly(db, id);
+      var diff = await session.previewMigration(id, candidate);
+      const options = MangaMigrationOptions(keepOriginal: false);
+      if (stage == '写前失败') {
+        links.rejectStage = true;
+        await expectLater(workspace.executeMigration(diff, options), throwsA(isA<MangaRemoteException>()));
+        expect(await session.checkMigrationResult(diff), isNull);
+        await expectLocalOnly(db, id);
+        expect((await workspace.manga(id))!.favorite, isTrue);
+        links.rejectStage = false;
+        diff = await session.previewMigration(id, candidate);
+      }
+      links.dropReceipt = stage == '写后丢回执';
+      links.rejectPublish = stage == '提交后中断' || stage == '核对收尾';
+      if (links.rejectPublish) {
+        await expectLater(workspace.executeMigration(diff, options), throwsA(isA<MangaRemoteException>()));
+        expect(await db.query('manga_pending_link'), hasLength(1));
+        await expectLater(session.checkMigrationResult(diff), throwsA(isA<MangaRemoteException>()));
+        links.rejectPublish = false;
+      } else {
+        await workspace.executeMigration(diff, options);
+      }
+      if (stage != '提交后中断') expect(await session.checkMigrationResult(diff), isNotNull);
+      await workspace.close();
+      await open(useLinks: true);
+      expect(await db.query('manga_pending_link'), isEmpty);
+      final logs = await db.query('manga_migration_log');
+      expect(logs, hasLength(1));
+      expect(logs.single['snapshot'].toString(), isNot(contains('https://')));
+      final target = logs.single['target_id'] as int;
+      calls.clear();
+      final chapter = (await workspace.chapters(target)).single;
+      final reader = await workspace.openChapter(chapter.id);
+      expect(calls.first.path, '/results');
+      expect(calls.first.queryParameters['query'], isNotEmpty);
+      await reader.onClose?.call();
+      expect((await workspace.manga(id))!.favorite, isFalse);
+    });
+  }
+
+  for (final barrier in ['工作区队列', '事务复核', '提交前']) {
+    test('确认后在$barrier期间锁定再解锁，未提交的迁移完全撤回且旧预览不可复用', () async {
+      final id = (await local()).mangaId;
+      await workspace.close();
+      await open(useLinks: true);
+      final db = await observeLibrary();
+      final candidate = (await workspace.findMigrationCandidates(id)).single;
+      var generation = 0, checks = 0;
+      final entered = Completer<void>();
+      var saving = false;
+      final diff = await (workspace as MangaMigrationSessionPort).previewMigration(id, candidate, authorized: () {
+        if (saving && ++checks == (barrier == '事务复核' ? 2 : 4)) entered.complete();
+        return generation == 0;
+      });
+      final before = await db.rawQuery('PRAGMA data_version');
+      Future<Object?>? queued;
+      if (barrier == '工作区队列') {
+        links.hold = Completer<void>();
+        queued = workspace.editRemoteServer('probe');
+        await links.entered.future;
+      }
+      saving = true;
+      const options = MangaMigrationOptions(keepOriginal: false);
+      final pending = expectLater(workspace.executeMigration(diff, options), stale);
+      if (queued == null) await entered.future.timeout(const Duration(seconds: 3));
+      generation++;
+      links.hold?.complete();
+      await queued;
+      await pending;
+      expect(await db.rawQuery('PRAGMA data_version'), before);
+      await expectLocalOnly(db, id);
+      await expectLater(workspace.executeMigration(diff, options), stale);
+    });
+  }
+
+  test('双汉化组重号不猜测配对，也不转写原书的阅读进度', () async {
     final chapter = await local();
     await workspace.setChapter(chapter.id, read: true, bookmark: true);
     duplicateNumber = true;

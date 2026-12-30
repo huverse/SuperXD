@@ -14,6 +14,7 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
+import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_sidecar_models.dart';
@@ -756,6 +757,23 @@ void main() {
       expect(await dir.list().toList(), hasLength(12));
     });
 
+    test('旧库升级保留已有书章授权，不为旧绑定追认迁移回执', () async {
+      final path = p.join(root.path, 'legacy-binding.db');
+      final legacy = await openDatabase(path, version: 13, onCreate: (db, _) async {
+        await db.execute('''CREATE TABLE remote_binding(
+          manga_id INTEGER NOT NULL, chapter_id INTEGER NOT NULL, PRIMARY KEY(manga_id,chapter_id))''');
+        await db.execute('INSERT INTO remote_binding VALUES(1,0),(1,2)');
+      });
+      await legacy.close();
+      final upgraded = MangaDatabase(path);
+      await upgraded.open(mustExist: true);
+      addTearDown(upgraded.close);
+      final rows = await upgraded.raw.query('remote_binding');
+      expect(rows, hasLength(2));
+      expect(rows.every((row) => row.containsKey('migration_receipt') && row['migration_receipt'] == null), isTrue);
+      expect(await upgraded.pendingMigrationLinks(), isEmpty);
+    });
+
     test('漫画扩展的仓库、内部图源配置和启用状态不进入备份，恢复不创建联网授权', () async {
       final service = MangaBackupService(db, base, cache);
       final manifest = MangaPluginManifest.decode({
@@ -821,7 +839,57 @@ void main() {
         expect(await restored.raw.query(table), isEmpty, reason: table);
       }
       await restored.savePluginSources(manifest, repoId: 'catalog', enabled: true, revoked: false);
-      await expectLater(restored.remoteManga((await restored.library()).single.id), throwsStateError);
+      final target = (await restored.library()).single.id;
+      await expectLater(restored.remoteManga(target), throwsStateError);
+      final original = await restored.raw.insert('manga', {'source_id': '0', 'remote_url': 'original', 'title': '原书'});
+      const book = MangaRemoteMangaItem(id: 'one', title: '合成漫画');
+      const chapters = [
+        MangaRemoteChapterItem(id: 'first', name: '第一话'),
+        MangaRemoteChapterItem(id: 'read', name: '第二话'),
+        MangaRemoteChapterItem(id: 'download', name: '第三话'),
+        MangaRemoteChapterItem(id: 'untouched', name: '第四话'),
+      ];
+      final MangaMigrationTarget remote = (
+        instanceId: source.instanceId, sourceId: source.sourceId, book: book,
+        chapters: chapters, dates: const [], strategy: source.updateStrategy,
+      );
+      for (final sync in [false, true]) {
+        final pair = await restored.migrationPair(original, target, remote);
+        final result = await restored.executeMigrationTransaction(
+          MangaMigrationDiff(
+            originalId: original, targetId: target, titleSimilarity: 1, score: 1, chapterCountDelta: chapters.length,
+            matches: const [], reasons: const [], verifiedTitle: book.title, previewSnapshotRevision: pair.revision,
+          ),
+          const MangaMigrationOptions(), remote: remote, receipt: 'restore-$sync', authorized: () {},
+        );
+        expect((await restored.remoteManga(target)).instanceId, source.instanceId);
+        expect(await restored.raw.query('remote_binding'), hasLength(5));
+        final ids = {for (final c in await restored.chapters(target)) c.data.url: c.id};
+        if (sync) {
+          await restored.syncPluginManga(source.instanceId, book, [chapters.first]);
+          await restored.commitReadingProgress(MangaReaderProgressCommit(
+            chapterId: ids['read']!, readAt: 10000, readDuration: 500,
+            anchor: const MangaChapterAnchor(pageIndex: 1, revision: 'reader', sequence: 1),
+          ));
+          await restored.saveDownloadTasks([MangaDownloadTask(
+            chapterId: ids['download']!, mangaId: target, instanceId: source.instanceId,
+            title: book.title, chapterName: chapters[2].name, updatedAt: DateTime.now().toUtc(),
+          )]);
+        }
+        await restored.rollbackMigrationTransaction(result.migrationId);
+        await restored.close();
+        await restored.open(mustExist: true);
+        expect((await restored.updateCandidates()).any((candidate) => candidate.id == target), sync);
+        final bindings = await restored.raw.query('remote_binding');
+        expect(bindings.map((row) => row['chapter_id']), unorderedEquals(
+          sync ? [0, ids['first'], ids['read'], ids['download']] : const [],
+        ));
+        if (sync) {
+          expect((await restored.remoteManga(target)).instanceId, source.instanceId);
+        } else {
+          await expectLater(restored.remoteManga(target), throwsStateError);
+        }
+      }
     });
 
     test('影子恢复保留本机水位、选线、待办和中继同意，重开网关按签名目录重放撤回', () async {

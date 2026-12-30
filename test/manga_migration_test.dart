@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/manga_backup.dart';
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
@@ -42,6 +45,9 @@ class _Workspace extends Fake implements MangaWorkspacePort, MangaMigrationSessi
   final continuations = <String?>[];
   final records = <MangaMigrationRecord>[];
   MangaMigrationDiff? preview;
+  bool Function()? current;
+  Completer<void>? waiting;
+  final confirmed = Completer<void>();
 
   @override
   Future<List<MangaSourceDescriptor>> allSources() async => [_source, _slow];
@@ -91,8 +97,9 @@ class _Workspace extends Fake implements MangaWorkspacePort, MangaMigrationSessi
 
   @override
   Future<MangaMigrationDiff> previewMigration(
-    int mangaId, MangaMigrationCandidate candidate, {Future<void>? cancel}
+    int mangaId, MangaMigrationCandidate candidate, {Future<void>? cancel, MangaChallengeSession? session, bool Function()? authorized}
   ) async {
+    current = authorized;
     expect(candidate, _candidate);
     return preview = MangaMigrationDiff(
       originalId: 7, targetId: 9, titleSimilarity: .4, score: .4, chapterCountDelta: -2,
@@ -112,6 +119,11 @@ class _Workspace extends Fake implements MangaWorkspacePort, MangaMigrationSessi
   @override
   Future<MangaMigrationResult> executeMigration(MangaMigrationDiff diff, MangaMigrationOptions options) async {
     expect(diff, same(preview));
+    if (waiting != null) {
+      confirmed.complete();
+      await waiting!.future;
+      if (!current!()) throw const MangaRemoteException('授权已失效', code: MangaErrorCode.conflict);
+    }
     commits.add(options);
     if (failure case final code?) throw MangaRemoteException('合成异常', code: code);
     return _receipt;
@@ -333,6 +345,27 @@ void main() {
     expect(workspace.previews, 2);
     expect(workspace.commits, hasLength(1));
     expect(enabled(tester, '笔记'), isFalse);
+  });
+
+  testWidgets('已确认且正在排队时锁屏，解锁后旧授权持续失效，必须从候选重新预览', (tester) async {
+    await open(tester);
+    await compare(tester);
+    workspace.waiting = Completer<void>();
+    service.mangaPinEnabled = true;
+    await tap(tester, '迁移到此书');
+    await tester.tap(find.text('确认迁源'));
+    await tester.until(() => workspace.confirmed.isCompleted, '等待提交进入队列');
+    expect(workspace.current!(), isTrue);
+    service.reportAccess(workspace, unlocked: false);
+    service.reportAccess(workspace, unlocked: true);
+    expect(workspace.current!(), isFalse);
+    workspace.waiting!.complete();
+    await tester.pumpAndSettle();
+    expect(workspace.commits, isEmpty);
+    expect(find.text('按书名搜索'), findsOneWidget);
+    expect(find.text('迁移到此书'), findsNothing);
+    await compare(tester);
+    expect(workspace.current!(), isTrue);
   });
 
   testWidgets('确认期间锁定后旧预览作废，解锁也不执行旧操作', (tester) async {

@@ -704,8 +704,11 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
   }) => _gateway.searchMigration(mangaId, instanceId: instanceId, query: query, cancel: cancel, onResult: onResult);
 
   @override
-  Future<MangaMigrationDiff> previewMigration(int mangaId, MangaMigrationCandidate candidate, {Future<void>? cancel}) =>
-      _gateway.previewMigration(mangaId, candidate, cancel: cancel);
+  Future<MangaMigrationDiff> previewMigration(
+    int mangaId, MangaMigrationCandidate candidate, {
+    Future<void>? cancel, MangaChallengeSession? session, bool Function()? authorized,
+  }) =>
+      _gateway.previewMigration(mangaId, candidate, cancel: cancel, session: session, authorized: authorized);
 
   @override
   Future<MangaMigrationResult?> checkMigrationResult(MangaMigrationDiff diff) => _gateway.checkMigrationResult(diff);

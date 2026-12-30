@@ -41,6 +41,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   _Workspace(this.sources);
   final List<MangaSourceDescriptor> sources;
   final calls = <_Call>[];
+  final filtersSent = <Map<String, String>>[];
   final cancelled = <String>[];
   var writes = 0;
   var concurrency = 4;
@@ -70,6 +71,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   }) {
     final call = (source: instanceId, query: query, cursor: cursor);
     calls.add(call);
+    filtersSent.add(Map.of(filters));
     if (cancel != null) unawaited(cancel.then((_) => cancelled.add(instanceId)));
     return fetch(call);
   }
@@ -101,6 +103,40 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 250));
   }
+
+  testWidgets('第二页 POST 无验证入口时保留首批和慢源，仅手动重试原组一次', (tester) async {
+    final slow = Completer<MangaRemoteCatalogPage>();
+    var attempts = 0;
+    final workspace = _Workspace([_pinned, _other])..fetch = (call) async {
+      if (call.source == 'b') return slow.future;
+      if (call.cursor == null) return _page('首批', 1, next: 'second');
+      if (++attempts == 1) {
+        throw const MangaRemoteException('需验证', code: MangaErrorCode.challengeRequired, hasPost: true);
+      }
+      return _page('续页', 1);
+    };
+    await open(tester, workspace);
+    await search(tester);
+    await tester.tapWhenReady(find.text('继续加载'));
+    await tester.see(find.text('重试'));
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text('进行验证'), findsNothing);
+    expect(find.text('线路'), findsOneWidget);
+    expect(find.text('首批0'), findsOneWidget);
+    expect(workspace.calls, hasLength(3));
+    expect(attempts, 1);
+    await tester.enterText(find.byType(TextField), '未提交');
+    await tester.tapWhenReady(find.text('重试'));
+    await tester.see(find.text('续页0'));
+    expect(workspace.calls, hasLength(4));
+    expect(workspace.calls.last, (source: 'a', query: 'Alpha Beta C3 Delta', cursor: 'second'));
+    expect(workspace.calls.last, workspace.calls[2]);
+    expect(workspace.filtersSent.last, workspace.filtersSent[2]);
+    expect(find.text('首批0'), findsOneWidget);
+    slow.complete(_page('慢源', 1));
+    await tester.see(find.text('慢源0'));
+    expect(attempts, 2);
+  });
 
   testWidgets('范围固定单行，无痕关闭学习，按图源补搜，重复提交和有结果不发请求', (tester) async {
     final workspace = _Workspace([_pinned, _other, _manben])

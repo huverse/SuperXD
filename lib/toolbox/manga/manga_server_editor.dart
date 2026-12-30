@@ -338,6 +338,10 @@ class _EditorState extends State<MangaServerEditor> {
   }
 
   Future<void> _complete(MangaRemoteServerConfig config, MangaService service, MangaChallengeSession? session) async {
+    final existing = widget.existing;
+    final changed = existing != null &&
+        (!existing.sameCredentialsAs(config) || existing.allowPrivateNetwork != config.allowPrivateNetwork);
+    if (changed) service.authorizationChanged(config.instanceId);
     // 在确认配置写入前，验证结果只供本次探测使用。停止或失败不触碰原有会话。
     var needsVerification = false;
     if (session != null) {
@@ -352,11 +356,7 @@ class _EditorState extends State<MangaServerEditor> {
     service.setNeedsVerification(config.instanceId, needsVerification);
     service.refresh();
     if (!mounted) return;
-    final existing = widget.existing;
-    if (existing != null &&
-        (!existing.sameCredentialsAs(config) || existing.allowPrivateNetwork != config.allowPrivateNetwork)) {
-      widget.onAuthorizationChanged?.call(config.summary);
-    }
+    if (changed) widget.onAuthorizationChanged?.call(config.summary);
     setState(() => _phase = _Phase.completed);
     await Future<void>.delayed(const Duration(milliseconds: 350));
     if (!mounted) return;

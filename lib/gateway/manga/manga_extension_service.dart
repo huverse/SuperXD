@@ -59,6 +59,7 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   final MangaRemoteHttp _http;
   final MangaPluginStore _packages;
   final MangaSourceVault _preferences;
+  MangaRemoteVaultPort get _vault;
   final MangaSignedEnvelopeVerifier? _verifier;
   final int _appBuild;
   final EndpointRouteHub _routeHub;
@@ -1447,11 +1448,18 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
     return result;
   }
 
+  Future<String?> _sessionGeneration(String id) async {
+    if (_isJs(id)) return '';
+    if (_revoking.contains(id)) return null;
+    return (await _vault.read(id))?.cacheId;
+  }
+
   @override
   Future<void> saveSourceSession(String sourceId, MangaChallengeSession session) => _gate(() async {
     _invalidateSourceCovers(sourceId);
     _renewSessionRoute(sourceId);
-    await _preferences.saveSession(sourceId, session);
+    final generation = await _sessionGeneration(sourceId) ?? (throw _missing);
+    await _preferences.saveSession(sourceId, session, cacheId: generation);
   }, write: true);
 
   @override
@@ -1462,7 +1470,10 @@ abstract class _ExtensionService implements MangaExtensionWorkspacePort, MangaEx
   }, write: true);
 
   @override
-  Future<bool> hasSourceSession(String sourceId) => _gate(() => _preferences.hasSession(sourceId));
+  Future<bool> hasSourceSession(String sourceId) => _gate(() async {
+    final generation = await _sessionGeneration(sourceId);
+    return generation != null && await _preferences.peekSession(sourceId, cacheId: generation) != null;
+  });
 
   @override
   Future<void> saveSourcePreferences(

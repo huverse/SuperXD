@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
@@ -69,6 +70,8 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
   MangaAggregateSearchHit? _next;
   Completer<void>? _searchRequest, _previewRequest;
   String? _submitted;
+  int? _verifyingAt;
+  bool _linkPending = false;
   bool _stopped = false;
   bool _stale = false;
   bool _unknown = false;
@@ -102,6 +105,7 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
   }
 
   void _cancelReads() {
+    _verifyingAt = null;
     _searchRequest?.complete();
     _searchRequest = null;
     _previewRequest?.complete();
@@ -109,12 +113,27 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
     _cooldown?.cancel();
   }
 
+  // 独立 Activity 最多跨一次锁屏。只在主动验证期间保留原操作，重放开始即收回豁免。
+  void _verifying(bool active) {
+    _verifyingAt = active ? widget.service.lockRevision : null;
+  }
+
   void _locked() {
-    if (_saving || _unknown || _result != null) return;
+    if (_saving || _unknown || _result != null) {
+      _cancelReads();
+      return;
+    }
+    final intent = _verifyingAt;
     setState(() {
       _diff = null;
       _resetSearch();
+      if (intent == widget.service.lockRevision - 1) _verifyingAt = intent;
     });
+  }
+
+  // 旧预览和取消句柄已经销毁。只为刚通过验证的操作重建请求，不恢复其他组或旧的覆盖选项。
+  void _resumeVerification(VoidCallback resume) {
+    if (_verifyingAt == widget.service.lockRevision - 1) resume();
   }
 
   void _changed() {
@@ -167,7 +186,8 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
       if (saving && mounted) widget.service.refresh();
     } catch (error, stack) {
       if (mounted && _active) {
-        showMangaError(context, error, stack, message: mangaRemoteError(error, '迁源操作失败'));
+        showMangaError(context, error, stack,
+            message: _linkPending ? 'OPDS 目录入口待恢复，请稍后再核对' : mangaRemoteError(error, '迁源操作失败'));
       } else {
         campusLog('[Manga] action=migration errorType=${error.runtimeType}\n$stack');
       }
@@ -368,7 +388,7 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
       return;
     }
     if (widget.service.workspace case MangaMigrationContinuationPort port) {
-      final request = Completer<void>();
+      var request = Completer<void>();
       setState(() {
         _searchRequest = request;
         _next = hit;
@@ -381,6 +401,12 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
             () => widget.service, hit.source.instanceId, source: hit.source, matches: () => _searchRequest == request,
           ),
           widget.runtime.displayOrientation, () => port.continueMigrationSearch(hit, cancel: request.future),
+          onVerifying: _verifying,
+          onUnlocked: () => _resumeVerification(() {
+            _searchRequest = request = Completer<void>();
+            _next = hit;
+            _candidates = [];
+          }),
         );
         if (_searchRequest != request || !_active) return;
         _batch = page;
@@ -403,31 +429,61 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
     final challenge = hit.challenge!;
     final id = hit.source.instanceId;
     final access = MangaInteraction(() => widget.service, id, source: hit.source, matches: () => _hits[id] == hit);
-    if (await confirmMangaInteraction(context, access, widget.runtime.displayOrientation, challenge) &&
-        mounted && access.current(context)) {
-      await challenge.retry(() => _search(sources, retry: id));
+    final submitted = _submitted;
+    _verifying(true);
+    try {
+      if (!await confirmMangaInteraction(context, access, widget.runtime.displayOrientation, challenge,
+          onUnlocked: () => _resumeVerification(() {
+            _hits[id] = hit;
+            _candidates = [];
+            _submitted = submitted;
+          })) ||
+          !mounted || !access.current(context)) {
+        return;
+      }
+    } finally {
+      _verifying(false);
     }
+    await challenge.retry(() => _search(sources, retry: id));
   }
 
   Future<void> _preview(MangaMigrationCandidate candidate) => _run(() async {
     if ((_batch?.candidates ?? _candidates)?.contains(candidate) != true) return;
     _stop();
     _candidate = candidate;
-    final request = _previewRequest = Completer<void>();
+    var request = _previewRequest = Completer<void>();
     final session = _session;
-    final preview = await mangaManualRead(
-      context,
-      MangaInteraction(
-        () => widget.service, candidate.source.instanceId, source: candidate.source,
-        matches: () => _previewRequest == request,
-      ),
-      widget.runtime.displayOrientation,
-      () => session != null
-          ? session.previewMigration(widget.book.id, candidate, cancel: request.future)
-          : widget.service.workspace.previewMigration(widget.book.id, candidate),
-    );
+    final service = widget.service;
+    MangaChallengeSession? temporary;
+    Future<MangaMigrationDiff> read() {
+      final lock = service.lockRevision;
+      final restore = service.restoreRevision, extension = service.extensionRevision;
+      bool authorized() => mounted && identical(service, widget.service) && _previewRequest == request &&
+          service.lockRevision == lock && service.restoreRevision == restore && service.extensionRevision == extension;
+      return session != null
+          ? session.previewMigration(widget.book.id, candidate, cancel: request.future,
+              session: temporary, authorized: authorized)
+          : service.workspace.previewMigration(widget.book.id, candidate);
+    }
+    final MangaMigrationDiff preview;
+    try {
+      preview = await mangaManualRead(
+        context,
+        MangaInteraction(
+          () => widget.service, candidate.source.instanceId, source: candidate.source,
+          matches: () => _previewRequest == request,
+        ),
+        widget.runtime.displayOrientation, read,
+        stageSession: (value) => temporary = value, onVerifying: _verifying,
+        onUnlocked: () => _resumeVerification(() {
+          _previewRequest = request = Completer<void>();
+          _candidate = candidate;
+        }),
+      );
+    } finally {
+      temporary = null;
+    }
     if (_previewRequest != request || !_active) return;
-    _previewRequest = null;
     _stale = false;
     _diff = preview;
     // [人工决策-2026-12-30 18:43:05] 目标已有笔记或自定义封面时，该项默认关闭，重新预览也重新核对。
@@ -474,6 +530,12 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
         campusLog('[Manga] action=executeMigration errorType=${error.runtimeType}\n$stack');
         _stale = error is MangaRemoteException && error.code == MangaErrorCode.conflict;
         _unknown = !_stale;
+        _linkPending = error is MangaRemoteException && error.code == MangaErrorCode.writeUnknown &&
+            selected.source.remoteKind == MangaRemoteKind.opds;
+        if (_stale && _previewRequest == null) {
+          _diff = null;
+          _resetSearch();
+        }
         if (mounted && _comparisonScroll.hasClients) _comparisonScroll.jumpTo(0);
       }
     }, saving: true);
@@ -496,7 +558,15 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
         showCampusToast(context, '请返回最近迁移核对记录');
         return;
       }
-      _result = await session.checkMigrationResult(diff);
+      try {
+        _result = await session.checkMigrationResult(diff);
+      } on MangaRemoteException catch (error) {
+        if (error.code == MangaErrorCode.writeUnknown && _candidate?.source.remoteKind == MangaRemoteKind.opds) {
+          _linkPending = true;
+        }
+        rethrow;
+      }
+      _linkPending = false;
       _stale = _result == null;
     }
     _unknown = false;
@@ -850,6 +920,7 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
     final back = OutlinedButton.icon(
       style: compact, icon: const CampusIcon(CampusIcons.previous, size: 20), label: const Text('重选'),
       onPressed: _busy ? null : () => setState(() {
+        _cancelReads();
         _diff = null;
         _candidate = null;
         if (_stale) _reloadSources();
@@ -933,7 +1004,7 @@ class _MangaMigrationPageState extends State<MangaMigrationPage> {
             spacing: CampusGap.small,
             children: [
               if (result == null || _unknown) ...[
-                Text(result == null ? '迁移结果待核对' : '撤销结果待核对'),
+                Text(_linkPending ? 'OPDS 目录入口待恢复' : result == null ? '迁移结果待核对' : '撤销结果待核对'),
                 FilledButton.icon(
                   style: campusProminent, icon: _busy ? const CampusLoader(size: 20) : const CampusIcon(CampusIcons.sync),
                   label: const Text('核对结果'), onPressed: _busy ? null : () => _check(diff),

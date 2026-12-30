@@ -677,7 +677,7 @@ class _CatalogState extends MangaCatalogState<MangaCatalogPage> {
       try {
         final changed = await pushMangaPrivate<bool>(context, widget.runtime.displayOrientation,
             MangaServerEditor(service: access.service, runtime: widget.runtime, existing: config,
-                onAuthorizationChanged: config.kind == MangaRemoteKind.opds ? (server) => reset = server : null));
+                onAuthorizationChanged: (server) => reset = server));
         if (reset == null && changed == true && mounted && access.current(context)) _browse();
       } finally {
         final server = reset;
@@ -698,6 +698,7 @@ class _CatalogState extends MangaCatalogState<MangaCatalogPage> {
       Navigator.pop(context, server);
       return;
     }
+    clearCatalogChanges(server.instanceId);
     _search.clear();
     _query = '';
     _filter = const MangaCatalogFilter();

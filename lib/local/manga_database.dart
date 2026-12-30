@@ -238,7 +238,7 @@ final class MangaDatabase {
   MangaDatabase(this.dbPath, {String? baseDirectory})
     : baseDirectory = baseDirectory ?? p.dirname(dbPath);
 
-  static const schemaVersion = 13;
+  static const schemaVersion = 14;
   final String dbPath;
   final String baseDirectory;
   Database? _database;
@@ -302,6 +302,10 @@ final class MangaDatabase {
           if (from < 11) await _addColumns(database, 'offline_chapter', const [_externalPathColumn]);
           if (from < 12) await database.execute(_mediaIndex);
           if (from < 13) await _installPluginTrust(database);
+          if (from < 14) {
+            await _addColumns(database, 'remote_binding', const [_bindingOwner]);
+            await database.execute(_pendingLinkSchema);
+          }
         },
       ),
     );
@@ -865,6 +869,7 @@ final class MangaDatabase {
           (old['read_duration'] as int? ?? 0) + commit.readDuration;
       if (duration < 0) return MangaWriteOutcome.rejected;
       final batch = tx.batch();
+      _retainBinding(batch, mangaId, chapterId);
       // 重新读到迁入的同一页也属于新进度。按最近迁移和章节联合主键检索，不扫描全部章节。
       batch.rawUpdate('''
         UPDATE manga_migration_chapter SET old_page=new_page,page_index=NULL
@@ -974,6 +979,7 @@ final class MangaDatabase {
     if (rows.isEmpty) throw StateError('漫画不存在');
     final update = {'notes': notes, 'search_notes': mangaSearchIndexText([notes])};
     checkMangaRow({...rows.single, ...update}, book: true);
+    await invalidateMigratedNotes(tx, mangaId);
     await tx.update('manga', update, where: 'id=?', whereArgs: [mangaId]);
   });
 
@@ -1033,22 +1039,29 @@ final class MangaDatabase {
       await raw.transaction((tx) async {
         final rows = await tx.rawQuery('SELECT manga_id FROM chapter WHERE id IN ($slots)', ids);
         if (rows.length != ids.length) throw StateError('章节不存在');
-        if (read == false) {
-          await tx.delete('chapter_anchor', where: 'chapter_id IN ($slots)', whereArgs: ids);
-        }
-        final preserve = [
-          if (read != null) 'old_read=new_read',
-          if (read == false) 'old_page=new_page,page_index=NULL',
-          if (bookmark != null) 'old_bookmark=new_bookmark',
-        ];
-        await tx.execute('''
-          UPDATE manga_migration_chapter SET ${preserve.join(',')}
-          WHERE migration_id IN (SELECT id FROM manga_migration_log) AND chapter_id IN ($slots)''', ids);
+        await _invalidateProgress(tx, slots, ids, read: read, bookmark: bookmark);
         await tx.update('chapter', values, where: 'id IN ($slots)', whereArgs: ids);
         await recomputeAll(tx, {for (final row in rows) row['manga_id'] as int});
       });
       onApplied?.call(ids);
     }
+  }
+
+  // 用户同值重写也撤销该字段的回拨资格。批量入口与实际写入共用可见章节条件。
+  Future<void> _invalidateProgress(
+    Transaction tx, String chapterIds, List<Object?> args, {bool? read, bool? bookmark}
+  ) async {
+    final preserve = [
+      if (read != null) 'old_read=new_read',
+      if (read == false) 'old_page=new_page,page_index=NULL',
+      if (bookmark != null) 'old_bookmark=new_bookmark',
+    ];
+    if (read == false) {
+      await tx.execute('DELETE FROM chapter_anchor WHERE chapter_id IN ($chapterIds)', args);
+    }
+    await tx.execute('''
+      UPDATE manga_migration_chapter SET ${preserve.join(',')}
+      WHERE migration_id IN (SELECT id FROM manga_migration_log) AND chapter_id IN ($chapterIds)''', args);
   }
 
   Future<void> markPreviousRead(int chapterId) => raw.transaction((tx) async {
@@ -1057,14 +1070,12 @@ final class MangaDatabase {
     final number = chapter['chapter_number'] as num;
     final order = chapter['source_order'] as int;
     // 话号不明确或相同，按图源从新到旧的次序判断。
-    await tx.rawUpdate(
-      '''
-      UPDATE chapter SET is_read=1
-      WHERE manga_id=? AND is_read=0 AND $_visible AND
+    const where = '''manga_id=? AND is_read=0 AND $_visible AND
         CASE WHEN ? > 0 AND chapter_number > 0 AND chapter_number <> ?
-             THEN chapter_number < ? ELSE source_order > ? END''',
-      [mangaId, number, number, number, order],
-    );
+             THEN chapter_number < ? ELSE source_order > ? END''';
+    final args = [mangaId, number, number, number, order];
+    await _invalidateProgress(tx, 'SELECT id FROM chapter WHERE $where', args, read: true);
+    await tx.rawUpdate('UPDATE chapter SET is_read=1 WHERE $where', args);
     await recompute(tx, mangaId);
   });
 
@@ -1072,16 +1083,12 @@ final class MangaDatabase {
       raw.transaction((tx) async {
         for (final ids in mangaChunks(mangaIds)) {
           await _requireIds(tx, 'manga', ids);
-          if (!read) {
-            await tx.execute('''
-              DELETE FROM chapter_anchor WHERE chapter_id IN (
-                SELECT id FROM chapter WHERE manga_id IN (${mangaSlots(ids.length)}) AND $_visible
-              )''', ids);
-          }
+          final where = 'manga_id IN (${mangaSlots(ids.length)}) AND $_visible';
+          await _invalidateProgress(tx, 'SELECT id FROM chapter WHERE $where', ids, read: read);
           await tx.update(
             'chapter',
             {'is_read': read ? 1 : 0, if (!read) 'last_page_read': 0},
-            where: 'manga_id IN (${mangaSlots(ids.length)}) AND $_visible',
+            where: where,
             whereArgs: ids,
           );
           await recomputeAll(tx, ids);

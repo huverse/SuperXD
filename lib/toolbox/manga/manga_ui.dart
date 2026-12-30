@@ -383,17 +383,24 @@ Future<T> mangaManualRead<T>(
   Future<T> Function() read, {
   VoidCallback? onUnlocked,
   VoidCallback? onSessionSaved,
+  ValueChanged<MangaChallengeSession>? stageSession,
+  ValueChanged<bool>? onVerifying,
 }) async {
   try {
     return await read();
   } on MangaRemoteException catch (error) {
     final request = error.challenge;
-    if (request == null ||
-        !context.mounted ||
-        !await confirmMangaInteraction(
-          context, access, display, request, onUnlocked: onUnlocked, onSessionSaved: onSessionSaved,
-        ) || !context.mounted || !access.current(context)) {
-      rethrow;
+    if (request == null || !context.mounted) rethrow;
+    onVerifying?.call(true);
+    try {
+      if (!await confirmMangaInteraction(
+        context, access, display, request, onUnlocked: onUnlocked, onSessionSaved: onSessionSaved,
+        stageSession: stageSession,
+      ) || !context.mounted || !access.current(context)) {
+        rethrow;
+      }
+    } finally {
+      onVerifying?.call(false);
     }
     return request.retry(read);
   }

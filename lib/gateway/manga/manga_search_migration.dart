@@ -21,7 +21,7 @@ typedef _MigrationContinuation = ({
 typedef _MigrationChapter = ({int id, String name, bool read, bool bookmark, int page});
 typedef _ChapterIndex = ({int count, Map<double, _MigrationChapter?> numbers, double? latest});
 typedef _MigrationPreview = ({
-  MangaMigrationTarget? remote, void Function() check, Stopwatch age, Future<void> Function()? publishLink,
+  MangaMigrationTarget? remote, void Function() check, Stopwatch age, Uri? link, String? cacheId,
 });
 
 // 整轮只订阅一次取消信号，按书只保留正在处理的请求。详情刷新和手动下载不登记。
@@ -427,16 +427,40 @@ mixin _SearchMigration on _ExtensionService implements MangaMigrationSessionPort
   }
 
   final _previews = Expando<_MigrationPreview>();
-  final _receipts = Expando<String>();
+  final _receipts = Expando<({String receipt, OpdsMigrationLink? link})>();
+
+  Future<MangaRemoteLinkVaultPort> _linkVault(OpdsMigrationLink link) async {
+    final vault = _vault;
+    if (vault is! MangaRemoteLinkVaultPort || (await vault.read(link.id))?.cacheId != link.cacheId) {
+      throw OpdsMigrationLink.pending;
+    }
+    return vault as MangaRemoteLinkVaultPort;
+  }
+
+  Future<void> _publishLink(OpdsMigrationLink link) async {
+    await link.publish(await _linkVault(link));
+    await _db.finishMigrationLink(link.id, link.receipt);
+  }
+
+  Future<void> _recoverMigrationLinks([String? id]) async {
+    for (final row in await _db.pendingMigrationLinks(id)) {
+      try {
+        await _publishLink(OpdsMigrationLink(row.id, row.key, row.cacheId, row.receipt));
+      } catch (error, stack) {
+        campusLog('[Manga] action=recoverOpdsLink errorType=${error.runtimeType}\n$stack');
+        // 开库时隔离故障实例。访问该实例时明确报告待恢复，不能静默回退根目录。
+        if (id != null) throw OpdsMigrationLink.pending;
+      }
+    }
+  }
 
   // 已有远端目标也按本次详情匹配，阅读状态按稳定远端章键叠加。重号不猜测译本。
-  _ChapterIndex _index(String title, MangaMigrationBook? stored, [MangaMigrationTarget? remote]) {
+  _ChapterIndex _index(MangaMigrationBook? stored, [MangaMigrationTarget? remote]) {
     final numbers = <double, _MigrationChapter?>{};
     double? latest;
     var count = 0;
-    void add(int id, String name, double value, MangaChapterRecord? local) {
+    void add(int id, String name, double number, MangaChapterRecord? local) {
       count++;
-      final number = value >= 0 ? value : recognizeChapter(name, mangaTitle: title).chapterNumber;
       if (number < 0 || !number.isFinite) return;
       latest = max(latest ?? number, number);
       numbers[number] = numbers.containsKey(number) ? null : (
@@ -452,8 +476,13 @@ mixin _SearchMigration on _ExtensionService implements MangaMigrationSessionPort
       final known = {for (final c in stored?.chapters ?? const <MangaChapterRecord>[]) c.data.url: c};
       final excluded = stored?.book.excludedScanlators.toSet() ?? const <String>{};
       for (final (i, c) in remote.chapters.indexed) {
+        final local = known.remove(c.id);
         if (excluded.contains(c.scanlator ?? '')) continue;
-        add(-i - 1, c.name, c.number, known[c.id]);
+        add(-i - 1, c.name, c.number, local);
+      }
+      // 增量同步不会删除远端本次未返回的旧译本，它们同样参与判重。
+      for (final c in known.values) {
+        add(c.id, c.name, c.chapterNumber, c);
       }
     }
     return (count: count, numbers: numbers, latest: latest);
@@ -463,8 +492,8 @@ mixin _SearchMigration on _ExtensionService implements MangaMigrationSessionPort
     final original = pair.original.book;
     final target = pair.target?.book;
     final verifiedTitle = remote?.book.title ?? target!.title;
-    final before = _index(original.title, pair.original);
-    final after = _index(verifiedTitle, pair.target, remote);
+    final before = _index(pair.original);
+    final after = _index(pair.target, remote);
     final matches = <MangaMigrationChapterMatch>[];
     var progress = 0;
     for (final entry in before.numbers.entries) {
@@ -511,6 +540,8 @@ mixin _SearchMigration on _ExtensionService implements MangaMigrationSessionPort
     int mangaId,
     MangaMigrationCandidate candidate, {
     Future<void>? cancel,
+    MangaChallengeSession? session,
+    bool Function()? authorized,
   }) async {
     final stop = Completer<void>();
     if (cancel != null) _Binding._forward(cancel, WeakReference(stop));
@@ -523,6 +554,7 @@ mixin _SearchMigration on _ExtensionService implements MangaMigrationSessionPort
     final connector = binding?.connector;
     final revision = connector == null ? null : _configuration(connector);
     void check() {
+      if (authorized?.call() == false) throw _changed;
       if (_closed || stop.isCompleted) throw _cancelled;
       if (connector != null && (_bindings[id]?.connector != connector || _configuration(connector) != revision ||
           _revoking.contains(id) || _withdrawing.contains(id))) {
@@ -531,8 +563,8 @@ mixin _SearchMigration on _ExtensionService implements MangaMigrationSessionPort
     }
     check();
     final localId = binding == null ? int.tryParse(item.id) ?? (throw _invalid) : 0;
-    Future<void> Function()? publishLink;
-    final remote = await binding?.use<MangaMigrationTarget>((signal) async {
+    Uri? link;
+    Future<MangaMigrationTarget> load(Future<void> signal) async {
       if (connector is _ScriptConnector) {
         if (source.sourceId != connector.source.sourceId) throw _changed;
         if (!connector.source.capabilities.contains(MangaPluginCapability.details)) {
@@ -544,10 +576,10 @@ mixin _SearchMigration on _ExtensionService implements MangaMigrationSessionPort
           chapters: snap.chapters, dates: snap.dates, strategy: connector.source.updateStrategy,
         );
       }
-      final config = binding.config ?? (throw _missing);
+      final config = binding!.config ?? (throw _missing);
       if (config.summary.sourceId != source.sourceId || !config.safeLabel(item.id)) throw _changed;
       final chapters = connector is OpdsConnector
-          ? await connector.chapters(item.id, cancel: signal, deferLink: (publish) => publishLink = publish)
+          ? await connector.chapters(item.id, cancel: signal, deferLink: (uri) => link = uri)
           : await connector!.chapters(item.id, cancel: signal);
       check();
       if (chapters.isEmpty || chapters.any((c) => !config.safeLabel(c.name) || !config.safeLabel(c.id))) throw _invalid;
@@ -560,12 +592,15 @@ mixin _SearchMigration on _ExtensionService implements MangaMigrationSessionPort
         instanceId: id, sourceId: source.sourceId, book: book,
         chapters: chapters, dates: const <int>[], strategy: null,
       );
-    }, cancel: stop.future);
+    }
+    final remote = await binding?.use<MangaMigrationTarget>(
+      (signal) => _http.withPreviewSession(id, session, () => load(signal)), cancel: stop.future,
+    );
     check();
     final pair = await _gate(() => _db.migrationPair(mangaId, localId, remote));
     check();
     final diff = _diff(pair, remote);
-    _previews[diff] = (remote: remote, check: check, age: Stopwatch()..start(), publishLink: publishLink);
+    _previews[diff] = (remote: remote, check: check, age: Stopwatch()..start(), link: link, cacheId: binding?.config?.cacheId);
     return diff;
   }
 
@@ -577,18 +612,35 @@ mixin _SearchMigration on _ExtensionService implements MangaMigrationSessionPort
         if (preview == null || preview.age.elapsed >= const Duration(minutes: 15)) throw _changed;
         preview.check();
         final receipt = const Uuid().v4();
-        _receipts[diff] = receipt;
+        final remote = preview.remote;
+        final link = preview.link == null ? null :
+            OpdsMigrationLink(remote!.instanceId, remote.book.id, preview.cacheId!, receipt);
+        _receipts[diff] = (receipt: receipt, link: link);
+        if (link != null) {
+          await _recoverMigrationLinks(link.id);
+          preview.check();
+          await link.stage(await _linkVault(link), preview.link!);
+          preview.check();
+        }
         final result = await _db.executeMigrationTransaction(
-          diff, options, remote: preview.remote, receipt: receipt, authorized: preview.check,
+          diff, options, remote: remote, receipt: receipt, authorized: preview.check, opdsCacheId: link?.cacheId,
         );
-        // OPDS 的目录地址只进安全存储。提交后才发布，失败时由本次回执核对，不能重做迁移。
-        await preview.publishLink?.call();
+        if (link != null) await _publishLink(link);
         return result;
       }, write: true);
 
   @override
-  Future<MangaMigrationResult?> checkMigrationResult(MangaMigrationDiff diff) =>
-      _gate(() => _db.migrationReceipt(_receipts[diff] ?? (throw _changed)));
+  Future<MangaMigrationResult?> checkMigrationResult(MangaMigrationDiff diff) => _gate(() async {
+    final saved = _receipts[diff] ?? (throw _changed);
+    final result = await _db.migrationReceipt(saved.receipt);
+    final link = saved.link;
+    if (result != null && link != null) {
+      await _recoverMigrationLinks(link.id);
+      final vault = await _linkVault(link);
+      if (await vault.readLink(link.id, link.key, cacheId: link.cacheId) == null) throw OpdsMigrationLink.pending;
+    }
+    return result;
+  }, write: true);
 
   @override
   Future<int> rollbackMigration(int migrationId) =>

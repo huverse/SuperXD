@@ -53,6 +53,13 @@ class _Sessions extends MapView<String, String> {
   _Sessions() : super({});
 
   final writes = <String>[];
+  final deletes = <String>[];
+
+  @override
+  String? remove(Object? key) {
+    if (key is String && key.startsWith('session.')) deletes.add(key);
+    return super.remove(key);
+  }
 
   @override
   void operator []=(String key, String value) {
@@ -78,6 +85,7 @@ class _Komga {
   String chapterName = '第一话 起航';
   int chapters = 1;
   bool failPage = false;
+  bool paged = false, failDetail = false;
   String? verifyPath;
   Completer<void>? holdPage;
   Completer<void>? holdCatalog;
@@ -90,13 +98,15 @@ class _Komga {
     switch (request.url.path) {
       case '/api/v1/series':
         await holdCatalog?.future;
+        final next = paged && request.url.queryParameters['page'] == '1';
         return _json({
           'content': [
-            {'id': 's1', 'name': _title},
+            {'id': 's1', 'name': next ? '续页星图' : _title},
           ],
-          'last': true,
+          'last': !paged || next,
         });
       case '/api/v1/series/s1':
+        if (failDetail) return http.Response('', 500);
         return _json({'id': 's1', 'name': _title});
       case _thumbnail:
         return http.Response.bytes(page, 200, headers: {'content-type': 'image/png'});
@@ -723,8 +733,74 @@ void main() {
     expect(server.requests.last.headers['cookie'], 'token=sample');
   });
 
-  for (final entry in ['目录', '全局搜源', '阅读器', '编辑图源']) {
-    for (final scenario in ['正常解锁', '恢复备份', '移除实例', '扩展变更']) {
+  Future<void> migration(WidgetTester tester) async {
+    await tester.tapWhenReady(find.text('迁移'));
+    await tester.tapWhenReady(find.text('本地'));
+    await tester.tapWhenReady(find.text('本机星海'));
+    await tester.see(find.text('按书名搜索'));
+  }
+
+  for (final expired in [false, true]) {
+    checkPage('迁移预览验证后失败、重选、返回、锁定均不写入或清理${expired ? "过期" : "多域"}会话', (tester) async {
+      const id = 'synthetic-komga';
+      const channel = MethodChannel('superxd/manga_challenge');
+      const chapters = '/api/v1/series/s1/books';
+      await importBook(tester);
+      await tester.resolve(register());
+      final old = MangaChallengeSession.sanitize(
+        rawCookies: {'books.example.org': 'account=old', 'images.example.org': 'image=other'},
+        allowedHosts: {'books.example.org', 'images.example.org'},
+        now: expired ? DateTime.now().subtract(const Duration(days: 2)) : null,
+      )!;
+      await tester.resolve(workspace.saveSourceSession(id, old));
+      final original = sessions['session.$id'];
+      sessions.writes.clear();
+      sessions.deletes.clear();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        server.verifyPath = null;
+        return {'completed': true, 'cookies': {'books.example.org': 'account=temporary'}};
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await open(tester);
+      await tester.tapWhenReady(find.text('浏览'));
+      await migration(tester);
+      await tester.tapWhenReady(find.text('按书名搜索'));
+      await tester.see(find.text(_title));
+      final requests = server.requests.where((r) => r.url.path == chapters);
+      for (final fail in [true, false]) {
+        server.verifyPath = chapters;
+        server.failDetail = fail;
+        await tester.tapWhenReady(find.text(_title));
+        await tester.until(() => requests.length == (fail ? 2 : 4), '验证后使用临时会话');
+        expect(requests.elementAt(fail ? 0 : 2).headers['cookie'], expired ? isNull : 'account=old');
+        expect(requests.last.headers['cookie'], 'account=temporary');
+        if (fail) {
+          await tester.until(() => server.requests.any((r) => r.url.path == '/api/v1/series/s1'), '详情失败');
+          await tester.pump(const Duration(seconds: 1));
+        } else {
+          await tester.tapWhenReady(find.text('重选').hitTestable());
+          await tester.until(() => find.text('重选').evaluate().isEmpty, '回到候选列表');
+        }
+      }
+      await tester.tapWhenReady(find.text(_title));
+      await tester.see(find.text('迁移到此书'));
+      expect(requests, hasLength(5));
+      expect(requests.last.headers['cookie'], expired ? isNull : 'account=old');
+      final service = await tester.resolve(runtime.service<MangaService>('manga'));
+      service.mangaPinEnabled = true;
+      service.reportAccess(workspace, unlocked: false);
+      service.reportAccess(workspace, unlocked: null);
+      await tester.see(find.text('按书名搜索'));
+      await tester.tapWhenReady(find.byTooltip('返回'));
+      expect(sessions.writes, isEmpty);
+      expect(sessions.deletes, isEmpty);
+      expect(sessions['session.$id'], original);
+    });
+  }
+
+  for (final entry in ['目录', '全局搜源', '阅读器', '编辑图源', '迁移搜索', '迁移续页', '迁移预览']) {
+    final migrating = entry.startsWith('迁移');
+    for (final scenario in ['正常解锁', '恢复备份', '移除实例', '扩展变更', if (migrating) ...['取消', '再次锁定']]) {
       checkPage('$entry 验证在暂停时完成，PIN 超时后$scenario', (tester) async {
         const id = 'synthetic-komga';
         const channel = MethodChannel('superxd/manga_challenge');
@@ -737,6 +813,7 @@ void main() {
           return result.future;
         });
         addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        if (migrating) await importBook(tester);
         await tester.resolve(register());
         await tester.resolve(workspace.saveReaderPreferences(const MangaReaderPreferences(keepScreenOn: false)));
         await open(tester);
@@ -744,7 +821,15 @@ void main() {
         final service = await tester.resolve(runtime.service<MangaService>('manga'));
         await tester.resolve(workspace.setMangaPin('2468'));
         service.mangaPinEnabled = true;
-        if (entry == '全局搜源') {
+        if (migrating) {
+          await migration(tester);
+          if (entry != '迁移搜索') {
+            server.paged = entry == '迁移续页';
+            await tester.tapWhenReady(find.text('按书名搜索'));
+            await tester.see(find.text(_title));
+            server.requests.clear();
+          }
+        } else if (entry == '全局搜源') {
           await tester.tapWhenReady(find.byTooltip('全局搜源'));
           await tester.enter('搜索漫画', '星图');
         } else if (entry == '阅读器') {
@@ -754,16 +839,23 @@ void main() {
           await tester.tapWhenReady(_sourceActions(id));
           await tester.tapWhenReady(find.text('编辑图源'));
         }
-        final path = entry == '阅读器' ? '/api/v1/books/b1/pages' : '/api/v1/series';
+        final path = switch (entry) {
+          '阅读器' => '/api/v1/books/b1/pages',
+          '迁移预览' => '/api/v1/series/s1/books',
+          _ => '/api/v1/series',
+        };
         final requests = server.requests.where((r) => r.url.path == path);
         server.verifyPath = path;
         await tester.tapWhenReady(switch (entry) {
+          '迁移搜索' => find.text('按书名搜索'),
+          '迁移续页' => find.text('继续查找 · $_name'),
+          '迁移预览' => find.text(_title),
           '全局搜源' => find.byTooltip('搜索'),
           '阅读器' => find.text('开始阅读'),
           '编辑图源' => find.text('连接并保存'),
           _ => find.text(_name),
         });
-        await tester.tapWhenReady(find.text('进行验证'));
+        if (entry != '迁移预览' && entry != '迁移续页') await tester.tapWhenReady(find.text('进行验证'));
         await tester.until(() => opens == 1, '原生验证窗口已打开');
 
         void expectPending() {
@@ -774,10 +866,17 @@ void main() {
         change(AppLifecycleState.inactive);
         change(AppLifecycleState.hidden);
         change(AppLifecycleState.paused);
+        if (scenario == '再次锁定') {
+          // 在验证回调等到首个解锁信号之前注册，确定性地抢在回前台重放之前再次锁定。
+          unawaited(service.waitForChallengeUnlock().then((_) {
+            service.reportAccess(workspace, unlocked: false);
+            service.reportAccess(workspace, unlocked: null);
+          }));
+        }
         try {
           await tester.pump(const Duration(minutes: 2));
           server.verifyPath = null;
-          result.complete({'completed': true, 'cookies': {'books.example.org': 'token=sample'}});
+          result.complete({'completed': scenario != '取消', 'cookies': {'books.example.org': 'token=sample'}});
           await tester.pump();
           expectPending();
         } finally {
@@ -800,7 +899,11 @@ void main() {
         if (scenario == '正常解锁') {
           await tester.until(() => requests.length == 2, '重放验证前的请求');
           expect(requests.last.headers['cookie'], 'token=sample');
-          expect(sessions.writes, ['session.$id']);
+          expect(sessions.writes, entry == '迁移预览' ? isEmpty : ['session.$id']);
+          if (entry == '迁移预览') await tester.see(find.text('迁移到此书'));
+          if (entry == '迁移搜索') await tester.see(find.text(_title));
+          if (entry == '迁移续页') await tester.see(find.text('续页星图'));
+          expect(requests, hasLength(2));
           if (entry == '编辑图源') await tester.see(_sourceActions(id));
           if (entry == '阅读器') await tester.see(find.byType(MangaReaderViewport));
           if (entry == '目录' || entry == '全局搜源') await renderedCover(tester);

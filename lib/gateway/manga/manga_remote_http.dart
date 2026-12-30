@@ -115,6 +115,7 @@ final class MangaRemoteHttp {
     http.Client? client,
     DateTime Function()? now,
     this._readSession,
+    this._readBoundSession,
   }) : _now = now ?? DateTime.now,
        _direct = CampusHttp('manga', client: client) {
     // 只有测试会注入客户端。公网连接必须在发送前核实真实对端。
@@ -141,19 +142,43 @@ final class MangaRemoteHttp {
   final NetworkPolicy network;
   final DateTime Function() _now;
   final Future<MangaChallengeSession?> Function(String sourceId)? _readSession;
-  // 同一实例的下载等并发请求仍用原授权。草稿验证只按本次配置对象身份传给测试目录。
-  final _testingSessions = Expando<MangaChallengeSession>();
+  final Future<MangaChallengeSession?> Function(String id, String cacheId, bool readOnly)? _readBoundSession;
+  final _drafts = Expando<({bool inherit, MangaChallengeSession? session})>();
+  final _previewScope = Object();
 
+  // 草稿只按配置对象身份生效。换凭据后即使尚未验证，也不回落原实例会话。
   Future<void> withTestSession(
-    MangaRemoteServerConfig config, MangaChallengeSession? session, Future<void> Function() probe,
+    MangaRemoteServerConfig config, MangaChallengeSession? session, Future<void> Function() probe, {required bool inherit}
   ) async {
-    _testingSessions[config] = session;
+    _drafts[config] = (inherit: inherit, session: session);
     try {
       await probe();
     } finally {
-      _testingSessions[config] = null;
+      _drafts[config] = null;
     }
   }
+
+  Future<T> withPreviewSession<T>(String id, MangaChallengeSession? session, Future<T> Function() read) async {
+    try {
+      return await runZoned(read, zoneValues: {_previewScope: (id, () => session)});
+    } finally {
+      session = null;
+    }
+  }
+
+  Future<MangaChallengeSession?> _session(String id, MangaRemoteServerConfig? config, MangaPurpose purpose) async {
+    final draft = config == null ? null : _drafts[config];
+    if (draft != null && (!draft.inherit || draft.session != null)) return draft.session;
+    final scope = Zone.current[_previewScope] as (String, MangaChallengeSession? Function())?;
+    final preview = scope?.$1 == id;
+    final temporary = preview ? scope!.$2() : null;
+    if (temporary != null) return temporary;
+    if (_readBoundSession != null) {
+      return _readBoundSession(id, config?.cacheId ?? '', preview || purpose == MangaPurpose.browse);
+    }
+    return _readSession?.call(id);
+  }
+
   final CampusHttp _direct;
   late final CampusHttp _public;
   late final CampusHttp _lan;
@@ -711,8 +736,8 @@ final class MangaRemoteHttp {
         // [人工决策-2026-12-24 17:20:00] 会话按每一跳的已授权主机重新匹配，避免把上一站的 Cookie 转交给下一站。
         final actual = {...outgoing};
         final allowSession = declared && uri.scheme == 'https';
-        if (allowSession && !sessionRead && sessionSource != null && _readSession != null) {
-          session = (config == null ? null : _testingSessions[config]) ?? await _readSession(sessionSource);
+        if (allowSession && !sessionRead && sessionSource != null) {
+          session = await _session(sessionSource, config, purpose);
           sessionRead = true;
         }
         if (allowSession && session != null && session.isValidAt(_now())) {

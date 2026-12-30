@@ -28,6 +28,7 @@ import 'package:superxd/local/network_mode_memory.dart';
 import 'package:superxd/theme/campus_batch_bar.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
@@ -1671,12 +1672,13 @@ void main() {
         ],
       ));
     });
-    expect(find.text('v1.0.0 · repo.example.com'), findsWidgets);
+    Finder dotted(String label) => find.byWidgetPredicate((w) => w is DotSeparatedText && w.text == label);
+    expect(dotted('v1.0.0 · repo.example.com'), findsWidgets);
     await tester.enterText(find.byType(TextField), '星图');
     await tester.pumpAndSettle();
     final suffix = plugins.signer.fingerprint.substring(60);
-    expect(find.text('v1.0.0 · repo.example.com · $suffix'), findsOneWidget);
-    expect(find.text('v3.0.0 · 插件中心 · ${hubKey.fingerprint.substring(60)}'), findsOneWidget);
+    expect(dotted('v1.0.0 · repo.example.com · $suffix'), findsOneWidget);
+    expect(dotted('v3.0.0 · 插件中心 · ${hubKey.fingerprint.substring(60)}'), findsOneWidget);
     expect(find.text('全部更新 (1)'), findsOneWidget);
     await tap(tester, '已从repo.example.com安装');
     expect(find.bySemanticsLabel('sample.books · repo.example.com · $suffix'), findsOneWidget);
@@ -1764,7 +1766,7 @@ void main() {
     await tap(tester, '回退至 2.0.0');
     expect(find.text('新月  v3.0.0 → v2.0.0'), findsOneWidget);
     expect(find.text('将放弃待审的 v4.0.0'), findsOneWidget);
-    expect(find.text('＋ 目录 GET https://repo.example.com/books'), findsOneWidget);
+    expect(find.bySemanticsLabel('新增 目录 GET https://repo.example.com/books'), findsOneWidget);
     await tap(tester, '取消');
     expect(plugins.rollbacks, 0);
     expect(plugins.toggleCalls, isEmpty);
@@ -1772,6 +1774,51 @@ void main() {
     await tap(tester, '允许并回退');
     expect(plugins.rollbacks, 1);
     expect(plugins.approvals, 0);
+  });
+
+  testWidgets('360×800 1.3倍下权限差异弹层更新、回退与重新获取的按钮均固定首屏可见，竖排主操作在上', (tester) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    Future<void> verifyButtons(String trigger, String primary, String secondary, {void Function(_Extensions)? setup}) async {
+      await extensions(tester, narrow: true, setup: setup);
+      await tap(tester, '新月');
+      await tap(tester, trigger);
+      final sheetRect = tester.getRect(find.byType(MangaSheet));
+      final primaryBtn = find.ancestor(of: find.text(primary), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton));
+      final secondaryBtn = find.ancestor(of: find.text(secondary), matching: find.byWidgetPredicate((w) => w is ButtonStyleButton));
+      final primaryRect = tester.getRect(primaryBtn);
+      final secondaryRect = tester.getRect(secondaryBtn);
+      expect(primaryRect.top, greaterThanOrEqualTo(sheetRect.top));
+      expect(primaryRect.bottom, lessThanOrEqualTo(sheetRect.bottom));
+      expect(secondaryRect.top, greaterThanOrEqualTo(sheetRect.top));
+      expect(secondaryRect.bottom, lessThanOrEqualTo(sheetRect.bottom));
+      if (primaryRect.top != secondaryRect.top) {
+        expect(primaryRect.bottom, lessThanOrEqualTo(secondaryRect.top));
+      }
+      await tap(tester, secondary);
+      await tap(tester, '关闭', tooltip: true);
+    }
+    await verifyButtons('核对 v2.0.0 新权限', '允许并更新', '暂不更新', setup: (plugins) {
+      plugins.stageReview();
+      plugins.reviewChangelog = '第一行变更\n第二行变更\n第三行变更\n第四行变更';
+    });
+    await verifyButtons('核对 v2.0.0 新权限', '重新获取', '暂不更新', setup: (plugins) {
+      plugins.stageReview();
+      plugins.reviewVersion = 3;
+    });
+    await verifyButtons('回退至 2.0.0', '允许并回退', '取消', setup: (plugins) {
+      const id = 'sample.review';
+      final previous = _manifest(2, id: id, name: '新月');
+      final current = _manifest(3, id: id, name: '新月', expand: false);
+      final pending = _manifest(4, id: id, name: '新月');
+      plugins.reviewVersion = 4;
+      plugins.installed[id] = MangaInstalledPluginSummary(
+        repoId: 'catalog', enabled: true, manifest: current,
+        previousVersion: previous.version, previousManifest: previous,
+        pendingUpgrade: pending, pendingSha256: '0' * 64,
+        pendingExpandedScope: pending.scope.difference(current.scope),
+      );
+    });
   });
 
   testWidgets('不兼容扩展在目录与详情提示更新应用，不能安装或更新，全部更新只提交兼容项', (tester) async {
@@ -2371,7 +2418,7 @@ void main() {
     expect(find.text('合成扩展  v1.0.0 → v2.0.0'), findsOneWidget);
     expect(find.text('新增 1项'), findsOneWidget);
     expect(find.text('移除 0项'), findsOneWidget);
-    expect(find.text('＋ 目录 GET https://repo.example.com/books'), findsOneWidget);
+    expect(find.bySemanticsLabel('新增 目录 GET https://repo.example.com/books'), findsOneWidget);
     expect(find.textContaining('repo.example.com/books'), findsOneWidget);
     expect(workspace.approved, isFalse);
     await tap(tester, '关闭', tooltip: true);
@@ -2386,7 +2433,7 @@ void main() {
     expect(find.text('确认新权限'), findsOneWidget);
     expect(find.text('新增 0项'), findsOneWidget);
     expect(find.text('移除 1项'), findsOneWidget);
-    expect(find.text('－ 目录 GET https://repo.example.com/books'), findsOneWidget);
+    expect(find.bySemanticsLabel('移除 目录 GET https://repo.example.com/books'), findsOneWidget);
     expect(workspace.approved, isTrue);
     await tap(tester, '回退');
     expect(workspace.approved, isFalse);

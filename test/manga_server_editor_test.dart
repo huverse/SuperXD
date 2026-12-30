@@ -281,11 +281,11 @@ void main() {
     expect(find.text('图源列表'), findsOneWidget);
   });
 
-  Future<MangaWorkspacePort> gateway(_Vault vault, MockClient client, {Directory? directory}) async {
+  Future<MangaWorkspacePort> gateway(_Vault vault, MockClient client, {Directory? directory, MangaSourceVault? sessions}) async {
     final temp = directory ?? await Directory.systemTemp.createTemp('editor-');
     if (directory == null) addTearDown(() => temp.delete(recursive: true));
     final workspace = await openMangaGatewayWorkspace(
-      temp, network: null, vault: vault, sourceVault: MemoryMangaSourceVault(), client: client,
+      temp, network: null, vault: vault, sourceVault: sessions ?? MemoryMangaSourceVault(), client: client,
     );
     addTearDown(workspace.close);
     return workspace;
@@ -362,12 +362,23 @@ void main() {
     });
   }
 
-  test('保存新凭据明确失败保留旧授权及半章，确认写入后才撤销未完成下载', () async {
+  test('换账号或无需认证的草稿不得借旧会话通过，失败保留半章，成功重开不再复用', () async {
     final vault = _Vault();
     final image = await File('test/fixtures/manga_native/page.png').readAsBytes();
     final lastPage = Completer<void>();
-    final workspace = await gateway(vault, MockClient((request) async {
+    final root = await Directory.systemTemp.createTemp('editor-session-');
+    addTearDown(() => root.delete(recursive: true));
+    final sessions = MemoryMangaSourceVault();
+    final cookies = <String?>[];
+    final changed = _config('new-synthetic-secret');
+    Future<http.Response> handle(http.Request request) async {
       switch (request.url.path) {
+        case '/api/v1/series':
+          cookies.add(request.headers['cookie']);
+          if (cookies.last != 'account=old' && request.headers['authorization'] != 'Basic ${changed.basicToken}') {
+            return http.Response('', 401);
+          }
+          return http.Response('{"content":[],"last":true}', 200);
         case '/api/v1/series/s1/books':
           return http.Response('{"content":[{"id":"b1","name":"chapter","number":1}],"last":true}', 200);
         case '/api/v1/books/b1/pages':
@@ -380,9 +391,16 @@ void main() {
           throw StateError('请求与测试样本不符');
       }
       return http.Response.bytes(image, 200, headers: {'content-type': 'image/png'});
-    }));
+    }
+    Future<MangaWorkspacePort> reopen() => gateway(vault, MockClient(handle), directory: root, sessions: sessions);
+    final workspace = await reopen();
     final old = _config(_secret);
     await workspace.saveRemoteServer(old);
+    await workspace.saveSourceSession(old.instanceId, MangaChallengeSession.sanitize(
+      rawCookies: {old.origin.host: 'account=old'}, allowedHosts: {old.origin.host},
+    )!);
+    await workspace.testRemoteServer(old);
+    expect(cookies.single, 'account=old');
     final id = await workspace.syncRemoteManga(old.instanceId, const MangaRemoteMangaItem(id: 's1', title: '星海'));
     final chapter = (await workspace.chapters(id)).single.id;
     try {
@@ -392,8 +410,22 @@ void main() {
       await workspace.pauseDownload(chapter);
       final bytes = (await workspace.downloadQuota()).stagingBytes;
       expect(bytes, greaterThan(0));
+      for (final draft in [
+        MangaRemoteServerConfig(instanceId: old.instanceId, displayName: old.displayName, kind: old.kind,
+            origin: old.origin, authKind: MangaRemoteAuthKind.basic, username: 'other', secret: 'wrong'),
+        MangaRemoteServerConfig(instanceId: old.instanceId, displayName: old.displayName, kind: old.kind, origin: old.origin),
+      ]) {
+        await expectLater(workspace.testRemoteServer(draft), throwsA(isA<MangaRemoteException>()));
+        expect(cookies.last, isNull);
+        expect(vault.saves, 1);
+        expect((await workspace.downloadQuota()).stagingBytes, bytes);
+        expect((await workspace.downloads()).single.completedPages, 1);
+      }
+      await workspace.browseRemote(old.instanceId);
+      expect(cookies.last, 'account=old');
+      await workspace.testRemoteServer(changed);
+      expect(cookies.last, isNull);
       vault.reject = true;
-      final changed = _config('new-synthetic-secret');
       await expectLater(workspace.saveRemoteServer(changed), throwsStateError);
       expect((await workspace.downloadQuota()).stagingBytes, bytes);
       expect((await workspace.downloads()).single.completedPages, 1);
@@ -403,6 +435,11 @@ void main() {
       await workspace.saveRemoteServer(changed);
       expect((await workspace.downloads()).single.status, MangaDownloadStatus.cancelled);
       expect((await workspace.downloadQuota()).stagingBytes, 0);
+      await workspace.close();
+      final reopened = await reopen();
+      expect(await reopened.hasSourceSession(old.instanceId), isFalse);
+      await reopened.browseRemote(old.instanceId);
+      expect(cookies.last, isNull);
     } finally {
       lastPage.complete();
     }

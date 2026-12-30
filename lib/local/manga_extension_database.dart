@@ -227,6 +227,20 @@ typedef MangaMigrationPair = ({MangaMigrationBook original, MangaMigrationBook? 
 
 const _migrationChanged = MangaRemoteException('书目已变化', code: MangaErrorCode.conflict);
 
+Future<void> invalidateMigratedNotes(Transaction tx, int mangaId) async {
+  final logs = await tx.query('manga_migration_log', where: 'target_id=?', whereArgs: [mangaId]);
+  final batch = tx.batch();
+  for (final log in logs) {
+    final undo = jsonDecode(log['snapshot'] as String) as Map<String, Object?>;
+    final target = undo['target'] as Map<String, Object?>?;
+    if (target == null || !target.containsKey('notes')) continue;
+    target.remove('notes');
+    target.remove('search_notes');
+    batch.update('manga_migration_log', {'snapshot': jsonEncode(undo)}, where: 'id=?', whereArgs: [log['id']]);
+  }
+  if (batch.length > 0) await batch.commit(noResult: true);
+}
+
 // 与追踪绑定相同，用户主动解除再加回属于新关联。只检查保留的十条撤销日志。
 Future<void> invalidateMigratedCategories(DatabaseExecutor db, {Set<int>? books, Set<int>? categories}) async {
   final logs = await db.query('manga_migration_log', columns: ['id', 'target_id', 'snapshot']);
@@ -879,6 +893,21 @@ extension MangaExtensionDatabase on MangaDatabase {
     );
   }
 
+  Future<List<({String id, String key, String cacheId, String receipt})>> pendingMigrationLinks([String? id]) async {
+    final rows = await raw.query('manga_pending_link',
+        where: id == null ? null : 'instance_id=?', whereArgs: id == null ? null : [id]);
+    return [
+      for (final row in rows) (
+        id: row['instance_id'] as String, key: row['book_key'] as String,
+        cacheId: row['cache_id'] as String, receipt: row['receipt'] as String,
+      ),
+    ];
+  }
+
+  Future<void> finishMigrationLink(String id, String receipt) async {
+    await raw.delete('manga_pending_link', where: 'instance_id=? AND receipt=?', whereArgs: [id, receipt]);
+  }
+
   Future<MangaMigrationResult?> migrationReceipt(String receipt) async {
     final rows = await raw.query('manga_migration_log', orderBy: 'id DESC', limit: 10);
     for (final row in rows) {
@@ -919,10 +948,12 @@ extension MangaExtensionDatabase on MangaDatabase {
     MangaMigrationOptions options, {
     MangaMigrationTarget? remote,
     String? receipt,
+    String? opdsCacheId,
     void Function()? authorized,
   }) async {
     final release = <String>[];
     final result = await raw.transaction((tx) async {
+      authorized?.call();
       final from = diff.originalId;
       var to = diff.targetId;
       if (receipt != null) {
@@ -935,8 +966,14 @@ extension MangaExtensionDatabase on MangaDatabase {
           tx, remote.instanceId, remote.book, remote.chapters,
           favorite: false, plugin: remote.strategy != null, uploadDates: remote.dates,
           status: remote.book.status, strategy: remote.strategy,
+          migrationReceipt: receipt, authorized: authorized,
         );
         if (diff.targetId != 0 && diff.targetId != to) throw _migrationChanged;
+        if (opdsCacheId != null) {
+          await tx.insert('manga_pending_link', {
+            'instance_id': remote.instanceId, 'cache_id': opdsCacheId, 'book_key': remote.book.id, 'receipt': receipt!,
+          });
+        }
       }
       final books = await tx.query('manga', where: 'id IN (?,?)', whereArgs: [from, to]);
       if (books.length != 2) throw StateError('迁源书目无效');
@@ -957,6 +994,7 @@ extension MangaExtensionDatabase on MangaDatabase {
         if (receipt != null) {
           undo['${key}Fields'] = {for (final e in update.entries) e.key: _digest([e.value])};
         }
+        authorized?.call();
         await tx.update('manga', update, where: 'id=?', whereArgs: [row['id']]);
       }
 
@@ -990,6 +1028,7 @@ extension MangaExtensionDatabase on MangaDatabase {
         } else {
           undo['addedCategories'] = [for (final row in added) row[field]];
         }
+        authorized?.call();
         for (final group in mangaChunks(added)) {
           final batch = tx.batch();
           for (final row in group) {
@@ -1000,6 +1039,7 @@ extension MangaExtensionDatabase on MangaDatabase {
       }
       final snapshot = jsonEncode(undo);
       checkMangaRow({'snapshot': snapshot}, book: true);
+      authorized?.call();
       final id = await tx.insert('manga_migration_log', {
         'original_id': from,
         'target_id': to,
@@ -1135,6 +1175,10 @@ extension MangaExtensionDatabase on MangaDatabase {
       );
       if (newer.isNotEmpty) throw const MangaRemoteException('请先撤销后续迁源', code: MangaErrorCode.conflict);
       final undo = jsonDecode(log['snapshot'] as String) as Map<String, Object?>;
+      if (undo['receipt'] case final String receipt) {
+        await tx.delete('remote_binding', where: 'manga_id=? AND migration_receipt=?', whereArgs: [to, receipt]);
+        await tx.delete('manga_pending_link', where: 'receipt=?', whereArgs: [receipt]);
+      }
       for (final (key, id) in [('original', from), ('target', to)]) {
         final fields = undo[key] as Map<String, Object?>?;
         if (fields == null) continue;

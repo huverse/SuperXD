@@ -21,7 +21,6 @@ import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/domain/manga_challenge.dart';
-import 'package:superxd/domain/manga_chapter_recognition.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
@@ -41,7 +40,7 @@ import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/endpoint_route_hub.dart';
 import 'package:superxd/gateway/maintenance_network.dart';
 import 'package:superxd/gateway/manga/manga_download_queue.dart';
-import 'package:superxd/gateway/manga/manga_opds.dart' show OpdsConnector;
+import 'package:superxd/gateway/manga/manga_opds.dart' show OpdsConnector, OpdsMigrationLink;
 import 'package:superxd/gateway/manga/manga_remote_connectors.dart';
 import 'package:superxd/gateway/manga/manga_remote_http.dart';
 import 'package:superxd/gateway/manga/manga_route_probe_service.dart';
@@ -74,7 +73,7 @@ part 'package:superxd/gateway/manga/manga_search_migration.dart';
 part 'package:superxd/gateway/manga/manga_tracker_service.dart';
 part 'package:superxd/gateway/manga/manga_webdav_sync.dart';
 
-/// 本地工作区管理数据库、影子恢复和文件生命周期。打开时只对账，不读取密钥或联系图源。
+/// 本地工作区管理数据库、影子恢复和文件生命周期。打开时只对账，未完成的 OPDS 迁移按实例核对安全库，不联网。
 Future<MangaWorkspacePort> openMangaGatewayWorkspace(
   Directory baseDirectory, {
   Directory? cacheDirectory,
@@ -138,7 +137,10 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
           network: policy,
           client: client,
           now: now,
-          readSession: (id) => preferences.readSession(id, now: (now ?? DateTime.now)()),
+          readSession: (id) => preferences.peekSession(id, now: (now ?? DateTime.now)()),
+          readBoundSession: (id, cacheId, readOnly) => readOnly
+              ? preferences.peekSession(id, cacheId: cacheId, now: (now ?? DateTime.now)())
+              : preferences.readSession(id, cacheId: cacheId, now: (now ?? DateTime.now)()),
         ),
         MangaPluginStore(base),
         preferences,
@@ -165,6 +167,7 @@ Future<MangaWorkspacePort> openMangaGatewayWorkspace(
       try {
         // 先重放已提交的撤回和注册，再让队列或脚本读取安装槽。
         await gateway._changeExtension(gateway._seedLegacyCatalogs);
+        if (!background) await gateway._recoverMigrationLinks();
         // 无界面维护只在确需下载新章节时对账离线文件。
         if (!background) {
           await gateway._queue.start(deferExternalCleanup: externalStorage != null);
@@ -398,6 +401,7 @@ final class _RemoteWorkspace extends _ExtensionService
   Future<({bool offline, bool incognito, bool relay})>? _coverPolicy;
   final _coverRevisions = <String, int>{};
   int _coverGeneration = 0, _nextCoverRevision = 0;
+  @override
   final MangaRemoteVaultPort _vault;
   final MangaOfflineStore _store;
   final bool Function(int) _isReading;
@@ -613,7 +617,7 @@ final class _RemoteWorkspace extends _ExtensionService
       final connector = binding.connector;
       final script = connector is _ScriptConnector ? connector : null;
       final manifest = script?.package.manifest;
-      final session = script == null ? null : await _gate(() => _preferences.readSession(id, now: _clock()));
+      final session = script == null ? null : await _gate(() => _preferences.peekSession(id, now: _clock()));
       // 私服换凭据后使用新的授权代次。脚本升级或验证会话改变后不复用旧预览。
       final scope = script == null ? '$id:${binding.cacheId}' :
           '$id:${script.package.sha256}:${session?.capturedAt.microsecondsSinceEpoch ?? 0}';
@@ -681,7 +685,7 @@ final class _RemoteWorkspace extends _ExtensionService
         }
         final bytes = await _http.relayCover(relay.uri, sourceId: id, manifest: manifest,
             allowed: canRelay, timeout: MangaRemoteCoverRef.requestBudget(load.elapsed.elapsed, 1), cancel: stop);
-        if (!canRelay() || await _preferences.hasSession(id, now: _clock())) return null;
+        if (!canRelay() || await _preferences.peekSession(id, now: _clock()) != null) return null;
         final path = await _covers.store(relayKey, bytes, cancel: stop, allowed: canRelay);
         return canRelay() ? path : null;
       }, cancel: load.stop.future));
@@ -790,6 +794,10 @@ final class _RemoteWorkspace extends _ExtensionService
         throw _missing;
       }
       check();
+      if (config.kind == MangaRemoteKind.opds) {
+        await _recoverMigrationLinks(instanceId);
+        check();
+      }
       return _bindings[instanceId] = _create(config, _vault);
     });
   }
@@ -802,13 +810,16 @@ final class _RemoteWorkspace extends _ExtensionService
     if (_closed || _changing.containsKey(config.instanceId) || _revoking.contains(config.instanceId)) {
       throw _cancelled;
     }
-    final draft = config.copyWith();
+    final old = await _gate(() => _vault.read(config.instanceId));
+    final inherit = old != null && old.origin == config.origin && old.kind == config.kind &&
+        old.useRest == config.useRest && old.sameCredentialsAs(config);
+    final draft = config.copyWith(cacheId: inherit ? old.cacheId : '');
     final binding = _create(draft, MemoryMangaRemoteVault());
     _testing.add(binding);
     try {
       await _http.withTestSession(draft, session, () async {
         await binding.use((stop) => binding.connector.browse(cancel: stop), cancel: cancel);
-      });
+      }, inherit: inherit);
     } finally {
       if (_testing.remove(binding)) await binding.close();
     }
@@ -930,7 +941,7 @@ final class _RemoteWorkspace extends _ExtensionService
         try {
           await _vault.prepareWrite(pending);
           await _vault.save(next);
-          await _db.saveRemoteServer(next.summary);
+          await _db.saveRemoteServer(next.summary, cacheId: next.cacheId);
           return true;
         } catch (error, stack) {
           failure = (error, stack);

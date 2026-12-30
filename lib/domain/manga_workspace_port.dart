@@ -93,9 +93,12 @@ abstract interface class MangaMigrationSessionPort implements MangaExtensionWork
     void Function(MangaAggregateSearchHit hit, List<MangaMigrationCandidate> candidates)? onResult,
   });
   @override
-  Future<MangaMigrationDiff> previewMigration(int mangaId, MangaMigrationCandidate candidate, {Future<void>? cancel});
+  Future<MangaMigrationDiff> previewMigration(
+    int mangaId, MangaMigrationCandidate candidate, {
+    Future<void>? cancel, MangaChallengeSession? session, bool Function()? authorized,
+  });
 
-  /// 仅读取本次事务的回执。明确未提交时返回空，无法核实时抛错。
+  /// 核对本次事务回执，按需补齐 OPDS 安全库发布。明确未提交时返回空，无法核实时抛错。
   Future<MangaMigrationResult?> checkMigrationResult(MangaMigrationDiff diff);
 }
 

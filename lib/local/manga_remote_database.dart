@@ -3,14 +3,27 @@ part of 'package:superxd/local/manga_database.dart';
 const _externalPathColumn = 'external_path TEXT';
 
 // 本机授权和下载状态只随主库复制到影子库。相同的 Mihon 源编号不能赋予备份内的书章联网能力。
+const _bindingOwner = 'migration_receipt TEXT';
+const _retainSyncedBinding = '''ON CONFLICT(manga_id,chapter_id) DO UPDATE SET migration_receipt=NULL
+    WHERE excluded.migration_receipt IS NULL AND remote_binding.migration_receipt IS NOT NULL''';
+const _pendingLinkSchema = '''CREATE TABLE IF NOT EXISTS manga_pending_link(
+  instance_id TEXT PRIMARY KEY NOT NULL, receipt TEXT NOT NULL, cache_id TEXT NOT NULL, book_key TEXT NOT NULL
+)''';
+
+void _retainBinding(Batch batch, int book, int chapter) {
+  batch.execute('''UPDATE remote_binding SET migration_receipt=NULL
+    WHERE manga_id=? AND chapter_id IN (0,?) AND migration_receipt IS NOT NULL''', [book, chapter]);
+}
+
 const _remoteSchema = [
+  _pendingLinkSchema,
   '''CREATE TABLE IF NOT EXISTS remote_source(
     instance_id TEXT PRIMARY KEY NOT NULL, source_id TEXT UNIQUE NOT NULL CHECK(source_id<>'0'),
     kind TEXT NOT NULL, display_name TEXT NOT NULL, consent_version INTEGER NOT NULL
   )''',
   // chapter_id=0 表示书籍本身（服务器可返回空章节列表）。绑定只在明确同步时创建。
   '''CREATE TABLE IF NOT EXISTS remote_binding(
-    manga_id INTEGER NOT NULL, chapter_id INTEGER NOT NULL, PRIMARY KEY(manga_id, chapter_id)
+    manga_id INTEGER NOT NULL, chapter_id INTEGER NOT NULL, $_bindingOwner, PRIMARY KEY(manga_id, chapter_id)
   )''',
   '''CREATE TABLE IF NOT EXISTS download_task(
     chapter_id INTEGER PRIMARY KEY, instance_id TEXT NOT NULL, status TEXT NOT NULL,
@@ -134,7 +147,7 @@ extension MangaRemoteDatabase on MangaDatabase {
     return rows.isEmpty ? null : _remoteServer(rows.single);
   }
 
-  Future<void> saveRemoteServer(MangaRemoteServerSummary summary) => raw.transaction((tx) async {
+  Future<void> saveRemoteServer(MangaRemoteServerSummary summary, {String? cacheId}) => raw.transaction((tx) async {
     final sourceId = summary.sourceId.decimal;
     final instanceId = summary.instanceId;
     final name = summary.displayName;
@@ -143,6 +156,10 @@ extension MangaRemoteDatabase on MangaDatabase {
     }
     _checkRemoteText(name);
     checkMangaName(name);
+    if (cacheId != null && summary.kind == MangaRemoteKind.opds) {
+      // 换授权后旧账户的目录不得发布到新账户，旧回执核对仍会因代次不符而拒绝。
+      await tx.delete('manga_pending_link', where: 'instance_id=? AND cache_id<>?', whereArgs: [instanceId, cacheId]);
+    }
     final previous = await tx.query('remote_source', where: 'instance_id=?', whereArgs: [instanceId]);
     if (previous.isNotEmpty) {
       if (previous.single['kind'] != summary.kind.name || previous.single['source_id'] != sourceId) {
@@ -196,6 +213,7 @@ extension MangaRemoteDatabase on MangaDatabase {
         instanceId,
       ],
     );
+    await tx.delete('manga_pending_link', where: 'instance_id=?', whereArgs: [instanceId]);
     await tx.delete('remote_source', where: 'instance_id=?', whereArgs: [instanceId]);
     await tx.delete('manga_source_state', where: 'instance_id=?', whereArgs: [instanceId]);
   });
@@ -284,6 +302,8 @@ extension MangaRemoteDatabase on MangaDatabase {
     required List<int> uploadDates,
     required MangaStatus? status,
     required UpdateStrategy? strategy,
+    String? migrationReceipt,
+    void Function()? authorized,
   }) async {
     if (uploadDates.isNotEmpty && uploadDates.length != chapters.length) {
       throw const FormatException('章节日期数量不符');
@@ -331,6 +351,7 @@ extension MangaRemoteDatabase on MangaDatabase {
         'favorite_modified_at': now ~/ 1000,
       },
     };
+    authorized?.call();
     final int mangaId;
     if (previous == null) {
       mangaId = await tx.insert('manga', {
@@ -345,7 +366,9 @@ extension MangaRemoteDatabase on MangaDatabase {
       fields.removeWhere((k, v) => previous[k] == v);
       checkMangaRow({...previous, ...fields}, book: true);
     }
-    await tx.execute('INSERT OR IGNORE INTO remote_binding VALUES(?,0)', [mangaId]);
+    // 在首次插入时标记所有权，已有书章绑定不被迁移认领。后续独立同步只保留实际触达的绑定。
+    await tx.execute('''INSERT INTO remote_binding(manga_id,chapter_id,migration_receipt)
+      VALUES(?,0,?) $_retainSyncedBinding''', [mangaId, migrationReceipt]);
     var changed = false;
     final seen = <String>{};
     for (final page in mangaChunks(chapters.indexed)) {
@@ -410,8 +433,8 @@ extension MangaRemoteDatabase on MangaDatabase {
       }
       if (batch.length > 0) changed = true;
       batch.execute('''
-        INSERT OR IGNORE INTO remote_binding(manga_id,chapter_id)
-        SELECT manga_id,id FROM chapter WHERE $where''', args);
+        INSERT INTO remote_binding(manga_id,chapter_id,migration_receipt)
+        SELECT manga_id,id,? FROM chapter WHERE $where $_retainSyncedBinding''', [migrationReceipt, ...args]);
       await batch.commit(noResult: true);
     }
     if (plugin && chapters.isNotEmpty) {
@@ -487,6 +510,7 @@ extension MangaRemoteDatabase on MangaDatabase {
     for (final chunk in mangaChunks(tasks)) {
       final batch = tx.batch();
       for (final task in chunk) {
+        _retainBinding(batch, task.mangaId, task.chapterId);
         batch.insert('download_task', _taskRow(task), conflictAlgorithm: ConflictAlgorithm.replace);
       }
       await batch.commit(noResult: true);

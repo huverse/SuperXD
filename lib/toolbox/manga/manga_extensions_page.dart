@@ -864,7 +864,8 @@ class MangaExtensionsPageState extends State<MangaExtensionsPage> {
                     spacing: CampusGap.small,
                     runSpacing: CampusGap.tight,
                     children: [
-                      if (version.isNotEmpty) Text(version, style: TextStyle(color: palette.onSurfaceVariant)),
+                      if (version.isNotEmpty)
+                        DotSeparatedText(version, style: TextStyle(color: palette.onSurfaceVariant)),
                       BalancedText(state, style: TextStyle(color: attention ? palette.attentionText : palette.onSurfaceVariant)),
                     ],
                   ),
@@ -1639,7 +1640,31 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
     },
   );
 
-  Widget _permissionDiff(MangaInstalledPluginSummary plugin, _Review mode) {
+  Widget _scopeRow(String item, {required bool added, required CampusPalette palette, required TextStyle? style}) =>
+      Padding(
+        padding: const EdgeInsets.only(top: CampusGap.tight),
+        child: Semantics(
+          label: '${added ? '新增' : '移除'} $item',
+          excludeSemantics: true,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: CampusGap.small,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: CampusIcon(
+                  added ? CampusIcons.add : CampusIcons.operatorSubtract,
+                  size: 16,
+                  color: added ? palette.attentionText : palette.onSurfaceVariant,
+                ),
+              ),
+              Expanded(child: Text(item, style: style)),
+            ],
+          ),
+        ),
+      );
+
+  ({Widget content, Widget actions}) _permissionDiff(MangaInstalledPluginSummary plugin, _Review mode) {
     final rollback = mode == _Review.rollback;
     final current = plugin.manifest;
     final target = rollback ? plugin.previousManifest! : plugin.pendingUpgrade!;
@@ -1675,59 +1700,64 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
       primary: true, busy: !_ready,
     );
     final dismiss = mangaAction(cancel, CampusIcons.close, () => _showReview(null));
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        BalancedText('${current.name}  v${current.version} → v${target.version}', style: text.bodyLarge),
-        if (rollback && pendingVersion != null)
-          Text('将放弃待审的 v$pendingVersion', style: body),
-        if (stale)
-          Text(offer == null
-              ? '待审版本已失效，请重新获取目录'
-              : offer.plugin.version == target.version
-                  ? '同版本内容已变化，请重新核对'
-                  : '仓库已有 v${offer.plugin.version}，请重新核对', style: body),
-        if (incompatible) Text('此版本需更新应用', style: body),
-        const SizedBox(height: CampusGap.large),
-        Row(
-          spacing: CampusGap.small,
-          children: [
-            CampusIcon(CampusIcons.shieldAlert, size: 20, color: palette.attentionText),
-            Expanded(child: Text('新增 ${added.length}项', style: text.titleMedium)),
-          ],
-        ),
-        for (final item in added) Text('＋ $item', style: body),
-        const SizedBox(height: CampusGap.medium),
-        Text('移除 ${removed.length}项', style: text.titleMedium),
-        for (final item in removed) Text('－ $item', style: body),
-        InkWell(
-          onTap: unchanged.isEmpty ? null : () => setState(() => _unchanged = !_unchanged),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
-            child: Row(
-              children: [
-                Expanded(child: Text('未变 ${unchanged.length}项', style: text.titleMedium)),
-                if (unchanged.isNotEmpty)
-                  CampusIcon(_unchanged ? CampusIcons.collapse : CampusIcons.expand, size: 20),
-              ],
+    return (
+      content: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          BalancedText('${current.name}  v${current.version} → v${target.version}', style: text.bodyLarge),
+          if (rollback && pendingVersion != null)
+            Text('将放弃待审的 v$pendingVersion', style: body),
+          if (stale)
+            Text(offer == null
+                ? '待审版本已失效，请重新获取目录'
+                : offer.plugin.version == target.version
+                    ? '同版本内容已变化，请重新核对'
+                    : '仓库已有 v${offer.plugin.version}，请重新核对', style: body),
+          if (incompatible) Text('此版本需更新应用', style: body),
+          const SizedBox(height: CampusGap.large),
+          Row(
+            spacing: CampusGap.small,
+            children: [
+              CampusIcon(CampusIcons.shieldAlert, size: 20, color: palette.attentionText),
+              Expanded(child: Text('新增 ${added.length}项', style: text.titleMedium)),
+            ],
+          ),
+          for (final item in added) _scopeRow(item, added: true, palette: palette, style: body),
+          const SizedBox(height: CampusGap.medium),
+          Text('移除 ${removed.length}项', style: text.titleMedium),
+          for (final item in removed) _scopeRow(item, added: false, palette: palette, style: body),
+          InkWell(
+            onTap: unchanged.isEmpty ? null : () => setState(() => _unchanged = !_unchanged),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
+              child: Row(
+                children: [
+                  Expanded(child: Text('未变 ${unchanged.length}项', style: text.titleMedium)),
+                  if (unchanged.isNotEmpty)
+                    CampusIcon(_unchanged ? CampusIcons.collapse : CampusIcons.expand, size: 20),
+                ],
+              ),
             ),
           ),
-        ),
-        if (_unchanged) for (final item in unchanged) Text(item, style: body),
-        if (!rollback && !stale && offer != null && offer.plugin.changelog.isNotEmpty)
-          _changelog(offer.plugin.changelog),
-        const SizedBox(height: CampusGap.medium),
-        LayoutBuilder(
-          builder: (context, box) {
-            final minWidth = campusTextWidth(context, label, style: text.bodyLarge) +
-                campusTextWidth(context, cancel, style: text.bodyLarge) + 120;
-            if (box.maxWidth < minWidth) {
-              return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [dismiss, confirm]);
-            }
-            return Row(spacing: CampusGap.small, children: [dismiss, Expanded(child: confirm)]);
-          },
-        ),
-      ],
+          if (_unchanged) for (final item in unchanged) Text(item, style: body),
+          if (!rollback && !stale && offer != null && offer.plugin.changelog.isNotEmpty)
+            _changelog(offer.plugin.changelog),
+        ],
+      ),
+      actions: LayoutBuilder(
+        builder: (context, box) {
+          final minWidth = campusTextWidth(context, label, style: text.bodyLarge) +
+              campusTextWidth(context, cancel, style: text.bodyLarge) + 120;
+          if (box.maxWidth < minWidth) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: CampusGap.small,
+              children: [confirm, dismiss],
+            );
+          }
+          return Row(spacing: CampusGap.small, children: [dismiss, Expanded(child: confirm)]);
+        },
+      ),
     );
   }
 
@@ -1790,19 +1820,39 @@ class _ExtensionSheetState extends State<_ExtensionSheet> {
         ),
       );
     }
+    final diff = review == null ? null : _permissionDiff(plugin!, review);
     return PopScope<MangaPluginSourceDef>(
       canPop: _ready,
       child: MangaSheet(
         title: review == null ? title : '确认新权限',
         leading: review != null ? null : plugin != null ? _installedIcon(plugin) : offer != null ? _availableIcon(widget.service, offer) : null,
-        child: SingleChildScrollView(
-          key: ValueKey(review),
-          padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
-          child: IgnorePointer(
-            ignoring: !_ready,
-            child: review != null ? _permissionDiff(plugin!, review) : Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
+        child: diff != null
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Flexible(
+                    child: SingleChildScrollView(
+                      key: ValueKey(review),
+                      padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.medium),
+                      child: IgnorePointer(ignoring: !_ready, child: diff.content),
+                    ),
+                  ),
+                  Divider(height: 1, thickness: 1, color: CampusPalette.of(context).outline),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.medium, CampusGap.large, CampusGap.large),
+                    child: IgnorePointer(ignoring: !_ready, child: diff.actions),
+                  ),
+                ],
+              )
+            : SingleChildScrollView(
+                key: ValueKey(review),
+                padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
+                child: IgnorePointer(
+                  ignoring: !_ready,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
                 if (plugin == null && offer == null) ...[
                   SizedBox(height: campusFieldGap(context)),
                   TextField(

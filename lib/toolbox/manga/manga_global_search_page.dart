@@ -97,6 +97,8 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
   final _scroll = ScrollController();
   final _waiting = Queue<_Group>();
   final _groups = <String, _Group>{};
+  final _needsSubmit = <String>{};
+  late final StreamSubscription<String> _authorization;
   late Future<List<MangaSourceDescriptor>> _sources = _load();
   late int _limit;
   late Set<String> _selected;
@@ -106,6 +108,12 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
   MangaSourceDescriptor? _single;
   Iterable<_Group> get _active => _groups.values.where(_current);
   bool _current(_Group group) => mounted && _groups[group.id] == group && _selected.contains(group.id);
+
+  @override
+  void initState() {
+    super.initState();
+    _authorization = widget.service.authorizationChanges.listen(_invalidate);
+  }
 
   Future<List<MangaSourceDescriptor>> _load() => readMangaData(() async {
     final workspace = widget.service.workspace;
@@ -133,6 +141,7 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
 
   @override
   void dispose() {
+    unawaited(_authorization.cancel());
     _clear();
     _scroll.dispose();
     _field.dispose();
@@ -148,9 +157,9 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     clearCatalogChanges();
   }
 
-  @override
-  void resetDirectory(MangaRemoteServerSummary server) {
-    final id = server.instanceId;
+  void _invalidate(String id) {
+    if (!mounted || _query == null) return;
+    _needsSubmit.add(id);
     setState(() {
       final group = _groups.remove(id);
       group?.dispose();
@@ -158,6 +167,11 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
       clearCatalogChanges(id);
       _drain();
     });
+  }
+
+  @override
+  void resetDirectory(MangaRemoteServerSummary server) {
+    _invalidate(server.instanceId);
     unawaited(_openRoot(server));
   }
 
@@ -219,6 +233,7 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
         clearCatalogChanges(previous.id);
       }
       _pauseCovers = false;
+      _needsSubmit.removeAll(_selected);
       _fill(sources, filters: values, definitions: fields);
     });
   }
@@ -229,7 +244,7 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     if (_query == null) return;
     for (final source in sources) {
       final id = source.instanceId;
-      if (!_selected.contains(id) || _groups.containsKey(id)) continue;
+      if (!_selected.contains(id) || _groups.containsKey(id) || _needsSubmit.contains(id)) continue;
       final group = _Group(source, _query!, filters, definitions ?? source.filters);
       _groups[id] = group;
       _waiting.add(group);
@@ -474,6 +489,9 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
     final challenge = error.code == MangaErrorCode.challengeRequired;
     final limited = error.code == MangaErrorCode.rateLimited || error.retryAt != null;
     final verify = error.challenge;
+    final canVerify = challenge && verify != null && verify.sourceId == group.id &&
+        verify.targetUrl.scheme == 'https' && verify.allowedHosts.contains(verify.targetUrl.host) &&
+        !error.hasPost && widget.service.challengeBridge != null;
     final waiting = group.cooldown?.isActive == true;
     return Wrap(spacing: CampusGap.small, runSpacing: CampusGap.tight, crossAxisAlignment: WrapCrossAlignment.center, children: [
       EndpointStatusPill(
@@ -485,12 +503,11 @@ class _MangaGlobalSearchPageState extends MangaCatalogState<MangaGlobalSearchPag
         Text(waiting ? '${formatCampusClock(error.retryAt!)} 后可重试' : '可以重试')
       else if (!challenge)
         Text(mangaRemoteError(error, '搜索失败')),
-      if (challenge)
-        mangaAction('进行验证', CampusIcons.web,
-            verify == null || widget.service.challengeBridge == null ? null : () => _verify(group, verify))
+      if (canVerify)
+        mangaAction('进行验证', CampusIcons.web, () => _verify(group, verify))
       else
         mangaAction('重试', CampusIcons.sync, waiting ? null : () => _retry(group)),
-      if (!challenge && !limited && group.source.kind != MangaRuntimeKind.local)
+      if (!canVerify && !limited && group.source.kind != MangaRuntimeKind.local)
         mangaAction('线路', CampusIcons.speed, () => showMangaRouteSheet(
           context, widget.service, group.id, group.source.name, display: widget.runtime.displayOrientation,
         )),

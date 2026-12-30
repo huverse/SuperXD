@@ -124,6 +124,10 @@ class MangaService extends ChangeNotifier implements ToolboxService {
 
   final _access = <Object, bool>{};
   bool get mangaUnlocked => _shutdown == null && _access.isNotEmpty && !_access.containsValue(false);
+  final _authorization = StreamController<String>.broadcast(sync: true);
+  Stream<String> get authorizationChanges => _authorization.stream;
+  void authorizationChanged(String id) => _authorization.add(id);
+
   // 原生确认可能比锁屏遮罩更晚返回。重新解锁也不沿用锁定前的批量授权。
   final _lockRevision = ValueNotifier(0);
   int get lockRevision => _lockRevision.value;
@@ -872,6 +876,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
         await workspace.close();
       }
     } finally {
+      await _authorization.close();
       _lockRevision.dispose();
       _relay.dispose();
       _checkingExtensions.dispose();
