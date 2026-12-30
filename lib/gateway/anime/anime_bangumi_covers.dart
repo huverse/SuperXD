@@ -25,6 +25,8 @@ final class AnimeBangumiCovers {
   final bool Function() _allowed;
   final http.Client Function()? _client;
   AnimeSettings _settings;
+  AnimeSettings? _pendingRevoke;
+  AnimeSettings get policy => _pendingRevoke ?? _settings;
   int _revision = 0;
   Completer<void> _epoch = Completer<void>();
   Future<void> get cancel => _epoch.future;
@@ -45,7 +47,7 @@ final class AnimeBangumiCovers {
   EndpointGroupSnapshot get snapshot {
     final group = _hub.snapshot(_key(_current), currentCandidateId: _current,
         label: '封面', declared: bangumiCoverCandidates);
-    if (_settings.allowCoverRelay) return group;
+    if (policy.allowCoverRelay) return group;
     // 关闭中继后，旧错误不能阻止再次点选授权。原图床的读数与限流窗口继续有效。
     final native = group.candidates.first, relay = group.candidates.last;
     return EndpointGroupSnapshot(
@@ -58,8 +60,26 @@ final class AnimeBangumiCovers {
     );
   }
 
+  void Function() beginRevocation(AnimeSettings next) {
+    final current = policy;
+    final restricts = (current.allowCoverRelay && !next.allowCoverRelay) ||
+        (current.bangumiHostMode != AnimeBangumiHostMode.official && next.bangumiHostMode == AnimeBangumiHostMode.official);
+    if (!restricts) return () {};
+    _pendingRevoke = next;
+    invalidate();
+    return () {
+      if (identical(_pendingRevoke, next)) {
+        _pendingRevoke = null;
+        invalidate();
+      }
+    };
+  }
+
   void configure(AnimeSettings next) {
-    if (next.bangumiHostMode == _settings.bangumiHostMode &&
+    final hadPending = _pendingRevoke != null;
+    _pendingRevoke = null;
+    if (!hadPending &&
+        next.bangumiHostMode == _settings.bangumiHostMode &&
         next.bangumiPinnedCoverCandidate == _settings.bangumiPinnedCoverCandidate &&
         next.allowCoverRelay == _settings.allowCoverRelay) {
       return;
@@ -79,7 +99,10 @@ final class AnimeBangumiCovers {
     _hub.onBindingsChanged();
   }
 
+  bool allowTarget(Uri target) => allowAnimePoster(target, policy);
+
   bool canSend(Uri target) {
+    if (!allowTarget(target)) return false;
     final route = bangumiCoverCandidates.where((c) => c.$3 == target.authority).firstOrNull;
     return route == null || !_hub.isRateLimited(_key(route.$1));
   }
@@ -97,7 +120,7 @@ final class AnimeBangumiCovers {
       (target, elapsed, failure, status, retryAfter) {
     final covers = owner.target;
     if (covers == null || epoch.isCompleted || covers._hub.networkGeneration != network ||
-        !covers._allowed() || !allowAnimePoster(target, covers._settings)) {
+        !covers._allowed() || !covers.allowTarget(target)) {
       return;
     }
     final route = bangumiCoverCandidates.where((c) => c.$3 == target.authority).firstOrNull;
@@ -115,7 +138,7 @@ final class AnimeBangumiCovers {
     if (!BangumiCandidate.coverIds.contains(id)) return;
     final target = id == BangumiCandidate.lain ? _sample : animeCoverRelayUri(_sample)!;
     final epoch = _epoch;
-    bool active() => !epoch.isCompleted && _allowed() && allowAnimePoster(target, _settings);
+    bool active() => !epoch.isCompleted && _allowed() && allowTarget(target);
     if (!active()) return;
     final progress = EndpointProbeProgress();
     final end = Completer<void>();

@@ -2349,7 +2349,11 @@ void main() {
       runtime.manga.refreshExtensions();
       await tester.pumpAndSettle();
       await tap(tester, '合成仓库');
-      if (mirrors) await tap(tester, '下载线路');
+      if (mirrors) {
+        await tap(tester, '下载线路');
+        await tester.ensureVisible(find.text('刷新目录').last);
+        await tester.pumpAndSettle();
+      }
       final old = tester.widget<FilledButton>(find.ancestor(
         of: find.text('刷新目录').hitTestable(), matching: find.bySubtype<FilledButton>(),
       )).onPressed!;

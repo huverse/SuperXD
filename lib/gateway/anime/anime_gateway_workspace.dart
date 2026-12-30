@@ -57,6 +57,7 @@ Future<AnimeGatewayWorkspace> openAnimeGatewayWorkspace(
   AnimeSyncKeyVault? syncKeyVault,
   // 仅供离线回放。各客户端独立关闭，生产环境沿用 CampusHttp.publicOnly。
   http.Client Function()? createClient,
+  Future<void> Function(AnimeSettings)? onSaveSettings,
 }) => _lifecycle.synchronized(() async {
   final path = p.normalize(root.absolute.path);
   var device = _devices[path];
@@ -69,6 +70,7 @@ Future<AnimeGatewayWorkspace> openAnimeGatewayWorkspace(
         network: network,
         routeHub: routeHub,
         createClient: createClient,
+        onSaveSettings: onSaveSettings,
         appBuild: appBuild,
         verify: envelopeVerifier,
         tracker: trackerVault ?? SecureAnimeTrackerVault(),
@@ -103,6 +105,7 @@ final class _DeviceWorkspace {
     required this.network,
     required this.routeHub,
     required this.createClient,
+    this.onSaveSettings,
     required this.appBuild,
     required this.verify,
     required this.tracker,
@@ -116,6 +119,7 @@ final class _DeviceWorkspace {
   final EndpointRouteHub? routeHub;
   late final bangumiHub = routeHub ?? EndpointRouteHub();
   final http.Client Function()? createClient;
+  final Future<void> Function(AnimeSettings)? onSaveSettings;
   final settingLock = Lock();
   final int appBuild;
   final AnimeEnvelopeVerifier? verify;
@@ -442,6 +446,8 @@ final class AnimeGatewayWorkspace implements EndpointRouteProvider, PluginCatalo
       ? defaultBangumiGroups(const AnimeSettings()) : [bangumi.catalogSnapshot, _engines.covers.snapshot];
 
   Future<void> get coverCancel => _device.engines.covers.cancel;
+  AnimeSettings get coverPolicySettings =>
+      _device.clearing || _closing != null ? const AnimeSettings() : _device.engines.covers.policy;
   bool canSendCover(Uri target) => allows(NetworkService.animeBrowse) && _engines.covers.canSend(target);
   AnimeCoverObservation get onCoverNetwork => _device.engines.covers.onNetwork;
 
@@ -729,7 +735,14 @@ final class AnimeGatewayWorkspace implements EndpointRouteProvider, PluginCatalo
         !engines.bangumi.supportsCandidate(BangumiCandidate.edge)) {
       throw const AnimeGatewayException(AnimeGatewayError.invalidInput);
     }
-    await _local.saveSettings(settings);
+    final rollbackCover = engines.covers.beginRevocation(settings);
+    try {
+      await _device.onSaveSettings?.call(settings);
+      await _local.saveSettings(settings);
+    } catch (_) {
+      rollbackCover();
+      rethrow;
+    }
     if (!engines._closed) _applySettings(engines, settings);
   });
 

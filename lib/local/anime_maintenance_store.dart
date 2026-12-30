@@ -107,9 +107,12 @@ final class AnimeMaintenanceStore {
     AnimeCheckState old,
     AnimeCheckState next,
     bool Function() current, {
+    Future<bool> Function()? verify,
     Future<AnimeNoticeResult> Function()? notify,
   }) => _lock.synchronized(() async {
-    if (!current() || (await _read()).revision != old.revision || !current()) return false;
+    if (!current() || (await _read()).revision != old.revision || (verify != null && !await verify()) || !current()) {
+      return false;
+    }
     return _write(next, current, notify: notify);
   });
 }

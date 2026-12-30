@@ -154,7 +154,7 @@ final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, Ani
   bool get browseAllowed => workspace.allows(NetworkService.animeBrowse);
 
   @override
-  AnimeSettings get currentSettings => workspace.currentSettings;
+  AnimeSettings get currentSettings => workspace.coverPolicySettings;
   @override
   Future<void> get coverCancel => workspace.coverCancel;
   @override

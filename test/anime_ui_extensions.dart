@@ -453,9 +453,13 @@ void extensionsTests() {
     await scene.tap('示例中心');
     await scene.tap('下载线路');
     expect(tester.widget<EndpointRouteSheet>(find.byType(EndpointRouteSheet)).groups.single.currentCandidateId, 'cdn');
+    expect(find.text('huverse.github.io/…'), findsOneWidget);
     expect(scene.workspace.fetched, isEmpty);
     final pending = scene.workspace.fetching = Completer<void>();
-    await tester.tap(find.text('刷新目录').hitTestable());
+    final refreshButton = find.descendant(of: find.byType(EndpointRouteSheet), matching: find.text('刷新目录'));
+    await tester.ensureVisible(refreshButton);
+    await tester.pumpAndSettle();
+    await tester.tap(refreshButton.hitTestable());
     await tester.pump();
     expect(find.descendant(of: find.byType(EndpointRouteSheet), matching: find.text('正在刷新')), findsOneWidget);
     expect(scene.workspace.fetched, [(kOfficialPluginHubAnimeRepoId, null)]);

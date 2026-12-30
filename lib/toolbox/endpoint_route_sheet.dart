@@ -455,7 +455,7 @@ class _EndpointRouteSheetState extends State<EndpointRouteSheet> with WidgetsBin
       child: CampusSheetPanel(
         initialMaxFraction: .78,
         child: CampusGlassScope(mode: CampusGlassMode.off, capped: false,
-            child: GlassPanelScope(opaque: true, child: Column(mainAxisSize: MainAxisSize.min, children: [
+            child: GlassPanelScope(opaque: true, child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           _heading(context, '线路与测速', widget.subtitle),
           if (primary != null) Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: _summary(primary)),
           Flexible(child: SingleChildScrollView(
@@ -468,9 +468,10 @@ class _EndpointRouteSheetState extends State<EndpointRouteSheet> with WidgetsBin
               if (widget.footer != null) Material(type: MaterialType.transparency, child: widget.footer),
             ]),
           )),
-          if (widget.fixedFooter != null) Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8), child: widget.fixedFooter,
-          ),
+          if (widget.fixedFooter != null) ...[
+            Divider(height: 1, color: CampusPalette.of(context).outlineSubtle),
+            Padding(padding: const EdgeInsets.fromLTRB(16, 8, 16, 10), child: widget.fixedFooter),
+          ],
         ]))),
       ),
     );

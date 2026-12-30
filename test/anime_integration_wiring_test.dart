@@ -16,6 +16,7 @@ import 'package:superxd/app_anime_binding.dart';
 import 'package:superxd/device/anime_media_resolver.dart';
 import 'package:superxd/device/anime_signed_verifier.dart';
 import 'package:superxd/device/signed_content.dart';
+import 'package:superxd/domain/anime_bangumi_routes.dart' show allowAnimePoster, animeCoverRelayUri;
 import 'package:superxd/domain/anime_media_resolve.dart';
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_plugin_models.dart' show AnimeExtensionTrust, AnimePluginRepo;
@@ -353,6 +354,75 @@ void main() {
     observation(Uri.parse('https://lain.bgm.tv/pic/m/1.jpg'), Duration.zero, EndpointFailureClass.none, 200, null);
     await Future<void>.delayed(Duration.zero);
     expect(first.bangumiGroups.last.candidates.every((row) => row.status == EndpointHealthStatus.unknown), isTrue);
+  });
+
+  test('停用中继或切仅官方时在写盘完成前立即撤回在途请求，写盘失败自动恢复旧策略与代次', () async {
+    final hub = EndpointRouteHub();
+    addTearDown(hub.dispose);
+    var wsrvRequests = 0;
+    final sent = Completer<void>(), reply = Completer<http.Response>();
+    Completer<void>? saveGate;
+    var failSave = false;
+    final workspace = await openAnimeGatewayWorkspace(
+      root,
+      network: policy,
+      routeHub: hub,
+      createClient: () => MockClient((request) async {
+        if (request.url.host == 'wsrv.nl') wsrvRequests++;
+        if (!sent.isCompleted) sent.complete();
+        return reply.future;
+      }),
+      onSaveSettings: (_) async {
+        if (saveGate case final gate?) await gate.future;
+        if (failSave) throw StateError('disk full');
+      },
+    );
+    addTearDown(workspace.close);
+    await workspace.saveSettings(const AnimeSettings(coverRelayEnabled: true, coverRelayConsentGiven: true));
+    final catalog = AnimeCatalogBinding(workspace);
+    final wsrv = animeCoverRelayUri(Uri.parse('https://lain.bgm.tv/r/800/pic/cover/l/13/c5/400602_ZI8Y9.jpg'))!;
+    expect(catalog.canSendCover(wsrv), isTrue);
+    expect(allowAnimePoster(wsrv, catalog.currentSettings), isTrue);
+
+    final stopped = workspace.coverCancel;
+    final observation = workspace.onCoverNetwork;
+    final probe = workspace.probeBangumiRoutes(candidateId: 'wsrv', cancel: Completer<void>().future);
+    await sent.future.timeout(_deadline);
+    expect(wsrvRequests, 1);
+
+    // 延迟写盘：关闭中继必须在保存完成前立刻撤权与发取消信号。
+    saveGate = Completer<void>();
+    final saving = workspace.updateSettings((s) => s.copyWith(coverRelayEnabled: false));
+    await stopped.timeout(_deadline);
+    expect(catalog.canSendCover(wsrv), isFalse);
+    expect(allowAnimePoster(wsrv, catalog.currentSettings), isFalse);
+    observation(wsrv, const Duration(milliseconds: 50), EndpointFailureClass.none, 200, null);
+    expect(workspace.bangumiGroups.last.candidates.last.status, EndpointHealthStatus.unknown);
+
+    // 写盘失败：回滚旧策略并建立新的有效代次。
+    failSave = true;
+    saveGate.complete();
+    await expectLater(saving, throwsStateError);
+    expect(workspace.currentSettings.coverRelayEnabled, isTrue);
+    expect(catalog.canSendCover(wsrv), isTrue);
+    expect(allowAnimePoster(wsrv, catalog.currentSettings), isTrue);
+    expect(wsrvRequests, 1);
+
+    // 写盘成功切仅官方：保存前同样立即撤权，保存后保持一致。
+    failSave = false;
+    saveGate = Completer<void>();
+    final officialStopped = workspace.coverCancel;
+    final officialSave = workspace.updateSettings((s) => s.copyWith(bangumiHostMode: AnimeBangumiHostMode.official));
+    await officialStopped.timeout(_deadline);
+    expect(catalog.canSendCover(wsrv), isFalse);
+    expect(allowAnimePoster(wsrv, catalog.currentSettings), isFalse);
+    saveGate.complete();
+    await officialSave.timeout(_deadline);
+    reply.complete(http.Response('', 503));
+    await probe.timeout(_deadline);
+    expect(workspace.currentSettings.bangumiHostMode, AnimeBangumiHostMode.official);
+    expect(catalog.canSendCover(wsrv), isFalse);
+    expect(wsrvRequests, 1);
   });
 
   test('同目录句柄共用线路作用域，清除和最后释放换代，撤权立即终止签名分发', () async {

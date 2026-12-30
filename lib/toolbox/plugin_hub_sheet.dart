@@ -267,21 +267,32 @@ class _MirrorSheetState extends State<_MirrorSheet> {
         progress: _pending.containsKey(null) ? (_done, EndpointHubMirrorId.values.length) : null,
         header: Container(
           decoration: BoxDecoration(color: campusSurfaceFill(context, solid: true), borderRadius: BorderRadius.circular(16)),
-          padding: const EdgeInsets.all(12),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, spacing: 4, children: [
-            const Row(spacing: 8, children: [CampusIcon(CampusIcons.privacy), EndpointTag('已固定公钥')]),
-            CampusFieldTable(rows: [('规范地址', widget.repo.url.toString()), ('指纹', 'C97F…BA6E')]),
+            const Row(spacing: 8, children: [CampusIcon(CampusIcons.privacy, size: 18), EndpointTag('已固定公钥')]),
+            Row(spacing: 8, children: [
+              Text('规范地址', style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant)),
+              Expanded(child: Text('${widget.repo.url.host}/…', maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurface))),
+            ]),
+            Row(spacing: 8, children: [
+              Text('指纹', style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant)),
+              Expanded(child: Text('C97F…BA6E', maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: CampusPalette.of(context).onSurface, fontFeatures: const [FontFeature.tabularFigures()]))),
+            ]),
           ]),
         ),
-        fixedFooter: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          const BalancedText('线路只影响下载，签名始终按固定公钥核对'),
-          _refreshButton(_refreshing, _pending.isNotEmpty || _saving ? null : () async {
+        footer: Padding(
+          padding: const EdgeInsets.only(top: 12),
+          child: _refreshButton(_refreshing, _pending.isNotEmpty || _saving ? null : () async {
             if (!mounted || !widget.repo.active() || _refreshing || _saving) return;
             setState(() => _refreshing = true);
             await widget.refresh(context);
             if (mounted) setState(() => _refreshing = false);
           }),
-        ]),
+        ),
+        fixedFooter: const BalancedText('线路只影响下载，签名始终按固定公钥核对'),
       ),
     ),
   );

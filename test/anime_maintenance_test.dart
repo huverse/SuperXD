@@ -419,4 +419,35 @@ void main() {
     await run();
     expect((await store.read()).lastCheckedAt, now);
   });
+
+  test('自选镜像分集响应在途时切回仅官方，丢弃旧结果不写水位也不提醒', () async {
+    await workspace.saveSettings(
+      const AnimeSettings(bangumiHostMode: AnimeBangumiHostMode.apiFirst, bangumiMirror: 'https://mirror.example.org'),
+    );
+    await store.save(enabled);
+    final old = await store.snapshot();
+    final mirrorHosts = <Uri>[];
+    await run(
+      destinations: mirrorHosts,
+      during: () async {
+        if (requests.length == 1) {
+          await workspace.saveSettings(const AnimeSettings(bangumiHostMode: AnimeBangumiHostMode.official));
+        }
+      },
+    );
+    expect(mirrorHosts.first.host, 'mirror.example.org');
+    final afterSwitch = await store.snapshot();
+    expect(afterSwitch.aired, old.aired);
+    expect(afterSwitch.revision, old.revision);
+    expect(notices, isEmpty);
+
+    // 未再切换配置时，官方线路正常提交一次。
+    requests.clear();
+    mirrorHosts.clear();
+    await run(destinations: mirrorHosts);
+    expect(mirrorHosts.every((uri) => uri.host == 'api.bgm.tv' || uri.host == 'next.bgm.tv'), isTrue);
+    final committed = await store.snapshot();
+    expect(committed.aired['bgm:1'], isNotNull);
+    expect(committed.revision, isNot(old.revision));
+  });
 }
