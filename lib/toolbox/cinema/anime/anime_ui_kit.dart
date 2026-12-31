@@ -54,6 +54,7 @@ class AnimeTabs<T> extends StatelessWidget {
     required this.onSelected,
     this.count,
     this.controller,
+    this.background,
     this.padding = const EdgeInsets.symmetric(horizontal: CampusGap.tight),
   });
 
@@ -63,31 +64,32 @@ class AnimeTabs<T> extends StatelessWidget {
   final ValueChanged<T> onSelected;
   final int? Function(T value)? count;
   final PageController? controller;
+  /// 弹层内传 `Colors.transparent` 以透出弹层自身表面，常规页面默认使用不透明 `backgroundTop`。
+  final Color? background;
   final EdgeInsetsGeometry padding;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final palette = CampusPalette.of(context);
+    final color = background ?? palette.backgroundTop;
+    final tabs = ClipRect(
+      child: CampusTabs<T>(
+        values: values,
+        label: label,
+        selected: selected,
+        onSelected: onSelected,
+        count: count,
+        controller: controller,
+        padding: padding,
+      ),
+    );
     return Theme(
       data: theme.copyWith(extensions: [
         ...theme.extensions.values.where((extension) => extension is! CampusPalette),
         palette.copyWith(accent: palette.navAccent),
       ]),
-      child: ColoredBox(
-        color: palette.backgroundTop,
-        child: ClipRect(
-          child: CampusTabs<T>(
-            values: values,
-            label: label,
-            selected: selected,
-            onSelected: onSelected,
-            count: count,
-            controller: controller,
-            padding: padding,
-          ),
-        ),
-      ),
+      child: color.a == 0 ? tabs : ColoredBox(color: color, child: tabs),
     );
   }
 }

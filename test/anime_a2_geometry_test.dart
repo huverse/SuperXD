@@ -380,6 +380,9 @@ void main() {
       await tester.pump(const Duration(milliseconds: 250));
       final highlight = Theme.of(tester.element(tab)).highlightColor;
       expect(_contrast(ink, Color.alphaBlend(highlight, background)), greaterThanOrEqualTo(4.5), reason: scene);
+      // 弹层内 AnimeTabs 透出弹层表面（实底为 surface）时，静息与按压态同样须 ≥4.5:1。
+      expect(_contrast(ink, p.surface), greaterThanOrEqualTo(4.5), reason: '$scene sheet rest');
+      expect(_contrast(ink, Color.alphaBlend(highlight, p.surface)), greaterThanOrEqualTo(4.5), reason: '$scene sheet press');
       await press.up();
       await tester.pumpAndSettle();
       final progress = tester.widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator));

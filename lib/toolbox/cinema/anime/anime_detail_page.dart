@@ -647,20 +647,19 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
             final width = wide ? leftWidth : math.min(AnimeWidth.list, box.maxWidth);
             final posterWidth = (width * .3).clamp(104.0, 148.0);
             WidgetsBinding.instance.addPostFrameCallback((_) => _measure(top));
-            return Center(
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: wide ? leftWidth + gap + AnimeWidth.list : double.infinity),
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    Positioned(
-                      top: 0,
-                      left: 0,
-                      width: wide ? leftWidth : null,
-                      right: wide ? null : 0,
-                      child: _backdrop(context, posterWidth),
-                    ),
-                    Row(
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: _backdrop(context, posterWidth),
+                ),
+                Center(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: wide ? leftWidth + gap + AnimeWidth.list : double.infinity),
+                    child: Row(
                       spacing: gap,
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
@@ -698,9 +697,9 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
                         ),
                       ],
                     ),
-                  ],
+                  ),
                 ),
-              ),
+              ],
             );
           },
         ),

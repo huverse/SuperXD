@@ -182,14 +182,14 @@ void heroTests() {
           final poster = tester.getSize(find.byType(AnimeCollectionCover));
           final hero = tester.getRect(find.byType(CampusHeroBackdrop));
           final main = tester.getRect(find.byType(NestedScrollView));
-          if (width < 840) {
-            expect(hero.width, width);
-          } else {
-            expect(hero.left, 0);
-            expect(hero.right, lessThanOrEqualTo(main.left));
+          expect(hero.left, 0);
+          expect(hero.right, width);
+          if (width >= 840) {
+            expect(main.left, greaterThanOrEqualTo(360));
             expect(main.right, width);
           }
-          expect(poster.width, (hero.width * .3).clamp(104.0, 148.0));
+          final contentWidth = width >= 840 ? 360.0 : width.clamp(0.0, 720.0);
+          expect(poster.width, (contentWidth * .3).clamp(104.0, 148.0));
           expect(poster.height, poster.width * 1.5);
           expect(find.byType(ToolboxCoverSeal), findsOneWidget);
           expect(find.byType(AnimeFollowPill), findsOneWidget);

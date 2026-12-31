@@ -334,12 +334,11 @@ class _AnimePosterImageState extends State<AnimePosterImage> {
         child: LayoutBuilder(builder: (context, bounds) {
           final height = campusTextHeight(context, '字', style: style);
           return Center(
-            child: Text(
+            child: AnimeBalancedTitle(
               title,
               style: style,
               textAlign: TextAlign.center,
               maxLines: (bounds.maxHeight / height).floor().clamp(1, 3),
-              overflow: TextOverflow.ellipsis,
             ),
           );
         }),
@@ -608,6 +607,63 @@ class AnimePosterGrid extends StatelessWidget {
   );
 }
 
+/// 放进目标行数内且会折行时用 [BalancedText] 避免末行孤字，放不下时维持原行数省略不增高卡片。
+class AnimeBalancedTitle extends StatelessWidget {
+  const AnimeBalancedTitle(
+    this.text, {
+    super.key,
+    this.style,
+    this.maxLines = 2,
+    this.textAlign,
+  });
+
+  final String text;
+  final TextStyle? style;
+  final int maxLines;
+  final TextAlign? textAlign;
+
+  @override
+  Widget build(BuildContext context) {
+    final defaults = DefaultTextStyle.of(context);
+    var effective = defaults.style.merge(style);
+    if (MediaQuery.boldTextOf(context)) effective = effective.merge(const TextStyle(fontWeight: FontWeight.bold));
+    final direction = Directionality.of(context);
+    final locale = Localizations.maybeLocaleOf(context);
+    final scaler = MediaQuery.textScalerOf(context);
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        if (maxLines > 1 && bounds.maxWidth.isFinite && bounds.maxWidth > 0) {
+          final probe = TextPainter(
+            text: TextSpan(text: text, style: effective),
+            textDirection: direction,
+            textAlign: textAlign ?? TextAlign.start,
+            textScaler: scaler,
+            locale: locale,
+            maxLines: maxLines,
+          )..layout(maxWidth: bounds.maxWidth);
+          final fits = !probe.didExceedMaxLines && probe.computeLineMetrics().length > 1;
+          probe.dispose();
+          if (fits) {
+            return BalancedText(
+              text,
+              style: style,
+              textAlign: textAlign,
+              expandWhenWrapped: textAlign != TextAlign.center,
+            );
+          }
+        }
+        return Text(
+          text,
+          style: style,
+          textAlign: textAlign,
+          maxLines: maxLines,
+          overflow: TextOverflow.ellipsis,
+        );
+      },
+    );
+  }
+}
+
 class _Poster extends StatelessWidget {
   const _Poster({
     super.key,
@@ -650,7 +706,7 @@ class _Poster extends StatelessWidget {
           if (!compact) ...[
             const SizedBox(height: CampusGap.small),
             Expanded(
-              child: Text(title, style: density._titleStyle(context), maxLines: 2, overflow: TextOverflow.ellipsis),
+              child: AnimeBalancedTitle(title, style: density._titleStyle(context), maxLines: 2),
             ),
             if (density == AnimePosterDensity.grid)
               Text(

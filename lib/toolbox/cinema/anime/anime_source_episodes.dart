@@ -501,6 +501,7 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
           values: _roads,
           label: _roadName,
           selected: _road,
+          background: Colors.transparent,
           onSelected: (i) => _switchView(road: i),
         ),
       );
@@ -511,6 +512,7 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
     values: [for (var i = 0; i <= _last; i++) _reverse ? _last - i : i],
     label: (i) => '${i * _episodePageSize + 1}–${math.min((i + 1) * _episodePageSize, _episodes.length)}',
     selected: _page,
+    background: Colors.transparent,
     onSelected: (i) => _switchView(page: i),
   );
 
@@ -593,7 +595,7 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
           color: campusSurfaceFill(context, selected: selected, solid: true),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(CampusGap.medium),
-            side: selected ? palette.selectedEdge() : BorderSide.none,
+            side: selected ? palette.selectedEdge().copyWith(strokeAlign: BorderSide.strokeAlignInside) : BorderSide.none,
           ),
           child: InkWell(
             onTap: enabled ? () => _tap(index) : null,
@@ -1252,6 +1254,7 @@ class _AnimePlayerEpisodesPanelState extends State<AnimePlayerEpisodesPanel> wit
                       label: (i) =>
                           '${i * _episodePageSize + 1}–${math.min((i + 1) * _episodePageSize, _cells.length)}',
                       selected: _page,
+                      background: Colors.transparent,
                       onSelected: _selectPage,
                     ),
                   ),

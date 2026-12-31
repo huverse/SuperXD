@@ -69,10 +69,9 @@ class AnimeRelatedSliver extends StatelessWidget {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
+                            AnimeBalancedTitle(
                               item.displayTitle,
                               maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
                               style: text.titleMedium,
                             ),
                             Wrap(
@@ -148,10 +147,9 @@ class AnimeRelatedSliver extends StatelessWidget {
                           const SizedBox(height: CampusGap.small),
                           if (relation.isNotEmpty) Text(relation, style: label),
                           Expanded(
-                            child: Text(
+                            child: AnimeBalancedTitle(
                               item.displayTitle,
                               maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
                               style: text.titleMedium,
                             ),
                           ),
