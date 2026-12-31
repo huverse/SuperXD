@@ -267,8 +267,8 @@ class AnimeSourceEpisodes extends StatefulWidget {
   }) : _shared = status,
        sourceId = source.sourceId,
        sourceDigest = source.sourceDigest,
-       episodeAt = (_, index) => source.episodes[index],
-       roadKey = (_) => source.roadKey,
+       episodeAt = ((_, index) => source.episodes[index]),
+       roadKey = ((_) => source.roadKey),
        roads = [batch.road],
        initialBatch = true,
        onDownload = batch.enqueue;
@@ -631,24 +631,22 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
 
   Widget _actions(int start, int end) {
     if (!_batch) {
-      return Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      return Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
         spacing: CampusGap.small,
+        runSpacing: CampusGap.tight,
         children: [
-          Flexible(
-            child: TextButton.icon(
-              onPressed: _busy ? null : () => _switchView(reverse: !_reverse),
-              icon: const CampusIcon(CampusIcons.arrange, size: 16),
-              label: Text(_reverse ? '正序' : '倒序'),
-            ),
+          TextButton.icon(
+            onPressed: _busy ? null : () => _switchView(reverse: !_reverse),
+            icon: const CampusIcon(CampusIcons.arrange, size: 16),
+            label: Text(_reverse ? '正序' : '倒序'),
           ),
           if (widget.onDownload != null)
-            Flexible(
-              child: FilledButton.icon(
-                onPressed: _busy ? null : () => setState(() => _batch = true),
-                icon: const CampusIcon(CampusIcons.download, size: 16),
-                label: const Text('批量下载'),
-              ),
+            FilledButton.icon(
+              onPressed: _busy ? null : () => setState(() => _batch = true),
+              icon: const CampusIcon(CampusIcons.download, size: 16),
+              label: const Text('批量下载'),
             ),
         ],
       );

@@ -26,6 +26,7 @@ import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 
 import 'anime_player_flow.dart' show FlowFixture;
 import 'anime_ui_support.dart';
+import 'form_layout_support.dart';
 import 'text_fit_support.dart';
 
 final _subject = AnimeSubject(subjectId: 'sky', title: '合成星轨', aliases: const ['星海拾光'], updatedAt: DateTime.utc(2026));
@@ -1133,10 +1134,16 @@ void sourceTests() {
   });
 
   testWidgets('分集网格固定每段 50 集，倒序播放按原始位置传集号', (tester) async {
+    await loadCampusFonts(tester);
     final scene = _Scene(tester);
     await scene.open(width: 320, scale: 1.3);
     await scene.episodes();
     expect(find.text('1–50'), findsOneWidget);
+    final sort = tester.getRect(find.text('倒序'));
+    final download = tester.getRect(find.text('批量下载'));
+    expect(download.height, sort.height);
+    expect(download.center.dy, sort.center.dy);
+    expect(download.left, greaterThan(sort.right));
     await scene.tap(find.text('51–100'));
     expect(_episode(51), findsOneWidget);
     expect(_episode(1), findsNothing);

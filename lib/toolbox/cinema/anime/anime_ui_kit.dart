@@ -619,9 +619,10 @@ class AnimeScorePill extends StatelessWidget {
 }
 
 class AnimeProgressLine extends StatelessWidget {
-  const AnimeProgressLine({super.key, required this.value, required this.label});
+  const AnimeProgressLine({super.key, required this.value, required this.label, this.color});
   final double value;
   final String label;
+  final Color? color;
 
   @override
   Widget build(BuildContext context) {
@@ -632,7 +633,7 @@ class AnimeProgressLine extends StatelessWidget {
       minHeight: 3,
       trackGap: 0,
       stopIndicatorRadius: 0,
-      color: palette.accent,
+      color: color ?? palette.accent,
       backgroundColor: palette.outlineSubtle,
     );
   }

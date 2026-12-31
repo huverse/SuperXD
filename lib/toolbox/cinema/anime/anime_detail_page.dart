@@ -984,7 +984,7 @@ class _TagsState extends State<_Tags> {
                 }
                 used += size + CampusGap.small;
                 final left = labels.length - index - 1;
-                if (line == 1 || left == 0 || used + width('＋$left') <= max) visible = index + 1;
+                if (line == 1 || left == 0 || used + width('+$left') <= max) visible = index + 1;
               }
               Widget tagButton(String label, VoidCallback onTap) => SizedBox(
                 width: width(label),
@@ -1006,7 +1006,7 @@ class _TagsState extends State<_Tags> {
                     tagButton(labels[i], () => widget.onTap(widget.tags[i])),
                   if (visible < labels.length)
                     tagButton(
-                      _expanded ? '收起' : '＋${labels.length - visible}',
+                      _expanded ? '收起' : '+${labels.length - visible}',
                       () => setState(() => _expanded = !_expanded),
                     ),
                 ],

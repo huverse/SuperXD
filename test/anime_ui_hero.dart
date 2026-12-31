@@ -212,7 +212,7 @@ void heroTests() {
     expect(find.byTooltip('展开简介'), findsOneWidget);
     expect(find.text('合成 60'), findsOneWidget);
     expect(find.text('校园剧集24'), findsNothing);
-    final more = find.textContaining('＋');
+    final more = find.textContaining(RegExp(r'^\+\d+$'));
     final hidden = int.parse(tester.widget<Text>(more).data!.substring(1));
     expect(hidden + find.textContaining('校园剧集').evaluate().length, 25);
     expect(find.byType(CampusFieldTable), findsOneWidget);

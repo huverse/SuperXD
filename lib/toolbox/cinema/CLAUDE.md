@@ -16,13 +16,13 @@
 - anime_follow_view.dart 管手动添加、追番分组、排序、布局与状态。anime_history_view.dart 按校园日分组，单删可撤销，整番、批量删除与清空要确认。共用搜索和分页见 anime_collection.dart。
 - 切换时 cinema_search_section.dart 撤回准备中的搜索与续播。动漫分支动画收尾后释放交互标记，隐藏面板暂停动画。
 - anime_browse_port.dart 向 anime_discover_view.dart、anime_timeline_view.dart 和 anime_search_page.dart 提供热门新番、排行榜、放送表和检索。前台打开即按浏览权限取数。
-- 推荐翻页跟随首批协议。模式、镜像、目录手选或分级变化使推荐与日历游标失效，封面偏好不影响目录。搜索、图搜和季度请求独立取消，切换栏目、模式及收回浏览权限时停止旧请求。时间表读取全部在看，按批查询实际播放及续播目标，钟点照录目录。
+- 推荐翻页跟随首批协议。模式、镜像、目录手选或分级变化使推荐与日历游标失效，封面偏好不影响目录。搜索框按顶栏可用宽度选提示语，框内横拖不触发 iOS 侧滑返回。搜索、图搜和季度请求独立取消，切换栏目、模式及收回浏览权限时停止旧请求。时间表读取全部在看，按批查询实际播放及续播目标，钟点照录目录。
 - anime_image_search_page.dart 通过 anime_image_port.dart 以图搜番。anime_poster_card.dart 的 AnimePosterScope 按页面可见性和浏览权限取图，原图与获准的中继共用传输预算，逐跳检查。可见浏览页原生图全部失败时每次进入动漫最多提示一次，见 anime_poster_test.dart。
 - anime_detail_page.dart 经 anime_detail_port.dart 取条目。番源和右下主按钮共用目标分集，双栏独立滚动，右侧保留原分栏和分页。anime_detail_rating.dart 管评分，anime_detail_tabs.dart 按需翻页读取分集与吐槽，anime_character_sheet.dart 展示角色详情，AnimeCommentsSliver 复用评论列表，分集评论使用真实分集编号。
 - anime_detail_related.dart 按关联类型展示系列与原作，排除观看顺序已展示的条目。前往漫画时复核入口开关，经路由跳转，保留复制书名。
 - anime_source_sheet.dart 经 anime_source_port.dart 聚合搜源、重搜、体检与取线路。验证页由用户手动完成。anime_source_episodes.dart 固定分段并按原下标选集和批量入队，分段批读进度，无痕跳读，按完整成品身份标出下载。
 - anime_source_health.dart 将真实测速映射为只读线路快照。整源按可达最快线路展示，播放器逐线路匹配。搜索用时、上次测速与播放首帧分开处理。
-- anime_a2_geometry_test.dart 覆盖影院握姿隔离、详情固定锚点、断点与字号、八套配色、分页和番源测速边界。
+- anime_a2_geometry_test.dart 扫描整个 lib，影院和漫画禁用握姿，业务调用仅限课表、今天罗盘和开发者页。另守护详情固定锚点、断点与字号、八套配色、分页和番源测速边界。
 - anime_more_view.dart 提供统计和管理入口。anime_settings_page.dart 与 anime_settings_port.dart 管设备偏好，anime_settings_shield.dart 管屏蔽词。目录见 AnimeRoutes.settingsSections，旧画面入口转到播放。
 - anime_bangumi_sheet.dart 经 AnimeService.pushSheet 接入共用线路面板和独立的封面中继同意。测速只监听读数，目录和封面分别手选。仅官方停用全部镜像和中继。见 anime_ui_settings.dart。
 - 公共目录镜像由工作区端口校验。showNsfw、filterHlsAds 和 kazumiRepository 仅存本机。清除全部数据从隐私与数据或存储页进入，只确认一次。见 anime_ui_settings.dart。

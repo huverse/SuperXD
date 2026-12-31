@@ -120,14 +120,28 @@ double _contrast(Color a, Color b) {
 }
 
 void main() {
-  test('影院业务目录不调用握姿类型或通道，仍可单独引入系统分享和防窥', () {
+  test('影院和漫画不调用握姿类型或通道，业务调用仅限课表、今天罗盘和开发者页', () {
     final forbidden = RegExp(
       r'\b(?:CampusSmartReach(?:Anchor)?|SmartReachHand|(?:parse|campus)SmartReach\w*)\b|superxd/smart_reach(?:_events)?',
     );
-    final files = Directory('lib/toolbox/cinema').listSync(recursive: true)
-        .whereType<File>().where((file) => file.path.endsWith('.dart'));
-    expect(files.any((file) => file.path.endsWith('/anime_detail_page.dart')), isTrue);
-    expect(files.where((file) => forbidden.hasMatch(file.readAsStringSync())), isEmpty);
+    final callers = <String>[];
+    final files = Directory('lib').listSync(recursive: true, followLinks: false).whereType<File>();
+    final paths = <String>{};
+    for (final file in files) {
+      final path = file.path.replaceAll(Platform.pathSeparator, '/');
+      if (!path.endsWith('.dart') || path == 'lib/theme/campus_smart_reach.dart') continue;
+      paths.add(path);
+      if (forbidden.hasMatch(file.readAsStringSync())) callers.add(path);
+    }
+    expect(paths, containsAll([
+      'lib/toolbox/cinema/anime/anime_detail_page.dart',
+      'lib/toolbox/manga/reader/manga_reader_page.dart',
+    ]));
+    expect(callers, unorderedEquals([
+      'lib/page/schedule_page.dart',
+      'lib/page/today_compass.dart',
+      'lib/page/developer_page.dart',
+    ]));
   });
 
   for (final (bottom, reduced) in [(0.0, false), (34.0, true)]) {

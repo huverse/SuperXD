@@ -539,7 +539,11 @@ void animeWidgetTests() {
       await tester.see(find.text('没有「想看」的番'));
       await tester.tapWhenReady(find.text('全部'));
       await tester.see(find.text(_title));
-      await tester.longPress(find.text(_title));
+      // 切回时先显示保留的列表，待货架回读结束才能长按多选。
+      final all = service.followShelf(null);
+      await tester.until(() => !service.busy && !all.loading, '等待全部追番回读');
+      expect(all.items.single.subjectId, _subjectId);
+      await tester.longPress(find.text(_title).hitTestable());
       await tester.pump(const Duration(milliseconds: 300));
       await tester.tapWhenReady(find.byTooltip('移出追番'));
       await tester.see(find.text('移出追番？'));

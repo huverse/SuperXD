@@ -400,8 +400,11 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
     }
   }
 
-  Widget _searchField(BuildContext context) {
+  Widget _searchField(BuildContext context, BoxConstraints bounds) {
     final palette = CampusPalette.of(context);
+    final hintStyle = Theme.of(context).textTheme.bodyMedium;
+    final hintWidth = bounds.maxWidth - 2 * kMinInteractiveDimension;
+    final addKeyword = campusTextWidth(context, '添加关键词', style: hintStyle) <= hintWidth ? '添加关键词' : '关键词';
     final border = OutlineInputBorder(
       borderRadius: BorderRadius.circular(999),
       borderSide: BorderSide(color: palette.surfaceBorder),
@@ -410,6 +413,8 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
       listenable: _field,
       builder: (context, _) => TextField(
         controller: _field,
+        // 短输入也由编辑区接收横拖，避免 iOS 全屏返回手势抢走光标操作。
+        scrollPhysics: const AlwaysScrollableScrollPhysics(),
         enableIMEPersonalizedLearning: !_service.settings.incognito,
         style: Theme.of(context).textTheme.bodyLarge,
         focusNode: _focus,
@@ -424,8 +429,8 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
               ? null
               : _query == null
               ? '搜索番剧'
-              : '添加关键词',
-          hintStyle: Theme.of(context).textTheme.bodyMedium,
+              : addKeyword,
+          hintStyle: hintStyle,
           hintMaxLines: 1,
           isDense: true,
           filled: true,
@@ -676,7 +681,7 @@ class _AnimeSearchPageState extends State<AnimeSearchPage> {
   Widget _content(BuildContext context) => Scaffold(
     // 保留普通态返回箭头和 iOS 跟手退出，输入框不接管路由的返回手势。
     appBar: CampusModuleBar(
-      title: MediaQuery.withClampedTextScaling(maxScaleFactor: 1.3, child: _searchField(context)),
+      title: MediaQuery.withClampedTextScaling(maxScaleFactor: 1.3, child: LayoutBuilder(builder: _searchField)),
       actions: [
         if (_service.ports.images != null && _service.invitation == null)
           IconButton(
