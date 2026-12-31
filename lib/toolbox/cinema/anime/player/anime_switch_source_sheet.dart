@@ -7,6 +7,7 @@ import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -16,6 +17,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_source_health.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_args.dart';
@@ -106,11 +108,24 @@ class _Option {
   _Option(this.source, this.durationMs);
   final AnimePlayerSource source;
   final int durationMs;
-  AnimeRouteMeasurement? probe;
+  ({EndpointGroupSnapshot group, EndpointCandidateSnapshot candidate, AnimeRouteHealth health})? probe;
   bool failed = false;
 
-  AnimeRouteHealth? get health => failed ? AnimeRouteHealth.unavailable : probe?.health ?? source.health;
-  int? get rttMs => probe == null ? source.rttMs : probe!.rttMs;
+  bool get authorized => source.isAuthorized?.call() != false;
+  DateTime? get expiresAt => (probe?.candidate.probedAt ?? source.probedAt)?.add(EndpointCandidateSnapshot.ttl);
+  bool get _stale => expiresAt?.isAfter(DateTime.now()) == false;
+  AnimeRouteHealth? get health {
+    if (!authorized) return AnimeRouteHealth.restricted;
+    if (failed) return AnimeRouteHealth.unavailable;
+    if (_stale || probe?.candidate.status == EndpointHealthStatus.unknown) return null;
+    return probe?.health ?? source.health;
+  }
+
+  int? get rttMs {
+    if (_stale) return null;
+    if (probe case final result?) return result.candidate.rttMs;
+    return source.health == null || source.health == AnimeRouteHealth.ok ? source.rttMs : null;
+  }
 }
 
 typedef _Report = ({String id, String name, AnimeSourceStatus? status, DateTime? retryAt});
@@ -127,7 +142,8 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
   Completer<void>? _verification;
   String? _verifying, _verified;
   StreamSubscription<AnimePlayerSourceBatch>? _search;
-  Timer? _timeout;
+  Timer? _timeout, _expiry;
+  DateTime? _expiryAt;
   String? _message;
   AnimePlayerSource? _pending;
   bool _cancelled = false;
@@ -181,6 +197,7 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
         widget.episode.seasonId != oldWidget.episode.seasonId ||
         widget.episode.subjectId != oldWidget.episode.subjectId ||
         widget.workspace != oldWidget.workspace ||
+        widget.port != oldWidget.port ||
         widget.extensions != oldWidget.extensions ||
         widget.incognito != oldWidget.incognito) {
       _stop();
@@ -228,9 +245,27 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
                 .singleOrNull;
       if (match == null) continue;
       if (!_groups.containsKey(id) || _reports.containsKey(id)) unawaited(_readStats(id));
-      (_groups[id] ??= {})[source.route] = _Option(source, match.durationMs);
+      final option = _Option(source, match.durationMs);
+      (_groups[id] ??= {})[source.route] = option;
+      _trackExpiry(option);
       _reports.remove(id);
     }
+  }
+
+  // 胶囊自行更新颜色，面板还要在读数过期时重新评估「推荐」与「自动择优」。
+  void _trackExpiry(_Option option) {
+    final at = option.expiresAt;
+    if (at == null || _expiryAt?.isAfter(at) == false) return;
+    final delay = at.difference(DateTime.now());
+    if (delay <= Duration.zero) return;
+    _expiry?.cancel();
+    _expiryAt = at;
+    _expiry = Timer(delay, () {
+      setState(() => _expiryAt = null);
+      for (final group in _groups.values) {
+        group.values.forEach(_trackExpiry);
+      }
+    });
   }
 
   Future<void> _readStats(String id) async {
@@ -330,9 +365,10 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
     };
   }
 
-  Future<void> _probe(String id) async {
+  Future<void> _probe(_Option option) async {
     final port = widget.port;
-    if (!_foreground || port == null || _busy) return;
+    if (!_foreground || port == null || _busy || _search != null || !option.authorized) return;
+    final id = option.source.sourceId;
     final probing = _probes.remove(id);
     if (probing != null) {
       probing.complete();
@@ -340,21 +376,29 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
       return;
     }
     final cancel = Completer<void>();
+    final current = AnimePlayerOverlays.capture(context);
     setState(() => _probes[id] = cancel);
     try {
       final routes = await port.probeSource(id, cancel: cancel.future);
-      if (cancel.isCompleted || !mounted) return;
+      if (cancel.isCompleted || !_foreground || !current() || !option.authorized) return;
+      final group = animeSourceSnapshot(id, routes, DateTime.now().toUtc());
       var matched = false;
       for (final entry in _groups[id]!.values) {
-        // 多站点只认明确匹配的线路，不能跨站借用延迟。
-        final route = routes.length == 1
-            ? routes.single
-            : routes.where((r) => r.id == entry.source.roadName).singleOrNull;
+        if (!entry.authorized) continue;
+        final source = entry.source;
+        final route = animePlayerMeasurement(
+          routes,
+          roadName: source.roadName,
+          probeRouteId: source.probeRouteId,
+          multiSite: source.multiSite,
+        );
         if (route == null) continue;
+        final candidate = group.candidates.singleWhere((item) => item.candidateId == route.id);
         matched = true;
-        entry.probe = route;
+        entry.probe = (group: group, candidate: candidate, health: route.health);
+        _trackExpiry(entry);
       }
-      if (!matched) showCampusToast(context, '没有匹配的测速线路');
+      if (!matched && mounted) showCampusToast(context, '没有匹配的测速线路');
     } catch (error, stack) {
       if (cancel.isCompleted) return;
       _log('probe', error, stack);
@@ -392,12 +436,13 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _expiry?.cancel();
     _stop();
     super.dispose();
   }
 
   Future<void> _select(_Option option, {bool automatic = false}) async {
-    if (_busy || !_foreground || ModalRoute.isCurrentOf(context) != true) return;
+    if (_busy || !_foreground || !option.authorized || ModalRoute.isCurrentOf(context) != true) return;
     final source = option.source;
     // [人工决策-2026-12-24 17:20:00] 允许直接切换，验证只在用户打开验证窗口后进行。
     _stop();
@@ -577,7 +622,7 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
                 if (widget.port != null && !restricted && _canProbe[source.sourceId] != false)
                   IconButton(
                     tooltip: measuring ? '停止测速' : '测速',
-                    onPressed: _busy || _search != null ? null : () => _probe(source.sourceId),
+                    onPressed: _busy || _search != null ? null : () => _probe(option),
                     icon: measuring
                         ? const CampusProgressRing(size: 24, child: CampusIcon(CampusIcons.stop, size: 16))
                         : const CampusIcon(CampusIcons.speed),
@@ -593,15 +638,24 @@ class _SourcesPanelState extends State<AnimePlayerSourcesPanel> with WidgetsBind
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   if (recommended) const Text('推荐'),
-                  if (option.health case final health?)
-                    AnimeSourceStateBadge.health(health, rttMs: option.probe == null ? null : option.rttMs)
-                  else
+                  if (option.probe case final probe? when option.authorized) ...[
+                    AnimeSourceHealthPill(
+                      service: null,
+                      sourceName: source.name,
+                      group: probe.group,
+                      candidate: probe.candidate,
+                    ),
+                    if (option.failed) const AnimeSourceStateBadge(state: AnimeSourceStatus.failed),
+                  ] else if (option.health case final health?)
+                    AnimeSourceStateBadge.health(health)
+                  else if (source.rttMs == null)
                     Text(switch (stat) {
                       AnimeRouteStat(successes: > 0) => '曾播成功',
                       AnimeRouteStat(failures: > 0) => '曾播失败',
-                      _ => option.rttMs == null ? '未测速' : '已测速',
+                      _ => '未测速',
                     }),
-                  if (option.rttMs case final ms? when option.probe == null) Text('上次 $ms ms'),
+                  if (source.rttMs case final ms? when option.probe == null && option.authorized &&
+                      (source.health == null || source.health == AnimeRouteHealth.ok)) Text('上次 $ms ms'),
                   if (stat?.firstFrameMs case final ms? when ms > 0) Text('首帧 $ms ms'),
                   if (stat != null) ...[Text('成功 ${stat.successes} 次'), Text('失败 ${stat.failures} 次')],
                   if (difference case final delta? when !selected)

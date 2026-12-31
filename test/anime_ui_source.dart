@@ -6,8 +6,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/domain/anime_kazumi_rule.dart' as rule;
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_platform.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/theme/campus_empty.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
@@ -17,10 +20,13 @@ import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_sheet.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart' show AnimeProgressLine;
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_page.dart';
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 
 import 'anime_player_flow.dart' show FlowFixture;
 import 'anime_ui_support.dart';
+import 'form_layout_support.dart';
 import 'text_fit_support.dart';
 
 final _subject = AnimeSubject(subjectId: 'sky', title: '合成星轨', aliases: const ['星海拾光'], updatedAt: DateTime.utc(2026));
@@ -81,7 +87,22 @@ class _Workspace extends FakeAnimeWorkspace
   @override
   Future<void> downloadsReady({bool retry = false}) async {}
   @override
-  Stream<void> get downloadChanges => const Stream.empty();
+  Stream<void> get downloadChanges => changes?.stream ?? const Stream.empty();
+  StreamController<void>? changes;
+  final identityReads = <Set<String>>[];
+  final trackingReads = <(String, Set<String>)>[];
+  final progress = <String, AnimeWatchProgress?>{};
+  Completer<Map<String, AnimeWatchProgress?>>? pendingProgress;
+
+  @override
+  Future<Map<String, AnimeWatchProgress?>> loadTrackingProgress(String subjectId, Set<String> episodeIds) async {
+    trackingReads.add((subjectId, Set.of(episodeIds)));
+    final waiting = pendingProgress;
+    pendingProgress = null;
+    if (waiting != null) return waiting.future;
+    return {for (final id in episodeIds) if (progress.containsKey(id)) id: progress[id]};
+  }
+
   @override
   Future<String?> offlinePath(String taskKey) async => 'sample.mp4';
   @override
@@ -101,6 +122,11 @@ class _Workspace extends FakeAnimeWorkspace
   @override
   Future<List<AnimeSourceBinding>> listSourceBindings(String subjectId) async => bindings;
   final probes = <String>[];
+  List<AnimeRouteMeasurement> measurements = const [
+    (id: 'main', health: AnimeRouteHealth.ok, rttMs: 901),
+    (id: 'backup', health: AnimeRouteHealth.timeout, rttMs: 7),
+    (id: 'other', health: AnimeRouteHealth.ok, rttMs: 48),
+  ];
   final chapters = <(String, String)>[];
   final persistedEpisodes = <AnimeEpisode>[];
   final writes = <String>[];
@@ -119,6 +145,7 @@ class _Workspace extends FakeAnimeWorkspace
   Completer<void>? pendingList;
   Completer<void>? pendingSubject;
   Completer<void>? pendingDownload;
+  Completer<void>? pendingProbe;
   bool holdProbe = false;
   bool probeCancelled = false;
   bool holdChapters = false;
@@ -144,14 +171,12 @@ class _Workspace extends FakeAnimeWorkspace
   @override
   Future<List<AnimeRouteMeasurement>> probeSource(String id, {required Future<void> cancel}) async {
     probes.add(id);
+    await pendingProbe?.future;
     if (holdProbe) {
       await cancel;
       probeCancelled = true;
     }
-    return const [
-      (id: 'main', health: AnimeRouteHealth.ok, rttMs: 48),
-      (id: 'backup', health: AnimeRouteHealth.timeout, rttMs: null),
-    ];
+    return measurements;
   }
 
   @override
@@ -205,16 +230,53 @@ class _Workspace extends FakeAnimeWorkspace
   ];
 
   @override
+  Future<Map<String, AnimeEpisode>> loadEpisodeIdentities(String subjectId, Set<String> episodeIds) async {
+    identityReads.add(episodeIds);
+    return {
+      for (final item in await listEpisodes(subjectId))
+        if (episodeIds.contains(item.episodeId)) item.episodeId: item,
+    };
+  }
+
+  @override
   Future<List<AnimeEpisode>> listEpisodes(String subjectId, {String? seasonId}) async => [
     AnimeEpisode(subjectId: subjectId, seasonId: 's1', episodeId: 'ep:main:2', episodeNumber: 2, bangumiEpisodeId: 202),
   ];
 }
 
+class _MultiSeasonWorkspace extends _Workspace {
+  @override
+  Future<List<AnimeSeason>> listSeasons(String subjectId) async => [
+    for (final number in [1, 2]) AnimeSeason(subjectId: subjectId, seasonId: 's$number', seasonNumber: number),
+  ];
+
+  @override
+  Future<List<AnimeEpisode>> listEpisodes(String subjectId, {String? seasonId}) async => [
+    AnimeEpisode(subjectId: subjectId, seasonId: 's2', episodeId: 'ep:main:13', episodeNumber: 13),
+  ];
+}
+
+class _IndexedWorkspace extends _Workspace implements AnimeOfflineIndexPort {
+  final indexed = <(String, String, String, String, String?)>{};
+
+  @override
+  AnimeOfflineIndex get offlineIndex => (
+    hasSubject: (subjectId) => indexed.any((entry) => entry.$1 == subjectId),
+    hasEpisode: (row) => indexed.contains((row.subjectId, row.episodeId, row.sourceId, row.roadKey, row.sourceDigest)),
+  );
+}
+
+Finder _episode(int number, {int road = 0}) => find.byKey(ValueKey((road, number - 1)));
+
+Finder _sourceCard(String id) => find.byKey(ValueKey(id));
+
+Finder get _milliseconds => find.textContaining(RegExp(r'\d+\s*ms'), findRichText: true);
+
 class _Scene {
-  _Scene(this.tester);
+  _Scene(this.tester, {_Workspace? workspace}) : workspace = workspace ?? _Workspace();
 
   final WidgetTester tester;
-  final workspace = _Workspace();
+  final _Workspace workspace;
   final played = <AnimePlayLaunchRequest>[];
 
   late final AnimeService service;
@@ -276,6 +338,11 @@ class _Scene {
     await frame();
   }
 
+  Future<void> menu(String source, String action) async {
+    await tap(find.byTooltip('$source的更多操作'));
+    await tap(find.text(action));
+  }
+
   Future<void> episodes() async {
     await tap(find.text('合成正片'));
     expect(workspace.chapters.single, ('alpha', 'ref-alpha'));
@@ -328,7 +395,7 @@ void sourceTests() {
       },
     );
     await scene.episodes();
-    await scene.tap(find.text('第1集'));
+    await scene.tap(_episode(1));
     await tester.pumpAndSettle();
     expect(flow.engine.state.playing, isTrue);
     await tester.tap(find.text('简介'));
@@ -360,7 +427,7 @@ void sourceTests() {
     stream.add(_hit('alpha'));
     await stream.close();
     await scene.frame();
-    expect(find.text('可用'), findsNWidgets(2));
+    expect(find.text('1项匹配'), findsNWidgets(2));
     expect(find.text('合成正片'), findsNothing);
     await scene.tap(find.text('源甲'));
     await scene.episodes();
@@ -370,27 +437,38 @@ void sourceTests() {
     expect(find.text('合成正片'), findsOneWidget);
   });
 
-  testWidgets('常规番源卡在名称下方显示状态，测速与改词共用一行', (tester) async {
+  testWidgets('番源共用一张惰性分组卡，改词和测速在菜单内，顶栏与行尾为普通按钮', (tester) async {
     final scene = _Scene(tester);
     await scene.open(width: 392);
-    Finder card(String id) => find.descendant(of: find.byKey(ValueKey(id)), matching: find.byType(CampusCardRow));
+    expect(find.byType(CampusSliverCard), findsOneWidget);
+    expect(find.descendant(of: find.byType(CampusSliverCard), matching: find.byType(SliverList)), findsOneWidget);
+    expect(find.descendant(of: _sourceCard('beta'), matching: find.byType(CampusCardRow)), findsOneWidget);
     final name = find.text('源乙');
-    final state = find.descendant(of: card('beta'), matching: find.text('可用'));
-    expect(tester.getSize(card('alpha')).height, inInclusiveRange(72, 76));
+    final state = find.descendant(of: _sourceCard('beta'), matching: find.text('1项匹配'));
+    expect(tester.getSize(_sourceCard('alpha')).height, inInclusiveRange(72, 76));
     expect(tester.getTopLeft(state).dy, greaterThanOrEqualTo(tester.getBottomLeft(name).dy));
-    for (final tooltip in ['为源乙测速', '为源乙改词重搜']) {
-      expect(tester.getCenter(find.byTooltip(tooltip)).dy, tester.getCenter(card('beta')).dy);
+    expect(find.text('测速'), findsNothing);
+    expect(find.text('改词重搜'), findsNothing);
+    expect(find.byType(CampusGlassCircleButton), findsNothing);
+    void checkButton(String label) {
+      final button = find.byWidgetPredicate((w) => w is IconButton && w.tooltip == label);
+      expect(tester.getSize(button), const Size.square(48));
     }
-    expect(find.byType(CampusGlassCircleButton), findsNWidgets(2));
+
+    for (final label in ['改词重搜', '关闭选源', '源乙的更多操作']) {
+      checkButton(label);
+    }
+    await scene.tap(find.byTooltip('源甲的更多操作'));
+    expect(find.text('测速'), findsNothing);
+    expect(find.text('改词重搜'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await scene.frame();
     await scene.tap(state);
     await scene.tap(find.text('合成正片'));
     expect(scene.workspace.chapters.single.$1, 'beta');
-    for (final tooltip in ['返回匹配', '关闭选源']) {
-      expect(
-        find.ancestor(of: find.byTooltip(tooltip), matching: find.byType(CampusGlassCircleButton)),
-        findsOneWidget,
-      );
-    }
+    expect(find.byType(CampusGlassCircleButton), findsNothing);
+    checkButton('返回匹配');
+    checkButton('关闭选源');
   });
 
   testWidgets('置顶优先，最近常用的成功番源只加推荐标记', (tester) async {
@@ -422,13 +500,15 @@ void sourceTests() {
     expect(find.text('超时'), findsOneWidget);
     expect(find.text('需验证'), findsOneWidget);
     expect(find.text('所有番源都没有搜到'), findsOneWidget);
-    expect(find.descendant(of: find.byType(CampusActivityEmpty), matching: find.text('换个名字搜')), findsOneWidget);
+    expect(find.text('换个名字搜'), findsNothing);
+    expect(find.byTooltip('改词重搜'), findsOneWidget);
+    expect(find.text('番源管理'), findsOneWidget);
     scene.checkLayout();
     await scene.tap(find.text('重试'));
     expect(scene.workspace.searches.last.$2, ['alpha']);
-    expect(find.text('可用'), findsOneWidget);
+    expect(find.text('1项匹配'), findsOneWidget);
     expect(scene.workspace.verifications, isEmpty);
-    await scene.tap(find.text('验证'));
+    await scene.tap(find.text('进行验证'));
     expect(scene.workspace.verifications, ['beta']);
     expect(find.text('验证中'), findsOneWidget);
     debugCampusOsOverride = CampusOs.android;
@@ -446,7 +526,7 @@ void sourceTests() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await scene.frame();
     expect(scene.workspace.searches.last.$2, ['beta']);
-    expect(find.text('可用'), findsNWidgets(2));
+    expect(find.text('1项匹配'), findsNWidgets(2));
     expect(find.text('合成正片'), findsNothing);
     scene.checkLayout();
   });
@@ -460,7 +540,7 @@ void sourceTests() {
     stream.add(_hit('beta', captcha: true));
     await scene.frame();
     expect(find.text('需验证'), findsOneWidget);
-    await scene.tap(find.text('验证'));
+    await scene.tap(find.text('进行验证'));
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
@@ -475,7 +555,7 @@ void sourceTests() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await scene.frame();
     expect(scene.workspace.searches.last.$2, ['beta']);
-    expect(find.text('可用'), findsNWidgets(2));
+    expect(find.text('1项匹配'), findsNWidgets(2));
   });
 
   testWidgets('Android 验证期间退后台且未完成验证时取消并发搜索，回前台无永久转圈', (tester) async {
@@ -486,7 +566,7 @@ void sourceTests() {
     await scene.open();
     hanging.add(_hit('beta', captcha: true));
     await scene.frame();
-    await scene.tap(find.text('验证'));
+    await scene.tap(find.text('进行验证'));
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
@@ -511,7 +591,7 @@ void sourceTests() {
     await scene.open();
     stream.add(_hit('beta', captcha: true));
     await scene.frame();
-    await scene.tap(find.text('验证'));
+    await scene.tap(find.text('进行验证'));
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
@@ -533,7 +613,7 @@ void sourceTests() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await scene.frame();
     expect(scene.workspace.searches.last.$2, ['beta']);
-    expect(find.text('可用'), findsOneWidget);
+    expect(find.text('1项匹配'), findsOneWidget);
     expect(find.text('已停止'), findsOneWidget);
   });
 
@@ -545,7 +625,7 @@ void sourceTests() {
     await scene.open();
     stream.add(_hit('beta', captcha: true));
     await scene.frame();
-    await scene.tap(find.text('验证'));
+    await scene.tap(find.text('进行验证'));
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     await scene.frame();
     expect(stream.hasListener, isTrue);
@@ -569,7 +649,7 @@ void sourceTests() {
     await scene.tap(find.text('合成正片'));
     expect(find.text('需验证'), findsOneWidget);
     expect(scene.workspace.verifications, isEmpty);
-    await scene.tap(find.text('验证'));
+    await scene.tap(find.text('进行验证'));
     scene.workspace.challengeChapters = false;
     scene.workspace.verify.complete(true);
     await scene.frame();
@@ -595,7 +675,7 @@ void sourceTests() {
     second.add(const AnimeSourceHit(sourceId: 'beta', status: AnimeSourceStatus.rateLimited));
     await second.close();
     await scene.frame();
-    expect(find.text('未允许访问'), findsOneWidget);
+    expect(find.text('联网受限'), findsOneWidget);
     expect(find.text('限流'), findsOneWidget);
     final third = scene.workspace.holdSearch();
     await scene.tap(find.text('搜索全部'));
@@ -603,7 +683,7 @@ void sourceTests() {
     third.add(const AnimeSourceHit(sourceId: 'beta', status: AnimeSourceStatus.noMatch));
     await third.close();
     await scene.frame();
-    expect(find.text('打不开'), findsOneWidget);
+    expect(find.text('不可达'), findsOneWidget);
     expect(find.text('没有这部番'), findsOneWidget);
   });
 
@@ -616,7 +696,7 @@ void sourceTests() {
     expect(scene.workspace.chaptersCancelled, isTrue);
     scene.workspace.holdChapters = false;
     await scene.tap(find.text('合成正片'));
-    await scene.tap(find.text('第2集'));
+    await scene.tap(_episode(2));
     expect(scene.played.single.sourceId, 'beta');
     expect(scene.played.single.episodeIndex, 1);
   });
@@ -624,12 +704,16 @@ void sourceTests() {
   testWidgets('目标集跨段定位，只有同类型唯一集号可补齐真实分集编号', (tester) async {
     final scene = _Scene(tester);
     await scene.open(width: 360, scale: 1.3, target: target);
-    expect(find.textContaining('第 95 集'), findsOneWidget);
+    expect(find.textContaining('第95集'), findsOneWidget);
     await scene.episodes();
-    expect(find.text('第95集').hitTestable(), findsOneWidget);
+    expect(_episode(95).hitTestable(), findsOneWidget);
     final semantics = tester.widget<Semantics>(find.byKey(const ValueKey((0, 94))));
     expect(semantics.properties.selected, isTrue);
-    await scene.tap(find.text('第95集'));
+    expect(semantics.properties.label, contains('目标集'));
+    final number = find.descendant(of: _episode(95), matching: find.text('95'));
+    expect(tester.widget<Text>(number).style?.color, CampusPalette.of(tester.element(number)).primary);
+    expect(scene.workspace.trackingReads.single.$2, {for (var i = 51; i <= 100; i++) 'ep:main:$i'});
+    await scene.tap(_episode(95));
     expect(scene.played.single.episodeId, 'ep:main:95');
     expect(scene.played.single.episode.bangumiEpisodeId, 295);
     expect(scene.workspace.persistedEpisodes.single.bangumiEpisodeId, 295);
@@ -668,7 +752,7 @@ void sourceTests() {
         },
       );
       await scene.episodes();
-      await scene.tap(find.text('第1集'));
+      await scene.tap(_episode(1));
       expect(scene.service.cancelPlayback, isNotNull);
       expect(scene.service.preparationCancelled, isFalse);
       await scene.tap(find.byTooltip(close ? '关闭选源' : '返回匹配'));
@@ -681,7 +765,7 @@ void sourceTests() {
       } else {
         await scene.tap(find.text('源乙'));
         await scene.tap(find.text('合成正片'));
-        await scene.tap(find.text('第2集'));
+        await scene.tap(_episode(2));
         expect(scene.played.single.sourceId, 'beta');
         expect(scene.played.single.episodeIndex, 1);
       }
@@ -697,7 +781,7 @@ void sourceTests() {
       tester.element(find.byType(AnimeSourceSheet)),
       AnimePlayLaunchRequest(subject: _subject, sourceId: 'beta', episodeId: 'ep:main:3'),
     );
-    await scene.tap(find.text('第1集'));
+    await scene.tap(_episode(1));
     await scene.tap(find.byTooltip('返回匹配'));
     expect(scene.service.preparationCancelled, isFalse);
     waiting.complete();
@@ -721,10 +805,11 @@ void sourceTests() {
     await scene.open(target: target, incognito: true);
     expect(scene.service.settings.incognito, isTrue);
     await scene.episodes();
-    await scene.tap(find.text('第95集'));
+    await scene.tap(_episode(95));
     expect(scene.played.single.episodeId, 'ep:main:95');
     expect(scene.workspace.persistedEpisodes, isEmpty);
     expect(scene.workspace.writes, isEmpty);
+    expect(scene.workspace.trackingReads, isEmpty);
   });
 
   testWidgets('自动浏览关闭时先列出已下载，显式联网后才发起搜索', (tester) async {
@@ -751,7 +836,7 @@ void sourceTests() {
     expect(scene.workspace.searches, isEmpty);
     await scene.tap(find.text('联网搜源'));
     expect(scene.workspace.searches, hasLength(1));
-    expect(find.text('可用'), findsNWidgets(2));
+    expect(find.text('1项匹配'), findsNWidgets(2));
   });
 
   testWidgets('窄屏大字且无离线成品时空态保留联网搜源', (tester) async {
@@ -815,9 +900,9 @@ void sourceTests() {
     expect(tester.getTopLeft(alpha).dy, lessThan(tester.getTopLeft(beta).dy));
     stream.add(_hit('beta'));
     await scene.frame();
-    expect(find.descendant(of: beta, matching: find.textContaining('1 项匹配')), findsOneWidget);
-    expect(find.descendant(of: alpha, matching: find.textContaining('1 项匹配')), findsNothing);
-    expect(find.text('停止搜索'), findsOneWidget);
+    expect(find.descendant(of: beta, matching: find.text('1项匹配')), findsOneWidget);
+    expect(find.descendant(of: alpha, matching: find.text('1项匹配')), findsNothing);
+    expect(find.text('停止'), findsOneWidget);
     stream.add(_hit('alpha', captcha: true));
     await stream.close();
     await scene.frame();
@@ -831,14 +916,14 @@ void sourceTests() {
     final stream = scene.workspace.holdSearch();
     await scene.open();
     expect(stream.hasListener, isTrue);
-    await scene.tap(find.text('停止搜索'));
+    await scene.tap(find.text('停止'));
     expect(stream.hasListener, isFalse);
     stream.add(_hit('alpha', captcha: true));
     await stream.close();
     await scene.tap(find.text('搜索全部'));
     expect(scene.workspace.searches, hasLength(2));
     expect(find.textContaining('需验证'), findsNothing);
-    expect(find.textContaining('1 项匹配'), findsNWidgets(2));
+    expect(find.text('1项匹配'), findsNWidgets(2));
   });
 
   testWidgets('后台切换撤销搜索，返回前台不会自动重发', (tester) async {
@@ -891,7 +976,7 @@ void sourceTests() {
     stream.add(_hit('alpha', captcha: true));
     await scene.frame();
     expect(find.textContaining('需验证'), findsOneWidget);
-    await scene.tap(find.byTooltip('为源甲改词重搜'));
+    await scene.menu('源甲', '改词重搜');
     await scene.tap(find.text('星海拾光'));
     await scene.tap(find.text('重搜'));
     expect(scene.workspace.searches.last.$1, '星海拾光');
@@ -901,20 +986,20 @@ void sourceTests() {
     await stream.close();
     await scene.frame();
     expect(find.textContaining('需验证'), findsNothing);
-    expect(find.textContaining('1 项匹配'), findsNWidgets(2));
+    expect(find.text('1项匹配'), findsNWidgets(2));
   });
 
   testWidgets('关闭弹层通知片源测速停止，晚回结果不再触发重绘', (tester) async {
     final scene = _Scene(tester);
     scene.workspace.holdProbe = true;
     await scene.open();
-    await scene.tap(find.byTooltip('为源乙测速'));
+    await scene.menu('源乙', '测速');
     expect(scene.workspace.probes, ['beta']);
     expect(scene.workspace.probeCancelled, isFalse);
     await tester.binding.handlePopRoute();
     await scene.frame();
     expect(scene.workspace.probeCancelled, isTrue);
-    expect(find.textContaining('48 ms'), findsNothing);
+    expect(_milliseconds, findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -924,18 +1009,17 @@ void sourceTests() {
     await scene.open();
     await scene.episodes();
     expect(scene.workspace.chaptersCancelled, isFalse);
-    await scene.tap(find.bySemanticsLabel('番源操作'));
-    await scene.tap(find.text('关闭选源'));
+    await scene.tap(find.byTooltip('关闭选源'));
     expect(find.byType(CampusSheetPanel), findsNothing);
     expect(scene.workspace.chaptersCancelled, isTrue);
-    expect(find.text('第1集'), findsNothing);
+    expect(_episode(1), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
   testWidgets('改词只重新查询当前来源，别名可回填后再修改', (tester) async {
     final scene = _Scene(tester);
     await scene.open();
-    await scene.tap(find.byTooltip('为源甲改词重搜'));
+    await scene.menu('源甲', '改词重搜');
     await scene.tap(find.text('星海拾光'));
     final input = find.byType(EditableText);
     expect(tester.widget<EditableText>(input).controller.text, '星海拾光');
@@ -946,33 +1030,156 @@ void sourceTests() {
     expect(scene.workspace.searches.last.$2, ['alpha']);
   });
 
-  testWidgets('已签名片源体检展示本次 RTT 与健康状态', (tester) async {
+  testWidgets('搜源和验证不显示耗时，测速只汇总可达线路，全部阶段行高和顺序稳定', (tester) async {
     final scene = _Scene(tester);
-    await scene.open();
-    await scene.tap(find.byTooltip('为源乙测速'));
+    final stream = scene.workspace.holdSearch();
+    await scene.open(width: 320, scale: 1.3);
+    final first = _sourceCard('alpha');
+    final second = _sourceCard('beta');
+    final height = tester.getSize(first).height;
+    expect(height, greaterThanOrEqualTo(72));
+    void checkRows() {
+      expect(tester.getSize(first).height, height);
+      expect(tester.getSize(second).height, height);
+      expect(tester.getTopLeft(first).dy, lessThan(tester.getTopLeft(second).dy));
+      scene.checkLayout();
+    }
+
+    checkRows();
+    await tester.pump(const Duration(milliseconds: 523));
+    stream.add(_hit('alpha'));
+    stream.add(_hit('beta', captcha: true));
+    await stream.close();
+    await scene.frame();
+    checkRows();
+    expect(_milliseconds, findsNothing);
+    expect(find.byType(EndpointHealthPill), findsNothing);
+    await scene.tap(find.text('进行验证'));
+    checkRows();
+    scene.workspace.verify.complete(true);
+    await scene.frame();
+    checkRows();
+    expect(find.text('1项匹配'), findsNWidgets(2));
+    expect(_milliseconds, findsNothing);
+    expect(scene.workspace.probes, isEmpty);
+    final pending = scene.workspace.pendingProbe = Completer<void>();
+    await scene.menu('源乙', '测速');
+    checkRows();
+    expect(_milliseconds, findsNothing);
+    pending.complete();
+    await scene.frame();
+    checkRows();
+    expect(find.text('48ms'), findsOneWidget);
+    expect(_milliseconds, findsOneWidget);
+    expect(find.descendant(of: second, matching: find.byType(EndpointHealthPill)), findsOneWidget);
     expect(scene.workspace.probes, ['beta']);
-    expect(find.textContaining('48 ms'), findsOneWidget);
-    expect(find.text('可用'), findsNWidgets(3));
-    expect(find.text('超时'), findsOneWidget);
-    expect(find.byTooltip('为源甲测速'), findsNothing);
   });
 
-  testWidgets('分集网格按 50 或 100 集分段，倒序播放按原始位置传集号', (tester) async {
+  testWidgets('测速和搜索各自保留状态，测速全失败仍可查线路且没有耗时读数', (tester) async {
+    final scene = _Scene(tester);
+    final workspace = scene.workspace;
+    final stream = workspace.holdSearch();
+    await scene.open();
+    stream.add(_hit('alpha'));
+    stream.add(_hit('beta', captcha: true));
+    await stream.close();
+    await scene.frame();
+    await scene.menu('源乙', '测速');
+    final row = _sourceCard('beta');
+    expect(find.descendant(of: row, matching: find.text('需验证')), findsOneWidget);
+    expect(find.descendant(of: row, matching: find.text('48ms')), findsOneWidget);
+    expect(workspace.verifications, isEmpty);
+    workspace.measurements = const [
+      (id: 'main', health: AnimeRouteHealth.timeout, rttMs: 4000),
+      (id: 'backup', health: AnimeRouteHealth.unavailable, rttMs: 220),
+    ];
+    await scene.menu('源乙', '测速');
+    expect(_milliseconds, findsNothing);
+    expect(find.descendant(of: row, matching: find.text('需验证')), findsOneWidget);
+    await scene.tap(find.text('进行验证'));
+    workspace.verify.complete(true);
+    await scene.frame();
+    expect(find.descendant(of: row, matching: find.text('1项匹配')), findsOneWidget);
+    expect(find.descendant(of: row, matching: find.text('超时')), findsOneWidget);
+    await scene.tap(find.byType(EndpointHealthPill));
+    final sheet = find.byType(EndpointRouteSheet);
+    expect(find.descendant(of: sheet, matching: find.text('不可达')), findsOneWidget);
+    expect(_milliseconds, findsNothing);
+    expect(workspace.probes, ['beta', 'beta']);
+    expect(workspace.verifications, ['beta']);
+  });
+
+  testWidgets('诊断只读单次 UTC 测量，重新打开不刷新、不切线，撤权连同子弹层一起回收', (tester) async {
     final scene = _Scene(tester);
     await scene.open();
+    await scene.menu('源乙', '测速');
+    final pill = find.byType(EndpointHealthPill);
+    final at = tester.widget<EndpointHealthPill>(pill).snapshot.probedAt!;
+    expect(at.isUtc, isTrue);
+    for (var i = 0; i < 2; i++) {
+      await scene.tap(pill);
+      final sheet = find.byType(EndpointRouteSheet);
+      final diagnostic = tester.widget<EndpointRouteSheet>(sheet);
+      expect(diagnostic.diagnostic, '');
+      expect(diagnostic.subtitle, '源乙');
+      expect([
+        diagnostic.onSelect, diagnostic.onProbe, diagnostic.onProbeOne, diagnostic.onReset,
+        diagnostic.onCancel, diagnostic.onEdit, diagnostic.onVerify,
+      ], everyElement(isNull));
+      final group = diagnostic.groups.single;
+      expect(group.scope, EndpointScope.animeSource);
+      expect(group.currentCandidateId, isNull);
+      expect(group.selectionRevision, 0);
+      expect(group.selectionOrigin, EndpointSelectionOrigin.auto);
+      expect(group.lastProbedAt, at);
+      expect(group.candidates.map((c) => c.probedAt), everyElement(at));
+      expect(group.candidates.map((c) => c.candidateId), ['main', 'backup', 'other']);
+      expect(group.candidates.map((c) => c.rttMs), [901, null, 48]);
+      expect(group.candidates.map((c) => c.isRecommended), everyElement(isFalse));
+      expect(find.descendant(of: sheet, matching: find.text('超时')), findsOneWidget);
+      expect(find.descendant(of: sheet, matching: _milliseconds), findsNWidgets(2));
+      if (i == 0) {
+        await tester.binding.handlePopRoute();
+        await scene.frame();
+        expect(tester.widget<EndpointHealthPill>(pill).snapshot.probedAt, at);
+      }
+    }
+    scene.service.dismissPages();
+    await scene.frame();
+    expect(find.byType(EndpointRouteSheet, skipOffstage: false), findsNothing);
+    expect(find.byType(AnimeSourceSheet, skipOffstage: false), findsNothing);
+    expect(scene.workspace.probes, ['beta']);
+    expect(scene.workspace.searches, hasLength(1));
+    expect(scene.workspace.chapters, isEmpty);
+    expect(scene.workspace.verifications, isEmpty);
+    expect(scene.workspace.writes, isEmpty);
+  });
+
+  testWidgets('分集网格固定每段 50 集，倒序播放按原始位置传集号', (tester) async {
+    await loadCampusFonts(tester);
+    final scene = _Scene(tester);
+    await scene.open(width: 320, scale: 1.3);
     await scene.episodes();
     expect(find.text('1–50'), findsOneWidget);
+    final sort = tester.getRect(find.text('倒序'));
+    final download = tester.getRect(find.text('批量下载'));
+    expect(download.height, sort.height);
+    expect(download.center.dy, sort.center.dy);
+    expect(download.left, greaterThan(sort.right));
     await scene.tap(find.text('51–100'));
-    expect(find.text('第51集'), findsOneWidget);
-    expect(find.text('第1集'), findsNothing);
-    await scene.tap(find.text('100 集'));
-    expect(find.text('1–100'), findsOneWidget);
+    expect(_episode(51), findsOneWidget);
+    expect(_episode(1), findsNothing);
+    expect(find.text('100 集'), findsNothing);
+    expect(find.text('101–115'), findsOneWidget);
+    expect(scene.workspace.trackingReads.map((entry) => entry.$2.length), [50, 50]);
     await tester.drag(find.byType(CustomScrollView), const Offset(0, -550));
     await scene.frame();
-    expect(find.text('第1集').hitTestable(), findsNothing);
+    expect(_episode(51).hitTestable(), findsNothing);
     await scene.tap(find.text('倒序'));
-    expect(find.text('第115集').hitTestable(), findsOneWidget);
-    await scene.tap(find.text('第114集'));
+    expect(_episode(115).hitTestable(), findsOneWidget);
+    expect(scene.workspace.trackingReads.map((entry) => entry.$2.length), [50, 50, 15]);
+    expect(tester.widget<Semantics>(_episode(114)).properties.label, contains('第114集'));
+    await scene.tap(_episode(114));
     expect(scene.played.single.subject.subjectId, _subject.subjectId);
     expect(scene.played.single.sourceId, 'alpha');
     expect(scene.played.single.sourceRef, 'ref-alpha');
@@ -982,11 +1189,190 @@ void sourceTests() {
     expect(scene.played.single.road!.episodes[113].name, '第114集');
   });
 
+  testWidgets('窄屏四列按本段读取进度，已看和半看并存，已下载复核离线五元组', (tester) async {
+    final workspace = _IndexedWorkspace();
+    final scene = _Scene(tester, workspace: workspace);
+    final changes = workspace.changes = StreamController<void>.broadcast();
+    addTearDown(changes.close);
+    final digest = animeSourceRefDigest('ref-alpha');
+    workspace.indexed.addAll([
+      ('sky', 'ep:main:1', 'alpha', 'road:0', digest),
+      ('sky', 'ep:main:2', 'alpha', 'road:0', animeSourceRefDigest('other')),
+      ('sky', 'ep:main:3', 'alpha', 'road:1', digest),
+      ('sky', 'ep:main:4', 'beta', 'road:0', digest),
+      ('sea', 'ep:main:5', 'alpha', 'road:0', digest),
+    ]);
+    workspace.progress['ep:main:1'] = AnimeWatchProgress(
+      subjectId: 'sky',
+      episodeId: 'ep:main:1',
+      seasonId: 's2',
+      completed: true,
+      playbackCompleted: false,
+      positionMs: 30000,
+      durationMs: 60000,
+      updatedAt: DateTime.utc(2026),
+    );
+    await scene.open(width: 320, scale: 1.3);
+    await scene.episodes();
+    expect(workspace.identityReads.single, workspace.trackingReads.single.$2);
+    expect(workspace.trackingReads.single.$1, 'sky');
+    expect(workspace.trackingReads.single.$2, {for (var i = 1; i <= 50; i++) 'ep:main:$i'});
+    final first = tester.getRect(_episode(1));
+    expect(first.width, greaterThanOrEqualTo(64));
+    expect(first.height, greaterThanOrEqualTo(48));
+    for (var n = 2; n <= 4; n++) {
+      final rect = tester.getRect(_episode(n));
+      expect(rect.top, first.top);
+      expect(rect.left - tester.getRect(_episode(n - 1)).right, 4);
+    }
+    expect(tester.getRect(_episode(5)).top, greaterThan(first.bottom));
+    expect(find.descendant(of: _episode(1), matching: find.byIcon(CampusIcons.resume)), findsNothing);
+    expect(find.descendant(of: _episode(1), matching: find.byIcon(CampusIcons.check)), findsOneWidget);
+    final download = find.descendant(of: _episode(1), matching: find.byIcon(CampusIcons.download));
+    expect(tester.widget<Icon>(download).size, 12);
+    final progress = find.descendant(of: _episode(1), matching: find.byType(AnimeProgressLine));
+    expect(tester.widget<AnimeProgressLine>(progress).value, .5);
+    expect(tester.getSize(progress).height, 3);
+    String label(int episode, {int road = 0}) =>
+        tester.widget<Semantics>(_episode(episode, road: road)).properties.label!;
+    expect(label(1), allOf(contains('第1集'), contains('看过'), contains('已下载')));
+    for (var n = 2; n <= 5; n++) {
+      expect(label(n), isNot(contains('已下载')));
+    }
+    workspace.indexed.remove(('sky', 'ep:main:1', 'alpha', 'road:0', digest));
+    changes.add(null);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    await scene.frame();
+    expect(label(1), isNot(contains('已下载')));
+    expect(workspace.trackingReads, hasLength(1));
+    await scene.tap(find.text('备用线'));
+    expect(label(3, road: 1), contains('已下载'));
+    expect(workspace.trackingReads.map((read) => read.$2.length), [50, 6]);
+    scene.checkLayout();
+    await scene.tap(find.byTooltip('关闭选源'));
+    expect(changes.hasListener, isFalse);
+  });
+
+  testWidgets('旧下载端口只承认同线路同摘要的成品，迟到的进度不能覆盖新线路', (tester) async {
+    final scene = _Scene(tester);
+    final workspace = scene.workspace;
+    final waiting = workspace.pendingProgress = Completer<Map<String, AnimeWatchProgress?>>();
+    workspace.downloadTasks.addAll([
+      for (final (index, state, digest) in [
+        (1, AnimeDownloadState.completed, 'ref-alpha'),
+        (2, AnimeDownloadState.running, 'ref-alpha'),
+        (3, AnimeDownloadState.completed, 'another'),
+      ])
+        AnimeDownloadItem(
+          taskKey: 't$index',
+          subject: _subject,
+          episodeId: 'ep:main:$index',
+          episodeTitle: '第$index集',
+          sourceId: 'alpha',
+          roadKey: 'road:1',
+          sourceDigest: animeSourceRefDigest(digest),
+          state: state,
+        ),
+    ]);
+    await scene.open();
+    await scene.episodes();
+    expect(tester.widget<Semantics>(_episode(1)).properties.label, isNot(contains('已下载')));
+    await scene.tap(find.text('备用线'));
+    waiting.complete({
+      'ep:main:1': AnimeWatchProgress(
+        subjectId: 'sky', episodeId: 'ep:main:1', completed: true, updatedAt: DateTime.utc(2026),
+      ),
+    });
+    await scene.frame();
+    expect(workspace.trackingReads, hasLength(2));
+    final first = tester.widget<Semantics>(_episode(1, road: 1));
+    expect(first.properties.label, contains('已下载'));
+    expect(first.properties.label, isNot(contains('看过')));
+    for (var n = 2; n <= 3; n++) {
+      expect(tester.widget<Semantics>(_episode(n, road: 1)).properties.label, isNot(contains('已下载')));
+    }
+  });
+
+  testWidgets('多季首次选集按已存第二季显示进度、起播和入队', (tester) async {
+    final workspace = _MultiSeasonWorkspace();
+    workspace.progress['ep:main:13'] = AnimeWatchProgress(
+      subjectId: 'sky', episodeId: 'ep:main:13', seasonId: 's2', positionMs: 60000,
+      durationMs: 1200000, updatedAt: DateTime.utc(2026),
+    );
+    final scene = _Scene(tester, workspace: workspace);
+    await scene.open();
+    await scene.episodes();
+    expect(workspace.identityReads.single, {for (var i = 1; i <= 50; i++) 'ep:main:$i'});
+    expect(workspace.trackingReads.single.$2, workspace.identityReads.single);
+    expect(tester.widget<Semantics>(_episode(13)).properties.label, contains('看到 60 秒'));
+    await scene.tap(_episode(13));
+    expect(scene.played.single.episode.seasonId, 's2');
+    await scene.tap(find.text('批量下载'));
+    await scene.tap(_episode(13));
+    await scene.tap(find.text('加入下载（1）'));
+    expect(workspace.downloadSeasons, ['s2']);
+  });
+
+  testWidgets('读进度期间改为无痕会丢弃迟到结果，关闭无痕后排除同号跨季记录', (tester) async {
+    final scene = _Scene(tester);
+    final workspace = scene.workspace;
+    final waiting = workspace.pendingProgress = Completer<Map<String, AnimeWatchProgress?>>();
+    for (final number in [1, 2, 3]) {
+      final id = 'ep:main:$number';
+      workspace.progress[id] = AnimeWatchProgress(
+        subjectId: 'sky',
+        episodeId: id,
+        seasonId: number == 1 ? 's2' : 's1',
+        completed: true,
+        updatedAt: DateTime.utc(2026),
+      );
+    }
+    await scene.open();
+    await scene.episodes();
+    expect(await scene.service.setIncognito(true), isTrue);
+    waiting.complete(workspace.progress);
+    await scene.frame();
+    expect(workspace.trackingReads, hasLength(1));
+    expect(tester.widget<Semantics>(_episode(1)).properties.label, isNot(contains('看过')));
+    expect(await scene.service.setIncognito(false), isTrue);
+    await scene.frame();
+    expect(workspace.trackingReads, hasLength(2));
+    expect(tester.widget<Semantics>(_episode(1)).properties.label, contains('看过'));
+    expect(tester.widget<Semantics>(_episode(2)).properties.label, contains('看过'));
+    expect(tester.widget<Semantics>(_episode(3)).properties.label, isNot(contains('看过')));
+    await scene.tap(_episode(2));
+    expect(scene.played.single.episode.seasonId, 's1');
+  });
+
+  testWidgets('重号与缺号保留来源内身份，长分集名按段重排并保留完整提示与读屏', (tester) async {
+    final scene = _Scene(tester);
+    const title = '终章 云端车站的最后一封来信';
+    const road = rule.AnimeRuleRoad('剧场版', [
+      rule.AnimeRuleEpisode('前篇', '', 1, rule.AnimeEpisodeKind.regular),
+      rule.AnimeRuleEpisode('后篇', '', 1, rule.AnimeEpisodeKind.regular),
+      rule.AnimeRuleEpisode(title, '', null, rule.AnimeEpisodeKind.unknown),
+    ]);
+    scene.workspace.roads = [road];
+    await scene.open(width: 320, scale: 1.3);
+    await scene.episodes();
+    final ids = scene.workspace.trackingReads.single.$2;
+    expect(ids, hasLength(3));
+    expect(ids, everyElement(startsWith('src:')));
+    expect(tester.getCenter(_episode(2)).dy, greaterThan(tester.getCenter(_episode(1)).dy));
+    expect(find.descendant(of: _episode(3), matching: find.byTooltip(title)), findsOneWidget);
+    expect(tester.widget<Semantics>(_episode(3)).properties.label, contains(title));
+    await scene.tap(_episode(3));
+    expect(ids, contains(scene.played.single.episodeId));
+    expect(scene.played.single.episode.title, title);
+    scene.checkLayout();
+  });
+
   testWidgets('没注入播放器时选集显示明确提示，不申请下载', (tester) async {
     final scene = _Scene(tester);
     await scene.open(player: false);
     await scene.episodes();
-    await scene.tap(find.text('第1集'));
+    await scene.tap(_episode(1));
     expect(find.text('暂时无法播放'), findsOneWidget);
     expect(find.textContaining('尚未接入动漫播放器'), findsOneWidget);
     expect(scene.workspace.downloads, isEmpty);
@@ -997,11 +1383,11 @@ void sourceTests() {
     await scene.open();
     await scene.episodes();
     await scene.tap(find.text('批量下载'));
-    await scene.tap(find.text('第1集'));
-    await scene.tap(find.text('第2集'));
-    await scene.tap(find.text('第1集'));
+    await scene.tap(_episode(1));
+    await scene.tap(_episode(2));
+    await scene.tap(_episode(1));
     await scene.tap(find.text('51–100'));
-    await scene.tap(find.text('第53集'));
+    await scene.tap(_episode(53));
     await scene.tap(find.text('加入下载（2）'));
     expect(scene.played, isEmpty);
     expect(scene.workspace.downloads, [1, 52]);
@@ -1018,7 +1404,7 @@ void sourceTests() {
     await scene.open(width: 360, scale: 1.3);
     await scene.episodes();
     await scene.tap(find.text('批量下载'));
-    await scene.tap(find.text('第1集'));
+    await scene.tap(_episode(1));
     await scene.tap(find.text('加入下载（1）'));
     expect(find.text('发现旧版下载'), findsOneWidget);
     expect(find.text('另下此版本'), findsOneWidget);
@@ -1036,7 +1422,7 @@ void sourceTests() {
     await scene.open();
     await scene.episodes();
     await scene.tap(find.text('批量下载'));
-    await scene.tap(find.text('第3集'));
+    await scene.tap(_episode(3));
     await scene.tap(find.text('加入下载（1）'));
     await scene.tap(find.byTooltip('返回匹配'));
     pending.complete();
@@ -1051,9 +1437,9 @@ void sourceTests() {
     await scene.open();
     await scene.episodes();
     await scene.tap(find.text('批量下载'));
-    await scene.tap(find.text('第2集'));
+    await scene.tap(_episode(2));
     await scene.tap(find.text('备用线'));
-    await scene.tap(find.text('第3集'));
+    await scene.tap(_episode(3, road: 1));
     await scene.tap(find.text('加入下载（1）'));
     expect(scene.workspace.downloads, [2]);
     expect(scene.workspace.downloadRoads, ['备用线']);
@@ -1087,8 +1473,8 @@ void sourceTests() {
     await scene.open();
     await scene.episodes();
     await scene.tap(find.text('批量下载'));
-    await scene.tap(find.text('第2集'));
-    await scene.tap(find.text('第3集'));
+    await scene.tap(_episode(2));
+    await scene.tap(_episode(3));
     await scene.tap(find.text('加入下载（2）'));
     expect(find.text('已加入 1 集，1 集未加入'), findsOneWidget);
     scene.workspace.rejectIndex = null;
@@ -1096,6 +1482,7 @@ void sourceTests() {
     await scene.frame();
     await scene.tap(find.text('加入下载（1）'));
     expect(scene.workspace.downloads, [1, 2, 2]);
+    expect(tester.widget<Semantics>(_episode(2)).properties.label, isNot(contains('已下载')));
   });
 
   testWidgets('窄屏大字号下选源、重搜、分集和批量选择无文字裁切', (tester) async {
@@ -1108,9 +1495,9 @@ void sourceTests() {
       canProbe: true,
     );
     await scene.open(width: 360, scale: 1.3);
-    await scene.tap(find.byTooltip('为${scene.workspace.sources[1].name}测速'));
+    await scene.menu(scene.workspace.sources[1].name, '测速');
     scene.checkLayout();
-    await scene.tap(find.byTooltip('为源甲改词重搜'));
+    await scene.menu('源甲', '改词重搜');
     scene.checkLayout();
     await scene.tap(find.text('星海拾光'));
     await scene.tap(find.text('重搜'));
@@ -1118,7 +1505,7 @@ void sourceTests() {
     await scene.episodes();
     scene.checkLayout();
     await scene.tap(find.text('批量下载'));
-    await scene.tap(find.text('第1集'));
+    await scene.tap(_episode(1));
     scene.checkLayout();
   });
 }

@@ -9,7 +9,6 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_animated_list.dart';
 import 'package:superxd/theme/campus_empty.dart';
 import 'package:superxd/theme/campus_icons.dart';
-import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_section_header.dart';
@@ -19,6 +18,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/native_glass.dart';
+import 'package:superxd/toolbox/toolbox_mode_strip.dart';
 
 const mangaIconTarget = BoxConstraints.tightFor(width: kMinInteractiveDimension, height: kMinInteractiveDimension);
 
@@ -108,7 +108,6 @@ class MangaModeStrip extends StatefulWidget {
 }
 
 class _MangaModeStripState extends State<MangaModeStrip> {
-  static const _iconSize = 16.0;
   bool? _closingIncognito;
 
   Future<void> _close(MangaShellHost host, {required bool incognito}) async {
@@ -125,129 +124,21 @@ class _MangaModeStripState extends State<MangaModeStrip> {
     }
   }
 
-  Widget _pill(BuildContext context, MangaShellHost host, TextStyle style, String title, {
-    required bool incognito,
-    required bool followed,
-  }) {
-    final palette = CampusPalette.of(context);
-    final color = incognito ? palette.attentionText : palette.accentText;
-    final label = incognito ? '无痕模式' : '仅限已下载';
-    // 仅底色让出胶囊间距和末端留白，正文与关闭按钮始终各占一格。
-    final extra = followed ? CampusGap.small : CampusGap.large;
-    return Stack(
-      children: [
-        PositionedDirectional(
-          start: 0, end: extra, top: CampusGap.small, bottom: CampusGap.small,
-          child: DecoratedBox(
-            key: ValueKey('manga-mode-$label'),
-            decoration: ShapeDecoration(
-              shape: const StadiumBorder(),
-              color: incognito ? palette.attention.withValues(alpha: .14) : palette.selectedFill,
-            ),
-          ),
-        ),
-        Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Semantics(
-              button: true,
-              child: InkWell(
-                customBorder: const StadiumBorder(),
-                onTap: _closingIncognito == null ? () => host.openModeSetting(incognito: incognito) : null,
-                child: Container(
-                  height: kMinInteractiveDimension,
-                  constraints: const BoxConstraints(minWidth: kMinInteractiveDimension),
-                  padding: const EdgeInsetsDirectional.only(start: CampusGap.medium),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    spacing: CampusGap.tight,
-                    children: [
-                      CampusIcon(incognito ? CampusIcons.hatGlasses : CampusIcons.download, size: _iconSize, color: color),
-                      Text(title, style: style, semanticsLabel: label, maxLines: 1),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            SizedBox.square(
-              dimension: kMinInteractiveDimension,
-              child: IconButton(
-                tooltip: '关闭$label',
-                padding: EdgeInsetsDirectional.only(end: followed ? CampusGap.small : CampusGap.section),
-                onPressed: _closingIncognito == null ? () => _close(host, incognito: incognito) : null,
-                icon: _closingIncognito == incognito
-                    ? CampusLoader(size: _iconSize, color: color, delay: Duration.zero)
-                    : CampusIcon(CampusIcons.close, size: _iconSize, color: color),
-              ),
-            ),
-          ],
-        ),
-      ],
-    );
-  }
-
-  Widget _modes(MangaShellHost host, {required bool incognito, required bool downloaded}) => SafeArea(
-    top: false, bottom: false,
-    child: MediaQuery.withClampedTextScaling(
-      maxScaleFactor: 1.3,
-      child: LayoutBuilder(
-        builder: (context, bounds) {
-          final style = Theme.of(context).textTheme.bodyMedium!.copyWith(color: CampusPalette.of(context).onSurface);
-          final both = incognito && downloaded;
-          double width(String title) {
-            final body = CampusGap.medium + _iconSize + CampusGap.tight + campusTextWidth(context, title, style: style);
-            return math.max(body, kMinInteractiveDimension) + kMinInteractiveDimension;
-          }
-          double total(String title) => CampusGap.large +
-              (incognito ? width(title) : 0) + (downloaded ? width('仅限已下载') : 0);
-          final name = both && total('无痕模式') > bounds.maxWidth ? '无痕' : '无痕模式';
-          final row = Padding(
-            padding: const EdgeInsetsDirectional.only(start: CampusGap.large),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (incognito) _pill(context, host, style, name, incognito: true, followed: both),
-                if (downloaded) _pill(context, host, style, '仅限已下载', incognito: false, followed: false),
-              ],
-            ),
-          );
-          return total(name) > bounds.maxWidth
-              ? SingleChildScrollView(scrollDirection: Axis.horizontal, child: row)
-              : Align(alignment: AlignmentDirectional.centerStart, heightFactor: 1, child: row);
-        },
-      ),
-    ),
-  );
-
   @override
   Widget build(BuildContext context) {
     final host = widget.host;
     if (host == null) return widget.child;
-    final downloaded = host.downloadedOnly == true;
-    final enabled = host.incognito || downloaded;
-    final modes = enabled ? _modes(host, incognito: host.incognito, downloaded: downloaded) : null;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (MediaQuery.disableAnimationsOf(context))
-          modes ?? const SizedBox.shrink()
-        else
-          AnimatedSwitcher(
-            duration: const Duration(milliseconds: 200),
-            transitionBuilder: (child, animation) => SizeTransition(
-              sizeFactor: animation, alignment: Alignment.topCenter, child: child,
-            ),
-            layoutBuilder: (current, previous) => Stack(
-              children: [
-                for (final old in previous)
-                  ExcludeSemantics(child: ExcludeFocus(child: IgnorePointer(child: old))),
-                ?current,
-              ],
-            ),
-            child: modes,
-          ),
-        Expanded(child: widget.child),
-      ],
+    return ToolboxModeStrip(
+      keyPrefix: 'manga-mode',
+      incognito: host.incognito,
+      downloadedOnly: host.downloadedOnly == true,
+      closingIncognito: _closingIncognito == true,
+      closingDownloaded: _closingIncognito == false,
+      onOpenIncognito: () => host.openModeSetting(incognito: true),
+      onOpenDownloaded: () => host.openModeSetting(incognito: false),
+      onCloseIncognito: () => _close(host, incognito: true),
+      onCloseDownloaded: () => _close(host, incognito: false),
+      child: widget.child,
     );
   }
 }

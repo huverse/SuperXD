@@ -5,13 +5,16 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/anime_catalog.dart' show AnimeGatewayError;
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_refresh.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_airing_card.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_follow_sheet.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
@@ -82,6 +85,7 @@ class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
   bool autoBrowseAllowed = true;
   bool calendarCancelled = false;
   bool holdSeason = false;
+  Completer<void>? holdRefresh;
   bool partial = false;
   bool? manualCalendar;
   bool? refreshCalendar;
@@ -147,6 +151,7 @@ class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
     calendars.add((year, quarter));
     manualCalendar = userInitiated;
     refreshCalendar = refresh;
+    if (refresh) await holdRefresh?.future;
     if (failure case final error?) throw error;
     if (year != null && holdSeason) {
       unawaited(cancel?.then<void>((_) => calendarCancelled = true));
@@ -163,6 +168,41 @@ class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
       );
     }
     return AnimeCatalogCalendar(week, source: AnimeCatalogSource.next);
+  }
+}
+
+/// 这部番不在摘要或历史首页里。只有批查工作区才能拿到真实进度。
+class _DeepHistory extends _Browse {
+  final reads = <Set<String>>[];
+  final deep = _entry(91, '海风');
+  final unseen = _entry(92, '清晨');
+  bool changeRoad = false;
+  Completer<void>? holdRead;
+
+  _DeepHistory() {
+    week[1] = [deep, unseen, _flower];
+  }
+
+  @override
+  Future<Map<String, AnimeTimelineProgress>> loadTimelineProgress(Set<String> subjectIds) async {
+    reads.add(subjectIds);
+    if (!subjectIds.contains(deep.subjectId)) return const {};
+    final latest = AnimeWatchProgress(
+      subject: deep, subjectId: deep.subjectId, seasonId: 'first', episodeId: 'ep:4',
+      sourceId: 'source', roadKey: 'road:3', episodeNumber: 4,
+      updatedAt: _monday.subtract(const Duration(days: 60)), completed: true,
+      nextEpisode: AnimeEpisode(
+        subjectId: deep.subjectId, seasonId: 'first', episodeId: 'ep:5', episodeNumber: 5,
+      ),
+    );
+    final target = AnimeWatchProgress(
+      subject: deep, subjectId: deep.subjectId, seasonId: 'first', episodeId: 'ep:5',
+      sourceId: latest.sourceId, roadKey: changeRoad ? 'road:2' : latest.roadKey,
+      episodeNumber: 5, updatedAt: latest.updatedAt,
+    );
+    final pending = holdRead;
+    if (pending != null) await pending.future;
+    return {deep.subjectId: (latest: latest, resume: target)};
   }
 }
 
@@ -231,7 +271,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       final texts = tester.widgetList<Text>(find.descendant(of: _day(1), matching: find.byType(Text)));
-      expect(texts.map((item) => item.data), ['今天', '11']);
+      expect(texts.map((item) => item.data), ['今天', '11部']);
       for (final text in texts) {
         final light = text.style!.color!.computeLuminance();
         final dark = palette.accent.computeLuminance();
@@ -240,11 +280,31 @@ void main() {
     }
   });
 
+  testWidgets('星期条扣除两侧留白，359dp 仍能横滚，未选今天两行均用导航强调色', (tester) async {
+    await _pump(tester, _Browse(), width: 320, scale: 1);
+    await _tap(tester, _day(2));
+    final strip = find.byType(AnimeWeekStrip);
+    for (final width in [320.0, 336.0, 359.0, 360.0]) {
+      tester.view.physicalSize = Size(width, 800);
+      await tester.pumpAndSettle();
+      final scroll = find.descendant(of: strip, matching: find.byType(SingleChildScrollView));
+      expect(scroll, width < 360 ? findsOneWidget : findsNothing, reason: '$width');
+      for (var i = 1; i <= 7; i++) {
+        expect(tester.getSize(_day(i)).width, 48, reason: '$width / $i');
+      }
+      final texts = tester.widgetList<Text>(find.descendant(of: _day(1), matching: find.byType(Text)));
+      final palette = CampusPalette.of(tester.element(strip));
+      expect(texts.map((text) => text.style!.color), [palette.navAccent, palette.navAccent]);
+      _checkLayout(tester);
+    }
+  });
+
   testWidgets('未注入浏览端口时标明本机在看，按校园首播季度筛选，不联网取海报', (tester) async {
     await _pump(tester, _Local());
     expect(find.textContaining('本机在看'), findsWidgets);
     expect(find.text('衣橱历险记'), findsOneWidget);
     expect(tester.widget<AnimePosterImage>(find.byType(AnimePosterImage)).url, isEmpty);
+    expect(tester.widget<AnimePosterImage>(find.byType(AnimePosterImage)).title, '衣橱历险记');
     await _season(tester, '2026 年冬季');
     expect(find.text('衣橱历险记'), findsNothing);
     await _season(tester, '当季');
@@ -376,7 +436,7 @@ void main() {
     expect(find.byTooltip('排序与筛选，已选 2 项'), findsOneWidget);
     for (final (index, count) in counts.indexed) {
       final day = _day(index + 1);
-      expect(find.descendant(of: day, matching: find.text('$count')), findsOneWidget);
+      expect(find.descendant(of: day, matching: find.text('$count部')), findsOneWidget);
       await _tap(tester, day);
       expect(find.byType(AnimeAiringCard), findsNWidgets(count));
       if (count == 0) {
@@ -430,12 +490,123 @@ void main() {
     expect(tester.getSize(find.byType(AnimePosterImage).first), const Size(72, 108));
     final surface = find.descendant(of: find.byType(AnimeAiringCard).first, matching: find.byType(CampusSurface));
     expect(tester.widget<CampusSurface>(surface).radius, 24);
-    expect(tester.getSize(surface).height, 132);
+    expect(tester.getSize(surface).height, animeAiringHeight(tester.element(surface)));
     await _tap(tester, find.byKey(ValueKey(('play', _flower.subjectId))));
     expect(workspace.launch?.episodeId, 'ep:12');
     expect(workspace.launch?.roadKey, 'road:3');
     expect(workspace.launch?.resumeMs, 30000);
     _checkLayout(tester);
+  });
+
+  testWidgets('D5 时间表按整周批查深页历史，已追或已播可播放，未追未播可加入追番', (tester) async {
+    final workspace = _DeepHistory();
+    final service = await _pump(tester, workspace, scale: 1);
+    expect(service.recentHistory, isEmpty);
+    expect(service.history, isEmpty);
+    expect(workspace.reads, [
+      {workspace.deep.subjectId, workspace.unseen.subjectId, _flower.subjectId, 'bgm:7'},
+    ]);
+    Finder action(String name, AnimeSubject subject) => find.byKey(ValueKey((name, subject.subjectId)));
+    expect(action('play', _flower), findsOneWidget);
+    expect(action('follow', workspace.unseen), findsOneWidget);
+    expect(find.text('可看第5集'), findsOneWidget);
+    await _tap(tester, action('follow', workspace.unseen));
+    expect(tester.widget<AnimeFollowSheet>(find.byType(AnimeFollowSheet)).subject, workspace.unseen);
+    final wish = find.descendant(of: find.byType(AnimeFollowSheet), matching: find.widgetWithText(CampusGlassChip, '想看'));
+    expect(tester.widget<CampusGlassChip>(wish).selected, isTrue);
+    expect(workspace.launch, isNull);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await _tap(tester, action('play', workspace.deep));
+    expect(workspace.launch?.episodeId, 'ep:5');
+    expect(workspace.launch?.roadKey, 'road:3');
+    expect(workspace.launch?.sourceId, 'source');
+    expect(workspace.launch?.seasonId, 'first');
+    final previous = workspace.reads.length;
+    expect(await service.setIncognito(true), isTrue);
+    await tester.pumpAndSettle();
+    expect(workspace.reads, hasLength(previous));
+    expect(action('follow', workspace.deep), findsOneWidget);
+    expect(action('play', _flower), findsOneWidget);
+    expect(find.text('可看第5集'), findsNothing);
+    workspace.changeRoad = true;
+    expect(await service.setIncognito(false), isTrue);
+    await tester.pumpAndSettle();
+    expect(workspace.reads, hasLength(previous + 1));
+    expect(action('play', workspace.deep), findsOneWidget);
+    expect(find.text('可看第5集'), findsNothing);
+    expect(find.text('看到第4集'), findsOneWidget);
+    expect(workspace.calendars, hasLength(1));
+  });
+
+  testWidgets('D5 目录刷新失败后旧周补读期间关闭无痕的本机进度', (tester) async {
+    final workspace = _DeepHistory();
+    final service = await _pump(tester, workspace, scale: 1);
+    expect(await service.setIncognito(true), isTrue);
+    await tester.pumpAndSettle();
+    expect(find.byKey(ValueKey(('follow', workspace.deep.subjectId))), findsOneWidget);
+    final pending = workspace.holdRefresh = Completer<void>();
+    final refresh = tester.widget<CampusRefreshControl>(find.byType(CampusRefreshControl, skipOffstage: false).first).onRefresh();
+    await tester.pump();
+    expect(await service.setIncognito(false), isTrue);
+    workspace.failure = const AnimeCatalogFailure(AnimeGatewayError.timeout);
+    pending.complete();
+    await refresh;
+    await tester.pumpAndSettle();
+    expect(find.byType(AnimeStaleBar), findsOneWidget);
+    expect(find.text('可看第5集'), findsOneWidget);
+    expect(workspace.calendars, hasLength(2));
+  });
+
+  testWidgets('D5 追番变化触发的进度回读跨越无痕开关，先发后到不能覆写新结果', (tester) async {
+    final workspace = _DeepHistory();
+    final service = await _pump(tester, workspace, scale: 1);
+    final pending = workspace.holdRead = Completer<void>();
+    expect(await service.deleteFollow(_flower.subjectId), isTrue);
+    await tester.pump();
+    expect(workspace.reads, hasLength(2));
+    expect(await service.setIncognito(true), isTrue);
+    await tester.pumpAndSettle();
+    expect(find.text('可看第5集'), findsNothing);
+    workspace.holdRead = null;
+    workspace.changeRoad = true;
+    expect(await service.setIncognito(false), isTrue);
+    await tester.pumpAndSettle();
+    expect(find.text('看到第4集'), findsOneWidget);
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('看到第4集'), findsOneWidget);
+    expect(find.text('可看第5集'), findsNothing);
+    expect(workspace.calendars, hasLength(1));
+  });
+
+  testWidgets('放送卡同字号等高，840dp 起两列且每行净宽上限 900dp', (tester) async {
+    final workspace = _Browse();
+    workspace.week[1] = [_flower, _entry(8, '放送表测试片名需要占用两行才可放下', time: '00:10'), _stars];
+    await _pump(tester, workspace, width: 839, scale: 1);
+    final cards = find.byType(AnimeAiringCard);
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetViewPadding);
+    for (final (width, inset) in [(839.0, 0.0), (840.0, 0.0), (900.0, 0.0), (839.0, 61.0), (840.0, 60.0), (1024.0, 0.0)]) {
+      tester.view.physicalSize = Size(width + inset, 800);
+      tester.view.viewPadding = FakeViewPadding(right: inset);
+      tester.view.padding = FakeViewPadding(right: inset);
+      await tester.pumpAndSettle();
+      expect(cards, findsNWidgets(3));
+      final boxes = [for (var i = 0; i < 3; i++) tester.getRect(cards.at(i))];
+      expect(boxes.map((r) => r.height), everyElement(132), reason: '$width');
+      if (width < 840) {
+        expect(boxes[1].left, boxes[0].left);
+        expect(boxes[1].top - boxes[0].bottom, 12);
+      } else {
+        expect(boxes[0].width, width == 840 ? 398 : 428);
+        expect(boxes[0].top, boxes[1].top);
+        expect(boxes[1].left - boxes[0].right, 12);
+        expect(boxes[2].top - boxes[0].bottom, 12);
+      }
+      expect(findDotted('00:10'), findsOneWidget);
+      _checkLayout(tester);
+    }
   });
 
   testWidgets('选择年份覆盖 1990 年至下季，切回本周复位', (tester) async {
@@ -476,8 +647,10 @@ void main() {
     expect(find.descendant(of: find.byType(AnimeWeekStrip), matching: find.text('…')), findsNWidgets(7));
     final covers = find.byWidgetPredicate((widget) => widget is CampusSkeletonBox && widget.width == 72);
     expect(tester.getSize(covers.first), const Size(72, 108));
-    expect(tester.getTopLeft(covers.first).dx, (900 - AnimeWidth.list) / 2 + 16 + 12);
-    expect(tester.getTopLeft(covers.at(1)).dy - tester.getTopLeft(covers.first).dy, 132 + 12);
+    final first = tester.getTopLeft(covers.first);
+    expect(first.dx, 16 + 12);
+    expect(tester.getTopLeft(covers.at(1)) - first, const Offset(428 + 12, 0));
+    expect(tester.getTopLeft(covers.at(2)) - first, Offset(0, animeAiringHeight(tester.element(covers.first)) + 12));
     await tester.tap(find.byTooltip('选择季度'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
@@ -502,6 +675,7 @@ void main() {
     expect(find.text('只取到部分放送'), findsOneWidget);
     expect(find.text('番剧库响应太慢'), findsOneWidget);
     expect(tester.widget<AnimeWeekStrip>(find.byType(AnimeWeekStrip)).counts, isNull);
+    expect(find.descendant(of: find.byType(AnimeWeekStrip), matching: find.text('—')), findsNWidgets(7));
     workspace.failure = const AnimeCatalogFailure(AnimeGatewayError.timeout);
     await _tap(tester, find.text('重试'));
     expect(workspace.refreshCalendar, isTrue);

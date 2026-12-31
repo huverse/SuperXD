@@ -13,6 +13,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/wallpaper_tone.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
+import 'package:superxd/toolbox/toolbox_cover_seal.dart';
 
 const _inset = CampusGap.tight + CampusGap.hairline;
 const _badgeIcon = 14.0;
@@ -41,92 +42,22 @@ class MangaBookTitle extends StatelessWidget {
   );
 }
 
-/// 藏书印是封面图形，书名由外层整行朗读。按字素取字，保留组合字和生僻字。
+/// 书架保留原有印章宽度分界，紧凑网格的避让与绘制用同一规则。
 class MangaBookSeal extends StatelessWidget {
   const MangaBookSeal({super.key, required this.title, this.padding = EdgeInsets.zero});
   final String title;
   final EdgeInsets padding;
 
-  static final _words = RegExp(r'[\p{L}\p{N}][\p{L}\p{N}\p{M}]*', unicode: true);
-  static final _latin = RegExp(r'^\p{Script=Latin}', unicode: true);
-
-  static (String, double) _mark(String title, double width) {
-    final words = _words.allMatches(title).map((m) => m[0]!);
-    final small = width < kMinInteractiveDimension;
-    final large = width >= 96;
-    final pairSize = small ? CampusFontSize.body : CampusFontSize.title;
-    if (!large && _latin.hasMatch(words.firstOrNull ?? '')) {
-      return (words.take(2).map((word) => word.characters.first).join().toUpperCase(), pairSize);
-    }
-    final letters = words.expand((word) => word.characters).take(4).toList();
-    if (large) {
-      return switch (letters) {
-        [final a, final b, final c, final d] => ('$a$b\n$c$d', 24.0),
-        [_, _, _] || [_, _] => (letters.join('\n'), 28.0),
-        _ => (letters.firstOrNull ?? '漫', 40.0),
-      };
-    }
-    final size = small ? CampusFontSize.secondary : CampusFontSize.body;
-    return switch (letters) {
-      [final a, final b, final c, final d] => ('$a$b\n$c$d', size),
-      [_, _, _] => (letters.join('\n'), size),
-      [_, _] => (letters.join('\n'), pairSize),
-      _ => (letters.firstOrNull ?? '漫', small ? CampusFontSize.dialogTitle : CampusFontSize.headline),
-    };
-  }
-
-  static BoxDecoration _decoration(CampusPalette palette, String title) {
-    // 和课表配色一样用固定散列，避免跨进程的 hashCode 改变书封颜色。
-    var hash = 0x811c9dc5;
-    for (final unit in title.codeUnits) {
-      hash = ((hash ^ unit) * 0x01000193) & 0xffffffff;
-    }
-    final fog = [palette.fogSage, palette.fogChampagne, palette.fogPearl][hash % 3];
-    return BoxDecoration(
-      gradient: LinearGradient(
-        // 将 2:3 封面的两个对角投影到 135° 渐变轴，保持横纵分量相等。
-        begin: const Alignment(-1.25, -5 / 6),
-        end: const Alignment(1.25, 5 / 6),
-        colors: [fog, palette.surfaceSelected],
-      ),
-      border: Border(left: BorderSide(color: palette.onSurface.withValues(alpha: .1), width: 3)),
-    );
-  }
+  static const _largeMinWidth = 96.0;
+  static const _fallbackGlyph = '漫';
 
   @override
-  Widget build(BuildContext context) {
-    final palette = CampusPalette.of(context);
-    final style = Theme.of(context).textTheme.bodyMedium!;
-    return ExcludeSemantics(
-      child: MediaQuery.withNoTextScaling(
-        child: DecoratedBox(
-          decoration: _decoration(palette, title),
-          child: LayoutBuilder(builder: (context, bounds) {
-            final (mark, size) = _mark(title, bounds.maxWidth);
-            final compact = bounds.maxWidth >= 96 && padding.bottom > 0;
-            return Padding(
-              padding: padding,
-              child: Center(
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: RichText(
-                    textAlign: TextAlign.center,
-                    textDirection: TextDirection.ltr,
-                    text: TextSpan(
-                      text: mark,
-                      style: style.copyWith(
-                        color: palette.onSurface, fontWeight: FontWeight.w600, fontSize: size, height: compact ? 1 : 1.25,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            );
-          }),
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => ToolboxCoverSeal(
+    title: title,
+    fallbackGlyph: _fallbackGlyph,
+    largeMinWidth: _largeMinWidth,
+    padding: padding,
+  );
 }
 
 /// 网格、章节缩略图和详情共用同一套本机封面读取与边框。仅紧凑模式把书名放在图内。
@@ -212,8 +143,12 @@ class MangaCoverTile extends StatelessWidget {
       final height = painter.height;
       painter.dispose();
       // 图片解码失败也会回退到字印。预留同样的空间，避免首帧切换时遮罩跳动。
-      if (compact.maxWidth >= 96) {
-        final (mark, size) = MangaBookSeal._mark(sealTitle!, compact.maxWidth);
+      if (compact.maxWidth >= MangaBookSeal._largeMinWidth) {
+        final (mark, size) = ToolboxCoverSeal.mark(
+          sealTitle!, compact.maxWidth,
+          fallbackGlyph: MangaBookSeal._fallbackGlyph,
+          largeMinWidth: MangaBookSeal._largeMinWidth,
+        );
         final spare = compact.maxHeight - top - height - size * mark.split('\n').length;
         bottom = spare.clamp(CampusGap.tight, bottom);
         fade = (spare - bottom).clamp(0, fade);
@@ -232,7 +167,7 @@ class MangaCoverTile extends StatelessWidget {
       if (name == null && sealTitle == null) return plainPlaceholder ? const SizedBox.shrink() : null;
       // 纯封面网格没有图外标题，须留出角标与续读触区，继续展示完整书名。
       return Container(
-        decoration: MangaBookSeal._decoration(palette, sealTitle ?? name!),
+        decoration: ToolboxCoverSeal.decoration(palette, sealTitle ?? name!),
         padding: EdgeInsets.fromLTRB(
           CampusGap.tight, _inset + (selecting ? _checkSize : badgeHeight), CampusGap.tight, titleInset + CampusGap.tight,
         ),

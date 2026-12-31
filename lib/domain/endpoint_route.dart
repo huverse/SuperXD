@@ -38,7 +38,7 @@ enum EndpointHubMirrorId {
   final String baseUrl, label;
 }
 
-enum EndpointScope { mangaSource, animeBangumi, pluginHub }
+enum EndpointScope { mangaSource, animeBangumi, pluginHub, animeSource }
 enum EndpointSelectionOrigin { auto, manual, autoSwitched }
 enum EndpointEvidenceLevel { none, connectivity, protocolValid, contentVerified }
 enum EndpointHealthStatus {

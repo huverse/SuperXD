@@ -19,6 +19,7 @@ import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_bangumi_sheet.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
@@ -117,6 +118,7 @@ class _NetworkStore extends _Store implements AnimeBangumiRoutePort, AnimeExtens
   final probes = <String?>[];
   int cancelled = 0;
   bool denied = false;
+  bool coverFirst = false;
   (int, DateTime)? measured;
 
   void observe(int latency) {
@@ -138,6 +140,7 @@ class _NetworkStore extends _Store implements AnimeBangumiRoutePort, AnimeExtens
     final catalog = groups.first;
     final (latency, now) = measured!;
     return [
+      if (coverFirst) groups.last,
       EndpointGroupSnapshot(
         scope: catalog.scope, serviceId: catalog.serviceId, groupId: catalog.groupId, label: catalog.label,
         currentCandidateId: catalog.currentCandidateId, selectionOrigin: catalog.selectionOrigin,
@@ -153,7 +156,7 @@ class _NetworkStore extends _Store implements AnimeBangumiRoutePort, AnimeExtens
             else c,
         ],
       ),
-      groups.last,
+      if (!coverFirst) groups.last,
     ];
   }
 
@@ -413,6 +416,42 @@ void bangumiRouteTests() {
     expect(store.writes, 0);
   });
 
+  testWidgets('目录状态按分组和当前候选取值，十分钟到期自行变灰且不触发探测', (tester) async {
+    final store = _NetworkStore()
+      ..coverFirst = true
+      ..saved = const AnimeSettings(bangumiPinnedApiCandidate: BangumiCandidate.api);
+    final status = find.byType(EndpointHealthPill);
+    BoxDecoration dot() => tester.widget<Container>(find.descendant(
+      of: status,
+      matching: find.byWidgetPredicate((w) =>
+          w is Container && w.decoration is BoxDecoration && (w.decoration! as BoxDecoration).shape == BoxShape.circle),
+    )).decoration! as BoxDecoration;
+    try {
+      store.observe(185);
+      await animePump(tester, Scaffold(body: AnimeCatalogRouteStatus(service: store.service)));
+      expect(find.text('官方 API'), findsOneWidget);
+      expect(find.text('官方图床'), findsNothing);
+      expect(tester.widget<EndpointHealthPill>(status).onTap, isNull);
+      expect(find.text('185ms'), findsOneWidget);
+      expect(dot().color, isNotNull);
+      store.observe(300);
+      await tester.pumpAndSettle();
+      expect(find.text('300ms'), findsOneWidget);
+      expect(dot().color, CampusPalette.of(tester.element(status)).attentionText);
+      // Widget 测试仅推进 Timer。让下一次读取看见已到期的时间戳，不再发送 changes。
+      store.measured = (300, DateTime.now().toUtc().subtract(EndpointCandidateSnapshot.ttl));
+      await tester.pump(EndpointCandidateSnapshot.ttl);
+      expect(find.text('300ms'), findsOneWidget);
+      expect(dot().color, isNull);
+      expect(dot().border, isNotNull);
+      expect(store.probes, isEmpty);
+      expect(store.writes, 0);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await store.service.close();
+    }
+  });
+
   networkTest('切线路和封面分开保存，未启用的中继要确认，恢复自动同时清除手选', (tester, store) async {
     await _select(tester, '番源与网络');
     await _select(tester, entry);
@@ -592,6 +631,19 @@ void bangumiRouteTests() {
 
 void settingsTests() {
   shieldTests();
+
+  _settingsTest('推荐版式的纯封面和旧名紧凑都可检索，保存不改追番布局', (tester, store) async {
+    for (final alias in ['纯封面', '紧凑']) {
+      await tester.enterText(find.byType(TextField), alias);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('setting-hit-density')), findsOneWidget, reason: alias);
+    }
+    await _select(tester, '推荐海报密度');
+    final layout = store.saved.followLayout;
+    await _select(tester, '推荐海报密度', '纯封面');
+    expect(store.saved.readDefault(AnimeDefault.discoverDensity), AnimePosterDensity.cover.index);
+    expect(store.saved.followLayout, layout);
+  });
 
   testWidgets('T18 端口缺失时目录和搜索均不展示无法生效的开关', (tester) async {
     final service = AnimeService(workspace: FakeAnimeWorkspace());

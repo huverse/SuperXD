@@ -197,6 +197,21 @@ typedef AnimePlayerHealth = AnimeRouteHealth;
 /// 每个来源交付一批，未取到线路时也保留本次查询的结果和冷却时间。
 typedef AnimePlayerSourceBatch = ({String name, AnimeSourceHit hit, List<AnimePlayerSource> sources});
 
+/// 绑定缓存与现场测速共用同一身份。多站清单未唯一命中时禁止退回线路名或下标。
+/// 未提供清单的旧调用方只在单站时共用读数，多站仍需唯一命中站点编号。
+AnimeRouteMeasurement? animePlayerMeasurement(
+  List<AnimeRouteMeasurement> routes, {
+  required String roadName,
+  required String? probeRouteId,
+  required bool multiSite,
+}) {
+  if (probeRouteId == null) {
+    if (multiSite) return null;
+    if (routes.length == 1) return routes.single;
+  }
+  return routes.where((route) => route.id == (probeRouteId ?? roadName)).singleOrNull;
+}
+
 /// 每条线路独立解析。episodes 采用番剧库的统一分集 ID，源内编号留在 resolve 闭包。
 final class AnimePlayerSource {
   const AnimePlayerSource({
@@ -209,6 +224,9 @@ final class AnimePlayerSource {
     this.sourceDigest,
     this.sourceRef,
     this.ruleName = '',
+    this.probeRouteId,
+    this.multiSite = false,
+    this.probedAt,
     this.rttMs,
     this.health,
     this.score,
@@ -226,6 +244,10 @@ final class AnimePlayerSource {
   final String? sourceDigest, sourceRef;
   final List<AnimeEpisode> episodes;
   final AnimePlayerResolve resolve;
+  // 清单的测速站点编号与播放 roadKey 分开。缓存只带回原接收时间，不能在打开面板时重新计时。
+  final String? probeRouteId;
+  final bool multiSite;
+  final DateTime? probedAt;
   final int? rttMs;
   final AnimePlayerHealth? health;
   final double? score;

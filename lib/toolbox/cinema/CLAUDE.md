@@ -5,22 +5,26 @@
 # 动漫模式
 
 - cinema_shell.dart 读独立模式偏好，按需挂载并保留两种模式。animeFlag 关闭直接展示 cinema_page.dart，普通影院准备规则与动漫开库互不等待。
-- anime_shell_page.dart 用 CampusNavigationBar 和 AnimatedBranches 管五栏、返回栈、回顶与多选底栏替换，各栏自带 CampusModuleBar 与单一模式胶囊。anime_service.dart 按工作区绑定 anime_ui_ports.dart，管理追番、分页货架、播放返回刷新、清除后重绑和退出收尾。
-- 推荐页由 anime_discover_view.dart 与 anime_continue_strip.dart 承载四分栏与继续观看；时间表由 anime_timeline_view.dart、anime_week_strip.dart、anime_airing_card.dart、anime_timeline_filter_sheet.dart、anime_season_picker.dart 承载紧凑星期条、放送横卡与季选筛选；追番由 anime_follow_view.dart、anime_follow_filter_sheet.dart、anime_follow_add_sheet.dart、anime_follow_group_sheet.dart 承载边到边六分栏、多选批量栏、手动添加与分组管理；历史由 anime_history_view.dart 与 anime_history_row.dart 承载按日分组、左滑单删撤销与批量清理；共用搜索和分页见 anime_collection.dart。
+- anime_shell_page.dart 用 CampusAdaptiveNavigationBar 和 AnimatedBranches 管五栏、返回栈、回顶与多选底栏替换，各栏顶栏下常驻 AnimeModeStrip，替换底栏按 Flutter 栏高避让。anime_service.dart 按工作区绑定 anime_ui_ports.dart，管理追番、分页货架、播放返回刷新、清除后重绑和退出收尾。
+- 推荐页由 anime_discover_view.dart 与 anime_continue_strip.dart 承载四分栏与继续观看；时间表由 anime_timeline_view.dart、anime_week_strip.dart、anime_airing_card.dart、anime_timeline_filter_sheet.dart、anime_season_picker.dart 承载紧凑星期条、放送横卡与季选筛选；追番由 anime_follow_view.dart、anime_follow_filter_sheet.dart、anime_follow_add_sheet.dart、anime_follow_group_sheet.dart 承载边到边六分栏、多选批量栏、手动添加与分组管理；历史由 anime_history_view.dart 与 anime_history_row.dart 承载按日分组、菜单和读屏单删撤销、批量追番与清理；共用搜索和分页见 anime_collection.dart。
 - anime_section_host.dart 定义五栏、返回与底栏替换协议。anime_routes.dart 导出跨页入口参数，页面和弹层都经 AnimeService 登记撤回。
-- anime_ui_kit.dart 统一内容宽度、密度菜单、骨架与状态反馈。AnimeEdgeStrip 和详情分栏按页裁剪，翻页经过的未访问栏只画骨架。anime_poster_card.dart 共用海报与骨架的密度断点，管理奖牌、多选和读屏。
-- anime_shelf.dart 定义筛选、分页与批量结果。anime_service.dart 按状态和历史范围缓存货架，推荐密度随本机设置保存，仅看已下载和隐藏续播只保留在会话内。
+- anime_ui_kit.dart 统一 AnimeTabs 对比度、版式菜单、骨架与状态反馈。推荐、追番、历史、搜索共用自动翻页判定与失败页尾。AnimeEdgeStrip 和详情分栏按页裁剪，翻页经过的未访问栏只画骨架。anime_poster_card.dart 共用海报与骨架的密度断点，管理奖牌、多选和读屏。取图授权与片名独立，等待图片期间只画渐变。
+- anime_shelf.dart 定义筛选、分页与批量结果。追加失败保留原游标和内容，补选与自动追加互斥。anime_service.dart 按状态和历史范围缓存货架，推荐与搜索共用本机版式，仅看已下载和隐藏续播只保留在会话内。
 - anime_restore_guide.dart 管恢复向导，anime_storage_page.dart 显示离线和封面占用、清理图片缓存。anime_follow_sheet.dart 管追番编辑弹层。插件中心地址由 anime_ui_ports.dart 可选注入。
+- anime_ui_collection.dart 守护历史重置、跨栏搜索退出时的离线货架、追番写入后续查和多选翻页。anime_ui_detail.dart、anime_ui_detail_follow.dart 和 anime_ui_timeline.dart 覆盖切栏、播放返回时的进度失效与同步。
+- anime_ui_source.dart 守护选集季归属。图搜片名和长按弹层见 anime_ui_image.dart 与 anime_ui_discover.dart。
 - anime_ui_kit_test.dart 守护海报与骨架、目录错误、路由撤回、追番与历史货架，以及纯封面布局写出 SXDW1 时兼容旧端。
 - 切换模式或栏目会取消续播准备。关闭开关时按工作区撤回动漫路由，保留覆盖其上的漫画页面。见 anime_app_integration_test.dart。
-- anime_follow_view.dart 管手动添加、追番分组、排序、布局与状态。anime_history_view.dart 按校园日分组，单删或清空要确认。共用搜索和分页见 anime_collection.dart。
+- anime_follow_view.dart 管手动添加、追番分组、排序、布局与状态。anime_history_view.dart 按校园日分组，单删可撤销，整番、批量删除与清空要确认。共用搜索和分页见 anime_collection.dart。
 - 切换时 cinema_search_section.dart 撤回准备中的搜索与续播。动漫分支动画收尾后释放交互标记，隐藏面板暂停动画。
 - anime_browse_port.dart 向 anime_discover_view.dart、anime_timeline_view.dart 和 anime_search_page.dart 提供热门新番、排行榜、放送表和检索。前台打开即按浏览权限取数。
-- 推荐翻页跟随首批协议。模式、镜像、目录手选或分级变化使推荐与日历游标失效，封面偏好不影响目录。搜索、图搜和季度请求独立取消，切换栏目、模式及收回浏览权限时停止旧请求。时间表读取全部在看。
+- 推荐翻页跟随首批协议。模式、镜像、目录手选或分级变化使推荐与日历游标失效，封面偏好不影响目录。搜索框按顶栏可用宽度选提示语，框内横拖不触发 iOS 侧滑返回。搜索、图搜和季度请求独立取消，切换栏目、模式及收回浏览权限时停止旧请求。时间表读取全部在看，按批查询实际播放及续播目标，钟点照录目录。
 - anime_image_search_page.dart 通过 anime_image_port.dart 以图搜番。anime_poster_card.dart 的 AnimePosterScope 按页面可见性和浏览权限取图，原图与获准的中继共用传输预算，逐跳检查。可见浏览页原生图全部失败时每次进入动漫最多提示一次，见 anime_poster_test.dart。
-- anime_detail_page.dart 经 anime_detail_port.dart 取条目。anime_detail_rating.dart 管评分，anime_detail_tabs.dart 按需翻页读取分集与吐槽，anime_character_sheet.dart 展示角色详情，AnimeCommentsSliver 复用评论列表，分集评论使用真实分集编号。
-- anime_detail_related.dart 按关联类型展示系列与原作。前往漫画时复核入口开关，经路由跳转，保留复制书名。
-- anime_source_sheet.dart 经 anime_source_port.dart 聚合搜源、重搜、体检与取线路。验证页由用户手动完成。anime_source_episodes.dart 管分段选集和批量入队。
+- anime_detail_page.dart 经 anime_detail_port.dart 取条目。番源和右下主按钮共用目标分集，双栏独立滚动，右侧保留原分栏和分页。anime_detail_rating.dart 管评分，anime_detail_tabs.dart 按需翻页读取分集与吐槽，anime_character_sheet.dart 展示角色详情，AnimeCommentsSliver 复用评论列表，分集评论使用真实分集编号。
+- anime_detail_related.dart 按关联类型展示系列与原作，排除观看顺序已展示的条目。前往漫画时复核入口开关，经路由跳转，保留复制书名。
+- anime_source_sheet.dart 经 anime_source_port.dart 聚合搜源、重搜、体检与取线路。验证页由用户手动完成。anime_source_episodes.dart 固定分段并按原下标选集和批量入队，分段批读季归属和进度，无痕跳读进度，按完整成品身份标出下载。
+- anime_source_health.dart 将真实测速映射为只读线路快照。整源按可达最快线路展示，播放器逐线路匹配。搜索用时、上次测速与播放首帧分开处理。
+- anime_a2_geometry_test.dart 扫描整个 lib，影院和漫画禁用握姿，业务调用仅限课表、今天罗盘和开发者页。另守护详情固定锚点、断点与字号、八套配色、分页和番源测速边界。
 - anime_more_view.dart 提供统计和管理入口。anime_settings_page.dart 与 anime_settings_port.dart 管设备偏好，anime_settings_shield.dart 管屏蔽词。目录见 AnimeRoutes.settingsSections，旧画面入口转到播放。
 - anime_bangumi_sheet.dart 经 AnimeService.pushSheet 接入共用线路面板和独立的封面中继同意。测速只监听读数，目录和封面分别手选。仅官方停用全部镜像和中继。见 anime_ui_settings.dart。
 - 公共目录镜像由工作区端口校验。showNsfw、filterHlsAds 和 kazumiRepository 仅存本机。清除全部数据从隐私与数据或存储页进入，只确认一次。见 anime_ui_settings.dart。

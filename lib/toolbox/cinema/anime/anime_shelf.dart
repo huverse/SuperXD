@@ -17,6 +17,10 @@ enum AnimeHistoryScope { all, online, offline }
 
 typedef AnimeBatchResult = ({int done, int failed});
 
+typedef AnimeHistoryFollowResult = ({int added, int skipped, int failed});
+
+enum AnimeShelfFailure { initial, refresh, append }
+
 typedef AnimeShelfPage<T> = ({List<T> items, int nextOffset, bool hasMore});
 
 /// 按原查询的偏移翻页。客户端筛选可能丢弃整页，下一页从尚未消费的第一项接续。
@@ -54,8 +58,11 @@ final class AnimeShelf<T> extends ChangeNotifier {
   bool get loading => _loading;
   bool _hasMore = false;
   bool get hasMore => _hasMore;
-  bool _failed = false;
-  bool get failed => _failed;
+  bool _loaded = false;
+  AnimeShelfFailure? _failure;
+  AnimeShelfFailure? get failure => _failure;
+  bool get failed => _failure != null;
+  bool get failedAppend => _failure == AnimeShelfFailure.append;
   int _offset = 0;
   int _generation = 0;
   bool _disposed = false;
@@ -80,6 +87,7 @@ final class AnimeShelf<T> extends ChangeNotifier {
     if (_disposed) return false;
     final ticket = ++_generation;
     _loading = true;
+    _failure = null;
     notifyListeners();
     Future<void> fetch() async {
       if (ticket != _generation) return;
@@ -93,6 +101,7 @@ final class AnimeShelf<T> extends ChangeNotifier {
       _items = List.unmodifiable([if (append) ...items, ...page.items]);
       _offset = page.nextOffset;
       _hasMore = page.hasMore;
+      _loaded = true;
     }
 
     var ok = false;
@@ -108,9 +117,15 @@ final class AnimeShelf<T> extends ChangeNotifier {
     } finally {
       if (ticket == _generation) {
         _loading = false;
-        _failed = !ok;
-        // 切筛选后首屏失败，旧游标不能用来拼接另一份查询。
-        if (!ok && !append) _restart = true;
+        if (!ok) {
+          // 追加失败保留游标。刷新失败可能已经切换筛选，不能拿旧游标拼接另一份查询。
+          if (append) {
+            _failure = AnimeShelfFailure.append;
+          } else {
+            _failure = _loaded ? AnimeShelfFailure.refresh : AnimeShelfFailure.initial;
+            _restart = true;
+          }
+        }
         notifyListeners();
       }
     }
@@ -121,7 +136,8 @@ final class AnimeShelf<T> extends ChangeNotifier {
     _generation++;
     _items = const [];
     _offset = 0;
-    _restart = _loading = _failed = _hasMore = false;
+    _restart = _loading = _loaded = _hasMore = false;
+    _failure = null;
     if (!_disposed) notifyListeners();
   }
 

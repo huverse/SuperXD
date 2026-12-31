@@ -9,8 +9,8 @@
 - manga_page.dart 复用 CampusFloatingBar 和分支动画，按需挂载书架、更新、历史、浏览、更多。处理键盘和底部安全区，鸿蒙续读卡经 resumeReading 与历史共用续读入口。
 - manga_page.dart 实现 manga_parts.dart 的 MangaShellHost。书架、历史、更新和浏览内扩展选择或提交时独占底栏，按 Flutter 栏高留白。活动分支才可持有替换栏，切栏会取消离屏指针。安全设置临时失败用根遮罩保留子路由和草稿，明确离开才退出。_editing、MangaEditingSwipe 与 _back 共用返回顺序，见人工决策。
 - 五栏顶栏下固定 MangaModeStrip。manga_service.dart 串行合并阅读器与书架偏好，MangaAccessGuard 等窗口保护确认后才完成切换，失败遮挡内容并允许重试。
-- manga_parts.dart 提供顶栏、分组卡、日期头、设置行、进度环、空态和容量格式化。MangaTabs 按槽宽插值并滚至当前分类，浏览子栏沿用等宽标签。
-- manga_cover.dart 管封面、大小藏书印、选择及半选标记与详情头图。角标按剩余空间整枚保留，语言短标见 manga_ui.dart。
+- manga_parts.dart 用 ToolboxModeStrip 展示模式，保留确认、防连点与撤销。另提供顶栏、分组卡、日期头、设置行、进度环、空态和容量格式化。MangaTabs 按槽宽插值并滚至当前分类，浏览子栏沿用等宽标签。
+- manga_cover.dart 的 MangaBookSeal 适配 ToolboxCoverSeal，保留漫画的大印门槛。另管封面、选择及半选标记与详情头图。角标按剩余空间整枚保留，语言短标见 manga_ui.dart。
 - manga_metrics.dart 供更多和阅读统计共用，按实际字宽调整列数，读屏保留完整值。
 - manga_more_view.dart 概览直达书架、存储与统计，展示模式开关、队列异常和各工具入口。高级设置确认清除后先退子路由，再复核服务与授权。
 - manga_settings_page.dart 按控件定义逐项搜索，定位可见目标或上级开关，宽屏双栏独立滚动，切宽保留目录位置和搜索焦点。manga_settings_sections.dart 管书架、阅读器、下载、浏览与图源、追踪、安全与隐私和高级设置。

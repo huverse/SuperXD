@@ -2,12 +2,16 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' show RequestAbortedException;
 
 import 'package:superxd/domain/anime_bangumi_routes.dart';
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
+import 'package:superxd/toolbox/toolbox_cover_seal.dart';
 import 'package:superxd/toolbox/toolbox_image.dart';
 
 import 'anime_ui_support.dart';
@@ -78,6 +82,90 @@ void main() {
       expect(image(_medium, target).fallbackUrl, isNull);
     }
     expect(image(_medium, _large).fallbackUrls, isEmpty);
+  });
+
+  testWidgets('禁图保留片名，动漫 80dp 起用大印，空名在大小两档都显示番', (tester) async {
+    final subject = AnimeSubject(
+      subjectId: 'bgm:42', title: '星港', coverLargeUrl: _large, coverMediumUrl: _medium, updatedAt: DateTime.utc(2026),
+    );
+    final denied = AnimePosterImage.cover(subject, allowImages: false);
+    expect((denied.url, denied.fallbackUrl), ('', null));
+    await animePump(tester, Scaffold(body: Row(children: [
+      for (final image in [denied, const AnimePosterImage(url: '')])
+        for (final width in [79.0, 80.0]) SizedBox(width: width, height: width * 1.5, child: image),
+    ])));
+    expect(find.byType(Image), findsNothing);
+    final seals = find.byType(ToolboxCoverSeal);
+    expect(seals, findsNWidgets(4));
+    for (final (i, (label, size)) in const [('星\n港', 18), ('星\n港', 28), ('番', 26), ('番', 40)].indexed) {
+      final text = tester.widget<RichText>(find.descendant(of: seals.at(i), matching: find.byType(RichText)));
+      expect(text.text.toPlainText(), label);
+      expect(text.text.style!.fontSize, size);
+    }
+  });
+
+  testWidgets('封面加载和成功淡入都没有字，换图撤下上次失败印，取消和头像失败不提示中继', (tester) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    final service = AnimeService(workspace: FakeAnimeWorkspace());
+    addTearDown(service.dispose);
+    final selected = ValueNotifier(0);
+    addTearDown(selected.dispose);
+    final responses = List.generate(4, (_) => Completer<ImageInfo>());
+    await animePump(tester, Scaffold(body: AnimePosterScope(
+      detail: _Detail(), browseService: service,
+      child: ValueListenableBuilder<int>(
+        valueListenable: selected,
+        builder: (context, index, _) {
+          final url = 'https://lain.bgm.tv/pic/cover/m/${index + 1}.jpg';
+          final provider = animePosterProvider(context, url: url, width: 80, height: 120);
+          imageCache.putIfAbsent(provider, () => OneFrameImageStreamCompleter(responses[index].future));
+          return SizedBox(
+            width: 80,
+            height: 120,
+            child: AnimePosterImage(url: url, title: '月港', placeholderIcon: index == 1 ? CampusIcons.account : null),
+          );
+        },
+      ),
+    )));
+    final seals = find.byType(ToolboxCoverSeal);
+    final gradient = find.descendant(of: find.byType(AnimePosterImage), matching: find.byType(DecoratedBox));
+    expect(seals, findsNothing);
+    expect(tester.widget<DecoratedBox>(gradient).decoration,
+        ToolboxCoverSeal.decoration(CampusPalette.of(tester.element(gradient)), '月港'));
+    responses.first.completeError(RequestAbortedException());
+    await tester.pumpAndSettle();
+    expect(seals, findsNothing);
+    expect(service.coverRelayPrompted, isFalse);
+    selected.value = 1;
+    await tester.pump();
+    responses[1].completeError(const FormatException('头像损坏'));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(CampusIcons.account), findsOneWidget);
+    expect(seals, findsNothing);
+    expect(service.coverRelayPrompted, isFalse);
+    selected.value = 2;
+    await tester.pump();
+    responses[2].completeError(const FormatException('封面损坏'));
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(seals, findsOneWidget);
+    final fade = find.ancestor(of: seals, matching: find.byType(Opacity)).first;
+    expect(tester.widget<Opacity>(fade).opacity, closeTo(.5, .01));
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(seals, findsOneWidget);
+    expect(service.coverRelayPrompted, isTrue);
+    selected.value = 3;
+    await tester.pump();
+    expect(seals, findsNothing);
+    responses.last.complete(ImageInfo(image: (await tester.runAsync(() => createTestImage()))!));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(seals, findsNothing);
+    await tester.pumpAndSettle();
+    final raw = find.descendant(of: find.byType(AnimePosterImage), matching: find.byType(RawImage));
+    expect(tester.widget<RawImage>(raw).image, isNotNull);
+    expect(seals, findsNothing);
   });
 
   for (final scenario in ['全部失败', '取消后重试', '有图成功', '不可见', '仅官方']) {

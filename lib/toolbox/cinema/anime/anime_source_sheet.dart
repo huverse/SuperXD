@@ -1,14 +1,16 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
 import 'package:superxd/domain/anime_kazumi_rule.dart';
-import 'package:superxd/domain/anime_models.dart' show AnimeEpisode, AnimeSubject;
+import 'package:superxd/domain/anime_models.dart' show AnimeEpisode, AnimeSubject, animeSourceRefDigest;
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
-import 'package:superxd/theme/campus_glass_button.dart';
+import 'package:superxd/domain/endpoint_route.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
+import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
@@ -17,16 +19,20 @@ import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/theme/glass_panel.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_downloads_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_extensions_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_routes.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_episodes.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_source_health.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 import 'package:superxd/toolbox/cinema/anime/player/anime_player_overlays.dart';
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 
 /// 片名只交给启用的扩展，选择搜索结果后才加载分集。
 Future<void> showAnimeSourceSheet(
@@ -145,13 +151,12 @@ class _SourceRow {
   AnimeRuleSearchItem? challengedMatch;
   bool verifying = false;
   Completer<void>? probe;
-  List<AnimeRouteMeasurement> routes = const [];
+  EndpointGroupSnapshot? routes;
 
   String get id => item.id;
   List<AnimeRuleSearchItem> get matches =>
       hit?.status == AnimeSourceStatus.ok && hit?.value?.captchaDetected == false ? hit!.value!.items : const [];
 
-  int? elapsedMs;
   AnimeSourceStatus? get status => switch (hit?.status) {
     _ when challengedMatch != null => AnimeSourceStatus.needVerify,
     AnimeSourceStatus.ok when hit?.value?.captchaDetected == true => AnimeSourceStatus.needVerify,
@@ -164,7 +169,7 @@ class _SourceRow {
 void _log(String action, Object error, StackTrace stack) =>
     campusLog('[Anime] action=$action errorType=${error.runtimeType}\n$stack');
 
-enum _Menu { manage, close }
+enum _Menu { probe, stop, edit }
 
 /// 选集视图和在它之上打开的播放器共用一次选源结果。勿从后续搜索反查来源或线路。
 final class _Selection {
@@ -175,11 +180,12 @@ final class _Selection {
   final AnimeRuleSearchItem match;
   final List<AnimeRuleRoad> roads;
   final String? seasonId;
+  Map<String, AnimeEpisode> page = const {};
 
   AnimePlayLaunchRequest request(int road, int index, [Map<String, AnimeEpisode>? known]) => AnimePlayLaunchRequest(
     subject: subject,
     seasonId: seasonId,
-    knownEpisodes: known,
+    knownEpisodes: known ?? page,
     sourceId: sourceId,
     sourceRef: match.sourceRef,
     roadIndex: road,
@@ -411,13 +417,11 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
   void _search(List<_SourceRow> rows, String query) {
     if (!_foreground || rows.isEmpty) return;
     final pending = {for (final row in rows) row.id: row};
-    final clock = Stopwatch()..start();
     setState(() {
       for (final row in rows) {
         row.query = query;
         row.hit = null;
         row.challengedMatch = null;
-        row.elapsedMs = null;
       }
     });
 
@@ -441,7 +445,6 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
           if (row == null || !_foreground && !_verificationOverlay) return;
           setState(() {
             row.hit = hit;
-            row.elapsedMs = clock.elapsedMilliseconds;
             if (row.matches.isNotEmpty && _autoExpand) {
               _selected = row;
               _autoExpand = false;
@@ -569,7 +572,8 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
   }
 
   Future<void> _probe(_SourceRow row) async {
-    if (!_foreground) return;
+    if (!_foreground || !row.item.canProbe) return;
+    final ticket = _generation;
     _autoExpand = false;
     if (row.probe case final active?) {
       active.complete();
@@ -577,17 +581,19 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       return;
     }
     final pending = Completer<void>();
-    setState(() {
-      row.probe = pending;
-      row.routes = const [];
-    });
+    setState(() => row.probe = pending);
     try {
       final routes = await _port.probeSource(row.id, cancel: pending.future);
-      if (pending.isCompleted || !_foreground || !mounted) return;
-      row.routes = routes;
-      if (routes.isEmpty) showCampusToast(context, '暂无可测速的线路');
+      if (pending.isCompleted || !_foreground || !mounted || ticket != _generation || row.probe != pending) return;
+      final snapshot = animeSourceSnapshot(row.id, routes, DateTime.now().toUtc());
+      if (snapshot.candidates.isEmpty) {
+        row.routes = null;
+        showCampusToast(context, '暂无可测速的线路');
+      } else {
+        row.routes = snapshot;
+      }
     } catch (error, stack) {
-      if (pending.isCompleted) return;
+      if (pending.isCompleted || ticket != _generation || !_foreground) return;
       _log('source_probe', error, stack);
       if (mounted) showCampusToast(context, '测速失败');
     } finally {
@@ -679,7 +685,7 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       if (mounted && current()) showCampusToast(context, '分集资料未保存');
     }
     if (!mounted || !current()) return;
-    final known = _savedEpisodes;
+    final known = _savedEpisodes ?? selection.page;
     AnimePlayLaunchRequest request(int road, int index) => selection.request(road, index, known);
     await AnimePlayingRoad.attach(service, request, (road, index) => _enqueue(selection, road, index), () async {
       // openPlayer 在真正异步准备前建立取消句柄。被互斥挡下时不能撤销别的调用方。
@@ -774,22 +780,29 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
     if (!_closed && mounted) await _load();
   }
 
-  Future<void> _menu(BuildContext anchor) async {
+  Future<void> _menu(BuildContext anchor, _SourceRow row) async {
     _autoExpand = false;
-    if (_fetching != null) setState(_cancelChapters);
+    final active = row.probe;
+    final ticket = _generation;
     final action = await showAnimePlayerMenu<_Menu>(
       anchor,
-      items: const [
-        CampusMenuItem(value: _Menu.manage, label: '管理番源', icon: CampusIcons.toolbox),
-        CampusMenuItem(value: _Menu.close, label: '关闭选源', icon: CampusIcons.close),
+      items: [
+        if (row.item.canProbe)
+          active == null
+              ? const CampusMenuItem(value: _Menu.probe, label: '测速', icon: CampusIcons.speed)
+              : const CampusMenuItem(value: _Menu.stop, label: '停止测速', icon: CampusIcons.stop),
+        if (row.hit != null && !row.cooling)
+          const CampusMenuItem(value: _Menu.edit, label: '改词重搜', icon: CampusIcons.edit),
       ],
     );
-    if (!mounted || _closed) return;
+    if (!mounted || !_foreground || ticket != _generation || _selection != null) return;
     switch (action) {
-      case _Menu.manage:
-        await _manage();
-      case _Menu.close:
-        Navigator.pop(context);
+      case _Menu.probe:
+      case _Menu.stop:
+        // 打开菜单期间测速可能已完成，停止不能误启动新一轮。
+        if (row.probe == active) await _probe(row);
+      case _Menu.edit:
+        if (row.hit != null && !row.cooling) await _edit(row);
       case null:
         break;
     }
@@ -808,7 +821,7 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
     final target = widget.target;
     if (target == null) return title;
     final n = target.episodeNumber;
-    final name = n > 0 && n.isFinite ? '第 ${n == n.truncate() ? n.truncate() : n} 集' : target.title;
+    final name = n > 0 && n.isFinite ? '第${n == n.truncate() ? n.truncate() : n}集' : target.title;
     return name.isEmpty ? title : '$title · $name';
   }
 
@@ -817,23 +830,25 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
     final pending = _sources.where((row) => row.hit == null).length;
     final total = _sources.length;
     final available = _sources.where((row) => row.matches.isNotEmpty).length;
-    final description = ['$total 个番源', '$available 个可用', if (pending > 0) '$pending 个还在搜'];
+    final description = ['$total个番源', '$available个可用', if (pending > 0) '$pending个还在搜'];
     final text = Theme.of(context).textTheme;
+    final style = text.bodyMedium!;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text(_subtitle, style: text.titleMedium, maxLines: 1, overflow: TextOverflow.ellipsis),
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: CampusGap.small,
-          runSpacing: CampusGap.tight,
-          children: [
-            DotSeparatedText(
-              description.join(' · '),
-              style: text.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant),
-            ),
-            TextButton.icon(
+        LayoutBuilder(builder: (context, bounds) {
+          // 为搜索和停止预留相同的空间。按最宽汇总量行，最后一个搜索结果返回时列表不跳动。
+          final width = campusTextWidth(context, '搜索全部', style: style) + 42;
+          final widest = '$total个番源 · $total个可用 · $total个还在搜';
+          final room = bounds.maxWidth - width - CampusGap.small;
+          final lines = campusTextWidth(context, widest, style: style) <= room ? 1 : 2;
+          final height = math.max(kMinInteractiveDimension, campusTextHeight(context, '字', style: style) * lines);
+          final summary = DotSeparatedText(description.join(' · '), style: style);
+          final button = SizedBox(
+            width: width,
+            child: TextButton.icon(
+              style: TextButton.styleFrom(textStyle: style, padding: const EdgeInsets.symmetric(horizontal: 4)),
               onPressed: searching
                   ? () => setState(_stopSearch)
                   : _sources.every((item) => item.cooling)
@@ -846,10 +861,21 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
                       child: const CampusIcon(CampusIcons.stop, size: 16),
                     )
                   : const CampusIcon(CampusIcons.sync, size: 16),
-              label: Text(searching ? '停止搜索' : '搜索全部'),
+              label: Text(searching ? '停止' : '搜索全部'),
             ),
-          ],
-        ),
+          );
+          if (room < campusTextWidth(context, '$total个还在搜', style: style)) {
+            return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [summary, button]);
+          }
+          return Row(spacing: CampusGap.small, children: [
+            Expanded(child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: height),
+              child: Align(alignment: Alignment.centerLeft, child: summary),
+            )),
+            button,
+          ]);
+        }),
+        const SizedBox(height: CampusGap.small),
       ],
     );
   }
@@ -862,56 +888,65 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       (row) => row.hit != null && row.status != AnimeSourceStatus.cancelled && row.matches.isEmpty,
     );
     final length = _sources.length + matches.length;
-    return ListView.builder(
+    return CustomScrollView(
       key: const PageStorageKey('anime-source-list'),
-      padding: const EdgeInsets.only(bottom: CampusGap.large),
-      itemCount: length + 2,
-      itemBuilder: (context, index) {
-        if (index == 0) return _summary();
-        if (index > length) {
-          final search = TextButton.icon(
-            icon: const CampusIcon(CampusIcons.search),
-            label: const Text('换个名字搜'),
-            onPressed: _edit,
-          );
-          if (allFailed) {
-            return CampusActivityEmpty(icon: CampusIcons.search, title: '所有番源都没有搜到', action: search);
-          }
-          return Padding(
-            padding: const EdgeInsets.only(top: CampusGap.medium),
-            child: Center(child: search),
-          );
-        }
-        final i = index - 1;
-        if (selected != null && i > expandedAt && i <= expandedAt + matches.length) {
-          final match = matches[i - expandedAt - 1];
-          final exact = {
-            widget.subject.displayTitle,
-            widget.subject.title,
-            ...widget.subject.aliases,
-          }.any((alias) => alias.trim().toLowerCase() == match.name.trim().toLowerCase());
-          final busy = _match == match;
-          return _MatchRow(
-            match: match,
-            busy: busy,
-            exact: exact,
-            onTap: () => _chapters(selected, match),
-            last: i == expandedAt + matches.length,
-          );
-        }
-        final row = _sources[i > expandedAt ? i - matches.length : i];
-        return _SourceCard(
-          key: ValueKey(row.id),
-          row: row,
-          selected: row == selected && row.matches.isNotEmpty,
-          recommended: row.id == _recommended && row.matches.isNotEmpty,
-          onEdit: () => _edit(row),
-          onRetry: () => _retry(row),
-          onVerify: () => _verify(row),
-          onProbe: () => _probe(row),
-          onSelect: () => _toggle(row),
-        );
-      },
+      slivers: [
+        SliverToBoxAdapter(child: _summary()),
+        CampusSliverCard(
+          sliver: SliverList.builder(
+            itemCount: length,
+            findChildIndexCallback: (key) {
+              if (key is! ValueKey<String>) return null;
+              final index = _sources.indexWhere((row) => row.id == key.value);
+              if (index < 0) return null;
+              return index > expandedAt ? index + matches.length : index;
+            },
+            itemBuilder: (context, i) {
+              if (selected != null && i > expandedAt && i <= expandedAt + matches.length) {
+                final match = matches[i - expandedAt - 1];
+                final exact = {
+                  widget.subject.displayTitle,
+                  widget.subject.title,
+                  ...widget.subject.aliases,
+                }.any((alias) => alias.trim().toLowerCase() == match.name.trim().toLowerCase());
+                return _MatchRow(
+                  match: match,
+                  busy: _match == match,
+                  exact: exact,
+                  onTap: () => _chapters(selected, match),
+                  last: i == length - 1,
+                );
+              }
+              final row = _sources[i > expandedAt ? i - matches.length : i];
+              return _SourceCard(
+                key: ValueKey(row.id),
+                service: widget.service,
+                row: row,
+                first: i == 0,
+                last: i == length - 1,
+                selected: row == selected && row.matches.isNotEmpty,
+                recommended: row.id == _recommended && row.matches.isNotEmpty,
+                onMenu: (anchor) => _menu(anchor, row),
+                onRetry: () => _retry(row),
+                onVerify: () => _verify(row),
+                onSelect: () => _toggle(row),
+              );
+            },
+          ),
+        ),
+        if (allFailed)
+          const SliverToBoxAdapter(child: CampusActivityEmpty(icon: CampusIcons.search, title: '所有番源都没有搜到')),
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: CampusGap.medium),
+            child: Center(child: TextButton.icon(
+              onPressed: _manage,
+              icon: const CampusIcon(CampusIcons.toolbox),
+              label: const Text('番源管理'),
+            )),
+          ),
+        ),
+      ],
     );
   }
 
@@ -990,6 +1025,12 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
     if (_selection case final selection?) {
       final target = widget.target;
       return AnimeSourceEpisodes(
+        service: widget.service,
+        sourceId: selection.sourceId,
+        sourceDigest: animeSourceRefDigest(selection.match.sourceRef),
+        onIdentities: (saved) => selection.page = saved,
+        episodeAt: (road, index) => selection.request(road, index, _savedEpisodes).episode,
+        roadKey: (road) => selection.request(road, 0).roadKey,
         roads: selection.roads,
         targetIndex: target == null ? null : (road) => selection.targetIndex(road, target),
         initialBatch: widget.initialBatch,
@@ -1014,83 +1055,84 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       },
       child: CampusSheetPanel(
         initialMaxFraction: .88,
-        child: AnimeContent(
-          width: AnimeWidth.list,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
-            child: Column(
-              children: [
-                Row(
-                  spacing: CampusGap.tight,
-                  children: [
-                    if (second)
-                      CampusGlassCircleButton(
-                        size: 44,
-                        label: '返回匹配',
-                        onPressed: _back,
-                        icon: const CampusIcon(CampusIcons.back),
-                      ),
-                    Expanded(
-                      child: Text(
-                        _selection?.match.name ?? '选择番源',
-                        style: Theme.of(context).textTheme.titleLarge,
-                        maxLines: second ? 1 : 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    if (!second && _sources.isNotEmpty && _offline == null)
-                      CampusGlassCircleButton(
-                        size: 44,
-                        label: '改词重搜',
-                        onPressed: _edit,
-                        icon: const CampusIcon(CampusIcons.search),
-                      ),
-                    if (!second && widget.service.ports.extensions != null)
-                      CampusMenuButton(label: '番源操作', onOpen: _menu)
-                    else
-                      CampusGlassCircleButton(
-                        size: 44,
-                        label: '关闭选源',
-                        onPressed: () => Navigator.pop(context),
-                        icon: const CampusIcon(CampusIcons.close),
-                      ),
-                  ],
-                ),
-                Expanded(
-                  child: Listener(
-                    onPointerDown: (_) => _autoExpand = false,
-                    child: ClipRect(
-                      child: AnimatedSwitcher(
-                        duration: MediaQuery.disableAnimationsOf(context)
-                            ? Duration.zero
-                            : const Duration(milliseconds: 220),
-                        switchInCurve: Curves.easeOutCubic,
-                        switchOutCurve: Curves.easeInCubic,
-                        transitionBuilder: (child, animation) => IgnorePointer(
-                          ignoring: animation.status == AnimationStatus.reverse,
-                          child: FadeTransition(
-                            opacity: animation,
-                            child: SlideTransition(
-                              position: Tween(
-                                begin: Offset(child.key == const ValueKey(true) ? .15 : -.15, 0),
-                                end: Offset.zero,
-                              ).animate(animation),
-                              child: child,
-                            ),
-                          ),
-                        ),
-                        child: KeyedSubtree(key: ValueKey(second), child: _body()),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
+        child: CampusGlassScope(
+          mode: CampusGlassMode.off,
+          capped: false,
+          child: GlassPanelScope(opaque: true, child: _content(second)),
         ),
       ),
     );
   }
+
+  Widget _content(bool second) => AnimeContent(
+    width: AnimeWidth.list,
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+      child: Column(
+        children: [
+          Row(
+            spacing: CampusGap.tight,
+            children: [
+              if (second)
+                _ActionButton(label: '返回匹配', icon: CampusIcons.back, onPressed: _back),
+              Expanded(
+                child: Text(
+                  _selection?.match.name ?? '选择番源',
+                  style: Theme.of(context).textTheme.titleLarge,
+                  maxLines: second ? 1 : 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (!second && _sources.isNotEmpty && _offline == null)
+                _ActionButton(label: '改词重搜', icon: CampusIcons.search, onPressed: _edit),
+              _ActionButton(label: '关闭选源', icon: CampusIcons.close, onPressed: () => Navigator.pop(context)),
+            ],
+          ),
+          Expanded(
+            child: Listener(
+              onPointerDown: (_) => _autoExpand = false,
+              child: ClipRect(
+                child: AnimatedSwitcher(
+                  duration: MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 220),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  transitionBuilder: (child, animation) => IgnorePointer(
+                    ignoring: animation.status == AnimationStatus.reverse,
+                    child: FadeTransition(
+                      opacity: animation,
+                      child: SlideTransition(
+                        position: Tween(
+                          begin: Offset(child.key == const ValueKey(true) ? .15 : -.15, 0),
+                          end: Offset.zero,
+                        ).animate(animation),
+                        child: child,
+                      ),
+                    ),
+                  ),
+                  child: KeyedSubtree(key: ValueKey(second), child: _body()),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class _ActionButton extends StatelessWidget {
+  const _ActionButton({required this.label, required this.icon, required this.onPressed});
+  final String label;
+  final IconData icon;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) => SizedBox.square(
+    dimension: kMinInteractiveDimension,
+    child: IconButton(tooltip: label, icon: CampusIcon(icon, size: 20), onPressed: onPressed),
+  );
 }
 
 class _MatchRow extends StatelessWidget {
@@ -1148,25 +1190,28 @@ class _MatchRow extends StatelessWidget {
 class _SourceCard extends StatelessWidget {
   const _SourceCard({
     super.key,
+    required this.service,
     required this.row,
+    required this.first,
+    required this.last,
     required this.selected,
     required this.recommended,
-    required this.onEdit,
-    required this.onProbe,
-    required this.onSelect,
+    required this.onMenu,
     required this.onRetry,
     required this.onVerify,
+    required this.onSelect,
   });
 
+  final AnimeService service;
   final _SourceRow row;
-  final bool selected, recommended;
-  final VoidCallback onEdit, onProbe, onSelect, onRetry, onVerify;
+  final bool first, last, selected, recommended;
+  final ValueChanged<BuildContext> onMenu;
+  final VoidCallback onRetry, onVerify, onSelect;
 
   @override
   Widget build(BuildContext context) {
     final palette = CampusPalette.of(context);
     final text = Theme.of(context).textTheme;
-    final secondary = text.bodyMedium?.copyWith(color: palette.onSurfaceVariant);
     final item = row.item;
     final available = row.matches.isNotEmpty;
     final status = row.status;
@@ -1179,129 +1224,110 @@ class _SourceCard extends StatelessWidget {
       AnimeSourceStatus.cancelled => true,
       _ => false,
     };
-    final cooling = row.cooling;
-    final heading = Semantics(
-      button: available,
-      expanded: available ? selected : null,
-      child: InkWell(
-        onTap: available ? onSelect : null,
-        child: Container(
-          constraints: const BoxConstraints(minHeight: 72),
-          padding: const EdgeInsets.symmetric(vertical: CampusGap.small),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.start,
+    final canAct = !row.cooling && (verify || retry);
+    final group = row.routes;
+    final probing = row.probe != null;
+    // 未测量的行也预留两个槽位。状态字、首行名称和操作各按真实字号计高。
+    final detail = text.bodyMedium!;
+    final line = campusTextHeight(context, '字', style: detail);
+    final titleHeight = math.max(campusTextHeight(context, '字', style: text.titleMedium), line + CampusGap.small);
+    final statusHeight = math.max(kMinInteractiveDimension, line + CampusGap.small);
+    final health = probing
+        ? Semantics(label: '测速中', child: const CampusLoader(size: 20))
+        : group == null
+        ? null
+        : AnimeSourceHealthPill(
+            service: service,
+            sourceName: item.name,
+            group: group,
+            // 全部失败时可查看各站原因，绝不展示失败请求的耗时。
+            candidate: fastestAnimeSource(group) ?? group.candidates.first,
+          );
+    final state = status == null
+        ? const CampusLoader(size: 20)
+        : status == AnimeSourceStatus.ok
+        ? Text('${row.matches.length}项匹配', style: detail, maxLines: 1, overflow: TextOverflow.ellipsis)
+        : Tooltip(message: row.hit!.label, child: AnimeSourceStateBadge(state: status));
+    final split = health != null && status != null && status != AnimeSourceStatus.ok;
+    final title = Row(
+      spacing: CampusGap.tight,
+      children: [
+        if (item.pinned) CampusIcon(CampusIcons.pin, size: 16, color: palette.onSurfaceVariant),
+        Flexible(child: Text(item.name, style: text.titleMedium, maxLines: 1, overflow: TextOverflow.ellipsis)),
+        if (recommended && !split) const EndpointTag('推荐'),
+        if (available) CampusIcon(selected ? CampusIcons.collapse : CampusIcons.expand, size: 20, color: palette.primary),
+        if (split) state,
+      ],
+    );
+    Widget? action;
+    if (canAct) {
+      final label = row.verifying ? '验证中' : verify ? '进行验证' : '重试';
+      final icon = verify ? CampusIcons.shieldAlert : CampusIcons.sync;
+      final tap = row.verifying ? null : verify ? onVerify : onRetry;
+      final buttonStyle = detail.copyWith(color: palette.primary, fontWeight: FontWeight.w600);
+      action = LayoutBuilder(builder: (context, bounds) {
+        if (campusTextWidth(context, label, style: buttonStyle) + 22 > bounds.maxWidth) {
+          return _ActionButton(label: label, icon: icon, onPressed: tap);
+        }
+        return TextButton(
+          style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: CampusGap.hairline)),
+          onPressed: tap,
+          child: Row(mainAxisSize: MainAxisSize.min, spacing: CampusGap.hairline, children: [
+            if (row.verifying) const CampusLoader(size: 16) else CampusIcon(icon, size: 16),
+            Text(label, style: buttonStyle, maxLines: 1),
+          ]),
+        );
+      });
+    }
+    final heading = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(height: titleHeight, child: title),
+        SizedBox(
+          height: statusHeight,
+          child: Row(
             spacing: CampusGap.tight,
             children: [
-              Row(
-                spacing: CampusGap.tight,
-                children: [
-                  if (item.pinned) CampusIcon(CampusIcons.pin, size: 16, color: palette.onSurfaceVariant),
-                  Flexible(child: Text(item.name, style: text.titleMedium)),
-                  if (available)
-                    CampusIcon(selected ? CampusIcons.collapse : CampusIcons.expand, size: 20, color: palette.primary),
-                ],
-              ),
-              Wrap(
-                spacing: CampusGap.small,
-                runSpacing: CampusGap.tight,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  if (status == null)
-                    const CampusLoader(size: 24)
-                  else
-                    Tooltip(
-                      message: available ? '本次搜索用时，含排队' : row.hit!.label,
-                      child: AnimeSourceStateBadge(state: status, rttMs: available ? row.elapsedMs : null),
-                    ),
-                  if (available) Text('${row.matches.length} 项匹配', style: secondary),
-                  if (recommended) Text('推荐', style: secondary),
-                  if (cooling) Text('${formatCampusClock(row.hit!.retryAt!, seconds: true)} 后重试', style: secondary),
-                ],
-              ),
+              if (!split && action == null) Flexible(child: state),
+              if (!split && action != null) state,
+              ?health,
+              if (row.cooling && health == null)
+                Expanded(child: Text(
+                  '${formatCampusClock(row.hit!.retryAt!, seconds: true)} 后重试',
+                  style: detail,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                )),
+              if (action != null) Expanded(child: Align(alignment: Alignment.centerRight, child: action)),
             ],
           ),
         ),
-      ),
-    );
-    final actions = Wrap(
-      alignment: WrapAlignment.end,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      runSpacing: CampusGap.tight,
-      children: [
-        if (!cooling && (verify || retry))
-          TextButton.icon(
-            onPressed: row.verifying
-                ? null
-                : verify
-                ? onVerify
-                : onRetry,
-            icon: row.verifying
-                ? const CampusLoader(size: 16)
-                : CampusIcon(verify ? CampusIcons.shieldAlert : CampusIcons.sync, size: 16),
-            label: Text(
-              row.verifying
-                  ? '验证中'
-                  : verify
-                  ? '验证'
-                  : '重试',
-            ),
-          ),
-        if (item.canProbe)
-          IconButton(
-            tooltip: row.probe == null ? '为${item.name}测速' : '停止测速',
-            onPressed: onProbe,
-            icon: row.probe == null
-                ? const CampusIcon(CampusIcons.speed, size: 20)
-                : const CampusProgressRing(size: 24, child: CampusIcon(CampusIcons.stop, size: 16)),
-          ),
-        IconButton(
-          tooltip: '为${item.name}改词重搜',
-          onPressed: status == null || cooling ? null : onEdit,
-          icon: const CampusIcon(CampusIcons.edit, size: 20),
-        ),
       ],
     );
-    return Padding(
-      padding: const EdgeInsets.only(top: CampusGap.medium),
-      child: CampusCardRow(
-        first: true,
-        last: !selected,
-        child: Material(
-          color: campusSurfaceFill(context),
-          child: Padding(
-            padding: const EdgeInsetsDirectional.only(start: CampusGap.medium, end: CampusGap.tight),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                LayoutBuilder(
-                  builder: (context, constraints) => Row(
-                    children: [
-                      Expanded(child: heading),
-                      // 验证或重试挤不下时单独换行，左侧仍留出番源名和状态的空间。
-                      ConstrainedBox(
-                        constraints: BoxConstraints(maxWidth: constraints.maxWidth * .55),
-                        child: actions,
-                      ),
-                    ],
-                  ),
-                ),
-                for (final result in row.routes)
-                  Padding(
-                    padding: const EdgeInsetsDirectional.only(end: CampusGap.small, bottom: CampusGap.small),
-                    child: Row(
-                      spacing: CampusGap.small,
-                      children: [
-                        Expanded(
-                          child: Text(result.id, style: secondary, maxLines: 1, overflow: TextOverflow.ellipsis),
-                        ),
-                        Flexible(child: AnimeSourceStateBadge.health(result.health, rttMs: result.rttMs)),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
+    return CampusCardRow(
+      first: first,
+      last: last,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          border: first ? null : Border(top: BorderSide(color: palette.outlineSubtle)),
+        ),
+        child: Padding(
+          padding: const EdgeInsetsDirectional.only(start: CampusGap.medium),
+          child: Row(
+            children: [
+              Expanded(child: available
+                  ? Semantics(
+                      button: true,
+                      expanded: selected,
+                      child: InkWell(onTap: onSelect, child: heading),
+                    )
+                  : heading),
+              Builder(builder: (anchor) => _ActionButton(
+                label: '${item.name}的更多操作',
+                icon: CampusIcons.manage,
+                onPressed: item.canProbe || status != null && !row.cooling ? () => onMenu(anchor) : null,
+              )),
+            ],
           ),
         ),
       ),

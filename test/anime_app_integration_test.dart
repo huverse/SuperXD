@@ -85,6 +85,8 @@ Future<http.Response> _readMedia(String uri) async {
   }
 }
 
+Finder get _firstEpisode => find.byKey(const ValueKey((0, 0)));
+
 class _App {
   _App(this.tester);
 
@@ -181,15 +183,24 @@ class _App {
     await tester.tapWhenReady(find.byKey(const ValueKey('bgm:42')));
     await tester.see(find.byType(AnimeDetailPage));
     await tester.see(find.text('合成简介'));
+    // 详情的本机续播、离线和可用源读取独立于目录请求，主按钮就绪后再点按。
+    await tester.see(find.byWidgetPredicate((widget) => widget is AnimeDetailPrimary && !widget.busy));
     await tester.tapWhenReady(find.text('搜源观看'));
     await selectSource();
     expect(paths, containsAllInOrder(['/p1/trending/subjects', '/p1/subjects/42', '/search', '/show/42']));
   }
 
   Future<void> selectSource() async {
-    await tester.see(find.textContaining('1 项匹配'));
+    await tester.see(find.text('1项匹配'));
     await tester.tapWhenReady(find.text('合成新番').hitTestable().last);
-    await tester.see(find.text('第1集'));
+    await tester.see(_firstEpisode);
+    await tester.until(
+      () => _firstEpisode.evaluate().isNotEmpty && tester.widget<Semantics>(_firstEpisode).properties.enabled == true,
+      '等待首集分集归属就绪',
+    );
+    expect(tester.widget<Semantics>(_firstEpisode).properties.label, contains('第1集'));
+    expect(find.descendant(of: _firstEpisode, matching: find.text('1')), findsOneWidget);
+    expect(find.descendant(of: _firstEpisode, matching: find.byTooltip('第1集')), findsOneWidget);
   }
 
   Future<void> backToDiscover() async {
@@ -274,7 +285,7 @@ void main() {
       await app.selectEpisode();
       final selectedKind = CinemaEngineKind.values.firstWhere((kind) => kind != cinemaDefaultEngine);
       expect(await tester.resolve(app.service.saveDefault(AnimeDefault.playbackEngine, selectedKind.index)), isTrue);
-      final first = await app.play(find.text('第1集'));
+      final first = await app.play(_firstEpisode);
       expect(tester.widget<AnimePlayerPage>(find.byType(AnimePlayerPage)).initialEngine, selectedKind);
       expect(first.kind, selectedKind);
       final lease = first.currentUri!;
@@ -306,7 +317,7 @@ void main() {
       fromHistory.move(fromHistory.duration);
       await tester.pump();
       await app.leavePlayer(fromHistory);
-      await tester.see(find.text('看完'));
+      await tester.see(find.textContaining(RegExp(r'^看完 · \d{2}:\d{2}$')));
       final saved = await tester.resolve(app.handles.single.listHistory());
       expect(saved.single.completed, isTrue);
       expect(app.bindings, 1);
@@ -321,14 +332,14 @@ void main() {
       final account = await tester.resolve(tracking.trackingAccount());
       expect(tracking.autoPushEnabled, isFalse);
       await tester.resolve(tracking.setAutoPush(true, username: account!.username));
-      final engine = await app.play(find.text('第1集'));
+      final engine = await app.play(_firstEpisode);
       engine.move(engine.duration);
       await tester.pump();
       await app.leavePlayer(engine);
       await app.backToDiscover();
       await tester.until(() => app.paths.contains('/v0/users/-/collections/-/episodes/4217'), '等待真实分集编号回写');
       await app.tab('历史');
-      await tester.see(find.text('看完'));
+      await tester.see(find.textContaining(RegExp(r'^看完 · \d{2}:\d{2}$')));
       expect(app.write.isCompleted, isFalse);
       app.write.complete(http.Response('', 204));
       await tester.pump();
@@ -361,7 +372,7 @@ void main() {
       await app.tab('历史');
       await tester.tapWhenReady(find.byType(AnimeHistoryRow));
       await app.selectSource();
-      final engine = await app.play(find.text('第1集'));
+      final engine = await app.play(_firstEpisode);
       expect(engine.start, Duration.zero);
       expect(Uri.parse(engine.currentUri!).host, '127.0.0.1');
     });
@@ -491,7 +502,7 @@ void main() {
       await app.selectEpisode();
       final requests = app.paths.length;
       app.policy.block(NetworkService.animeBrowse);
-      await tester.tapWhenReady(find.text('第1集'));
+      await tester.tapWhenReady(_firstEpisode);
       await tester.see(find.text('当前联网设置不允许在线播放'));
       expect(app.paths, hasLength(requests));
       expect(app.engines, isEmpty);
@@ -501,7 +512,7 @@ void main() {
   testWidgets('播放中收回网络会阻断下一次取流，关闭动漫开关连同选源和播放器一起释放', (tester) async {
     await _withApp(tester, (app) async {
       await app.selectEpisode();
-      final engine = await app.play(find.text('第1集'));
+      final engine = await app.play(_firstEpisode);
       final player = tester.widget<AnimePlayerPage>(find.byType(AnimePlayerPage));
       expect(player.loadSources, isNotNull);
       expect(player.searchDanDan, isNull);
@@ -546,7 +557,7 @@ void main() {
   testWidgets('重叠入口清除动漫库后，旧播放器释放且退场不会在新库重建历史', (tester) async {
     await _withApp(tester, (app) async {
       await app.selectEpisode();
-      final engine = await app.play(find.text('第1集'));
+      final engine = await app.play(_firstEpisode);
       engine.move(const Duration(seconds: 45));
       await tester.pump();
       final other = await tester.resolve(
@@ -586,7 +597,7 @@ void main() {
     await _withApp(tester, (app) async {
       await app.selectEpisode();
       await tester.tapWhenReady(find.text('批量下载'));
-      await tester.tapWhenReady(find.text('第1集'));
+      await tester.tapWhenReady(_firstEpisode);
       await tester.tapWhenReady(find.text('加入下载（1）'));
       await tester.see(find.text('已加入 1 集'));
       await app.backToDiscover();
