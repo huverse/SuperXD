@@ -194,6 +194,10 @@ class _App {
     await tester.see(find.text('1项匹配'));
     await tester.tapWhenReady(find.text('合成新番').hitTestable().last);
     await tester.see(_firstEpisode);
+    await tester.until(
+      () => _firstEpisode.evaluate().isNotEmpty && tester.widget<Semantics>(_firstEpisode).properties.enabled == true,
+      '等待首集分集归属就绪',
+    );
     expect(tester.widget<Semantics>(_firstEpisode).properties.label, contains('第1集'));
     expect(find.descendant(of: _firstEpisode, matching: find.text('1')), findsOneWidget);
     expect(find.descendant(of: _firstEpisode, matching: find.byTooltip('第1集')), findsOneWidget);
