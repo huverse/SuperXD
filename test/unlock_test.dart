@@ -243,7 +243,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('内测工具'), findsOneWidget);
       expect(find.text('只看等级'), findsNothing, reason: '不能用积分买的不列');
-      for (final item in ['300 分', 'Lv3', '${futureYear}年1月1日']) {
+      for (final item in ['300 分', 'Lv3', '$futureYear年1月1日']) {
         expect(find.textContaining(item), findsOneWidget, reason: item);
       }
       // 「解锁」先是这一栏的标题，第二个是按钮；弹窗里的按钮在最后。
