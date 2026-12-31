@@ -566,13 +566,16 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
     ),
   );
 
-  Widget _backdrop(BuildContext context, double width) {
+  Widget _backdrop(BuildContext context, double width, {double? totalWidth, double? fadeRightBefore}) {
     final cover = AnimePosterImage.cover(
       _subject,
       large: true,
       allowImages: _service.ports.detail?.browseAllowed == true,
     );
     final color = CampusPalette.of(context).backgroundTop;
+    final horizontalFade = totalWidth != null && fadeRightBefore != null && totalWidth > 0;
+    final fadeStart = horizontalFade ? ((fadeRightBefore - 120) / totalWidth).clamp(0.0, 1.0) : 0.0;
+    final fadeEnd = horizontalFade ? (fadeRightBefore / totalWidth).clamp(fadeStart, 1.0) : 1.0;
     return ValueListenableBuilder<double>(
       valueListenable: _heroOffset,
       builder: (_, offset, child) => Transform.translate(offset: Offset(0, -offset), child: child),
@@ -583,6 +586,19 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
           fit: StackFit.expand,
           children: [
             CampusHeroBackdrop(image: cover.url.isEmpty ? null : cover.provider(context, width, width * 1.5)),
+            if (horizontalFade)
+              Positioned.fill(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: AlignmentDirectional.centerStart,
+                      end: AlignmentDirectional.centerEnd,
+                      stops: [0, fadeStart, fadeEnd, 1],
+                      colors: [color.withValues(alpha: 0), color.withValues(alpha: 0), color, color],
+                    ),
+                  ),
+                ),
+              ),
             Positioned(
               left: 0,
               right: 0,
@@ -647,6 +663,8 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
             final wide = box.maxWidth >= 840;
             final width = wide ? leftWidth : math.min(AnimeWidth.list, box.maxWidth);
             final posterWidth = (width * .3).clamp(104.0, 148.0);
+            final contentMaxWidth = leftWidth + gap + AnimeWidth.list;
+            final rightPaneLeft = wide ? math.max(0.0, (box.maxWidth - contentMaxWidth) / 2) + leftWidth + gap : null;
             WidgetsBinding.instance.addPostFrameCallback((_) => _measure(top));
             return Stack(
               fit: StackFit.expand,
@@ -655,11 +673,11 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
                   top: 0,
                   left: 0,
                   right: 0,
-                  child: _backdrop(context, posterWidth),
+                  child: _backdrop(context, posterWidth, totalWidth: box.maxWidth, fadeRightBefore: rightPaneLeft),
                 ),
                 Center(
                   child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: wide ? leftWidth + gap + AnimeWidth.list : double.infinity),
+                    constraints: BoxConstraints(maxWidth: wide ? contentMaxWidth : double.infinity),
                     child: Row(
                       spacing: gap,
                       crossAxisAlignment: CrossAxisAlignment.stretch,
