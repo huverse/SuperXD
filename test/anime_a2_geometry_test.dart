@@ -350,6 +350,38 @@ void main() {
     }
   });
 
+  testWidgets('八套配色普通和高对比选中历史行的番源已移除对比度达标', (tester) async {
+    addTearDown(tester.view.reset);
+    for (final p in [...CampusPalette.values, ...CampusPalette.darkValues]) {
+      for (final high in [false, true]) {
+        await _frame(tester, MediaQuery(
+          data: MediaQueryData(highContrast: high),
+          child: CampusSurface(
+            padding: EdgeInsets.zero,
+            child: AnimeHistoryRow(
+              progress: AnimeWatchProgress(
+                subjectId: _long.subjectId, subject: _long, episodeId: 'ep:main:5', updatedAt: _date,
+              ),
+              source: '番源已移除', opening: false, selected: true,
+              onTap: () {}, onSelect: () {}, onDetail: () {}, onSources: () {}, onDelete: () {}, onDeleteSeries: () {},
+            ),
+          ),
+        ), palette: p);
+        final label = find.text('番源已移除');
+        final text = tester.renderObject<RenderParagraph>(label).text.style!.color!;
+        final card = tester.widget<Material>(find.ancestor(of: label, matching: find.byType(Material)).first);
+        final ink = tester.widget<Ink>(find.ancestor(of: label, matching: find.byType(Ink)).first);
+        final fill = (ink.decoration! as BoxDecoration).color!;
+        expect(fill, p.selectedFill);
+        expect(card.color!.a, high ? 1 : .91);
+        for (final base in [p.backgroundTop, p.backgroundBottom]) {
+          final background = Color.alphaBlend(fill, Color.alphaBlend(card.color!, base));
+          expect(_contrast(text, background), greaterThanOrEqualTo(4.5), reason: '${p.label} ${p.brightness} $high');
+        }
+      }
+    }
+  });
+
   testWidgets('八套配色实装分栏按压与静息、评分、进度、印章和健康胶囊达标', (tester) async {
     addTearDown(tester.view.reset);
     final service = AnimeService(workspace: _Workspace());

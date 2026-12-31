@@ -9,6 +9,7 @@ import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_refresh.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_airing_card.dart';
@@ -84,6 +85,7 @@ class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
   bool autoBrowseAllowed = true;
   bool calendarCancelled = false;
   bool holdSeason = false;
+  Completer<void>? holdRefresh;
   bool partial = false;
   bool? manualCalendar;
   bool? refreshCalendar;
@@ -149,6 +151,7 @@ class _Browse extends FakeAnimeWorkspace implements AnimeBrowsePort {
     calendars.add((year, quarter));
     manualCalendar = userInitiated;
     refreshCalendar = refresh;
+    if (refresh) await holdRefresh?.future;
     if (failure case final error?) throw error;
     if (year != null && holdSeason) {
       unawaited(cancel?.then<void>((_) => calendarCancelled = true));
@@ -534,6 +537,25 @@ void main() {
     expect(find.text('可看第5集'), findsNothing);
     expect(find.text('看到第4集'), findsOneWidget);
     expect(workspace.calendars, hasLength(1));
+  });
+
+  testWidgets('D5 目录刷新失败后旧周补读期间关闭无痕的本机进度', (tester) async {
+    final workspace = _DeepHistory();
+    final service = await _pump(tester, workspace, scale: 1);
+    expect(await service.setIncognito(true), isTrue);
+    await tester.pumpAndSettle();
+    expect(find.byKey(ValueKey(('follow', workspace.deep.subjectId))), findsOneWidget);
+    final pending = workspace.holdRefresh = Completer<void>();
+    final refresh = tester.widget<CampusRefreshControl>(find.byType(CampusRefreshControl, skipOffstage: false).first).onRefresh();
+    await tester.pump();
+    expect(await service.setIncognito(false), isTrue);
+    workspace.failure = const AnimeCatalogFailure(AnimeGatewayError.timeout);
+    pending.complete();
+    await refresh;
+    await tester.pumpAndSettle();
+    expect(find.byType(AnimeStaleBar), findsOneWidget);
+    expect(find.text('可看第5集'), findsOneWidget);
+    expect(workspace.calendars, hasLength(2));
   });
 
   testWidgets('D5 追番变化触发的进度回读跨越无痕开关，先发后到不能覆写新结果', (tester) async {

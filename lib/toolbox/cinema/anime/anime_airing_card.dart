@@ -143,7 +143,7 @@ class AnimeAiringCard extends StatelessWidget {
               IconButton.filledTonal(
                 key: ValueKey(('follow', subject.subjectId)),
                 tooltip: '加入追番',
-                onPressed: () => showAnimeFollowSheet(context, service, subject),
+                onPressed: () => showAnimeFollowSheet(ModalRoute.of(context)?.subtreeContext ?? context, service, subject),
                 style: const ButtonStyle(
                   fixedSize: WidgetStatePropertyAll(Size.square(44)),
                   tapTargetSize: MaterialTapTargetSize.padded,

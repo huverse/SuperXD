@@ -75,6 +75,8 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   String _keyword = '';
   AnimeShelfFailure? _searchFailure;
   int _searchRevision = 0;
+  late int _followRevision;
+  int? _queryGeneration;
   AnimeOfflineIndex? _offline;
   List<AnimeFollowRecord> _results = const [];
   bool _selecting = false;
@@ -109,6 +111,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
     super.initState();
     _onlyDownloaded = service.onlyDownloaded;
     _filter = service.followFilter;
+    _followRevision = service.followRevision;
     for (final scroll in [..._scrolls, _searchScroll]) {
       scroll.addListener(() => _maybeMore(scroll));
     }
@@ -121,6 +124,13 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   @override
   void didUpdateWidget(AnimeFollowView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _searching && _results.isEmpty && _hasMore && !_failed && _canRead) {
+          unawaited(_append());
+        }
+      });
+    }
     if (oldWidget.target != widget.target) {
       oldWidget.target?.removeListener(_targetChanged);
       widget.target?.addListener(_targetChanged);
@@ -159,6 +169,17 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   void scrollToTop() => animeScrollToTop(_scroll);
 
   void _serviceChanged() {
+    if (_followRevision != service.followRevision) {
+      _followRevision = service.followRevision;
+      if (_searching && !_querying && _input == _keyword && _queryGeneration == service.dataGeneration &&
+          service.followKeyword == _keyword && !service.loadingFollows && !service.failedAppendFollows) {
+        setState(() {
+          _results = _searchRows();
+          _searchFailure = null;
+          _matchCount = null;
+        });
+      }
+    }
     final changed = service.onlyDownloaded != _onlyDownloaded;
     if (!changed && _filter == service.followFilter) return;
     _onlyDownloaded = service.onlyDownloaded;
@@ -271,18 +292,16 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   }
 
   void _maybeMore(ScrollController scroll) {
-    if (scroll != _scroll || _selecting || !_canRead || _failed || !_hasMore || _animatingTo != null) return;
+    if (scroll != _scroll || !_canRead || _failed || !_hasMore || _animatingTo != null) return;
     if (animeShouldAppend(context, scroll)) unawaited(_append());
   }
 
   Future<void> _append() async {
     if (!_canRead || !_hasMore) return;
-    if (_searching) {
-      await _query(_search.text, append: true);
-    } else {
-      await _shelf.more();
-      if (mounted && _selecting) _selection(() {});
-    }
+    final pending = _searching ? _query(_search.text, append: true) : _shelf.more();
+    if (_selecting) _selection(() {});
+    await pending;
+    if (mounted && _selecting) _selection(() {});
   }
 
   Future<void> _query(String input, {bool append = false}) async {
@@ -297,6 +316,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
         _matchCount = null;
         if (input.trim() != _keyword) _results = const [];
         _input = _keyword = input.trim();
+        _queryGeneration = service.dataGeneration;
       }
     });
     if (!append && _searchScroll.hasClients && _searchScroll.offset != 0) _searchScroll.jumpTo(0);
@@ -541,7 +561,6 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
     final failed = result.failed > 0 ? '，${result.failed} 部失败' : '';
     showCampusToast(context, '$done ${result.done} 部$failed');
     _working = null;
-    if (_searching) _results = _searchRows();
     if (result.failed == 0 || _selected.isEmpty) {
       _leaveSelection();
     } else {

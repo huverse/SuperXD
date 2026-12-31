@@ -11,6 +11,8 @@
 - anime_ui_kit.dart 统一 AnimeTabs 对比度、版式菜单、骨架与状态反馈。推荐、追番、历史、搜索共用自动翻页判定与失败页尾。AnimeEdgeStrip 和详情分栏按页裁剪，翻页经过的未访问栏只画骨架。anime_poster_card.dart 共用海报与骨架的密度断点，管理奖牌、多选和读屏。取图授权与片名独立，等待图片期间只画渐变。
 - anime_shelf.dart 定义筛选、分页与批量结果。追加失败保留原游标和内容，补选与自动追加互斥。anime_service.dart 按状态和历史范围缓存货架，推荐与搜索共用本机版式，仅看已下载和隐藏续播只保留在会话内。
 - anime_restore_guide.dart 管恢复向导，anime_storage_page.dart 显示离线和封面占用、清理图片缓存。anime_follow_sheet.dart 管追番编辑弹层。插件中心地址由 anime_ui_ports.dart 可选注入。
+- anime_ui_collection.dart 守护历史重置、离线复核、跨栏搜索和多选翻页。anime_ui_detail.dart、anime_ui_detail_follow.dart 和 anime_ui_timeline.dart 覆盖切栏、进度回读与同步。
+- anime_ui_source.dart 守护选集季归属。图搜片名和长按弹层见 anime_ui_image.dart 与 anime_ui_discover.dart。
 - anime_ui_kit_test.dart 守护海报与骨架、目录错误、路由撤回、追番与历史货架，以及纯封面布局写出 SXDW1 时兼容旧端。
 - 切换模式或栏目会取消续播准备。关闭开关时按工作区撤回动漫路由，保留覆盖其上的漫画页面。见 anime_app_integration_test.dart。
 - anime_follow_view.dart 管手动添加、追番分组、排序、布局与状态。anime_history_view.dart 按校园日分组，单删可撤销，整番、批量删除与清空要确认。共用搜索和分页见 anime_collection.dart。
@@ -20,7 +22,7 @@
 - anime_image_search_page.dart 通过 anime_image_port.dart 以图搜番。anime_poster_card.dart 的 AnimePosterScope 按页面可见性和浏览权限取图，原图与获准的中继共用传输预算，逐跳检查。可见浏览页原生图全部失败时每次进入动漫最多提示一次，见 anime_poster_test.dart。
 - anime_detail_page.dart 经 anime_detail_port.dart 取条目。番源和右下主按钮共用目标分集，双栏独立滚动，右侧保留原分栏和分页。anime_detail_rating.dart 管评分，anime_detail_tabs.dart 按需翻页读取分集与吐槽，anime_character_sheet.dart 展示角色详情，AnimeCommentsSliver 复用评论列表，分集评论使用真实分集编号。
 - anime_detail_related.dart 按关联类型展示系列与原作，排除观看顺序已展示的条目。前往漫画时复核入口开关，经路由跳转，保留复制书名。
-- anime_source_sheet.dart 经 anime_source_port.dart 聚合搜源、重搜、体检与取线路。验证页由用户手动完成。anime_source_episodes.dart 固定分段并按原下标选集和批量入队，分段批读进度，无痕跳读，按完整成品身份标出下载。
+- anime_source_sheet.dart 经 anime_source_port.dart 聚合搜源、重搜、体检与取线路。验证页由用户手动完成。anime_source_episodes.dart 固定分段并按原下标选集和批量入队，分段批读季归属和进度，无痕跳读进度，按完整成品身份标出下载。
 - anime_source_health.dart 将真实测速映射为只读线路快照。整源按可达最快线路展示，播放器逐线路匹配。搜索用时、上次测速与播放首帧分开处理。
 - anime_a2_geometry_test.dart 扫描整个 lib，影院和漫画禁用握姿，业务调用仅限课表、今天罗盘和开发者页。另守护详情固定锚点、断点与字号、八套配色、分页和番源测速边界。
 - anime_more_view.dart 提供统计和管理入口。anime_settings_page.dart 与 anime_settings_port.dart 管设备偏好，anime_settings_shield.dart 管屏蔽词。目录见 AnimeRoutes.settingsSections，旧画面入口转到播放。

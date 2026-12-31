@@ -750,10 +750,8 @@ class _MatchCardState extends State<_MatchCard> {
                       spacing: CampusGap.tight,
                       children: [
                         Expanded(
-                          child: Text(
+                          child: AnimeBalancedTitle(
                             title.isEmpty ? '未知番剧' : title,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
                             style: text.titleMedium,
                           ),
                         ),

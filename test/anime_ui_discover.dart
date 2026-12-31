@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:superxd/domain/anime_catalog.dart' show AnimeGatewayError;
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_continue_strip.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
@@ -20,6 +21,7 @@ import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 
 import 'anime_ui_support.dart';
 import 'anime_ui_timeline.dart' as timeline;
+import 'form_layout_support.dart';
 import 'text_fit_support.dart';
 
 final _now = DateTime.utc(2026, 9, 30, 16);
@@ -348,6 +350,7 @@ void main() {
   });
 
   testWidgets('推荐在 320dp 两倍字号仍可阅读', (tester) async {
+    await loadCampusFonts(tester);
     await _withBrowse(tester, recent: true, width: 320, scale: 2, (workspace, service) async {
       expect(find.text('继续观看'), findsOneWidget);
       await tester.ensureVisible(find.text('星轨'));
@@ -684,7 +687,7 @@ void main() {
       expect(tester.widget<AnimePosterGrid>(find.byType(AnimePosterGrid)).density, AnimePosterDensity.cover);
       await tester.longPress(find.byKey(const ValueKey('bgm:11')));
       await tester.pumpAndSettle();
-      expect(find.text('榜单第1'), findsWidgets);
+      expect(find.descendant(of: find.byType(CampusSheetPanel), matching: find.text('榜单第1')), findsOneWidget);
       expect(find.text('加入想看'), findsOneWidget);
       expect(find.text('番剧详情'), findsNothing);
     });

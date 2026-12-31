@@ -35,6 +35,15 @@ AnimeWatchProgress _progress(String episode, int seconds, {String subject = 'a',
       completed: completed,
     );
 
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+  });
+  animeStorageTests();
+}
+
 void animeStorageTests() {
   test('追番与 Bangumi 五态按外部编号映射，独立于枚举顺序', () {
     const order = [
@@ -831,6 +840,8 @@ void animeStorageTests() {
       ));
       expect((await workspace.loadSubject('a'))?.bangumiId, 12);
       expect((await workspace.listSeasons('a')).map((it) => it.seasonId), ['s1', 's2']);
+      final saved = await workspace.loadEpisodeIdentities('a', {'e2', 'e3', 'missing'});
+      expect(saved.map((key, row) => MapEntry(key, row.seasonId)), {'e2': 's1', 'e3': 's2'});
       final episodes = await workspace.listEpisodes('a', seasonId: 's1');
       expect(episodes.map((it) => it.episodeId), ['e1', 'e2']);
       expect((episodes.last.kind, episodes.last.episodeNumber), (AnimeEpisodeKind.sp, 1.5));

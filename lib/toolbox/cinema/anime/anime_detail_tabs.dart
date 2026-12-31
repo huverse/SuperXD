@@ -41,6 +41,7 @@ class AnimeDetailTabs extends StatefulWidget {
     required this.initialTab,
     required this.onPageChanged,
     this.animatingTo,
+    this.onRepositioned,
   });
 
   final AnimeService service;
@@ -52,6 +53,7 @@ class AnimeDetailTabs extends StatefulWidget {
   final AnimeDetailTab initialTab;
   final ValueChanged<int> onPageChanged;
   final int? Function()? animatingTo;
+  final VoidCallback? onRepositioned;
 
   @override
   State<AnimeDetailTabs> createState() => _AnimeDetailTabsState();
@@ -62,8 +64,37 @@ class _AnimeDetailTabsState extends State<AnimeDetailTabs> {
   late int _active = widget.initialTab.index;
   late final _visited = {_active};
 
+  double? _width;
+
+  void _activate(int index) {
+    setState(() {
+      _visited.add(index);
+      _active = index;
+    });
+    widget.onPageChanged(index);
+  }
+
   @override
-  Widget build(BuildContext context) => CampusSlideScope(
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final width = constraints.maxWidth;
+      if (_width != null && _width != width) {
+        // animateToPage 仍在追旧像素终点。等新视口完成布局，再按选中的页码取消动画并对齐。
+        final target = widget.animatingTo?.call() ?? _active;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || _width != width || !widget.controller.hasClients) return;
+          if (widget.animatingTo?.call() == null && widget.controller.page == target) return;
+          widget.controller.jumpToPage(target);
+          if (_active != target) _activate(target);
+          widget.onRepositioned?.call();
+        });
+      }
+      _width = width;
+      return _pages();
+    },
+  );
+
+  Widget _pages() => CampusSlideScope(
     listenable: widget.controller,
     child: PageView.builder(
       controller: widget.controller,
@@ -71,11 +102,7 @@ class _AnimeDetailTabsState extends State<AnimeDetailTabs> {
       onPageChanged: (index) {
         final target = widget.animatingTo?.call();
         if (target != null && index != target) return;
-        setState(() {
-          _visited.add(index);
-          _active = index;
-        });
-        widget.onPageChanged(index);
+        _activate(index);
       },
       itemBuilder: (context, index) => ClipRect(
         key: ValueKey((widget.subject.subjectId, index)),
@@ -578,6 +605,12 @@ class _AnimeDetailEpisodesState extends State<AnimeDetailEpisodes> {
   List<AnimeEpisode> _episodes = const [];
   Map<int, AnimeEpisode?>? _known;
   final _assignedKeys = <String, int>{};
+  int _resolveTicket = 0;
+  bool _resolving = false;
+  (int, int, bool) get _revision =>
+      (widget.service.dataGeneration, widget.service.historyRevision, widget.service.settings.incognito);
+  late (int, int, bool) _loadedRevision;
+
   int? _downloadFrame;
   StreamSubscription<void>? _downloads;
   int _offset = 0;
@@ -587,15 +620,30 @@ class _AnimeDetailEpisodesState extends State<AnimeDetailEpisodes> {
   @override
   void initState() {
     super.initState();
+    _loadedRevision = _revision;
+    widget.service.addListener(_historyChanged);
     unawaited(_load());
     unawaited(_listenDownloads());
   }
 
   @override
   void dispose() {
+    widget.service.removeListener(_historyChanged);
     if (_downloadFrame case final frame?) WidgetsBinding.instance.cancelFrameCallbackWithId(frame);
     unawaited(_downloads?.cancel().catchError(_downloadError));
     super.dispose();
+  }
+
+  void _historyChanged() {
+    if (_loadedRevision == _revision) return;
+    _loadedRevision = _revision;
+    _known = null;
+    _progress.clear();
+    if (_catalog.isNotEmpty) {
+      unawaited(_resolveEpisodes().catchError((Object error, StackTrace stack) {
+        _log('detail_episode_refresh', error, stack);
+      }));
+    }
   }
 
   void _downloadError(Object error, StackTrace stack) => _log('detail_downloads', error, stack);
@@ -663,14 +711,28 @@ class _AnimeDetailEpisodesState extends State<AnimeDetailEpisodes> {
     }
   }
 
-  Future<void> _resolveEpisodes({bool refresh = false}) async {
+  Future<void> _resolveEpisodes() async {
+    final ticket = ++_resolveTicket;
+    final revision = _revision;
+    bool current() => mounted && ticket == _resolveTicket && revision == _revision;
+    setState(() => _resolving = true);
+    try {
+      await _readEpisodes(current);
+    } finally {
+      if (current()) setState(() => _resolving = false);
+    }
+  }
+
+  Future<void> _readEpisodes(bool Function() current) async {
     final service = widget.service;
     final subjectId = widget.subject.subjectId;
-    if (_known == null || refresh) {
+    if (_known == null) {
       final known = <int, AnimeEpisode?>{};
       _assignedKeys.clear();
       try {
-        for (final item in await service.workspace.listEpisodes(subjectId)) {
+        final saved = await service.workspace.listEpisodes(subjectId);
+        if (!current()) return;
+        for (final item in saved) {
           if (item.bangumiEpisodeId case final id? when id > 0 && item.subjectId == subjectId) {
             known.update(id, (_) => null, ifAbsent: () => item);
             _assignedKeys[item.episodeId] = id;
@@ -679,9 +741,9 @@ class _AnimeDetailEpisodesState extends State<AnimeDetailEpisodes> {
       } catch (error, stack) {
         _log('detail_episode_keys', error, stack);
       }
+      if (!current()) return;
       _known = known;
     }
-    if (!mounted) return;
     final counts = <(AnimeEpisodeKind, double), int>{};
     if (!_more && _offset == _catalog.length) {
       for (final item in _catalog.values) {
@@ -711,12 +773,11 @@ class _AnimeDetailEpisodesState extends State<AnimeDetailEpisodes> {
         if (!_assignedKeys.containsKey(key)) mapped[row.episodeId] = key;
       }
     }
-    if (refresh || service.settings.incognito) _progress.clear();
     final ids = {..._catalog.keys, ...mapped.values}..removeAll(_progress.keys);
     if (!service.settings.incognito && ids.isNotEmpty) {
       try {
         final rows = await service.workspace.loadTrackingProgress(subjectId, ids);
-        if (!mounted) return;
+        if (!current()) return;
         for (final id in ids) {
           _progress[id] = rows[id];
         }
@@ -724,6 +785,7 @@ class _AnimeDetailEpisodesState extends State<AnimeDetailEpisodes> {
         _log('detail_progress', error, stack);
       }
     }
+    if (!current()) return;
     // 翻到最后一页才确认了集号时，保留此前按真实编号写入的手动标记。
     _episodes = [
       for (final row in _catalog.values)
@@ -762,7 +824,7 @@ class _AnimeDetailEpisodesState extends State<AnimeDetailEpisodes> {
   }
 
   Future<void> _play(AnimeEpisode row, {_EpisodeAction? action}) async {
-    if (_busy != null || _unaired(row)) return;
+    if (_busy != null || _resolving || _unaired(row)) return;
     final service = widget.service;
     setState(() => _busy = row.episodeId);
     try {
@@ -782,7 +844,6 @@ class _AnimeDetailEpisodesState extends State<AnimeDetailEpisodes> {
       } else {
         await showAnimeSourceSheet(context, service: service, subject: widget.subject, target: row);
       }
-      if (mounted) await _resolveEpisodes(refresh: true);
     } catch (error, stack) {
       _log('detail_episode_open', error, stack);
       if (mounted) showCampusToast(context, '暂时无法打开这一集');
@@ -792,7 +853,7 @@ class _AnimeDetailEpisodesState extends State<AnimeDetailEpisodes> {
   }
 
   Future<void> _mark(AnimeEpisode row, bool watched) async {
-    if (_busy != null || widget.service.settings.incognito) return;
+    if (_busy != null || _resolving || widget.service.settings.incognito) return;
     final service = widget.service;
     final generation = service.dataGeneration;
     final workspace = service.workspace;
@@ -828,10 +889,10 @@ class _AnimeDetailEpisodesState extends State<AnimeDetailEpisodes> {
           syncedAt: now,
         ),
       );
+      service.progressSaved(generation);
       if (!mounted || generation != service.dataGeneration) return;
       final saved = await workspace.loadProgress(row.subjectId, row.episodeId);
       if (!mounted || generation != service.dataGeneration) return;
-      _progress[row.episodeId] = saved;
       if (saved?.completed != watched) throw StateError('分集标记未保存');
       showCampusToast(context, watched ? '已标为看过' : '已标为没看');
     } catch (error, stack) {
@@ -890,12 +951,12 @@ class _AnimeDetailEpisodesState extends State<AnimeDetailEpisodes> {
         ? palette.onSurfaceVariant
         : palette.onSurface;
     final hasActions = !pending || !widget.service.settings.incognito || (row.bangumiEpisodeId ?? 0) > 0;
-    final more = _busy == null && hasActions ? () => _menu(context, row) : null;
+    final more = _busy == null && !_resolving && hasActions ? () => _menu(context, row) : null;
     return Row(
       children: [
         Expanded(
           child: InkWell(
-            onTap: pending || _busy != null ? null : () => _play(row),
+            onTap: pending || _busy != null || _resolving ? null : () => _play(row),
             onLongPress: more,
             child: Container(
               constraints: const BoxConstraints(minHeight: 72),

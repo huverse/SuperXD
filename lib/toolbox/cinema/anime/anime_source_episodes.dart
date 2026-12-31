@@ -14,6 +14,7 @@ import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
@@ -248,6 +249,7 @@ class AnimeSourceEpisodes extends StatefulWidget {
     required this.sourceId,
     required this.sourceDigest,
     required this.episodeAt,
+    required this.onIdentities,
     required this.roadKey,
     this.incognito = false,
     this.targetIndex,
@@ -265,6 +267,7 @@ class AnimeSourceEpisodes extends StatefulWidget {
     required this.onBatchEnd,
     required _EpisodePageStatus status,
   }) : _shared = status,
+       onIdentities = null,
        sourceId = source.sourceId,
        sourceDigest = source.sourceDigest,
        episodeAt = ((_, index) => source.episodes[index]),
@@ -284,6 +287,7 @@ class AnimeSourceEpisodes extends StatefulWidget {
   final String sourceId;
   final String? sourceDigest;
   final AnimeEpisode Function(int roadIndex, int episodeIndex) episodeAt;
+  final ValueChanged<Map<String, AnimeEpisode>>? onIdentities;
   final String Function(int roadIndex) roadKey;
   // 分集身份由播放入口匹配。未传时自由选集，返回 null 表示该线路没有匹配目标。
   final int? Function(int roadIndex)? targetIndex;
@@ -317,6 +321,8 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
   List<AnimeRuleEpisode> get _episodes => widget.roads[_road].episodes;
   Set<int> get _selected => _selections.putIfAbsent(_road, () => <int>{});
   int get _last => (_episodes.length - 1) ~/ _episodePageSize;
+  int _pageTicket = 0;
+  bool _readingPage = false, _pageFailed = false;
   bool get _busy => _total > 0 || _playing != null;
   bool get _active =>
       mounted &&
@@ -355,6 +361,41 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
   void _readPage() {
     if (_road < 0) return;
     _items = [for (var i = _first; i < _end; i++) widget.episodeAt(_road, i)];
+    _pageFailed = false;
+    _readingPage = widget.onIdentities != null;
+    if (_readingPage) {
+      unawaited(_resolvePage());
+    } else {
+      _showPage();
+    }
+  }
+
+  Future<void> _resolvePage() async {
+    final ticket = ++_pageTicket;
+    final service = widget.service;
+    final generation = service.dataGeneration;
+    bool current() => mounted && ticket == _pageTicket && service.dataGeneration == generation;
+    try {
+      final saved = await service.workspace.loadEpisodeIdentities(
+        _items.first.subjectId, {for (final item in _items) item.episodeId},
+      );
+      if (!current()) return;
+      widget.onIdentities!(saved);
+      _items = [for (var i = _first; i < _end; i++) widget.episodeAt(_road, i)];
+      _showPage();
+      setState(() => _readingPage = false);
+    } catch (error, stack) {
+      campusLog('[Anime] action=episode_identities errorType=${error.runtimeType}\n$stack');
+      if (current()) {
+        setState(() {
+          _readingPage = false;
+          _pageFailed = true;
+        });
+      }
+    }
+  }
+
+  void _showPage() {
     _status.show(
       episodes: _items,
       sourceId: widget.sourceId,
@@ -371,7 +412,7 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
       _status.removeListener(_changed);
       if (oldWidget._shared == null) _status.dispose();
       _bindStatus();
-    } else {
+    } else if (widget.roads != oldWidget.roads || widget.incognito != oldWidget.incognito) {
       _readPage();
     }
   }
@@ -567,13 +608,13 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
     final target = _target == index;
     final selected = _batch ? _selected.contains(index) : target;
     final queued = _batch && _queued.contains((_road, index));
-    final record = _status.progressFor(episode);
+    final record = _readingPage ? null : _status.progressFor(episode);
     final watched = record?.completed == true;
-    final cached = _status.downloaded.contains(episode.episodeId);
+    final cached = !_readingPage && _status.downloaded.contains(episode.episodeId);
     final partial = record != null && !record.playbackCompleted && record.positionMs > 0 && record.durationMs > 0;
     final palette = CampusPalette.of(context);
     final color = selected ? palette.primary : watched || queued ? palette.onSurfaceVariant : palette.onSurface;
-    final enabled = !_busy && !queued;
+    final enabled = !_busy && !_readingPage && !queued;
     return Semantics(
       key: ValueKey((_road, index)),
       selected: selected,
@@ -699,7 +740,7 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
         Expanded(
           child: FilledButton.icon(
             style: campusProminent,
-            onPressed: _selected.isEmpty ? null : _submit,
+            onPressed: _selected.isEmpty || _readingPage || _pageFailed ? null : _submit,
             icon: const CampusIcon(CampusIcons.download, size: 16),
             label: Text('加入下载（${_selected.length}）', textAlign: TextAlign.center),
           ),
@@ -733,7 +774,12 @@ class _AnimeSourceEpisodesState extends State<AnimeSourceEpisodes> with WidgetsB
                     ],
                   ),
                 ),
-                _grid(context, start, end),
+                if (_pageFailed)
+                  SliverToBoxAdapter(
+                    child: CampusLoadError(message: '读取分集归属失败', onRetry: () => setState(_readPage)),
+                  )
+                else
+                  _grid(context, start, end),
               ],
             ),
           ),

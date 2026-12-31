@@ -101,14 +101,14 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
     super.initState();
     _scroll.addListener(_onScroll);
     _leftScroll.addListener(_onScroll);
-    _incognito = _service.settings.incognito;
-    _service.addListener(_modeChanged);
+    _entryRevision = _revision;
+    _service.addListener(_entryChanged);
     if (_port?.browseAllowed == true) unawaited(_refresh(refresh: false));
   }
 
   @override
   void dispose() {
-    _service.removeListener(_modeChanged);
+    _service.removeListener(_entryChanged);
     _stop();
     _scroll.dispose();
     _leftScroll.dispose();
@@ -127,12 +127,13 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
   bool _active = false;
   int _ticket = 0;
   StreamSubscription<void>? _downloads;
-  late bool _incognito;
+  late (int, int, bool) _entryRevision;
+  (int, int, bool) get _revision => (_service.dataGeneration, _service.historyRevision, _service.settings.incognito);
   AnimeWatchProgress? get _currentProgress => _service.settings.incognito ? null : _progress;
 
-  void _modeChanged() {
-    if (_service.settings.incognito == _incognito) return;
-    _incognito = _service.settings.incognito;
+  void _entryChanged() {
+    if (_entryRevision == _revision) return;
+    _entryRevision = _revision;
     _stop();
     setState(() => _progress = null);
     if (_active) unawaited(_read());
@@ -763,6 +764,7 @@ class _AnimeDetailPageState extends State<AnimeDetailPage> {
               initialTab: widget.initialTab,
               animatingTo: () => _animatingTo,
               onPageChanged: (index) => setState(() => _tab = AnimeDetailTab.values[index]),
+              onRepositioned: () => _animatingTo = null,
             ),
           ),
         ),

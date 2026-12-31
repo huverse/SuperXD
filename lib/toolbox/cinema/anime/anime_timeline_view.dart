@@ -265,6 +265,7 @@ class _AnimeTimelineViewState extends State<AnimeTimelineView> implements AnimeS
         _pending = null;
         _error = error;
       });
+      if (_week != null && _loadedRevision != _revision) await _refreshStatuses(_week!);
     }
   }
 

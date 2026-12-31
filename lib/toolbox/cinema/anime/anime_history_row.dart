@@ -191,7 +191,15 @@ class AnimeHistoryRow extends StatelessWidget {
                             if (source == '已下载')
                               CampusIcon(CampusIcons.download, size: 14, color: palette.onSurfaceVariant, semanticLabel: source)
                             else if (source == '番源已移除')
-                              Text(source, maxLines: 1, style: secondary?.copyWith(color: palette.attentionText)),
+                              Text(
+                                source,
+                                maxLines: 1,
+                                style: secondary?.copyWith(
+                                  color: selected == true && !palette.isDark
+                                      ? const Color(0xFF984507)
+                                      : palette.attentionText,
+                                ),
+                              ),
                           ],
                         ),
                         const SizedBox(height: CampusGap.hairline),

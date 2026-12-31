@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -8,11 +10,13 @@ import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_rating.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_follow_sheet.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_timeline_view.dart';
 
 import 'anime_ui_support.dart';
 import 'text_fit_support.dart';
@@ -68,6 +72,7 @@ class _Tracker extends _Workspace implements AnimeTrackingPort {
   var overwrite = true;
   var fail = false;
   final pushes = <Set<int>>[];
+  Completer<void>? preview;
 
   @override
   Future<AnimeTrackingAccount?> trackingAccount() async => username == null
@@ -81,10 +86,11 @@ class _Tracker extends _Workspace implements AnimeTrackingPort {
   }) async {
     expect(strategy, AnimeTrackingStrategy.localFirst);
     expect(layer, AnimeCollectionLayer.all);
+    await preview?.future;
     final next = record!;
     final local = AnimeSyncCollection(
       subjectId: 42,
-      status: AnimeSyncStatus.watching,
+      status: next.status == AnimeFollowStatus.dropped ? AnimeSyncStatus.dropped : AnimeSyncStatus.watching,
       updatedAt: next.updatedAt,
       rate: next.score,
     );
@@ -109,6 +115,18 @@ class _Tracker extends _Workspace implements AnimeTrackingPort {
       episodes: (int id) async => throw UnimplementedError(),
     );
   }
+}
+
+class _TimelineTracker extends _Tracker implements AnimeBrowsePort {
+  @override
+  bool get autoBrowseAllowed => true;
+
+  @override
+  Future<AnimeCatalogCalendar<AnimeSubject>> calendar({
+    int? year, int? quarter, bool refresh = false, bool userInitiated = true, Future<void>? cancel,
+  }) async => AnimeCatalogCalendar({
+    1: [AnimeSubject(subjectId: 'bgm:42', bangumiId: 42, title: _subject.title, updatedAt: _subject.updatedAt)],
+  }, source: AnimeCatalogSource.next);
 }
 
 Future<_Tracker> _editor(WidgetTester tester, {String? user = 'account-a'}) async {
@@ -186,6 +204,30 @@ List<String> _captureErrors() {
 void main() => detailFollowTests();
 
 void detailFollowTests() {
+  testWidgets('时间表隐藏已抛弃卡片后仍提交所选 Bangumi 同步', (tester) async {
+    final workspace = _TimelineTracker()..overwrite = false;
+    final pending = workspace.preview = Completer<void>();
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.dispose);
+    expect(await service.load(), isTrue);
+    await animePump(tester, AnimeTimelineView(
+      service: service, now: DateTime.utc(2026, 5, 4), onShowWatching: () {},
+    ), scale: 1);
+    await _tap(tester, find.byTooltip('排序与筛选'));
+    await _tap(tester, find.text('隐藏已抛弃的番'));
+    await _tap(tester, find.text('查看 1 部'));
+    await _tap(tester, find.byTooltip('加入追番'));
+    await _tap(tester, _inSheet('抛弃'));
+    await _tap(tester, _inSheet('同步到 Bangumi'));
+    await _tap(tester, _inSheet('保存'));
+    expect(workspace.record?.status, AnimeFollowStatus.dropped);
+    expect(find.text(_subject.title), findsNothing);
+    expect(workspace.pushes, isEmpty);
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(workspace.pushes.single, {42});
+  });
+
   testWidgets('评分条八套底色使用白字，播放器图标入口保留完整状态和评分', (tester) async {
     final workspace = _Workspace()
       ..record = AnimeFollowRecord(

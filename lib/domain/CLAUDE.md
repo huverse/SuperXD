@@ -17,7 +17,7 @@
 - anime_models.dart 的 AnimeWatchProgress 分开记录播放和同步时间。分集类型保持旧预告键，来源版本只存摘要。
 - anime_models.dart 定义影院启动模式、番季集身份、追番状态与 Bangumi 编号、进度和剪辑校准。AnimeSettings 管设备偏好与离线配额，AnimeDefault 限制播放、弹幕和下载选项的类型与范围。
 - anime_plugin_models.dart 区分规则格式与安装信任来源，保存授权范围与仓库公钥。解析请求与候选播放地址只在内存传递。同版摘要变化由 AnimePluginDigestMismatch 和漫画的 MangaPluginDigestMismatch 分别报告。
-- anime_workspace_port.dart 定义设备级 AnimeWorkspacePort，按番批查真实播放和续播目标，从历史仅新增缺失追番。工厂返回扩展了嗅探与弹幕的 AnimeGatewayPort。CinemaModePrefStore 独立于两种影院的数据库。
+- anime_workspace_port.dart 定义设备级 AnimeWorkspacePort，按番批查分集身份、真实播放和续播目标，从历史仅新增缺失追番。工厂返回扩展了嗅探与弹幕的 AnimeGatewayPort。CinemaModePrefStore 独立于两种影院的数据库。
 - AnimeSettingsUpdater 供多入口共享偏好读改写。AnimeWorkspaceResets 通知其他入口撤回旧页面，清除后重新开库。
 - anime_kazumi_rule.dart 管 Kazumi 规则导入、脱敏分享、请求构造与 HTML 和 API 响应解析。规则脚本字段仅保留作往返和告警。anime_xpath.dart 限制表达式与 DOM 规模，同一响应共用查询预算。
 - anime_rule_origins.dart 从当前规则生效的模板提取固定 HTTPS 来源。启用确认、选集与播放共用，变量和返回的链接不能扩大授权。

@@ -767,6 +767,9 @@ final class AnimeGatewayWorkspace implements EndpointRouteProvider, PluginCatalo
   @override
   Future<List<AnimeEpisode>> listEpisodes(String subjectId, {String? seasonId}) =>
       _local.listEpisodes(subjectId, seasonId: seasonId);
+  @override
+  Future<Map<String, AnimeEpisode>> loadEpisodeIdentities(String subjectId, Set<String> episodeIds) =>
+      _local.loadEpisodeIdentities(subjectId, episodeIds);
 
   @override
   Future<int> importWatchList(AnimeWatchListShare card) => _local.importWatchList(card);

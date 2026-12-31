@@ -457,6 +457,19 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort, An
     args: [subjectId, ?seasonId],
   );
 
+  @override
+  Future<Map<String, AnimeEpisode>> loadEpisodeIdentities(String subjectId, Set<String> episodeIds) => _run((db) async {
+    final keys = [for (final id in episodeIds) (subjectId, id)];
+    final result = <String, AnimeEpisode>{};
+    for (var start = 0; start < keys.length; start += 128) {
+      final rows = await _readEpisodeBatch(db, keys.skip(start).take(128).toList());
+      for (final entry in rows.entries) {
+        if (entry.key.$1 == subjectId && episodeIds.contains(entry.key.$2)) result[entry.key.$2] = entry.value;
+      }
+    }
+    return result;
+  });
+
   /// 离线恢复只查询本次队列的番和集。番剧简介按番读取一次，避免整季重复传输。
   Future<Map<(String, String), ({AnimeSubject? subject, AnimeEpisode? episode})>> loadDownloadMetadata(
     Set<(String, String)> ids,

@@ -28,6 +28,7 @@ import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 import 'anime_ui_search.dart' show awaitAnimeSearchResult, searchBangumiPage;
 import 'anime_ui_support.dart';
+import 'form_layout_support.dart';
 import 'text_fit_support.dart';
 
 const _url = 'https://images.example.org/query.jpg';
@@ -220,6 +221,19 @@ void imageTests() {
     expect(tester.getSize(find.byType(AnimePosterImage)), const Size(128, 72));
     expect(tester.getSemantics(find.bySemanticsLabel('匹配结果，共 2 条')), isSemantics(isLiveRegion: true));
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('320dp 1.3 倍 Maple 匹配截图旁五字片名不留孤字', (tester) async {
+    await loadCampusFonts(tester);
+    final images = await _open(tester, width: 320);
+    images.matches = [AnimeImageMatch(title: '星河渡口灯', similarity: .95, image: Uri())];
+    await _submit(tester);
+    await tester.pumpAndSettle();
+    final title = find.text('星河渡口灯').hitTestable();
+    expect(title, findsOneWidget);
+    expect(tester.getRect(title).left, greaterThan(tester.getRect(find.byType(AnimePosterImage)).right));
+    expect(MediaQuery.textScalerOf(tester.element(title)).scale(16), closeTo(20.8, .01));
+    expect(scanTexts(tester).where((issue) => issue.kind == 'orphan'), isEmpty);
   });
 
   testWidgets('320dp 匹配截图在左，详情与片段另行排列，未点按不取片段', (tester) async {

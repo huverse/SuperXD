@@ -60,6 +60,7 @@ abstract interface class AnimeWorkspacePort {
   Future<List<AnimeSeason>> listSeasons(String subjectId);
   Future<void> upsertEpisode(AnimeEpisode episode);
   Future<List<AnimeEpisode>> listEpisodes(String subjectId, {String? seasonId});
+  Future<Map<String, AnimeEpisode>> loadEpisodeIdentities(String subjectId, Set<String> episodeIds);
 
   /// 传入 none 时移除追番，保留观看进度。
   Future<void> saveFollow(AnimeFollowRecord record);

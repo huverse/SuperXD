@@ -138,6 +138,14 @@ class AnimeService extends ChangeNotifier {
   int get followRevision => _followRevision;
   int _historyRevision = 0;
   int get historyRevision => _historyRevision;
+
+  // 手动标记不改变播放排序，但可能使同线路的待看下一集失效。
+  void progressSaved(int generation) {
+    if (_closing != null || generation != dataGeneration) return;
+    _historyRevision++;
+    notifyListeners();
+  }
+
   List<AnimeWatchProgress> _recentHistory = const [];
   List<AnimeWatchProgress> get recentHistory => _recentHistory;
 
@@ -303,6 +311,11 @@ class AnimeService extends ChangeNotifier {
   Future<AnimeOfflineIndex> _downloaded() async {
     final downloads = ports.downloads;
     await downloads?.downloadsReady();
+    return currentOfflineIndex();
+  }
+
+  AnimeOfflineIndex currentOfflineIndex() {
+    final downloads = ports.downloads;
     if (downloads case final AnimeOfflineIndexPort port) return port.offlineIndex;
     final episodes = {
       for (final item in downloads?.downloadTasks ?? const <AnimeDownloadItem>[])
@@ -373,6 +386,13 @@ class AnimeService extends ChangeNotifier {
     _followGroups = List.unmodifiable([
       for (final key in groups.keys.toList()..sort()) (name: key, count: groups[key]!),
     ]);
+  }
+
+  Future<void> recheckHistory(AnimeHistoryScope scope) async {
+    final shelf = historyShelf(scope);
+    await _runShelf(() async {
+      await shelf.refreshInQueue();
+    });
   }
 
   Future<void> _refreshHistoryShelves({bool keepPages = true}) async {
@@ -983,11 +1003,9 @@ class AnimeService extends ChangeNotifier {
 
   Future<bool> clearHistory() => _run('clear_history', () async {
     await _workspace.clearHistory();
-    try {
-      _stats = await _workspace.stats();
-    } finally {
-      _resetHistory();
-    }
+    _resetHistory();
+    notifyListeners();
+    _stats = await _workspace.stats();
   });
 
   Future<void> _save(AnimeSettings Function(AnimeSettings) change) async {

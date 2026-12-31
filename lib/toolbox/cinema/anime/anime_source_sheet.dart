@@ -180,11 +180,12 @@ final class _Selection {
   final AnimeRuleSearchItem match;
   final List<AnimeRuleRoad> roads;
   final String? seasonId;
+  Map<String, AnimeEpisode> page = const {};
 
   AnimePlayLaunchRequest request(int road, int index, [Map<String, AnimeEpisode>? known]) => AnimePlayLaunchRequest(
     subject: subject,
     seasonId: seasonId,
-    knownEpisodes: known,
+    knownEpisodes: known ?? page,
     sourceId: sourceId,
     sourceRef: match.sourceRef,
     roadIndex: road,
@@ -684,7 +685,7 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
       if (mounted && current()) showCampusToast(context, '分集资料未保存');
     }
     if (!mounted || !current()) return;
-    final known = _savedEpisodes;
+    final known = _savedEpisodes ?? selection.page;
     AnimePlayLaunchRequest request(int road, int index) => selection.request(road, index, known);
     await AnimePlayingRoad.attach(service, request, (road, index) => _enqueue(selection, road, index), () async {
       // openPlayer 在真正异步准备前建立取消句柄。被互斥挡下时不能撤销别的调用方。
@@ -1027,6 +1028,7 @@ class _SourceSheetState extends State<AnimeSourceSheet> with WidgetsBindingObser
         service: widget.service,
         sourceId: selection.sourceId,
         sourceDigest: animeSourceRefDigest(selection.match.sourceRef),
+        onIdentities: (saved) => selection.page = saved,
         episodeAt: (road, index) => selection.request(road, index, _savedEpisodes).episode,
         roadKey: (road) => selection.request(road, 0).roadKey,
         roads: selection.roads,

@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 import 'package:superxd/domain/anime_models.dart';
+import 'package:superxd/domain/anime_workspace_port.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/gateway/anime/anime_bangumi_client.dart';
 import 'package:superxd/theme/campus_hero_backdrop.dart';
@@ -24,6 +25,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_detail_tabs.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_downloads_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_source_sheet.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_timeline_view.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_search_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
@@ -66,15 +68,17 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
   final progress = <String, AnimeWatchProgress>{};
   final pendingComments = <int, Completer<List<AnimeDetailComment>>>{};
   List<AnimeEpisode>? catalog;
+  Completer<void>? heldProgress;
 
   @override
   Future<List<AnimeEpisode>> listEpisodes(String subjectId, {String? seasonId}) async => [];
 
   @override
-  Future<Map<String, AnimeWatchProgress?>> loadTrackingProgress(String subjectId, Set<String> episodeIds) async => {
-    for (final id in episodeIds)
-      if (progress.containsKey(id)) id: progress[id],
-  };
+  Future<Map<String, AnimeWatchProgress?>> loadTrackingProgress(String subjectId, Set<String> episodeIds) async {
+    final rows = {for (final id in episodeIds) if (progress.containsKey(id)) id: progress[id]};
+    await heldProgress?.future;
+    return rows;
+  }
 
   @override
   Future<void> saveProgress(AnimeWatchProgress row) async => progress[row.episodeId] = row;
@@ -212,6 +216,35 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
 
   @override
   Future<List<AnimeSearchHistoryItem>> listSearchHistory() async => [];
+}
+
+class _NextEpisode extends _Workspace {
+  final next = AnimeWatchProgress(
+    subjectId: 'bgm:2', episodeId: 'ep:main:5', episodeNumber: 5, seasonId: 's1',
+    sourceId: 'source', roadKey: 'road', updatedAt: DateTime.utc(2026),
+  );
+
+  @override
+  Future<AnimeCatalogCalendar<AnimeSubject>> calendar({
+    int? year, int? quarter, bool refresh = false, bool userInitiated = true, Future<void>? cancel,
+  }) async => AnimeCatalogCalendar({1: [_title(2)]}, source: AnimeCatalogSource.next);
+
+  @override
+  Future<List<AnimeWatchProgress>> listContinueWatching(int limit) async => [
+    if (progress[next.episodeId]?.completed != true) next,
+  ];
+
+  @override
+  Future<Map<String, AnimeTimelineProgress>> loadTimelineProgress(Set<String> subjectIds) async => {
+    next.subjectId: (
+      latest: AnimeWatchProgress(
+        subjectId: next.subjectId, episodeId: 'ep:main:4', episodeNumber: 4, seasonId: 's1',
+        completed: true, sourceId: 'source', roadKey: 'road', updatedAt: next.updatedAt,
+        nextEpisode: const AnimeEpisode(subjectId: 'bgm:2', episodeId: 'ep:main:5', seasonId: 's1'),
+      ),
+      resume: (await listContinueWatching(1)).singleOrNull,
+    ),
+  };
 }
 
 class _OfflineWorkspace extends _Workspace implements AnimeDownloadsPort {
@@ -364,6 +397,28 @@ void detailTests() {
     expect(skeleton, findsNothing);
     expect(find.descendant(of: preview, matching: find.byType(CampusActivityEmpty)), findsOneWidget);
     expect(find.text('暂无分集'), findsOneWidget);
+  });
+
+  testWidgets('D8 切栏动画中跨 839 与 840 后正文和选中页对齐', (tester) async {
+    final workspace = _Workspace()..catalog = [_episode(4)];
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.dispose);
+    await animePump(tester, AnimeDetailPage(service: service, subject: _title(2)), width: 839, scale: 1);
+    final tabs = find.byType(AnimeDetailTabs);
+    for (final (label, tab, width) in [('分集', 1, 840.0), ('吐槽', 2, 839.0)]) {
+      await tester.tap(find.text(label));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      final pages = tester.widget<AnimeDetailTabs>(tabs).controller;
+      expect(pages.page, inExclusiveRange(tab - 1, tab));
+      tester.view.physicalSize = Size(width, 800);
+      await tester.pumpAndSettle();
+      expect(pages.page, tab);
+      expect(tester.widget<AnimeDetailTabs>(tabs).animatingTo!(), isNull);
+      expect(find.text(tab == 1 ? '测试集 4' : '番剧吐槽 0').hitTestable(), findsOneWidget);
+    }
+    expect(workspace.episodeRequests, [0]);
+    expect(workspace.commentRequests, [0]);
   });
 
   testWidgets('839、840 和 900 往返保留详情分栏、分页、纵向偏移与首访请求', (tester) async {
@@ -576,6 +631,66 @@ void detailTests() {
     await tester.pumpAndSettle();
     await _show(tester, 'OP / ED');
     expect(find.text('OP / ED'), findsOneWidget);
+  });
+
+  testWidgets('保活分集等待新进度，拒绝旧来源与迟到回执', (tester) async {
+    final workspace = _Workspace()..catalog = [_episode(4)];
+    final opened = <AnimePlayLaunchRequest>[];
+    final service = AnimeService(workspace: workspace, onOpenPlayer: (request) async => opened.add(request));
+    addTearDown(service.dispose);
+    void save(int seconds) {
+      workspace.progress['ep:main:4'] = AnimeWatchProgress(
+        subjectId: 'bgm:2', episodeId: 'ep:main:4', seasonId: 's1', episodeNumber: 4,
+        sourceId: 'source-$seconds', roadKey: 'road', positionMs: seconds * 1000,
+        durationMs: 1200000, updatedAt: DateTime.utc(2026),
+      );
+    }
+    save(60);
+    await animePump(tester, AnimeDetailPage(service: service, subject: _title(2)));
+    await _tap(tester, '分集');
+    expect(find.text('看到 01:00'), findsOneWidget);
+    await _tap(tester, '概览');
+    final pending = workspace.heldProgress = Completer<void>();
+    save(300);
+    final context = tester.element(find.byType(AnimeDetailPage));
+    await service.resume(context, workspace.progress.values.single);
+    await _tap(tester, '分集');
+    await _tap(tester, '测试集 4');
+    expect(opened, hasLength(1));
+    workspace.heldProgress = null;
+    save(600);
+    await service.resume(context, workspace.progress.values.single);
+    await tester.pumpAndSettle();
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('看到 10:00'), findsOneWidget);
+    await _tap(tester, '测试集 4');
+    expect(opened.last.sourceId, 'source-600');
+    expect(opened.last.resumeMs, 600000);
+    expect(opened, hasLength(3));
+    expect(workspace.episodeRequests, [0]);
+  });
+
+  testWidgets('D5 手动标记看过和取消后详情与时间表同步更新下一集', (tester) async {
+    final workspace = _NextEpisode()..catalog = [_episode(5)];
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.dispose);
+    await animePump(tester, AnimeTimelineView(
+      service: service, now: DateTime.utc(2026, 5, 4), onShowWatching: () {},
+    ), scale: 1);
+    for (final watched in [true, false]) {
+      expect(find.text('可看第5集'), watched ? findsOneWidget : findsNothing);
+      await _tap(tester, _title(2).titleCn);
+      await _tap(tester, '分集');
+      await tester.longPress(find.text('测试集 5'));
+      await tester.pumpAndSettle();
+      await _tap(tester, watched ? '标为看过' : '标为没看');
+      final primary = tester.widget<AnimeDetailPrimary>(find.byType(AnimeDetailPrimary));
+      expect(primary.progress?.episodeId, watched ? null : 'ep:main:5');
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text('可看第5集'), watched ? findsNothing : findsOneWidget);
+    }
   });
 
   testWidgets('分集标记看过和没看不写播放时间，保留已有进度和线路', (tester) async {

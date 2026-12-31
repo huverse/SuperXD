@@ -89,6 +89,7 @@ class _Workspace extends FakeAnimeWorkspace
   @override
   Stream<void> get downloadChanges => changes?.stream ?? const Stream.empty();
   StreamController<void>? changes;
+  final identityReads = <Set<String>>[];
   final trackingReads = <(String, Set<String>)>[];
   final progress = <String, AnimeWatchProgress?>{};
   Completer<Map<String, AnimeWatchProgress?>>? pendingProgress;
@@ -229,8 +230,29 @@ class _Workspace extends FakeAnimeWorkspace
   ];
 
   @override
+  Future<Map<String, AnimeEpisode>> loadEpisodeIdentities(String subjectId, Set<String> episodeIds) async {
+    identityReads.add(episodeIds);
+    return {
+      for (final item in await listEpisodes(subjectId))
+        if (episodeIds.contains(item.episodeId)) item.episodeId: item,
+    };
+  }
+
+  @override
   Future<List<AnimeEpisode>> listEpisodes(String subjectId, {String? seasonId}) async => [
     AnimeEpisode(subjectId: subjectId, seasonId: 's1', episodeId: 'ep:main:2', episodeNumber: 2, bangumiEpisodeId: 202),
+  ];
+}
+
+class _MultiSeasonWorkspace extends _Workspace {
+  @override
+  Future<List<AnimeSeason>> listSeasons(String subjectId) async => [
+    for (final number in [1, 2]) AnimeSeason(subjectId: subjectId, seasonId: 's$number', seasonNumber: number),
+  ];
+
+  @override
+  Future<List<AnimeEpisode>> listEpisodes(String subjectId, {String? seasonId}) async => [
+    AnimeEpisode(subjectId: subjectId, seasonId: 's2', episodeId: 'ep:main:13', episodeNumber: 13),
   ];
 }
 
@@ -1192,6 +1214,7 @@ void sourceTests() {
     );
     await scene.open(width: 320, scale: 1.3);
     await scene.episodes();
+    expect(workspace.identityReads.single, workspace.trackingReads.single.$2);
     expect(workspace.trackingReads.single.$1, 'sky');
     expect(workspace.trackingReads.single.$2, {for (var i = 1; i <= 50; i++) 'ep:main:$i'});
     final first = tester.getRect(_episode(1));
@@ -1271,11 +1294,31 @@ void sourceTests() {
     }
   });
 
+  testWidgets('多季首次选集按已存第二季显示进度、起播和入队', (tester) async {
+    final workspace = _MultiSeasonWorkspace();
+    workspace.progress['ep:main:13'] = AnimeWatchProgress(
+      subjectId: 'sky', episodeId: 'ep:main:13', seasonId: 's2', positionMs: 60000,
+      durationMs: 1200000, updatedAt: DateTime.utc(2026),
+    );
+    final scene = _Scene(tester, workspace: workspace);
+    await scene.open();
+    await scene.episodes();
+    expect(workspace.identityReads.single, {for (var i = 1; i <= 50; i++) 'ep:main:$i'});
+    expect(workspace.trackingReads.single.$2, workspace.identityReads.single);
+    expect(tester.widget<Semantics>(_episode(13)).properties.label, contains('看到 60 秒'));
+    await scene.tap(_episode(13));
+    expect(scene.played.single.episode.seasonId, 's2');
+    await scene.tap(find.text('批量下载'));
+    await scene.tap(_episode(13));
+    await scene.tap(find.text('加入下载（1）'));
+    expect(workspace.downloadSeasons, ['s2']);
+  });
+
   testWidgets('读进度期间改为无痕会丢弃迟到结果，关闭无痕后排除同号跨季记录', (tester) async {
     final scene = _Scene(tester);
     final workspace = scene.workspace;
     final waiting = workspace.pendingProgress = Completer<Map<String, AnimeWatchProgress?>>();
-    for (final number in [1, 2]) {
+    for (final number in [1, 2, 3]) {
       final id = 'ep:main:$number';
       workspace.progress[id] = AnimeWatchProgress(
         subjectId: 'sky',
@@ -1296,7 +1339,10 @@ void sourceTests() {
     await scene.frame();
     expect(workspace.trackingReads, hasLength(2));
     expect(tester.widget<Semantics>(_episode(1)).properties.label, contains('看过'));
-    expect(tester.widget<Semantics>(_episode(2)).properties.label, isNot(contains('看过')));
+    expect(tester.widget<Semantics>(_episode(2)).properties.label, contains('看过'));
+    expect(tester.widget<Semantics>(_episode(3)).properties.label, isNot(contains('看过')));
+    await scene.tap(_episode(2));
+    expect(scene.played.single.episode.seasonId, 's1');
   });
 
   testWidgets('重号与缺号保留来源内身份，长分集名按段重排并保留完整提示与读屏', (tester) async {
