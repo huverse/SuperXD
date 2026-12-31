@@ -7,6 +7,7 @@ import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_motion.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
@@ -178,7 +179,16 @@ class AnimeCollectionCover extends StatelessWidget {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          AnimePosterImage.cover(allowImages ? subject : null, large: large),
+          AnimePosterImage.cover(
+            subject,
+            large: large,
+            allowImages: allowImages,
+            padding: EdgeInsets.only(
+              bottom: showScore && (subject?.ratingScore ?? 0) > 0
+                  ? AnimePosterScore.heightOf(context) + CampusGap.tight
+                  : progress != null ? CampusGap.tight : 0,
+            ),
+          ),
           if (showScore && (subject?.ratingScore ?? 0) > 0)
             Positioned(
               left: CampusGap.tight,
@@ -197,7 +207,12 @@ class AnimeCollectionCover extends StatelessWidget {
               child: LinearProgressIndicator(
                 value: value.clamp(0.0, 1.0),
                 semanticsLabel: '本集进度',
-                minHeight: CampusGap.small,
+                minHeight: CampusGap.tight,
+                borderRadius: BorderRadius.zero,
+                trackGap: 0,
+                stopIndicatorRadius: 0,
+                backgroundColor: Colors.black.withValues(alpha: .74),
+                color: CampusPalette.byId(CampusPalette.of(context).id, brightness: Brightness.dark).navAccent,
               ),
             ),
         ],
@@ -207,10 +222,14 @@ class AnimeCollectionCover extends StatelessWidget {
 }
 
 class AnimeQuickPlayButton extends StatefulWidget {
-  const AnimeQuickPlayButton({super.key, required this.service, required this.subject, this.progress});
+  const AnimeQuickPlayButton({
+    super.key, required this.service, required this.subject, this.progress, this.progressKnown = false,
+  });
   final AnimeService service;
   final AnimeSubject subject;
   final AnimeWatchProgress? progress;
+  /// 时间表已批量查询全部可见条目的进度，空结果也无需再次检索历史。
+  final bool progressKnown;
 
   @override
   State<AnimeQuickPlayButton> createState() => _AnimeQuickPlayButtonState();
@@ -232,7 +251,8 @@ class _AnimeQuickPlayButtonState extends State<AnimeQuickPlayButton> {
         ModalRoute.isCurrentOf(context) != false;
     try {
       var row = widget.progress;
-      if (row == null && (service.hasMoreHistory || service.historyKeyword.isNotEmpty || service.loadingHistory)) {
+      if (row == null && !widget.progressKnown &&
+          (service.hasMoreHistory || service.historyKeyword.isNotEmpty || service.loadingHistory)) {
         try {
           final rows = await animeSubjectHistory(service, id, current: current, latestOnly: true);
           if (!mounted || !current()) return;

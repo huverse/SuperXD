@@ -410,16 +410,23 @@ void main() {
   test('真实测速进入换源候选，首帧统计进入排序，重新授权后旧评分和探测数据失效', () async {
     final args = await sources.playerArgs(await select(await enable('main')));
     final id = await enable('backup');
+    final started = DateTime.now().toUtc();
     final probe = (await sources.probeSource(id, cancel: stop.future)).single;
+    final received = DateTime.now().toUtc();
     final source = (await sources.alternatives(args).single).sources.single;
     expect(source.health, AnimePlayerHealth.ok);
     expect(source.rttMs, probe.rttMs);
+    expect(source.probedAt?.isUtc, isTrue);
+    expect(source.probedAt!.isBefore(started), isFalse);
+    expect(source.probedAt!.isAfter(received), isFalse);
     expect(source.ruleName, 'backup');
     expect(source.score, isNull);
     source.onPlayback!(true, 320);
     final score = workspace.router.playbackScore(id);
     expect(score, isNotNull);
-    expect((await sources.alternatives(args).single).sources.single.score, score);
+    final cached = (await sources.alternatives(args).single).sources.single;
+    expect(cached.score, score);
+    expect(cached.probedAt, source.probedAt);
     source.onPlayback!(false, 250);
     expect(workspace.router.playbackScore(id), lessThan(score!));
     await workspace.extensions.setEnabled(id, false);
@@ -427,6 +434,7 @@ void main() {
     final fresh = (await sources.alternatives(args).single).sources.single;
     expect(fresh.health, isNull);
     expect(fresh.rttMs, isNull);
+    expect(fresh.probedAt, isNull);
     expect(fresh.score, isNull);
   });
 
@@ -465,6 +473,8 @@ void main() {
   Future<void> installSigned({
     String comments = '$_origin/play/comments.json',
     String subtitle = '$_origin/play/subtitle.srt',
+    String road = '主线',
+    String? backupName,
   }) async {
     final manifest = animeManifest()
       ..['network'] = [
@@ -476,6 +486,7 @@ void main() {
       ]
       ..['routes'] = [
         {'id': 'main', 'name': '主线', 'url': '$_origin/play/probe'},
+        if (backupName != null) {'id': 'backup', 'name': backupName, 'url': '$_origin/play/backup'},
       ];
     final package = packAnimePlugin(
       manifest: manifest,
@@ -485,7 +496,7 @@ void main() {
 const done = value => ({type:'Done', value});
 defineAnimeSource({
   search: ({keyword}) => done([{name:keyword, sourceRef:'show'}]),
-  episodes: ({sourceRef}) => done([{name:'主线', episodes:[
+  episodes: ({sourceRef}) => done([{name:${jsonEncode(road)}, episodes:[
     {name:'第1集', number:1, url:sourceRef + '-1'},
     {name:'第2集', number:2, url:'redirect'}
   ]}]),
@@ -500,6 +511,34 @@ defineAnimeSource({
     final extensions = workspace.extensions;
     await installAnimeExample(extensions, package, signer: signer);
     await extensions.setEnabled('sample', true);
+  }
+
+  for (final (road, backupName, expectedId) in [
+    ('主线', '副线', 'main'),
+    ('backup', '副线', 'backup'),
+    ('主线', '主线', null),
+    ('main', 'main', null),
+  ]) {
+    test('签名多站清单仅按唯一编号或名称绑定线路 $road / $backupName', () async {
+      await installSigned(road: road, backupName: backupName);
+      final request = await select('sample');
+      final before = (await sources.playerArgs(request)).current!;
+      expect(before.probeRouteId, expectedId);
+      expect(before.multiSite, isTrue);
+      expect(before.probedAt, isNull);
+      expect(sent, isEmpty);
+      final routes = await sources.probeSource('sample', cancel: stop.future);
+      expect(routes.map((item) => item.id), ['main', 'backup']);
+      expect(routes.map((item) => item.health), everyElement(AnimeRouteHealth.ok));
+      final current = (await sources.playerArgs(request)).current!;
+      expect(current.probeRouteId, expectedId);
+      expect(current.roadKey, 'road:0');
+      final match = routes.where((item) => item.id == expectedId).singleOrNull;
+      expect(current.health, match?.health);
+      expect(current.rttMs, match?.rttMs);
+      expect(current.probedAt?.isUtc, expectedId == null ? isNull : isTrue);
+      expect(sent, unorderedEquals(['/play/probe', '/play/backup']));
+    });
   }
 
   test('签名源在线附属文件只在当前播放器激活后读取，关闭的弹幕不预取', () async {

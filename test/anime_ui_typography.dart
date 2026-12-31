@@ -15,7 +15,7 @@ import 'form_layout_support.dart';
 import 'text_fit_support.dart';
 
 void typographyTests() {
-  testWidgets('两套实装字体在 360dp 大字号的详情与更多页可完整阅读', (tester) async {
+  testWidgets('两套实装字体在窄屏和双栏大字号的详情与更多页可完整阅读', (tester) async {
     await loadCampusFonts(tester);
     await tester.runAsync(() async {
       final icons = FontLoader('packages/lucide_icons_flutter/Lucide');
@@ -23,7 +23,6 @@ void typographyTests() {
       await icons.load();
     });
     tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(360, 780);
     addTearDown(tester.view.reset);
     final service = AnimeService(workspace: FakeAnimeWorkspace());
     final subject = AnimeSubject(
@@ -44,22 +43,33 @@ void typographyTests() {
         ('Maple Mono NF CN', CampusPalette.values.first),
         (fontPacks['serif']!.family, CampusPalette.darkValues.last),
       ]) {
-        for (final (name, page) in [
-          ('detail', AnimeDetailPage(service: service, subject: subject)),
-          ('more', Scaffold(body: SafeArea(child: AnimeMoreView(service: service)))),
-        ]) {
-          await tester.pumpWidget(MaterialApp(
-            key: ValueKey((name, font)),
-            theme: campusTheme(fontFamily: font, palette: palette),
-            builder: (context, child) => MediaQuery(
-              data: MediaQuery.of(context).copyWith(textScaler: const TextScaler.linear(1.3)),
-              child: child!,
-            ),
-            home: ColoredBox(color: palette.backgroundTop, child: page),
-          ));
-          await tester.pumpAndSettle();
-          expect(tester.takeException(), isNull);
-          expect(scanTexts(tester).where((row) => row.kind.contains('clip')), isEmpty, reason: '$font $name');
+        for (final width in [320.0, 360.0, 840.0]) {
+          tester.view.physicalSize = Size(width, 780);
+          for (final (name, page) in [
+            ('detail', AnimeDetailPage(service: service, subject: subject)),
+            ('more', Scaffold(body: SafeArea(child: AnimeMoreView(service: service)))),
+          ]) {
+            await tester.pumpWidget(MaterialApp(
+              key: ValueKey((name, font, width)),
+              theme: campusTheme(fontFamily: font, palette: palette),
+              builder: (context, child) => MediaQuery(
+                data: MediaQuery.of(context).copyWith(textScaler: const TextScaler.linear(1.3)),
+                child: child!,
+              ),
+              home: ColoredBox(color: palette.backgroundTop, child: page),
+            ));
+            await tester.pumpAndSettle();
+            if (name == 'detail') {
+              final heading = tester.widget<Text>(find.text(subject.displayTitle));
+              expect(heading.style?.fontSize, 18);
+              expect(heading.style?.fontWeight, FontWeight.w600);
+              expect(heading.maxLines, 3);
+              expect(tester.widget<Text>(find.text(subject.title)).maxLines, 1);
+              expect(find.byTooltip('番源'), findsOneWidget);
+            }
+            expect(tester.takeException(), isNull);
+            expect(scanTexts(tester).where((row) => row.kind.contains('clip')), isEmpty, reason: '$font $name $width');
+          }
         }
       }
     } finally {

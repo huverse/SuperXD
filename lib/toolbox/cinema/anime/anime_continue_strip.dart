@@ -17,13 +17,14 @@ import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 
 const _coverWidth = 40.0;
-const _coverHeight = 56.0;
+const _coverHeight = 60.0;
 const _stripMinHeight = 72.0;
 
 class AnimeContinueStrip extends StatelessWidget {
-  const AnimeContinueStrip({super.key, required this.service});
+  const AnimeContinueStrip({super.key, required this.service, this.onShowHistory});
 
   final AnimeService service;
+  final VoidCallback? onShowHistory;
 
   @override
   Widget build(BuildContext context) {
@@ -59,9 +60,17 @@ class AnimeContinueStrip extends StatelessWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Padding(
-              padding: EdgeInsets.symmetric(horizontal: CampusGap.large),
-              child: CampusSectionHeader(title: '继续观看'),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+              child: CampusSectionHeader(
+                title: '继续观看',
+                trailing: onShowHistory == null ? null : TextButton.icon(
+                  onPressed: onShowHistory,
+                  icon: const CampusIcon(CampusIcons.next),
+                  iconAlignment: IconAlignment.end,
+                  label: const Text('全部', semanticsLabel: '全部观看历史'),
+                ),
+              ),
             ),
             AnimeEdgeStrip(
               key: const PageStorageKey('anime-continue'),
@@ -181,7 +190,11 @@ class _ContinueCardState extends State<_ContinueCard> {
                 height: _coverHeight,
                 child: _busy
                     ? const Center(child: CampusProgressRing(size: 32, child: CampusIcon(CampusIcons.resume)))
-                    : AnimePosterImage.cover(row.subject),
+                    : AnimePosterImage.cover(
+                        row.subject,
+                        allowImages: widget.service.ports.detail?.browseAllowed ??
+                            widget.service.ports.browse?.autoBrowseAllowed ?? false,
+                      ),
               ),
             ),
             Expanded(

@@ -49,7 +49,7 @@ class AnimeWeekStrip extends StatelessWidget {
         56.0 +
         math.max(0.0, campusLineGrowth(context, style: label)) +
         math.max(0.0, campusLineGrowth(context, style: digits));
-    final scrollable = bounds.maxWidth < 7 * kMinInteractiveDimension;
+    final scrollable = bounds.maxWidth < 7 * kMinInteractiveDimension + _padding.horizontal;
     final slot = scrollable ? kMinInteractiveDimension : (bounds.maxWidth - _padding.horizontal) / 7;
     final width = slot - 2 * CampusGap.tight;
     final names = [for (var d = 1; d <= 7; d++) d == today.weekday ? '今天' : '周${weekdayLabel(d)}'];
@@ -116,7 +116,7 @@ class AnimeWeekStrip extends StatelessWidget {
     final color = selected
         ? (palette.isDark ? Colors.white : palette.onPrimary)
         : isToday
-        ? palette.accentText
+        ? palette.navAccent
         : palette.onSurface;
     void select() => onSelected(d);
     return SizedBox(
@@ -157,7 +157,8 @@ class AnimeWeekStrip extends StatelessWidget {
                       FittedBox(
                         fit: BoxFit.scaleDown,
                         child: Text(
-                          count?.toString() ?? (loading ? '…' : '—'),
+                          // [人工决策-2026-12-30 23:25:13] D4 数量带「部」，避免误读为日期。
+                          count == null ? (loading ? '…' : '—') : '$count部',
                           maxLines: 1,
                           style: digits.copyWith(color: selected || isToday ? color : palette.onSurfaceVariant),
                         ),

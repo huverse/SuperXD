@@ -353,14 +353,21 @@ void registerMediaTests() {
 
 class _PanelWorkspace extends FakeAnimeWorkspace implements AnimeDownloadsPort {
   final reads = <Set<String>>[];
+  final tasks = <AnimeDownloadItem>[];
+  Completer<Map<String, AnimeWatchProgress?>>? progress;
+
   @override
   Future<Map<String, AnimeWatchProgress?>> loadTrackingProgress(String subjectId, Set<String> episodeIds) async {
     reads.add(episodeIds);
+    if (progress case final pending?) return pending.future;
     return {
       if (episodeIds.contains('ep:main:2'))
         'ep:main:2': AnimeWatchProgress(
           subjectId: subjectId,
           episodeId: 'ep:main:2',
+          seasonId: 'season',
+          completed: true,
+          playbackCompleted: false,
           positionMs: 30000,
           durationMs: 60000,
           updatedAt: DateTime.utc(2026),
@@ -373,7 +380,23 @@ class _PanelWorkspace extends FakeAnimeWorkspace implements AnimeDownloadsPort {
   @override
   Stream<void> get downloadChanges => const Stream.empty();
   @override
-  List<AnimeDownloadItem> get downloadTasks => const [];
+  List<AnimeDownloadItem> get downloadTasks => tasks;
+}
+
+class _IndexedPanelWorkspace extends _PanelWorkspace implements AnimeOfflineIndexPort {
+  final checks = <(String, String, String, String, String?)>[];
+  @override
+  AnimeOfflineIndex get offlineIndex => (
+    hasSubject: (_) => true,
+    hasEpisode: (row) {
+      final key = (row.subjectId, row.episodeId, row.sourceId, row.roadKey, row.sourceDigest);
+      checks.add(key);
+      return key == ('s', 'ep:main:2', 'source', 'road:1', animeSourceRefDigest('selected'));
+    },
+  );
+
+  @override
+  List<AnimeDownloadItem> get downloadTasks => throw StateError('已提供成品索引，无须扫描下载队列');
 }
 
 void _episodePanelTests() {
@@ -383,8 +406,9 @@ void _episodePanelTests() {
     episodeId: 'ep:main:$i',
     seasonId: 'season',
   );
-  AnimePlayerSource road(int index, List<AnimeEpisode> episodes) => AnimePlayerSource(
+  AnimePlayerSource road(int index, List<AnimeEpisode> episodes, {String? digest}) => AnimePlayerSource(
     sourceId: 'source',
+    sourceDigest: digest,
     name: '番源甲',
     roadKey: 'road:$index',
     roadName: index == 0 ? '主线' : '副线',
@@ -443,6 +467,9 @@ void _episodePanelTests() {
         ),
       );
       expect(find.byType(AnimeProgressLine), findsOneWidget);
+      expect(workspace.reads, [
+        {'ep:main:1', 'ep:main:2'},
+      ]);
       final title = find.text('主线 · 番源甲');
       if (title.evaluate().isEmpty) expect(find.text('番源甲'), findsOneWidget);
       await tester.tap(title.evaluate().isEmpty ? find.text('主线') : title);
@@ -451,6 +478,8 @@ void _episodePanelTests() {
       await tester.pumpAndSettle();
       expect(find.text('3'), findsOneWidget);
       expect(find.text('2'), findsNothing);
+      expect(find.byType(AnimeProgressLine), findsNothing);
+      expect(workspace.reads.last, {'ep:main:1', 'ep:main:3'});
       expect(plays, isEmpty);
       await tester.tap(find.text('3'));
       expect(plays, [('road:1', 'ep:main:3')]);
@@ -459,6 +488,29 @@ void _episodePanelTests() {
       expect(find.text('2'), findsOneWidget);
       await tester.tap(find.text('自动播放下一集'));
       expect(toggles, [false]);
+    });
+
+    testWidgets('工作区替换后重读当前段，旧进度晚到不能覆盖新记录', (tester) async {
+      final first = road(0, [episode(1), episode(2)]);
+      final args = AnimePlayerArgs.online(
+        subject: _subject,
+        episode: first.episodes.first,
+        sources: [first],
+        current: first,
+      );
+      final pending = workspace.progress = Completer<Map<String, AnimeWatchProgress?>>();
+      await mount(tester, args);
+      expect(workspace.reads, hasLength(1));
+      expect(find.byType(AnimeProgressLine), findsNothing);
+      final original = tester.state(find.byType(AnimePlayerEpisodesPanel));
+      workspace = _PanelWorkspace();
+      await mount(tester, args);
+      expect(tester.state(find.byType(AnimePlayerEpisodesPanel)), same(original));
+      expect(workspace.reads, hasLength(1));
+      expect(find.byType(AnimeProgressLine), findsOneWidget);
+      pending.complete({});
+      await tester.pumpAndSettle();
+      expect(tester.widget<AnimeProgressLine>(find.byType(AnimeProgressLine)).value, .5);
     });
 
     testWidgets('50 集分页自动选中当前段，定位滚到当前集，单线不带箭头，无痕不读取进度', (tester) async {
@@ -530,6 +582,86 @@ void _episodePanelTests() {
       expect(tester.takeException(), isNull);
     });
 
+    for (final incognito in [false, true]) {
+      testWidgets('批量缓存跨段保留原始下标，成品按副线与摘要匹配，无痕=$incognito', (tester) async {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        final indexed = _IndexedPanelWorkspace();
+        workspace = indexed;
+        final service = AnimeService(workspace: workspace);
+        addTearDown(service.dispose);
+        final digest = animeSourceRefDigest('selected');
+        final second = road(1, List.generate(53, (i) => episode(i + 1)), digest: digest);
+        final args = AnimePlayerArgs.online(
+          subject: _subject,
+          episode: second.episodes.first,
+          sources: [second],
+          current: second,
+        );
+        final original = rule.AnimeRuleRoad('副线', [
+          for (var i = 1; i <= 53; i++)
+            rule.AnimeRuleEpisode('第$i集', '', i.toDouble(), rule.AnimeEpisodeKind.regular),
+        ]);
+        final submitted = <(int, int)>[];
+        Finder cell(int i) => find.byKey(ValueKey((0, i)));
+        String label(int i) => tester.widget<Semantics>(cell(i)).properties.label!;
+        await AnimePlayingRoad.attach(
+          service,
+          (index, item) => AnimePlayLaunchRequest(
+            subject: _subject,
+            sourceId: second.sourceId,
+            seasonId: 'season',
+            sourceRef: 'selected',
+            roadIndex: index,
+            episodeIndex: item,
+            road: original,
+          ),
+          (road, index) async {
+            submitted.add((road, index));
+            return true;
+          },
+          () async {
+            await mount(tester, args, service: service, incognito: incognito);
+            await tester.tap(find.byTooltip('批量缓存'));
+            await tester.pumpAndSettle();
+            expect(label(0), contains('目标集'));
+            expect(label(0), isNot(contains('已下载')));
+            expect(label(1), contains('已下载'));
+            expect(label(1), incognito ? isNot(contains('看过')) : contains('看过'));
+            expect(find.byTooltip('第2集'), findsOneWidget);
+            expect(find.text('2'), findsOneWidget);
+            final line = find.descendant(of: cell(1), matching: find.byType(AnimeProgressLine));
+            if (incognito) {
+              expect(line, findsNothing);
+            } else {
+              expect(tester.widget<AnimeProgressLine>(line).value, .5);
+            }
+            await tester.tap(cell(2));
+            await tester.pumpAndSettle();
+            await tester.tap(find.text('51–53'));
+            await tester.pumpAndSettle();
+            expect(indexed.checks, contains(('s', 'ep:main:53', 'source', 'road:1', digest)));
+            expect(indexed.checks.map((key) => key.$4).toSet(), {'road:1'});
+            expect(indexed.checks.map((key) => key.$5).toSet(), {digest});
+            if (incognito) {
+              expect(indexed.reads, isEmpty);
+            } else {
+              expect(indexed.reads, [
+                {for (int i = 1; i <= 50; i++) 'ep:main:$i'},
+                {'ep:main:51', 'ep:main:52', 'ep:main:53'},
+              ]);
+            }
+            await tester.tap(cell(52));
+            await tester.pumpAndSettle();
+            await tester.tap(find.textContaining('加入下载'));
+            await tester.pumpAndSettle();
+            expect(submitted, [(1, 0), (1, 2), (1, 52)]);
+            expect(plays, isEmpty);
+            await tester.pumpWidget(const SizedBox.shrink());
+          },
+        );
+      });
+    }
+
     testWidgets('批量缓存只提交搜源时授权的原始线路和集号，播放退出后释放入口', (tester) async {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       final service = AnimeService(workspace: workspace);
@@ -542,6 +674,20 @@ void _episodePanelTests() {
         current: second,
       );
       final submitted = <(int, int)>[];
+      for (final (key, road, state) in [
+        ('queued', 'road:1', AnimeDownloadState.queued),
+        ('unrelated', 'road:0', AnimeDownloadState.completed),
+      ]) {
+        workspace.tasks.add(AnimeDownloadItem(
+          taskKey: key,
+          subject: _subject,
+          episodeId: 'ep:main:2',
+          episodeTitle: '正片乙',
+          sourceId: second.sourceId,
+          roadKey: road,
+          state: state,
+        ));
+      }
       const original = rule.AnimeRuleRoad('副线', [
         rule.AnimeRuleEpisode('正片甲', '', 1, rule.AnimeEpisodeKind.regular),
         rule.AnimeRuleEpisode('正片乙', '', 2, rule.AnimeEpisodeKind.regular),
@@ -565,7 +711,10 @@ void _episodePanelTests() {
           await mount(tester, args, service: service);
           await tester.tap(find.byTooltip('批量缓存'));
           await tester.pumpAndSettle();
-          await tester.tap(find.text('正片乙'));
+          expect(find.byTooltip('正片乙'), findsOneWidget);
+          final cell = find.byKey(const ValueKey((0, 1)));
+          expect(tester.widget<Semantics>(cell).properties.label, isNot(contains('已下载')));
+          await tester.tap(cell);
           await tester.pumpAndSettle();
           await tester.tap(find.textContaining('加入下载'));
           await tester.pumpAndSettle();

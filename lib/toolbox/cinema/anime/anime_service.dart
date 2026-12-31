@@ -136,6 +136,16 @@ class AnimeService extends ChangeNotifier {
 
   int _followRevision = 0;
   int get followRevision => _followRevision;
+  int _historyRevision = 0;
+  int get historyRevision => _historyRevision;
+
+  // 手动标记不改变播放排序，但可能使同线路的待看下一集失效。
+  void progressSaved(int generation) {
+    if (_closing != null || generation != dataGeneration) return;
+    _historyRevision++;
+    notifyListeners();
+  }
+
   List<AnimeWatchProgress> _recentHistory = const [];
   List<AnimeWatchProgress> get recentHistory => _recentHistory;
 
@@ -172,13 +182,11 @@ class AnimeService extends ChangeNotifier {
         await showCampusNotice(context, '当前版本尚未接入动漫播放器。', title: '暂时无法播放');
         return;
       }
-      _playing = null;
       if (_closing == null) _refreshSettings();
       if (_closing == null && !settings.incognito) {
-        await _run('refresh_progress', () async {
-          // 切集、连播或跨日续播都可能改变原有键的排序。保留已展开的页数，重算下一页边界。
-          await _reloadHistory();
-        }, write: false);
+        // _run 入队时同步通知分集独立回读。即使历史列表失败也不能沿用起播前的快照。
+        _historyRevision++;
+        await _run('refresh_progress', () => _reloadHistory(advanceRevision: false), write: false);
       }
     } catch (error, stack) {
       campusLog('[Anime] action=play errorType=${error.runtimeType}\n$stack');
@@ -301,6 +309,11 @@ class AnimeService extends ChangeNotifier {
   Future<AnimeOfflineIndex> _downloaded() async {
     final downloads = ports.downloads;
     await downloads?.downloadsReady();
+    return currentOfflineIndex();
+  }
+
+  AnimeOfflineIndex currentOfflineIndex() {
+    final downloads = ports.downloads;
     if (downloads case final AnimeOfflineIndexPort port) return port.offlineIndex;
     final episodes = {
       for (final item in downloads?.downloadTasks ?? const <AnimeDownloadItem>[])
@@ -373,6 +386,13 @@ class AnimeService extends ChangeNotifier {
     ]);
   }
 
+  Future<void> recheckHistory(AnimeHistoryScope scope) async {
+    final shelf = historyShelf(scope);
+    await _runShelf(() async {
+      await shelf.refreshInQueue();
+    });
+  }
+
   Future<void> _refreshHistoryShelves({bool keepPages = true}) async {
     for (final shelf in _historyShelves.values.toList()) {
       await shelf.refreshInQueue(keepPages: keepPages);
@@ -406,9 +426,9 @@ class AnimeService extends ChangeNotifier {
     await _refreshOverview();
   }
 
-  Future<void> _reloadHistory() async {
+  Future<void> _reloadHistory({bool advanceRevision = true}) async {
     await _history.read(_readHistory, keepPages: true);
-    await _refreshRecent();
+    await _refreshRecent(advanceRevision: advanceRevision);
     _stats = await _workspace.stats();
   }
 
@@ -500,6 +520,28 @@ class AnimeService extends ChangeNotifier {
     return (done: done, failed: selected.length - done);
   }
 
+  /// 按番计数，保留多集快照交给工作区在同一事务内核对。回读失败不能把已提交的新增报成未写入。
+  Future<AnimeHistoryFollowResult> addHistoryFollows(Iterable<AnimeWatchProgress> rows) async {
+    final selected = List.of(rows);
+    final count = selected.map((row) => row.subjectId).toSet().length;
+    if (count == 0) return (added: 0, skipped: 0, failed: 0);
+    final generation = dataGeneration;
+    final requestedAt = DateTime.now().toUtc();
+    var added = 0;
+    var skipped = 0;
+    await _run('add_history_follows', () async {
+      if (generation != dataGeneration) {
+        skipped = count;
+        return;
+      }
+      added = await _workspace.addHistoryFollows(selected, requestedAt: requestedAt);
+      skipped = count - added;
+      // 事务也可能发现别处刚加入的追番，一并刷新角标。
+      await _reloadFollows();
+    });
+    return (added: added, skipped: skipped, failed: count - added - skipped);
+  }
+
   // 旧请求不能跨越清库或清空历史。每次只接受上次成功移除的同一批编号。
   Set<String> _removedFollows = const {};
   final _removedHistory = <(String, String), DateTime>{};
@@ -580,6 +622,18 @@ class AnimeService extends ChangeNotifier {
     return generation == dataGeneration ? records : const [];
   }
 
+  /// 时间表独立于历史页的搜索和已展开页数。无痕模式不读取续播目标。
+  Future<Map<String, AnimeTimelineProgress>> loadTimelineProgress(Iterable<String> subjectIds) async {
+    final generation = dataGeneration;
+    final revision = historyRevision;
+    if (_closing != null || settings.incognito) return const {};
+    final ids = subjectIds.toSet();
+    if (ids.isEmpty) return const {};
+    final result = await _workspace.loadTimelineProgress(ids);
+    if (generation != dataGeneration || revision != historyRevision || settings.incognito) return const {};
+    return result;
+  }
+
   // 未绑定在线目录时，沿用工作区已经索引的片名、别名和标签，按两份原始列表的偏移分页。
   Future<AnimeSubjectsPage> searchLocal(String query, {required int offset}) async {
     const limit = 20;
@@ -611,6 +665,21 @@ class AnimeService extends ChangeNotifier {
       _run('delete_search', () => _workspace.deleteSearchHistory(keyword));
 
   Future<bool> clearSearchHistory() => _run('clear_search', _workspace.clearSearchHistory);
+
+  /// 长按推荐或搜索结果时，工作区在插入想看前复核并发产生的追番。
+  Future<({bool saved, AnimeFollowStatus? previous})> addWishIfMissing(AnimeSubject subject) async {
+    final generation = dataGeneration;
+    final requestedAt = DateTime.now().toUtc();
+    AnimeFollowStatus? previous;
+    var saved = false;
+    await _run('add_follow', () async {
+      if (generation != dataGeneration) return;
+      previous = await _workspace.addWishIfMissing(subject, requestedAt: requestedAt);
+      saved = true;
+      await _reloadFollows();
+    });
+    return (saved: saved, previous: previous);
+  }
 
   Future<bool> saveFollow(AnimeFollowRecord record) {
     if (record.status == AnimeFollowStatus.none) return deleteFollow(record.subjectId);
@@ -668,12 +737,14 @@ class AnimeService extends ChangeNotifier {
   String get followKeyword => _follows.keyword;
   bool get hasMoreFollows => _follows.hasMore;
   bool get loadingFollows => _follows.loading;
+  bool get failedAppendFollows => _follows.failedAppend;
   int get followSearchRevision => _follows.searchRevision;
 
   List<AnimeWatchProgress> get history => _history.items;
   String get historyKeyword => _history.keyword;
   bool get hasMoreHistory => _history.hasMore;
   bool get loadingHistory => _history.loading;
+  bool get failedAppendHistory => _history.failedAppend;
   int get historySearchRevision => _history.searchRevision;
 
   Future<void> _pending = Future.value();
@@ -707,7 +778,7 @@ class AnimeService extends ChangeNotifier {
         if (_ports != null && const {
           'load', 'refresh_progress', 'save_follow', 'add_follow', 'rename_follow', 'delete_follow',
           'delete_history', 'clear_history', 'settings', 'hydrate', 'group_follow', 'update_follows',
-          'remove_follows', 'restore_follow', 'remove_history', 'restore_history',
+          'remove_follows', 'restore_follow', 'remove_history', 'restore_history', 'add_history_follows',
         }.contains(action)) {
           await _publishWidget();
         }
@@ -740,7 +811,8 @@ class AnimeService extends ChangeNotifier {
     await _refreshRecent();
   });
 
-  Future<void> _refreshRecent() async {
+  Future<void> _refreshRecent({bool advanceRevision = true}) async {
+    if (advanceRevision) _historyRevision++;
     final rows = await _workspace.listContinueWatching(AnimeShelf.pageSize);
     _recentHistory = List.unmodifiable(rows.take(10));
     final seen = <String>{};
@@ -818,18 +890,23 @@ class AnimeService extends ChangeNotifier {
       _workspace.listHistory(keyword: historyKeyword, offset: offset, limit: limit);
 
   Future<bool> _query<T>(_Page<T> page, _ReadPage<T> read, {bool append = false}) {
-    if (append && (page.loading || !page.hasMore)) return Future.value(true);
+    // 自动追加与补齐全选共用游标。拒绝重复读取，避免全选循环把在途请求当作已完成。
+    if (_closing != null || append && (page.loading || !page.hasMore)) return Future.value(false);
     final ticket = ++page.generation;
     page.loading = true;
+    page.failedAppend = false;
     if (!append) page.clear();
     return _run('query', () async {
       if (ticket != page.generation) return;
       try {
         await page.read(read, append: append);
+      } catch (_) {
+        if (ticket == page.generation) page.failedAppend = append;
+        rethrow;
       } finally {
         if (ticket == page.generation) page.loading = false;
       }
-    }, write: false);
+    }, write: false).then((ok) => ok && ticket == page.generation);
   }
 
   Future<bool> searchFollows(String keyword) {
@@ -911,6 +988,7 @@ class AnimeService extends ChangeNotifier {
   });
 
   void _resetHistory() {
+    _historyRevision++;
     _history.resetSearch();
     _removedHistory.clear();
     _recentHistory = _candidates = const [];
@@ -923,11 +1001,9 @@ class AnimeService extends ChangeNotifier {
 
   Future<bool> clearHistory() => _run('clear_history', () async {
     await _workspace.clearHistory();
-    try {
-      _stats = await _workspace.stats();
-    } finally {
-      _resetHistory();
-    }
+    _resetHistory();
+    notifyListeners();
+    _stats = await _workspace.stats();
   });
 
   Future<void> _save(AnimeSettings Function(AnimeSettings) change) async {
@@ -1067,12 +1143,14 @@ class _Page<T> {
   String keyword = '';
   bool loading = false;
   bool hasMore = false;
+  bool failedAppend = false;
   int generation = 0;
   int searchRevision = 0;
 
   void clear() {
     _rows = <T>[];
     hasMore = false;
+    failedAppend = false;
   }
 
   void replace(bool Function(T) match, T? item) {

@@ -16,6 +16,9 @@ abstract interface class CinemaModePrefStore {
 /// 组合根负责定位设备目录，页面仅在进入动漫模式时打开工作区。
 typedef AnimeWorkspaceFactory = Future<AnimeGatewayPort> Function();
 
+/// 时间表分别展示最近真实播放和续播目标。后者可能是更早未看完的一集，也可能是已确认的下一集。
+typedef AnimeTimelineProgress = ({AnimeWatchProgress latest, AnimeWatchProgress? resume});
+
 /// 同一设备的多个工作区入口共用最新偏好和读改写队列。
 abstract interface class AnimeSettingsUpdater {
   AnimeSettings get currentSettings;
@@ -57,6 +60,7 @@ abstract interface class AnimeWorkspacePort {
   Future<List<AnimeSeason>> listSeasons(String subjectId);
   Future<void> upsertEpisode(AnimeEpisode episode);
   Future<List<AnimeEpisode>> listEpisodes(String subjectId, {String? seasonId});
+  Future<Map<String, AnimeEpisode>> loadEpisodeIdentities(String subjectId, Set<String> episodeIds);
 
   /// 传入 none 时移除追番，保留观看进度。
   Future<void> saveFollow(AnimeFollowRecord record);
@@ -71,6 +75,10 @@ abstract interface class AnimeWorkspacePort {
   /// null 代表全部，其余为五种追番状态，未出现的状态计为零。
   Future<Map<AnimeFollowStatus?, int>> countFollowsByStatus();
   Future<List<AnimeFollowRecord>> listWatchingForTimeline();
+  /// 从海报加入想看。新增成功返回 null，已有追番返回其原状态，排队期间删除则拒绝重新加入。
+  Future<AnimeFollowStatus?> addWishIfMissing(AnimeSubject subject, {required DateTime requestedAt});
+  /// 只为仍与选中历史一致、且未追的番新增想看。返回去重后实际新增部数。
+  Future<int> addHistoryFollows(Iterable<AnimeWatchProgress> history, {required DateTime requestedAt});
   Future<void> deleteFollow(String subjectId);
   Future<void> renameLocalFollow(String subjectId, String title);
   Future<List<String>> listCustomGroups();
@@ -91,6 +99,8 @@ abstract interface class AnimeWorkspacePort {
   Future<List<AnimeWatchProgress>> listHistory({String keyword = '', int offset = 0, int limit = 50});
   /// 按真实播放时间逐番取未完播分集或同一线路确认过的待看下一集。
   Future<List<AnimeWatchProgress>> listContinueWatching(int limit);
+  /// 按指定番剧批读，只有同步已看而从未播放的番不返回。
+  Future<Map<String, AnimeTimelineProgress>> loadTimelineProgress(Set<String> subjectIds);
   Future<void> deleteHistory(String subjectId, String episodeId);
   Future<void> clearHistory();
 

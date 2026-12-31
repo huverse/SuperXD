@@ -1,17 +1,16 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show RenderSliver;
 
 import 'package:superxd/domain/anime_catalog.dart' show AnimeGatewayError;
 import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
+import 'package:superxd/domain/schedule_edit.dart' show weekdayLabel;
 import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
-import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_motion.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_refresh.dart';
@@ -19,11 +18,13 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_bangumi_sheet.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_collection.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_continue_strip.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_routes.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_search_page.dart' show animeDensityOffset, showAnimePosterActions;
 import 'package:superxd/toolbox/cinema/anime/anime_section_host.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
@@ -44,6 +45,7 @@ class AnimeDiscoverView extends StatefulWidget {
     required this.service,
     required this.onShowWatching,
     this.host,
+    this.onShowHistory,
     this.active = true,
     this.now,
   });
@@ -52,6 +54,7 @@ class AnimeDiscoverView extends StatefulWidget {
   final AnimeService service;
   final AnimeSectionHost? host;
   final VoidCallback onShowWatching;
+  final VoidCallback? onShowHistory;
   final DateTime? now;
 
   @override
@@ -134,17 +137,7 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView>
     }
     final feed = _selected;
     final controller = _scroll[feed]!;
-    final sliver = _grids[feed]!.currentContext?.findRenderObject();
-    double? target;
-    if (sliver is RenderSliver && sliver.geometry != null && sliver.constraints.scrollOffset > 0) {
-      // 两种密度的行高与列数都可能不同。按同一网格委托换算首个可见条目的新位置。
-      final bounds = sliver.constraints;
-      final old = service.discoverDensity.gridDelegate(context, bounds.crossAxisExtent);
-      final next = density.gridDelegate(context, bounds.crossAxisExtent);
-      final row = (bounds.scrollOffset / (old.mainAxisExtent! + old.mainAxisSpacing)).floor();
-      final targetRow = row * old.crossAxisCount ~/ next.crossAxisCount;
-      target = bounds.precedingScrollExtent + targetRow * (next.mainAxisExtent! + next.mainAxisSpacing);
-    }
+    final target = animeDensityOffset(context, _grids[feed]!, service.discoverDensity, density);
     final saved = await service.setDiscoverDensity(density);
     if (!mounted) return;
     setState(() => _savingDensity = false);
@@ -165,77 +158,82 @@ class _AnimeDiscoverViewState extends State<AnimeDiscoverView>
   Widget build(BuildContext context) {
     final service = widget.service;
     final browse = service.ports.browse;
-    return Scaffold(
-      appBar: CampusModuleBar(
-        title: AnimeSectionTitle(host: widget.host),
-        incognito: service.settings.incognito,
-        actions: [
-          CampusGlassCircleButton(
-            label: '搜索番剧',
-            size: 44,
-            icon: const CampusIcon(CampusIcons.search),
-            onPressed: () => AnimeRoutes.search(context, service),
-          ),
-          if (browse != null)
-            Builder(
-              builder: (anchor) => CampusGlassCircleButton(
-                label: '海报版式',
-                size: 44,
-                icon: const CampusIcon(CampusIcons.gridView),
-                busy: _savingDensity,
-                onPressed: _savingDensity ? null : () => _density(anchor),
-              ),
+    final host = widget.host;
+    return ListenableBuilder(
+      listenable: service,
+      builder: (context, _) => Scaffold(
+        appBar: CampusModuleBar(
+          title: AnimeSectionTitle(host: widget.host),
+          incognito: service.settings.incognito,
+          actions: [
+            CampusGlassCircleButton(
+              label: '搜索番剧',
+              size: 44,
+              icon: const CampusIcon(CampusIcons.search),
+              onPressed: () => AnimeRoutes.search(context, service),
             ),
-        ],
-      ),
-      body: SafeArea(
-        bottom: false,
-        child: AnimeContent(
-          width: AnimeWidth.grid,
-          child: ListenableBuilder(
-            listenable: service,
-            builder: (context, _) => Column(
-              children: [
-                if (browse != null)
-                  CampusTabs<_Feed>(
-                    values: _Feed.values,
-                    label: (feed) => feed.label,
-                    selected: _selected,
-                    controller: _pages,
-                    onSelected: _select,
-                  ),
-                Expanded(
-                  child: CampusSlideScope(
-                    listenable: _pages,
-                    child: PageView.builder(
+            if (browse != null)
+              Builder(
+                builder: (anchor) => CampusGlassCircleButton(
+                  label: '海报版式',
+                  size: 44,
+                  icon: CampusIcon(animeDensityIcon(service.discoverDensity)),
+                  busy: _savingDensity,
+                  onPressed: _savingDensity ? null : () => _density(anchor),
+                ),
+              ),
+          ],
+        ),
+        body: AnimeModeStrip(
+          service: service,
+          child: SafeArea(
+            bottom: false,
+            child: AnimeContent(
+              width: AnimeWidth.grid,
+              child: Column(
+                children: [
+                  if (browse != null)
+                    AnimeTabs<_Feed>(
+                      values: _Feed.values,
+                      label: (feed) => feed.label,
+                      selected: _selected,
                       controller: _pages,
-                      itemCount: browse == null ? 1 : _Feed.values.length,
-                      onPageChanged: (index) {
-                        if (_animatingTo != null && index != _animatingTo) return;
-                        setState(() => _selected = _Feed.values[index]);
-                      },
-                      itemBuilder: (_, index) {
-                        final feed = _Feed.values[index];
-                        final active = widget.active && _selected == feed;
-                        return TickerMode(
-                          enabled: active,
-                          child: _FeedPage(
-                            feed: feed,
-                            gridKey: _grids[feed]!,
-                            opacity: _layoutFade,
-                            service: service,
-                            active: active,
-                            controller: _scroll[feed]!,
-                            onSelect: _select,
-                            onShowWatching: widget.onShowWatching,
-                            now: widget.now,
-                          ),
-                        );
-                      },
+                      onSelected: _select,
+                    ),
+                  Expanded(
+                    child: CampusSlideScope(
+                      listenable: _pages,
+                      child: PageView.builder(
+                        controller: _pages,
+                        itemCount: browse == null ? 1 : _Feed.values.length,
+                        onPageChanged: (index) {
+                          if (_animatingTo != null && index != _animatingTo) return;
+                          setState(() => _selected = _Feed.values[index]);
+                        },
+                        itemBuilder: (_, index) {
+                          final feed = _Feed.values[index];
+                          final active = widget.active && _selected == feed;
+                          return TickerMode(
+                            enabled: active,
+                            child: _FeedPage(
+                              feed: feed,
+                              gridKey: _grids[feed]!,
+                              opacity: _layoutFade,
+                              service: service,
+                              active: active,
+                              controller: _scroll[feed]!,
+                              onShowWatching: widget.onShowWatching,
+                              onShowHistory: widget.onShowHistory ??
+                                  (host == null ? null : () => host.select(AnimeSection.history)),
+                              now: widget.now,
+                            ),
+                          );
+                        },
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -253,7 +251,7 @@ class _FeedPage extends StatefulWidget {
     required this.service,
     required this.active,
     required this.controller,
-    required this.onSelect,
+    required this.onShowHistory,
     required this.onShowWatching,
     required this.now,
   });
@@ -264,8 +262,8 @@ class _FeedPage extends StatefulWidget {
   final AnimeService service;
   final bool active;
   final ScrollController controller;
-  final ValueChanged<_Feed> onSelect;
   final VoidCallback onShowWatching;
+  final VoidCallback? onShowHistory;
   final DateTime? now;
 
   @override
@@ -284,7 +282,8 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
   DateTime? _queryDate;
   Completer<void>? _pending;
   Object? _error;
-  bool _retryRefresh = false;
+  bool _failedAppend = false;
+  bool _waitForDrag = false;
   bool _preview = false;
 
   @override
@@ -332,16 +331,12 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
         _pending != null ||
         _error != null ||
         _next == null ||
+        _waitForDrag ||
         _browse?.autoBrowseAllowed != true ||
-        !widget.controller.hasClients) {
+        !animeShouldAppend(context, widget.controller)) {
       return;
     }
-    final position = widget.controller.position;
-    if (position.hasContentDimensions &&
-        position.pixels >= 0 &&
-        position.extentAfter <= position.viewportDimension * 1.5) {
-      unawaited(_fetch(append: true, userInitiated: false));
-    }
+    unawaited(_fetch(append: true, userInitiated: false));
   }
 
   AnimeBangumiSearchQuery? _query(DateTime today) {
@@ -375,13 +370,16 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
     setState(() {
       _pending = pending;
       _error = null;
+      _failedAppend = false;
     });
     try {
       // 整批翻页沿用第一页的日期边界，跨日后主动刷新再换季度或十年截止日。
       final date = append ? _queryDate! : campusInstant(widget.now);
       final query = _query(date);
       final page = query != null
-          ? await browse.searchSubjects('', structured: query, offset: offset, cancel: pending.future)
+          ? await browse.searchSubjects(
+              '', structured: query, offset: offset, refresh: refresh, cancel: pending.future,
+            )
           : await browse.discover(
               tag: _tag,
               offset: offset,
@@ -392,6 +390,10 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
               cancel: pending.future,
             );
       if (!mounted || pending.isCompleted) return;
+      if (!browse.autoBrowseAllowed) {
+        setState(() => _pending = null);
+        return;
+      }
       setState(() {
         if (!append) {
           _ids.clear();
@@ -401,7 +403,11 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
           _source = page.source;
           _queryDate = date;
         }
+        final previous = _items.length;
         _items.addAll(page.items.where((item) => _ids.add(item.subjectId)));
+        // 回弹也会触发滚动监听。整页被过滤或已经拖到尽头时，下一次上拖才继续。
+        _waitForDrag = append && (_items.length == previous ||
+            widget.controller.hasClients && widget.controller.position.extentAfter == 0);
         // 一页可能被完整滤除；仍须按上游原始偏移提供下一页。
         _next = page.hasMore && page.nextOffset > offset ? page.nextOffset : null;
         _pending = null;
@@ -419,7 +425,7 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
         _pending = null;
         _preview = false;
         _error = error;
-        _retryRefresh = refresh;
+        _failedAppend = append;
       });
     }
   }
@@ -449,7 +455,8 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
     _next = null;
     _loadedAt = null;
     _queryDate = null;
-    _retryRefresh = false;
+    _waitForDrag = false;
+    if (widget.controller.hasClients) widget.controller.jumpTo(0);
     unawaited(_fetch());
   }
 
@@ -465,7 +472,7 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
       return Builder(
         builder: (anchor) => Center(
           child: CampusGlassChip(
-            label: more ? '更多' : tag ?? '全部',
+            label: more ? '更多标签' : tag ?? '全部',
             selected: !more && tag == _tag,
             onSelected: (selected) {
               if (more) {
@@ -488,44 +495,20 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
     return '${date.year} 年 $first 月新番';
   }
 
-  Future<void> _posterMenu(AnimeSubject subject) async {
-    final open = await widget.service.pushSheet<bool>(
-      context,
-      (sheet) => CampusSheetPanel(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(CampusGap.large),
-          child: Column(
-            spacing: CampusGap.medium,
-            children: [
-              BalancedText(subject.displayTitle, style: Theme.of(sheet).textTheme.titleMedium),
-              FilledButton.icon(
-                onPressed: () => Navigator.pop(sheet, true),
-                icon: const CampusIcon(CampusIcons.cinema),
-                label: const Text('番剧详情'),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-    if (open == true && mounted) await AnimeRoutes.detail(context, widget.service, subject);
-  }
+  void _routes() => unawaited(showAnimeBangumiRoutes(context, widget.service));
 
-  Widget _failure(Object error) => Padding(
-    padding: const EdgeInsets.all(CampusGap.large),
-    child: AnimeErrorCard(
-      error: error,
-      onRetry: () => _fetch(refresh: _retryRefresh),
-      divert: [
-        if (error is! AnimeCatalogFailure || error.code != AnimeGatewayError.denied)
-          if (widget.feed == _Feed.trending) ...[
-            (label: '看本季新番', icon: CampusIcons.today, onPressed: () => widget.onSelect(_Feed.season)),
-            (label: '看排行榜', icon: CampusIcons.trophy, onPressed: () => widget.onSelect(_Feed.ranking)),
-          ] else
-            (label: '看热门趋势', icon: CampusIcons.compass, onPressed: () => widget.onSelect(_Feed.trending)),
-      ],
-    ),
+  Widget _failure(Object error) => AnimeErrorCard(
+    error: error,
+    onRetry: () => _fetch(refresh: true),
+    routeStatus: AnimeCatalogRouteStatus(service: widget.service),
+    onRoutes: _routes,
   );
+
+  String _subtitle(AnimeSubject item) {
+    if (widget.feed != _Feed.season) return item.airDate == null ? '' : campusInstant(item.airDate).year.toString();
+    final day = item.airWeekday;
+    return day >= 1 && day <= 7 ? '周${weekdayLabel(day)}' : '';
+  }
 
   Widget _empty() {
     if (_browse == null) {
@@ -557,92 +540,100 @@ class _FeedPageState extends State<_FeedPage> with AutomaticKeepAliveClientMixin
     );
   }
 
-  Widget _footer() => Center(
-    child: _pending != null
-        ? const CampusLoading(label: '正在加载', inline: true)
-        : TextButton.icon(
-            onPressed: () => _fetch(append: true),
-            icon: CampusIcon(_error != null ? CampusIcons.sync : CampusIcons.expand),
-            label: Text(_error != null ? '加载失败，点按重试' : '加载更多'),
-          ),
-  );
-
   @override
   Widget build(BuildContext context) {
     super.build(context);
     final service = widget.service;
     final density = service.discoverDensity;
     final resume = widget.feed == _Feed.trending && service.continueWatching.isNotEmpty;
-    final stale = _items.isNotEmpty && _error != null && _retryRefresh;
+    final stale = _loadedAt != null && _error != null && !_failedAppend;
     final empty = _items.isEmpty && _pending == null && _next == null;
     final loading = _browse?.autoBrowseAllowed == true && _loadedAt == null && _error == null;
-    return CampusScrollFade(
-      bottom: MediaQuery.paddingOf(context).bottom,
-      child: CustomScrollView(
-        key: PageStorageKey(widget.feed),
-        controller: widget.controller,
-        physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-        slivers: [
-          if (_browse != null) CampusRefreshControl(onRefresh: () => _fetch(refresh: true)),
-          SliverToBoxAdapter(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                AnimeIncognitoBar(service: service),
-                if (_browse != null) _filters(),
-                if (_caption case final caption?)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
-                    child: BalancedText(
-                      caption,
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: CampusPalette.of(context).onSurfaceVariant,
-                        fontFeatures: const [FontFeature.tabularFigures()],
+    return NotificationListener<ScrollStartNotification>(
+      onNotification: (event) {
+        if (event.depth == 0 && event.dragDetails != null) _waitForDrag = false;
+        return false;
+      },
+      child: CampusScrollFade(
+        bottom: MediaQuery.paddingOf(context).bottom,
+        child: CustomScrollView(
+          key: PageStorageKey(widget.feed),
+          controller: widget.controller,
+          physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+          slivers: [
+            if (_browse != null) CampusRefreshControl(onRefresh: () => _fetch(refresh: true)),
+            SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (_browse != null) _filters(),
+                  if (_caption case final caption?)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+                      child: BalancedText(
+                        caption,
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          color: CampusPalette.of(context).onSurfaceVariant,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
                       ),
                     ),
-                  ),
-                if (resume) AnimeContinueStrip(service: service) else const SizedBox(height: CampusGap.small),
-                if (stale) AnimeStaleBar(loadedAt: _loadedAt!, onRetry: () => _fetch(refresh: true)),
-              ],
-            ),
-          ),
-          SliverLayoutBuilder(
-            builder: (context, bounds) {
-              final grid = density.gridDelegate(context, bounds.crossAxisExtent);
-              final rowHeight = grid.mainAxisExtent! + grid.mainAxisSpacing;
-              final visible = (bounds.remainingPaintExtent / rowHeight).ceil();
-              return SliverToBoxAdapter(
-                child: AnimeSkeleton.posters(
-                  label: '正在加载${widget.feed.label}',
-                  density: density,
-                  count: (visible + 1) * grid.crossAxisCount,
-                  loading: loading,
-                  preview: _preview,
-                ),
-              );
-            },
-          ),
-          if (_items.isNotEmpty)
-            SliverFadeTransition(
-              key: widget.gridKey,
-              opacity: widget.opacity,
-              sliver: AnimePosterGrid(
-                service: service,
-                subjects: _items,
-                density: density,
-                rankFrom: widget.feed == _Feed.ranking ? 1 : null,
-                onLongPress: density == AnimePosterDensity.cover ? _posterMenu : null,
-                onOpen: (subject) => AnimeRoutes.detail(context, service, subject),
+                  if (resume)
+                    AnimeContinueStrip(service: service, onShowHistory: widget.onShowHistory)
+                  else
+                    const SizedBox(height: CampusGap.small),
+                  if (stale && !empty)
+                    AnimeStaleBar(loadedAt: _loadedAt!, onRetry: () => _fetch(refresh: true), onRoutes: _routes),
+                ],
               ),
-            )
-          else if (empty && !loading)
-            SliverPadding(
-              padding: campusScrollPadding(context, EdgeInsets.zero),
-              sliver: SliverFillRemaining(hasScrollBody: false, child: _empty()),
             ),
-          if (_next != null && !stale) SliverToBoxAdapter(child: _footer()),
-          if (!empty) ...[const SliverToBoxAdapter(child: SizedBox(height: CampusGap.large)), const CampusScrollTail()],
-        ],
+            SliverLayoutBuilder(
+              builder: (context, bounds) {
+                final grid = density.gridDelegate(context, bounds.crossAxisExtent);
+                final rowHeight = grid.mainAxisExtent! + grid.mainAxisSpacing;
+                final visible = (bounds.remainingPaintExtent / rowHeight).ceil();
+                return SliverToBoxAdapter(
+                  child: AnimeSkeleton.posters(
+                    label: '正在加载${widget.feed.label}',
+                    density: density,
+                    count: (visible + 1) * grid.crossAxisCount,
+                    loading: loading,
+                    preview: _preview,
+                  ),
+                );
+              },
+            ),
+            if (_items.isNotEmpty)
+              SliverFadeTransition(
+                key: widget.gridKey,
+                opacity: widget.opacity,
+                sliver: AnimePosterGrid(
+                  service: service,
+                  subjects: _items,
+                  density: density,
+                  rankFrom: widget.feed == _Feed.ranking ? 1 : null,
+                  subtitleOf: _subtitle,
+                  allowImages: _browse?.autoBrowseAllowed == true,
+                  onLongPress: (subject) => showAnimePosterActions(context, service, subject),
+                  onOpen: (subject) => AnimeRoutes.detail(context, service, subject),
+                ),
+              )
+            else if (empty && !loading)
+              SliverPadding(
+                padding: campusScrollPadding(context, EdgeInsets.zero),
+                sliver: SliverFillRemaining(hasScrollBody: false, child: _empty()),
+              ),
+            if (_next != null && !stale)
+              SliverToBoxAdapter(
+                child: AnimePageFooter(
+                  loading: _pending != null,
+                  failedAppend: _failedAppend,
+                  onRetry: () => _fetch(append: true, refresh: true),
+                ),
+              ),
+            if (!empty) ...[const SliverToBoxAdapter(child: SizedBox(height: CampusGap.large)), const CampusScrollTail()],
+          ],
+        ),
       ),
     );
   }

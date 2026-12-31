@@ -539,9 +539,13 @@ void animeWidgetTests() {
       await tester.see(find.text('没有「想看」的番'));
       await tester.tapWhenReady(find.text('全部'));
       await tester.see(find.text(_title));
-      await tester.longPress(find.text(_title));
+      // 切回时先显示保留的列表，待货架回读结束才能长按多选。
+      final all = service.followShelf(null);
+      await tester.until(() => !service.busy && !all.loading, '等待全部追番回读');
+      expect(all.items.single.subjectId, _subjectId);
+      await tester.longPress(find.text(_title).hitTestable());
       await tester.pump(const Duration(milliseconds: 300));
-      await tester.tapWhenReady(find.text('移除'));
+      await tester.tapWhenReady(find.byTooltip('移出追番'));
       await tester.see(find.text('移出追番？'));
       expect(await tester.resolve(workspace.listFollows()), hasLength(1));
       await tester.tapWhenReady(find.text('移除').last);
@@ -571,13 +575,13 @@ void animeWidgetTests() {
       expect((await tester.resolve(workspace.listHistory())).single.episodeId, 'ep2');
       await tester.tapWhenReady(find.byTooltip('退出搜索'));
       await tester.see(find.textContaining('日落', findRichText: true));
-      await tester.tapWhenReady(find.byTooltip('选择'));
-      await tester.tapWhenReady(find.text('更多').last);
+      await tester.tapWhenReady(find.byTooltip('历史操作'));
       await tester.tapWhenReady(find.text('清空历史'));
       await tester.tapWhenReady(find.text('清空'));
       await tester.see(find.text('还没有观看记录'));
       expect(find.text('去发现新番'), findsNothing);
-      expect(find.byTooltip('选择'), findsNothing);
+      expect(find.byTooltip('搜索历史'), findsNothing);
+      expect(find.byTooltip('历史操作'), findsOneWidget);
       expect(find.text('在线'), findsNothing);
       expect(await tester.resolve(workspace.listHistory()), isEmpty);
       expect(await tester.resolve(workspace.listFollows()), hasLength(1));
@@ -600,7 +604,7 @@ void animeWidgetTests() {
       await tester.until(() => !service.busy && service.settings.incognito, '保存无痕模式');
       expect((await tester.resolve(workspace.loadSettings())).incognito, isTrue);
       await cinema.tab('历史', 3);
-      expect(find.textContaining('无痕中'), findsOneWidget);
+      expect(find.byTooltip('关闭无痕模式'), findsOneWidget);
       await cinema.tab('更多', 4);
       await tester.tapWhenReady(find.byTooltip('设置'));
       await tester.tapWhenReady(find.text('浏览与追番'));

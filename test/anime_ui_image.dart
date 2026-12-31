@@ -13,12 +13,14 @@ import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/campus_http.dart';
 import 'package:superxd/gateway/anime/anime_bangumi_client.dart';
 import 'package:superxd/gateway/anime/anime_trace_moe_client.dart';
+import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_progress_ring.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_image_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_image_search_page.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_poster_card.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_search_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
@@ -26,6 +28,7 @@ import 'package:superxd/toolbox/toolbox_runtime.dart';
 
 import 'anime_ui_search.dart' show awaitAnimeSearchResult, searchBangumiPage;
 import 'anime_ui_support.dart';
+import 'form_layout_support.dart';
 import 'text_fit_support.dart';
 
 const _url = 'https://images.example.org/query.jpg';
@@ -76,6 +79,7 @@ class _Images extends FakeAnimeWorkspace implements AnimeImagePort, AnimeBrowseP
   Future<AnimeSubjectsPage> searchSubjects(
     String query, {
     int offset = 0,
+    bool refresh = false,
     AnimeBangumiSearchQuery? structured,
     Future<void>? cancel,
   }) async {
@@ -122,6 +126,7 @@ class _ImageClients extends _Images {
   Future<AnimeSubjectsPage> searchSubjects(
     String query, {
     int offset = 0,
+    bool refresh = false,
     AnimeBangumiSearchQuery? structured,
     Future<void>? cancel,
   }) => searchBangumiPage(bangumi, structured ?? AnimeBangumiSearchQuery.parse(query), offset);
@@ -195,7 +200,7 @@ void imageTests() {
       pickImage: ({required source, required maxSide, required quality}) async => null,
     );
     images.matches = [
-      // 保留 16:9 预览占位模拟首卡高于键盘上方空间，测试不发图像请求。
+      // 空 Uri 保留截图占位，测试不发图像请求。
       AnimeImageMatch(title: '晚风合成', similarity: .95, episodes: [1], from: 100, image: Uri()),
       const AnimeImageMatch(title: '合成灯塔', similarity: .84),
     ];
@@ -213,8 +218,62 @@ void imageTests() {
     expect(images.urls, [_url]);
     expect(find.text('晚风合成').hitTestable(), findsOneWidget);
     expect(find.text('相似度 95.0%').hitTestable(), findsOneWidget);
+    expect(tester.getSize(find.byType(AnimePosterImage)), const Size(128, 72));
     expect(tester.getSemantics(find.bySemanticsLabel('匹配结果，共 2 条')), isSemantics(isLiveRegion: true));
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('320dp 1.3 倍 Maple 匹配截图旁五字片名不留孤字', (tester) async {
+    await loadCampusFonts(tester);
+    final images = await _open(tester, width: 320);
+    images.matches = [AnimeImageMatch(title: '星河渡口灯', similarity: .95, image: Uri())];
+    await _submit(tester);
+    await tester.pumpAndSettle();
+    final title = find.text('星河渡口灯').hitTestable();
+    expect(title, findsOneWidget);
+    expect(tester.getRect(title).left, greaterThan(tester.getRect(find.byType(AnimePosterImage)).right));
+    expect(MediaQuery.textScalerOf(tester.element(title)).scale(16), closeTo(20.8, .01));
+    expect(scanTexts(tester).where((issue) => issue.kind == 'orphan'), isEmpty);
+  });
+
+  testWidgets('320dp 匹配截图在左，详情与片段另行排列，未点按不取片段', (tester) async {
+    final images = await _open(tester, width: 320);
+    final video = Uri.parse('https://cdn.example.org/preview.mp4');
+    images.matches = [
+      AnimeImageMatch(
+        title: '远山灯塔',
+        similarity: .95,
+        episodes: [3],
+        from: 81,
+        to: 83,
+        image: Uri(),
+        videoUrl: video,
+      ),
+    ];
+    await _submit(tester);
+    await tester.pumpAndSettle();
+    final image = find.byType(AnimePosterImage);
+    final preview = tester.getRect(image);
+    expect(preview.size, const Size(128, 72));
+    expect(tester.widget<AnimePosterImage>(image).placeholderIcon, CampusIcons.image);
+    for (final note in [find.text('远山灯塔'), findDotted('第 3 集 · 01:21–01:23'), find.text('相似度 95.0%')]) {
+      expect(tester.getRect(note).left, greaterThan(preview.right));
+    }
+    Rect button(String label) {
+      final text = find.text(label);
+      final control = find.ancestor(of: text, matching: find.byWidgetPredicate((w) => w is ButtonStyleButton));
+      expect(find.ancestor(of: control, matching: find.byType(Wrap)), findsWidgets);
+      final rect = tester.getRect(control);
+      expect(rect.top, greaterThanOrEqualTo(preview.bottom));
+      expect(rect.height, greaterThanOrEqualTo(48));
+      expect(rect.right, lessThanOrEqualTo(320));
+      return rect;
+    }
+
+    expect(button('详情').overlaps(button('预览片段')), isFalse);
+    expect(images.fetched.single.url, Uri.parse(_url));
+    expect(images.searches, isEmpty);
+    expect(scanTexts(tester).where((issue) => issue.kind.contains('clip')), isEmpty);
   });
 
   testWidgets('窄屏键盘展开时图搜错误及空结果在视口内可读', (tester) async {
@@ -281,6 +340,8 @@ void imageTests() {
     const url = '$_url?frame=15&size=small';
     await _preview(tester, url);
     await awaitAnimeSearchResult(tester, '开始识别');
+    expect(find.textContaining('完整图片链接和参数发给 trace.moe'), findsOneWidget);
+    expect(find.textContaining('JPEG 缩略图'), findsNothing);
     expect(requests, isEmpty);
     expect(workspace.fetched.single.url.toString(), url);
     expect(workspace.fetched.single.method, 'GET');
@@ -495,6 +556,8 @@ void imageTests() {
     expect(images.urls, isEmpty);
     expect(images.uploaded, isEmpty);
     expect(find.textContaining('trace.moe'), findsOneWidget);
+    expect(find.textContaining('JPEG 缩略图发给 trace.moe'), findsOneWidget);
+    expect(find.textContaining('完整图片链接'), findsNothing);
     expect(find.textContaining('KB'), findsOneWidget);
     await _send(tester);
     await tester.pumpAndSettle();
@@ -570,6 +633,33 @@ void imageTests() {
     await tester.pumpAndSettle();
     expect(images.searches.single, title);
     expect(opened?.bangumiId, 202);
+  });
+
+  testWidgets('图搜同名多条时留给用户选择，不自动打开同编号条目', (tester) async {
+    AnimeSubject? opened;
+    final images = await _open(tester, onOpen: (_, subject) => opened = subject);
+    const title = '银河渡口';
+    images.matches = const [AnimeImageMatch(title: title, anilistId: 11, similarity: .99)];
+    images.subjects = [
+      for (final id in [11, 12])
+        AnimeSubject(
+          subjectId: 'bgm:$id',
+          bangumiId: id,
+          title: title,
+          airDate: DateTime.utc(2000 + id),
+          updatedAt: DateTime.utc(2026),
+        ),
+    ];
+    await _submit(tester);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('详情'));
+    await tester.pumpAndSettle();
+    expect(opened, isNull);
+    expect(find.text('选择对应番剧'), findsOneWidget);
+    await tester.tap(find.text('2012'));
+    await tester.pumpAndSettle();
+    expect(opened?.bangumiId, 12);
+    expect(images.searches, [title]);
   });
 
   testWidgets('片段只在点按后加载，静音后播放，关闭后释放引擎与临时副本', (tester) async {

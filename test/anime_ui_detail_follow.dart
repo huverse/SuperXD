@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -6,11 +8,15 @@ import 'package:superxd/domain/anime_sync_models.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
+import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_browse_port.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_detail_rating.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_follow_sheet.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_sync_bangumi_port.dart';
+import 'package:superxd/toolbox/cinema/anime/anime_timeline_view.dart';
 
 import 'anime_ui_support.dart';
 import 'text_fit_support.dart';
@@ -66,6 +72,7 @@ class _Tracker extends _Workspace implements AnimeTrackingPort {
   var overwrite = true;
   var fail = false;
   final pushes = <Set<int>>[];
+  Completer<void>? preview;
 
   @override
   Future<AnimeTrackingAccount?> trackingAccount() async => username == null
@@ -79,10 +86,11 @@ class _Tracker extends _Workspace implements AnimeTrackingPort {
   }) async {
     expect(strategy, AnimeTrackingStrategy.localFirst);
     expect(layer, AnimeCollectionLayer.all);
+    await preview?.future;
     final next = record!;
     final local = AnimeSyncCollection(
       subjectId: 42,
-      status: AnimeSyncStatus.watching,
+      status: next.status == AnimeFollowStatus.dropped ? AnimeSyncStatus.dropped : AnimeSyncStatus.watching,
       updatedAt: next.updatedAt,
       rate: next.score,
     );
@@ -107,6 +115,18 @@ class _Tracker extends _Workspace implements AnimeTrackingPort {
       episodes: (int id) async => throw UnimplementedError(),
     );
   }
+}
+
+class _TimelineTracker extends _Tracker implements AnimeBrowsePort {
+  @override
+  bool get autoBrowseAllowed => true;
+
+  @override
+  Future<AnimeCatalogCalendar<AnimeSubject>> calendar({
+    int? year, int? quarter, bool refresh = false, bool userInitiated = true, Future<void>? cancel,
+  }) async => AnimeCatalogCalendar({
+    1: [AnimeSubject(subjectId: 'bgm:42', bangumiId: 42, title: _subject.title, updatedAt: _subject.updatedAt)],
+  }, source: AnimeCatalogSource.next);
 }
 
 Future<_Tracker> _editor(WidgetTester tester, {String? user = 'account-a'}) async {
@@ -138,7 +158,13 @@ Future<_Tracker> _editor(WidgetTester tester, {String? user = 'account-a'}) asyn
   return workspace;
 }
 
-Future<_Workspace> _open(WidgetTester tester, {bool followed = true, bool failLoad = false, int score = 0}) async {
+Future<_Workspace> _open(
+  WidgetTester tester, {
+  bool followed = true,
+  bool failLoad = false,
+  int score = 0,
+  double width = 360,
+}) async {
   final workspace = _Workspace()..failLoad = failLoad;
   if (followed) {
     workspace.record = AnimeFollowRecord(
@@ -153,7 +179,7 @@ Future<_Workspace> _open(WidgetTester tester, {bool followed = true, bool failLo
   final service = AnimeService(workspace: workspace);
   addTearDown(service.dispose);
   expect(await service.load(), isTrue);
-  await animePump(tester, AnimeDetailPage(service: service, subject: _subject));
+  await animePump(tester, AnimeDetailPage(service: service, subject: _subject), width: width);
   return workspace;
 }
 
@@ -178,6 +204,81 @@ List<String> _captureErrors() {
 void main() => detailFollowTests();
 
 void detailFollowTests() {
+  testWidgets('时间表隐藏已抛弃卡片后仍提交所选 Bangumi 同步', (tester) async {
+    final workspace = _TimelineTracker()..overwrite = false;
+    final pending = workspace.preview = Completer<void>();
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.dispose);
+    expect(await service.load(), isTrue);
+    await animePump(tester, AnimeTimelineView(
+      service: service, now: DateTime.utc(2026, 5, 4), onShowWatching: () {},
+    ), scale: 1);
+    await _tap(tester, find.byTooltip('排序与筛选'));
+    await _tap(tester, find.text('隐藏已抛弃的番'));
+    await _tap(tester, find.text('查看 1 部'));
+    await _tap(tester, find.byTooltip('加入追番'));
+    await _tap(tester, _inSheet('抛弃'));
+    await _tap(tester, _inSheet('同步到 Bangumi'));
+    await _tap(tester, _inSheet('保存'));
+    expect(workspace.record?.status, AnimeFollowStatus.dropped);
+    expect(find.text(_subject.title), findsNothing);
+    expect(workspace.pushes, isEmpty);
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(workspace.pushes.single, {42});
+  });
+
+  testWidgets('评分条八套底色使用白字，播放器图标入口保留完整状态和评分', (tester) async {
+    final workspace = _Workspace()
+      ..record = AnimeFollowRecord(
+        subjectId: _subject.subjectId,
+        subject: _subject,
+        status: AnimeFollowStatus.watching,
+        score: 8,
+        updatedAt: _subject.updatedAt,
+      );
+    final service = AnimeService(workspace: workspace);
+    addTearDown(service.dispose);
+    for (final palette in [...CampusPalette.values, ...CampusPalette.darkValues]) {
+      await tester.pumpWidget(MaterialApp(
+        key: ValueKey(palette),
+        theme: campusTheme(palette: palette),
+        home: Scaffold(
+          body: Center(child: AnimeFollowPill(service: service, subject: _subject, iconOnly: true)),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final button = find.byTooltip('追番状态 · 在看 · 8 分');
+      expect(tester.getSize(button), const Size.square(48));
+      expect(find.text('在看 · 8 分'), findsNothing);
+      await _tap(tester, button);
+      final number = _inSheet('8');
+      final ink = tester.widget<Text>(number).style!.color!;
+      final box = tester.element(number).findAncestorWidgetOfExactType<DecoratedBox>()!;
+      final fill = (box.decoration as ShapeDecoration).color!;
+      expect(fill, palette.accent);
+      expect(ink, Colors.white);
+      final contrast = (ink.computeLuminance() + .05) / (fill.computeLuminance() + .05);
+      expect(contrast, greaterThanOrEqualTo(4.5), reason: '${palette.label} ${palette.brightness}');
+      await _tap(tester, find.text('保存'));
+    }
+    expect(workspace.writes, 0);
+  });
+
+  testWidgets('窄屏优先省略追番评分，保留读屏评分和番源文字', (tester) async {
+    await _open(tester, score: 10, width: 320);
+    final pill = find.byType(AnimeFollowPill);
+    expect(tester.widget<AnimeFollowPill>(pill).hideScore, isTrue);
+    final status = find.descendant(of: pill, matching: find.text('在看'));
+    expect(tester.widget<Text>(status).semanticsLabel, '在看 · 10 分');
+    expect(find.text('番源'), findsOneWidget);
+    expect(tester.getRect(pill).right, lessThan(tester.getRect(find.byTooltip('番源')).left));
+    tester.view.physicalSize = const Size(600, 800);
+    await tester.pumpAndSettle();
+    expect(find.text('在看 · 10 分'), findsOneWidget);
+    expect(find.text('番源'), findsOneWidget);
+  });
+
   testWidgets('一键加入想看，提示条能改状态，窄屏五种状态可换行选择，重复点选不重写', (tester) async {
     final workspace = await _open(tester, followed: false);
     expect(find.byType(CampusGlassChip), findsNothing);
@@ -394,7 +495,7 @@ void detailFollowTests() {
   });
 
   testWidgets('旧评分越界需重新选择，不静默改成未评分', (tester) async {
-    final workspace = await _open(tester, score: 11);
+    final workspace = await _open(tester, score: 11, width: 390);
     await _tap(tester, find.text('在看 · 11 分'));
     await _tap(tester, find.text('保存'));
     expect(workspace.writes, 0);

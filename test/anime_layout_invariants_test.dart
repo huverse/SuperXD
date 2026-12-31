@@ -35,6 +35,7 @@ import 'package:superxd/toolbox/cinema/anime/anime_ui_kit.dart';
 import 'package:superxd/toolbox/cinema/cinema_engine.dart';
 
 import 'anime_ui_support.dart';
+import 'form_layout_support.dart';
 import 'text_fit_support.dart';
 
 final _now = DateTime.utc(2026, 12, 24, 12);
@@ -78,6 +79,9 @@ class _FullPortsStore extends FakeAnimeWorkspace
 
   @override
   bool get autoBrowseAllowed => true;
+
+  @override
+  Future<CinemaStartupMode> loadStartupMode() async => CinemaStartupMode.anime;
 
   @override
   Future<void> saveStartupMode(CinemaStartupMode mode) async {}
@@ -170,6 +174,7 @@ class _FullPortsStore extends FakeAnimeWorkspace
   Future<AnimeSubjectsPage> searchSubjects(
     String query, {
     int offset = 0,
+    bool refresh = false,
     AnimeBangumiSearchQuery? structured,
     Future<void>? cancel,
   }) async => AnimeSubjectsPage(
@@ -458,6 +463,62 @@ void main() {
       }
     });
 
+    testWidgets('推荐双模式条不随分栏滑动，关闭模式保留已访问分栏及滚动位置', (tester) async {
+      await loadCampusFonts(tester);
+      final store = _FullPortsStore();
+      final service = store.createService();
+      final host = _FakeHost();
+      try {
+        expect(await service.load(), isTrue);
+        expect(await service.setIncognito(true), isTrue);
+        service.setOnlyDownloaded(true);
+        await _pumpViewport(
+          tester,
+          AnimeDiscoverView(service: service, host: host, onShowWatching: () {}, now: _now),
+          size: const Size(320, 480),
+          scale: 1.3,
+        );
+        final pill = find.byKey(const ValueKey('anime-mode-无痕模式'));
+        final strip = tester.getRect(pill);
+        final pages = find.byType(PageView);
+        final controller = tester.widget<PageView>(pages).controller!;
+        expect(strip.bottom, lessThanOrEqualTo(tester.getTopLeft(find.text('热门趋势')).dy));
+        expect(find.descendant(of: find.byType(CampusSlideScope), matching: pill), findsNothing);
+        final gesture = await tester.startGesture(tester.getCenter(pages));
+        for (var i = 0; i < 8; i++) {
+          await gesture.moveBy(const Offset(-30, 0));
+          await tester.pump(const Duration(milliseconds: 16));
+          expect(tester.getRect(pill), strip);
+        }
+        expect(controller.page, inExclusiveRange(0.5, 1));
+        await gesture.up();
+        await tester.pumpAndSettle();
+        expect(controller.page, 1);
+        final list = find.descendant(
+          of: pages,
+          matching: find.byWidgetPredicate((w) => w is CustomScrollView && w.scrollDirection == Axis.vertical),
+        ).hitTestable();
+        final scroll = tester.widget<CustomScrollView>(list).controller!;
+        await tester.drag(list, const Offset(0, -85));
+        await tester.pumpAndSettle();
+        final before = scroll.offset;
+        expect(before, greaterThan(0));
+        expect(tester.getRect(pill), strip);
+        await tester.tap(find.byTooltip('关闭无痕模式'));
+        await tester.pumpAndSettle();
+        expect(pill, findsNothing);
+        expect(find.byKey(const ValueKey('anime-mode-仅限已下载')), findsOneWidget);
+        expect(controller.page, 1);
+        expect(tester.widget<CustomScrollView>(list).controller, same(scroll));
+        expect(scroll.offset, before);
+        expect(tester.takeException(), isNull);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        host.dispose();
+        await service.close();
+      }
+    });
+
     testWidgets('G4 所有设置二级页均不存在零交互空洞页，旧 picture 入口自动落到完整的播放页', (tester) async {
       final store = _FullPortsStore();
       final service = store.createService();
@@ -519,6 +580,8 @@ void main() {
         );
         expect(find.text('还没有观看记录'), findsOneWidget);
         expect(find.text('去发现新番'), findsNothing);
+        expect(find.byTooltip('搜索历史'), findsNothing);
+        expect(find.byTooltip('历史操作'), findsOneWidget);
         expect(find.byType(CampusSegmented<AnimeHistoryScope>), findsNothing);
         expect(
           find.descendant(

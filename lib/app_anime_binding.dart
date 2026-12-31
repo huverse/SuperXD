@@ -258,10 +258,11 @@ final class AnimeCatalogBinding implements AnimeBrowsePort, AnimeDetailPort, Ani
   Future<AnimeSubjectsPage> searchSubjects(
     String query, {
     int offset = 0,
+    bool refresh = false,
     AnimeBangumiSearchQuery? structured,
     Future<void>? cancel,
   }) async => _page(await workspace.bangumi.searchSubjects(
-    structured ?? AnimeBangumiSearchQuery.parse(query), offset: offset, cancel: cancel,
+    structured ?? AnimeBangumiSearchQuery.parse(query), offset: offset, refresh: refresh, cancel: cancel,
   ));
 
   @override
