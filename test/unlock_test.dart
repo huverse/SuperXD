@@ -7,6 +7,7 @@ import 'package:superxd/application/app_accounts.dart';
 import 'package:superxd/application/rollouts.dart';
 import 'package:superxd/application/unlocks.dart';
 import 'package:superxd/domain/app_account.dart';
+import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/challenge.dart';
 import 'package:superxd/domain/rollout.dart';
 import 'package:superxd/domain/unlock.dart';
@@ -232,16 +233,17 @@ void main() {
     });
 
     testWidgets('积分页：列能用积分买的解锁与条件，确认后买、提示已解锁；不够时提示原因', (tester) async {
+      final futureYear = campusInstant().year + 2;
       final access = _Access()
         ..specs.addAll([
-          RolloutUnlock(id: 'toolbox.paid', title: '内测工具', price: 300, minLevel: 3, publicAt: DateTime.utc(2027, 1, 1)),
+          RolloutUnlock(id: 'toolbox.paid', title: '内测工具', price: 300, minLevel: 3, publicAt: DateTime.utc(futureYear, 1, 1)),
           const RolloutUnlock(id: 'game.level', title: '只看等级', minLevel: 2),
         ]);
       await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: PointsPage(hub: _Hub(), unlocks: access)));
       await tester.pumpAndSettle();
       expect(find.text('内测工具'), findsOneWidget);
       expect(find.text('只看等级'), findsNothing, reason: '不能用积分买的不列');
-      for (final item in ['300 分', 'Lv3', '2027年1月1日']) {
+      for (final item in ['300 分', 'Lv3', '${futureYear}年1月1日']) {
         expect(find.textContaining(item), findsOneWidget, reason: item);
       }
       // 「解锁」先是这一栏的标题，第二个是按钮；弹窗里的按钮在最后。
