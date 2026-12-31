@@ -413,6 +413,10 @@ final class _RemoteWorkspace extends _ExtensionService
     database: _db,
     store: _store,
     connector: (id) async => (await _binding(id)).connector,
+    // 冷启动可能先点重试，再访问图源。清除错误前须冻结尚未确认凭据的实例。
+    beforeResume: () async {
+      if (!_serverWriteLoaded) await _gate(_loadServerWrite);
+    },
     serverGeneration: (id) {
       // 旧授权尚未变更时沿用原暂存修订，避免升级本身清掉半章。
       final cacheId = _bindings[id]?.config?.cacheId;
@@ -728,7 +732,7 @@ final class _RemoteWorkspace extends _ExtensionService
     }
   }
 
-  // 仅在访问自托管服务时读取单个待核对槽。启动不枚举安全库，也不发起探测。
+  // 访问自托管服务或恢复下载前读取单个待核对槽。启动不枚举安全库，也不发起探测。
   Future<void> _loadServerWrite() async {
     if (_serverWriteLoaded) return;
     final pending = await _vault.pendingWrite();
@@ -954,6 +958,7 @@ final class _RemoteWorkspace extends _ExtensionService
     } catch (error, stack) {
       if (_unconfirmed == null) rethrow;
       _revoking.add(id);
+      _queue.blockServer(id);
       Error.throwWithStackTrace(_unknownServer, stack);
     }
   });
@@ -1199,7 +1204,14 @@ final class _RemoteWorkspace extends _ExtensionService
   @override
   Future<void> cancelDownload(int chapterId) => _queue.cancelDownload(chapterId);
   @override
-  Future<void> retryDownload(int chapterId) => _queue.retryDownload(chapterId);
+  Future<void> cancelMangaDownloads(int mangaId) => _queue.cancelMangaDownloads(mangaId);
+  @override
+  Future<void> retryDownload(int chapterId, {MangaDownloadTask? expected}) =>
+      _queue.retryDownload(chapterId, expected: expected);
+  @override
+  Future<void> retryFailedDownloads() => _queue.retryFailedDownloads();
+  @override
+  Future<void> moveMangaDownloads(int mangaId, {required bool toTop}) => _queue.moveMangaDownloads(mangaId, toTop: toTop);
   @override
   Future<void> moveDownload(int chapterId, int delta) => _queue.moveDownload(chapterId, delta);
   @override

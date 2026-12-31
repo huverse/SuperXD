@@ -1167,7 +1167,7 @@ class _CatalogState extends MangaCatalogState<MangaCatalogPage> {
     }
     service.addListener(refreshLocal);
     try {
-      await importLocalManga(context, service);
+      await importLocalManga(context, service, serviceOf: () => widget.service);
     } finally {
       service.removeListener(refreshLocal);
     }

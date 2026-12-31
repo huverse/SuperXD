@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
@@ -20,6 +21,7 @@ import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/local/manga_tachibk_codec.dart';
+import 'package:superxd/local/manga_tracker_vault.dart';
 
 class _Network implements NetworkPolicy {
   NetworkMode mode = NetworkMode.online;
@@ -47,6 +49,21 @@ void main() {
   late _Network policy;
   late List<http.Request> requests;
   late http.Response Function(http.Request) handle;
+  late MemoryMangaTrackerVault trackerVault;
+
+  Future<void> openWorkspace() async {
+    workspace = await openMangaGatewayWorkspace(
+      base,
+      network: policy,
+      vault: MemoryMangaRemoteVault(),
+      trackerVault: trackerVault,
+      client: MockClient((request) async {
+        requests.add(request);
+        return handle(request);
+      }),
+    );
+    addTearDown(workspace.close);
+  }
 
   setUp(() async {
     base = await Directory.systemTemp.createTemp('manga-m6-track-');
@@ -56,19 +73,11 @@ void main() {
     policy = _Network();
     requests = [];
     handle = (_) => http.Response('', 500);
-    workspace = await openMangaGatewayWorkspace(
-      base,
-      network: policy,
-      vault: MemoryMangaRemoteVault(),
-      client: MockClient((request) async {
-        requests.add(request);
-        return handle(request);
-      }),
-    );
-    addTearDown(workspace.close);
+    trackerVault = MemoryMangaTrackerVault();
+    await openWorkspace();
   });
 
-  http.Response direct(http.Request req, {int? progress}) {
+  http.Response direct(http.Request req, {int? progress, Map<String, Object?>? dates}) {
     switch (req.url.path) {
       case '/v1/oauth2/token':
       case '/api/v2/oauth/token':
@@ -104,7 +113,7 @@ void main() {
           'id': 7,
           'my_list_status': progress == null
               ? null
-              : {'status': 'reading', 'num_chapters_read': progress, 'start_date': '2026-01-02'},
+              : {'status': 'reading', 'num_chapters_read': progress, ...?dates, if (dates == null) 'start_date': '2026-01-02'},
         });
       case '/api/v2/user_rates':
         if (req.method != 'GET') return _json({'id': 8});
@@ -172,7 +181,8 @@ void main() {
                     'mediaId': 7,
                     'progress': progress,
                     'status': 'CURRENT',
-                    'startedAt': {'year': 2026, 'month': 1, 'day': 2},
+                    ...?dates,
+                    if (dates == null) 'startedAt': {'year': 2026, 'month': 1, 'day': 2},
                   },
           },
         });
@@ -212,12 +222,278 @@ void main() {
     expect(track.libraryId, 76);
   });
 
+  for (final provider in [_ani, _mal]) {
+    test('${provider.displayName} 进度单独推送、起止日期各自修改、清空后核对，丢失回执不重写', () async {
+      final ani = provider == _ani;
+      final start = ani ? 'startedAt' : 'start_date';
+      final finish = ani ? 'completedAt' : 'finish_date';
+      Object day(int n) => ani ? {'year': 2026, 'month': 1, 'day': n} : '2026-01-0$n';
+      final empty = ani ? const <String, int>{} : '';
+      final dates = <String, Object?>{start: day(1), finish: day(8)};
+      final writes = <Map<String, Object?>>[];
+      var reads = 0;
+      var skipDateWrite = false;
+      handle = (req) {
+        if (ani ? req.body.contains('mutation SaveMediaListEntry') : req.method == 'PUT') {
+          final fields = ani ? jsonDecode(req.body)['variables'] as Map<String, Object?> : req.bodyFields;
+          writes.add(fields);
+          if (!skipDateWrite) {
+            for (final key in [start, finish]) {
+              if (!fields.containsKey(key)) continue;
+              final value = fields[key];
+              if (value is Map<String, Object?> && value.isEmpty) {
+                dates[key] = const <String, int?>{'year': null, 'month': null, 'day': null};
+              } else if (value == '') {
+                expect(req.body, contains('$key='));
+                dates.remove(key);
+              } else {
+                dates[key] = value;
+              }
+            }
+          }
+        }
+        if (ani ? req.body.contains('query Entry') : req.url.path == '/v2/manga/7') {
+          reads++;
+          if (!ani) expect(req.url.queryParameters['fields'], contains('my_list_status{start_date,finish_date}'));
+        }
+        return direct(req, progress: 3, dates: dates);
+      };
+      final dir = await Directory('${base.path}/local/书名/第3话').create(recursive: true);
+      await File('test/fixtures/manga_native/page.png').copy('${dir.path}/1.png');
+      await workspace.scanLocal();
+      final book = (await workspace.library()).single.id;
+      await workspace.connectTrackerToken(provider, _token);
+      await workspace.bindTracker(book, (await workspace.searchTracker(provider, '书目')).single);
+      Future<MangaTrackerSyncOutcome> push(MangaTrackerUpdateDraft draft) {
+        reads = 0;
+        return workspace.syncTrackerEntry(book, provider, draft: draft, push: true);
+      }
+      if (!ani) dates[start] = '2026-01';
+      final keep = await push(const MangaTrackerUpdateDraft(lastChapterRead: 3));
+      expect(keep.outcome, MangaWriteOutcome.applied);
+      if (!ani) expect(keep.entry!.startedAt, isNull);
+      expect(writes.single.keys, isNot(contains(start)));
+      expect(writes.single.keys, isNot(contains(finish)));
+      expect(reads, 1);
+      dates[finish] = day(9);
+      final first = await push(const MangaTrackerUpdateDraft(clearStartedAt: true));
+      expect(first.outcome, MangaWriteOutcome.applied);
+      expect(first.entry!.startedAt, isNull);
+      expect(first.entry!.finishedAt, campusMoment('2026-01-09', 0));
+      expect(reads, 2);
+      expect(writes.last[start], empty);
+      expect(writes.last.keys, isNot(contains(finish)));
+      final second = await push(MangaTrackerUpdateDraft(
+        lastChapterRead: 3.5,
+        startedAt: campusMoment('2026-01-04', 0),
+        clearFinishedAt: true,
+      ));
+      expect(second.outcome, MangaWriteOutcome.applied);
+      expect(second.entry!.lastChapterRead, 3.5);
+      expect(writes.last[ani ? 'progress' : 'num_chapters_read'], ani ? 3 : '3');
+      expect(second.entry!.startedAt, campusMoment('2026-01-04', 0));
+      expect(second.entry!.finishedAt, isNull);
+      expect(writes.last[start], day(4));
+      expect(writes.last[finish], empty);
+      skipDateWrite = true;
+      const clear = MangaTrackerUpdateDraft(clearStartedAt: true);
+      expect((await push(clear)).outcome, MangaWriteOutcome.unknown);
+      expect(writes, hasLength(4));
+      expect((await workspace.trackerEntries(book)).single.syncState, MangaTrackerSyncState.unknown);
+      await workspace.saveMaintenancePreferences(const MangaMaintenancePreferences(autoTrack: true, wifiOnly: false));
+      Future<MangaTrackerSyncOutcome> pull() => workspace.syncTrackerEntry(book, provider);
+      // 完整但与期望不符也不能被普通拉取或后台进度覆盖。
+      expect((await pull()).outcome, MangaWriteOutcome.unknown);
+      for (final partial in ani ? <Object>[{'year': 2026, 'month': null, 'day': null}, {'year': null}]
+          : <Object>['2026', '2026-01']) {
+        dates[start] = partial;
+        await expectLater(pull(), throwsA(isA<MangaRemoteException>()));
+        final priorReads = reads;
+        expect(await workspace.flushTrackerIntents(), 0);
+        expect(reads, priorReads + 1);
+        expect((await workspace.trackerEntries(book)).single.syncState, MangaTrackerSyncState.unknown);
+        expect(writes, hasLength(4));
+      }
+      if (ani) {
+        for (final invalid in [
+          {'year': 2026, 'month': null, 'day': null},
+          {'year': null},
+          {'unexpected': 1},
+          {'year': '2026', 'month': 1, 'day': 4},
+        ]) {
+          dates[start] = invalid;
+          await expectLater(push(clear), throwsA(isA<MangaRemoteException>()));
+          expect((await workspace.trackerEntries(book)).single.syncState, MangaTrackerSyncState.unknown);
+          expect(writes, hasLength(4));
+        }
+        dates[start] = null;
+      } else {
+        dates.remove(start);
+      }
+      expect((await push(clear)).outcome, MangaWriteOutcome.applied);
+      expect(reads, 1);
+      expect(writes, hasLength(4));
+      expect((await workspace.trackerEntries(book)).single.startedAt, isNull);
+    });
+  }
+
+  test('AniList v15 未知推送不能凭章号清除或重发，人工核对后仅推进新增进度', () async {
+    var progress = 3;
+    handle = (req) => direct(req, progress: progress, dates: {
+      'startedAt': {'year': 2026, 'month': 1, 'day': null}, 'private': false,
+    });
+    final dir = await Directory('${base.path}/local/书名/第6话').create(recursive: true);
+    await File('test/fixtures/manga_native/page.png').copy('${dir.path}/1.png');
+    await workspace.scanLocal();
+    final book = (await workspace.library()).single.id;
+    await workspace.connectTrackerToken(_ani, _token);
+    await workspace.bindTracker(book, (await workspace.searchTracker(_ani, '书目')).single);
+    await workspace.saveMaintenancePreferences(const MangaMaintenancePreferences(autoTrack: true, wifiOnly: false));
+    await workspace.close();
+    final db = await openDatabase('${base.path}/manga.db');
+    try {
+      await db.execute('ALTER TABLE manga_track_intent DROP COLUMN verification');
+      await db.insert('manga_track_intent', {
+        'manga_id': book, 'tracker_id': _ani.syncId, 'target_chapter': 3, 'state': 'unknown', 'updated_at': 1,
+      });
+      await db.setVersion(15);
+    } finally {
+      await db.close();
+    }
+    await openWorkspace();
+    requests.clear();
+    Future<void> checkUnknown() async {
+      final entry = (await workspace.trackerEntries(book)).single;
+      expect(entry.syncState, MangaTrackerSyncState.unknown);
+      expect(entry.legacyManualVerify, isTrue);
+      expect(requests.where((r) => r.body.contains('SaveMediaListEntry')), isEmpty);
+    }
+    await checkUnknown();
+    expect((await workspace.syncTrackerEntry(book, _ani)).outcome, MangaWriteOutcome.unknown);
+    await checkUnknown();
+    expect(await workspace.flushTrackerIntents(), 0);
+    await checkUnknown();
+    await expectLater(
+      workspace.syncTrackerEntry(book, _ani, draft: const MangaTrackerUpdateDraft(confirmedLegacyMediaId: 8)),
+      throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.conflict)),
+    );
+    await checkUnknown();
+    progress = 4;
+    expect((await workspace.syncTrackerEntry(book, _ani)).outcome, MangaWriteOutcome.unknown);
+    await checkUnknown();
+
+    final chapter = (await workspace.chapters(book)).single.id;
+    final session = await workspace.openChapter(chapter);
+    addTearDown(() async => session.onClose?.call());
+    await workspace.commitReadingProgress(MangaReaderProgressCommit(
+      chapterId: chapter,
+      anchor: MangaChapterAnchor(pageIndex: 0, revision: session.revision, sequence: 1),
+      readAt: DateTime.utc(2026, 1, 7).millisecondsSinceEpoch,
+      readDuration: 1000,
+      completed: true,
+    ));
+    expect(await workspace.flushTrackerIntents(), 0);
+    await checkUnknown();
+    final result = await workspace.syncTrackerEntry(book, _ani, draft: const MangaTrackerUpdateDraft(
+      confirmedLegacyMediaId: 7,
+    ));
+    expect(result.outcome, MangaWriteOutcome.applied);
+    expect(result.message, '已核对');
+    expect(result.entry!.legacyManualVerify, isFalse);
+    expect(result.entry!.syncState, MangaTrackerSyncState.pending);
+    expect(result.entry!.lastChapterRead, 4);
+    expect(requests.where((r) => r.body.contains('SaveMediaListEntry')), isEmpty);
+    expect(await workspace.flushTrackerIntents(), 1);
+    final write = requests.singleWhere((r) => r.body.contains('SaveMediaListEntry'));
+    expect(jsonDecode(write.body)['variables'], {'id': 8, 'mediaId': 7, 'progress': 6});
+    expect((await workspace.trackerEntries(book)).single.syncState, MangaTrackerSyncState.synced);
+  });
+
+  test('AniList 日期生效而私密未生效，普通拉取和维护均只核对，不重发', () async {
+    final values = <String, Object?>{'startedAt': null, 'private': false, 'score': 80};
+    var writes = 0;
+    var missing = false;
+    handle = (req) {
+      if (req.body.contains('mutation SaveMediaListEntry')) {
+        writes++;
+        final fields = jsonDecode(req.body)['variables'] as Map<String, Object?>;
+        expect(fields['private'], isTrue);
+        values['startedAt'] = fields['startedAt'];
+      }
+      return direct(req, progress: missing ? null : 3, dates: values);
+    };
+    final dir = await Directory('${base.path}/local/书名/第3话').create(recursive: true);
+    await File('test/fixtures/manga_native/page.png').copy('${dir.path}/1.png');
+    await workspace.scanLocal();
+    final book = (await workspace.library()).single.id;
+    await workspace.connectTrackerToken(_ani, _token);
+    await workspace.bindTracker(book, (await workspace.searchTracker(_ani, '书目')).single);
+    await workspace.saveMaintenancePreferences(const MangaMaintenancePreferences(autoTrack: true, wifiOnly: false));
+    final result = await workspace.syncTrackerEntry(book, _ani, push: true, draft: MangaTrackerUpdateDraft(
+      startedAt: campusMoment('2026-01-04', 0), private: true, score: 80,
+    ));
+    expect(result.outcome, MangaWriteOutcome.unknown);
+    expect(result.message, contains('私密'));
+    expect((await workspace.syncTrackerEntry(book, _ani)).outcome, MangaWriteOutcome.unknown);
+    expect(await workspace.flushTrackerIntents(), 0);
+    expect((await workspace.trackerEntries(book)).single.syncState, MangaTrackerSyncState.unknown);
+    missing = true;
+    expect((await workspace.syncTrackerEntry(book, _ani)).outcome, MangaWriteOutcome.unknown);
+    expect((await workspace.trackerEntries(book)).single.syncState, MangaTrackerSyncState.unknown);
+    missing = false;
+    values['private'] = true;
+    expect(await workspace.flushTrackerIntents(), 1);
+    expect((await workspace.trackerEntries(book)).single.private, isTrue);
+    expect(writes, 1);
+  });
+
   for (final (provider, host, auth) in [
     (_ani, 'graphql.anilist.co', 'https://anilist.co/api/v2/oauth/authorize'),
     (_mal, 'api.myanimelist.net', 'https://myanimelist.net/v1/oauth2/authorize'),
     (_shiki, 'shikimori.one', 'https://shikimori.one/oauth/authorize'),
     (_updates, 'api.mangaupdates.com', ''),
   ]) {
+    test('${provider.displayName} 自动上报只发送进度与必要标识，不改写状态和日期', () async {
+      handle = (req) => direct(req, progress: 2);
+      final dir = await Directory('${base.path}/local/书名/第6话').create(recursive: true);
+      await File('test/fixtures/manga_native/page.png').copy('${dir.path}/1.png');
+      await workspace.scanLocal();
+      final book = (await workspace.library()).single.id;
+      await workspace.connectTrackerToken(provider, _token);
+      await workspace.bindTracker(book, (await workspace.searchTracker(provider, '书目')).single);
+      await workspace.saveMaintenancePreferences(const MangaMaintenancePreferences(autoTrack: true, wifiOnly: false));
+      final chapter = (await workspace.chapters(book)).single.id;
+      final session = await workspace.openChapter(chapter);
+      addTearDown(() async => session.onClose?.call());
+      await workspace.commitReadingProgress(
+        MangaReaderProgressCommit(
+          chapterId: chapter,
+          anchor: MangaChapterAnchor(pageIndex: 0, revision: session.revision, sequence: 1),
+          readAt: DateTime.utc(2026, 1, 7).millisecondsSinceEpoch,
+          readDuration: 1000,
+          completed: true,
+        ),
+      );
+      requests.clear();
+      expect(await workspace.flushTrackerIntents(), 1);
+      expect(requests, hasLength(2));
+      final write = requests.last;
+      switch (provider) {
+        case _ani:
+          expect(jsonDecode(write.body)['variables'], {'id': 8, 'mediaId': 7, 'progress': 6});
+        case _mal:
+          expect(write.bodyFields, {'num_chapters_read': '6'});
+        case _shiki:
+          expect(jsonDecode(write.body), {'user_rate': {'chapters': 6}});
+        case _updates:
+          expect(jsonDecode(write.body), [
+            {'series': {'id': 7}, 'status': {'chapter': 6}},
+          ]);
+        default:
+          fail('测试服务无效');
+      }
+    });
+
     test('${provider.displayName} 授权挑战单用、验证后持久化、无密钥交换', () async {
       handle = direct;
       Future<MangaTrackerOAuthChallenge> begin() => workspace.beginTrackerOAuth(provider, clientId: 'client-id');

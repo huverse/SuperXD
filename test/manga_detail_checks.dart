@@ -11,6 +11,7 @@ import 'package:superxd/domain/display_orientation.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_library_models.dart';
+import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
@@ -33,6 +34,7 @@ import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_settings_page.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_page.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
@@ -1750,6 +1752,29 @@ void main() {
       expect(body, contains('外部目录'));
     });
 
+    testWidgets('整书删除确认后等候离线索引时重锁再解锁，原确认失效并释放忙态', (tester) async {
+      await openOffline(tester, pinEnabled: true);
+      service.reportAccess(workspace, unlocked: true);
+      await bookDialog(tester);
+      final indexed = workspace.offlineReadPause = Completer<Set<int>>();
+      await tester.tap(_confirmDelete());
+      await waitForExit(tester, find.byType(CampusGlassDialog, skipOffstage: false));
+      expect(workspace.offlineReadPause, isNull);
+      expect(service.hasActiveOfflineDelete, isTrue);
+      service.reportAccess(workspace, unlocked: false);
+      service.reportAccess(workspace, unlocked: true);
+      indexed.complete(all);
+      await tester.pumpAndSettle();
+      expect(service.hasActiveOfflineDelete, isFalse);
+      expect(refreshes, 0);
+      expect(workspace.deleteMangaCalls, 0);
+      expectOffline(all);
+      expect(find.text('已删除离线副本'), findsNothing);
+      await deleteBook(tester);
+      expectOffline({});
+      expect(refreshes, 1);
+    });
+
     testWidgets('P02 多选确认说明章数和外部目录，取消保留选择', (tester) async {
       await openOffline(tester);
       await tap(tester, '批量管理章节');
@@ -2693,12 +2718,17 @@ void main() {
       updatedAt: DateTime.utc(2026), status: MangaDownloadStatus.published,
     );
 
-    Future<void> showTask(WidgetTester tester, _QueueWorkspace store, String title) async {
+    Future<void> showTask(WidgetTester tester, _QueueWorkspace store, String title, {bool behindDialog = false}) async {
       await tester.pump();
       expect(store.events.hasListener, isTrue);
       store.events.add([published(title)]);
       await tester.pump();
       await tester.pump();
+      expect(find.text('已结束'), findsOneWidget);
+      expect(find.text(title), findsNothing);
+      expect(menu, findsNothing);
+      if (behindDialog) return;
+      await tap(tester, '已结束');
       expect(find.text(title), findsOneWidget);
       expect(tester.widget<IconButton>(menu).onPressed, isNotNull);
     }
@@ -2757,15 +2787,17 @@ void main() {
         await tester.pump();
         expect(tester.element(page), same(owner));
         expect(first.tasks.hasListener, isFalse);
+        expect(next.events.hasListener, isFalse);
         expect(find.text('旧书'), findsNothing);
         expect(menu, findsNothing);
         loading.complete();
-        await showTask(tester, next, '新书');
+        await showTask(tester, next, '新书', behindDialog: true);
         first.tasks.add([published('迟到的旧任务')]);
         await tester.pump();
         await tap(tester, '删除');
         expect(first.deleteChapterCalls, isEmpty);
         expect(next.deleteChapterCalls, isEmpty);
+        await tap(tester, '已结束');
         expect(find.text('新书'), findsOneWidget);
         expect(find.text('迟到的旧任务'), findsNothing);
       });
@@ -2785,7 +2817,7 @@ void main() {
       await tester.pump();
       expect(refreshes, 0);
       expect(tester.widget<IconButton>(menu).onPressed, isNull);
-      expect(find.text('打开'), findsNothing);
+      expect(find.byTooltip('打开'), findsNothing);
       current.complete();
       await tester.pumpAndSettle();
       expect(refreshes, 1);
@@ -3151,7 +3183,10 @@ void main() {
         taskFor(9, MangaDownloadStatus.downloading),
       ]);
       await tester.pump();
-      await tester.tap(menu.first);
+      final publishedMenu = find.descendant(of: find.byKey(const ValueKey(7)), matching: menu);
+      await tester.ensureVisible(publishedMenu);
+      await tester.pump();
+      await tester.tap(publishedMenu);
       await tester.pumpAndSettle();
       await tap(tester, '删除离线');
       expect(find.text('删除离线章节？'), findsOneWidget);
@@ -3365,40 +3400,62 @@ void main() {
       expect(homeRefreshes, 1);
     });
 
-    testWidgets('L05 下载设置弹层关闭后保存失败，不跨页弹出设置未保存提示条', (tester) async {
-      final store = _HomeWorkspace();
-      final saveGate = Completer<void>();
-      addTearDown(() {
+    for (final when in ['退场中', '退出后']) {
+      testWidgets('L05 从队列直达下载设置，页面$when保存失败不向新页面提示', (tester) async {
+        final store = _HomeWorkspace();
+        final saveGate = Completer<void>();
+        final saves = <bool>[];
+        addTearDown(() {
+          if (!saveGate.isCompleted) saveGate.complete();
+        });
+        store.onSaveDownloadPreferences = (next) async {
+          saves.add(next.saveAsCbz);
+          await saveGate.future;
+          throw StateError('保存失败');
+        };
+        final queueService = MangaService(workspace: store, publisher: _Publisher());
+        addTearDown(store.tasks.close);
+        addTearDown(queueService.dispose);
+        final runtime = _HomeRuntime(queueService);
+        await tester.pumpWidget(MaterialApp(
+          theme: campusTheme(),
+          home: MangaDownloadsPage(runtime: runtime, service: queueService),
+        ));
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        await showTask(tester, store, '星图');
+        await tester.tap(find.byTooltip('下载操作'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('下载设置').hitTestable());
+        await tester.pumpAndSettle();
+        expect(find.byType(MangaDownloadSettingsPage), findsOneWidget);
+        await tester.ensureVisible(find.text('保存为 CBZ'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('保存为 CBZ'));
+        await tester.pump();
+        expect(saves, [false]);
+        // 模拟保存挂起时清栈，强制离开受 PopScope 保护的设置页。
+        Navigator.of(tester.element(find.text('保存为 CBZ'))).pop();
+        await tester.pump();
+        final settings = find.byType(MangaDownloadSettingsPage, skipOffstage: false);
+        if (when == '退场中') {
+          expect(settings, findsOneWidget);
+          saveGate.complete();
+          await tester.pump();
+        }
+        for (var i = 0; i < 20 && settings.evaluate().isNotEmpty; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        expect(settings, findsNothing);
+        store.events.add([published('星图')]);
         if (!saveGate.isCompleted) saveGate.complete();
+        await tester.pumpAndSettle();
+        expect(find.byType(MangaDownloadsPage), findsOneWidget);
+        expect(find.text('操作未完成，请核对当前设置'), findsNothing);
+        expect(find.text('保存失败'), findsNothing);
       });
-      store.onSaveDownloadPreferences = (_) async {
-        await saveGate.future;
-        throw StateError('保存失败');
-      };
-      final queueService = MangaService(workspace: store, publisher: _Publisher());
-      addTearDown(store.tasks.close);
-      addTearDown(queueService.dispose);
-      final runtime = _HomeRuntime(queueService);
-      await tester.pumpWidget(MaterialApp(
-        theme: campusTheme(),
-        home: MangaDownloadsPage(runtime: runtime, service: queueService),
-      ));
-      for (var i = 0; i < 12; i++) {
-        await tester.pump(const Duration(milliseconds: 50));
-      }
-      await showTask(tester, store, '星图');
-      await tester.tap(find.byTooltip('下载操作'));
-      await tester.pumpAndSettle();
-      await tap(tester, '下载设置');
-      await tester.tap(find.text('保存为 CBZ'));
-      await tester.pump();
-      // 弹层保存挂起期间手动关闭弹层，随后保存抛错，绝不能再向页面顶层弹提示条。
-      Navigator.of(tester.element(find.text('保存为 CBZ'))).pop();
-      await tester.pumpAndSettle();
-      saveGate.complete();
-      await tester.pumpAndSettle();
-      expect(find.text('下载设置未保存'), findsNothing);
-    });
+    }
 
     testWidgets('B05 L04 挂载真实漫画首页在锁屏或非前台路由时，安全设置与概览失败不弹提示条仅写日志', (tester) async {
       final store = _HomeWorkspace();
@@ -3738,13 +3795,14 @@ class _QueueWorkspace extends _Workspace {
   Completer<void>? loading;
 
   @override
-  Stream<List<MangaDownloadTask>> watchDownloads() => events.stream;
+  Stream<List<MangaDownloadTask>> watchDownloads() {
+    final stream = events.stream;
+    final wait = loading;
+    return wait == null ? stream : wait.future.asStream().asyncExpand((_) => stream);
+  }
 
   @override
-  Future<MangaDownloadPreferences> downloadPreferences() async {
-    await loading?.future;
-    return const MangaDownloadPreferences();
-  }
+  Future<MangaDownloadPreferences> downloadPreferences() async => const MangaDownloadPreferences();
 
   @override
   Future<MangaDownloadQuotaUsage> downloadQuota() async => const MangaDownloadQuotaUsage(quotaBytes: 2 << 30, usedBytes: 0);
@@ -3773,6 +3831,9 @@ class _HomeWorkspace extends _QueueWorkspace {
   Completer<void>? quotaPause;
   void Function(int chapterId)? onAfterDeleteChapter;
   Future<void> Function(MangaDownloadPreferences prefs)? onSaveDownloadPreferences;
+
+  @override
+  Future<MangaMaintenancePreferences> maintenancePreferences() async => const MangaMaintenancePreferences();
 
   @override
   Future<void> saveDownloadPreferences(MangaDownloadPreferences preferences) async {

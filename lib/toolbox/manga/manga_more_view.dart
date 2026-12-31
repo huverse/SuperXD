@@ -7,12 +7,8 @@ import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
-import 'package:superxd/theme/campus_glass_controls.dart';
-import 'package:superxd/theme/campus_glass_tier.dart';
 import 'package:superxd/theme/campus_icons.dart';
-import 'package:superxd/theme/campus_loading.dart';
-import 'package:superxd/theme/campus_palette.dart';
-import 'package:superxd/theme/campus_surface.dart';
+import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
@@ -24,6 +20,7 @@ import 'package:superxd/toolbox/manga/manga_maintenance_page.dart';
 import 'package:superxd/toolbox/manga/manga_metrics.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_setting_controls.dart';
 import 'package:superxd/toolbox/manga/manga_settings_page.dart';
 import 'package:superxd/toolbox/manga/manga_share_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_stats_page.dart';
@@ -39,6 +36,7 @@ class MangaMoreView extends StatefulWidget {
     required this.service,
     required this.active,
     required this.onBack,
+    required this.onLibrary,
     required this.onClearing,
     required this.incognito,
     required this.controller,
@@ -50,6 +48,7 @@ class MangaMoreView extends StatefulWidget {
   final MangaService service;
   final bool active;
   final VoidCallback onBack;
+  final VoidCallback onLibrary;
   final ValueChanged<bool> onClearing;
   final bool incognito;
   final ScrollController controller;
@@ -60,7 +59,7 @@ class MangaMoreView extends StatefulWidget {
   State<MangaMoreView> createState() => MangaMoreViewState();
 }
 
-typedef _Queue = ({String size, String summary});
+typedef _Queue = ({String size, String summary, bool attention});
 
 class MangaMoreViewState extends State<MangaMoreView> {
   final _incognitoKey = GlobalKey();
@@ -121,6 +120,12 @@ class MangaMoreViewState extends State<MangaMoreView> {
     if (widget.active == oldWidget.active && widget.service == oldWidget.service) return;
     unawaited(_oauth?.cancel());
     _oauth = null;
+    _accountRevision++;
+    if (widget.service != oldWidget.service) {
+      _trackers = _streak = _backup = null;
+      _downloaded = _maintenance = null;
+      _localSize = null;
+    }
     if (widget.active) {
       _activate();
     } else {
@@ -200,13 +205,27 @@ class MangaMoreViewState extends State<MangaMoreView> {
   Stream<_Queue> _watch(MangaService service) async* {
     try {
       await for (final tasks in service.watchDownloads()) {
-        final usage = await service.workspace.downloadQuota();
-        final count = tasks.where((task) => task.running).length;
-        final paused = tasks.where((task) => task.status == MangaDownloadStatus.paused).length;
-        final bytes = usage.usedBytes + usage.stagingBytes;
-        final size = mangaByteSize(bytes);
-        final summary = count > 0 ? '下载中 $count' : paused > 0 ? '已暂停 $paused' : '$size / ${mangaByteSize(usage.quotaBytes)}';
-        yield (size: size, summary: summary);
+        var attention = 0;
+        var running = 0;
+        var paused = 0;
+        for (final task in tasks) {
+          if (task.needsAttention) {
+            attention++;
+          } else if (task.running) {
+            running++;
+          } else if (task.status == MangaDownloadStatus.paused) {
+            paused++;
+          }
+        }
+        final summary = switch ((attention, running, paused)) {
+          (> 0, _, _) => '$attention章需处理',
+          (_, > 0, _) => '下载中 $running',
+          (_, _, > 0) => '已暂停 $paused',
+          _ => '无任务',
+        };
+        final usage = await _read('downloadQuota', service.workspace.downloadQuota);
+        final size = usage == null ? '—' : mangaByteSize(usage.usedBytes + usage.stagingBytes);
+        yield (size: size, summary: summary, attention: attention > 0);
       }
     } catch (error, stack) {
       campusLog('[Manga] action=queueSummary errorType=${error.runtimeType}\n$stack');
@@ -247,30 +266,30 @@ class MangaMoreViewState extends State<MangaMoreView> {
       if (mounted) showMangaError(context, error, stack, message: '无法打开页面');
     }
     if (!mounted || !widget.active || _clearing) return;
-    if (page is MangaSettingsPage || page is MangaBackupPage) unawaited(_measureLocal());
+    final settings = page is MangaSettingsPage || page is MangaStorageSettingsPage;
+    if (settings || page is MangaBackupPage) unawaited(_measureLocal());
     if (page is MangaSyncPage || page is MangaBackupPage || page is MangaMaintenancePage) widget.service.refresh();
     if (page is MangaTrackersPage) {
       await _accounts();
-    } else if (page is MangaSettingsPage || page is MangaDownloadsPage || page is MangaSyncPage || page is MangaBackupPage || page is MangaMaintenancePage) {
+    } else if (settings || page is MangaDownloadsPage || page is MangaSyncPage || page is MangaBackupPage || page is MangaMaintenancePage) {
       await _load();
     }
   }
 
-  Future<void> _clear(MangaService service, ToolboxRuntime runtime, [BuildContext? origin]) async {
+  // [人工决策-2026-12-31 22:14:18] D2 清除漫画数据只从高级设置确认，回到更多后再核对授权。
+  Future<void> _clear(MangaService service, ToolboxRuntime runtime) async {
     // 高级设置可能仍持有上一个工作区的回调，核对更多页实际绑定的服务后再退出子路由。
     if (!mounted || !widget.active || _clearing || _saving ||
         !identical(widget.service, service) || !identical(widget.runtime, runtime)) {
       return;
     }
-    if (origin != null) {
-      final lock = service.lockRevision;
-      final restore = service.restoreRevision;
-      final home = ModalRoute.of(context);
-      Navigator.popUntil(context, (route) => route == home);
-      if (!mounted || home?.isCurrent != true || !service.mangaUnlocked || service.lockRevision != lock ||
-          service.restoreRevision != restore || !identical(widget.service, service)) {
-        return;
-      }
+    final lock = service.lockRevision;
+    final restore = service.restoreRevision;
+    final home = ModalRoute.of(context);
+    Navigator.popUntil(context, (route) => route == home);
+    if (!mounted || home?.isCurrent != true || !service.mangaUnlocked || service.lockRevision != lock ||
+        service.restoreRevision != restore || !identical(widget.service, service)) {
+      return;
     }
     setState(() {
       _clearing = true;
@@ -288,171 +307,163 @@ class MangaMoreViewState extends State<MangaMoreView> {
     }
   }
 
-  String _time(int ms, String empty) => ms <= 0
-      ? empty
-      : formatCampusRelative(DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toIso8601String());
-
   String _shortTime(int ms, String empty) {
-    final full = _time(ms, empty);
+    if (ms <= 0) return empty;
+    final full = formatCampusRelative(DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toIso8601String());
     return full.startsWith('今天 ') ? full.substring(3) : full.split(' ').first;
   }
 
+  void _stats() => unawaited(_open(MangaStatsPage(service: widget.service, onLibrary: widget.onLibrary)));
+
+  // [人工决策-2026-12-31 22:14:18] D1 四格分别去书架、存储、存储与统计，按常用、数据、管理排列入口。
   Widget _identity(_Queue? queue) {
-    final overview = widget.overview;
-    final synced = _time(overview.lastSyncedAt, '未同步');
-    final values = [
-      ('藏书', '${overview.totalCount}', null),
+    final streak = switch (_streak) {
+      null => '—',
+      0 => '今天还没读',
+      final days => '$days 天',
+    };
+    return mangaMetrics(context, [
+      ('藏书', '${widget.overview.totalCount}', null),
       ('本地漫画', _localSize ?? '—', null),
       ('离线缓存', queue?.size ?? '—', null),
-      ('上次同步', _shortTime(overview.lastSyncedAt, '未同步'), synced),
-    ];
-    return CampusSurface(
-      padding: const EdgeInsets.all(CampusGap.medium),
-      child: mangaMetrics(context, values),
-    );
+      ('连续阅读', streak, null),
+    ], onTap: (index) {
+      switch (index) {
+        case 0:
+          widget.onLibrary();
+        case 1 || 2:
+          unawaited(_open(MangaStorageSettingsPage(runtime: widget.runtime, service: widget.service)));
+        case 3:
+          _stats();
+      }
+    });
   }
 
   Widget _group(List<Widget> items) => Padding(
     padding: const EdgeInsets.only(top: CampusGap.medium),
-    child: mangaSettingGroup(context, items),
+    child: CampusSettingGroup(rows: items),
   );
 
-  Widget _toggles() => CampusGlassScope(
-    mode: CampusGlassMode.off,
-    capped: false,
-    child: _group([
-      if (widget.host?.downloadedOnly ?? _downloaded case final enabled?)
-        CampusSwitchTile(
-          key: _downloadedKey,
-          title: const BalancedText('仅限已下载'),
-          leading: CampusIcon(CampusIcons.cloudOff, color: CampusPalette.of(context).primary),
-          value: enabled,
-          onChanged: (v) => _toggle(v, download: true),
-        )
-      else
-        MangaSettingRow(
-          label: '仅限已下载',
-          icon: CampusIcons.cloudOff,
-          onTap: _reading ? null : widget.host == null ? _load : widget.service.refresh,
-          trailing: _reading ? const CampusLoader(size: 22) : const CampusIcon(CampusIcons.sync, semanticLabel: '重试'),
-        ),
-      CampusSwitchTile(
-        key: _incognitoKey,
-        title: const BalancedText('无痕模式'),
-        leading: CampusIcon(CampusIcons.hatGlasses, color: CampusPalette.of(context).primary),
-        value: widget.incognito,
-        onChanged: (v) => _toggle(v, download: false),
+  Widget _toggles() {
+    const offline = '仅限已下载';
+    const description = '书架只显示离线章节';
+    final downloaded = widget.host?.downloadedOnly ?? _downloaded;
+    final modes = [
+      KeyedSubtree(
+        key: _downloadedKey,
+        child: downloaded == null
+            ? CampusSettingRow(
+                title: offline,
+                icon: CampusIcons.cloudOff,
+                subtitle: description,
+                busy: _reading,
+                onTap: widget.host == null ? _load : widget.service.refresh,
+                trailing: const CampusIcon(CampusIcons.sync, semanticLabel: '重试'),
+              )
+            : mangaSettingToggle(offline, CampusIcons.cloudOff, downloaded, (v) => _toggle(v, download: true),
+                subtitle: description),
       ),
-    ]),
-  );
+      KeyedSubtree(
+        key: _incognitoKey,
+        child: mangaSettingToggle('无痕模式', CampusIcons.hatGlasses, widget.incognito, (v) => _toggle(v, download: false),
+            subtitle: '不记录历史和时长'),
+      ),
+    ];
+    return LayoutBuilder(builder: (context, constraints) {
+      // 两组都能放下较长的离线模式说明时才并排，给行尾的平台开关留足触区。
+      const fixed = 2 * CampusGap.large + 24 + CampusGap.medium + CampusGap.tight + 60;
+      final text = Theme.of(context).textTheme;
+      final labelWidth = math.max(
+        campusTextWidth(context, offline, style: text.bodyLarge),
+        campusTextWidth(context, description, style: text.bodyMedium),
+      );
+      if (constraints.maxWidth < 2 * (fixed + labelWidth) + CampusGap.medium) return _group(modes);
+      return Row(
+        spacing: CampusGap.medium,
+        children: [for (final mode in modes) Expanded(child: _group([mode]))],
+      );
+    });
+  }
 
-  Widget _content(_Queue? queue) {
+  Widget _content(BuildContext context, _Queue? queue, double width) {
     final service = widget.service;
     final runtime = widget.runtime;
     final overview = widget.overview;
-    final danger = CampusPalette.of(context).danger;
-    final trackers = _trackers == null ? '—' : _trackers == 0 ? '未绑定' : '已绑定 $_trackers 个';
     final lastBackup = math.max(overview.lastExportAt, _backup ?? 0);
+    // 双倍字号时优先收窄卡片外边距，避免两列概览把四字标题的末字挤到下一行。
+    final titleWidth = campusTextWidth(context, '本地漫画', style: Theme.of(context).textTheme.bodyMedium).ceil();
+    final margin = ((width - CampusGap.small) / 2 - CampusGap.medium - titleWidth).clamp(CampusGap.tight, CampusGap.large);
     return ListView(
       controller: widget.controller,
       physics: const AlwaysScrollableScrollPhysics(),
-      padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
+      padding: campusScrollPadding(context, EdgeInsets.symmetric(horizontal: margin, vertical: CampusGap.large)),
       children: [
         _identity(queue),
         _toggles(),
         _group([
-          MangaSettingRow(
-            label: '设置',
-            icon: CampusIcons.settings,
-            wrapSummary: true,
-            summary: '阅读、下载与隐私',
-            onTap: () => _open(MangaSettingsPage(
-              runtime: runtime, service: service, onClearData: (origin) => _clear(service, runtime, origin),
-            )),
-          ),
-          MangaSettingRow(
-            label: '下载队列',
+          CampusSettingRow(
+            title: '下载队列',
             icon: CampusIcons.download,
-            wrapSummary: true,
-            summary: queue?.summary ?? '—',
-            onTap: () => _open(MangaDownloadsPage(runtime: runtime, service: service)),
+            status: queue?.summary ?? '—',
+            statusWarning: queue?.attention ?? false,
+            onTap: () => _open(MangaDownloadsPage(runtime: runtime, service: service, onLibrary: widget.onLibrary)),
           ),
-          MangaSettingRow(
-            label: '分类管理',
+          CampusSettingRow(
+            title: '分类管理',
             icon: CampusIcons.tags,
-            wrapSummary: true,
-            summary: '${overview.categoryCounts.length} 个',
+            status: '${overview.categoryCounts.length} 个',
             onTap: () => _open(MangaCategoriesPage(service: service)),
           ),
-          MangaSettingRow(
-            label: '阅读统计',
-            icon: CampusIcons.weekGrid,
-            wrapSummary: true,
-            summary: _streak == null ? '—' : '连续 $_streak 天',
-            onTap: () => _open(MangaStatsPage(service: service)),
-          ),
-          MangaSettingRow(
-            label: '扩展仓库',
-            icon: CampusIcons.puzzle,
-            onTap: () => _open(MangaRepositoriesPage(runtime: runtime, service: service)),
-          ),
+          CampusSettingRow(title: '阅读统计', icon: CampusIcons.weekGrid, onTap: _stats),
         ]),
         _group([
-          MangaSettingRow(
-            label: '追踪服务',
+          CampusSettingRow(
+            title: '导入与备份',
+            icon: CampusIcons.exportLogs,
+            status: _shortTime(lastBackup, '未备份'),
+            onTap: () => _open(MangaBackupPage(runtime: runtime, service: service)),
+          ),
+          CampusSettingRow(
+            title: 'WebDAV 加密同步',
+            icon: CampusIcons.lock,
+            status: overview.syncConflict ? '待处理' : _shortTime(overview.lastSyncedAt, '未同步'),
+            statusWarning: overview.syncConflict,
+            onTap: () => _open(MangaSyncPage(runtime: runtime, service: service)),
+          ),
+          CampusSettingRow(
+            title: '追踪服务',
             icon: CampusIcons.bookmark,
-            summary: trackers,
-            // 有副标题的行通常把状态置于右侧，超过共用行的最小预留宽度才换行。
-            wrapSummary: campusTextWidth(context, trackers, style: Theme.of(context).textTheme.bodyMedium) > 68,
+            status: _trackers == null ? '—' : '已连接 $_trackers 个',
             subtitle: mangaTrackerSummary,
             onTap: () => _open(MangaTrackersPage(runtime: runtime, service: service)),
           ),
-          MangaSettingRow(
-            label: 'WebDAV 加密同步',
-            icon: CampusIcons.lock,
-            wrapSummary: true,
-            summary: overview.syncConflict ? '待处理' : _shortTime(overview.lastSyncedAt, '未同步'),
-            attention: overview.syncConflict,
-            onTap: () => _open(MangaSyncPage(runtime: runtime, service: service)),
+        ]),
+        _group([
+          CampusSettingRow(
+            title: '设置',
+            icon: CampusIcons.settings,
+            status: '阅读、下载与隐私',
+            onTap: () => _open(MangaSettingsPage(
+              runtime: runtime, service: service, onClearData: (_) => _clear(service, runtime),
+            )),
           ),
-          MangaSettingRow(
-            label: '导入与备份',
-            icon: CampusIcons.exportLogs,
-            wrapSummary: true,
-            summary: _shortTime(lastBackup, '未备份'),
-            onTap: () => _open(MangaBackupPage(runtime: runtime, service: service)),
+          CampusSettingRow(
+            title: '扩展仓库',
+            icon: CampusIcons.puzzle,
+            onTap: () => _open(MangaRepositoriesPage(runtime: runtime, service: service)),
           ),
-          MangaSettingRow(
-            label: '公开书单分享',
+          CampusSettingRow(
+            title: '后台维护',
+            icon: CampusIcons.manageSchedule,
+            status: _maintenance == null ? '—' : _maintenance! ? '已开启' : '未开启',
+            onTap: () => _open(MangaMaintenancePage(service: service, runtime: runtime)),
+          ),
+          CampusSettingRow(
+            title: '公开书单分享',
             icon: CampusIcons.share,
             onTap: () => _open(MangaShareListSheet(runtime: runtime, service: service)),
           ),
         ]),
-        _group([
-          MangaSettingRow(
-            label: '后台维护与自动备份',
-            icon: CampusIcons.manageSchedule,
-            wrapSummary: true,
-            summary: _maintenance == null ? '—' : _maintenance! ? '已开启' : '未开启',
-            onTap: () => _open(MangaMaintenancePage(service: service)),
-          ),
-        ]),
-        CampusSurface(
-          margin: const EdgeInsets.only(top: CampusGap.medium),
-          onTap: _clearing ? null : () => confirmMangaClearData(context, service, runtime, () => _clear(service, runtime)),
-          child: Center(
-            child: DefaultTextStyle.merge(
-              style: TextStyle(color: danger, fontSize: CampusFontSize.body, fontWeight: FontWeight.w500),
-              child: CampusBusyContent(
-                label: '清除漫画数据',
-                busyLabel: '清除中',
-                busy: _clearing,
-                color: danger,
-                icon: CampusIcon(CampusIcons.delete, color: danger),
-              ),
-            ),
-          ),
-        ),
       ],
     );
   }
@@ -471,10 +482,11 @@ class MangaMoreViewState extends State<MangaMoreView> {
               constraints: const BoxConstraints(maxWidth: 720),
               child: IgnorePointer(
                 ignoring: _clearing || _saving,
-                child: StreamBuilder<_Queue>(
+                child: LayoutBuilder(builder: (context, box) => StreamBuilder<_Queue>(
+                  key: ObjectKey(widget.service),
                   stream: _queue,
-                  builder: (_, snapshot) => _content(snapshot.data),
-                ),
+                  builder: (context, snapshot) => _content(context, snapshot.data, box.maxWidth),
+                )),
               ),
             ),
           ),

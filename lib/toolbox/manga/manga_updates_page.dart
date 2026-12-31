@@ -49,6 +49,7 @@ class MangaUpdatesPage extends StatefulWidget {
     this.onBack,
     this.onSelectionChanged,
     this.onBrowse,
+    this.onLibrary,
     this.incognito = false,
     this.lastCheckedAt = 0,
   });
@@ -61,6 +62,7 @@ class MangaUpdatesPage extends StatefulWidget {
   final VoidCallback? onBack;
   final VoidCallback? onSelectionChanged;
   final VoidCallback? onBrowse;
+  final VoidCallback? onLibrary;
   final bool incognito;
   final int lastCheckedAt;
 
@@ -707,7 +709,7 @@ class MangaUpdatesPageState extends State<MangaUpdatesPage> {
         _calendar();
       case _Menu.queue:
         await Navigator.push(context, CampusPageRoute<void>(
-          builder: (_) => MangaDownloadsPage(service: service, runtime: widget.runtime),
+          builder: (_) => MangaDownloadsPage(service: service, runtime: widget.runtime, onLibrary: widget.onLibrary),
         ));
       case _Menu.scope:
         await showCampusSheet<void>(

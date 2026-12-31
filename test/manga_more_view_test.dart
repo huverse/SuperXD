@@ -12,20 +12,25 @@ import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
+import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_categories_page.dart';
 import 'package:superxd/toolbox/manga/manga_more_view.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_settings_page.dart';
 import 'package:superxd/toolbox/manga/manga_shared_list_page.dart';
+import 'package:superxd/toolbox/manga/manga_stats_page.dart';
 import 'package:superxd/toolbox/manga/manga_upcoming_page.dart';
 import 'package:superxd/toolbox/toolbox_module.dart';
 
+import 'form_layout_support.dart' show loadCampusFonts;
 import 'manga_ui_support.dart';
+import 'text_fit_support.dart' show scanTexts;
 import 'toolbox_test_support.dart';
 
 const _title = '合成星图与海上列车的漫长旅途（冬季特别篇）';
@@ -73,8 +78,24 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   @override
   Future<int> localMangaBytes() async => 125 << 29;
 
+  Stream<List<MangaDownloadTask>>? queue;
+  int summaryReads = 0;
+
   @override
-  Stream<List<MangaDownloadTask>> watchDownloads() => Stream.value(const []);
+  Stream<List<MangaDownloadTask>> watchDownloads() => queue ?? Stream.value(const []);
+
+  @override
+  Future<MangaStorageLocation> storageLocation() async => const MangaStorageLocation(mode: MangaStorageMode.private);
+
+  @override
+  Future<MangaStorageBreakdown> storageBreakdown() async =>
+      const MangaStorageBreakdown(localBytes: 125 << 29, offlineBytes: 99 << 29);
+
+  @override
+  Future<MangaStatsSummary> statsSummary() async {
+    summaryReads++;
+    return const MangaStatsSummary(books: 12, finished: 4, chapters: 90, readChapters: 72);
+  }
 
   @override
   Future<MangaDownloadQuotaUsage> downloadQuota() async =>
@@ -268,83 +289,78 @@ void main() {
     }
   }
 
-  for (final advanced in [false, true]) {
-    for (final change in ['锁定', '锁定后解锁', '恢复备份', '切换服务', '离开栏目', if (advanced) '退出子页时重锁', '仍然有效']) {
-      testWidgets('${advanced ? "高级设置" : "更多"}清除漫画数据，确认期间$change', (tester) async {
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-        tester.view.devicePixelRatio = 1;
-        tester.view.physicalSize = const Size(420, 1100);
-        addTearDown(tester.view.reset);
-        final owner = Object();
-        MangaService fresh() {
-          final service = MangaService(workspace: _Workspace(), publisher: FakePublisher())
-            ..mangaPinEnabled = true
-            ..reportAccess(owner, unlocked: true);
-          addTearDown(service.dispose);
-          return service;
-        }
-        final service = fresh();
-        final runtime = _ClearRuntime(service);
-        final controller = ScrollController();
-        final state = ValueNotifier((service: service, active: true));
-        addTearDown(controller.dispose);
-        addTearDown(state.dispose);
-        await tester.pumpWidget(MaterialApp(
-          theme: campusTheme(),
-          navigatorObservers: [
-            if (change == '退出子页时重锁') _LockOnPop(() {
-              service.reportAccess(owner, unlocked: false);
-              service.reportAccess(owner, unlocked: true);
-            }),
-          ],
-          home: ValueListenableBuilder(
-            valueListenable: state,
-            builder: (_, value, _) => runtime.clears > 0 ? const SizedBox.shrink() : MangaMoreView(
-              service: value.service, runtime: runtime, active: value.active,
-              onBack: () => state.value = (service: service, active: false),
-              onClearing: (_) {}, incognito: false, controller: controller,
-              overview: const MangaModuleOverview(),
-            ),
-          ),
-        ));
-        await tester.pumpAndSettle();
-        if (advanced) {
-          await tester.tap(find.text('设置'));
-          await tester.pumpAndSettle();
-          await tester.tap(find.text('高级'));
-          await tester.pumpAndSettle();
-        } else {
-          controller.jumpTo(controller.position.maxScrollExtent);
-          await tester.pumpAndSettle();
-        }
-        await tester.tap(find.text(advanced ? '清除全部漫画数据' : '清除漫画数据'));
-        await tester.pumpAndSettle();
-        expect(find.text('清除漫画数据？'), findsOneWidget);
-        expect(runtime.clears, 0);
-
-        switch (change) {
-          case '锁定':
-            service.reportAccess(owner, unlocked: false);
-          case '锁定后解锁':
+  for (final change in ['锁定', '锁定后解锁', '恢复备份', '切换服务', '离开栏目', '退出子页时重锁', '仍然有效']) {
+    testWidgets('高级设置清除漫画数据，确认期间$change', (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(420, 1100);
+      addTearDown(tester.view.reset);
+      final owner = Object();
+      MangaService fresh() {
+        final service = MangaService(workspace: _Workspace(), publisher: FakePublisher())
+          ..mangaPinEnabled = true
+          ..reportAccess(owner, unlocked: true);
+        addTearDown(service.dispose);
+        return service;
+      }
+      final service = fresh();
+      final runtime = _ClearRuntime(service);
+      final controller = ScrollController();
+      final state = ValueNotifier((service: service, active: true));
+      addTearDown(controller.dispose);
+      addTearDown(state.dispose);
+      await tester.pumpWidget(MaterialApp(
+        theme: campusTheme(),
+        navigatorObservers: [
+          if (change == '退出子页时重锁') _LockOnPop(() {
             service.reportAccess(owner, unlocked: false);
             service.reportAccess(owner, unlocked: true);
-            expect(service.mangaUnlocked, isTrue);
-            expect(service.lockRevision, 1);
-          case '恢复备份':
-            service.refresh(restored: true);
-          case '切换服务':
-            state.value = (service: fresh(), active: true);
-          case '离开栏目':
-            state.value = (service: service, active: false);
-        }
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('清除'));
-        await tester.pumpAndSettle();
-        expect(find.text('清除漫画数据？'), findsNothing);
-        if (change == '退出子页时重锁') expect(service.lockRevision, greaterThan(0));
-        expect(runtime.clears, change == '仍然有效' ? 1 : 0);
-      });
-    }
+          }),
+        ],
+        home: ValueListenableBuilder(
+          valueListenable: state,
+          builder: (_, value, _) => runtime.clears > 0 ? const SizedBox.shrink() : MangaMoreView(
+            service: value.service, runtime: runtime, active: value.active,
+            onBack: () => state.value = (service: service, active: false),
+            onLibrary: () {},
+            onClearing: (_) {}, incognito: false, controller: controller,
+            overview: const MangaModuleOverview(),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.text('清除漫画数据'), findsNothing);
+      await tester.tapWhenReady(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.tapWhenReady(find.text('高级'));
+      await tester.pumpAndSettle();
+      await tester.tapWhenReady(find.text('清除全部漫画数据'));
+      await tester.pumpAndSettle();
+      expect(find.text('清除漫画数据？'), findsOneWidget);
+      expect(runtime.clears, 0);
+
+      switch (change) {
+        case '锁定':
+          service.reportAccess(owner, unlocked: false);
+        case '锁定后解锁':
+          service.reportAccess(owner, unlocked: false);
+          service.reportAccess(owner, unlocked: true);
+          expect(service.mangaUnlocked, isTrue);
+          expect(service.lockRevision, 1);
+        case '恢复备份':
+          service.refresh(restored: true);
+        case '切换服务':
+          state.value = (service: fresh(), active: true);
+        case '离开栏目':
+          state.value = (service: service, active: false);
+      }
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('清除'));
+      await tester.pumpAndSettle();
+      expect(find.text('清除漫画数据？'), findsNothing);
+      if (change == '退出子页时重锁') expect(service.lockRevision, greaterThan(0));
+      expect(runtime.clears, change == '仍然有效' ? 1 : 0);
+    });
   }
 
   testWidgets('320dp 两倍字号下完整展示长分类、书单和日历书名，切换日期显示空态', (tester) async {
@@ -398,7 +414,104 @@ void main() {
     tester.checkMangaLayout('旧工作区日历回到今天');
   });
 
+  testWidgets('更多概览逐格跳转，两处容量共用数据与存储，只有进入统计才取藏书汇总', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 800);
+    addTearDown(tester.view.reset);
+    final workspace = _Workspace();
+    final runtime = MangaTestRuntime(MangaService(workspace: workspace, publisher: FakePublisher()));
+    final controller = ScrollController();
+    addTearDown(runtime.manga.dispose);
+    addTearDown(controller.dispose);
+    var library = 0;
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: MangaMoreView(
+        service: runtime.manga, runtime: runtime, active: true,
+        onBack: () => fail('切书架不应退出工具'), onLibrary: () => library++,
+        onClearing: (_) {}, incognito: false, controller: controller,
+        overview: await workspace.overview(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('书架只显示离线章节'), findsOneWidget);
+    expect(find.text('不记录历史和时长'), findsOneWidget);
+    expect(find.text('无任务'), findsOneWidget);
+    expect(find.text('导入与备份').hitTestable(), findsOneWidget);
+    for (final label in ['藏书', '本地漫画', '离线缓存', '连续阅读']) {
+      final cell = find.ancestor(of: find.text(label), matching: find.byType(InkWell));
+      await tester.checkMangaTarget(cell);
+      expect(workspace.summaryReads, 0);
+      await tester.tap(cell);
+      await tester.pumpAndSettle();
+      if (label == '藏书') {
+        expect(library, 1);
+      } else if (label == '连续阅读') {
+        expect(find.byType(MangaStatsPage), findsOneWidget);
+        expect(workspace.summaryReads, 1);
+        await tester.tapWhenReady(find.text('去书架'));
+        await tester.pumpAndSettle();
+        expect(library, 2);
+      } else {
+        expect(find.byType(MangaStorageSettingsPage), findsOneWidget);
+        await tester.tap(find.byTooltip('返回'));
+        await tester.pumpAndSettle();
+      }
+      expect(find.byType(MangaMoreView), findsOneWidget);
+    }
+  });
+
+  testWidgets('更多队列摘要按异常、下载中、暂停、无任务排序，忽略终态', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(420, 1300);
+    addTearDown(tester.view.reset);
+    final changes = StreamController<List<MangaDownloadTask>>.broadcast();
+    addTearDown(changes.close);
+    final workspace = _Workspace()..queue = changes.stream;
+    final runtime = MangaTestRuntime(MangaService(workspace: workspace, publisher: FakePublisher()));
+    final controller = ScrollController();
+    addTearDown(runtime.manga.dispose);
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(MaterialApp(
+      theme: campusTheme(),
+      home: MangaMoreView(
+        service: runtime.manga, runtime: runtime, active: true,
+        onBack: () {}, onLibrary: () {}, onClearing: (_) {}, incognito: false,
+        controller: controller, overview: await workspace.overview(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(tester.widgetList<CampusSettingRow>(find.byType(CampusSettingRow)).map((r) => r.title), [
+      '仅限已下载', '无痕模式', '下载队列', '分类管理', '阅读统计',
+      '导入与备份', 'WebDAV 加密同步', '追踪服务', '设置', '扩展仓库', '后台维护', '公开书单分享',
+    ]);
+    expect(find.text('已连接 0 个'), findsOneWidget);
+    final tasks = [
+      for (final status in MangaDownloadStatus.values)
+        MangaDownloadTask(
+          chapterId: status.index + 1, mangaId: 1, instanceId: 'demo', title: _title,
+          chapterName: '第${status.index + 1}话', updatedAt: DateTime.utc(2026), status: status,
+        ),
+    ];
+    for (final expected in ['2章需处理', '下载中 5', '已暂停 1', '无任务']) {
+      changes.add(tasks.toList());
+      await tester.pumpAndSettle();
+      final row = tester.widget<CampusSettingRow>(find.widgetWithText(CampusSettingRow, '下载队列'));
+      expect(row.status, expected);
+      expect(row.statusWarning, expected == '2章需处理');
+      switch (expected) {
+        case '2章需处理':
+          tasks.removeWhere((t) => t.needsAttention);
+        case '下载中 5':
+          tasks.removeWhere((t) => t.running);
+        case '已暂停 1':
+          tasks.removeWhere((t) => t.status == MangaDownloadStatus.paused);
+      }
+    }
+  });
+
   testWidgets('更多页按宽度和字号重排，概览读出完整数值，滚到底部各组摘要都不省略', (tester) async {
+    await loadCampusFonts(tester);
     final runtime = MangaTestRuntime(MangaService(workspace: _Workspace(), publisher: FakePublisher()));
     final controller = ScrollController();
     addTearDown(runtime.manga.dispose);
@@ -426,25 +539,35 @@ void main() {
             runtime: runtime,
             active: true,
             onBack: () {},
+            onLibrary: () {},
             onClearing: (_) {},
             incognito: false,
             controller: controller,
             overview: overview,
           ),
         ));
+        await tester.pumpAndSettle();
         controller.jumpTo(0);
         await tester.pumpAndSettle();
         for (final label in [
           '藏书，1234567', '本地漫画，62.5 GiB', '离线缓存，49.5 GiB',
-          '上次同步，${formatCampusRelative(synced.toIso8601String())}',
+          '连续阅读，今天还没读',
         ]) {
           expect(find.bySemanticsLabel(label), findsOneWidget);
         }
+        final left = tester.getCenter(find.text('藏书'));
+        final right = tester.getCenter(find.text('本地漫画'));
+        expect(right.dx, greaterThan(left.dx));
+        expect(right.dy, closeTo(left.dy, .5), reason: '$width × $scale');
+        if (width == 720 && scale == 1) {
+          expect(tester.getCenter(find.text('无痕模式')).dy, closeTo(tester.getCenter(find.text('仅限已下载')).dy, .5));
+        }
         final reason = '$width dp × $scale';
         tester.checkMangaLayout('$reason 概览');
+        expect(scanTexts(tester), isEmpty, reason: '$reason 概览');
         for (final label in [
-          '设置', '下载队列', '分类管理', '阅读统计', '扩展仓库', '追踪服务',
-          'WebDAV 加密同步', '导入与备份', '公开书单分享', '后台维护与自动备份', '清除漫画数据',
+          '下载队列', '分类管理', '阅读统计', '导入与备份', 'WebDAV 加密同步',
+          '追踪服务', '设置', '扩展仓库', '后台维护', '公开书单分享',
         ]) {
           final row = find.ancestor(of: find.text(label), matching: find.byType(InkWell));
           if (row.evaluate().isEmpty) {
@@ -453,6 +576,7 @@ void main() {
           }
           await tester.checkMangaTarget(row);
           tester.checkMangaLayout('$reason $label');
+          expect(scanTexts(tester), isEmpty, reason: '$reason $label');
           if (label == '公开书单分享') {
             await tester.tap(row);
             await tester.pumpAndSettle();
@@ -473,7 +597,8 @@ void main() {
             }
           }
         }
-        expect(find.text('清除漫画数据').hitTestable(), findsOneWidget);
+        expect(find.text('清除漫画数据'), findsNothing);
+        expect(find.text('公开书单分享').hitTestable(), findsOneWidget);
       }
     }
   });

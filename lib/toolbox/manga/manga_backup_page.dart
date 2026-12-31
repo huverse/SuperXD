@@ -1,29 +1,33 @@
 import 'package:flutter/material.dart';
 
+import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/campus_platform.dart';
 import 'package:superxd/domain/manga_backup.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
-import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_palette.dart';
+import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_import.dart';
+import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_setting_controls.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
-String mangaBackupPreview(MangaBackupPlan backup) {
+// [人工决策-2026-12-31 22:18:21] D6 标准与私有备份共用三段预检，仍按原合并范围恢复。
+Future<bool> showMangaBackupPreview(BuildContext context, MangaBackupPlan backup) async {
   final report = backup.report;
   final plan = backup.plan;
-  final size = (plan.estimatedBytes / (1 << 20)).ceil();
   // 仓库和偏好未经授权。仅预览经筛选的展示名，不显示地址、签名键或偏好值。
   final metadata = report.metadata;
   final labels = <String>[
@@ -31,18 +35,57 @@ String mangaBackupPreview(MangaBackupPlan backup) {
     for (final pref in metadata.preferencesForReview.take(2))
       MangaBackupReviewItem.safeLabel(pref.key, sensitive: pref.review == BackupReview.sensitive),
   ];
-  return [
-    '${report.mangaCount} 本漫画，${report.chapterCount} 章',
-    '按名称映射 ${plan.conversions} 个分类',
-    if (plan.missingSources > 0) '缺少 ${plan.missingSources} 个图源，仅保留记录',
-    '追踪冲突 ${plan.conflicts} 条',
-    '待审仓库 ${report.pendingStoreCount} 个，待审偏好 ${report.pendingPreferenceCount} 项',
-    '其中敏感偏好 ${report.sensitivePreferenceCount} 项',
-    if (labels.isNotEmpty) '待审示例  ${labels.join('、')}',
-    '仓库与偏好将隔离，不会生效。',
-    '预计影子库约 $size MiB。',
-    '合并到本机书库，部分漫画的分类会更新。',
-  ].join('\n');
+  return await showCampusSheet<bool>(
+    context: context,
+    builder: (sheet) {
+      final text = Theme.of(sheet).textTheme;
+      final warning = text.bodyMedium?.copyWith(color: CampusPalette.of(sheet).attentionText);
+      return MangaSheet(
+        title: '备份预检',
+        initialMaxFraction: .88,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const MangaDateHeader('将恢复'),
+              BalancedText('${report.mangaCount} 本漫画，${report.chapterCount} 章', style: text.bodyLarge),
+              BalancedText('按名称映射 ${plan.conversions} 个分类', style: text.bodyMedium),
+              const MangaDateHeader('需要留意'),
+              if (plan.missingSources > 0)
+                BalancedText('涉及 ${plan.missingSources} 个图源，恢复后需重新接入', style: warning),
+              BalancedText('追踪冲突 ${plan.conflicts} 条', style: plan.conflicts > 0 ? warning : text.bodyMedium),
+              BalancedText('合并到本机书库，部分漫画的分类会更新。', style: text.bodyMedium),
+              BalancedText('需要约 ${mangaByteSize(plan.estimatedBytes)} 临时空间', style: text.bodyMedium),
+              const MangaDateHeader('不会生效'),
+              BalancedText('待审仓库 ${report.pendingStoreCount} 个，待审偏好 ${report.pendingPreferenceCount} 项'),
+              BalancedText('其中敏感偏好 ${report.sensitivePreferenceCount} 项', style: text.bodyMedium),
+              if (labels.isNotEmpty) BalancedText('待审示例  ${labels.join('、')}', style: text.bodyMedium),
+              const SizedBox(height: CampusGap.large),
+              Wrap(
+                alignment: WrapAlignment.end,
+                spacing: CampusGap.small,
+                runSpacing: CampusGap.small,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () => Navigator.pop(sheet, false),
+                    icon: const CampusIcon(CampusIcons.close),
+                    label: const Text('取消'),
+                  ),
+                  FilledButton.icon(
+                    style: campusProminent,
+                    onPressed: () => Navigator.pop(sheet, true),
+                    icon: const CampusIcon(CampusIcons.restore),
+                    label: const Text('确认恢复'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+    },
+  ) == true;
 }
 
 String mangaRestoreSummary(MangaRestoreSummary result) => [
@@ -54,21 +97,31 @@ String mangaRestoreSummary(MangaRestoreSummary result) => [
 
 // [人工决策-2026-12-19 18:49:45] 书架空态直接开始导入。
 // [人工决策-2026-12-22 18:33:42] 「更多」与「数据与存储」均保留「导入与备份」入口。
-class MangaBackupPage extends StatefulWidget {
+class MangaBackupPage extends StatelessWidget {
   const MangaBackupPage({super.key, required this.service, required this.runtime});
 
   final MangaService service;
   final ToolboxRuntime runtime;
 
   @override
-  State<MangaBackupPage> createState() => _MangaBackupPageState();
+  Widget build(BuildContext context) => _Backup(key: ObjectKey(service), service: service, runtime: runtime);
+}
+
+class _Backup extends StatefulWidget {
+  const _Backup({required super.key, required this.service, required this.runtime});
+
+  final MangaService service;
+  final ToolboxRuntime runtime;
+
+  @override
+  State<_Backup> createState() => _MangaBackupPageState();
 }
 
 enum _Action {
   archive.import(MangaImportKind.archive),
   directory.import(MangaImportKind.directory),
   images.import(MangaImportKind.images),
-  backup('选择备份', '预检中', CampusIcons.installFile),
+  backup('恢复备份', '预检中', CampusIcons.restore),
   export('导出备份', '导出中', CampusIcons.download),
   sidecar('恢复侧车', '预检中', CampusIcons.unlock),
   encrypt('导出侧车', '导出中', CampusIcons.lock),
@@ -84,7 +137,7 @@ enum _Action {
   final String busyLabel;
 }
 
-class _MangaBackupPageState extends State<MangaBackupPage> {
+class _MangaBackupPageState extends State<_Backup> {
   _Action? _busy;
   bool _restoring = false;
   String? _localResult;
@@ -92,29 +145,41 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
   String? _sidecarResult;
   MangaBackupMirrorResult? _mirror;
 
-  bool get _visible => mounted && ModalRoute.isCurrentOf(context) != false;
+  late Future<String> _standardTime = _exportTime(sidecar: false);
+  late Future<String> _sidecarTime = _exportTime(sidecar: true);
 
-  Future<void> _restore() async {
+  Future<String> _exportTime({required bool sidecar}) async {
+    try {
+      final workspace = widget.service.workspace;
+      final date = await (sidecar ? workspace.lastSidecarExport() : workspace.lastBackupExport());
+      return date == null ? '未导出' : formatCampusRelative(date.toUtc().toIso8601String());
+    } catch (error, stack) {
+      campusLog('[Manga] action=export_time sidecar=$sidecar errorType=${error.runtimeType}\n$stack');
+      return '读取失败';
+    }
+  }
+
+  Future<void> _restore(MangaBackupGuard current) async {
     final service = widget.service;
     final workspace = service.workspace;
     final backup = await withMangaSelection<MangaBackupPlan>(service, (files) async {
-      if (!_visible) return null;
+      if (!await current.acceptSelection()) return null;
       return workspace.inspectBackup(files.single.file);
     });
     if (backup == null) return;
     final result = await service.restoreBackup(backup, () async {
-      if (!mounted || !_visible) return false;
-      final confirm = await showCampusConfirm(context, title: '备份预检', message: mangaBackupPreview(backup), action: '确认恢复');
-      if (!confirm || !_visible) return false;
+      if (!mounted || !current()) return false;
+      final confirm = await showMangaBackupPreview(context, backup);
+      if (!confirm || !current()) return false;
       setState(() => _restoring = true);
       return true;
     });
-    if (!mounted || result == null) return;
+    if (!mounted || result == null || !current(restored: true)) return;
     final summary = mangaRestoreSummary(result);
     setState(() {
       _backupResult = summary;
     });
-    if (_visible) await showCampusNotice(context, summary, title: '恢复完成');
+    await showCampusNotice(context, summary, title: '恢复完成');
   }
 
   String _exportSummary(String system) {
@@ -131,7 +196,7 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
     return [system, ?mirror].join('\n');
   }
 
-  Future<void> _export() async {
+  Future<void> _export(MangaBackupGuard current) async {
     _mirror = null;
     var mayMirror = true;
     try {
@@ -139,36 +204,37 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
     } catch (error, stack) {
       campusLog('[Manga] action=export_location errorType=${error.runtimeType}\n$stack');
     }
-    if (!mounted || !_visible) return;
+    if (!mounted || !current()) return;
     final options = await showCampusSheet<MangaExportOptions>(
       context: context,
       builder: (_) => _ExportSheet(mayMirror: mayMirror, onMirrorResult: (result) => _mirror = result),
     );
-    if (options == null || !_visible) return;
+    if (options == null || !current()) return;
     setState(() => _backupResult = null);
     final uri = await widget.service.exportBackup(options);
-    if (!mounted) return;
+    // 交付已完成，同一书库保留卡片回执。前台授权仅控制即时提示。
+    if (!mounted || !current.sameLibrary) return;
     if (uri == null) {
       _backupResult = _exportSummary('系统未返回保存位置，请先核对导出目录');
-      if (_visible) showCampusToast(context, _backupResult!);
+      if (current()) showCampusToast(context, _backupResult!);
       return;
     }
     _backupResult = _exportSummary('已导出漫画备份');
-    if (!_visible) return;
+    _standardTime = _exportTime(sidecar: false);
     final location = switch (campusOs) {
       CampusOs.ios => '已保存到「文件」的 SuperXD 目录',
       CampusOs.android => '已保存到 Download/SuperXD',
       CampusOs.ohos => '已保存到系统下载目录',
       CampusOs.other => '已保存 .tachibk 文件',
     };
-    showCampusToast(context, _exportSummary(location));
+    if (current()) showCampusToast(context, _exportSummary(location));
   }
 
   // [人工决策-2026-12-24 17:20:00] 解密前说明选择顺序，预检后统一确认，摘要不匹配在同一处警告。
-  Future<void> _sidecar({required bool export}) async {
+  Future<void> _sidecar(MangaBackupGuard current, {required bool export}) async {
     final service = widget.service;
     final workspace = service.workspace;
-    final secret = await showMangaSecretSheet(
+    Future<String?> authorize() => showMangaSecretSheet(
       context,
       title: export ? '加密侧车' : '解密侧车',
       label: '独立口令',
@@ -176,18 +242,27 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
       allowSyncKey: true,
       display: widget.runtime.displayOrientation,
     );
-    if (!_visible || secret == null) return;
-    final phrase = secret.isEmpty ? null : secret;
+    final secretLock = service.lockRevision;
+    var secret = await authorize();
+    if (!current() || secret == null) return;
+    Future<bool> acceptSidecar() async {
+      if (!await current.acceptSelection()) return false;
+      if (service.lockRevision != secretLock) secret = await authorize();
+      return secret != null && current();
+    }
+    String? getPhrase() => secret!.isEmpty ? null : secret;
     if (export) {
-      final result = await withMangaSelection<Uri>(service, (files) async {
-        if (!_visible) return null;
-        return service.exportSidecar(files.single.file, passphrase: phrase, useSyncKey: phrase == null);
+      final delivered = await withMangaSelection<bool>(service, (files) async {
+        if (!await acceptSidecar()) return null;
+        final phrase = getPhrase();
+        return await service.exportSidecar(files.single.file, passphrase: phrase, useSyncKey: phrase == null) != null;
       });
-      if (result == null || !mounted) return;
-      _sidecarResult = '已导出加密侧车';
+      if (delivered == null || !current.sameLibrary) return;
+      if (delivered) _sidecarTime = _exportTime(sidecar: true);
+      _sidecarResult = delivered ? '已导出加密侧车' : '系统未返回保存位置，请先核对导出目录';
     } else {
       final sha = await withMangaSelection<String>(service, (files) async {
-        if (!_visible) return null;
+        if (!await current.acceptSelection()) return null;
         final plan = await workspace.inspectBackup(files.single.file);
         try {
           return plan.plan.input.sha256;
@@ -195,29 +270,30 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
           await workspace.discardBackup(plan);
         }
       });
-      if (!mounted || !_visible || sha == null) return;
+      if (!current() || sha == null) return;
       final restored = await withMangaSelection<String>(service, (files) async {
-        if (!_visible) return null;
+        if (!await acceptSidecar()) return null;
+        final phrase = getPhrase();
         final report = await workspace.inspectSidecar(
           files.single.file,
           passphrase: phrase,
           useSyncKey: phrase == null,
           expectedBackupSha256: sha,
         );
-        if (!mounted || !_visible) return null;
+        if (!mounted || !current()) return null;
         final mismatch = !report.backupSha256Matches;
         final ok = await showCampusConfirm(
           context,
-          title: mismatch ? '标准备份摘要不匹配' : '侧车预检',
+          title: mismatch ? '摘要不匹配' : '侧车预检',
           message: [
-            if (mismatch) '此侧车与选中的备份不配套，阅读位置可能不一致。',
+            if (mismatch) '此侧车与所选标准备份不配套，阅读位置可能不一致。',
             '${report.bookSettingCount} 本设置，${report.anchorCount} 处阅读位置，${report.readingDayCount} 天记录',
             '合并阅读统计，覆盖匹配的偏好与位置，不会开启后台开关。',
           ].join('\n'),
           action: mismatch ? '仍然恢复' : '确认恢复',
           destructive: mismatch,
         );
-        if (!ok || !_visible) return null;
+        if (!ok || !current()) return null;
         setState(() => _restoring = true);
         final result = await service.restorePreferences(() => workspace.restoreSidecar(
           files.single.file,
@@ -228,37 +304,41 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
         ));
         return result.scheduleFailed ? '已合并侧车数据，排程更新失败' : '已合并侧车数据';
       });
-      if (!mounted || restored == null) return;
+      if (restored == null || !current(restored: true)) return;
       _sidecarResult = restored;
     }
-    if (_visible) showCampusToast(context, _sidecarResult!);
+    if (mounted && current(restored: !export)) showCampusToast(context, _sidecarResult!);
   }
 
-  Future<void> _cardManager() async {
+  Future<void> _cardManager(MangaBackupGuard current) async {
     final port = widget.runtime.mangaWidget;
     if (port == null) return;
-    await port.publish(await widget.service.workspace.readingWidgetSnapshot());
-    if (!_visible) return;
+    final snapshot = await widget.service.workspace.readingWidgetSnapshot();
+    if (!current()) return;
+    await port.publish(snapshot);
+    if (!current()) return;
     final opened = await port.openFormManager();
-    if (!opened && mounted && _visible) showCampusToast(context, '请从系统卡片管理添加漫画续读');
+    if (!opened && mounted && current()) showCampusToast(context, '请从系统卡片管理添加漫画续读');
   }
 
   Future<void> _run(_Action action) async {
     if (_busy != null) return;
+    final current = mangaBackupGuard(context, () => widget.service);
+    if (!current()) return;
     setState(() => _busy = action);
     try {
       switch (action) {
         case _Action.backup:
-          await _restore();
+          await _restore(current);
         case _Action.export:
-          await _export();
+          await _export(current);
         case _Action.card:
-          await _cardManager();
+          await _cardManager(current);
         case _Action.sidecar || _Action.encrypt:
-          await _sidecar(export: action == _Action.encrypt);
+          await _sidecar(current, export: action == _Action.encrypt);
         case _Action.archive || _Action.directory || _Action.images:
-          final result = await importMangaFiles(context, widget.service, action.kind!);
-          if (result != null) _localResult = result;
+          final result = await importMangaFiles(context, widget.service, action.kind!, guard: current);
+          if (result != null && current()) _localResult = result;
       }
     } catch (error, stack) {
       final message = switch (action) {
@@ -270,12 +350,12 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
         _Action.sidecar || _Action.encrypt => '侧车操作失败，请检查备份、口令或同步密钥',
         _ => action.kind!.failure(error),
       };
-      if (mounted && _visible) {
+      if (mounted && (current() || _restoring && current(restored: true))) {
         showMangaError(context, error, stack, message: message);
       } else {
         campusLog('[Manga] action=${action.name} errorType=${error.runtimeType}\n$stack');
+        if (!current.sameLibrary || action != _Action.export && action != _Action.encrypt) return;
       }
-      if (!mounted) return;
       if (action == _Action.backup || action == _Action.export) {
         _backupResult = message;
       } else if (action == _Action.sidecar || action == _Action.encrypt) {
@@ -293,29 +373,50 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
     }
   }
 
-  Widget _action(_Action action) => FilledButton(
-    onPressed: _busy == null ? () => _run(action) : null,
-    child: CampusBusyContent(
-      busy: _busy == action,
-      label: action.label,
-      busyLabel: _restoring && _busy == action ? '恢复中' : action.busyLabel,
-      icon: CampusIcon(action.icon),
-    ),
-  );
-
-  Widget _card(String title, String? result, List<Widget> buttons) => CampusSurface(
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Semantics(header: true, child: Text(title, style: Theme.of(context).textTheme.titleMedium)),
-        const SizedBox(height: CampusGap.medium),
-        Wrap(spacing: CampusGap.small, runSpacing: CampusGap.small, children: buttons),
-        if (result != null) ...[
-          const SizedBox(height: CampusGap.small),
-          Text(result, style: Theme.of(context).textTheme.bodyMedium),
+  Widget _action(_Action action) {
+    final busy = _busy == action;
+    final label = !busy ? action.label : _restoring ? '恢复中' : action.busyLabel;
+    return FilledButton(
+      onPressed: _busy == null ? () => _run(action) : null,
+      style: FilledButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: CampusGap.small, vertical: CampusGap.small),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: CampusGap.tight,
+        children: [
+          if (busy) const CampusLoader(size: 20) else CampusIcon(action.icon, size: 20),
+          Flexible(child: BalancedText(label, textAlign: TextAlign.center)),
         ],
-      ],
-    ),
+      ),
+    );
+  }
+
+  Widget _card(String title, Future<String> time, _Action export, _Action restore, String? result) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      MangaDateHeader(title),
+      CampusSurface(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: CampusGap.small,
+          children: [
+            FutureBuilder<String>(
+              future: time,
+              builder: (context, snapshot) => BalancedText(
+                '上次导出  ${snapshot.data ?? '读取中'}',
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+            ),
+            Row(
+              spacing: CampusGap.small,
+              children: [Expanded(child: _action(export)), Expanded(child: _action(restore))],
+            ),
+            if (result != null) BalancedText(result, style: Theme.of(context).textTheme.bodyMedium),
+          ],
+        ),
+      ),
+    ],
   );
 
   @override
@@ -325,6 +426,7 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
       appBar: AppBar(
         title: const Text('导入与备份'),
         leading: IconButton(
+          constraints: mangaIconTarget,
           tooltip: '返回',
           onPressed: _busy == null ? () => Navigator.pop(context) : null,
           icon: const CampusIcon(CampusIcons.back),
@@ -337,13 +439,27 @@ class _MangaBackupPageState extends State<MangaBackupPage> {
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 720),
               child: ListView(
-                padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
+                padding: campusScrollPadding(context, const EdgeInsets.symmetric(horizontal: CampusGap.large)),
                 children: [
-                  _card('导入漫画', _localResult, [_action(_Action.archive), _action(_Action.directory), _action(_Action.images)]),
-                  const SizedBox(height: CampusGap.medium),
-                  _card('标准备份 .tachibk', _backupResult, [_action(_Action.backup), _action(_Action.export)]),
-                  const SizedBox(height: CampusGap.medium),
-                  _card('加密侧车 .sxdsidecar', _sidecarResult, [_action(_Action.encrypt), _action(_Action.sidecar)]),
+                  const MangaDateHeader('导入漫画'),
+                  CampusSurface(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: CampusGap.small,
+                      children: [
+                        for (final action in [_Action.archive, _Action.directory, _Action.images])
+                          MangaImportOption(
+                            action.kind!,
+                            onTap: _busy == null ? () => _run(action) : null,
+                            busy: _busy == action,
+                          ),
+                        if (_localResult case final result?)
+                          BalancedText(result, style: Theme.of(context).textTheme.bodyMedium),
+                      ],
+                    ),
+                  ),
+                  _card('标准备份 .tachibk', _standardTime, _Action.export, _Action.backup, _backupResult),
+                  _card('加密侧车 .sxdsidecar', _sidecarTime, _Action.encrypt, _Action.sidecar, _sidecarResult),
                   ListenableBuilder(
                     listenable: widget.service,
                     builder: (_, _) => _ReviewCard(
@@ -397,12 +513,8 @@ class _ExportSheetState extends State<_ExportSheet> {
     ),
   );
 
-  Widget _option(String title, bool value, ValueChanged<bool> update) => CampusSwitchTile(
-    contentPadding: EdgeInsets.zero,
-    title: Text(title),
-    value: value,
-    onChanged: (next) => setState(() => update(next)),
-  );
+  Widget _option(String title, IconData icon, bool value, ValueChanged<bool> update, {String? subtitle}) =>
+      mangaSettingToggle(title, icon, value, (next) => setState(() => update(next)), subtitle: subtitle);
 
   @override
   Widget build(BuildContext context) => MangaSheet(
@@ -419,13 +531,15 @@ class _ExportSheetState extends State<_ExportSheet> {
             const BalancedText('先向已绑定的外部目录写入副本，与自动备份一起轮换。系统导出失败也不撤销。'),
           ],
           const SizedBox(height: CampusGap.small),
-          _option('分类', _categories, (value) => _categories = value),
-          _option('章节与进度', _chapters, (value) => _chapters = value),
-          _option('阅读历史', _history, (value) => _history = value),
-          if (_history && !_chapters) const Text('恢复时会跳过缺少章节的历史。'),
-          _option('追踪记录', _tracking, (value) => _tracking = value),
-          _option('笔记', _notes, (value) => _notes = value),
-          _option('包含未收藏的漫画', _all, (value) => _all = value),
+          CampusSettingGroup(rows: [
+            _option('分类', CampusIcons.tags, _categories, (value) => _categories = value),
+            _option('章节与进度', CampusIcons.course, _chapters, (value) => _chapters = value),
+            _option('阅读历史', CampusIcons.history, _history, (value) => _history = value,
+              subtitle: _history && !_chapters ? '恢复时会跳过缺少章节的历史。' : null),
+            _option('追踪记录', CampusIcons.sync, _tracking, (value) => _tracking = value),
+            _option('笔记', CampusIcons.handwriting, _notes, (value) => _notes = value),
+            _option('包含未收藏的漫画', CampusIcons.library, _all, (value) => _all = value),
+          ]),
           const SizedBox(height: CampusGap.small),
           FilledButton.icon(
             style: campusProminent,
@@ -477,13 +591,15 @@ class _ReviewCardState extends State<_ReviewCard> {
 
   Future<void> _clear(BuildContext anchor, {int? id, bool last = false}) async {
     if (!widget.enabled || _saving) return;
+    final current = mangaBackupGuard(context, () => widget.service);
+    if (!current()) return;
     final all = id == null;
     final action = all ? '清空待审项目' : '忽略此项';
     final chosen = await showCampusMenu<bool>(
       anchor,
       items: [CampusMenuItem(value: true, label: action, icon: CampusIcons.delete, destructive: true)],
     );
-    if (chosen != true || !mounted || !widget.enabled) return;
+    if (chosen != true || !mounted || !current() || !widget.enabled) return;
     final confirm = await showCampusConfirm(
       context,
       title: '$action？',
@@ -491,7 +607,7 @@ class _ReviewCardState extends State<_ReviewCard> {
       action: all ? '清空' : '忽略',
       destructive: true,
     );
-    if (!confirm || !mounted || !widget.enabled) return;
+    if (!confirm || !mounted || !current() || !widget.enabled) return;
     setState(() => _saving = true);
     try {
       await widget.service.workspace.clearReviewItems(id: id);
@@ -503,9 +619,13 @@ class _ReviewCardState extends State<_ReviewCard> {
             ? _offset - _pageSize
             : _offset,
       );
-      showCampusToast(context, all ? '已清空待审项目' : '已忽略');
+      if (current()) showCampusToast(context, all ? '已清空待审项目' : '已忽略');
     } catch (error, stack) {
-      if (mounted) showMangaError(context, error, stack);
+      if (mounted && current()) {
+        showMangaError(context, error, stack);
+      } else {
+        campusLog('[Manga] action=clearReview errorType=${error.runtimeType}\n$stack');
+      }
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -513,6 +633,7 @@ class _ReviewCardState extends State<_ReviewCard> {
 
   Widget _more({int? id, bool last = false}) => Builder(
     builder: (anchor) => IconButton(
+      constraints: mangaIconTarget,
       tooltip: id == null ? '待审项目管理' : '待审项目操作',
       onPressed: _saving || !widget.enabled ? null : () => _clear(anchor, id: id, last: last),
       icon: _saving && id == null ? const CampusLoader(size: 24) : const CampusIcon(CampusIcons.manage),
@@ -544,16 +665,9 @@ class _ReviewCardState extends State<_ReviewCard> {
       if (!loaded && items.isEmpty) return const CampusLoading(label: '读取待审项目', inline: true);
       if (items.isEmpty && !snapshot.hasError) return const SizedBox.shrink();
       final card = CampusSurface(
-        margin: const EdgeInsets.only(top: CampusGap.medium),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              children: [
-                Expanded(child: Text('待审项目', style: Theme.of(context).textTheme.titleMedium)),
-                if (items.isNotEmpty) _more(),
-              ],
-            ),
             if (snapshot.hasError)
               OutlinedButton.icon(
                 onPressed: () => _page(_offset),
@@ -561,7 +675,7 @@ class _ReviewCardState extends State<_ReviewCard> {
                 label: const Text('重试'),
               )
             else ...[
-              const Text('仅供查看，不会信任仓库或应用偏好。'),
+              const BalancedText('仅供查看，不会信任仓库或应用偏好。'),
               for (final item in items.take(_pageSize)) _row(item, items.length == 1),
               if (offset > 0 || items.length > _pageSize)
                 Wrap(
@@ -586,7 +700,21 @@ class _ReviewCardState extends State<_ReviewCard> {
           ],
         ),
       );
-      return CampusReloadGuard(loading: !loaded || _saving, child: card);
+      return CampusReloadGuard(
+        loading: !loaded || _saving,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const Expanded(child: MangaDateHeader('待审项目')),
+                if (items.isNotEmpty) Padding(padding: const EdgeInsets.only(top: CampusGap.large), child: _more()),
+              ],
+            ),
+            card,
+          ],
+        ),
+      );
     },
   );
 }

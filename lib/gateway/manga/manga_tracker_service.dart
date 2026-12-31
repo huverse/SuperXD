@@ -106,6 +106,24 @@ mixin _TrackerService on _ExtensionService {
 
   Future<List<MangaTrackerAccountSummary>> trackerAccounts() => _trackerVault.list();
 
+  static String? _clientId(MangaTrackerProvider provider, [String? supplied]) {
+    final custom = supplied?.trim();
+    final id = custom != null && custom.isNotEmpty
+        ? custom
+        : switch (provider) {
+            _bangumi => const String.fromEnvironment('SUPERXD_BANGUMI_CLIENT_ID'),
+            _baka => const String.fromEnvironment('SUPERXD_MANGABAKA_CLIENT_ID'),
+            _ani => const String.fromEnvironment('SUPERXD_ANILIST_CLIENT_ID'),
+            _mal => const String.fromEnvironment('SUPERXD_MYANIMELIST_CLIENT_ID'),
+            _shiki => const String.fromEnvironment('SUPERXD_SHIKIMORI_CLIENT_ID'),
+            _ => '',
+          };
+    if (id.isEmpty || id.length > 512 || RegExp(r'[\x00-\x20\x7f]').hasMatch(id)) return null;
+    return id;
+  }
+
+  bool hasBuiltInClientId(MangaTrackerProvider provider) => _clientId(provider) != null;
+
   Future<MangaTrackerOAuthChallenge> beginTrackerOAuth(
     MangaTrackerProvider provider, {
     String? clientId,
@@ -117,17 +135,8 @@ mixin _TrackerService on _ExtensionService {
     if (!provider.supportsOAuthPkce) throw _restricted;
     final (issuer, authorize, _) = _oauth[provider]!;
     final plain = provider == _mal;
-    final id = clientId?.trim().isNotEmpty == true
-        ? clientId!.trim()
-        : switch (provider) {
-            _bangumi => const String.fromEnvironment('SUPERXD_BANGUMI_CLIENT_ID'),
-            _baka => const String.fromEnvironment('SUPERXD_MANGABAKA_CLIENT_ID'),
-            _ani => const String.fromEnvironment('SUPERXD_ANILIST_CLIENT_ID'),
-            _mal => const String.fromEnvironment('SUPERXD_MYANIMELIST_CLIENT_ID'),
-            _shiki => const String.fromEnvironment('SUPERXD_SHIKIMORI_CLIENT_ID'),
-            _ => '',
-          };
-    if (id.isEmpty || id.length > 512 || RegExp(r'[\x00-\x20\x7f]').hasMatch(id)) {
+    final id = _clientId(provider, clientId);
+    if (id == null) {
       throw const MangaRemoteException('请填写应用的 Client ID', code: MangaErrorCode.unauthorized);
     }
     final redirect = provider.oauthRedirect;
@@ -349,8 +358,9 @@ mixin _TrackerService on _ExtensionService {
           if (form != null) 'Content-Type': 'application/x-www-form-urlencoded',
           if (json != null) 'Content-Type': 'application/json',
         },
+        // MAL 清空日期需要字段存在且值为空，保留尾部等号。
         body: form != null
-            ? Uri(queryParameters: form).query
+            ? form.entries.map((e) => '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}').join('&')
             : json == null
             ? null
             : jsonEncode(json),
@@ -653,16 +663,36 @@ mixin _TrackerService on _ExtensionService {
     return out;
   }
 
-  static DateTime? _date(Object? value) {
-    if (value == null || value == '') return null;
-    if (value is _Fields) {
+  static String? _dateText(DateTime? value) => value == null ? null : formatCampusDate(campusInstant(value));
+
+  static DateTime? _date(MangaTrackerProvider provider, Object? value, {required bool verifying}) {
+    if (value == null || provider == _mal && value == '') return null;
+    if (provider == _ani) {
+      if (value is! _Fields) throw _badTrackerData;
+      // GraphQL 空日期仍会返回三个已选字段。缺键或非整数可能是残缺响应，不能据此确认写入。
+      if (verifying) {
+        for (final key in const ['year', 'month', 'day']) {
+          if (!value.containsKey(key) || value[key] != null && value[key] is! int) throw _badTrackerData;
+        }
+      }
       final year = value['year'], month = value['month'], day = value['day'];
-      if (year == null || month == null || day == null) return null;
+      if (year == null || month == null || day == null) {
+        // FuzzyDate 可以只填一部分。只有全部为空时才能确认已清空。
+        if (verifying && (year != null || month != null || day != null)) throw _badTrackerData;
+        return null;
+      }
       value = '$year-${month.toString().padLeft(2, '0')}-${day.toString().padLeft(2, '0')}';
+    } else if (provider == _baka && value is String) {
+      // MangaBaka 同一个日历日可能返回 UTC 零点的 ISO 字符串。
+      value = value.replaceFirst(RegExp(r'T00:00:00(?:\.0+)?Z$'), '');
+    } else if (provider == _mal && value is String && !verifying &&
+        RegExp(r'^\d{4}(?:-(?:0[1-9]|1[0-2]))?$').hasMatch(value)) {
+      // 仅有年或年月时不推断具体日期，普通更新也不携带未修改的日期。
+      return null;
     }
     if (value is! String || !RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(value)) throw _badTrackerData;
     final result = campusMoment(value, 0);
-    if (formatCampusDate(campusInstant(result)) != value) throw _badTrackerData;
+    if (_dateText(result) != value) throw _badTrackerData;
     return result;
   }
 
@@ -682,7 +712,21 @@ mixin _TrackerService on _ExtensionService {
     }
   }
 
-  Future<MangaTrackerEntryView?> _fetchTrack(_TrackerCall call, MangaTrackerEntryView entry) async {
+  static bool _matches(MangaTrackerEntryView remote, MangaTrackerVerification expected) {
+    final chapter = remote.lastChapterRead;
+    return (_wholeChapter(remote.provider) ? chapter.floor() == expected.chapter.floor() : chapter == expected.chapter) &&
+        (expected.private == null || remote.private == expected.private) &&
+        (expected.status == null || remote.status == expected.status) &&
+        (expected.score == null || remote.score == expected.score) &&
+        (expected.start == null || (_dateText(remote.startedAt) ?? '') == expected.start) &&
+        (expected.finish == null || (_dateText(remote.finishedAt) ?? '') == expected.finish);
+  }
+
+  Future<MangaTrackerEntryView?> _fetchTrack(
+    _TrackerCall call,
+    MangaTrackerEntryView entry, {
+    MangaTrackerVerification? verify,
+  }) async {
     final provider = call.provider;
     final id = entry.mediaId;
     if (id <= 0) throw _badTrackerData;
@@ -709,7 +753,9 @@ mixin _TrackerService on _ExtensionService {
       final uri = switch (provider) {
         _bangumi => Uri.https('api.bgm.tv', '/v0/users/$owner/collections/$id'),
         _baka => Uri.https(mangaBakaApiHost, '/v1/my/library/$id'),
-        _mal => Uri.https('api.myanimelist.net', '/v2/manga/$id', {'fields': 'my_list_status,num_chapters'}),
+        _mal => Uri.https('api.myanimelist.net', '/v2/manga/$id', {
+          'fields': 'my_list_status{start_date,finish_date},num_chapters',
+        }),
         _shiki => Uri.https('shikimori.one', '/api/v2/user_rates', {
           'user_id': owner,
           'target_id': '$id',
@@ -799,9 +845,16 @@ mixin _TrackerService on _ExtensionService {
         : _integer(state);
     final chapter = double.tryParse('$progress');
     final rate = double.tryParse('${score ?? 0}');
+    if (verify?.private != null && private == null || verify?.score != null && score == null) throw _badTrackerData;
     private ??= false;
     if (private is! bool || chapter == null || rate == null || _wholeChapter(provider) && chapter % 1 != 0) {
       throw _badTrackerData;
+    }
+    DateTime? date(String key, bool verifying) {
+      if (!provider.supportsDates) return null;
+      // GraphQL 明确选取了两个日期。其余两家可以直接省略未填写的字段。
+      if (verifying && provider == _ani && !data.containsKey(key)) throw _badTrackerData;
+      return _date(provider, data[key], verifying: verifying);
     }
     final result = entry.copyWith(
       libraryId: _integer(libraryId ?? 0),
@@ -813,8 +866,8 @@ mixin _TrackerService on _ExtensionService {
       score: rate,
       private: private,
       replaceDates: provider.supportsDates,
-      startedAt: provider.supportsDates ? _date(data['start_date'] ?? data['startedAt']) : null,
-      finishedAt: provider.supportsDates ? _date(data['finish_date'] ?? data['completedAt']) : null,
+      startedAt: date(provider == _ani ? 'startedAt' : 'start_date', verify?.start != null),
+      finishedAt: date(provider == _ani ? 'completedAt' : 'finish_date', verify?.finish != null),
       syncState: MangaTrackerSyncState.synced,
     );
     _validate(result);
@@ -874,7 +927,13 @@ mixin _TrackerService on _ExtensionService {
       if (automatic && prior != intent) throw _changed;
       return (prior, await _entry(mangaId, provider) ?? (throw _changed));
     });
-    final remote = await _fetchTrack(call, local);
+    final editsDates = draft != null && (draft.editsStart || draft.editsFinish);
+    if (editsDates && !provider.supportsDates) throw _restricted;
+    final confirmed = draft?.confirmedLegacyMediaId;
+    final legacy = before?.legacyManualVerify == true;
+    if (confirmed != null && (!legacy || push || confirmed != local.mediaId)) throw _changed;
+    final pending = before?.verification;
+    final remote = await _fetchTrack(call, local, verify: pending);
     final target =
         intent?.targetChapter ??
         draft?.lastChapterRead ??
@@ -894,21 +953,44 @@ mixin _TrackerService on _ExtensionService {
       return MangaTrackerSyncOutcome(outcome: MangaWriteOutcome.rejected, entry: stored, message: message);
     }
 
-    // 绑定、阅读和回读都不创建远端收藏。没有对应记录时须由用户手动推送。
-    if (remote == null && (!push || automatic)) {
-      return failed(before?.targetChapter ?? -1, '远端尚无记录，请手动推送');
-    }
-    Future<MangaTrackerSyncOutcome> save(MangaTrackerEntryView entry) async {
+    Future<MangaTrackerSyncOutcome> save(MangaTrackerEntryView entry, {bool verified = false}) async {
       final stored = await _gate(() async {
         _checkTracker(call);
         if ((await _entry(mangaId, provider))?.mediaId != local.mediaId) throw _changed;
         await _db.upsertTrackerEntry(entry);
-        await _db.clearTrackerIntent(mangaId, trackerId, throughChapter: entry.lastChapterRead);
+        await _db.clearTrackerIntent(mangaId, trackerId, throughChapter: entry.lastChapterRead, verified: verified);
         return _entry(mangaId, provider);
       }, write: true);
-      return MangaTrackerSyncOutcome(outcome: MangaWriteOutcome.applied, entry: stored, message: '已同步');
+      return MangaTrackerSyncOutcome(outcome: MangaWriteOutcome.applied, entry: stored, message: legacy ? '已核对' : '已同步');
     }
 
+    MangaTrackerSyncOutcome unconfirmed(MangaTrackerVerification expected, MangaTrackerEntryView? checked) =>
+        MangaTrackerSyncOutcome(
+          outcome: MangaWriteOutcome.unknown,
+          entry: local.copyWith(syncState: MangaTrackerSyncState.unknown),
+          message: expected.private == true && checked?.private == false
+              ? '私密设置未生效，请到追踪服务核对'
+              : '推送结果待核对，请先拉取',
+        );
+
+    // 旧版只留下章号，拉取、维护和普通推送均不能代替用户核对。
+    if (legacy) {
+      if (confirmed != null && remote != null) return save(remote, verified: true);
+      return MangaTrackerSyncOutcome(
+        outcome: MangaWriteOutcome.unknown,
+        entry: local,
+        message: remote == null ? '请先在追踪服务补齐记录' : '请到追踪服务核对旧版推送，再点「已核对」',
+      );
+    }
+    // 普通拉取和后台维护没有编辑草稿。只核对写前持久化的字段，不自动补发。
+    if (pending != null) {
+      if (remote == null || !_matches(remote, pending)) return unconfirmed(pending, remote);
+      return save(remote.copyWith(lastChapterRead: pending.chapter), verified: true);
+    }
+    // 绑定、阅读和回读都不创建远端收藏。没有对应记录时须由用户手动推送。
+    if (remote == null && (!push || automatic)) {
+      return failed(before?.targetChapter ?? -1, '远端尚无记录，请手动推送');
+    }
     if (!push) {
       if (whole &&
           before?.state == MangaTrackerSyncState.unknown &&
@@ -926,28 +1008,39 @@ mixin _TrackerService on _ExtensionService {
       return save(remote.copyWith(lastChapterRead: max(target, remote.lastChapterRead)));
     }
 
-    final entry = (remote ?? local).copyWith(
+    final latest = remote ?? local;
+    final entry = latest.copyWith(
       lastChapterRead: target,
       score: draft?.score,
       private: draft?.private,
       status: draft?.status,
-      startedAt: draft?.startedAt,
-      finishedAt: draft?.finishedAt,
+      replaceDates: true,
+      startedAt: draft?.clearStartedAt == true ? null : draft?.startedAt ?? latest.startedAt,
+      finishedAt: draft?.clearFinishedAt == true ? null : draft?.finishedAt ?? latest.finishedAt,
       syncState: MangaTrackerSyncState.synced,
     );
     _validate(entry);
-    String? date(DateTime? value) => value == null ? null : formatCampusDate(campusInstant(value));
-    if (local.syncState == MangaTrackerSyncState.unknown &&
-        remote != null &&
-        (whole ? remote.lastChapterRead.floor() : remote.lastChapterRead) == progress &&
-        remote.status == entry.status &&
-        remote.score == entry.score &&
-        remote.private == entry.private &&
-        (!provider.supportsDates ||
-            date(remote.startedAt) == date(entry.startedAt) && date(remote.finishedAt) == date(entry.finishedAt))) {
+    final start = _dateText(entry.startedAt);
+    final finish = _dateText(entry.finishedAt);
+    if (editsDates && start != null && finish != null && start.compareTo(finish) > 0) {
+      return MangaTrackerSyncOutcome(
+        outcome: MangaWriteOutcome.rejected,
+        entry: local,
+        message: '请核对远端记录，完成日期不能早于开始日期',
+      );
+    }
+    final MangaTrackerVerification expected = (
+      chapter: target,
+      start: draft?.editsStart == true ? start ?? '' : null,
+      finish: draft?.editsFinish == true ? finish ?? '' : null,
+      status: draft?.status,
+      score: draft?.score,
+      private: provider.supportsPrivate ? draft?.private : null,
+    );
+    if (draft?.private == true && !provider.supportsPrivate) throw _restricted;
+    if (local.syncState == MangaTrackerSyncState.unknown && remote != null && _matches(remote, expected)) {
       return save(entry);
     }
-    if (draft?.private == true && !provider.supportsPrivate) throw _restricted;
     if (provider == _updates && entry.private) {
       // MangaUpdates 的可见性属于整个列表，不替用户改变列表权限，无法确认私密时拒绝写入。
       final response = await _authenticated(
@@ -980,21 +1073,25 @@ mixin _TrackerService on _ExtensionService {
         target,
         state: MangaTrackerSyncState.unknown,
         replaceTarget: replace,
+        verification: editsDates ? expected : null,
       );
     });
+    var acknowledged = false;
     try {
       final response = await _authenticated(
         call,
-        (account) => _pushTracker(call, account, entry, progress, automatic, remote == null),
+        (account) => _pushTracker(call, account, entry, progress, automatic, remote == null, draft),
       );
       if (response.statusCode >= 400 && response.statusCode < 500 && response.statusCode != 408) {
         return await failed(target, '推送失败，请核对授权与数据');
       }
       _success(response);
+      acknowledged = true;
       if (response.bodyBytes.isNotEmpty) {
         final acknowledgement = _json(response);
         final status = acknowledgement['status'];
-        if (acknowledgement['error'] != null || status == 'error' || status is int && status >= 400) {
+        if (acknowledgement['error'] != null || status == 'error' || status is int && status >= 400 ||
+            provider == _baka && acknowledgement['data'] == false) {
           throw _badTrackerData;
         }
         if (provider == _ani) {
@@ -1003,7 +1100,7 @@ mixin _TrackerService on _ExtensionService {
               saved['progress'] != null && saved['progress'] != progress) {
             throw _badTrackerData;
           }
-          return await save(entry.copyWith(libraryId: _integer(saved['id'])));
+          if (!editsDates) return await save(entry.copyWith(libraryId: _integer(saved['id'])));
         }
         if (provider == _shiki && acknowledgement['id'] != null) {
           return await save(entry.copyWith(libraryId: _integer(acknowledgement['id'])));
@@ -1011,10 +1108,16 @@ mixin _TrackerService on _ExtensionService {
       } else if (provider == _ani) {
         throw _badTrackerData;
       }
+      if (editsDates) {
+        // 更新回执可能不含日期。只补读一次，未能核对时保留待核对意向，不重放写入。
+        final checked = await _fetchTrack(call, entry, verify: expected);
+        if (checked == null || !_matches(checked, expected)) return unconfirmed(expected, checked);
+        return await save(checked, verified: true);
+      }
       return await save(entry);
     } catch (error, stack) {
       campusLog('[MangaTracker] action=push errorType=${error.runtimeType}\n$stack');
-      if (error is MangaRemoteException &&
+      if (!acknowledged && error is MangaRemoteException &&
           (error.code == MangaErrorCode.unauthorized || error.code == MangaErrorCode.rateLimited)) {
         return await failed(target, '推送失败，请核对授权与数据');
       }
@@ -1033,20 +1136,20 @@ mixin _TrackerService on _ExtensionService {
     num progress,
     bool automatic,
     bool create,
+    MangaTrackerUpdateDraft? draft,
   ) {
     final id = entry.mediaId;
     final score = entry.score.toInt();
-    String date(DateTime value) => formatCampusDate(campusInstant(value));
+    final sendStart = draft?.editsStart == true || create && entry.startedAt != null;
+    final sendFinish = draft?.editsFinish == true || create && entry.finishedAt != null;
     Future<http.Response> send(String url, Object json, {String method = 'POST'}) =>
         _request(call, method, Uri.parse(url), account: account, json: json);
     switch (entry.provider) {
       case _bangumi:
         return send('https://api.bgm.tv/v0/users/-/collections/$id', {
-          'type': entry.status,
           'ep_status': progress,
-          'rate': score,
-          'private': entry.private,
-        });
+          if (!automatic) ...{'type': entry.status, 'rate': score, 'private': entry.private},
+        }, method: automatic ? 'PATCH' : 'POST');
       case _baka:
         return send('https://$mangaBakaApiHost/v1/my/library/$id', {
           'progress_chapter': progress,
@@ -1054,12 +1157,13 @@ mixin _TrackerService on _ExtensionService {
             'state': _bakaStates[entry.status],
             'rating': score,
             'is_private': entry.private,
-            if (entry.startedAt case final value?) 'start_date': date(value),
-            if (entry.finishedAt case final value?) 'finish_date': date(value),
+            if (sendStart) 'start_date': _dateText(entry.startedAt),
+            if (sendFinish) 'finish_date': _dateText(entry.finishedAt),
           },
         }, method: create ? 'POST' : 'PATCH');
       case _ani:
-        Map<String, int> fuzzy(DateTime value) {
+        Map<String, int> fuzzy(DateTime? value) {
+          if (value == null) return const {};
           final day = campusInstant(value);
           return {'year': day.year, 'month': day.month, 'day': day.day};
         }
@@ -1079,8 +1183,8 @@ mixin _TrackerService on _ExtensionService {
               'status': _aniStates[entry.status],
               'scoreRaw': score,
               'private': entry.private,
-              if (entry.startedAt case final value?) 'startedAt': fuzzy(value),
-              if (entry.finishedAt case final value?) 'completedAt': fuzzy(value),
+              if (sendStart) 'startedAt': fuzzy(entry.startedAt),
+              if (sendFinish) 'completedAt': fuzzy(entry.finishedAt),
             },
           },
         });
@@ -1096,8 +1200,8 @@ mixin _TrackerService on _ExtensionService {
               'status': _malStates[entry.status],
               'is_rereading': '${entry.status == 7}',
               'score': '$score',
-              if (entry.startedAt case final value?) 'start_date': date(value),
-              if (entry.finishedAt case final value?) 'finish_date': date(value),
+              if (sendStart) 'start_date': _dateText(entry.startedAt) ?? '',
+              if (sendFinish) 'finish_date': _dateText(entry.finishedAt) ?? '',
             },
           },
         );
@@ -1115,7 +1219,7 @@ mixin _TrackerService on _ExtensionService {
         return send('https://api.mangaupdates.com/v1/lists/series$path', [
           {
             'series': {'id': id},
-            'list_id': entry.status,
+            if (!automatic) 'list_id': entry.status,
             'status': {'chapter': progress},
           },
         ]);
@@ -1153,6 +1257,7 @@ mixin _TrackerService on _ExtensionService {
             write: true,
           );
           if (result.outcome == MangaWriteOutcome.applied) synced++;
+          if (result.outcome == MangaWriteOutcome.unknown) deferred.add(intent);
         } catch (error, stack) {
           if (!proceed() || !_canTrack) break;
           deferred.add(intent);

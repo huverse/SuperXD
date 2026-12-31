@@ -16,6 +16,7 @@ import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
+import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/domain/manga_widget.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
@@ -32,6 +33,49 @@ const _secret = 'synthetic-komga-key';
 const _host = 'shelf.example.org';
 final _png = File('test/fixtures/manga_native/page.png').readAsBytesSync();
 final _jpg = File('test/fixtures/manga_native/page.jpg').readAsBytesSync();
+
+final class _UnconfirmedStorage extends Fake implements MangaExternalStoragePort {
+  _UnconfirmedStorage(this.failure, {this.failRollback = false, this.release});
+  final Exception failure;
+  final bool failRollback;
+  final Completer<void>? release;
+  final entered = Completer<void>();
+  final publishedPaths = <String>{};
+  int writes = 0;
+  int removals = 0;
+  int size = 0;
+
+  @override
+  Future<MangaStorageLocation> currentLocation() async =>
+      const MangaStorageLocation(mode: MangaStorageMode.external, bindingId: 'test');
+
+  @override
+  Future<bool> exists(List<String> relativePath) async => publishedPaths.contains(relativePath.join('/'));
+
+  @override
+  Future<void> writeFile(List<String> relativePath, File sourceFile) async {
+    writes++;
+    publishedPaths.add(relativePath.join('/'));
+    size = await sourceFile.length();
+    if (!entered.isCompleted) entered.complete();
+    await release?.future.timeout(_wait);
+    if (failure is! FormatException && !failRollback) throw failure;
+  }
+
+  // 写入本身已返回成功，随后读取已发布文件的元数据却失败。
+  @override
+  Future<List<MangaExternalEntry>> listEntries(List<String> relativeDir, {int maxDepth = 3}) async {
+    if (!failRollback) throw failure;
+    const name = '第1话.cbz';
+    return [MangaExternalEntry(relativePath: [...relativeDir, name], name: name, isDirectory: false, size: size)];
+  }
+
+  @override
+  Future<void> deleteEntry(List<String> relativePath) async {
+    removals++;
+    throw failure;
+  }
+}
 
 MangaRequest _read({bool incognito = false, bool forceRefresh = false, int authorization = 1}) => MangaRequest(
   requestId: 'read',
@@ -195,6 +239,7 @@ void main() {
 
   Future<void> open({
     DateTime Function()? now,
+    MangaExternalStoragePort? externalStorage,
     Future<bool> Function()? wifiConnected,
     Future<http.Response> Function(http.Request)? handler,
     Future<void> Function(MangaWidgetSnapshot)? onWidgetChanged,
@@ -204,6 +249,7 @@ void main() {
       network: const OnlineNetworkPolicy(),
       client: MockClient(handler ?? remote.send),
       vault: vault,
+      externalStorage: externalStorage,
       onWidgetChanged: onWidgetChanged,
       now: now,
       wifiConnected: wifiConnected,
@@ -231,6 +277,37 @@ void main() {
     expect(chapters, hasLength(remote.books));
     return chapters;
   }
+
+  // 在两次工作区会话之间注入旧版记录或写入故障，启动仍走正式对账。
+  Future<void> reopenWith(Future<void> Function(MangaDatabase) change, {MangaExternalStoragePort? externalStorage}) async {
+    await workspace.close();
+    final db = MangaDatabase(p.join(base.path, 'manga.db'));
+    await db.open(mustExist: true);
+    try {
+      await change(db);
+    } finally {
+      await db.close();
+    }
+    await open(externalStorage: externalStorage);
+  }
+
+  MangaDownloadTask storedTask(
+    MangaChapterRecord chapter,
+    int position, {
+    String instance = 'sample',
+    MangaDownloadStatus status = MangaDownloadStatus.failed,
+    String? error,
+  }) => MangaDownloadTask(
+    chapterId: chapter.id,
+    mangaId: chapter.mangaId,
+    instanceId: instance,
+    title: '星海',
+    chapterName: chapter.name,
+    position: position,
+    status: status,
+    error: error,
+    updatedAt: DateTime.utc(2026),
+  );
 
   // 先订阅再发起，跟随真实进度而非用延时猜测写盘时间。
   Future<void> run(
@@ -310,6 +387,28 @@ void main() {
     await queue.enqueueDownloads(ids, onAdded: receipts.add);
     expect(receipts, [{ids.first}, {ids.last}, <int>{}, <int>{}]);
     expect(await workspace.downloads(), isEmpty);
+  });
+
+  test('离线清理按书号分页，清空已结束、移出书架和撤销图源后仍列出实际副本', () async {
+    await open();
+    remote.books = 2;
+    final first = await seed(instance: 'first');
+    remote.books = 1;
+    final second = (await seed(instance: 'second')).single;
+    final mangaId = first.first.mangaId;
+    expect(await workspace.offlineBooks(), isEmpty);
+    await run([for (final chapter in first) chapter.id, second.id]);
+    await workspace.clearFinishedDownloads();
+    await workspace.setFavorite({mangaId}, false);
+    await workspace.removeRemoteServer('first');
+    expect(await workspace.downloads(), isEmpty);
+    final page = await workspace.offlineBooks(limit: 1);
+    expect(page, [(mangaId: mangaId, title: '星海', chapters: 2)]);
+    await workspace.deleteOfflineManga(mangaId);
+    final next = await workspace.offlineBooks(afterMangaId: page.last.mangaId, limit: 1);
+    expect(next, [(mangaId: second.mangaId, title: '星海', chapters: 1)]);
+    expect(await workspace.offlineBooks(afterMangaId: next.last.mangaId), isEmpty);
+    expect(await workspace.offlineBooks(), next);
   });
 
   test('清空终态任务后读后删除仍广播本批移除的索引，普通快照不重放', () async {
@@ -536,7 +635,7 @@ void main() {
       (MangaErrorCode.corrupt, MangaDownloadFailureReason.corrupt, '下载内容不完整或格式异常'),
       (MangaErrorCode.externalStorageUnavailable, MangaDownloadFailureReason.externalStorageUnavailable, '外部存储目录不可用，请检查授权'),
       (MangaErrorCode.conflict, MangaDownloadFailureReason.conflict, '外部目录已有同名章节'),
-      (MangaErrorCode.network, MangaDownloadFailureReason.other, '下载失败，请检查图源和剩余空间'),
+      (MangaErrorCode.network, MangaDownloadFailureReason.network, '网络连接失败，请检查网络后重试'),
     ];
     for (final (code, reason, message) in cases) {
       final status = code == MangaErrorCode.unauthorized ? MangaDownloadStatus.authRequired : MangaDownloadStatus.failed;
@@ -551,6 +650,183 @@ void main() {
     }
     final unknown = task.copyWith(status: MangaDownloadStatus.failed, error: '旧版未知错误');
     expect(unknown.failureReason, MangaDownloadFailureReason.other);
+    expect(unknown.canBatchRetry, isFalse);
+  });
+
+  test('从旧库恢复后只批量重试普通失败，一次清空对应错误，跳过验证、登录、冷却、授权与存储异常', () async {
+    await open();
+    final retry = [
+      MangaDownloadFailureReason.timeout.message,
+      MangaDownloadFailureReason.corrupt.message,
+      MangaDownloadFailureReason.network.message,
+    ];
+    final skip = [
+      MangaDownloadFailureReason.other.message,
+      MangaDownloadFailureReason.unauthorized.message,
+      MangaDownloadFailureReason.challengeRequired.message,
+      MangaDownloadFailureReason.noSpace.message,
+      MangaDownloadFailureReason.externalStorageUnavailable.message,
+      MangaDownloadFailureReason.conflict.message,
+      MangaDownloadFailureReason.writeUnknown.message,
+      MangaDownloadFailureReason.rateLimited.message,
+      MangaDownloadFailureReason.restricted.message,
+      '图源限流，请在2026-12-30 00:00:59 后重试',
+      '旧版未知错误',
+      '无法保存任务状态，请检查存储空间',
+      null,
+    ];
+    final errors = [...retry, ...skip];
+    remote
+      ..books = errors.length + 3
+      ..pages = 1;
+    final chapters = await seed();
+    final records = [
+      for (final (i, error) in errors.indexed) storedTask(chapters[i], i, error: error),
+      for (final (i, status) in [
+        MangaDownloadStatus.authRequired, MangaDownloadStatus.paused, MangaDownloadStatus.cancelled,
+      ].indexed)
+        storedTask(chapters[errors.length + i], errors.length + i, status: status, error: retry.first),
+    ];
+    await reopenWith((db) => db.saveDownloadTasks(records));
+    final ids = records.take(retry.length).map((task) => task.chapterId).toList();
+    final loaded = await workspace.downloads();
+    expect(loaded.where((task) => task.canBatchRetry).map((task) => task.chapterId), ids);
+    expect(loaded.where((task) => task.needsAttention), hasLength(errors.length + 1));
+    final queued = workspace.watchDownloads().firstWhere((tasks) => tasks.first.status == MangaDownloadStatus.queued);
+    await run(ids, action: workspace.retryFailedDownloads);
+    final snapshot = await queued.timeout(_wait);
+    expect(snapshot.take(ids.length).map((task) => task.status), everyElement(MangaDownloadStatus.queued));
+    expect(snapshot.take(ids.length).map((task) => task.error), everyElement(isNull));
+    await workspace.retryFailedDownloads();
+    expect(remote.requestedPages, hasLength(ids.length));
+    final retained = (await workspace.downloads()).skip(ids.length);
+    expect(
+      retained.map((task) => (task.chapterId, task.status, task.error)),
+      records.skip(ids.length).map((task) => (task.chapterId, task.status, task.error)),
+    );
+  });
+
+  test('重试按最新失败核对来源，拒绝旧原因与同一原因的新一轮失败，调序不使确认失效', () async {
+    await open();
+    final chapter = (await seed()).single;
+    final current = storedTask(chapter, 1, error: MangaDownloadFailureReason.challengeRequired.message);
+    await reopenWith((db) => db.saveDownloadTasks([current]));
+    final before = remote.requests;
+    for (final stale in [
+      current.copyWith(error: MangaDownloadFailureReason.timeout.message),
+      current.copyWith(updatedAt: current.updatedAt.subtract(const Duration(seconds: 1))),
+      storedTask(chapter, 1, instance: 'other', error: current.error),
+    ]) {
+      await workspace.retryDownload(chapter.id, expected: stale);
+      expect((await workspace.downloads()).single.failureReason, MangaDownloadFailureReason.challengeRequired);
+      expect(remote.requests, before);
+    }
+    await run([chapter.id], action: () => workspace.retryDownload(chapter.id, expected: current.copyWith(position: 3)));
+  });
+
+  for (final failure in [
+    const MangaExternalWriteUnconfirmed(), TimeoutException('未收到目录回执'), const FormatException('未能核对元数据'),
+  ]) {
+    test('外部发布遇到 ${failure.runtimeType}，重开仍不允许批量重试', () async {
+      final storage = _UnconfirmedStorage(failure);
+      await open(externalStorage: storage);
+      final chapter = (await seed()).single;
+      await run([chapter.id], target: MangaDownloadStatus.failed);
+      Future<void> verify() async {
+        final task = (await workspace.downloads()).single;
+        expect(task.failureReason, MangaDownloadFailureReason.writeUnknown);
+        expect(task.canBatchRetry, isFalse);
+        await workspace.retryFailedDownloads();
+        expect((await workspace.downloads()).single.status, MangaDownloadStatus.failed);
+        expect(storage.writes, 1);
+      }
+      await verify();
+      await workspace.close();
+      await open(externalStorage: storage);
+      await verify();
+    });
+  }
+
+  test('旧版外部改名后丢失回执，升级后 other 只能单项核对，批量重试不再写入', () async {
+    final storage = _UnconfirmedStorage(const MangaExternalWriteUnconfirmed());
+    await open(externalStorage: storage);
+    final chapter = (await seed()).single;
+    await run([chapter.id], target: MangaDownloadStatus.failed);
+    expect(storage.writes, 1);
+    // 旧版将丢失回执与断网写成同一提示，提供方仍保留原文件。
+    await reopenWith((db) => db.saveDownloadTasks([
+      storedTask(chapter, 0, error: '下载失败，请检查图源和剩余空间'),
+    ]), externalStorage: storage);
+    final task = (await workspace.downloads()).single;
+    expect(task.needsAttention, isTrue);
+    expect(task.failureReason, MangaDownloadFailureReason.other);
+    expect(task.canBatchRetry, isFalse);
+    await workspace.retryFailedDownloads();
+    expect((await workspace.downloads()).single.sameTargetAs(task), isTrue);
+    expect(storage.writes, 1);
+  });
+
+  test('批量重试跳过凭据写入待核对的实例，撤销时不复活已取消任务', () async {
+    await open();
+    final held = (await seed(instance: 'held')).single;
+    final ready = (await seed()).single;
+    final config = (await vault.read('held'))!;
+    await vault.prepareWrite((old: config, next: config));
+    final error = MangaDownloadFailureReason.timeout.message;
+    await reopenWith((db) => db.saveDownloadTasks([
+      storedTask(held, 0, instance: 'held', error: error),
+      storedTask(ready, 1, error: error),
+    ]));
+    // 冷启后先点批量重试，尚未通过浏览加载待核对槽。
+    await run([ready.id], action: workspace.retryFailedDownloads);
+    final pending = (await workspace.downloads()).first;
+    expect((pending.chapterId, pending.status, pending.error), (held.id, MangaDownloadStatus.failed, error));
+    await workspace.remoteServers();
+    await workspace.removeRemoteServer('held');
+    await workspace.retryFailedDownloads();
+    expect((await workspace.downloads()).first.status, MangaDownloadStatus.cancelled);
+    expect(remote.requestedPages, [1, 2]);
+  });
+
+  for (final cancel in [false, true]) {
+    test('外部写入在途时${cancel ? '按书取消' : '暂停整队'}，回执未知仍需核对且继续队列不重发', () async {
+      final release = Completer<void>();
+      final storage = _UnconfirmedStorage(const MangaExternalWriteUnconfirmed(), release: release);
+      await open(externalStorage: storage);
+      final chapter = (await seed()).single;
+      await workspace.enqueueDownloads([chapter.id]);
+      await storage.entered.future.timeout(_wait);
+      final stop = cancel ? workspace.cancelMangaDownloads(chapter.mangaId) : workspace.pauseAllDownloads();
+      try {
+        // 排到停止指令之后，确保其已圈定这份在途任务并释放队列锁。
+        await workspace.moveDownload(chapter.id, 1).timeout(_wait);
+      } finally {
+        release.complete();
+      }
+      await stop.timeout(_wait);
+      await workspace.clearFinishedDownloads();
+      await workspace.resumeAllDownloads();
+      await workspace.retryFailedDownloads();
+      final task = (await workspace.downloads()).single;
+      expect(task.status, MangaDownloadStatus.failed);
+      expect(task.failureReason, MangaDownloadFailureReason.writeUnknown);
+      expect(storage.writes, 1);
+    });
+  }
+
+  test('外部副本落库失败且补偿删除结果未知，保留核对提示并排除批量重试', () async {
+    final storage = _UnconfirmedStorage(const FormatException('目录回执损坏'), failRollback: true);
+    await open(externalStorage: storage);
+    final chapter = (await seed()).single;
+    await reopenWith((db) => db.raw.execute('''CREATE TRIGGER fail_publish BEFORE INSERT ON download_task
+      WHEN NEW.status='published' BEGIN SELECT RAISE(ABORT,'publish'); END'''), externalStorage: storage);
+    await run([chapter.id], target: MangaDownloadStatus.failed);
+    final task = (await workspace.downloads()).single;
+    expect(task.failureReason, MangaDownloadFailureReason.writeUnknown);
+    expect(task.canBatchRetry, isFalse);
+    await workspace.retryFailedDownloads();
+    expect((await workspace.downloads()).single.status, MangaDownloadStatus.failed);
+    expect((storage.writes, storage.removals), (1, 1));
   });
 
   test('限流截止随失败原因持久化，重新开库按任务实例恢复，不创建验证请求', () async {
@@ -586,6 +862,7 @@ void main() {
       await run([chapter.id], target: MangaDownloadStatus.failed);
       final failed = (await workspace.downloads()).single;
       expect(failed.failureReason, html ? MangaDownloadFailureReason.challengeRequired : MangaDownloadFailureReason.corrupt);
+      expect(failed.canBatchRetry, !html);
       expect(failed.instanceId, 'sample');
       expect(remote.requestedPages, [1, 2]);
       expect(await workspace.offlineChapterIds(chapter.mangaId), isEmpty);
@@ -979,6 +1256,115 @@ void main() {
     final done = await workspace.downloads();
     expect(done.first.status, MangaDownloadStatus.authRequired);
     expect(done.map((task) => task.chapterId), [blocked, ...ids.skip(1), ids.first]);
+  });
+
+  test('跨多个终态按未结束序号移动，整书置顶置底保持两组相对顺序及稀疏槽位，重开一致', () async {
+    await open();
+    remote.books = 3;
+    final [a, done, b] = await seed();
+    final [c, cancelled, d] = await seed(instance: 'other');
+    await run([done.id]);
+    final published = (await workspace.downloads()).single;
+    await reopenWith((db) => db.saveDownloadTasks([
+      storedTask(a, 10, status: MangaDownloadStatus.paused),
+      storedTask(cancelled, 20, instance: 'other', status: MangaDownloadStatus.cancelled),
+      published.copyWith(position: 30),
+      storedTask(c, 40, instance: 'other', status: MangaDownloadStatus.authRequired),
+      storedTask(b, 50, error: MangaDownloadFailureReason.timeout.message),
+      storedTask(d, 60, instance: 'other', status: MangaDownloadStatus.paused),
+    ]));
+    Future<void> check(List<MangaChapterRecord> active) async {
+      final tasks = await workspace.downloads();
+      expect(tasks.map((task) => task.position), [10, 20, 30, 40, 50, 60]);
+      expect(tasks[1].chapterId, cancelled.id);
+      expect(tasks[2].chapterId, done.id);
+      expect(tasks.where((task) => !task.isFinished).map((task) => task.chapterId), active.map((item) => item.id));
+    }
+    await workspace.moveDownload(a.id, -1);
+    await workspace.moveDownload(d.id, 1);
+    await workspace.moveDownload(done.id, -1);
+    await workspace.moveDownload(cancelled.id, 1);
+    await check([a, c, b, d]);
+    await workspace.moveDownload(a.id, 1);
+    await check([c, a, b, d]);
+    await workspace.moveDownload(d.id, -2);
+    await check([c, d, a, b]);
+    await workspace.moveDownload(b.id, -2);
+    await check([c, b, d, a]);
+    await workspace.moveMangaDownloads(a.mangaId, toTop: true);
+    await check([b, a, c, d]);
+    await workspace.moveMangaDownloads(a.mangaId, toTop: false);
+    await check([c, d, b, a]);
+    await workspace.close();
+    await open();
+    await check([c, d, b, a]);
+    await workspace.cancelMangaDownloads(a.mangaId);
+    await workspace.cancelDownload(c.id);
+    await workspace.moveDownload(d.id, 1);
+    await workspace.moveDownload(d.id, -1);
+    await workspace.moveMangaDownloads(d.mangaId, toTop: true);
+    await check([d]);
+    expect(await workspace.offlineChapterIds(a.mangaId), {done.id});
+  });
+
+  test('整书取消撞上发布收尾，保留已提交副本，收回在途与排队章且不影响另一本', () async {
+    final publishing = Completer<void>();
+    final finish = Completer<void>();
+    final blocked = Completer<void>();
+    var watching = false;
+    await open(onWidgetChanged: (_) async {
+      // 离线索引和终态已提交，队列仍在锁内刷新续读卡。
+      if (watching && !publishing.isCompleted) {
+        publishing.complete();
+        await finish.future.timeout(_wait);
+      }
+    });
+    remote
+      ..books = 3
+      ..pages = 1;
+    final chapters = await seed();
+    final other = (await seed(instance: 'other', host: 'other.example.org')).first;
+    final book = chapters.first.mangaId;
+    final first = chapters.first.id;
+    final session = await workspace.openChapter(first);
+    await workspace.commitReadingProgress(MangaReaderProgressCommit(
+      chapterId: first,
+      anchor: MangaChapterAnchor(pageIndex: 0, revision: session.revision, sequence: 1),
+      readAt: 12000, readDuration: 500,
+    ));
+    await session.onClose!();
+    await workspace.savePreferences(const MangaLibraryPreferences(downloadedOnly: true));
+    await workspace.saveModuleSettings(const MangaModuleSettings(downloadConcurrency: 2));
+    var firstImage = true;
+    remote.onImage = (request, number) async {
+      if (firstImage) {
+        firstImage = false;
+        await blocked.future.timeout(_wait);
+      }
+      return _image(number);
+    };
+    try {
+      watching = true;
+      await workspace.enqueueDownloads([for (final chapter in chapters) chapter.id, other.id]);
+      await publishing.future.timeout(_wait);
+      final cancel = workspace.cancelMangaDownloads(book);
+      finish.complete();
+      await cancel.timeout(_wait);
+      await workspace.watchDownloads()
+          .firstWhere((tasks) => tasks.last.status == MangaDownloadStatus.published)
+          .timeout(_wait);
+    } finally {
+      if (!finish.isCompleted) finish.complete();
+      blocked.complete();
+    }
+    final tasks = (await workspace.downloads()).where((task) => task.mangaId == book);
+    expect(tasks.where((task) => task.status == MangaDownloadStatus.cancelled), hasLength(2));
+    final completed = tasks.singleWhere((task) => task.status == MangaDownloadStatus.published);
+    expect(await workspace.offlineChapterIds(book), {completed.chapterId});
+    expect(await workspace.offlineChapterIds(other.mangaId), {other.id});
+    expect(remote.requestedPages, hasLength(3));
+    expect(await _files(staging), isEmpty);
+    expect((await workspace.downloadQuota()).reservedBytes, 0);
   });
 
   test('仅 Wi-Fi 时断网暂停整队，恢复途中切换网络只保留已校验的页', () async {
@@ -1572,6 +1958,61 @@ void main() {
     }
   });
 
+  test('批量重试中途写错整批回滚，不广播或调度已写入的第一章', () async {
+    await open();
+    remote.books = 2;
+    final chapters = await seed();
+    await reopenWith((db) async {
+      await db.saveDownloadTasks([
+        for (final (i, chapter) in chapters.indexed)
+          storedTask(chapter, i, error: MangaDownloadFailureReason.timeout.message),
+      ]);
+      await db.raw.execute('''CREATE TRIGGER reject_retry BEFORE INSERT ON download_task
+        WHEN NEW.status='queued' AND NEW.chapter_id=${chapters.last.id}
+        BEGIN SELECT RAISE(ABORT,'write'); END''');
+    });
+    final before = remote.requests;
+    final snapshots = workspace.watchDownloads().toList();
+    await expectLater(workspace.retryFailedDownloads(), throwsA(isA<DatabaseException>()));
+    Future<void> verify() async {
+      final tasks = await workspace.downloads();
+      expect(tasks.map((task) => task.status), [MangaDownloadStatus.failed, MangaDownloadStatus.failed]);
+      expect(tasks.map((task) => task.failureReason), everyElement(MangaDownloadFailureReason.timeout));
+      expect(remote.requests, before);
+    }
+    await verify();
+    await workspace.close();
+    expect(await snapshots.timeout(_wait), hasLength(1), reason: '仅订阅时的初始快照');
+    await open();
+    await verify();
+  });
+
+  for (final challenge in [false, true]) {
+    test('${challenge ? '交互验证' : '授权失效'}遇到状态写错时保留引导原因，普通批量重试不发请求', () async {
+      await open();
+      remote.pages = 1;
+      final chapter = (await seed()).single;
+      await reopenWith((db) => db.raw.execute('''CREATE TRIGGER reject_failure BEFORE INSERT ON download_task
+        WHEN NEW.status IN ('authRequired','failed') BEGIN SELECT RAISE(ABORT,'write'); END'''));
+      remote.onImage = (_, _) async => challenge
+          ? http.Response('<html>challenge</html>', 200, headers: {'content-type': 'image/png'})
+          : http.Response('', 401);
+      final status = challenge ? MangaDownloadStatus.failed : MangaDownloadStatus.authRequired;
+      await run([chapter.id], target: status);
+      final task = (await workspace.downloads()).single;
+      expect(task.failureReason, challenge
+          ? MangaDownloadFailureReason.challengeRequired
+          : MangaDownloadFailureReason.unauthorized);
+      expect(task.needsAttention, isTrue);
+      expect(task.canBatchRetry, isFalse);
+      expect(task.error, contains('无法保存'));
+      final before = remote.requests;
+      await workspace.retryFailedDownloads();
+      expect((await workspace.downloads()).single.status, status);
+      expect(remote.requests, before);
+    });
+  }
+
   test('写入进度与失败状态均异常时不重试，不阻塞后续章节', () async {
     await open();
     remote.books = 3;
@@ -1592,6 +2033,9 @@ void main() {
     expect((task.chapterId, task.status), (first, MangaDownloadStatus.failed));
     expect(task.error, contains('无法保存'));
     expect(task.failureReason, MangaDownloadFailureReason.other);
+    expect(task.canBatchRetry, isFalse);
+    await workspace.retryFailedDownloads();
+    expect((await workspace.downloads()).first.status, MangaDownloadStatus.failed);
     expect(remote.requestedPages, hasLength(4));
     expect(await workspace.offlineChapterIds(chapters.first.mangaId), ids.skip(1).toSet());
     await workspace.close();

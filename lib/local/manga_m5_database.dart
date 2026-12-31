@@ -1,5 +1,8 @@
 part of 'package:superxd/local/manga_database.dart';
 
+const _verificationColumn = 'verification TEXT';
+const _legacyManualVerify = '{"legacyManualVerify":true}';
+
 const _m5Schema = [
   '''CREATE TABLE IF NOT EXISTS manga_reading_daily(
     day TEXT PRIMARY KEY NOT NULL, duration_ms INTEGER NOT NULL, pages_read INTEGER NOT NULL,
@@ -18,7 +21,7 @@ const _m5Schema = [
   '''CREATE TABLE IF NOT EXISTS manga_track_intent(
     manga_id INTEGER NOT NULL, tracker_id INTEGER NOT NULL, target_chapter REAL NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('pending','unknown','failed')),
-    updated_at INTEGER NOT NULL, PRIMARY KEY(manga_id,tracker_id)
+    $_verificationColumn, updated_at INTEGER NOT NULL, PRIMARY KEY(manga_id,tracker_id)
   )''',
   '''CREATE INDEX IF NOT EXISTS manga_intent_queue ON manga_track_intent(updated_at,manga_id,tracker_id)
     WHERE state<>'failed' ''',
@@ -78,6 +81,7 @@ String _mergeIntent({bool replaceTarget = false}) =>
   ON CONFLICT(manga_id,tracker_id) DO UPDATE SET
     target_chapter=${replaceTarget ? 'excluded.target_chapter' : 'MAX(target_chapter,excluded.target_chapter)'},
     updated_at=excluded.updated_at,
+    verification=CASE WHEN excluded.state='pending' THEN verification ELSE excluded.verification END,
     state=CASE WHEN state='unknown' AND excluded.state='pending' THEN state ELSE excluded.state END''';
 
 final _directTrackerIds = MangaTrackerProvider.values.where((p) => p.supportsAuth).map((p) => p.syncId).join(',');
@@ -111,9 +115,53 @@ void _recordDailyProgress(Batch batch, MangaReaderProgressCommit commit, Map<Str
   }
 }
 
-typedef MangaTrackerIntent = ({int mangaId, int trackerId, double targetChapter, MangaTrackerSyncState state});
+// 日期为 null 表示未提交，空串表示明确清空。核对的章号不随在途阅读推进。
+typedef MangaTrackerVerification = ({
+  double chapter, String? start, String? finish, int? status, double? score, bool? private,
+});
+
+typedef MangaTrackerIntent = ({
+  int mangaId, int trackerId, double targetChapter, MangaTrackerSyncState state, MangaTrackerVerification? verification,
+  bool legacyManualVerify,
+});
 
 extension MangaM5Database on MangaDatabase {
+  Future<MangaStatsSummary> statsSummary() async {
+    final row = (await raw.rawQuery('''
+      SELECT COUNT(*) AS books,
+        COUNT(CASE WHEN s.total_count>0 AND s.unread_count=0 THEN 1 END) AS finished,
+        COALESCE(SUM(s.total_count),0) AS chapters,
+        COALESCE(SUM(s.read_count),0) AS read_chapters
+      FROM manga m LEFT JOIN manga_library_summary s ON s.manga_id=m.id
+      WHERE m.favorite=1''')).single;
+    return MangaStatsSummary(
+      books: row['books'] as int,
+      finished: row['finished'] as int,
+      chapters: row['chapters'] as int,
+      readChapters: row['read_chapters'] as int,
+    );
+  }
+
+  Future<DateTime?> lastBackupExport() async {
+    final rows = await raw.query('manga_update_pref', columns: ['last_export_at'], where: 'id=1');
+    final ms = rows.firstOrNull?['last_export_at'] as int? ?? 0;
+    return ms > 0 ? DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true) : null;
+  }
+
+  Future<DateTime?> lastSidecarExport() async {
+    final value = (await MangaDatabase._moduleJson(raw))[_sidecarExportKey];
+    if (value == null) return null;
+    final date = value is String ? DateTime.tryParse(value) : null;
+    if (date == null || !date.isUtc) throw const FormatException('侧车导出时间损坏');
+    return date;
+  }
+
+  Future<void> recordSidecarExport() => raw.transaction((tx) async {
+    final data = await MangaDatabase._moduleJson(tx);
+    data[_sidecarExportKey] = DateTime.now().toUtc().toIso8601String();
+    await MangaDatabase._saveModuleJson(tx, data);
+  });
+
   Future<MangaReadingHeatmap> readingHeatmap(DateTime now, {int days = 366}) async {
     final count = days.clamp(1, 366);
     final today = campusInstant(now);
@@ -247,9 +295,10 @@ extension MangaM5Database on MangaDatabase {
   Future<List<MangaTrackerEntryView>> trackerEntries(int mangaId) async {
     final rows = await raw.rawQuery(
       '''
-      SELECT t.*, i.state FROM manga_track t LEFT JOIN manga_track_intent i USING(manga_id,tracker_id)
+      SELECT t.*, i.state, i.verification=? AS legacy_manual_verify
+      FROM manga_track t LEFT JOIN manga_track_intent i USING(manga_id,tracker_id)
       WHERE t.manga_id=? AND t.tracker_id BETWEEN 1 AND 12 ORDER BY t.tracker_id''',
-      [mangaId],
+      [_legacyManualVerify, mangaId],
     );
     DateTime? date(int value) =>
         value > 0 && value <= 8640000000000000 ? DateTime.fromMillisecondsSinceEpoch(value, isUtc: true) : null;
@@ -274,6 +323,7 @@ extension MangaM5Database on MangaDatabase {
         finishedAt: date(track.finishedReadingDate),
         private: track.private,
         syncState: MangaTrackerSyncState.values.byName(row['state'] as String? ?? 'synced'),
+        legacyManualVerify: row['legacy_manual_verify'] == 1,
       );
     }).toList();
   }
@@ -369,7 +419,23 @@ extension MangaM5Database on MangaDatabase {
     trackerId: row['tracker_id'] as int,
     targetChapter: (row['target_chapter'] as num).toDouble(),
     state: MangaTrackerSyncState.values.byName(row['state'] as String),
+    legacyManualVerify: row['verification'] == _legacyManualVerify,
+    verification: _verification(row['verification'] as String?),
   );
+
+  static MangaTrackerVerification? _verification(String? encoded) {
+    if (encoded == null || encoded == _legacyManualVerify) return null;
+    final data = jsonDecode(encoded) as Map<String, Object?>;
+    if (data['start'] == null && data['finish'] == null) throw const FormatException('待核对日期缺失');
+    return (
+      chapter: (data['chapter'] as num).toDouble(),
+      start: data['start'] as String?,
+      finish: data['finish'] as String?,
+      status: data['status'] as int?,
+      score: (data['score'] as num?)?.toDouble(),
+      private: data['private'] as bool?,
+    );
+  }
 
   Future<void> upsertTrackerIntent(
     int mangaId,
@@ -377,23 +443,40 @@ extension MangaM5Database on MangaDatabase {
     double targetChapter, {
     MangaTrackerSyncState state = MangaTrackerSyncState.pending,
     bool replaceTarget = false,
+    MangaTrackerVerification? verification,
   }) {
     if (!targetChapter.isFinite || targetChapter < 0 || state == MangaTrackerSyncState.synced) {
       throw const FormatException('追踪进度无效');
     }
     return raw.execute(
       '''
-      INSERT INTO manga_track_intent(manga_id,tracker_id,target_chapter,state,updated_at)
-      SELECT manga_id,tracker_id,?,?,? FROM manga_track WHERE manga_id=? AND tracker_id=?
+      INSERT INTO manga_track_intent(manga_id,tracker_id,target_chapter,state,updated_at,verification)
+      SELECT manga_id,tracker_id,?,?,?,? FROM manga_track WHERE manga_id=? AND tracker_id=?
       ${_mergeIntent(replaceTarget: replaceTarget)}''',
-      [targetChapter, state.name, DateTime.now().millisecondsSinceEpoch, mangaId, trackerId],
+      [
+        targetChapter, state.name, DateTime.now().millisecondsSinceEpoch,
+        verification == null ? null : jsonEncode({
+          'chapter': verification.chapter, 'start': verification.start, 'finish': verification.finish,
+          'status': verification.status, 'score': verification.score, 'private': verification.private,
+        }),
+        mangaId, trackerId,
+      ],
     );
   }
 
-  Future<void> clearTrackerIntent(int mangaId, int trackerId, {double? throughChapter}) async {
+  Future<void> clearTrackerIntent(int mangaId, int trackerId, {double? throughChapter, bool verified = false}) async {
+    if (verified && throughChapter != null) {
+      // 写入期间有更高章号入队，只移除已核实的日期等字段，留下新的进度。
+      await raw.update(
+        'manga_track_intent', {'state': 'pending', 'verification': null},
+        where: 'manga_id=? AND tracker_id=? AND target_chapter>? AND verification IS NOT NULL',
+        whereArgs: [mangaId, trackerId, throughChapter],
+      );
+    }
     await raw.delete(
       'manga_track_intent',
-      where: 'manga_id=? AND tracker_id=?${throughChapter == null ? '' : ' AND target_chapter<=?'}',
+      where: 'manga_id=? AND tracker_id=?${throughChapter == null ? '' : ' AND target_chapter<=?'}'
+          '${throughChapter != null && !verified ? ' AND verification IS NULL' : ''}',
       whereArgs: [mangaId, trackerId, ?throughChapter],
     );
   }

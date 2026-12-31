@@ -1,9 +1,50 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
 
 void main() {
   final invalid = throwsA(isA<MangaRemoteException>());
+
+  test('只有已发布和已取消是终态，仅普通失败能批量重试，状态写错后调序落库仍保留原因', () {
+    final task = MangaDownloadTask(
+      chapterId: 10, mangaId: 1, instanceId: 'test', title: '星海', chapterName: '第 1 话', updatedAt: DateTime.utc(2026),
+    );
+    for (final status in MangaDownloadStatus.values) {
+      final item = task.copyWith(status: status, failureReason: MangaDownloadFailureReason.timeout);
+      expect(item.isFinished, {MangaDownloadStatus.published, MangaDownloadStatus.cancelled}.contains(status));
+      expect(item.needsAttention, {MangaDownloadStatus.authRequired, MangaDownloadStatus.failed}.contains(status));
+      expect(item.canBatchRetry, status == MangaDownloadStatus.failed);
+      if (status == MangaDownloadStatus.authRequired) {
+        expect(item.failureReason, MangaDownloadFailureReason.unauthorized);
+      }
+    }
+    expect(MangaDownloadFailureReason.fromCode(MangaErrorCode.writeUnknown), MangaDownloadFailureReason.writeUnknown);
+    for (final reason in MangaDownloadFailureReason.values) {
+      final failed = task.copyWith(status: MangaDownloadStatus.failed, failureReason: reason);
+      expect(failed.canBatchRetry, const {
+        MangaDownloadFailureReason.timeout, MangaDownloadFailureReason.corrupt, MangaDownloadFailureReason.network,
+      }.contains(reason));
+      final warning = failed.unsavedFailure().copyWith(position: 2);
+      final reloaded = task.copyWith(status: MangaDownloadStatus.failed, error: warning.error);
+      for (final item in [warning, reloaded]) {
+        expect(item.failureReason, reason);
+        expect(item.canBatchRetry, isFalse);
+      }
+    }
+  });
+
+  test('重试确认不能用于同章新一轮失败，调序和在途进度刷新仍属同一目标', () {
+    final task = MangaDownloadTask(
+      chapterId: 10, mangaId: 1, instanceId: 'test', title: '星海', chapterName: '第 1 话', updatedAt: DateTime.utc(2026),
+    );
+    expect(task.sameTargetAs(task.copyWith(updatedAt: DateTime.utc(2027))), isTrue);
+    final failed = task.copyWith(status: MangaDownloadStatus.failed, failureReason: MangaDownloadFailureReason.timeout);
+    expect(failed.sameTargetAs(failed.copyWith(position: 5)), isTrue);
+    expect(failed.sameTargetAs(failed.copyWith(updatedAt: DateTime.utc(2027))), isFalse);
+    expect(failed.sameTargetAs(failed.copyWith(failureReason: MangaDownloadFailureReason.challengeRequired)), isFalse);
+    expect(failed.sameTargetAs(null), isFalse);
+  });
 
   test('标题可包含认证词和双斜线，仍排除真实凭据的回显和完整链接', () {
     final config = MangaRemoteServerConfig(

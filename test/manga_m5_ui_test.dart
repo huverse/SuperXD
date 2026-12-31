@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
@@ -11,10 +12,12 @@ import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_storage_location.dart';
+import 'package:superxd/domain/manga_sync_models.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_theme.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/manga/manga_maintenance_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_stats_page.dart';
@@ -49,7 +52,30 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   @override
   Future<bool> hasMangaPin() async => false;
 
+  final builtIn = <MangaTrackerProvider>{};
+
+  @override
+  bool hasBuiltInClientId(MangaTrackerProvider provider) => builtIn.contains(provider);
+
+  @override
+  Future<MangaStatsSummary> statsSummary() async =>
+      const MangaStatsSummary(books: 1, finished: 1, chapters: 2, readChapters: 2);
+
+  @override
+  Future<MangaWebDavSummary> webDavSummary() async => MangaWebDavSummary(
+    serverOrigin: 'https://books.example.org',
+    configured: true,
+    keyFingerprint: '0123456789abcdef',
+    autoSyncEnabled: prefs.autoSyncEnabled,
+  );
+
+  @override
+  Future<void> saveWebDavConfig(MangaWebDavConfig config) async {
+    prefs = MangaMaintenancePreferences(autoSyncEnabled: config.autoSyncEnabled);
+  }
+
   final accounts = <MangaTrackerAccountSummary>[];
+  Completer<void>? connecting;
   final entries = <MangaTrackerEntryView>[];
   MangaTrackerUpdateDraft? sent;
   int pulls = 0;
@@ -81,6 +107,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   @override
   Future<MangaTrackerAccountSummary> connectTrackerToken(MangaTrackerProvider provider, String token) async {
     expect(token, 'synthetic');
+    await connecting?.future;
     return _connect(provider, MangaTrackerAuthMode.personalToken);
   }
 
@@ -90,7 +117,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
     String? clientId,
     Uri? redirectUri,
   }) async {
-    expect(clientId, 'client');
+    expect(clientId, builtIn.contains(provider) ? isNull : 'client');
     return MangaTrackerOAuthChallenge(
       provider: provider,
       authorizationUrl: Uri.https('example.org', '/test'),
@@ -103,6 +130,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   @override
   Future<MangaTrackerAccountSummary> completeTrackerOAuth(MangaTrackerProvider provider, Uri callbackUri, {bool fromDeepLink = false}) async {
     if (callbackUri.queryParameters['state'] != 'fixture') throw StateError('无效回调');
+    await connecting?.future;
     return _connect(provider, MangaTrackerAuthMode.oauth2);
   }
 
@@ -313,7 +341,7 @@ void main() {
     await open(tester, MangaTrackersPage(service: service, runtime: runtime));
     expect(find.textContaining('MyAnimeList'), findsOneWidget);
     expect(find.textContaining('Comick'), findsOneWidget);
-    await tester.tap(find.text('连接账号').first);
+    await tester.tap(find.text('连接').first);
     await tester.pump(const Duration(seconds: 1));
     await tester.pump(const Duration(seconds: 1));
     expect(display.guards.single.$2, isTrue);
@@ -334,23 +362,72 @@ void main() {
     expect(workspace.accounts, isEmpty);
   });
 
-  testWidgets('浏览器授权由本人粘贴完整回调', (tester) async {
+  testWidgets('令牌提交后失焦，凭据回执只处理一次，回到前台刷新账号列表', (tester) async {
+    final change = tester.binding.handleAppLifecycleStateChanged;
+    change(AppLifecycleState.resumed);
+    final gate = workspace.connecting = Completer<void>();
+    display.ready.complete();
+    await open(tester, MangaTrackersPage(service: service, runtime: runtime));
+    await tap(tester, '连接');
+    await tester.enterText(find.byType(TextField).first, 'synthetic');
+    await tester.tap(find.text('验证并连接'));
+    await tester.pump();
+    change(AppLifecycleState.inactive);
+    try {
+      gate.complete();
+      await tester.pump();
+      expect(workspace.accounts, hasLength(1));
+      expect(find.byType(CampusPrivacyGuard), findsOneWidget);
+      expect(find.text('验证并连接'), findsNothing);
+      expect(find.text('已连接'), findsOneWidget);
+    } finally {
+      change(AppLifecycleState.resumed);
+    }
+    await tester.pumpAndSettle();
+    expect(find.byType(CampusPrivacyGuard), findsNothing);
+    expect(find.text('已连接'), findsOneWidget);
+    expect(find.byTooltip('账号操作'), findsOneWidget);
+    expect(workspace.accounts, hasLength(1));
+  });
+
+  testWidgets('浏览器授权由本人粘贴完整回调，失焦期间完成授权，解锁后安全返回', (tester) async {
+    final change = tester.binding.handleAppLifecycleStateChanged;
+    change(AppLifecycleState.resumed);
+    service
+      ..mangaPinEnabled = true
+      ..reportAccess(workspace, unlocked: true);
     display.ready.complete();
     workspace._connect(_bangumi, MangaTrackerAuthMode.personalToken);
     await open(tester, MangaTrackersPage(service: service, runtime: runtime), narrow: true);
-    await tap(tester, '连接账号');
+    await tap(tester, '连接');
     expect(find.textContaining('api.mangabaka.org'), findsOneWidget);
     await tester.enterText(find.byType(TextField).last, 'client');
     await tap(tester, '浏览器授权');
     expect(find.textContaining('superxd-manga://oauth/mangabaka'), findsOneWidget);
     await tester.enterText(find.byType(TextField).last, 'superxd-manga://oauth/mangabaka?code=example&state=fixture');
-    await tap(tester, '完成授权');
+    final gate = workspace.connecting = Completer<void>();
+    await tester.ensureVisible(find.text('完成授权'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('完成授权'));
+    await tester.pump();
+    change(AppLifecycleState.inactive);
+    service.reportAccess(workspace, unlocked: false);
+    gate.complete();
+    await tester.pump();
+    change(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(find.byType(CampusPrivacyGuard), findsOneWidget);
+    service.reportAccess(workspace, unlocked: true);
+    await tester.pumpAndSettle();
+    expect(find.byType(CampusPrivacyGuard), findsNothing);
+    expect(find.text('账号甲（OAuth）'), findsOneWidget);
     expect(workspace.accounts.last.provider, _baka);
     expect(workspace.accounts.last.authMode, MangaTrackerAuthMode.oauth2);
     expect(display.guards.last.$2, isFalse);
   });
 
   testWidgets('浏览器热启动回调自动连接并关闭当前授权页，隐私保护随页面撤回', (tester) async {
+    workspace.builtIn.add(_baka);
     final port = _OAuth();
     final messages = <String>[];
     final inbox = MangaOAuthInbox(canConsume: () => true, openService: () async => service, onResult: messages.add);
@@ -360,8 +437,9 @@ void main() {
     display.ready.complete();
     workspace._connect(_bangumi, MangaTrackerAuthMode.personalToken);
     await open(tester, MangaTrackersPage(service: service, runtime: runtime));
-    await tap(tester, '连接账号');
-    await tester.enterText(find.byType(TextField).last, 'client');
+    await tap(tester, '连接');
+    expect(find.text('客户端 ID'), findsNothing);
+    expect(tester.getTopLeft(find.text('浏览器授权')).dy, lessThan(tester.getTopLeft(find.text('个人令牌')).dy));
     await tap(tester, '浏览器授权');
     port.events.add(Uri.parse('superxd-manga://oauth/mangabaka?code=example&state=fixture'));
     await tester.pumpAndSettle();
@@ -395,7 +473,7 @@ void main() {
       ),
     );
     expect(find.text('仅保留迁移记录'), findsOneWidget);
-    expect(find.text('连接账号'), findsNothing);
+    expect(find.text('连接服务'), findsNothing);
     expect(find.textContaining('计划，第 4.5 章'), findsOneWidget);
     await tap(tester, '搜索并绑定');
     await tap(tester, '搜索');
@@ -404,17 +482,34 @@ void main() {
     await tap(tester, '编辑并推送');
     await tester.enterText(find.byType(TextFormField).first, '12.5');
     await tester.enterText(find.byType(TextFormField).at(1), '85');
-    await tester.enterText(find.byType(TextFormField).at(2), '2026-02-30');
+    debugCampusOhosOverride = true;
+    const native = MethodChannel('superxd/native_ui');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final dates = ['2026-02-28', '2026-02-27'];
+    messenger.setMockMethodCallHandler(native, (call) async {
+      if (call.method != 'date') return null;
+      expect(call.arguments['timeZone'], campusTimeZone);
+      return dates.removeAt(0);
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(native, null);
+      debugCampusOhosOverride = null;
+    });
+    await tap(tester, '开始日期');
+    await tap(tester, '完成日期');
     await tap(tester, '推送');
     expect(find.textContaining('请检查日期'), findsOneWidget);
     await tester.tap(find.textContaining('请检查日期'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextFormField).at(2), '2026-02-28');
+    await tap(tester, '清空完成日期', tooltip: true);
     await tap(tester, '私密');
     await tap(tester, '推送');
     expect(workspace.sent?.lastChapterRead, 12.5);
     expect(workspace.sent?.private, isTrue);
-    expect(workspace.sent?.startedAt, DateTime.utc(2026, 2, 28));
+    expect(workspace.sent?.startedAt, campusMoment('2026-02-28', 0));
+    expect(workspace.sent?.clearStartedAt, isFalse);
+    expect(workspace.sent?.finishedAt, isNull);
+    expect(workspace.sent?.clearFinishedAt, isTrue);
     expect(workspace.sent?.score, 85);
     expect(find.text('待核对'), findsOneWidget);
     expect(find.text('编辑并推送'), findsNothing);
@@ -436,6 +531,7 @@ void main() {
     for (final metric in ['阅读页数', '完成章节', '活跃天数', '当前连续']) {
       expect(tester.getTopLeft(find.text(metric)).dy, greaterThan(duration));
     }
+    expect(find.byKey(const ValueKey('manga-heatmap-overview')), findsOneWidget);
     final grid = find.byKey(const ValueKey('manga-heatmap'));
     await tester.ensureVisible(grid);
     await tester.pumpAndSettle();
@@ -454,13 +550,18 @@ void main() {
     await open(tester, MangaMaintenancePage(service: service), extreme: true);
     expect(find.text('立即创建私有备份'), findsNothing);
     final notice = find.textContaining('副本未加密，可能含阅读历史、追踪和笔记');
+    await tester.ensureVisible(notice.first);
+    await tester.pumpAndSettle();
     expect(notice.first.hitTestable(), findsOneWidget);
     await tap(tester, '立即创建备份');
     expect(workspace.backups, hasLength(1));
     await tester.pump(const Duration(seconds: 5));
     await tester.pumpAndSettle();
     final toggle = find.text('自动备份并保存外部副本');
-    await tester.scrollUntilVisible(toggle, 220, scrollable: find.byType(Scrollable).first);
+    await tester.ensureVisible(toggle);
+    await tester.pumpAndSettle();
+    expect(notice, findsNWidgets(2));
+    await tester.ensureVisible(notice.last);
     await tester.pumpAndSettle();
     expect(notice.last.hitTestable(), findsOneWidget);
     await tap(tester, '自动备份并保存外部副本');
@@ -495,6 +596,26 @@ void main() {
     expect(workspace.prefs.autoBackup, isFalse);
   });
 
+  testWidgets('从维护的只读行安全进入 WebDAV，返回后回读同步开关和维护资格', (tester) async {
+    display.ready.complete();
+    await open(tester, MangaMaintenancePage(service: service, runtime: runtime));
+    for (final title in ['最近更新', '最近追踪', '最近备份', '最近同步']) {
+      expect(find.text(title), findsOneWidget);
+    }
+    expect(find.text('未运行'), findsNWidgets(4));
+    expect(find.text('先开启任一自动任务'), findsOneWidget);
+    await tap(tester, 'WebDAV 自动同步');
+    expect(display.guards.single.$2, isTrue);
+    await tap(tester, '服务器配置');
+    await tap(tester, '自动同步');
+    await tap(tester, '保存配置');
+    await tap(tester, '返回', tooltip: true);
+    expect(display.guards.last, (display.guards.first.$1, false));
+    expect(workspace.prefs.autoSyncEnabled, isTrue);
+    expect(find.text('已开启'), findsOneWidget);
+    expect(find.text('先开启任一自动任务'), findsNothing);
+  });
+
   testWidgets('维护页改 Wi-Fi 时保留页面打开后写入的维护结果和其他设置', (tester) async {
     await open(tester, MangaMaintenancePage(service: service));
     final latest = workspace.prefs.copyWith(
@@ -505,7 +626,7 @@ void main() {
       backupKeepCount: 7,
     );
     workspace.prefs = latest;
-    await tap(tester, '仅 Wi-Fi');
+    await tap(tester, '仅 Wi-Fi 同步');
     expect(workspace.prefs.toJson(), latest.copyWith(wifiOnly: false).toJson());
     expect(find.text('后台已完成维护'), findsOneWidget);
   });
@@ -517,7 +638,7 @@ void main() {
     expect(find.textContaining('私有备份已创建，排程更新失败'), findsOneWidget);
     expect(find.textContaining('创建备份失败'), findsNothing);
     expect(workspace.backups, hasLength(1));
-    expect(find.text('3 本，24 章，2 KiB'), findsOneWidget);
+    expect(find.text('3 本，24 章，1.6 KiB'), findsOneWidget);
   });
 
   testWidgets('外部副本登记失败和排程失败同时提示，保留已创建的私有备份', (tester) async {
@@ -537,7 +658,7 @@ void main() {
     workspace.prefs = const MangaMaintenancePreferences(autoTrack: true);
     await open(tester, MangaMaintenancePage(service: service));
     expect(find.textContaining('备份清单读取失败'), findsOneWidget);
-    await tap(tester, '自动同步追踪进度');
+    await tap(tester, '读完自动同步进度');
     expect(workspace.prefs.enabled, isFalse);
     expect(find.textContaining('备份清单读取失败'), findsOneWidget);
   });
@@ -545,14 +666,19 @@ void main() {
   testWidgets('维护默认关闭，切换直接生效，私有备份预览可取消、合并和删除', (tester) async {
     await open(tester, MangaMaintenancePage(service: service));
     expect(workspace.prefs.enabled, isFalse);
+    expect(find.text('先开启任一自动任务'), findsOneWidget);
+    expect(find.text('更新间隔'), findsNothing);
+    expect(find.text('备份间隔'), findsOneWidget);
+    expect(find.text('保留份数'), findsOneWidget);
     await tap(tester, '自动更新书架');
+    expect(find.text('更新间隔'), findsOneWidget);
     expect(workspace.prefs.autoUpdate, isTrue);
-    await tap(tester, '新章自动加入下载');
+    await tap(tester, '新章自动下载');
     expect(workspace.prefs.autoDownloadNewChapters, isTrue);
     await tap(tester, '自动更新书架');
     expect(workspace.prefs.autoUpdate, isFalse);
     expect(workspace.prefs.autoDownloadNewChapters, isFalse);
-    await tap(tester, '自动同步追踪进度');
+    await tap(tester, '读完自动同步进度');
     expect(workspace.prefs.autoTrack, isTrue);
     await tap(tester, '自动私有备份');
     expect(workspace.prefs.autoBackup, isTrue);
@@ -561,11 +687,18 @@ void main() {
     expect(find.text('本轮已处理'), findsWidgets);
     await tap(tester, '立即创建私有备份');
     expect(workspace.backups, hasLength(1));
-    await tap(tester, '3 本，24 章，2 KiB');
+    // 等待「已创建」提示条撤下，避免它拦住刚滚到视口底部的新备份。
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await tap(tester, '3 本，24 章，1.6 KiB');
+    for (final label in ['将恢复', '需要留意', '不会生效']) {
+      expect(find.text(label), findsOneWidget);
+    }
+    expect(find.textContaining('影子库'), findsNothing);
     await tap(tester, '取消');
     expect(workspace.restored, 0);
     expect(workspace.discarded, 1);
-    await tap(tester, '3 本，24 章，2 KiB');
+    await tap(tester, '3 本，24 章，1.6 KiB');
     await tap(tester, '确认恢复');
     await tap(tester, '知道了');
     expect(workspace.restored, 1);

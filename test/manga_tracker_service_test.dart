@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
@@ -167,6 +168,145 @@ void main() {
 
   Uri callback(MangaTrackerOAuthChallenge challenge) =>
       challenge.redirectUri.replace(queryParameters: {'state': challenge.state, 'code': _code});
+
+  test('内置 ID 的可用性与实际授权相符，非 OAuth 服务始终关闭', () async {
+    const configured = {
+      _bgm: String.fromEnvironment('SUPERXD_BANGUMI_CLIENT_ID'),
+      _baka: String.fromEnvironment('SUPERXD_MANGABAKA_CLIENT_ID'),
+      MangaTrackerProvider.aniList: String.fromEnvironment('SUPERXD_ANILIST_CLIENT_ID'),
+      MangaTrackerProvider.myAnimeList: String.fromEnvironment('SUPERXD_MYANIMELIST_CLIENT_ID'),
+      MangaTrackerProvider.shikimori: String.fromEnvironment('SUPERXD_SHIKIMORI_CLIENT_ID'),
+    };
+    for (final provider in MangaTrackerProvider.values) {
+      final id = configured[provider] ?? '';
+      final valid = id.isNotEmpty && id.length <= 512 && id.codeUnits.every((c) => c > 32 && c != 127);
+      expect(workspace.hasBuiltInClientId(provider), valid, reason: provider.name);
+      if (!valid) {
+        await expectLater(workspace.beginTrackerOAuth(provider), throwsA(isA<MangaRemoteException>()));
+      } else {
+        final challenge = await workspace.beginTrackerOAuth(provider);
+        expect(challenge.authorizationUrl.queryParameters['client_id'] == id, isTrue);
+      }
+    }
+    for (final invalid in ['a b', 'a\u007fb', 'a\u0000b', 'a' * 513]) {
+      await expectLater(workspace.beginTrackerOAuth(_bgm, clientId: invalid), throwsA(isA<MangaRemoteException>()));
+    }
+    final custom = await workspace.beginTrackerOAuth(_bgm, clientId: 'c' * 512);
+    expect(custom.authorizationUrl.queryParameters['client_id'], 'c' * 512);
+    expect(requests, isEmpty);
+  });
+
+  test('MangaBaka 日期按最新值合成，逐项清空发 null，修改后回读，自动仅推送进度', () async {
+    await bind(_baka);
+    final data = <String, Object?>{
+      'id': 19, 'series_id': 11, 'progress_chapter': 3, 'state': 'reading',
+      'start_date': '2026-01-03T00:00:00.000Z', 'finish_date': '2026-01-12T00:00:00.000Z',
+    };
+    intercept = (r) {
+      if (r.method == 'GET') return _json({'data': data});
+      data.addAll(jsonDecode(r.body) as Map<String, Object?>);
+      return _json({'status': 200, 'data': true});
+    };
+    Future<MangaTrackerSyncOutcome> push(MangaTrackerUpdateDraft draft) {
+      requests.clear();
+      return workspace.syncTrackerEntry(mangaId, _baka, draft: draft, push: true);
+    }
+    final kept = await push(const MangaTrackerUpdateDraft(score: 80));
+    expect(kept.entry!.startedAt, campusMoment('2026-01-03', 0));
+    expect(requests.map((r) => r.method), ['GET', 'PATCH']);
+    final body = jsonDecode(requests.last.body) as Map<String, Object?>;
+    expect(body.keys, isNot(contains('start_date')));
+    expect(body.keys, isNot(contains('finish_date')));
+    data['finish_date'] = '2026-01-10';
+    final invalid = await push(MangaTrackerUpdateDraft(startedAt: DateTime.utc(2026, 1, 11)));
+    expect(invalid.outcome, MangaWriteOutcome.rejected);
+    expect(requests.map((r) => r.method), ['GET']);
+    final cleared = await push(const MangaTrackerUpdateDraft(clearStartedAt: true));
+    expect(cleared.outcome, MangaWriteOutcome.applied);
+    expect(cleared.entry!.startedAt, isNull);
+    expect(cleared.entry!.finishedAt, campusMoment('2026-01-10', 0));
+    expect(requests.map((r) => r.method), ['GET', 'PATCH', 'GET']);
+    final first = jsonDecode(requests[1].body) as Map<String, Object?>;
+    expect(first, containsPair('start_date', null));
+    expect(first.keys, isNot(contains('finish_date')));
+    final second = await push(MangaTrackerUpdateDraft(
+      startedAt: DateTime.utc(2026, 1, 4, 18),
+      clearFinishedAt: true,
+    ));
+    expect(second.entry!.startedAt, campusMoment('2026-01-05', 0));
+    expect(second.entry!.finishedAt, isNull);
+    expect(jsonDecode(requests[1].body), containsPair('finish_date', null));
+    expect(jsonDecode(requests[1].body)['start_date'], '2026-01-05');
+    await finishChapter();
+    requests.clear();
+    expect(await workspace.flushTrackerIntents(), 1);
+    expect(requests.map((r) => r.method), ['GET', 'PATCH']);
+    expect(jsonDecode(requests.last.body), {'progress_chapter': 12.5});
+  });
+
+  test('MangaBaka 回读逐项核对私密、评分与状态，不能仅凭日期和章号报成功', () async {
+    await bind(_baka);
+    final data = <String, Object?>{
+      'id': 19, 'series_id': 11, 'progress_chapter': 3, 'state': 'reading', 'is_private': false, 'rating': 70,
+    };
+    requests.clear();
+    intercept = (req) {
+      if (req.method == 'GET') return _json({'data': data});
+      final sent = jsonDecode(req.body) as Map<String, Object?>;
+      expect(sent['is_private'], isTrue);
+      data['start_date'] = sent['start_date'];
+      return http.Response('', 204);
+    };
+    final result = await workspace.syncTrackerEntry(mangaId, _baka, push: true, draft: MangaTrackerUpdateDraft(
+      startedAt: campusMoment('2026-01-02', 0), private: true, status: 1, score: 80,
+    ));
+    expect(result.message, contains('私密'));
+    expect(result.outcome, MangaWriteOutcome.unknown);
+    // 旧版确认不能绕过新版写前保存的字段核对。
+    expect((await workspace.trackerEntries(mangaId)).single.legacyManualVerify, isFalse);
+    await expectLater(
+      workspace.syncTrackerEntry(mangaId, _baka, draft: const MangaTrackerUpdateDraft(confirmedLegacyMediaId: 11)),
+      throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.conflict)),
+    );
+    expect((await workspace.trackerEntries(mangaId)).single.syncState, MangaTrackerSyncState.unknown);
+    Future<MangaWriteOutcome> pull() async => (await workspace.syncTrackerEntry(mangaId, _baka)).outcome;
+    data['is_private'] = true;
+    expect(await pull(), MangaWriteOutcome.unknown);
+    data['rating'] = 80;
+    data['state'] = 'completed';
+    expect(await pull(), MangaWriteOutcome.unknown);
+    data['state'] = 'reading';
+    expect(await pull(), MangaWriteOutcome.applied);
+    expect(requests.where((r) => r.method == 'PATCH'), hasLength(1));
+  });
+
+  test('MangaBaka 清空后先核对远端，回读限流时不报告失败也不重放', () async {
+    await bind(_baka);
+    var written = false;
+    intercept = (r) {
+      if (r.method == 'PATCH') {
+        written = true;
+        return http.Response('', 204);
+      }
+      if (written && requests.length == 3) return http.Response('', 429);
+      return _json({'data': {
+        'id': 19, 'series_id': 11, 'progress_chapter': 3, 'state': 'reading',
+        'start_date': written ? null : '2026-01-03',
+      }});
+    };
+    requests.clear();
+    Future<MangaTrackerSyncOutcome> clear() => workspace.syncTrackerEntry(
+      mangaId,
+      _baka,
+      draft: const MangaTrackerUpdateDraft(clearStartedAt: true),
+      push: true,
+    );
+    expect((await clear()).outcome, MangaWriteOutcome.unknown);
+    expect((await workspace.trackerEntries(mangaId)).single.syncState, MangaTrackerSyncState.unknown);
+    now = now.add(const Duration(minutes: 2));
+    expect((await clear()).outcome, MangaWriteOutcome.applied);
+    expect(requests.map((r) => r.method), ['GET', 'PATCH', 'GET', 'GET']);
+  });
 
   test('MangaBaka 个人令牌验证只发给新域名，按稳定编号识别账号', () async {
     for (final key in ['id', 'user_id', 'sub', 'username']) {
@@ -329,6 +469,14 @@ void main() {
         requests.clear();
         await workspace.syncTrackerEntry(mangaId, provider);
         expect(requests.map((r) => r.method), ['GET']);
+        if (!bgm) {
+          Map<String, Object?>? saved;
+          intercept = (req) {
+            if (req.method == 'POST') saved = jsonDecode(req.body) as Map<String, Object?>;
+            if (req.method == 'GET' && saved != null) return _json({'data': saved});
+            return null;
+          };
+        }
         final result = await workspace.syncTrackerEntry(
           mangaId,
           provider,
@@ -344,7 +492,7 @@ void main() {
         );
         expect(result.outcome, MangaWriteOutcome.applied);
         expect(result.entry!.lastChapterRead, 12.5);
-        final req = requests.last;
+        final req = requests.singleWhere((r) => r.method == 'POST');
         expect(req.method, 'POST');
         final body = jsonDecode(req.body) as Map<String, Object?>;
         if (bgm) {
@@ -478,7 +626,8 @@ void main() {
           throw TimeoutException('synthetic');
         };
         await workspace.flushTrackerIntents();
-        expect(requests.map((r) => r.method), ['GET', bgm ? 'POST' : 'PATCH']);
+        expect(requests.map((r) => r.method), ['GET', 'PATCH']);
+        expect(jsonDecode(requests.last.body), bgm ? {'ep_status': 12} : {'progress_chapter': 12.5});
         expect((await workspace.trackerEntries(mangaId)).single.syncState, MangaTrackerSyncState.unknown);
         await workspace.flushTrackerIntents();
         expect(requests.last.method, 'GET');

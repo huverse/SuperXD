@@ -432,6 +432,9 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
   }
 
   @override
+  bool hasBuiltInClientId(MangaTrackerProvider provider) => _gateway.hasBuiltInClientId(provider);
+
+  @override
   Future<List<MangaTrackerAccountSummary>> trackerAccounts() => _gateway.trackerAccounts();
 
   @override
@@ -535,6 +538,18 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
 
   @override
   Future<void> deleteAutoBackup(String fileName) => _run(() => _autoBackup.delete(fileName));
+
+  @override
+  Future<DateTime?> lastBackupExport() => _run(_db.lastBackupExport);
+
+  @override
+  Future<DateTime?> lastSidecarExport() => _run(_db.lastSidecarExport);
+
+  @override
+  Future<void> recordSidecarExport() => _run(_db.recordSidecarExport);
+
+  @override
+  Future<MangaStatsSummary> statsSummary() => _run(_db.statsSummary);
 
   @override
   Future<MangaReadingHeatmap> readingHeatmap({int days = 366, DateTime? now}) =>
@@ -797,6 +812,10 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
   Stream<List<MangaDownloadTask>> watchDownloads() => _gateway.watchDownloads();
 
   @override
+  Future<List<({int mangaId, String title, int chapters})>> offlineBooks({int afterMangaId = 0, int limit = 30}) =>
+      _run(() => _db.offlineBooks(afterMangaId: afterMangaId, limit: limit));
+
+  @override
   Future<({List<int> ids, bool limited})> unreadDownloads(Set<int> mangaIds) {
     final ids = Set.of(mangaIds);
     return _run(() => _db.unreadDownloads(ids));
@@ -822,7 +841,18 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
   Future<void> cancelDownload(int chapterId) => _gateway.cancelDownload(chapterId);
 
   @override
-  Future<void> retryDownload(int chapterId) => _gateway.retryDownload(chapterId);
+  Future<void> cancelMangaDownloads(int mangaId) => _gateway.cancelMangaDownloads(mangaId);
+
+  @override
+  Future<void> retryDownload(int chapterId, {MangaDownloadTask? expected}) =>
+      _gateway.retryDownload(chapterId, expected: expected);
+
+  @override
+  Future<void> retryFailedDownloads() => _gateway.retryFailedDownloads();
+
+  @override
+  Future<void> moveMangaDownloads(int mangaId, {required bool toTop}) =>
+      _gateway.moveMangaDownloads(mangaId, toTop: toTop);
 
   @override
   Future<void> moveDownload(int chapterId, int delta) => _gateway.moveDownload(chapterId, delta);
@@ -922,8 +952,7 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
   Future<void> saveModuleSettings(MangaModuleSettings settings) async {
     final normalized = MangaModuleSettings.fromJson(settings.toJson());
     await _run(() async {
-      final previous = await _db.moduleSettings();
-      await _db.saveModuleSettings(normalized);
+      final previous = await _db.saveModuleSettings(normalized);
       if (normalized.coverRelayEnabled != previous.coverRelayEnabled ||
           normalized.coverRelayConsentGiven != previous.coverRelayConsentGiven) {
         // 先在存储锁内作废旧授权，不能等页缓存驱逐或队列调度完成。

@@ -17,8 +17,53 @@ import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
+import 'package:superxd/toolbox/manga/manga_chapter_download.dart' show mangaCanAct;
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
+
+MangaBackupGuard mangaBackupGuard(BuildContext context, MangaService Function() serviceOf) =>
+    MangaBackupGuard._(context, serviceOf, serviceOf());
+
+/// 普通确认严格绑定锁代次。只有系统选择器返回的文件允许在解锁后重新询问。
+final class MangaBackupGuard {
+  MangaBackupGuard._(this.context, this.serviceOf, this.service)
+      : revision = service.restoreRevision, _lock = service.lockRevision;
+
+  final BuildContext context;
+  final MangaService Function() serviceOf;
+  final MangaService service;
+  final int revision;
+  int _lock;
+
+  bool get sameLibrary => context.mounted && identical(service, serviceOf()) && service.restoreRevision == revision;
+
+  bool call({bool restored = false, BuildContext? sheet}) => context.mounted && identical(service, serviceOf()) &&
+      mangaCanAct(sheet ?? context, service, restored ? revision + 1 : revision, lockRevision: _lock);
+
+  Future<bool> acceptSelection({bool directory = false}) async {
+    if (call()) return true;
+    if (_lock != service.lockRevision && !service.lockedByBackground) return false;
+    if (!sameLibrary || !context.mounted || !await waitMangaForeground(context, service)) return false;
+    if (call()) return true;
+    if (!sameLibrary || !service.lockedByBackground || !context.mounted ||
+        !mangaCanAct(context, service, revision)) {
+      return false;
+    }
+    final lock = service.lockRevision;
+    final approved = await showCampusConfirm(
+      context,
+      title: directory ? '继续处理所选文件夹？' : '继续处理所选文件？',
+      message: '选择期间漫画已锁定，请重新确认后继续。',
+      action: '继续处理',
+    );
+    if (!approved || !sameLibrary || !context.mounted ||
+        !mangaCanAct(context, service, revision, lockRevision: lock)) {
+      return false;
+    }
+    _lock = lock;
+    return true;
+  }
+}
 
 Future<T?> withMangaSelection<T>(
   MangaService service,
@@ -57,10 +102,12 @@ enum MangaImportKind {
       : '导入失败，请检查文件和章节名';
 }
 
-class _ImportOption extends StatelessWidget {
-  const _ImportOption(this.kind);
+class MangaImportOption extends StatelessWidget {
+  const MangaImportOption(this.kind, {super.key, required this.onTap, this.busy = false});
 
   final MangaImportKind kind;
+  final VoidCallback? onTap;
+  final bool busy;
 
   @override
   Widget build(BuildContext context) {
@@ -68,8 +115,9 @@ class _ImportOption extends StatelessWidget {
     final text = Theme.of(context).textTheme;
     return Semantics(
       button: true,
+      enabled: onTap != null && !busy,
       child: InkWell(
-        onTap: () => Navigator.pop(context, kind),
+        onTap: busy ? null : onTap,
         child: ConstrainedBox(
           constraints: const BoxConstraints(minHeight: 64),
           child: Row(
@@ -81,13 +129,16 @@ class _ImportOption extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(kind.title, style: text.bodyLarge),
+                    Text(busy ? '导入中' : kind.title, style: text.bodyLarge),
                     BalancedText(kind.description, style: text.bodyMedium),
                   ],
                 ),
               ),
               const SizedBox(width: CampusGap.small),
-              CampusIcon(CampusIcons.next, size: 20, color: palette.onSurfaceVariant),
+              if (busy)
+                const CampusLoader(size: 20)
+              else
+                CampusIcon(CampusIcons.next, size: 20, color: palette.onSurfaceVariant),
             ],
           ),
         ),
@@ -97,26 +148,31 @@ class _ImportOption extends StatelessWidget {
 }
 
 // [人工决策-2026-12-19 18:49:45] 书架空态直接选归档或图片，与更多里的导入共用文件选择、校验和临时副本回收。
-Future<String?> importLocalManga(BuildContext context, MangaService service) async {
+Future<String?> importLocalManga(BuildContext context, MangaService service, {MangaService Function()? serviceOf}) async {
+  final current = mangaBackupGuard(context, serviceOf ?? () => service);
+  if (!current()) return null;
   final kind = await showCampusSheet<MangaImportKind>(
     context: context,
-    builder: (_) => MangaSheet(
+    builder: (sheet) => MangaSheet(
       title: '导入本地漫画',
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.large),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: CampusGap.small,
-          children: [for (final option in MangaImportKind.values) _ImportOption(option)],
+          children: [
+            for (final option in MangaImportKind.values)
+              MangaImportOption(option, onTap: () => Navigator.pop(sheet, option)),
+          ],
         ),
       ),
     ),
   );
-  if (kind == null || !context.mounted || ModalRoute.isCurrentOf(context) != true) return null;
+  if (kind == null || !context.mounted || !current()) return null;
   try {
-    return await importMangaFiles(context, service, kind, showProgress: true);
+    return await importMangaFiles(context, service, kind, showProgress: true, guard: current);
   } catch (error, stack) {
-    if (context.mounted && ModalRoute.isCurrentOf(context) == true) {
+    if (context.mounted && current()) {
       showMangaError(context, error, stack, message: kind.failure(error));
     } else {
       campusLog('[Manga] action=import errorType=${error.runtimeType}\n$stack');
@@ -130,13 +186,17 @@ Future<String?> importMangaFiles(
   MangaService service,
   MangaImportKind kind, {
   bool showProgress = false,
+  MangaService Function()? serviceOf,
+  MangaBackupGuard? guard,
 }) async {
+  final current = guard ?? mangaBackupGuard(context, serviceOf ?? () => service);
+  if (!current()) return null;
   final workspace = service.workspace;
 
   Future<MangaImportResult?> confirm(List<MangaPickedFile> files, [MangaPickedDirectory? directory]) async {
-    if (!context.mounted || ModalRoute.isCurrentOf(context) != true) return null;
+    if (!await current.acceptSelection(directory: directory != null)) return null;
     final titles = await workspace.localMangaTitles();
-    if (!context.mounted || ModalRoute.isCurrentOf(context) != true) return null;
+    if (!context.mounted || !current()) return null;
     final fileNames = [for (final item in files) item.name];
     Future<MangaImportResult> run(String? name, String chapter) {
       if (directory != null) {
@@ -161,12 +221,16 @@ Future<String?> importMangaFiles(
     }
 
     Future<MangaImportResult?> commit(BuildContext sheet, String? title, String chapter) async {
+      if (!current(sheet: sheet)) {
+        if (sheet.mounted && ModalRoute.isCurrentOf(sheet) == true) Navigator.pop(sheet);
+        return null;
+      }
       try {
         final result = await run(title, chapter);
         if (result.chapterCount > 0) service.refresh();
         return result;
       } catch (error, stack) {
-        if (sheet.mounted && ModalRoute.isCurrentOf(sheet) == true) {
+        if (sheet.mounted && current(sheet: sheet)) {
           showMangaError(sheet, error, stack, message: kind.failure(error));
         } else {
           campusLog('[Manga] action=import errorType=${error.runtimeType}\n$stack');
@@ -176,12 +240,13 @@ Future<String?> importMangaFiles(
     }
 
     // 选择器只列一页收藏。预检和实际写入均使用目录键，自动分书按子目录逐一核对。
-    Future<int?> check(String? title) async {
+    Future<int?> check(BuildContext sheet, String? title) async {
+      if (!current(sheet: sheet)) return null;
       try {
         final keys = title == null
             ? await workspace.existingLocalBookKeys(const [], autoDirectory: directory!.directory)
             : await workspace.existingLocalBookKeys([title]);
-        return keys.length;
+        return sheet.mounted && current(sheet: sheet) ? keys.length : null;
       } catch (error, stack) {
         campusLog('[Manga] action=checkImport errorType=${error.runtimeType}\n$stack');
         return null;
@@ -190,9 +255,9 @@ Future<String?> importMangaFiles(
 
     // 即使上层路由被移除，也要等目录预检和写入结束才能归还选择器副本。
     Future<int?>? scanning;
-    Future<int?> preflight(String? title) {
-      if (title != null) return check(title);
-      return scanning ??= check(null).whenComplete(() {
+    Future<int?> preflight(BuildContext sheet, String? title) {
+      if (title != null) return check(sheet, title);
+      return scanning ??= check(sheet, null).whenComplete(() {
         scanning = null;
       });
     }
@@ -205,7 +270,7 @@ Future<String?> importMangaFiles(
         route = ModalRoute.of(sheet);
         return _ImportSheet(
           kind: kind, fileNames: fileNames, directory: directory, titles: titles,
-          preflight: preflight,
+          preflight: (title) => preflight(sheet, title),
           onImport: (title, chapter) => pending = commit(sheet, title, chapter),
         );
       },
@@ -234,7 +299,7 @@ Future<String?> importMangaFiles(
   final skipped = result.skipped == 0 ? '' : '，跳过 ${result.skipped} 项';
   final imported = result.chapterCount > 0;
   final summary = imported ? '共 ${result.mangaCount} 本，${result.chapterCount} 章$skipped' : '未导入新章节$skipped';
-  if (context.mounted && ModalRoute.isCurrentOf(context) == true) {
+  if (context.mounted && current()) {
     final success = showProgress ? '导入完成，$summary' : '导入完成$skipped';
     showCampusToast(context, imported ? success : summary);
   }

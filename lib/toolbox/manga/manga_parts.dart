@@ -20,6 +20,69 @@ import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/toolbox_mode_strip.dart';
 
+const mangaIconTarget = BoxConstraints.tightFor(width: kMinInteractiveDimension, height: kMinInteractiveDimension);
+
+String mangaByteSize(int bytes) {
+  if (bytes == 0) return '0 B';
+  final (scale, unit) = switch (bytes) {
+    >= 1 << 30 => (30, 'GiB'),
+    >= 1 << 20 => (20, 'MiB'),
+    >= 1 << 10 => (10, 'KiB'),
+    _ => (0, 'B'),
+  };
+  final amount = (bytes / (1 << scale)).toStringAsFixed(1).replaceFirst(RegExp(r'\.0$'), '');
+  return '$amount $unit';
+}
+
+Widget mangaActivityEmpty(
+  BuildContext context,
+  IconData icon,
+  String title, {
+  String? subtitle,
+  Widget? action,
+}) {
+  final palette = CampusPalette.of(context);
+  final text = Theme.of(context).textTheme;
+  return Align(
+    alignment: const Alignment(0, -0.16),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: CampusGap.section, vertical: CampusGap.large),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 340),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 64,
+              height: 64,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: palette.primary.withValues(alpha: 0.10),
+                border: Border.all(color: palette.outlineSubtle),
+              ),
+              child: Center(child: CampusIcon(icon, size: 28, color: palette.primary)),
+            ),
+            const SizedBox(height: CampusGap.large),
+            BalancedText(title, style: text.titleLarge, textAlign: TextAlign.center),
+            if (subtitle != null && subtitle.isNotEmpty) ...[
+              const SizedBox(height: CampusGap.small),
+              BalancedText(
+                subtitle,
+                style: text.bodyMedium?.copyWith(color: palette.onSurfaceVariant),
+                textAlign: TextAlign.center,
+              ),
+            ],
+            if (action != null) ...[
+              const SizedBox(height: CampusGap.section),
+              action,
+            ],
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
 /// 五栏独占同一导航位置。迟到的退出回调只能撤回自己的批量栏。
 abstract interface class MangaShellHost {
   bool get incognito;

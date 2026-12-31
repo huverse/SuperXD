@@ -207,6 +207,31 @@ void main() {
     expect((await workspace.webDavSummary()).configured, isFalse);
   });
 
+  test('首次设置可在提交服务器草稿前安装密钥，回读指纹不保存凭据或触发同步', () async {
+    await workspace.removeWebDavConfig();
+    await keys.deleteKey();
+    final initial = await workspace.webDavSummary();
+    expect(initial.configured, isFalse);
+    expect(initial.keyFingerprint, isEmpty);
+
+    final candidate = MangaSyncKey.generate();
+    await workspace.importSyncKey(candidate.recoveryCode);
+    final keyed = await workspace.webDavSummary();
+    expect(keyed.configured, isFalse);
+    expect(keyed.autoSyncEnabled, isFalse);
+    expect(keyed.keyFingerprint, candidate.fingerprint);
+    expect(await credentials.read(), isNull);
+
+    await workspace.saveWebDavConfig(_config);
+    final saved = await workspace.webDavSummary();
+    expect(saved.configured, isTrue);
+    expect(saved.serverUrl, _url);
+    expect(saved.username, _config.username);
+    expect(saved.keyFingerprint, candidate.fingerprint);
+    expect(saved.autoSyncEnabled, isFalse);
+    expect(server.requests, isEmpty);
+  });
+
   test('换密钥前撤销自动同步后排程失败，原密钥保持有效', () async {
     await workspace.saveWebDavConfig(const MangaWebDavConfig(serverUrl: _url, username: 'reader', autoSyncEnabled: true));
     expect((await workspace.webDavSummary()).autoSyncEnabled, isTrue);
@@ -381,6 +406,37 @@ void main() {
     await workspace.generateSyncKey();
     expect((await workspace.webDavSummary()).autoSyncEnabled, isFalse);
     expect((await MangaAutoBackupStore(base).readSchedule()).enabled, isFalse);
+  });
+
+  test('冲突清单不完整时摘要未知，真实零计数仍可显示，版本证据独立保留', () async {
+    await workspace.syncWebDav();
+    server.tag = '"next"';
+    final created = DateTime.utc(2026, 5);
+    final valid = <String, Object?>{
+      'etag': server.tag,
+      'createdAtUtc': created.toIso8601String(),
+      'mangaCount': 0,
+      'chapterCount': 0,
+    };
+    Future<MangaSyncConflict> inspect(Map<String, Object?> manifest) async {
+      server.manifest = utf8.encode(jsonEncode(manifest));
+      final result = await workspace.syncWebDav();
+      expect(result.status, MangaSyncStatus.conflict);
+      expect(result.conflict!.remoteEtag, server.tag);
+      return result.conflict!;
+    }
+    for (final field in ['mangaCount', 'chapterCount']) {
+      final missing = Map.of(valid)..remove(field);
+      expect((await inspect(missing)).remoteCreatedAt, isNull);
+      for (final invalid in ['0', -1, 0x80000000]) {
+        expect((await inspect({...valid, field: invalid})).remoteCreatedAt, isNull);
+      }
+    }
+    expect((await inspect({...valid, 'createdAtUtc': '2026-05-01'})).remoteCreatedAt, isNull);
+    final empty = await inspect(valid);
+    expect(empty.remoteCreatedAt, created);
+    expect((empty.remoteMangaCount, empty.remoteChapterCount), (0, 0));
+    expect(server.puts, hasLength(1));
   });
 
   test('前台两次冲突分别绑定弹窗，旧弹窗不能替新版本确认覆盖', () async {

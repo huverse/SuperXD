@@ -61,8 +61,9 @@
 - _coverRevisions 按图源有界保留，撤权后失效。resolveRemoteCover 合并相同请求，最后一个订阅者离开时取消。前台浏览可取图，仅限已下载只读缓存。无痕命中不续期，未命中交付内存缩略图。普通单书同步经 mangaCoverPath 核验后补齐缺失或失效封面，失败保留书目。并发换图见 manga_gateway_workspace_test.dart。
 - resolvePluginIcon 复用封面调度与取消，仅接受已绑定仓库的有效签名条目，刷新或移除时撤销。manga_remote_http.dart 的 pluginIcon 检查 mangaBrowse 和 mangaExtensions，与 extensionFile 共用无凭据的公网 HTTPS 逐跳校验。安装和缓存测试见 manga_plugin_icon_test.dart。
 - manga_tracker_service.dart 处理六家直连追踪。验证账号后才保存令牌，授权挑战限时单用，仅接受本应用回调。MangaBaka 的个人令牌与 OAuth 使用不同请求头。自动追踪先回读，禁止创建收藏或回退进度，结果未知留待核对。见 manga_tracker_service_test.dart。
+- manga_tracker_service.dart 与浏览器授权共用客户端 ID 校验。手动推送基于最新远端记录逐项合成日期，清空按服务编码。写后回读、拉取和维护共用待核对字段与章号。旧版待核对意向仅在用户确认对应作品后按远端进度解除，见 manga_m6_trackers_test.dart。
 - manga_enhanced_tracker.dart 复用自托管实例绑定与凭据回写章节进度，见 manga_m6_trackers_test.dart。
-- manga_webdav_sync.dart 经 CampusHttp 访问同源 HTTPS 或局域网 HTTP 目录，不跟随重定向。只保留一份 SXDW1 加密快照与公开计数清单。限制见 _snapshotLimit，优先强 ETag 和条件写入。显式兼容模式预检密文，条件头被拒后仅允许手动再次比对再降级，写后逐字节回读。快照已确认时保留同步结果，并单独报告本机记录或排程故障。见 manga_webdav_sync_test.dart。
+- manga_webdav_sync.dart 经 CampusHttp 访问同源 HTTPS 或局域网 HTTP 目录，不跟随重定向。只保留一份 SXDW1 加密快照与公开计数清单。远端清单缺少有效时间或计数时摘要未知，版本复核独立保留。限制见 _snapshotLimit，优先强 ETag 和条件写入。显式兼容模式预检密文，条件头被拒后仅允许手动再次比对再降级，写后逐字节回读。快照已确认时保留同步结果，并单独报告本机记录或排程故障。见 manga_webdav_sync_test.dart。
 - manga_background_runner.dart 先读维护快照，启用且到期才经所有权协调器开库。前台借用工作区，交还时只打断本轮。停机和交接见 manga_background_sync_test.dart。
 - manga_maintenance.dart 在本轮预算内依次处理书架、追踪、私有备份和可选的加密同步。自动同步按追踪周期检查，版本冲突时停写。仅本机允许到期的本地备份。摘要分别报告私有备份和外部副本登记结果，排程失败时保留摘要并回读偏好。书架以游标轮转，每轮最多更新 20 本、自动入队 20 章，自动下载逐跳检查 mangaAuto，iOS 入队前复核前台状态。
 - manga_extension_service.dart 的 inspectExtensionRepo 验签并匹配已有信任。每个地址只保留最近一次预览，上限见 mangaRepositoryLimit。确认绑定签名身份和授权代次，同版要求同信封摘要。移除后保留已安装包，停止目录更新和待审升级。
@@ -91,6 +92,7 @@
 - manga_remote_connectors.dart 适配 Suwayomi GraphQL 与手选 REST、Komga、Kavita 并接入 OPDS。Kavita 的并发认证共用同一请求，密钥和令牌不得进入日志。
 - manga_opds.dart 读取 Atom 与 JSON 目录、同源 OpenSearch、归档和图片。XML 按事件解析，拒绝文档类型和外部实体。OPDS 归档按租约清理，整包同样受 pageLimit 限制。只保留最近一页，游标和待选目录引用各不超过 _maxItems 的两倍。迁移定位符按实例复用一个安全槽，绑定回执、书号和授权代次，提交后发布，开库或核对时补齐。
 - manga_download_queue.dart 按 downloadConcurrency 调度，每章用 _pageWorkers 并行取图，按页序核验落盘，失败或取消时等所有任务收尾。与阅读共用 MangaRemoteHttp 并发限制。队列上限见 MangaDownloadPreferences.maxTasks。启动先应用读图缓存上限再核对任务与文件，整队或单章暂停均保留已核验页，继续只唤醒已暂停任务，取消清除暂存。重启后由用户继续。外部章节发布使用图源、书名和章名。手动删除与读后删除须先核对授权和文件，成功后才清除索引。
+- manga_download_queue.dart 在锁内圈定按书取消的任务并中断在途请求，锁外等各任务落库收尾。调序固定已结束位置。重试和继续前先检查待核对凭据。批量重试只取未冻结的普通失败。解除冻结后重新调度排队章，见 manga_server_editor_test.dart。
 - manga_download_queue.dart 与 manga_maintenance.dart 在自动入队落库的同一串行区复核收藏，手动下载不受限制。去重落库后、调度前发入队回执。到期删除即使没有终态任务也广播本批离线索引变化，见 manga_download_queue_test.dart。
 - 下载任务按 instanceId 归属图源，失败按错误码映射 MangaDownloadFailureReason，入库仅保留脱敏提示。认证过期使用 authRequired，交互验证保留独立原因，重试清除旧错误。
 - 章节清单的请求头、解密与重组声明参与续传摘要。逐页获取动态声明，暂停后沿用已核验页的布局，发布时核验完整布局。解密密钥不入库。

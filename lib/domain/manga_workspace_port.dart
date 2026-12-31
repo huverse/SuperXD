@@ -58,8 +58,19 @@ abstract interface class MangaRemoteWorkspacePort {
   Future<void> pauseAllDownloads();
   Future<void> resumeAllDownloads();
   Future<void> cancelDownload(int chapterId);
-  Future<void> retryDownload(int chapterId);
+
+  /// 一次圈定本书未结束任务，锁外等在途任务收尾。已发布的离线章节不受影响。
+  Future<void> cancelMangaDownloads(int mangaId);
+
+  /// 交互引导完成后，在队列锁内核对原失败任务，避免重新排队同章的新任务。
+  Future<void> retryDownload(int chapterId, {MangaDownloadTask? expected});
+
+  /// 只重试锁内复核仍为普通失败的任务。
+  Future<void> retryFailedDownloads();
+
+  /// delta 按未结束任务的序号计算。调序保留终态槽位。
   Future<void> moveDownload(int chapterId, int delta);
+  Future<void> moveMangaDownloads(int mangaId, {required bool toTop});
   Future<void> clearFinishedDownloads();
   Future<void> deleteOfflineChapter(int chapterId);
   Future<void> deleteOfflineManga(int mangaId);
@@ -192,6 +203,7 @@ abstract interface class MangaExtensionWorkspacePort {
 }
 
 abstract interface class MangaTrackerWorkspacePort {
+  bool hasBuiltInClientId(MangaTrackerProvider provider);
   Future<List<MangaTrackerAccountSummary>> trackerAccounts();
   Future<MangaTrackerOAuthChallenge> beginTrackerOAuth(
     MangaTrackerProvider provider, {
@@ -236,6 +248,12 @@ abstract interface class MangaM5WorkspacePort implements MangaTrackerWorkspacePo
   /// 与手动导入共用 restoreBackup、discardBackup 和预检副本生命周期。
   Future<MangaBackupPlan> inspectAutoBackup(String fileName);
   Future<void> deleteAutoBackup(String fileName);
+
+  /// 仅系统交付成功后记时。两种手动导出与自动备份各自独立。
+  Future<DateTime?> lastBackupExport();
+  Future<DateTime?> lastSidecarExport();
+  Future<void> recordSidecarExport();
+  Future<MangaStatsSummary> statsSummary();
   Future<MangaReadingHeatmap> readingHeatmap({int days = 366, DateTime? now});
 }
 
@@ -327,6 +345,9 @@ abstract interface class MangaWorkspacePort
   Future<void> resetStorageLocation();
   Future<MangaStorageBreakdown> storageBreakdown();
   Future<int> localMangaBytes();
+
+  /// 完整离线索引，包含未收藏及已清除下载记录的书。按书号升序续页。
+  Future<List<({int mangaId, String title, int chapters})>> offlineBooks({int afterMangaId = 0, int limit = 30});
 
   /// 按选书次序和章号预览可加入队列的未读章。确认前不发起下载。
   Future<({List<int> ids, bool limited})> unreadDownloads(Set<int> mangaIds);

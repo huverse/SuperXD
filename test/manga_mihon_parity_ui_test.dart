@@ -12,15 +12,16 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/share_card.dart';
-import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_loading.dart';
+import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_global_search_page.dart';
 import 'package:superxd/toolbox/manga/manga_library_view.dart';
 import 'package:superxd/toolbox/manga/manga_maintenance_page.dart';
+import 'package:superxd/toolbox/manga/manga_more_view.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_pin_lock.dart';
 import 'package:superxd/toolbox/manga/manga_settings_page.dart';
@@ -165,6 +166,9 @@ void _settings() {
 
   Future<void> hub(WidgetTester tester) async {
     await tester.tapWhenReady(find.text('更多'));
+    await tester.see(find.byType(MangaMoreView));
+    final list = find.descendant(of: find.byType(MangaMoreView), matching: find.byType(Scrollable)).first;
+    await tester.scrollUntilVisible(find.text('设置'), 300, scrollable: list);
     await tester.tapWhenReady(find.text('设置'));
     await tester.see(find.byType(MangaSettingsPage));
   }
@@ -195,8 +199,8 @@ void _settings() {
   }
 
   bool selected(WidgetTester tester, String label) {
-    final tile = find.ancestor(of: find.text(label), matching: find.byType(CampusSwitchTile));
-    return tester.widget<CampusSwitchTile>(tile).value;
+    final row = find.ancestor(of: find.text(label), matching: find.byType(CampusSettingRow));
+    return tester.widget<Switch>(find.descendant(of: row, matching: find.byType(Switch))).value;
   }
 
   check('360dp 与 1.3 倍字号从更多逐一打开八组设置，滚动到底并回读更改', (tester) async {
@@ -224,11 +228,10 @@ void _settings() {
       await tester.tapWhenReady(find.text(label));
       await tester.see(find.text(first));
       expect(find.descendant(of: find.byType(AppBar), matching: find.text(label)), findsOneWidget);
-      final list = find.byType(ListView).first;
-      final scroll = find.descendant(of: list, matching: find.byType(Scrollable)).first;
       Future<void> reveal(String row) async {
-        await tester.scrollUntilVisible(find.text(row), 350, scrollable: scroll);
+        await tester.ensureVisible(find.text(row));
         await tester.pump();
+        expect(find.text(row).hitTestable(), findsOneWidget);
       }
       switch (label) {
         case '书架':
@@ -266,7 +269,7 @@ void _settings() {
           await tester.until(() => !selected(tester, '仅 Wi-Fi 同步'), '追踪同步限制保存完成');
           expect((await tester.resolve(workspace.maintenancePreferences())).wifiOnly, isFalse);
         case '数据与存储':
-          await tester.see(find.text('总计'));
+          await tester.see(find.byKey(const ValueKey('manga-storage-usage')));
           await reveal('数据库');
           expect(find.text('数据库'), findsOneWidget);
           await reveal('读图缓存上限');
@@ -275,11 +278,16 @@ void _settings() {
           await tester.tapWhenReady(find.text('64 MiB'));
           await tester.see(find.text('64 MiB'));
           expect((await tester.resolve(workspace.moduleSettings())).pageCacheLimitMb, 64);
-          await reveal('清理读图页缓存');
-          await tester.tapWhenReady(find.text('清理读图页缓存'));
+          await tester.tapWhenReady(find.byTooltip('清理读图页缓存'));
           await tester.see(find.text('已释放 0 B'));
-          await reveal('清理封面缓存');
-          await reveal('回收数据库空间');
+          await tester.tap(find.text('已释放 0 B'));
+          await tester.until(() => find.text('已释放 0 B').evaluate().isEmpty, '提示条收起');
+          for (final action in ['清理封面缓存', '回收数据库空间']) {
+            final button = find.byTooltip(action);
+            await tester.ensureVisible(button);
+            await tester.pump();
+            expect(button.hitTestable(), findsOneWidget);
+          }
         case '安全与隐私':
           await tester.tapWhenReady(find.text(first));
           await tester.tapWhenReady(find.text('漫画全程开启'));
@@ -296,17 +304,17 @@ void _settings() {
           expect(saved.descending, isFalse);
           expect(saved.unread, const MangaLibraryPreferences().unread);
       }
-      await reveal(last);
-      expect(find.text(last), findsOneWidget);
       final idle = find.byWidgetPredicate((w) => w is MangaToolPage<Object> && !w.saving);
       await tester.until(() => idle.evaluate().isNotEmpty, '等待「$label」写入和回读完成');
+      await reveal(last);
+      expect(find.text(last), findsOneWidget);
       expect(tester.takeException(), isNull, reason: label);
       await tester.binding.handlePopRoute();
       await tester.see(find.byType(MangaSettingsPage));
     }
   });
 
-  check('设置按分组和关键词筛选，搜索直接进入命中分组并回读摘要', (tester) async {
+  check('逐项匹配设置与同义词，键盘提交定位唯一命中项，返回后回读摘要', (tester) async {
     await open(tester);
     await hub(tester);
     await tester.see(findDotted('从右到左 · 双击 2.0×'));
@@ -323,31 +331,34 @@ void _settings() {
       ('拼音', '高级'), ('密码', '安全与隐私'), ('测速', '浏览与图源'), ('线路', '浏览与图源'),
     ]) {
       await search(query);
-      expect(find.text(section), findsOneWidget);
+      expect(find.textContaining('$section › '), findsWidgets, reason: query);
     }
     await search('无此选项');
     expect(find.text('没有匹配的设置'), findsOneWidget);
     await search('Wi-Fi');
-    expect(find.text('下载'), findsOneWidget);
-    expect(find.text('追踪'), findsOneWidget);
-    expect(find.text('书架'), findsNothing);
+    expect(find.text('仅 Wi-Fi 下载'), findsOneWidget);
+    expect(find.text('仅 Wi-Fi 同步'), findsOneWidget);
+    expect(find.textContaining('书架 › '), findsNothing);
     await search('wifi');
-    await tester.tapWhenReady(find.text('下载'));
+    await tester.tapWhenReady(find.text('下载 › 下载队列'));
+    await tester.see(find.byType(MangaDownloadSettingsPage));
+    expect(find.text('仅 Wi-Fi 下载').hitTestable(), findsOneWidget);
     await tester.tapWhenReady(find.text('仅 Wi-Fi 下载'));
     await tester.until(() => selected(tester, '仅 Wi-Fi 下载'), '下载偏好保存完成');
     await tester.binding.handlePopRoute();
+    await tester.tapWhenReady(find.byTooltip('清空搜索'));
     await tester.see(findDotted('2 GiB · 仅 Wi-Fi'));
 
     await search('常亮');
     await tester.testTextInput.receiveAction(TextInputAction.search);
     await tester.see(find.byType(MangaReaderGlobalSettingsPage));
-    await tester.see(find.text('默认阅读'));
-    final scroll = find.descendant(of: find.byType(ListView), matching: find.byType(Scrollable)).first;
-    await tester.scrollUntilVisible(find.text('双击缩放'), 350, scrollable: scroll);
+    await tester.see(find.text('屏幕常亮').hitTestable());
+    expect(find.text('默认阅读'), findsOneWidget);
     await tester.tapWhenReady(find.text('双击缩放'));
     final idle = find.byWidgetPredicate((w) => w is MangaToolPage<Object> && !w.saving);
     await tester.until(() => idle.evaluate().isNotEmpty, '等待关闭双击缩放写入');
     await tester.binding.handlePopRoute();
+    await tester.tapWhenReady(find.byTooltip('清空搜索'));
     await tester.see(findDotted('从右到左 · 双击缩放已关闭'));
     expect(findDotted('从右到左 · 双击 2.0×'), findsNothing);
   });
@@ -409,10 +420,11 @@ void _settings() {
     final service = runtime.manga;
     Future<void> show(Widget page) async {
       await tester.pumpWidget(MaterialApp(theme: campusTheme(), home: page));
-      await tester.see(find.byType(ListView));
-      final row = find.text(page is MangaMaintenancePage ? '保留最近备份' : '保留份数');
-      final scroll = find.descendant(of: find.byType(ListView), matching: find.byType(Scrollable)).first;
-      await tester.scrollUntilVisible(row, 350, scrollable: scroll);
+      final row = find.text('保留份数');
+      await tester.see(row);
+      await tester.ensureVisible(row);
+      await tester.pump();
+      expect(find.text('备份间隔'), findsOneWidget);
     }
 
     Finder selectedCount(int n) => find.descendant(
@@ -420,7 +432,7 @@ void _settings() {
       matching: find.text('$n 份'),
     );
 
-    await show(MangaMaintenancePage(service: service));
+    await show(MangaMaintenancePage(service: service, runtime: runtime));
     await tester.tapWhenReady(find.text('4 份'));
     await tester.tapWhenReady(find.text('2 份'));
     await tester.see(selectedCount(2));
@@ -433,7 +445,7 @@ void _settings() {
     await tester.see(selectedCount(5));
     expect((await tester.resolve(service.workspace.maintenancePreferences())).backupKeepCount, 5);
 
-    await show(MangaMaintenancePage(service: service));
+    await show(MangaMaintenancePage(service: service, runtime: runtime));
     await tester.see(selectedCount(5));
   });
 

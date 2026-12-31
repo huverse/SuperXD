@@ -32,6 +32,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/endpoint_route_sheet.dart';
+import 'package:superxd/toolbox/manga/manga_parts.dart' show mangaIconTarget;
 import 'package:superxd/toolbox/manga/manga_service.dart';
 
 /// 阅读器切换系统栏时保留下层页面的安全区，窗口变化后重新采样。
@@ -240,14 +241,12 @@ mixin MangaCoverRelayObserver<W extends StatefulWidget> on State<W> {
     super.dispose();
   }
 
-  Widget relaySwitch(ValueChanged<bool> onChanged, {bool inSettings = false}) {
+  Widget relaySwitch(ValueChanged<bool> onChanged) {
     final enabled = _observed.coverRelay.value;
     if (enabled == null) return CampusLoadError(message: '无法核对封面中继设置', onRetry: _reloadRelay);
     return CampusSwitchTile(
-      title: inSettings ? const BalancedText('封面大陆中继') : Text('封面大陆中继', style: Theme.of(context).textTheme.bodyLarge),
-      leading: inSettings ? CampusIcon(CampusIcons.image, color: CampusPalette.of(context).primary) : null,
-      subtitle: inSettings ? const Text('官方图床连不上时使用') : null,
-      contentPadding: inSettings ? null : EdgeInsets.zero,
+      title: Text('封面大陆中继', style: Theme.of(context).textTheme.bodyLarge),
+      contentPadding: EdgeInsets.zero,
       value: enabled, onChanged: (value) {
         if (!value || relayEligibilityCurrent) onChanged(value);
       },
@@ -422,10 +421,18 @@ Future<T?> pushMangaPrivate<T>(BuildContext context, DisplayOrientationPort? dis
 }
 
 class MangaSheet extends StatelessWidget {
-  const MangaSheet({super.key, required this.title, this.leading, required this.child, this.initialMaxFraction = .62});
+  const MangaSheet({
+    super.key,
+    required this.title,
+    this.leading,
+    this.trailing,
+    required this.child,
+    this.initialMaxFraction = .62,
+  });
 
   final String title;
   final Widget? leading;
+  final Widget? trailing;
   final Widget child;
   final double initialMaxFraction;
 
@@ -447,14 +454,18 @@ class MangaSheet extends StatelessWidget {
             children: [
               if (leading case final icon?) ...[icon, const SizedBox(width: CampusGap.medium)],
               Expanded(
-                child: Text(
-                  title,
-                  style: Theme.of(context).textTheme.titleLarge,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
+                child: trailing != null
+                    ? BalancedText(title, style: Theme.of(context).textTheme.titleLarge)
+                    : Text(
+                        title,
+                        style: Theme.of(context).textTheme.titleLarge,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
               ),
+              ?trailing,
               IconButton(
+                constraints: mangaIconTarget,
                 tooltip: '关闭',
                 onPressed: () => Navigator.maybePop(context),
                 icon: const CampusIcon(CampusIcons.close),
@@ -815,6 +826,8 @@ class MangaToolPage<T extends Object> extends StatelessWidget {
     required this.retry,
     required this.content,
     this.saving = false,
+    this.onBack,
+    this.embedded = false,
     this.maxWidth = 720,
   });
 
@@ -823,51 +836,57 @@ class MangaToolPage<T extends Object> extends StatelessWidget {
   final VoidCallback retry;
   final Widget Function(T) content;
   final bool saving;
+  final VoidCallback? onBack;
+  final bool embedded;
   final double maxWidth;
 
   @override
-  Widget build(BuildContext context) => PopScope(
-    canPop: !saving,
-    child: Scaffold(
-      appBar: AppBar(
-        title: Text(title),
-        leading: IconButton(
-          tooltip: '返回',
-          onPressed: saving ? null : () => Navigator.pop(context),
-          icon: const CampusIcon(CampusIcons.back),
-        ),
-      ),
-      body: CampusScrollFade(
-        child: SafeArea(
-          bottom: false,
-          child: Align(
-            alignment: Alignment.topCenter,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: maxWidth),
-              child: FutureBuilder<T>(
-                future: future,
-                builder: (context, snapshot) {
-                  final loading = snapshot.connectionState != ConnectionState.done;
-                  if (!loading && snapshot.hasError) {
-                    return Center(
-                      child: CampusLoadError(message: mangaRemoteError(snapshot.error, '读取失败'), onRetry: retry),
-                    );
-                  }
-                  final data = snapshot.data;
-                  if (data == null) return const Center(child: CampusLoading(label: '读取中'));
-                  return CampusReloadGuard(
-                    loading: loading,
-                    // 滚动渐隐会建立离屏层，避免开关在其中再采样背景。
-                    child: CampusGlassScope(mode: CampusGlassMode.off, capped: false, child: content(data)),
+  Widget build(BuildContext context) {
+    final body = CampusScrollFade(
+      child: SafeArea(
+        bottom: false,
+        child: Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: maxWidth),
+            child: FutureBuilder<T>(
+              future: future,
+              builder: (context, snapshot) {
+                final loading = snapshot.connectionState != ConnectionState.done;
+                if (!loading && snapshot.hasError) {
+                  return Center(
+                    child: CampusLoadError(message: mangaRemoteError(snapshot.error, '读取失败'), onRetry: retry),
                   );
-                },
-              ),
+                }
+                final data = snapshot.data;
+                if (data == null) return const Center(child: CampusLoading(label: '读取中'));
+                return CampusReloadGuard(
+                  loading: loading,
+                  // 滚动渐隐会建立离屏层，避免开关在其中再采样背景。
+                  child: CampusGlassScope(mode: CampusGlassMode.off, capped: false, child: content(data)),
+                );
+              },
             ),
           ),
         ),
       ),
-    ),
-  );
+    );
+    return PopScope(
+      canPop: !saving,
+      child: embedded ? body : Scaffold(
+        appBar: AppBar(
+          title: Text(title),
+          leading: IconButton(
+            constraints: mangaIconTarget,
+            tooltip: '返回',
+            onPressed: saving ? null : onBack ?? () => Navigator.pop(context),
+            icon: const CampusIcon(CampusIcons.back),
+          ),
+        ),
+        body: body,
+      ),
+    );
+  }
 }
 
 Future<T> readMangaData<T>(Future<T> Function() read) async {
@@ -1041,6 +1060,28 @@ Future<Map<String, String>?> showMangaSourceForm(
   return result;
 }
 
+/// 系统选择器和授权回执可能先于宿主恢复。等待只恢复可见性，操作仍须单独复核。
+Future<bool> waitMangaForeground(BuildContext context, MangaService service) async {
+  final route = ModalRoute.of(context);
+  if (route == null || !route.isCurrent) return false;
+  if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+    final resumed = Completer<void>();
+    final listener = AppLifecycleListener(onResume: () {
+      if (!resumed.isCompleted) resumed.complete();
+    });
+    try {
+      await Future.any([resumed.future, route.popped]).timeout(const Duration(minutes: 3));
+    } on TimeoutException {
+      return false;
+    } finally {
+      listener.dispose();
+    }
+  }
+  if (!context.mounted || !route.isCurrent) return false;
+  if (service.mangaPinEnabled && !service.mangaUnlocked && !await service.waitForChallengeUnlock()) return false;
+  return context.mounted && route.isCurrent && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+}
+
 /// 空串专指用本机同步密钥，取消返回 null。等待弹层彻底退出才解除保护。
 Future<String?> showMangaSecretSheet(
   BuildContext context, {
@@ -1049,6 +1090,7 @@ Future<String?> showMangaSecretSheet(
   String? hint,
   DisplayOrientationPort? display,
   bool allowSyncKey = false,
+  bool Function(BuildContext sheet)? canSubmit,
 }) async {
   final owner = Object();
   ModalRoute<Object?>? route;
@@ -1082,7 +1124,7 @@ Future<String?> showMangaSecretSheet(
                   mangaAction(allowSyncKey ? '使用口令' : '导入', CampusIcons.key, () {
                     if (secret.trim().isEmpty) {
                       showCampusToast(sheet, '请填写$label');
-                    } else {
+                    } else if (canSubmit?.call(sheet) ?? true) {
                       Navigator.pop(sheet, secret);
                     }
                   }, primary: true),

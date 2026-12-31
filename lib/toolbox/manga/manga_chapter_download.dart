@@ -39,6 +39,19 @@ Future<bool> confirmMangaRemoveDownload(BuildContext context, {required bool pub
   destructive: true,
 );
 
+Future<bool> confirmMangaDeleteOfflineBook(BuildContext context, {String? title, int? chapters}) {
+  final book = title == null ? '这本漫画' : '《$title》';
+  final count = chapters == null ? '' : '当前 $chapters 章，';
+  return showCampusConfirm(
+    context,
+    title: '删除全书离线？',
+    // 长文案：确认删除整书时说明外部下载和阅读记录的处理范围。
+    message: '删除$book的所有离线副本（$count包括外部目录中的下载），保留阅读记录。',
+    action: '删除',
+    destructive: true,
+  );
+}
+
 /// 只有队列锁内的回执能归因于这次提交。旧工作区成功时不推断新增数量。
 Future<void> enqueueMangaDownloads(
   MangaRemoteWorkspacePort workspace,
@@ -116,14 +129,119 @@ Future<bool> downloadUnreadManga(
 
 enum _AuthAction { authenticate, retry }
 
-typedef _Progress = ({
-  MangaDownloadStatus status,
-  int completed,
-  int total,
-  String instanceId,
-  MangaDownloadFailureReason? reason,
-  String? message,
-});
+/// 详情、更新和队列共用。调用方用 [current] 复核所属服务、列表与任务身份，确认后才可重试。
+Future<bool> confirmMangaDownloadRetry(
+  BuildContext context, {
+  required MangaService service,
+  required MangaService Function() serviceOf,
+  required ToolboxRuntime? runtime,
+  required MangaDownloadTask task,
+  required bool Function() current,
+  required VoidCallback onUnlocked,
+  required ValueChanged<bool> onBusy,
+}) async {
+  final restore = service.restoreRevision;
+  final revision = service.extensionRevision;
+  var lock = service.lockRevision;
+  bool valid() => context.mounted && identical(service, serviceOf()) && revision == service.extensionRevision &&
+      mangaCanAct(context, service, restore, lockRevision: lock) && current();
+  if (!task.needsAttention || !valid()) return false;
+  Future<bool> confirm(String title, String message, String action) async {
+    final ok = await showCampusConfirm(context, title: title, message: message, action: action);
+    return ok && valid();
+  }
+
+  final reason = task.failureReason ?? MangaDownloadFailureReason.other;
+  final verify = reason == MangaDownloadFailureReason.challengeRequired;
+  if (!verify && reason != MangaDownloadFailureReason.unauthorized) {
+    // 限流提示包含队列保存的冷却截止时间。其它原因只用领域枚举的固定文案。
+    final message = reason == MangaDownloadFailureReason.rateLimited ? task.error : null;
+    final title = reason == MangaDownloadFailureReason.other ? '重试前请先核对外部目录' : '下载失败';
+    return confirm(title, message ?? reason.message, '重试下载');
+  }
+  final workspace = service.workspace;
+  final instance = task.instanceId;
+  if (runtime == null || verify && service.challengeBridge == null) {
+    if (verify) service.setNeedsVerification(instance, true);
+    return confirm(reason.message, verify ? '请先到「浏览」完成图源验证。' : '请先到「浏览」更新图源登录信息。', '已处理，重试');
+  }
+  final sources = await showCampusWaiting(context, label: '核对图源', operation: workspace.allSources);
+  if (!context.mounted || !valid()) return false;
+  final source = sources.where((s) => s.instanceId == instance && s.enabled && !s.sourceId.isLocal).firstOrNull;
+  if (source == null) {
+    showCampusToast(context, '图源不可用，请检查图源配置或迁移漫画');
+    return false;
+  }
+  if (verify) service.setNeedsVerification(instance, true);
+  final edit = !verify && source.kind == MangaRuntimeKind.https;
+  if (!verify && !edit) {
+    return confirm('图源需要重新登录', '请先在「浏览」的扩展中更新「${source.name}」的登录信息。', '已处理，重试');
+  }
+  // 保存认证会刷新列表，不能从旧行接着提交。重新打开入口后可直接重试当前实例的任务。
+  final action = await showCampusSheet<_AuthAction>(
+    context: context,
+    builder: (sheet) => MangaSheet(
+      title: verify ? '图源要求验证' : '图源需要重新登录',
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(CampusGap.large),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: CampusGap.small,
+          children: [
+            Text(edit ? '请更新「${source.name}」的认证信息。' : '打开「${source.name}」的目录进行验证。'),
+            mangaAction(
+              edit ? '更新认证' : '进行验证',
+              edit ? CampusIcons.login : CampusIcons.shieldAlert,
+              () => Navigator.pop(sheet, _AuthAction.authenticate),
+            ),
+            mangaAction('已处理，重试', CampusIcons.sync, () => Navigator.pop(sheet, _AuthAction.retry)),
+          ],
+        ),
+      ),
+    ),
+  );
+  if (action == null || !context.mounted || !valid()) return false;
+  if (action == _AuthAction.retry) return true;
+  if (edit) {
+    final config = await showCampusWaiting(
+      context, label: '读取图源配置', operation: () => workspace.editRemoteServer(instance),
+    );
+    if (!context.mounted || !valid()) return false;
+    if (config == null || config.instanceId != instance) {
+      showCampusToast(context, '图源配置不可用');
+      return false;
+    }
+    final saved = await pushMangaPrivate<bool>(
+      context, runtime.displayOrientation, MangaServerEditor(service: service, runtime: runtime, existing: config),
+    );
+    if (saved != true) return false;
+  } else {
+    // 任务不持久化验证地址。由用户前台打开对应实例的目录获取最新验证请求。
+    onBusy(true);
+    try {
+      await mangaManualRead(
+        context,
+        MangaInteraction(serviceOf, instance, source: source, matches: valid),
+        runtime.displayOrientation,
+        () async {
+          if (!valid()) throw const MangaException(MangaErrorCode.cancelled, '操作已取消');
+          await workspace.browseSource(instance);
+        },
+        onUnlocked: () {
+          // 仅原验证结果可以重新授权，后续下载仍须另行确认。
+          lock = service.lockRevision;
+          onUnlocked();
+        },
+      );
+    } finally {
+      if (context.mounted) onBusy(false);
+    }
+    if (!valid()) return false;
+    service.setNeedsVerification(instance, false);
+  }
+  if (!valid()) return false;
+  return confirm('重试下载？', '重新下载本章。', '重试下载');
+}
 
 /// 每个列表只有一个订阅。只给视口中的按钮分配通知器，页进度变化不重建列表。
 class MangaChapterDownloads extends StatefulWidget {
@@ -151,7 +269,7 @@ class MangaChapterDownloads extends StatefulWidget {
 class _DownloadsState extends State<MangaChapterDownloads> {
   StreamSubscription<List<MangaDownloadTask>>? _subscription;
   final _buttons = <_DownloadButtonState>{};
-  final _tasks = <int, _Progress>{};
+  final _tasks = <int, MangaDownloadTask>{};
   Set<int> _published = const {};
   late int _loadedRestore;
   int _generation = 0;
@@ -245,19 +363,16 @@ class _DownloadsState extends State<MangaChapterDownloads> {
       if (task.status == MangaDownloadStatus.cancelled) continue;
       if (widget.mangaId != null && task.mangaId != widget.mangaId) continue;
       if (widget.mangaId != null && task.status == MangaDownloadStatus.published) published.add(task.chapterId);
-      final reason = task.failureReason;
-      _tasks[task.chapterId] = (
-        status: task.status,
-        completed: task.completedPages,
-        total: task.totalPages,
-        instanceId: task.instanceId,
-        reason: reason,
-        // 限流提示包含队列保存的冷却截止时间。其它原因只用领域枚举的固定文案。
-        message: reason == MangaDownloadFailureReason.rateLimited ? task.error : null,
-      );
+      _tasks[task.chapterId] = task;
     }
     for (final button in _buttons) {
-      button.progress.value = _tasks[button.widget.chapterId];
+      final old = button.progress.value;
+      final next = _tasks[button.widget.chapterId];
+      if (identical(old, next)) continue;
+      if (old == null || !old.sameTargetAs(next) || old.completedPages != next?.completedPages ||
+          old.totalPages != next?.totalPages || old.error != next?.error) {
+        button.progress.value = next;
+      }
     }
     final expired = tasks is MangaDownloadSnapshot ? tasks.removedByBook[widget.mangaId] : null;
     if (expired != null || !setEquals(published, _published)) {
@@ -350,7 +465,7 @@ class MangaChapterDownloadButton extends StatefulWidget {
 }
 
 class _DownloadButtonState extends State<MangaChapterDownloadButton> {
-  final progress = ValueNotifier<_Progress?>(null);
+  final progress = ValueNotifier<MangaDownloadTask?>(null);
   late final _DownloadsState _owner;
   bool _hasSnapshot = true;
   bool _busy = false;
@@ -389,7 +504,7 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
     super.dispose();
   }
 
-  MangaDownloadStatus? _status(_Progress? task) {
+  MangaDownloadStatus? _status(MangaDownloadTask? task) {
     final status = task?.status;
     final offline = _hasSnapshot && widget.offline;
     if (widget.authoritativeOffline) {
@@ -400,118 +515,11 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
     return status ?? (offline ? MangaDownloadStatus.published : null);
   }
 
-  bool _waitingForIndex(_Progress? task) => widget.authoritativeOffline &&
+  bool _waitingForIndex(MangaDownloadTask? task) => widget.authoritativeOffline &&
       task?.status == MangaDownloadStatus.published && (!_hasSnapshot || !widget.offline);
 
-  Future<bool> _confirmRetry(
-    MangaService service, _Progress task, bool Function() current, VoidCallback unlocked,
-  ) async {
-    final reason = task.reason ?? MangaDownloadFailureReason.other;
-    final verify = reason == MangaDownloadFailureReason.challengeRequired;
-    if (!verify && reason != MangaDownloadFailureReason.unauthorized) {
-      return showCampusConfirm(
-        context, title: '下载失败', message: task.message ?? reason.message, action: '重试下载',
-      );
-    }
-    final workspace = service.workspace;
-    final instance = task.instanceId;
-    final revision = service.extensionRevision;
-    var lock = service.lockRevision;
-    bool valid() => current() && revision == service.extensionRevision && service.lockRevision == lock;
-    final runtime = _owner.widget.runtime;
-    if (runtime == null || verify && service.challengeBridge == null) {
-      if (verify) service.setNeedsVerification(instance, true);
-      return showCampusConfirm(
-        context,
-        title: reason.message,
-        message: verify ? '请先到「浏览」完成图源验证。' : '请先到「浏览」更新图源登录信息。',
-        action: '已处理，重试',
-      );
-    }
-    final sources = await showCampusWaiting(context, label: '核对图源', operation: workspace.allSources);
-    if (!mounted || !valid()) return false;
-    final source = sources.where((s) => s.instanceId == instance && s.enabled && !s.sourceId.isLocal).firstOrNull;
-    if (source == null) {
-      showCampusToast(context, '图源不可用，请检查图源配置或迁移漫画');
-      return false;
-    }
-    if (verify) service.setNeedsVerification(instance, true);
-    final edit = !verify && source.kind == MangaRuntimeKind.https;
-    if (!verify && !edit) {
-      return showCampusConfirm(
-        context,
-        title: '图源需要重新登录',
-        message: '请先在「浏览」的扩展中更新「${source.name}」的登录信息。',
-        action: '已处理，重试',
-      );
-    }
-    // 保存认证会刷新列表，不能从旧行接着提交。重新打开入口后可直接重试当前实例的任务。
-    final action = await showCampusSheet<_AuthAction>(
-      context: context,
-      builder: (sheet) => MangaSheet(
-        title: verify ? '图源要求验证' : '图源需要重新登录',
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(CampusGap.large),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: CampusGap.small,
-            children: [
-              Text(edit ? '请更新「${source.name}」的认证信息。' : '打开「${source.name}」的目录进行验证。'),
-              mangaAction(
-                edit ? '更新认证' : '进行验证',
-                edit ? CampusIcons.login : CampusIcons.shieldAlert,
-                () => Navigator.pop(sheet, _AuthAction.authenticate),
-              ),
-              mangaAction('已处理，重试', CampusIcons.sync, () => Navigator.pop(sheet, _AuthAction.retry)),
-            ],
-          ),
-        ),
-      ),
-    );
-    if (action == null || !mounted || !valid()) return false;
-    if (action == _AuthAction.retry) return true;
-    if (edit) {
-      final config = await showCampusWaiting(
-        context, label: '读取图源配置', operation: () => workspace.editRemoteServer(instance),
-      );
-      if (!mounted || !valid()) return false;
-      if (config == null || config.instanceId != instance) {
-        showCampusToast(context, '图源配置不可用');
-        return false;
-      }
-      final saved = await pushMangaPrivate<bool>(
-        context, runtime.displayOrientation, MangaServerEditor(service: service, runtime: runtime, existing: config),
-      );
-      if (saved != true) return false;
-    } else {
-      // 任务不持久化验证地址。由用户前台打开对应实例的目录获取最新验证请求。
-      setState(() => _busy = true);
-      await mangaManualRead(
-        context,
-        MangaInteraction(
-          () => _owner.widget.service, instance, source: source, matches: () => valid() && progress.value?.instanceId == instance,
-        ),
-        runtime.displayOrientation,
-        () async {
-          if (!valid()) throw const MangaException(MangaErrorCode.cancelled, '操作已取消');
-          await workspace.browseSource(instance);
-        },
-        onUnlocked: () {
-          // 仅原验证结果可以重新授权，后续下载仍须另行确认。
-          lock = service.lockRevision;
-          unlocked();
-        },
-      );
-      if (!mounted || !valid()) return false;
-      setState(() => _busy = false);
-      service.setNeedsVerification(instance, false);
-    }
-    if (!mounted || !valid()) return false;
-    return showCampusConfirm(context, title: '重试下载？', message: '重新下载本章。', action: '重试下载');
-  }
-
   Future<void> _act(
-    MangaDownloadStatus? status, _Progress? task, MangaService service, int restore, int generation, int id,
+    MangaDownloadStatus? status, MangaDownloadTask? task, MangaService service, int restore, int generation, int id,
   ) async {
     if (!mounted || _checking || _busy) return;
     var currentList = mangaListGuard(context);
@@ -520,7 +528,7 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
     bool canShowResult() => current() && lock == service.lockRevision && _owner._canShowNotice(service, restore);
     bool canAct() => currentList() && canShowResult() && widget.enabled && !_owner._deletes.contains(id) &&
         !_waitingForIndex(progress.value) && _status(progress.value) == status &&
-        task?.instanceId == progress.value?.instanceId && task?.reason == progress.value?.reason &&
+        (task == null ? progress.value == null : task.sameTargetAs(progress.value)) &&
         (status != null || widget.downloadable);
     if (!canAct()) return;
     final workspace = service.workspace;
@@ -542,11 +550,23 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
       if (status == MangaDownloadStatus.failed || status == MangaDownloadStatus.authRequired) {
         _checking = true;
         final revision = service.extensionRevision;
-        final confirmed = await _confirmRetry(service, task!, canAct, () {
-          // 其他章节发布可刷新在屏列表。验证后重取当前行的门禁，再按任务和实例复核。
-          lock = service.lockRevision;
-          currentList = mangaListGuard(context);
-        });
+        final confirmed = await confirmMangaDownloadRetry(
+          context,
+          service: service,
+          serviceOf: () => _owner.widget.service,
+          runtime: _owner.widget.runtime,
+          task: task!,
+          current: canAct,
+          onUnlocked: () {
+            if (!current()) return;
+            // 其他章节发布可刷新在屏列表。验证后重取当前行的门禁，再按任务和实例复核。
+            lock = service.lockRevision;
+            currentList = mangaListGuard(context);
+          },
+          onBusy: (value) {
+            if (current()) setState(() => _busy = value);
+          },
+        );
         if (!confirmed || !mounted || !canAct() || revision != service.extensionRevision) {
           return;
         }
@@ -563,7 +583,7 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
         case MangaDownloadStatus.paused:
           await workspace.resumeDownload(id);
         case MangaDownloadStatus.failed || MangaDownloadStatus.authRequired:
-          await workspace.retryDownload(id);
+          await workspace.retryDownload(id, expected: task!);
         case MangaDownloadStatus.published:
           final startEpoch = _owner._beginDelete(id);
           var refreshed = false;
@@ -603,7 +623,7 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
   }
 
   @override
-  Widget build(BuildContext context) => ValueListenableBuilder<_Progress?>(
+  Widget build(BuildContext context) => ValueListenableBuilder<MangaDownloadTask?>(
     valueListenable: progress,
     builder: (context, task, _) {
       final palette = CampusPalette.of(context);
@@ -621,14 +641,14 @@ class _DownloadButtonState extends State<MangaChapterDownloadButton> {
         MangaDownloadStatus.downloading => (
           '暂停下载',
           MangaProgressRing(
-            progress: task != null && task.total > 0 ? (task.completed / task.total).clamp(0, 1) : 0,
+            progress: task != null && task.totalPages > 0 ? (task.completedPages / task.totalPages).clamp(0, 1) : 0,
             child: const CampusIcon(CampusIcons.pause, size: 20),
           ),
         ),
         MangaDownloadStatus.paused => ('继续下载', const CampusIcon(CampusIcons.resume, size: 20)),
         MangaDownloadStatus.verifying || MangaDownloadStatus.archiving =>
           (status == MangaDownloadStatus.verifying ? '校验中' : '打包中', const CampusLoader(size: 20)),
-        MangaDownloadStatus.failed || MangaDownloadStatus.authRequired => switch (task?.reason) {
+        MangaDownloadStatus.failed || MangaDownloadStatus.authRequired => switch (task?.failureReason) {
           MangaDownloadFailureReason.unauthorized => ('重新登录图源', CampusIcon(CampusIcons.login, size: 20, color: palette.attentionText)),
           MangaDownloadFailureReason.challengeRequired => ('验证图源', CampusIcon(CampusIcons.shieldAlert, size: 20, color: palette.attentionText)),
           _ => ('重试下载', CampusIcon(CampusIcons.sync, size: 20, color: palette.danger)),

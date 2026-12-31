@@ -533,11 +533,13 @@ enum MangaDownloadFailureReason {
   challengeRequired(MangaErrorCode.challengeRequired, '图源要求验证'),
   noSpace(MangaErrorCode.noSpace, '离线空间不足，请清理或调高配额'),
   rateLimited(MangaErrorCode.rateLimited, '图源限流，请稍后重试'),
+  network(MangaErrorCode.network, '网络连接失败，请检查网络后重试'),
   timeout(MangaErrorCode.timeout, '下载超时'),
   restricted(MangaErrorCode.restricted, '图源访问受限'),
   corrupt(MangaErrorCode.corrupt, '下载内容不完整或格式异常'),
   externalStorageUnavailable(MangaErrorCode.externalStorageUnavailable, '外部存储目录不可用，请检查授权'),
   conflict(MangaErrorCode.conflict, '外部目录已有同名章节'),
+  writeUnknown(MangaErrorCode.writeUnknown, '外部写入未确认，请先核对目录'),
   other(null, '下载失败，请检查图源和剩余空间');
 
   const MangaDownloadFailureReason(this._code, this.message);
@@ -548,12 +550,14 @@ enum MangaDownloadFailureReason {
       values.firstWhere((item) => item._code == code, orElse: () => other);
 
   static MangaDownloadFailureReason? _fromStored(MangaDownloadStatus status, String? error) {
-    if (status == MangaDownloadStatus.authRequired) return unauthorized;
     if (status != MangaDownloadStatus.failed || error == null) return null;
+    if (error.startsWith(_unsavedPrefix)) error = error.substring(_unsavedPrefix.length);
     if (error.startsWith(_retryPrefix)) return rateLimited;
     return values.firstWhere((item) => item.message == error, orElse: () => other);
   }
 }
+
+const _unsavedPrefix = '无法保存任务状态，请检查存储空间。';
 
 /// 读后删除时随队列广播本批实际移除的索引。清空终态后任务列表可能完全不变。
 final class MangaDownloadSnapshot extends UnmodifiableListView<MangaDownloadTask> {
@@ -598,8 +602,43 @@ final class MangaDownloadTask {
   final MangaDownloadFailureReason? _failureReason;
 
   String? get error => _error ?? _failureReason?.message;
-  MangaDownloadFailureReason? get failureReason =>
-      _failureReason ?? MangaDownloadFailureReason._fromStored(status, _error);
+  MangaDownloadFailureReason? get failureReason => status == MangaDownloadStatus.authRequired
+      ? MangaDownloadFailureReason.unauthorized
+      : _failureReason ?? MangaDownloadFailureReason._fromStored(status, _error);
+
+  bool get isFinished => status == MangaDownloadStatus.published || status == MangaDownloadStatus.cancelled;
+  bool get needsAttention => status == MangaDownloadStatus.authRequired || status == MangaDownloadStatus.failed;
+
+  bool _sameChapter(MangaDownloadTask latest) =>
+      chapterId == latest.chapterId && mangaId == latest.mangaId && instanceId == latest.instanceId;
+
+  bool sameUnfinishedAs(MangaDownloadTask? latest) =>
+      latest != null && _sameChapter(latest) && !isFinished && !latest.isFinished;
+
+  bool sameTargetAs(MangaDownloadTask? latest) => latest != null && _sameChapter(latest) &&
+      status == latest.status && failureReason == latest.failureReason &&
+      (!needsAttention || updatedAt == latest.updatedAt);
+
+  /// 旧版外部发布丢失回执也会留下 other 的固定提示，只允许单项核对。
+  bool get canBatchRetry {
+    if (status != MangaDownloadStatus.failed) return false;
+    final reason = failureReason;
+    if (reason == null || error != reason.message) return false;
+    return reason == MangaDownloadFailureReason.timeout ||
+        reason == MangaDownloadFailureReason.corrupt || reason == MangaDownloadFailureReason.network;
+  }
+
+  /// 后续调序可能将这条内存快照落库，重开后仍须保留相同引导和批量重试限制。
+  MangaDownloadTask unsavedFailure() {
+    final reason = failureReason ?? MangaDownloadFailureReason.other;
+    final message = reason == MangaDownloadFailureReason.rateLimited ? error ?? reason.message : reason.message;
+    return copyWith(
+      status: status == MangaDownloadStatus.authRequired ? status : MangaDownloadStatus.failed,
+      failureReason: reason,
+      error: '$_unsavedPrefix$message',
+      updatedAt: DateTime.now().toUtc(),
+    );
+  }
 
   bool get running => switch (status) {
     MangaDownloadStatus.queued ||
@@ -636,6 +675,40 @@ final class MangaDownloadTask {
     failureReason: clearError ? null : failureReason ?? (error == null ? _failureReason : null),
     updatedAt: updatedAt ?? this.updatedAt,
   );
+}
+
+/// [人工决策-2026-12-31 22:15:35] 调序以未结束任务为单位，终态槽位固定。乐观更新和锁内提交共用相同规则。
+List<MangaDownloadTask> moveMangaDownloadOrder(List<MangaDownloadTask> tasks, int chapterId, int delta) {
+  final active = tasks.where((task) => !task.isFinished).toList();
+  final from = active.indexWhere((task) => task.chapterId == chapterId);
+  if (from < 0) return tasks;
+  final to = (from + delta).clamp(0, active.length - 1);
+  if (from == to) return tasks;
+  active.insert(to, active.removeAt(from));
+  return _fillDownloadSlots(tasks, active);
+}
+
+List<MangaDownloadTask> groupMangaDownloadOrder(List<MangaDownloadTask> tasks, int mangaId, {required bool toTop}) {
+  final book = <MangaDownloadTask>[];
+  final others = <MangaDownloadTask>[];
+  for (final task in tasks) {
+    if (task.isFinished) continue;
+    (task.mangaId == mangaId ? book : others).add(task);
+  }
+  if (book.isEmpty || others.isEmpty) return tasks;
+  return _fillDownloadSlots(tasks, toTop ? [...book, ...others] : [...others, ...book]);
+}
+
+List<MangaDownloadTask> _fillDownloadSlots(List<MangaDownloadTask> tasks, List<MangaDownloadTask> active) {
+  List<MangaDownloadTask>? result;
+  var next = 0;
+  for (final (i, slot) in tasks.indexed) {
+    if (slot.isFinished) continue;
+    final task = active[next++];
+    if (task.chapterId == slot.chapterId) continue;
+    (result ??= tasks.toList())[i] = task.copyWith(position: slot.position);
+  }
+  return result ?? tasks;
 }
 
 /// 保存到私有章节的有界清单。只接受已经校验的声明，绝不写入原始地址、请求头或种子文本。
