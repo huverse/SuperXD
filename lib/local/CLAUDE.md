@@ -58,7 +58,7 @@
 - manga_sidecar_codec.dart 用 SXDS1 绑定标准包摘要，口令或同步密钥独立派生，认证后限量解压。manga_sidecar_test.dart 守护往返、篡改、限额与合并。
 - manga_sync_vault.dart 将 WebDAV 配置存入 superxd_manga_sync，主密钥存入 superxd_manga_keys 的 record，损坏时报错，恢复码校验见 domain 的 MangaSyncKey。移除 WebDAV 配置保留密钥。
 - 漫画密码的加盐摘要仅存于 superxd_manga_keys 的 manga_pin。重置同步密钥只删 record，关闭密码锁只删 manga_pin。安全库或续读卡返回时授权已失效则恢复原记录并撤下续读卡。清除工具数据时一起清除。
-- manga_m5_database.dart 读取追踪记录时规范化旧 MangaBaka 地址，保留备份原值。维护 manga_maintenance_pref 单行偏好与更新游标，manga_track_intent 按书和服务合并待同步进度，回读失败时移至队尾，解绑或更换作品时清除。v16 的 verification 随意向保存日期与同次提交字段的预期值，核实后保留在途新增进度，见 manga_heatmap_test.dart。以上数据和授权均不随标准包交换。
+- manga_m5_database.dart 读取追踪记录时规范化旧 MangaBaka 地址，保留备份原值。维护 manga_maintenance_pref 单行偏好与更新游标，manga_track_intent 按书和服务合并待同步进度，回读失败时移至队尾，解绑或更换作品时清除。v16 的 verification 保存日期与同次提交字段的预期值，升级时为缺少预期值的旧版 unknown 标记 legacyManualVerify，核实后保留在途新增进度，见 manga_heatmap_test.dart。以上数据和授权均不随标准包交换。
 - manga_m5_database.dart 经 manga_library_summary 单次汇总在架书目及可见章节，完读要求有章节且无未读章。与每日阅读分开加载，见 manga_heatmap_test.dart 和 manga_database_test.dart。
 - manga_m5_database.dart 分别读取标准备份与侧车的系统交付时间。侧车时间独立保存在 manga_app_pref，manga_database.dart 在事务中保留最新值，见 manga_sidecar_test.dart。
 - manga_reading_daily 按校园日界保留最近 366 个阅读日，随清空历史清除。旧历史按章将时长与页码计入末次阅读日。日增量和完成时的追踪意向与进度同事务，隐身不写入。

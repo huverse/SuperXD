@@ -1,6 +1,7 @@
 part of 'package:superxd/local/manga_database.dart';
 
 const _verificationColumn = 'verification TEXT';
+const _legacyManualVerify = '{"legacyManualVerify":true}';
 
 const _m5Schema = [
   '''CREATE TABLE IF NOT EXISTS manga_reading_daily(
@@ -121,6 +122,7 @@ typedef MangaTrackerVerification = ({
 
 typedef MangaTrackerIntent = ({
   int mangaId, int trackerId, double targetChapter, MangaTrackerSyncState state, MangaTrackerVerification? verification,
+  bool legacyManualVerify,
 });
 
 extension MangaM5Database on MangaDatabase {
@@ -293,9 +295,10 @@ extension MangaM5Database on MangaDatabase {
   Future<List<MangaTrackerEntryView>> trackerEntries(int mangaId) async {
     final rows = await raw.rawQuery(
       '''
-      SELECT t.*, i.state FROM manga_track t LEFT JOIN manga_track_intent i USING(manga_id,tracker_id)
+      SELECT t.*, i.state, i.verification=? AS legacy_manual_verify
+      FROM manga_track t LEFT JOIN manga_track_intent i USING(manga_id,tracker_id)
       WHERE t.manga_id=? AND t.tracker_id BETWEEN 1 AND 12 ORDER BY t.tracker_id''',
-      [mangaId],
+      [_legacyManualVerify, mangaId],
     );
     DateTime? date(int value) =>
         value > 0 && value <= 8640000000000000 ? DateTime.fromMillisecondsSinceEpoch(value, isUtc: true) : null;
@@ -320,6 +323,7 @@ extension MangaM5Database on MangaDatabase {
         finishedAt: date(track.finishedReadingDate),
         private: track.private,
         syncState: MangaTrackerSyncState.values.byName(row['state'] as String? ?? 'synced'),
+        legacyManualVerify: row['legacy_manual_verify'] == 1,
       );
     }).toList();
   }
@@ -415,11 +419,12 @@ extension MangaM5Database on MangaDatabase {
     trackerId: row['tracker_id'] as int,
     targetChapter: (row['target_chapter'] as num).toDouble(),
     state: MangaTrackerSyncState.values.byName(row['state'] as String),
+    legacyManualVerify: row['verification'] == _legacyManualVerify,
     verification: _verification(row['verification'] as String?),
   );
 
   static MangaTrackerVerification? _verification(String? encoded) {
-    if (encoded == null) return null;
+    if (encoded == null || encoded == _legacyManualVerify) return null;
     final data = jsonDecode(encoded) as Map<String, Object?>;
     if (data['start'] == null && data['finish'] == null) throw const FormatException('待核对日期缺失');
     return (
@@ -470,7 +475,8 @@ extension MangaM5Database on MangaDatabase {
     }
     await raw.delete(
       'manga_track_intent',
-      where: 'manga_id=? AND tracker_id=?${throughChapter == null ? '' : ' AND target_chapter<=?'}',
+      where: 'manga_id=? AND tracker_id=?${throughChapter == null ? '' : ' AND target_chapter<=?'}'
+          '${throughChapter != null && !verified ? ' AND verification IS NULL' : ''}',
       whereArgs: [mangaId, trackerId, ?throughChapter],
     );
   }

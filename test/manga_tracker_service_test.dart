@@ -262,6 +262,13 @@ void main() {
     ));
     expect(result.message, contains('私密'));
     expect(result.outcome, MangaWriteOutcome.unknown);
+    // 旧版确认不能绕过新版写前保存的字段核对。
+    expect((await workspace.trackerEntries(mangaId)).single.legacyManualVerify, isFalse);
+    await expectLater(
+      workspace.syncTrackerEntry(mangaId, _baka, draft: const MangaTrackerUpdateDraft(confirmedLegacyMediaId: 11)),
+      throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.conflict)),
+    );
+    expect((await workspace.trackerEntries(mangaId)).single.syncState, MangaTrackerSyncState.unknown);
     Future<MangaWriteOutcome> pull() async => (await workspace.syncTrackerEntry(mangaId, _baka)).outcome;
     data['is_private'] = true;
     expect(await pull(), MangaWriteOutcome.unknown);

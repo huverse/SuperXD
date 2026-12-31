@@ -103,7 +103,7 @@ class _TrackersState extends State<_TrackerList> {
     if (widget.book case final book?) {
       final latest = (await workspace.trackerEntries(book.id)).where((r) => r.provider == provider).firstOrNull;
       if (latest?.mediaId != entry?.mediaId || latest?.libraryId != entry?.libraryId ||
-          latest?.syncState != entry?.syncState) {
+          latest?.syncState != entry?.syncState || latest?.legacyManualVerify != entry?.legacyManualVerify) {
         return false;
       }
     }
@@ -228,10 +228,20 @@ class _TrackersState extends State<_TrackerList> {
     return '已绑定追踪记录';
   }
 
-  Future<String?> _sync(MangaTrackerEntryView entry, MangaTrackerAccountSummary? account, {bool push = false}) async {
+  Future<String?> _sync(MangaTrackerEntryView entry, MangaTrackerAccountSummary? account,
+      {bool push = false, bool confirmLegacy = false}) async {
     final current = _guard();
     MangaTrackerUpdateDraft? draft;
-    if (push) {
+    if (confirmLegacy) {
+      final confirmed = await showCampusConfirm(
+        context,
+        title: '已在 ${entry.provider.displayName} 核对旧版推送？',
+        message: '请核对日期、私密等设置。确认后采用远端记录，保留更高的待同步进度。',
+        action: '确认已核对',
+      );
+      if (!current() || !confirmed) return null;
+      draft = MangaTrackerUpdateDraft(confirmedLegacyMediaId: entry.mediaId);
+    } else if (push) {
       draft = await showCampusSheet<MangaTrackerUpdateDraft>(
         context: context,
         builder: (_) => _Edit(entry: entry),
@@ -452,7 +462,9 @@ class _TrackersState extends State<_TrackerList> {
                   button('搜索并绑定', CampusIcons.search, () => _bind(provider, account))
                 else ...[
                   button('拉取进度', CampusIcons.download, () => _sync(entry, account)),
-                  if (entry.syncState != MangaTrackerSyncState.unknown)
+                  if (entry.legacyManualVerify)
+                    button('已核对', CampusIcons.check, () => _sync(entry, account, confirmLegacy: true))
+                  else if (entry.syncState != MangaTrackerSyncState.unknown)
                     button('编辑并推送', CampusIcons.send, () => _sync(entry, account, push: true)),
                 ],
               ],

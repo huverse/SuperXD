@@ -21,6 +21,7 @@ import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
 import 'package:superxd/local/manga_tachibk_codec.dart';
+import 'package:superxd/local/manga_tracker_vault.dart';
 
 class _Network implements NetworkPolicy {
   NetworkMode mode = NetworkMode.online;
@@ -48,6 +49,21 @@ void main() {
   late _Network policy;
   late List<http.Request> requests;
   late http.Response Function(http.Request) handle;
+  late MemoryMangaTrackerVault trackerVault;
+
+  Future<void> openWorkspace() async {
+    workspace = await openMangaGatewayWorkspace(
+      base,
+      network: policy,
+      vault: MemoryMangaRemoteVault(),
+      trackerVault: trackerVault,
+      client: MockClient((request) async {
+        requests.add(request);
+        return handle(request);
+      }),
+    );
+    addTearDown(workspace.close);
+  }
 
   setUp(() async {
     base = await Directory.systemTemp.createTemp('manga-m6-track-');
@@ -57,16 +73,8 @@ void main() {
     policy = _Network();
     requests = [];
     handle = (_) => http.Response('', 500);
-    workspace = await openMangaGatewayWorkspace(
-      base,
-      network: policy,
-      vault: MemoryMangaRemoteVault(),
-      client: MockClient((request) async {
-        requests.add(request);
-        return handle(request);
-      }),
-    );
-    addTearDown(workspace.close);
+    trackerVault = MemoryMangaTrackerVault();
+    await openWorkspace();
   });
 
   http.Response direct(http.Request req, {int? progress, Map<String, Object?>? dates}) {
@@ -328,6 +336,78 @@ void main() {
       expect((await workspace.trackerEntries(book)).single.startedAt, isNull);
     });
   }
+
+  test('AniList v15 未知推送不能凭章号清除或重发，人工核对后仅推进新增进度', () async {
+    var progress = 3;
+    handle = (req) => direct(req, progress: progress, dates: {
+      'startedAt': {'year': 2026, 'month': 1, 'day': null}, 'private': false,
+    });
+    final dir = await Directory('${base.path}/local/书名/第6话').create(recursive: true);
+    await File('test/fixtures/manga_native/page.png').copy('${dir.path}/1.png');
+    await workspace.scanLocal();
+    final book = (await workspace.library()).single.id;
+    await workspace.connectTrackerToken(_ani, _token);
+    await workspace.bindTracker(book, (await workspace.searchTracker(_ani, '书目')).single);
+    await workspace.saveMaintenancePreferences(const MangaMaintenancePreferences(autoTrack: true, wifiOnly: false));
+    await workspace.close();
+    final db = await openDatabase('${base.path}/manga.db');
+    try {
+      await db.execute('ALTER TABLE manga_track_intent DROP COLUMN verification');
+      await db.insert('manga_track_intent', {
+        'manga_id': book, 'tracker_id': _ani.syncId, 'target_chapter': 3, 'state': 'unknown', 'updated_at': 1,
+      });
+      await db.setVersion(15);
+    } finally {
+      await db.close();
+    }
+    await openWorkspace();
+    requests.clear();
+    Future<void> checkUnknown() async {
+      final entry = (await workspace.trackerEntries(book)).single;
+      expect(entry.syncState, MangaTrackerSyncState.unknown);
+      expect(entry.legacyManualVerify, isTrue);
+      expect(requests.where((r) => r.body.contains('SaveMediaListEntry')), isEmpty);
+    }
+    await checkUnknown();
+    expect((await workspace.syncTrackerEntry(book, _ani)).outcome, MangaWriteOutcome.unknown);
+    await checkUnknown();
+    expect(await workspace.flushTrackerIntents(), 0);
+    await checkUnknown();
+    await expectLater(
+      workspace.syncTrackerEntry(book, _ani, draft: const MangaTrackerUpdateDraft(confirmedLegacyMediaId: 8)),
+      throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.conflict)),
+    );
+    await checkUnknown();
+    progress = 4;
+    expect((await workspace.syncTrackerEntry(book, _ani)).outcome, MangaWriteOutcome.unknown);
+    await checkUnknown();
+
+    final chapter = (await workspace.chapters(book)).single.id;
+    final session = await workspace.openChapter(chapter);
+    addTearDown(() async => session.onClose?.call());
+    await workspace.commitReadingProgress(MangaReaderProgressCommit(
+      chapterId: chapter,
+      anchor: MangaChapterAnchor(pageIndex: 0, revision: session.revision, sequence: 1),
+      readAt: DateTime.utc(2026, 1, 7).millisecondsSinceEpoch,
+      readDuration: 1000,
+      completed: true,
+    ));
+    expect(await workspace.flushTrackerIntents(), 0);
+    await checkUnknown();
+    final result = await workspace.syncTrackerEntry(book, _ani, draft: const MangaTrackerUpdateDraft(
+      confirmedLegacyMediaId: 7,
+    ));
+    expect(result.outcome, MangaWriteOutcome.applied);
+    expect(result.message, '已核对');
+    expect(result.entry!.legacyManualVerify, isFalse);
+    expect(result.entry!.syncState, MangaTrackerSyncState.pending);
+    expect(result.entry!.lastChapterRead, 4);
+    expect(requests.where((r) => r.body.contains('SaveMediaListEntry')), isEmpty);
+    expect(await workspace.flushTrackerIntents(), 1);
+    final write = requests.singleWhere((r) => r.body.contains('SaveMediaListEntry'));
+    expect(jsonDecode(write.body)['variables'], {'id': 8, 'mediaId': 7, 'progress': 6});
+    expect((await workspace.trackerEntries(book)).single.syncState, MangaTrackerSyncState.synced);
+  });
 
   test('AniList 日期生效而私密未生效，普通拉取和维护均只核对，不重发', () async {
     final values = <String, Object?>{'startedAt': null, 'private': false, 'score': 80};

@@ -61,7 +61,7 @@
 - _coverRevisions 按图源有界保留，撤权后失效。resolveRemoteCover 合并相同请求，最后一个订阅者离开时取消。前台浏览可取图，仅限已下载只读缓存。无痕命中不续期，未命中交付内存缩略图。普通单书同步经 mangaCoverPath 核验后补齐缺失或失效封面，失败保留书目。并发换图见 manga_gateway_workspace_test.dart。
 - resolvePluginIcon 复用封面调度与取消，仅接受已绑定仓库的有效签名条目，刷新或移除时撤销。manga_remote_http.dart 的 pluginIcon 检查 mangaBrowse 和 mangaExtensions，与 extensionFile 共用无凭据的公网 HTTPS 逐跳校验。安装和缓存测试见 manga_plugin_icon_test.dart。
 - manga_tracker_service.dart 处理六家直连追踪。验证账号后才保存令牌，授权挑战限时单用，仅接受本应用回调。MangaBaka 的个人令牌与 OAuth 使用不同请求头。自动追踪先回读，禁止创建收藏或回退进度，结果未知留待核对。见 manga_tracker_service_test.dart。
-- manga_tracker_service.dart 与浏览器授权共用客户端 ID 校验。手动推送基于最新远端记录逐项合成日期，清空按服务编码。写后回读、拉取和维护共用待核对字段与章号，未核实不重发，见 manga_m6_trackers_test.dart。
+- manga_tracker_service.dart 与浏览器授权共用客户端 ID 校验。手动推送基于最新远端记录逐项合成日期，清空按服务编码。写后回读、拉取和维护共用待核对字段与章号。旧版待核对意向仅在用户确认对应作品后按远端进度解除，见 manga_m6_trackers_test.dart。
 - manga_enhanced_tracker.dart 复用自托管实例绑定与凭据回写章节进度，见 manga_m6_trackers_test.dart。
 - manga_webdav_sync.dart 经 CampusHttp 访问同源 HTTPS 或局域网 HTTP 目录，不跟随重定向。只保留一份 SXDW1 加密快照与公开计数清单。远端清单缺少有效时间或计数时摘要未知，版本复核独立保留。限制见 _snapshotLimit，优先强 ETag 和条件写入。显式兼容模式预检密文，条件头被拒后仅允许手动再次比对再降级，写后逐字节回读。快照已确认时保留同步结果，并单独报告本机记录或排程故障。见 manga_webdav_sync_test.dart。
 - manga_background_runner.dart 先读维护快照，启用且到期才经所有权协调器开库。前台借用工作区，交还时只打断本轮。停机和交接见 manga_background_sync_test.dart。

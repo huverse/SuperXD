@@ -929,6 +929,9 @@ mixin _TrackerService on _ExtensionService {
     });
     final editsDates = draft != null && (draft.editsStart || draft.editsFinish);
     if (editsDates && !provider.supportsDates) throw _restricted;
+    final confirmed = draft?.confirmedLegacyMediaId;
+    final legacy = before?.legacyManualVerify == true;
+    if (confirmed != null && (!legacy || push || confirmed != local.mediaId)) throw _changed;
     final pending = before?.verification;
     final remote = await _fetchTrack(call, local, verify: pending);
     final target =
@@ -950,10 +953,6 @@ mixin _TrackerService on _ExtensionService {
       return MangaTrackerSyncOutcome(outcome: MangaWriteOutcome.rejected, entry: stored, message: message);
     }
 
-    // 绑定、阅读和回读都不创建远端收藏。没有对应记录时须由用户手动推送。
-    if (remote == null && pending == null && (!push || automatic)) {
-      return failed(before?.targetChapter ?? -1, '远端尚无记录，请手动推送');
-    }
     Future<MangaTrackerSyncOutcome> save(MangaTrackerEntryView entry, {bool verified = false}) async {
       final stored = await _gate(() async {
         _checkTracker(call);
@@ -962,7 +961,7 @@ mixin _TrackerService on _ExtensionService {
         await _db.clearTrackerIntent(mangaId, trackerId, throughChapter: entry.lastChapterRead, verified: verified);
         return _entry(mangaId, provider);
       }, write: true);
-      return MangaTrackerSyncOutcome(outcome: MangaWriteOutcome.applied, entry: stored, message: '已同步');
+      return MangaTrackerSyncOutcome(outcome: MangaWriteOutcome.applied, entry: stored, message: legacy ? '已核对' : '已同步');
     }
 
     MangaTrackerSyncOutcome unconfirmed(MangaTrackerVerification expected, MangaTrackerEntryView? checked) =>
@@ -974,10 +973,23 @@ mixin _TrackerService on _ExtensionService {
               : '推送结果待核对，请先拉取',
         );
 
+    // 旧版只留下章号，拉取、维护和普通推送均不能代替用户核对。
+    if (legacy) {
+      if (confirmed != null && remote != null) return save(remote, verified: true);
+      return MangaTrackerSyncOutcome(
+        outcome: MangaWriteOutcome.unknown,
+        entry: local,
+        message: remote == null ? '请先在追踪服务补齐记录' : '请到追踪服务核对旧版推送，再点「已核对」',
+      );
+    }
     // 普通拉取和后台维护没有编辑草稿。只核对写前持久化的字段，不自动补发。
     if (pending != null) {
       if (remote == null || !_matches(remote, pending)) return unconfirmed(pending, remote);
       return save(remote.copyWith(lastChapterRead: pending.chapter), verified: true);
+    }
+    // 绑定、阅读和回读都不创建远端收藏。没有对应记录时须由用户手动推送。
+    if (remote == null && (!push || automatic)) {
+      return failed(before?.targetChapter ?? -1, '远端尚无记录，请手动推送');
     }
     if (!push) {
       if (whole &&

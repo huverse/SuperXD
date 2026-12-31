@@ -321,7 +321,14 @@ final class MangaDatabase {
             await _addColumns(database, 'manga', const [_chapterFilterColumn]);
             await _install(database, _chapterFilterSchema);
           }
-          if (from < 16) await _addColumns(database, 'manga_track_intent', const [_verificationColumn]);
+          if (from < 16) {
+            await _addColumns(database, 'manga_track_intent', const [_verificationColumn]);
+            // 旧版没有保存日期、私密等预期值，无法用章号证明整次推送已生效。
+            await database.update(
+              'manga_track_intent', {'verification': _legacyManualVerify},
+              where: "state='unknown' AND verification IS NULL",
+            );
+          }
         },
       ),
     );

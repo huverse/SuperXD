@@ -173,6 +173,7 @@ final class MangaTrackerEntryView {
     this.finishedAt,
     this.private = false,
     this.syncState = MangaTrackerSyncState.synced,
+    this.legacyManualVerify = false,
   });
 
   final int mangaId;
@@ -189,6 +190,7 @@ final class MangaTrackerEntryView {
   final DateTime? finishedAt;
   final bool private;
   final MangaTrackerSyncState syncState;
+  final bool legacyManualVerify;
   bool get preservedOnly => !provider.supportsSync;
 
   MangaTrackerEntryView copyWith({
@@ -219,6 +221,7 @@ final class MangaTrackerEntryView {
     finishedAt: replaceDates ? finishedAt : finishedAt ?? this.finishedAt,
     private: private ?? this.private,
     syncState: syncState ?? this.syncState,
+    legacyManualVerify: legacyManualVerify,
   );
 }
 
@@ -233,6 +236,7 @@ final class MangaTrackerUpdateDraft {
     this.clearStartedAt = false,
     this.clearFinishedAt = false,
     this.private,
+    this.confirmedLegacyMediaId,
   }) : assert(!clearStartedAt || startedAt == null),
        assert(!clearFinishedAt || finishedAt == null);
 
@@ -244,6 +248,9 @@ final class MangaTrackerUpdateDraft {
   final bool clearStartedAt;
   final bool clearFinishedAt;
   final bool? private;
+
+  /// 用户已在追踪服务核对旧版推送，仅允许拉取对应作品的记录。
+  final int? confirmedLegacyMediaId;
 
   bool get editsStart => clearStartedAt || startedAt != null;
   bool get editsFinish => clearFinishedAt || finishedAt != null;
