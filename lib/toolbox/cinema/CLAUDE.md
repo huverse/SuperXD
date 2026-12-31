@@ -11,7 +11,7 @@
 - anime_ui_kit.dart 统一 AnimeTabs 对比度、版式菜单、骨架与状态反馈。推荐、追番、历史、搜索共用自动翻页判定与失败页尾。AnimeEdgeStrip 和详情分栏按页裁剪，翻页经过的未访问栏只画骨架。anime_poster_card.dart 共用海报与骨架的密度断点，管理奖牌、多选和读屏。取图授权与片名独立，等待图片期间只画渐变。
 - anime_shelf.dart 定义筛选、分页与批量结果。追加失败保留原游标和内容，补选与自动追加互斥。anime_service.dart 按状态和历史范围缓存货架，推荐与搜索共用本机版式，仅看已下载和隐藏续播只保留在会话内。
 - anime_restore_guide.dart 管恢复向导，anime_storage_page.dart 显示离线和封面占用、清理图片缓存。anime_follow_sheet.dart 管追番编辑弹层。插件中心地址由 anime_ui_ports.dart 可选注入。
-- anime_ui_collection.dart 守护历史重置、离线复核、跨栏搜索和多选翻页。anime_ui_detail.dart、anime_ui_detail_follow.dart 和 anime_ui_timeline.dart 覆盖切栏、进度回读与同步。
+- anime_ui_collection.dart 守护历史重置、跨栏搜索退出时的离线货架、追番写入后续查和多选翻页。anime_ui_detail.dart、anime_ui_detail_follow.dart 和 anime_ui_timeline.dart 覆盖切栏、播放返回时的进度失效与同步。
 - anime_ui_source.dart 守护选集季归属。图搜片名和长按弹层见 anime_ui_image.dart 与 anime_ui_discover.dart。
 - anime_ui_kit_test.dart 守护海报与骨架、目录错误、路由撤回、追番与历史货架，以及纯封面布局写出 SXDW1 时兼容旧端。
 - 切换模式或栏目会取消续播准备。关闭开关时按工作区撤回动漫路由，保留覆盖其上的漫画页面。见 anime_app_integration_test.dart。

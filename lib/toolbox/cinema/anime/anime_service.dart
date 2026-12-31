@@ -182,13 +182,11 @@ class AnimeService extends ChangeNotifier {
         await showCampusNotice(context, '当前版本尚未接入动漫播放器。', title: '暂时无法播放');
         return;
       }
-      _playing = null;
       if (_closing == null) _refreshSettings();
       if (_closing == null && !settings.incognito) {
-        await _run('refresh_progress', () async {
-          // 切集、连播或跨日续播都可能改变原有键的排序。保留已展开的页数，重算下一页边界。
-          await _reloadHistory();
-        }, write: false);
+        // _run 入队时同步通知分集独立回读。即使历史列表失败也不能沿用起播前的快照。
+        _historyRevision++;
+        await _run('refresh_progress', () => _reloadHistory(advanceRevision: false), write: false);
       }
     } catch (error, stack) {
       campusLog('[Anime] action=play errorType=${error.runtimeType}\n$stack');
@@ -428,9 +426,9 @@ class AnimeService extends ChangeNotifier {
     await _refreshOverview();
   }
 
-  Future<void> _reloadHistory() async {
+  Future<void> _reloadHistory({bool advanceRevision = true}) async {
     await _history.read(_readHistory, keepPages: true);
-    await _refreshRecent();
+    await _refreshRecent(advanceRevision: advanceRevision);
     _stats = await _workspace.stats();
   }
 
@@ -813,8 +811,8 @@ class AnimeService extends ChangeNotifier {
     await _refreshRecent();
   });
 
-  Future<void> _refreshRecent() async {
-    _historyRevision++;
+  Future<void> _refreshRecent({bool advanceRevision = true}) async {
+    if (advanceRevision) _historyRevision++;
     final rows = await _workspace.listContinueWatching(AnimeShelf.pageSize);
     _recentHistory = List.unmodifiable(rows.take(10));
     final seen = <String>{};

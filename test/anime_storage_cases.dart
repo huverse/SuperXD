@@ -664,6 +664,44 @@ void animeStorageTests() {
       expect(timeline['bgm:301']!.resume, isNull);
     });
 
+    test('第 4 集完播后标记第 5 集看过再取消，续播与时间表一起恢复下一集', () async {
+      final workspace = await open();
+      const next = AnimeEpisode(
+        subjectId: 'bgm:18', seasonId: 's1', episodeId: 'ep:main:5', episodeNumber: 5,
+      );
+      Future<void> finishFourth(DateTime at) => workspace.saveProgress(AnimeWatchProgress(
+        subjectId: next.subjectId, seasonId: next.seasonId, episodeId: 'ep:main:4', episodeNumber: 4,
+        sourceId: 'sample', roadKey: 'main', completed: true, nextEpisode: next, updatedAt: at,
+      ));
+      Future<void> verify(String? target) async {
+        final rows = await workspace.listContinueWatching(1);
+        final timeline = (await workspace.loadTimelineProgress({next.subjectId}))[next.subjectId]!;
+        expect(timeline.latest.episodeId, 'ep:main:4');
+        expect((rows.singleOrNull?.episodeId, timeline.resume?.episodeId), (target, target));
+      }
+
+      await finishFourth(_date);
+      await verify(next.episodeId);
+      for (final watched in [true, false]) {
+        final now = _date.add(Duration(minutes: watched ? 1 : 2));
+        await workspace.saveProgress(AnimeWatchProgress(
+          subjectId: next.subjectId, seasonId: next.seasonId, episodeId: next.episodeId, episodeNumber: 5,
+          completed: watched, playbackCompleted: false, syncedAt: now, updatedAt: now,
+        ));
+        final saved = (await workspace.loadProgress(next.subjectId, next.episodeId))!;
+        expect((saved.completed, saved.lastPlayedAt), (watched, null));
+        await verify(watched ? null : next.episodeId);
+      }
+
+      // 第 5 集有真实完播记录，即使已看状态为否，重看第 4 集也不应再推荐它。
+      await workspace.saveProgress(AnimeWatchProgress(
+        subjectId: next.subjectId, seasonId: next.seasonId, episodeId: next.episodeId, episodeNumber: 5,
+        completed: false, playbackCompleted: true, updatedAt: _date.add(const Duration(minutes: 3)),
+      ));
+      await finishFourth(_date.add(const Duration(minutes: 4)));
+      await verify(null);
+    });
+
     test('续播逐番查询，长篇不挤掉未完播，待看下一集沿用原季、线路和摘要', () async {
       final workspace = await open();
       await workspace.saveProgress(_progress('ep:main:1', 1, subject: 'bgm:15'));

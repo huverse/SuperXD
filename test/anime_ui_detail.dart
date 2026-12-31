@@ -218,6 +218,20 @@ class _Workspace extends FakeAnimeWorkspace implements AnimeDetailPort, AnimeBro
   Future<List<AnimeSearchHistoryItem>> listSearchHistory() async => [];
 }
 
+class _PlaybackWorkspace extends _Workspace {
+  final history = Completer<void>();
+  int historyReads = 0;
+
+  @override
+  Future<List<AnimeWatchProgress>> listContinueWatching(int limit) async => progress.values.take(limit).toList();
+
+  @override
+  Future<List<AnimeWatchProgress>> listHistory({String keyword = '', int offset = 0, int limit = 50}) async {
+    if (++historyReads == 1) await history.future;
+    return progress.values.skip(offset).take(limit).toList();
+  }
+}
+
 class _NextEpisode extends _Workspace {
   final next = AnimeWatchProgress(
     subjectId: 'bgm:2', episodeId: 'ep:main:5', episodeNumber: 5, seasonId: 's1',
@@ -231,7 +245,7 @@ class _NextEpisode extends _Workspace {
 
   @override
   Future<List<AnimeWatchProgress>> listContinueWatching(int limit) async => [
-    if (progress[next.episodeId]?.completed != true) next,
+    if (progress[next.episodeId]?.lastPlayedAt == null && progress[next.episodeId]?.completed != true) next,
   ];
 
   @override
@@ -632,6 +646,52 @@ void detailTests() {
     await _show(tester, 'OP / ED');
     expect(find.text('OP / ED'), findsOneWidget);
   });
+
+  for (final fail in [false, true]) {
+    testWidgets('概览续播返回，首个历史回读${fail ? '失败' : '延迟'}时保活分集不再提交旧进度', (tester) async {
+      final workspace = _PlaybackWorkspace()..catalog = [_episode(4)];
+      void save(int seconds) {
+        workspace.progress['ep:main:4'] = AnimeWatchProgress(
+          subjectId: 'bgm:2', episodeId: 'ep:main:4', seasonId: 's1', episodeNumber: 4,
+          sourceId: 'source-$seconds', roadKey: 'road', positionMs: seconds * 1000,
+          durationMs: 1200000, updatedAt: DateTime.utc(2026),
+        );
+      }
+      save(60);
+      final opened = <AnimePlayLaunchRequest>[];
+      final service = AnimeService(workspace: workspace, onOpenPlayer: (request) async {
+        opened.add(request);
+        save(600);
+      });
+      addTearDown(service.dispose);
+      await animePump(tester, AnimeDetailPage(service: service, subject: _title(2)));
+      await _tap(tester, '分集');
+      expect(find.text('看到 01:00'), findsOneWidget);
+      await _tap(tester, '概览');
+      await tester.tap(find.byType(AnimeDetailPrimary));
+      await tester.pump();
+      expect(opened.single.resumeMs, 60000);
+      expect(workspace.historyReads, 1);
+      if (fail) workspace.history.completeError(StateError('合成历史回读失败'));
+      await tester.tap(find.text('分集'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump();
+      if (!fail) {
+        expect(find.text('看到 10:00'), findsOneWidget);
+        await tester.tap(find.text('测试集 4'));
+        await tester.pump();
+        expect(opened, hasLength(1));
+        workspace.history.complete();
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('看到 10:00'), findsOneWidget);
+      await _tap(tester, '测试集 4');
+      expect(opened, hasLength(2));
+      expect(opened.last.sourceId, 'source-600');
+      expect(opened.last.resumeMs, 600000);
+    });
+  }
 
   testWidgets('保活分集等待新进度，拒绝旧来源与迟到回执', (tester) async {
     final workspace = _Workspace()..catalog = [_episode(4)];

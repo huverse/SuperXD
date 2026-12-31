@@ -218,7 +218,7 @@ class _CollectionWorkspace extends FakeAnimeWorkspace
 
   StreamController<void>? changes;
   final downloaded = {'e2'};
-  String downloadedSubject = _subject.subjectId;
+  final downloadedSubjects = {_subject.subjectId};
   final active = ValueNotifier(true);
 
   @override
@@ -226,8 +226,8 @@ class _CollectionWorkspace extends FakeAnimeWorkspace
 
   @override
   AnimeOfflineIndex get offlineIndex => (
-    hasSubject: (id) => id == downloadedSubject,
-    hasEpisode: (row) => row.subjectId == downloadedSubject && downloaded.contains(row.episodeId),
+    hasSubject: downloadedSubjects.contains,
+    hasEpisode: (row) => downloadedSubjects.contains(row.subjectId) && downloaded.contains(row.episodeId),
   );
 }
 
@@ -303,8 +303,8 @@ Finder get _downloaded => find.byWidgetPredicate(
 Finder get _completed => find.textContaining('看完 · ');
 Finder get _batch => find.byType(CampusBatchBar);
 
-void _moreFollows(_CollectionWorkspace workspace) {
-  for (var i = 1; i <= AnimeShelf.pageSize; i++) {
+void _moreFollows(_CollectionWorkspace workspace, {int count = AnimeShelf.pageSize}) {
+  for (var i = 1; i <= count; i++) {
     final id = 'local:series$i';
     workspace.follows[id] = AnimeFollowRecord(
       subjectId: id,
@@ -505,7 +505,7 @@ void collectionTests() {
           workspace.downloaded..clear()..add('e41');
         } else {
           _moreFollows(workspace);
-          workspace.downloadedSubject = 'local:series40';
+          workspace.downloadedSubjects..clear()..add('local:series40');
         }
       },
     );
@@ -654,6 +654,82 @@ void collectionTests() {
     expect(find.text('合成新番'), findsOneWidget);
     expect(find.text('在全部追番中找到 2 部'), findsOneWidget);
   });
+
+  _collectionCase(
+    '追番隐藏时切仅看已下载，无痕保存中返回，解锁后续查第 41 条',
+    (tester, service, _, _) async {
+      final workspace = service.workspace as _CollectionWorkspace;
+      await _searchCollection(tester, '追番');
+      workspace.active.value = false;
+      await tester.pumpAndSettle();
+      service.setOnlyDownloaded(true);
+      await tester.pumpAndSettle();
+      expect(service.hasMoreFollows, isTrue);
+      final pending = Completer<void>();
+      workspace.saving = pending.future;
+      final saving = service.setIncognito(true);
+      try {
+        workspace.active.value = true;
+        await tester.pumpAndSettle();
+        expect(service.busy, isTrue);
+        expect(service.loadingFollows, isFalse);
+        expect(find.text('合成剧目 40'), findsNothing);
+      } finally {
+        pending.complete();
+      }
+      await tester.pumpAndSettle();
+      expect(await saving, isTrue);
+      expect(find.text('合成剧目 40'), findsOneWidget);
+      expect(service.hasMoreFollows, isFalse);
+    },
+    prepare: (workspace) {
+      _moreFollows(workspace);
+      workspace.downloadedSubjects..clear()..add('local:series40');
+    },
+  );
+
+  for (final fail in [false, true]) {
+    _collectionCase(
+      '仅看已下载搜索移出首批唯一命中，${fail ? '续查失败仅手动重试' : '自动续查原第 42 部'}',
+      (tester, service, _, _) async {
+        service.setOnlyDownloaded(true);
+        await tester.pumpAndSettle();
+        await _searchCollection(tester, '追番');
+        expect(find.text(_subject.title), findsOneWidget);
+        expect(find.text('合成剧目 41'), findsNothing);
+        expect(service.hasMoreFollows, isTrue);
+        await tester.longPress(find.byType(ToolboxImageButton).hitTestable());
+        await tester.pumpAndSettle();
+        await _tap(tester, find.byTooltip('移出追番'));
+        final offsets = <int>[];
+        final workspace = service.workspace as _CollectionWorkspace;
+        workspace.beforePage = (offset) async {
+          if (offset == 0) return;
+          offsets.add(offset);
+          if (fail && offsets.length == 1) throw StateError('合成续查失败');
+        };
+        await _tap(tester, _confirmation);
+        expect(_batch, findsNothing);
+        expect(service.followKeyword, '合成');
+        expect(find.text(_subject.title), findsNothing);
+        expect(offsets, [40]);
+        if (fail) {
+          expect(service.failedAppendFollows, isTrue);
+          expect(await service.setIncognito(true), isTrue);
+          await tester.pumpAndSettle();
+          expect(offsets, [40]);
+          await _tap(tester, find.text('加载失败，点按重试'));
+          expect(offsets, [40, 40]);
+        }
+        expect(find.text('合成剧目 41'), findsOneWidget);
+        expect(find.text('在全部追番中找到 1 部'), findsOneWidget);
+      },
+      prepare: (workspace) {
+        _moreFollows(workspace, count: 41);
+        workspace.downloadedSubjects.add('local:series41');
+      },
+    );
+  }
 
   _collectionCase('追番搜索追加失败后移出一部，成功回读恢复反选', (tester, service, _, _) async {
     final workspace = service.workspace as _CollectionWorkspace;
@@ -1148,6 +1224,42 @@ void collectionTests() {
       await tester.pump(const Duration(milliseconds: 350));
       await tester.pumpAndSettle();
       expect(shelf.items.first.episodeId, 'e3');
+    },
+    history: true,
+    episodes: 42,
+    prepare: (workspace) {
+      workspace.downloaded.addAll(workspace.records.keys);
+      workspace.changes = StreamController<void>.broadcast();
+    },
+  );
+
+  _collectionCase(
+    '多页离线历史搜索中跨栏删除成品，退出搜索后全选批删跳过已删成品',
+    (tester, service, _, _) async {
+      final workspace = service.workspace as _CollectionWorkspace;
+      await _tap(tester, find.text('离线'));
+      final shelf = service.historyShelf(AnimeHistoryScope.offline);
+      expect(await shelf.more(), isTrue);
+      await tester.pumpAndSettle();
+      expect(shelf.items, hasLength(42));
+      await _searchCollection(tester, '历史');
+      workspace.active.value = false;
+      await tester.pumpAndSettle();
+      workspace.downloaded.remove('e41');
+      workspace.changes!.add(null);
+      await tester.pumpAndSettle();
+      workspace.active.value = true;
+      await tester.pumpAndSettle();
+      expect(service.historyKeyword, '合成');
+      await _tap(tester, find.byTooltip('退出搜索'));
+      expect(shelf.items.map((row) => row.episodeId), workspace.records.keys.where(workspace.downloaded.contains));
+      expect(shelf.items.last.episodeId, 'e42');
+      await _selectHistory(tester);
+      await _tap(tester, find.byTooltip('全选'));
+      expect(tester.widget<CampusBatchBar>(_batch).count, 41);
+      await _tap(tester, find.byTooltip('删除记录'));
+      await _tap(tester, _confirmation);
+      expect(workspace.records.keys, ['e41']);
     },
     history: true,
     episodes: 42,

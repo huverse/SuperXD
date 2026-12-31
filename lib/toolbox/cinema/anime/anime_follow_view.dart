@@ -77,6 +77,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   int _searchRevision = 0;
   late int _followRevision;
   int? _queryGeneration;
+  (int, String)? _pendingMatch;
   AnimeOfflineIndex? _offline;
   List<AnimeFollowRecord> _results = const [];
   bool _selecting = false;
@@ -124,13 +125,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   @override
   void didUpdateWidget(AnimeFollowView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.active && !oldWidget.active) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _searching && _results.isEmpty && _hasMore && !_failed && _canRead) {
-          unawaited(_append());
-        }
-      });
-    }
+    if (widget.active && !oldWidget.active) _resumeMatch();
     if (oldWidget.target != widget.target) {
       oldWidget.target?.removeListener(_targetChanged);
       widget.target?.addListener(_targetChanged);
@@ -168,18 +163,39 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   @override
   void scrollToTop() => animeScrollToTop(_scroll);
 
+  // 首批可能在隐藏栏读完，也可能在批量移出后变空。锁未释放时保留本次查询，等通知再试。
+  void _resumeMatch() {
+    final pending = _pendingMatch;
+    if (pending == null || !_canRead || _selecting) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _pendingMatch != pending || !_canRead || _selecting) return;
+      _pendingMatch = null;
+      if (_searching && pending == (_searchRevision, _keyword) && _input == _keyword &&
+          service.followKeyword == _keyword && _queryGeneration == service.dataGeneration &&
+          _results.isEmpty && _hasMore && !_failed && !service.failedAppendFollows) {
+        unawaited(_append());
+      }
+    });
+  }
+
+  void _updateResults() {
+    _results = _searchRows();
+    _searchFailure = null;
+    _pendingMatch = _results.isEmpty && _hasMore ? (_searchRevision, _keyword) : null;
+  }
+
   void _serviceChanged() {
     if (_followRevision != service.followRevision) {
       _followRevision = service.followRevision;
       if (_searching && !_querying && _input == _keyword && _queryGeneration == service.dataGeneration &&
           service.followKeyword == _keyword && !service.loadingFollows && !service.failedAppendFollows) {
         setState(() {
-          _results = _searchRows();
-          _searchFailure = null;
+          _updateResults();
           _matchCount = null;
         });
       }
     }
+    _resumeMatch();
     final changed = service.onlyDownloaded != _onlyDownloaded;
     if (!changed && _filter == service.followFilter) return;
     _onlyDownloaded = service.onlyDownloaded;
@@ -261,6 +277,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
   void _exitSearch({int? target}) {
     if (!_searching) return;
     _searching = false;
+    _pendingMatch = null;
     _searchRevision++;
     _debounce?.cancel();
     _focus.unfocus();
@@ -286,6 +303,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
     if (query == _input) return;
     // 防抖期间也作废上一次的下载索引与计数，避免改回上一个词时误用旧回执。
     _searchRevision++;
+    _pendingMatch = null;
     _input = query;
     _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 250), () => _query(query));
@@ -310,6 +328,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
     // 先挡住 jumpTo 和下载索引回读引发的滚动事件。追加沿用首批的成品索引和计数代次。
     setState(() {
       _querying = true;
+      _pendingMatch = null;
       _searchFailure = null;
       if (!append) {
         _searchRevision++;
@@ -337,7 +356,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
       final offline = _offline;
       if (offline != null && (!append || _results.isEmpty)) {
         var checked = 0;
-        while (ok && service.hasMoreFollows && widget.active && _debounce?.isActive != true) {
+        while (ok && service.hasMoreFollows && widget.active && !service.busy && _debounce?.isActive != true) {
           final page = service.follows;
           if (page.skip(checked).any((row) => offline.hasSubject(row.subjectId))) break;
           checked = page.length;
@@ -354,13 +373,14 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
     setState(() {
       _querying = false;
       if (ok) {
-        _results = _searchRows();
+        _updateResults();
       } else if (appending && service.failedAppendFollows) {
         _searchFailure = AnimeShelfFailure.append;
       } else {
         _searchFailure = _results.isEmpty ? AnimeShelfFailure.initial : AnimeShelfFailure.refresh;
       }
     });
+    _resumeMatch();
     if (ok && !append && service.hasMoreFollows) await _countSearch(ticket);
   }
 
@@ -436,6 +456,7 @@ class _AnimeFollowViewState extends State<AnimeFollowView>
       _selected.clear();
     });
     if (_searching) _changedSearch();
+    _resumeMatch();
   }
 
   Future<void> _selectAll({bool invert = false}) async {

@@ -66,6 +66,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
   late int _searchRevision;
   StreamSubscription<void>? _downloads;
   Timer? _downloadRefresh;
+  bool _shelfDirty = false;
   List<AnimeWatchProgress> _previousResults = const [];
   bool _firstLoad = true;
   _EpisodeKey? _opening;
@@ -89,10 +90,14 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
   bool get _failedAppend => _failure == AnimeShelfFailure.append;
 
   List<AnimeWatchProgress> get _rows {
-    if (!_searchResults) return _shelf.items;
-    final results = _failed || service.historyKeyword != _keyword || service.loadingHistory && service.history.isEmpty
-        ? _previousResults
-        : service.history;
+    final List<AnimeWatchProgress> results;
+    if (_searchResults) {
+      final stale = _failed || service.historyKeyword != _keyword || service.loadingHistory && service.history.isEmpty;
+      results = stale ? _previousResults : service.history;
+    } else {
+      if (!_shelfDirty) return _shelf.items;
+      results = _shelf.items;
+    }
     if (!_needsIndex) return results;
     final offline = _offline;
     if (offline == null || service.onlyDownloaded && _scope == AnimeHistoryScope.online) return const [];
@@ -151,6 +156,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
     try {
       _downloads = service.ports.downloads?.downloadChanges.listen((_) {
         // 分片通知合并到一次复核，隐藏栏在返回时直接读最新索引。
+        if (_needsIndex) _shelfDirty = true;
         _downloadRefresh?.cancel();
         if (mounted && widget.active) {
           _downloadRefresh = Timer(const Duration(milliseconds: 300), () => unawaited(_recheckDownloads()));
@@ -163,13 +169,17 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
 
   Future<void> _recheckDownloads() async {
     if (!mounted || !widget.active || _selecting) return;
+    _downloadRefresh?.cancel();
     await _metadata();
-    if (!mounted || !widget.active || _selecting || !_needsIndex || _failedAppend) return;
-    if (!_searchResults) {
+    if (!mounted || !widget.active || _selecting || !_needsIndex) return;
+    // 搜索与普通货架使用不同游标。复核时保留已展开的页数，不因搜索失败跳过普通货架。
+    final shelf = _shelf;
+    if (!shelf.failedAppend) {
       await service.recheckHistory(_scope);
-    } else if (!_reading && !_failed && _rows.isEmpty && _hasMore) {
-      await _next();
+      if (!mounted || !widget.active || _selecting || shelf != _shelf) return;
+      if (!shelf.failed && _downloadRefresh?.isActive != true) _shelfDirty = false;
     }
+    if (_searchResults && !_reading && !_failed && _rows.isEmpty && _hasMore) await _next();
   }
 
   @override
@@ -365,6 +375,7 @@ class _AnimeHistoryViewState extends State<AnimeHistoryView> implements AnimeSec
       _query.clear();
     });
     if (service.historyKeyword.isNotEmpty) unawaited(service.searchHistory(''));
+    if (_shelfDirty && _downloadRefresh?.isActive == true) unawaited(_recheckDownloads());
   }
 
   void _selectScope(AnimeHistoryScope scope) {

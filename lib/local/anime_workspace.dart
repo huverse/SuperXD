@@ -166,6 +166,9 @@ const _progressRows = '''
   SELECT r.data, s.data AS subject FROM anime_progress r
   LEFT JOIN anime_subject s ON s.subject_id=r.subject_id''';
 
+// 取消看过仍保留同步行。只有真实播放或已看状态才排除原线路确认的下一集。
+const _nextEpisodeSeen = '(n.last_played_at IS NOT NULL OR n.completed=1)';
+
 // 只回收本次移除最后一个引用的手填番剧，联查均走以 subject_id 开头的主键。
 const _localWithoutOtherLinks = '''
   subject_id GLOB 'local:*'
@@ -1102,6 +1105,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort, An
          )
          AND (r.playback_completed=0 OR NOT EXISTS (
            SELECT 1 FROM anime_progress n WHERE n.subject_id=r.subject_id AND n.episode_id=r.next_episode_id
+             AND $_nextEpisodeSeen
          ))
          ORDER BY r.last_played_at DESC, r.subject_id, r.episode_id LIMIT ?''',
       [RangeError.checkNotNegative(limit)],
@@ -1149,6 +1153,7 @@ final class AnimeWorkspace implements AnimeWorkspacePort, AnimeWatchListPort, An
              LEFT JOIN anime_progress u ON u.rowid=(${latest(0)})
              LEFT JOIN anime_progress c ON c.rowid=(${latest(1)})
              LEFT JOIN anime_progress n ON n.subject_id=w.subject_id AND n.episode_id=c.next_episode_id
+               AND $_nextEpisodeSeen
              LEFT JOIN anime_subject s ON s.subject_id=w.subject_id
              WHERE u.rowid IS NOT NULL OR c.rowid IS NOT NULL''',
           part,
