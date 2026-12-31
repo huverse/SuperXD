@@ -1,5 +1,6 @@
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
@@ -13,10 +14,15 @@ class MangaReaderPainter extends CustomPainter {
     this.baseImage,
     this.baseSpec,
     this.fallbackTiles,
-  }) : preferences = controller.preferences;
+    ValueListenable<Offset>? drag,
+  }) : preferences = controller.preferences,
+       _drag = drag,
+       super(repaint: drag);
   final MangaReaderController controller;
   final List<ReaderPagePlacement> pages;
   final MangaReaderPreferences preferences;
+  final ValueListenable<Offset>? _drag;
+  Offset get dragOffset => _drag?.value ?? Offset.zero;
   final ui.Image? Function(int page)? baseImage;
   final MangaReaderTileSpec? Function(int page)? baseSpec;
   final List<({MangaReaderTileSpec spec, ui.Image image})> Function(int page, MangaReaderTileSpec tile)? fallbackTiles;
@@ -55,8 +61,14 @@ class MangaReaderPainter extends CustomPainter {
       ..colorFilter = _colorFilter;
     canvas.save();
     canvas.clipRect(Offset.zero & size, doAntiAlias: false);
+    final offset = dragOffset;
     for (final page in pages) {
       canvas.save();
+      // 分屏边界固定在屏上，只有原页随手指移动。裁边、锚点和瓦片计划仍用未移动的坐标。
+      if (offset != Offset.zero) {
+        if (page.pane case final pane?) canvas.clipRect(pane, doAntiAlias: false);
+        canvas.translate(offset.dx, offset.dy);
+      }
       canvas.clipRect(page.bounds, doAntiAlias: false);
       canvas.transform(page.transform.storage);
       final base = baseImage?.call(page.index);
@@ -156,6 +168,7 @@ class MangaReaderPainter extends CustomPainter {
   bool shouldRepaint(MangaReaderPainter oldDelegate) =>
       oldDelegate.controller != controller ||
       oldDelegate.pages != pages ||
+      oldDelegate._drag != _drag ||
       oldDelegate.preferences != preferences ||
       oldDelegate.baseImage != baseImage ||
       oldDelegate.baseSpec != baseSpec ||

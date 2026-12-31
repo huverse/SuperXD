@@ -707,6 +707,25 @@ final class MangaDatabase {
     return rows.map(_chapterRecord).toList();
   }
 
+  Future<({int? rank, int total})> chapterRank(
+    int mangaId,
+    int chapterId, {
+    MangaChapterFilter filter = const MangaChapterFilter(),
+  }) async {
+    // 同一条查询核对目标是否可见、目标前的行数与总数。同排序键时按相同方向比较主键。
+    final sort = _chapterSort(filter);
+    final comparison = filter.descending ? '>' : '<';
+    final rows = await raw.rawQuery('''
+      SELECT CASE WHEN MAX(id = ?) = 1 THEN
+               COUNT(CASE WHEN ($sort, id) $comparison (
+                 SELECT $sort, id FROM chapter WHERE id = ?
+               ) THEN 1 END)
+             END AS pos,
+             COUNT(*) AS total
+      FROM chapter WHERE ${_chapterFilter(filter)}''', [chapterId, chapterId, mangaId]);
+    return (rank: rows.single['pos'] as int?, total: rows.single['total'] as int);
+  }
+
   // 只向界面传章节主键，不逐书加载封面、笔记、追踪和分页明细。
   Future<({List<int> ids, bool limited})> unreadDownloads(Set<int> mangaIds) async {
     final tasks = await raw.rawQuery('SELECT COUNT(*) AS total, SUM(status=?) AS reusable FROM download_task',
@@ -832,6 +851,7 @@ final class MangaDatabase {
 
     final before = await neighbor(!filter.descending);
     final after = await neighbor(filter.descending);
+    final offline = await existingOfflineChapterIds([?before?.id, chapterId, ?after?.id]);
     final checkGaps =
         filter.unread == MangaFilter.any &&
         filter.bookmarked == MangaFilter.any &&
@@ -845,6 +865,7 @@ final class MangaDatabase {
       anchor: _readerAnchor(row, revision, pages.length),
       previous: before,
       next: after,
+      offlineChapterIds: Set.unmodifiable(offline),
       missingBefore: checkGaps && before != null
           ? mangaMissingChapters(before, chapter)
           : 0,

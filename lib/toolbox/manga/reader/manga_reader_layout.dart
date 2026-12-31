@@ -3,7 +3,8 @@ import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:ui';
 
-import 'package:flutter/widgets.dart' show Matrix4, MatrixUtils;
+import 'package:flutter/material.dart' show kMinInteractiveDimension;
+import 'package:flutter/widgets.dart' show Matrix4, MatrixUtils, MediaQueryData;
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_reader_geometry.dart';
@@ -11,16 +12,38 @@ import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
 
+// 始终在窗口坐标系里选同一条竖向折痕。零宽折痕也要分屏，不能用 overlaps 过滤。
+Rect? mangaReaderHinge(MediaQueryData media) {
+  for (final feature in media.displayFeatures) {
+    if (feature.type != DisplayFeatureType.hinge && feature.type != DisplayFeatureType.fold) continue;
+    final bounds = feature.bounds;
+    if (bounds.height > bounds.width && bounds.left > 0 && bounds.right < media.size.width &&
+        bounds.bottom > 0 && bounds.top < media.size.height) {
+      return bounds;
+    }
+  }
+  return null;
+}
+
+/// 单独呈现的内容放在较宽的一屏，等宽时放右屏。
+Rect mangaReaderPane(Size size, Rect? hinge) {
+  if (hinge == null) return Offset.zero & size;
+  return hinge.left > size.width - hinge.right
+      ? Rect.fromLTRB(0, 0, hinge.left, size.height)
+      : Rect.fromLTRB(hinge.right, 0, size.width, size.height);
+}
+
 Rect _rect(MangaRect r) => Rect.fromLTWH(r.x.toDouble(), r.y.toDouble(), r.width.toDouble(), r.height.toDouble());
 
 /// 一块原页可以是单页、半张宽图或一组双页中的一页。
 /// 用同一矩阵绘制瓦片和反查锚点，所有 EXIF 镜像与用户旋转都在裁边前确定。
 class ReaderPagePlacement {
-  ReaderPagePlacement(this.index, this.bounds, this.transform, this.probe, this.half)
+  ReaderPagePlacement(this.index, this.bounds, this.transform, this.probe, this.half, {this.pane})
     : _inverse = Matrix4.inverted(transform);
 
   final int index;
   final Rect bounds;
+  final Rect? pane;
   final Matrix4 transform;
   final Matrix4 _inverse;
   final MangaReaderPageProbe? probe;
@@ -100,7 +123,7 @@ class _Slice {
     final dx = (point(1, 0) - origin) / w.toDouble();
     final dy = (point(0, 1) - origin) / h.toDouble();
     final matrix = Matrix4(dx.dx, dx.dy, 0, 0, dy.dx, dy.dy, 0, 0, 0, 0, 1, 0, origin.dx, origin.dy, 0, 1);
-    return ReaderPagePlacement(index, pane == null ? bounds : bounds.intersect(pane), matrix, p, half);
+    return ReaderPagePlacement(index, pane == null ? bounds : bounds.intersect(pane), matrix, p, half, pane: pane);
   }
 }
 
@@ -260,7 +283,10 @@ class MangaReaderLayout {
 
   _Slice _slice(int index, {PageHalf? half}) {
     final p = reader.probe(index);
-    if (p == null) return _Slice(index, null, half, 1, const Rect.fromLTWH(0, 0, 1, 1), size);
+    // 分页适屏后可能放不下重试按钮。连续模式须保留探图尺寸，否则长图的负位移会直接跨页。
+    if (p == null || !continuous && reader.pageFailed(index)) {
+      return _Slice(index, null, half, 1, const Rect.fromLTWH(0, 0, 1, 1), size);
+    }
     var exif = p.exifOrientation >= 1 && p.exifOrientation <= 8 ? p.exifOrientation : 1;
     if (_isWide(index)) {
       // 顺时针、逆时针旋转分别组合到 8 种 EXIF 的显示方向。
@@ -284,7 +310,11 @@ class MangaReaderLayout {
       final parts = splitReaderPage(dim.width, dim.height);
       crop = crop.intersect(_rect(half == PageHalf.left ? parts.left : parts.right));
     }
-    return _Slice(index, p, half, exif, crop, crop.size);
+    final slice = _Slice(index, p, half, exif, crop, crop.size);
+    if (continuous && reader.pageFailed(index) && _fit(slice, 1).height < kMinInteractiveDimension) {
+      return _Slice(index, null, half, 1, const Rect.fromLTWH(0, 0, 1, 1), size);
+    }
+    return slice;
   }
 
   Size _fit(_Slice slice, int columns, {double? paneWidth}) {
@@ -292,7 +322,7 @@ class MangaReaderLayout {
     final width = continuous
         ? size.width * (1 - 2 * _prefs.webtoonSidePadding / 100)
         : paneWidth ?? size.width / columns;
-    // 探测、失败和重试共享一屏高的占位，保留两侧留白和按钮触区。
+    // 未探明尺寸或放不下重试触区时用一屏高的占位，保留两侧留白和按钮触区。
     if (continuous && slice.probe == null) return Size(width, size.height);
     final w = width / image.width;
     final h = size.height / image.height;
@@ -487,7 +517,7 @@ class MangaReaderLayout {
   void _folded(List<_Slice> slices, Rect hinge, int progress) {
     final left = Rect.fromLTRB(0, 0, hinge.left, size.height);
     final right = Rect.fromLTRB(hinge.right, 0, size.width, size.height);
-    final panes = slices.length == 2 ? [left, right] : [left.width > right.width ? left : right];
+    final panes = slices.length == 2 ? [left, right] : [mangaReaderPane(size, hinge)];
     _rightPaneStart = hinge.right;
     final sizes = [for (final (i, s) in slices.indexed) _fit(s, slices.length, paneWidth: panes[i].width)];
     final height = sizes.map((s) => s.height).reduce(math.max);
@@ -544,6 +574,11 @@ class MangaReaderLayout {
     var slice = _stripSlice(_index, half: _half);
     var extent = _fit(slice, 1);
     var origin = _offset ?? Offset(_start(extent.width), 0);
+    // 重试会暂时清空探图。等待期间把占位留在屏内，不能用占位高度夹紧原图锚点。
+    if (slice.probe == null && origin.dy < 0 && pages.isNotEmpty && focus.index == slice.index && focus.probe != null) {
+      _restore = focus.anchor(reader.session!.revision, anchorCenter);
+    }
+    if (slice.probe == null && _restore != null) origin = Offset.zero;
     final restoring = _restore != null;
     if (restoring && !pending(slice)) {
       if (slice.probe != null) origin = size.center(Offset.zero) - slice.place(Offset.zero & extent).project(_restore!);
@@ -657,7 +692,9 @@ class MangaReaderLayout {
   void move(Offset change, {double? scale, Offset? focalPoint, bool elastic = false}) {
     if (pages.isEmpty) return;
     _jumpFocus = null;
-    var origin = (_offset ?? _content.topLeft) + change;
+    // 重试等待探图期间，占位停留在屏内，拖动必须从占位当前坐标起步，不能沿用原长图的负锚点位移。
+    final pendingRestore = _restore != null && pages.first.probe == null;
+    var origin = (pendingRestore ? _content.topLeft : _offset ?? _content.topLeft) + change;
     if (scale != null && focalPoint != null) {
       _overscroll = 0;
       final value = elastic
@@ -689,7 +726,10 @@ class MangaReaderLayout {
   // 自动翻页与向前操作共用平移规则。读屏选中的原页不一定是当前页组的末页。
   bool get canAdvance => continuous
       ? !atEnd
-      : _last + 1 < reader.pageCount || _half == _firstHalf || _panDelta(true, false) != null;
+      : _last + 1 < reader.pageCount || _half == _firstHalf || willPan(true);
+
+  // 1 倍的长图和宽图同样可能先平移。跟手预判与松手翻页共用规则。
+  bool willPan(bool forward) => _panDelta(forward, false) != null;
 
   Offset? _panDelta(bool forward, bool edgeSwipe) {
     // 热区与按键先横向读完宽图，再纵向读完长图。放大后从边缘拖动直接翻页。

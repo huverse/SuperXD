@@ -1552,6 +1552,13 @@ final class _LocalWorkspace implements MangaWorkspacePort, MangaActivityWorkspac
   }) => _run(() => _db.chapters(mangaId, filter: filter, offset: offset, limit: limit));
 
   @override
+  Future<({int? rank, int total})> chapterRank(
+    int mangaId,
+    int chapterId, {
+    MangaChapterFilter filter = const MangaChapterFilter(),
+  }) => _run(() => _db.chapterRank(mangaId, chapterId, filter: filter));
+
+  @override
   Future<void> setFavorite(Set<int> mangaIds, bool favorite, {Set<int>? categoryIds}) {
     final ids = Set.of(mangaIds);
     final categories = categoryIds == null ? null : Set.of(categoryIds);

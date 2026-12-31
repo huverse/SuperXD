@@ -80,6 +80,7 @@
 - manga_database.dart 的 findLibraryManga 以 Bangumi 追踪编号优先，再匹配无冲突的同名书架条目。manga_track_media 兼容新旧远端编号。
 - manga_database.dart 管 manga.db（v15 新增可空 chapter_filter_override 列、稀疏复位表 manga_chapter_filter_reset 与部分索引 manga_filtered_books）。source 存图源，manga 按源与地址识别，chapter 按书与地址识别。category 的默认分类由触发器保护，reorderCategories 在事务内核对拖动前 (id,name) 有序快照后再原地重排，manga_category 保存用户分类。指定分类和入架在同一事务完成。findExactFavoriteByTitle 按原始书名二进制精确查重并排除自身。setChapters 分片提交已读和书签，每批只重算受影响的书。
 - manga_app_pref.settings 用 JSON 保存一份设备级漫画设置，含默认关闭的自动切线和封面中继授权，旧记录缺读图上限时用默认档。升级按列补齐 manga_update_pref 的 skip_unstarted 和 refresh_metadata。删除分类同步清理入架、更新和自动下载规则中的引用。
+- manga_database.dart 的 chapterRank 用书内索引按排序键和章节 ID 计算排位，manga_workspace.dart 经 _run 串行只读。开章与重查邻章共用 existingOfflineChapterIds，最多批查前后章及当前章。
 - manga_database.dart 分批重建检索字段与书架摘要。unreadDownloads 按选书顺序与队列容量取可下载的未读章。manga_workspace.dart 统计目录占用和清理孤立封面时不跟随符号链接，读图缓存清理交给 manga_offline_store.dart 跳过在读租约。
 - 设置漫画密码锁前先撤下桌面续读信息。开启后，阅读、恢复和 WebDAV 合并都只发布空卡片，关闭密码锁后恢复展示。
 - manga_workspace.dart 实现 MangaActivityWorkspacePort。清空历史提交后再清卡，发布失败抛 MangaHistoryWidgetSyncException。syncReadingWidget 串行重读当前密码锁状态和快照并回报发布结果，保留备份预检。
@@ -219,10 +220,10 @@
 - manga_native_test.dart 用真实小归档和图像验证原生桥、格式探测、缩小网点保真、瓦片重组、预算、取消与临时副本清理。manga_native_image_support.dart 逐行生成无损长图并提供像素对照。
 - manga_reader_codec_test.dart 运行时生成长图，验证原生瓦片解码、图片 EPUB、取消和重复开关时的资源回收。
 - manga_reader_hd_progressive_test.dart 合成高清渐进 JPEG，验证在线预检和截断拒收，对照原生瓦片检查各采样倍率、边界、重排、共享解码、取消和关页释放。
-- manga_reader_persistence_test.dart 验证旧库升级、备份中的 viewer_flags、锚点与时长、隐身零写入及从原页设封面。
+- manga_reader_persistence_test.dart 验证邻章刷新与预热交接、旧库升级、备份中的 viewer_flags、锚点与时长、隐身零写入及从原页设封面。
 - manga_tachibk_codec_test.dart 验证流式互操作、历史字段与默认值、损坏和超限输入。有 protoc 时交叉核对线格式。
 - manga_heatmap_test.dart 验证迁移回填、日界、连续阅读与强度、进度和追踪意向的原子性及隐身零写入。
-- manga_database_test.dart 验证分类入架、摘要、远端换组与跨批回滚、汉化组筛选、偏好、历史与章节检索、旧库回填、仓库公钥迁移与损坏、图源状态回收、更新日界、离线续读与迁源撤销。
+- manga_database_test.dart 验证章节排位、离线快照、分类入架、摘要、远端换组与跨批回滚、汉化组筛选、偏好、历史与章节检索、旧库回填、仓库公钥迁移与损坏、图源状态回收、更新日界、离线续读与迁源撤销。
 - manga_database_test.dart 覆盖批量重置历史与续读卡补发。manga_updates_activity_test.dart 守护更新游标、整组和下载资格。manga_upcoming_activity_test.dart 覆盖上传日采样、完整日计数和同毫秒翻页。
 - manga_offline_store_test.dart 守护读图缩容、在读租约、过期与临时页回收、链接隔离和已发布 CBZ。
 - manga_settings_test.dart 验证设置升级与回读、缓存档位与独立清理、数据库占用和回收、侧车兼容、密码与同步密钥隔离、存储统计与清理、索引和摘要重建及图源验证会话清除。
