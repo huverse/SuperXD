@@ -206,12 +206,17 @@ void main() {
     final reopened = await openLocalMangaWorkspace(base);
     addTearDown(reopened.close);
     expect((await reopened.maintenancePreferences()).lastBackupAt, schedule.lastBackupAt);
+    expect(await reopened.lastBackupExport(), isNull);
+    expect(await reopened.lastSidecarExport(), isNull);
   });
 
   test('创建备份期间排队修改 Wi-Fi 和保留份数，各次写入在工作区锁内合并最新状态', () async {
     final workspace = await openLocalMangaWorkspace(base);
     addTearDown(workspace.close);
     await workspace.saveMaintenancePreferences(const MangaMaintenancePreferences(autoBackup: true));
+    await workspace.recordBackupExport();
+    await workspace.recordSidecarExport();
+    final original = (await workspace.lastBackupExport(), await workspace.lastSidecarExport());
     final (entry, _, _) = await (
       workspace.createAutoBackupNow(),
       workspace.updateMaintenancePreferences((latest) => latest.copyWith(wifiOnly: false)),
@@ -222,6 +227,7 @@ void main() {
     expect(prefs.lastBackupAt, entry.createdAt);
     expect(prefs.wifiOnly, isFalse);
     expect(prefs.backupKeepCount, 1);
+    expect((await workspace.lastBackupExport(), await workspace.lastSidecarExport()), original);
     final schedule = await store.readSchedule();
     expect(schedule.toJson(includeSummary: false), prefs.toJson(includeSummary: false));
     expect(schedule.backupDue(entry.createdAt), isFalse);

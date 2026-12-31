@@ -24,12 +24,15 @@ import 'package:superxd/local/manga_source_vault.dart';
 import 'package:superxd/theme/campus_batch_bar.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/download/toolbox_download_manager.dart';
 import 'package:superxd/toolbox/manga/manga_browse_view.dart';
 import 'package:superxd/toolbox/manga/manga_cover.dart';
+import 'package:superxd/toolbox/manga/manga_detail_page.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_settings_page.dart';
 import 'package:superxd/toolbox/manga/manga_share_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_viewport.dart';
@@ -39,7 +42,6 @@ import 'package:superxd/toolbox/toolbox_runtime.dart';
 import 'package:superxd/toolbox/toolbox_store.dart';
 
 import 'manga_ui_support.dart';
-import 'text_fit_support.dart';
 import 'toolbox_test_support.dart';
 
 const _name = '合成书库';
@@ -151,6 +153,10 @@ class _Komga {
 extension on WidgetTester {
   bool selected(String label) =>
       widget<CampusSwitchTile>(find.ancestor(of: find.text(label), matching: find.byType(CampusSwitchTile))).value;
+
+  bool settingEnabled(String label) => widget<Switch>(find.descendant(
+    of: find.widgetWithText(CampusSettingRow, label), matching: find.byType(Switch),
+  )).value;
 
   Future<void> enter(String label, String value) async {
     final field = find.byWidgetPredicate(
@@ -669,23 +675,36 @@ void main() {
     await tester.tapWhenReady(find.text('更多'));
     await tester.tapWhenReady(find.text('下载队列'));
     await tester.see(find.text('暂无下载任务'));
+    expect(find.text('去书架'), findsOneWidget);
     server.holdPage = Completer<void>();
     await tester.resolve(workspace.enqueueDownloads([id]));
     await tester.until(() => server.images == 1, '开始下载页图');
-    await tester.see(findDotted('下载中 · 0/1 页'));
-    await tester.tapWhenReady(find.text('暂停'));
-    await tester.see(find.text('继续'));
+    await tester.see(find.text('0/1 页'));
+    expect(find.text('下载中'), findsOneWidget);
+    await tester.tapWhenReady(find.byTooltip('暂停'));
+    await tester.see(find.byTooltip('继续'));
     expect((await tester.resolve(workspace.downloads())).single.status, MangaDownloadStatus.paused);
     server.release();
     server.failPage = true;
-    await tester.tapWhenReady(find.text('继续'));
-    await tester.see(find.text('重试'));
+    await tester.tapWhenReady(find.byTooltip('继续'));
+    await tester.see(find.byTooltip('重试'));
+    expect(find.text('全部重试'), findsOneWidget);
     expect(server.images, 2);
     expect(await tester.resolve(workspace.offlineChapterIds(book)), isEmpty);
     server.failPage = false;
-    await tester.tapWhenReady(find.text('重试'));
-    await tester.see(findDotted('已离线 · 1/1 页'));
+    await tester.tapWhenReady(find.byTooltip('重试'));
+    await tester.tapWhenReady(find.text('重试下载'));
+    await tester.see(find.text('已离线'));
+    expect(find.text('1/1 页'), findsOneWidget);
+    expect(find.text('已结束'), findsNothing, reason: '首次空快照后完成的章节保留原位');
     expect(server.images, 3);
+    await tester.tapWhenReady(find.byTooltip('任务操作'));
+    await tester.tapWhenReady(find.text('查看漫画'));
+    await tester.see(find.byType(MangaDetailPage));
+    expect(tester.widget<MangaDetailPage>(find.byType(MangaDetailPage)).mangaId, book);
+    await tester.tapWhenReady(find.byTooltip('返回'));
+    await tester.see(find.text('已离线'));
+    expect(find.text('已结束'), findsNothing);
     await tester.tapWhenReady(find.byTooltip('下载操作'));
     await tester.tapWhenReady(find.text('清空已结束'));
     await tester.tapWhenReady(find.text('清空'));
@@ -696,6 +715,8 @@ void main() {
     expect(chapter.pages, hasLength(1));
     if (chapter.onClose case final close?) await tester.resolve(close());
     expect(server.images, 3);
+    await tester.tapWhenReady(find.text('去书架'));
+    await tester.see(find.byType(MangaCoverTile));
   });
 
   checkPage('批量下载排除已读章节，任务能调序和取消', (tester) async {
@@ -717,7 +738,11 @@ void main() {
     await tester.tapWhenReady(find.text('下载队列'));
     await tester.see(find.text('第2话'));
     expect(find.text('第3话'), findsNothing);
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    tester.platformDispatcher.accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(accessibleNavigation: true);
+    await tester.pump();
     await tester.tapWhenReady(find.byTooltip('任务操作').first);
+    expect(find.text('上移'), findsNothing);
     await tester.tapWhenReady(find.text('下移'));
     await tester.until(
       () => tester.getTopLeft(find.text('第2话')).dy < tester.getTopLeft(find.text(server.chapterName)).dy,
@@ -727,7 +752,7 @@ void main() {
     await tester.tapWhenReady(find.text('取消下载'));
     await tester.see(find.text('取消下载？'));
     await tester.tapWhenReady(find.text('取消下载'));
-    await tester.see(findDotted('已取消', containing: true));
+    await tester.see(find.text('已取消'));
     final tasks = await tester.resolve(workspace.downloads());
     expect(tasks, hasLength(2));
     expect(tasks.singleWhere((task) => task.status == MangaDownloadStatus.cancelled).chapterName, '第2话');
@@ -741,17 +766,19 @@ void main() {
     await tester.tapWhenReady(find.text('下载队列'));
     await tester.tapWhenReady(find.byTooltip('下载操作'));
     await tester.tapWhenReady(find.text('下载设置'));
+    await tester.see(find.byType(MangaDownloadSettingsPage));
+    await tester.see(find.text('配额上限'));
     await tester.tapWhenReady(find.text('2 GiB'));
     await tester.see(find.text('512 MiB'));
-    for (final label in ['512 MiB', '1 GiB', '4 GiB', '8 GiB']) {
+    for (final label in ['512 MiB', '1 GiB', '4 GiB', '8 GiB', '16 GiB']) {
       expect(find.text(label), findsOneWidget);
     }
     await tester.tapWhenReady(find.text('512 MiB'));
     await tester.until(() => find.text('2 GiB').evaluate().isEmpty, '等待配额写入完成');
-    expect(tester.selected('保存为 CBZ'), isTrue);
-    expect(tester.selected('读后删除'), isFalse);
+    expect(tester.settingEnabled('保存为 CBZ'), isTrue);
+    expect(tester.settingEnabled('读后删除'), isFalse);
     await tester.tapWhenReady(find.text('保存为 CBZ'));
-    await tester.until(() => !tester.selected('保存为 CBZ'), '保存方式已更新');
+    await tester.until(() => !tester.settingEnabled('保存为 CBZ'), '保存方式已更新');
     await tester.tapWhenReady(find.text('读后删除'));
     await tester.tapWhenReady(find.text('取消'));
     final prefs = await tester.resolve(workspace.downloadPreferences());
@@ -760,8 +787,10 @@ void main() {
     expect(prefs.deleteAfterRead, isFalse);
     await tester.tapWhenReady(find.text('读后删除'));
     await tester.tapWhenReady(find.text('开启'));
-    await tester.until(() => tester.selected('读后删除'), '用户确认后才开启读后删除');
+    await tester.until(() => tester.settingEnabled('读后删除'), '用户确认后才开启读后删除');
     expect((await tester.resolve(workspace.downloadPreferences())).deleteAfterRead, isTrue);
+    await tester.tapWhenReady(find.byTooltip('返回'));
+    await tester.see(find.text('已用 0 B / 512 MiB'));
     expect(server.requests, isEmpty);
   });
 

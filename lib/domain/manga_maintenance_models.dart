@@ -236,6 +236,23 @@ final class MangaDailyReading {
   final int level;
 }
 
+/// [人工决策-2026-12-31 22:16:33] D8 阅读统计同时展示在架书籍和可见章节汇总。
+final class MangaStatsSummary {
+  const MangaStatsSummary({
+    required this.books,
+    required this.finished,
+    required this.chapters,
+    required this.readChapters,
+  });
+
+  final int books;
+
+  /// 至少一章可见且全部可见章节已读，与作品连载状态无关。
+  final int finished;
+  final int chapters;
+  final int readChapters;
+}
+
 final class MangaReadingHeatmap {
   const MangaReadingHeatmap({
     required this.days,

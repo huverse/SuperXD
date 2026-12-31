@@ -7,6 +7,7 @@ import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_segmented.dart';
+import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/theme/campus_smart_reach.dart' show CampusPrivacyGuard;
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
@@ -15,6 +16,7 @@ import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
+import 'package:superxd/toolbox/manga/manga_setting_controls.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_layout.dart';
@@ -117,6 +119,62 @@ enum MangaReaderSettingsSection {
 
   const MangaReaderSettingsSection(this.label);
   final String label;
+}
+
+/// 每个全局控件的搜索标识、分组和名称。收起的控件沿 parent 定位到实际可见的开关。
+enum MangaReaderSetting {
+  mode(MangaReaderSettingsSection.mode, '默认阅读模式'),
+  orientation(MangaReaderSettingsSection.mode, '默认屏幕方向'),
+  doublePageMode(MangaReaderSettingsSection.mode, '双页模式'),
+  doublePageCoverAlone(MangaReaderSettingsSection.mode, '双页封面独立单页'),
+  widePageMode(MangaReaderSettingsSection.mode, '宽图处理'),
+  scaleMode(MangaReaderSettingsSection.mode, '缩放模式'),
+  zoomStart(MangaReaderSettingsSection.mode, '缩放起点'),
+  navigatePan(MangaReaderSettingsSection.mode, '缩放后先平移'),
+  cropBorders(MangaReaderSettingsSection.mode, '自动裁边'),
+
+  tapLayout(MangaReaderSettingsSection.general, '点击热区'),
+  invertTap(MangaReaderSettingsSection.general, '反转点击热区', tapLayout),
+  showInfoBar(MangaReaderSettingsSection.general, '始终显示底部信息栏'),
+  pageTransitions(MangaReaderSettingsSection.general, '翻页过渡动画'),
+  cutoutShortEdges(MangaReaderSettingsSection.general, '刘海屏铺满显示'),
+  longTapMenu(MangaReaderSettingsSection.general, '长按图片菜单'),
+  doubleTapZoom(MangaReaderSettingsSection.general, '双击缩放'),
+  doubleTapScale(MangaReaderSettingsSection.general, '双击缩放倍率', doubleTapZoom),
+  progressPosition(MangaReaderSettingsSection.general, '进度条位置'),
+  volumeKeys(MangaReaderSettingsSection.general, '音量键翻页'),
+  invertVolume(MangaReaderSettingsSection.general, '反转音量键', volumeKeys),
+  keepScreenOn(MangaReaderSettingsSection.general, '屏幕常亮'),
+  fullscreen(MangaReaderSettingsSection.general, '沉浸全屏'),
+  lowMemory(MangaReaderSettingsSection.general, '低内存模式'),
+  autoScrollSeconds(MangaReaderSettingsSection.general, '自动滚动默认间隔'),
+
+  webtoonSidePadding(MangaReaderSettingsSection.webtoon, '左右留白边距'),
+  webtoonAllowZoomOut(MangaReaderSettingsSection.webtoon, '允许双指缩出'),
+  webtoonTapLayout(MangaReaderSettingsSection.webtoon, '独立点击热区'),
+
+  skipReadChapters(MangaReaderSettingsSection.chapters, '跳过已读章节'),
+  skipDuplicateChapters(MangaReaderSettingsSection.chapters, '跳过重复话号章节'),
+  skipFilteredChapters(MangaReaderSettingsSection.chapters, '跳过筛选隐藏章节'),
+
+  grayscale(MangaReaderSettingsSection.display, '灰阶'),
+  invertColors(MangaReaderSettingsSection.display, '反色'),
+  customBrightness(MangaReaderSettingsSection.display, '自定义亮度'),
+  brightness(MangaReaderSettingsSection.display, '亮度', customBrightness),
+  background(MangaReaderSettingsSection.display, '阅读背景'),
+  eInk(MangaReaderSettingsSection.display, '墨水屏翻页刷新'),
+  filterColor(MangaReaderSettingsSection.display, '颜色滤镜'),
+  filterBlend(MangaReaderSettingsSection.display, '颜色混合', filterColor),
+  opacity(MangaReaderSettingsSection.display, '不透明度', filterColor),
+  red(MangaReaderSettingsSection.display, '红', filterColor),
+  green(MangaReaderSettingsSection.display, '绿', filterColor),
+  blue(MangaReaderSettingsSection.display, '蓝', filterColor);
+
+  const MangaReaderSetting(this.section, this.label, [this.parent]);
+
+  final MangaReaderSettingsSection section;
+  final String label;
+  final MangaReaderSetting? parent;
 }
 
 enum _Section {
@@ -248,6 +306,7 @@ class MangaReaderSettingsGroup extends StatelessWidget {
     required this.preferences,
     required this.onChanged,
     required this.section,
+    this.anchor,
     this.controller,
     this.canvasSize,
   });
@@ -255,6 +314,7 @@ class MangaReaderSettingsGroup extends StatelessWidget {
   final MangaReaderPreferences preferences;
   final ValueChanged<MangaReaderPreferences> onChanged;
   final MangaReaderSettingsSection section;
+  final Widget Function(MangaReaderSetting item, Widget child)? anchor;
   final MangaReaderController? controller;
   final Size Function()? canvasSize;
   MangaReaderPreferences get _prefs => preferences;
@@ -268,27 +328,33 @@ class MangaReaderSettingsGroup extends StatelessWidget {
       MangaReaderSettingsSection.chapters => _chapters(),
       MangaReaderSettingsSection.display => _display(context),
     };
-    // 阅读器弹层已留边。全局卡片里的开关整行可按，下拉框和滑杆单独留边。
+    if (controller == null) return CampusSettingGroup(rows: rows);
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        for (final (index, row) in rows.indexed)
-          if (controller != null || row is CampusSwitchTile)
-            row
-          else
-            Padding(
-              padding: EdgeInsets.fromLTRB(
-                CampusGap.large, index == 0 ? CampusGap.small : 0,
-                CampusGap.large, index + 1 == rows.length ? CampusGap.large : 0,
-              ),
-              child: row,
-            ),
-      ],
+      children: rows,
     );
   }
 
-  Widget _field<T>(String label, T value, List<CampusMenuItem<T>> items, ValueChanged<T> change) => LayoutBuilder(
+  Widget _anchor(MangaReaderSetting item, Widget row) {
+    assert(item.section == section);
+    return anchor?.call(item, row) ?? row;
+  }
+
+  Widget _field<T>(MangaReaderSetting item, T value, List<CampusMenuItem<T>> items, ValueChanged<T> change) {
+    if (controller != null) return _bookField(item.label, value, items, change);
+    final icon = items.where((option) => option.value == value).firstOrNull?.icon;
+    return _anchor(item, mangaSettingChoice(
+      item.label,
+      icon ?? CampusIcons.settings,
+      value,
+      {for (final option in items) option.value: option.label},
+      change,
+      icons: {for (final option in items) option.value: option.icon},
+    ));
+  }
+
+  Widget _bookField<T>(String label, T value, List<CampusMenuItem<T>> items, ValueChanged<T> change) => LayoutBuilder(
     builder: (context, bounds) {
       final current = items.where((item) => item.value == value).firstOrNull;
       // 下拉框是单行，扣除左侧留白、描边间隙和箭头触区。长值改用可换行的设置行。
@@ -315,14 +381,22 @@ class MangaReaderSettingsGroup extends StatelessWidget {
     },
   );
 
-  Widget _options<T>(String label, T value, IconData icon, Map<T, String> labels, ValueChanged<T> change) => _field(
-    label,
-    value,
-    [for (final option in labels.entries) CampusMenuItem(value: option.key, label: option.value, icon: icon)],
-    change,
-  );
+  Widget _options<T>(MangaReaderSetting item, T value, IconData icon, Map<T, String> labels, ValueChanged<T> change) {
+    if (controller == null) return _anchor(item, mangaSettingChoice(item.label, icon, value, labels, change));
+    return _bookField(
+      item.label,
+      value,
+      [for (final option in labels.entries) CampusMenuItem(value: option.key, label: option.value, icon: icon)],
+      change,
+    );
+  }
 
-  Widget _toggle(String label, IconData icon, bool value, ValueChanged<bool> change, {Widget? sample}) => CampusSwitchTile(
+  Widget _toggle(MangaReaderSetting item, IconData icon, bool value, ValueChanged<bool> change, {Widget? sample}) {
+    if (controller != null) return _bookToggle(item.label, icon, value, change, sample: sample);
+    return _anchor(item, mangaSettingToggle(item.label, icon, value, change, sample: sample));
+  }
+
+  Widget _bookToggle(String label, IconData icon, bool value, ValueChanged<bool> change, {Widget? sample}) => CampusSwitchTile(
     title: sample == null
         ? BalancedText(label)
         : Row(
@@ -331,11 +405,30 @@ class MangaReaderSettingsGroup extends StatelessWidget {
           ),
     leading: CampusIcon(icon),
     value: value,
-    contentPadding: controller == null ? const EdgeInsets.symmetric(horizontal: CampusGap.large) : EdgeInsets.zero,
+    contentPadding: EdgeInsets.zero,
     onChanged: change,
   );
 
-  Widget _range(String label, String display, double value, ValueChanged<double> change) => Column(
+  Widget _range(MangaReaderSetting item, String display, double value, ValueChanged<double> change) {
+    if (controller != null) return _bookRange(item.label, display, value, change);
+    final icon = switch (item) {
+      MangaReaderSetting.autoScrollSeconds => CampusIcons.timer,
+      MangaReaderSetting.brightness => CampusIcons.brightness,
+      _ => CampusIcons.palette,
+    };
+    return _anchor(item, Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        CampusSettingRow(title: item.label, icon: icon, status: display),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
+          child: CampusSlider(value: value, label: item.label, onChanged: change),
+        ),
+      ],
+    ));
+  }
+
+  Widget _bookRange(String label, String display, double value, ValueChanged<double> change) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       Wrap(
@@ -361,51 +454,51 @@ class MangaReaderSettingsGroup extends StatelessWidget {
   List<Widget> _mode(BuildContext context) => [
     if (controller case final reader?) ...[
       const MangaDateHeader('本书设置'),
-      _field('本书模式', reader.book.mode, mangaReaderModeItems, (v) => reader.updateBook(reader.book.copyWith(mode: v))),
-      _field(
+      _bookField('本书模式', reader.book.mode, mangaReaderModeItems, (v) => reader.updateBook(reader.book.copyWith(mode: v))),
+      _bookField(
         '本书方向',
         mangaReaderOrientationChoice(reader.book.orientation),
         mangaReaderOrientationItems,
         (v) => reader.updateBook(reader.book.copyWith(orientation: v)),
       ),
       if (_paired(context, reader))
-        _toggle('本书双页纠偏', CampusIcons.images, reader.book.doublePageShift, (v) => reader.updateBook(reader.book.copyWith(doublePageShift: v))),
-      _toggle(
+        _bookToggle('本书双页纠偏', CampusIcons.images, reader.book.doublePageShift, (v) => reader.updateBook(reader.book.copyWith(doublePageShift: v))),
+      _bookToggle(
         '本书单设滚动间隔',
         CampusIcons.schulte,
         reader.book.autoScrollSeconds != null,
         (v) => reader.updateBook(reader.book.copyWith(autoScrollSeconds: _prefs.autoScrollSeconds, resetAutoScroll: !v)),
       ),
       if (reader.book.autoScrollSeconds case final seconds?)
-        _interval('本书滚动间隔', seconds, (v) => reader.updateBook(reader.book.copyWith(autoScrollSeconds: v))),
+        _interval(seconds, (v) => reader.updateBook(reader.book.copyWith(autoScrollSeconds: v)), book: true),
       const MangaDateHeader('全局默认'),
     ],
     _field(
-      '默认阅读模式',
+      MangaReaderSetting.mode,
       _prefs.mode,
       mangaReaderModeItems.skip(1).toList(),
       (v) => onChanged(_prefs.copyWith(mode: v)),
     ),
     _field(
-      '默认屏幕方向',
+      MangaReaderSetting.orientation,
       mangaReaderOrientationChoice(_prefs.orientation),
       mangaReaderOrientationItems.skip(1).toList(),
       (v) => onChanged(_prefs.copyWith(orientation: v)),
     ),
     if (controller?.continuous != true) ...[
-      _options('双页模式', _prefs.doublePageMode, CampusIcons.images, const {
+      _options(MangaReaderSetting.doublePageMode, _prefs.doublePageMode, CampusIcons.images, const {
         MangaDoublePageMode.never: '关闭',
         MangaDoublePageMode.always: '始终',
         MangaDoublePageMode.wide: '仅宽屏',
       }, (v) => onChanged(_prefs.copyWith(doublePageMode: v))),
       _toggle(
-        '双页封面独立单页',
+        MangaReaderSetting.doublePageCoverAlone,
         CampusIcons.course,
         _prefs.doublePageCoverAlone,
         (v) => onChanged(_prefs.copyWith(doublePageCoverAlone: v)),
       ),
     ],
-    _options('宽图处理', _prefs.widePageMode, CampusIcons.image, const {
+    _options(MangaReaderSetting.widePageMode, _prefs.widePageMode, CampusIcons.image, const {
       MangaWidePageMode.none: '原图',
       MangaWidePageMode.split: '先左后右',
       MangaWidePageMode.splitReverse: '先右后左',
@@ -413,7 +506,7 @@ class MangaReaderSettingsGroup extends StatelessWidget {
       MangaWidePageMode.rotateCcw: '逆时针旋转',
     }, (v) => onChanged(_prefs.copyWith(widePageMode: v))),
     if (controller?.continuous != true) ...[
-      _options('缩放模式', _prefs.scaleMode, CampusIcons.fullscreen, const {
+      _options(MangaReaderSetting.scaleMode, _prefs.scaleMode, CampusIcons.fullscreen, const {
         MangaScaleMode.fitScreen: '适应屏幕',
         MangaScaleMode.stretch: '拉伸填满',
         MangaScaleMode.fitWidth: '适应宽度',
@@ -421,27 +514,34 @@ class MangaReaderSettingsGroup extends StatelessWidget {
         MangaScaleMode.original: '原始尺寸',
         MangaScaleMode.smartFit: '智能适应',
       }, (v) => onChanged(_prefs.copyWith(scaleMode: v))),
-      _options('缩放起点', _prefs.zoomStart, CampusIcons.jumpToday, const {
+      _options(MangaReaderSetting.zoomStart, _prefs.zoomStart, CampusIcons.jumpToday, const {
         MangaZoomStart.automatic: '自动',
         MangaZoomStart.left: '左侧',
         MangaZoomStart.right: '右侧',
         MangaZoomStart.center: '居中',
       }, (v) => onChanged(_prefs.copyWith(zoomStart: v))),
-      _toggle('缩放后先平移', CampusIcons.arrange, _prefs.navigatePan, (v) => onChanged(_prefs.copyWith(navigatePan: v))),
+      _toggle(MangaReaderSetting.navigatePan, CampusIcons.arrange, _prefs.navigatePan,
+          (v) => onChanged(_prefs.copyWith(navigatePan: v))),
     ],
     _toggle(
-      '自动裁边',
+      MangaReaderSetting.cropBorders,
       CampusIcons.fullscreen,
       _prefs.cropBorders,
       (v) => onChanged(_prefs.copyWith(cropBorders: v)),
     ),
   ];
 
-  Widget _interval(String title, int seconds, ValueChanged<int> change) =>
-      _range(title, '$seconds 秒', (seconds - 1) / 119, (value) {
-        final next = (value * 119).round() + 1;
-        if (next != seconds) change(next);
-      });
+  Widget _interval(int seconds, ValueChanged<int> change, {bool book = false}) {
+    void setInterval(double value) {
+      final next = (value * 119).round() + 1;
+      if (next != seconds) change(next);
+    }
+
+    final ratio = (seconds - 1) / 119;
+    return book
+        ? _bookRange('本书滚动间隔', '$seconds 秒', ratio, setInterval)
+        : _range(MangaReaderSetting.autoScrollSeconds, '$seconds 秒', ratio, setInterval);
+  }
 
   static const _tapLayouts = {
     MangaTapLayout.rightAndLeft: '左右分区',
@@ -461,64 +561,79 @@ class MangaReaderSettingsGroup extends StatelessWidget {
         icon: const CampusIcon(CampusIcons.eye),
         label: const Text('预览热区'),
       ),
-    _options('点击热区', _prefs.tapLayout, CampusIcons.services, _tapLayouts, (v) => onChanged(_prefs.copyWith(tapLayout: v))),
+    _options(MangaReaderSetting.tapLayout, _prefs.tapLayout, CampusIcons.services, _tapLayouts,
+        (v) => onChanged(_prefs.copyWith(tapLayout: v))),
     if (controller != null
         ? controller!.tapLayout != MangaTapLayout.disabled
         : _prefs.tapLayout != MangaTapLayout.disabled || (_prefs.webtoonTapLayout ?? _prefs.tapLayout) != MangaTapLayout.disabled)
-      _toggle('反转点击热区', CampusIcons.arrange, _prefs.invertTap, (v) => onChanged(_prefs.copyWith(invertTap: v))),
-    _toggle('始终显示底部信息栏', CampusIcons.info, _prefs.showInfoBar, (v) => onChanged(_prefs.copyWith(showInfoBar: v))),
-    _toggle('翻页过渡动画', CampusIcons.images, _prefs.pageTransitions, (v) => onChanged(_prefs.copyWith(pageTransitions: v))),
-    _toggle('刘海屏铺满显示', CampusIcons.fullscreen, _prefs.cutoutShortEdges, (v) => onChanged(_prefs.copyWith(cutoutShortEdges: v))),
-    _toggle('长按图片菜单', CampusIcons.image, _prefs.longTapMenu, (v) => onChanged(_prefs.copyWith(longTapMenu: v))),
-    _toggle('双击缩放', CampusIcons.fullscreen, _prefs.doubleTapZoom, (v) => onChanged(_prefs.copyWith(doubleTapZoom: v))),
+      _toggle(MangaReaderSetting.invertTap, CampusIcons.arrange, _prefs.invertTap,
+          (v) => onChanged(_prefs.copyWith(invertTap: v))),
+    _toggle(MangaReaderSetting.showInfoBar, CampusIcons.info, _prefs.showInfoBar,
+        (v) => onChanged(_prefs.copyWith(showInfoBar: v))),
+    _toggle(MangaReaderSetting.pageTransitions, CampusIcons.images, _prefs.pageTransitions,
+        (v) => onChanged(_prefs.copyWith(pageTransitions: v))),
+    _toggle(MangaReaderSetting.cutoutShortEdges, CampusIcons.fullscreen, _prefs.cutoutShortEdges,
+        (v) => onChanged(_prefs.copyWith(cutoutShortEdges: v))),
+    _toggle(MangaReaderSetting.longTapMenu, CampusIcons.image, _prefs.longTapMenu,
+        (v) => onChanged(_prefs.copyWith(longTapMenu: v))),
+    _toggle(MangaReaderSetting.doubleTapZoom, CampusIcons.fullscreen, _prefs.doubleTapZoom,
+        (v) => onChanged(_prefs.copyWith(doubleTapZoom: v))),
     if (_prefs.doubleTapZoom)
-      _options('双击缩放倍率', _prefs.doubleTapScale, CampusIcons.fullscreen, {
+      _options(MangaReaderSetting.doubleTapScale, _prefs.doubleTapScale, CampusIcons.fullscreen, {
         1.5: '1.5×',
         2.0: '2.0×',
         2.5: '2.5×',
         3.0: '3.0×',
       }, (v) => onChanged(_prefs.copyWith(doubleTapScale: v))),
-    _options('进度条位置', _prefs.progressPosition, CampusIcons.filter, const {
+    _options(MangaReaderSetting.progressPosition, _prefs.progressPosition, CampusIcons.filter, const {
       MangaProgressPosition.horizontal: '底部',
       MangaProgressPosition.verticalLeft: '左侧',
       MangaProgressPosition.verticalRight: '右侧',
     }, (v) => onChanged(_prefs.copyWith(progressPosition: v))),
-    _toggle('音量键翻页', CampusIcons.phone, _prefs.volumeKeys, (v) => onChanged(_prefs.copyWith(volumeKeys: v))),
+    _toggle(MangaReaderSetting.volumeKeys, CampusIcons.phone, _prefs.volumeKeys,
+        (v) => onChanged(_prefs.copyWith(volumeKeys: v))),
     if (_prefs.volumeKeys)
       _toggle(
-        '反转音量键',
+        MangaReaderSetting.invertVolume,
         CampusIcons.arrange,
         _prefs.invertVolume,
         (v) => onChanged(_prefs.copyWith(invertVolume: v)),
       ),
-    _toggle('屏幕常亮', CampusIcons.lights, _prefs.keepScreenOn, (v) => onChanged(_prefs.copyWith(keepScreenOn: v))),
-    _toggle('沉浸全屏', CampusIcons.fullscreen, _prefs.fullscreen, (v) => onChanged(_prefs.copyWith(fullscreen: v))),
-    _toggle('低内存模式', CampusIcons.hanoi, _prefs.lowMemory, (v) => onChanged(_prefs.copyWith(lowMemory: v))),
-    _interval('自动滚动默认间隔', _prefs.autoScrollSeconds, (v) => onChanged(_prefs.copyWith(autoScrollSeconds: v))),
+    _toggle(MangaReaderSetting.keepScreenOn, CampusIcons.lights, _prefs.keepScreenOn,
+        (v) => onChanged(_prefs.copyWith(keepScreenOn: v))),
+    _toggle(MangaReaderSetting.fullscreen, CampusIcons.fullscreen, _prefs.fullscreen,
+        (v) => onChanged(_prefs.copyWith(fullscreen: v))),
+    _toggle(MangaReaderSetting.lowMemory, CampusIcons.hanoi, _prefs.lowMemory,
+        (v) => onChanged(_prefs.copyWith(lowMemory: v))),
+    _interval(_prefs.autoScrollSeconds, (v) => onChanged(_prefs.copyWith(autoScrollSeconds: v))),
   ];
 
   List<Widget> _webtoon() => [
-    _options('左右留白边距', _prefs.webtoonSidePadding, CampusIcons.aspectRatio, {
+    _options(MangaReaderSetting.webtoonSidePadding, _prefs.webtoonSidePadding, CampusIcons.aspectRatio, {
       for (var padding = 0; padding <= 25; padding += 5) padding: '$padding%',
       if (_prefs.webtoonSidePadding % 5 != 0) _prefs.webtoonSidePadding: '${_prefs.webtoonSidePadding}%',
     }, (v) => onChanged(_prefs.copyWith(webtoonSidePadding: v))),
-    _toggle('允许双指缩出', CampusIcons.exitFullscreen, _prefs.webtoonAllowZoomOut, (v) => onChanged(_prefs.copyWith(webtoonAllowZoomOut: v))),
+    _toggle(MangaReaderSetting.webtoonAllowZoomOut, CampusIcons.exitFullscreen, _prefs.webtoonAllowZoomOut,
+        (v) => onChanged(_prefs.copyWith(webtoonAllowZoomOut: v))),
     // 菜单以 null 表示取消，使用记录承载「跟随默认」的空值。
-    _options('独立点击热区', (_prefs.webtoonTapLayout,), CampusIcons.services, {
+    _options(MangaReaderSetting.webtoonTapLayout, (_prefs.webtoonTapLayout,), CampusIcons.services, {
       (null,): '跟随默认',
       for (final option in _tapLayouts.entries) (option.key,): option.value,
     }, (v) => onChanged(_prefs.copyWith(webtoonTapLayout: v.$1))),
   ];
 
   List<Widget> _chapters() => [
-    _toggle('跳过已读章节', CampusIcons.check, _prefs.skipReadChapters, (v) => onChanged(_prefs.copyWith(skipReadChapters: v))),
-    _toggle('跳过重复话号章节', CampusIcons.copy, _prefs.skipDuplicateChapters, (v) => onChanged(_prefs.copyWith(skipDuplicateChapters: v))),
-    _toggle('跳过筛选隐藏章节', CampusIcons.filter, _prefs.skipFilteredChapters, (v) => onChanged(_prefs.copyWith(skipFilteredChapters: v))),
+    _toggle(MangaReaderSetting.skipReadChapters, CampusIcons.check, _prefs.skipReadChapters,
+        (v) => onChanged(_prefs.copyWith(skipReadChapters: v))),
+    _toggle(MangaReaderSetting.skipDuplicateChapters, CampusIcons.copy, _prefs.skipDuplicateChapters,
+        (v) => onChanged(_prefs.copyWith(skipDuplicateChapters: v))),
+    _toggle(MangaReaderSetting.skipFilteredChapters, CampusIcons.filter, _prefs.skipFilteredChapters,
+        (v) => onChanged(_prefs.copyWith(skipFilteredChapters: v))),
   ];
 
-  Widget _channel(String name, int shift) {
+  Widget _channel(MangaReaderSetting item, int shift) {
     final intensity = (_prefs.filterColor >> shift) & 255;
-    return _range(name, '$intensity', intensity / 255, (value) {
+    return _range(item, '$intensity', intensity / 255, (value) {
       final channel = (value * 255).round();
       final color = (_prefs.filterColor & ~(255 << shift)) | (channel << shift);
       if (color != _prefs.filterColor) onChanged(_prefs.copyWith(filterColor: color));
@@ -528,7 +643,7 @@ class MangaReaderSettingsGroup extends StatelessWidget {
   Widget _brightness() {
     // 兼容旧设置中的 -100%，整数百分比让滑杆能准确回到系统亮度。
     final percent = (_prefs.brightness * 100).round().clamp(-75, 100);
-    return _range('亮度', '$percent%', (percent + 75) / 175, (v) {
+    return _range(MangaReaderSetting.brightness, '$percent%', (percent + 75) / 175, (v) {
       final value = ((v * 175).round() - 75) / 100;
       if (value != _prefs.brightness) onChanged(_prefs.copyWith(brightness: value));
     });
@@ -537,24 +652,26 @@ class MangaReaderSettingsGroup extends StatelessWidget {
   bool get _filterEnabled => _prefs.filterColor >> 24 != 0;
 
   List<Widget> _display(BuildContext context) => [
-    _toggle('灰阶', CampusIcons.image, _prefs.grayscale, (v) => onChanged(_prefs.copyWith(grayscale: v))),
-    _toggle('反色', CampusIcons.palette, _prefs.invertColors, (v) => onChanged(_prefs.copyWith(invertColors: v))),
+    _toggle(MangaReaderSetting.grayscale, CampusIcons.image, _prefs.grayscale,
+        (v) => onChanged(_prefs.copyWith(grayscale: v))),
+    _toggle(MangaReaderSetting.invertColors, CampusIcons.palette, _prefs.invertColors,
+        (v) => onChanged(_prefs.copyWith(invertColors: v))),
     _toggle(
-      '自定义亮度',
+      MangaReaderSetting.customBrightness,
       CampusIcons.lights,
       _prefs.customBrightness,
       (v) => onChanged(_prefs.copyWith(customBrightness: v)),
     ),
     if (_prefs.customBrightness) _brightness(),
-    _options('阅读背景', _prefs.background, CampusIcons.palette, const {
+    _options(MangaReaderSetting.background, _prefs.background, CampusIcons.palette, const {
       MangaReaderBackground.black: '黑色',
       MangaReaderBackground.white: '白色',
       MangaReaderBackground.gray: '灰色',
       MangaReaderBackground.auto: '跟随主题',
     }, (v) => onChanged(_prefs.copyWith(background: v))),
-    _toggle('墨水屏翻页刷新', CampusIcons.sync, _prefs.eInk, (v) => onChanged(_prefs.copyWith(eInk: v))),
+    _toggle(MangaReaderSetting.eInk, CampusIcons.sync, _prefs.eInk, (v) => onChanged(_prefs.copyWith(eInk: v))),
     _toggle(
-      '颜色滤镜',
+      MangaReaderSetting.filterColor,
       CampusIcons.palette,
       _filterEnabled,
       (enabled) {
@@ -573,7 +690,7 @@ class MangaReaderSettingsGroup extends StatelessWidget {
       ),
     ),
     if (_filterEnabled) ...[
-      _options('颜色混合', _prefs.filterBlend, CampusIcons.palette, const {
+      _options(MangaReaderSetting.filterBlend, _prefs.filterBlend, CampusIcons.palette, const {
         MangaFilterBlend.srcOver: '正常',
         MangaFilterBlend.multiply: '正片叠底',
         MangaFilterBlend.screen: '滤色',
@@ -581,11 +698,11 @@ class MangaReaderSettingsGroup extends StatelessWidget {
         MangaFilterBlend.darken: '变暗',
         MangaFilterBlend.lighten: '变亮',
       }, (v) => onChanged(_prefs.copyWith(filterBlend: v))),
-      const SizedBox(height: CampusGap.large),
-      _channel('不透明度', 24),
-      _channel('红', 16),
-      _channel('绿', 8),
-      _channel('蓝', 0),
+      if (controller != null) const SizedBox(height: CampusGap.large),
+      _channel(MangaReaderSetting.opacity, 24),
+      _channel(MangaReaderSetting.red, 16),
+      _channel(MangaReaderSetting.green, 8),
+      _channel(MangaReaderSetting.blue, 0),
     ],
   ];
 }

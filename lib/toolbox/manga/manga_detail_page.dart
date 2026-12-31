@@ -656,17 +656,17 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
     final targets = selected.where(_offline.contains).toSet();
     final count = targets.length;
     if (selection && count == 0) return;
-    final ok = await showCampusConfirm(
-      context,
-      title: selection ? '删除离线章节？' : '删除全书离线？',
-      // 长文案：删除前明确实际影响范围、外部目录与阅读记录的保留规则。
-      message: selection
-          ? '删除所选中 $count 章的离线副本，其余 ${selected.length - count} 章不受影响。'
-            '包括外部目录中的下载，保留阅读记录。'
-          : '删除这本漫画的所有离线副本（包括外部目录中的下载），保留阅读记录。',
-      action: '删除',
-      destructive: true,
-    );
+    final ok = selection
+        ? await showCampusConfirm(
+            context,
+            title: '删除离线章节？',
+            // 长文案：删除前明确实际影响范围、外部目录与阅读记录的保留规则。
+            message: '删除所选中 $count 章的离线副本，其余 ${selected.length - count} 章不受影响。'
+                '包括外部目录中的下载，保留阅读记录。',
+            action: '删除',
+            destructive: true,
+          )
+        : await confirmMangaDeleteOfflineBook(context);
     if (!ok || previousOp != _deleteOpSeq || !_currentSnapshot(service, restore, book.id) ||
         service.lockRevision != lock || !_canShowNotice(service, restore) ||
         _busy || _mutating || _selecting != selection) {
@@ -706,11 +706,15 @@ class _MangaDetailPageState extends State<MangaDetailPage> {
           }
         } else {
           // 菜单打开后仍可能有下载发布或读后删除，确认后再取核对范围。
-          targets.addAll(await workspace.offlineChapterIds(book.id));
+          final indexed = await workspace.offlineChapterIds(book.id);
           if (!current()) return;
-          if (targets.isNotEmpty) await workspace.deleteOfflineManga(book.id);
-          refresh = true;
-          if (current()) _offline = {};
+          // 等待索引期间重锁后只收尾回读，不能沿用旧确认删除或提示成功。
+          if (service.lockRevision == lock && _canShowNotice(service, restore)) {
+            targets.addAll(indexed);
+            if (targets.isNotEmpty) await workspace.deleteOfflineManga(book.id);
+            refresh = true;
+            if (current()) _offline = {};
+          }
         }
       } catch (error, stack) {
         campusLog('[Manga] action=deleteOffline errorType=${error.runtimeType}\n$stack');

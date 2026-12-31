@@ -14,7 +14,6 @@ import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
-import 'package:superxd/toolbox/manga/manga_history_view.dart';
 import 'package:superxd/toolbox/manga/manga_migration_page.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';

@@ -48,6 +48,42 @@ void main() {
     databaseFactory = databaseFactoryFfi;
   });
 
+  test('侧车与标准包分开记时，旧设置保存、删除分类及重开不覆盖导出时间', () async {
+    final dir = await Directory.systemTemp.createTemp('manga-export-time-');
+    addTearDown(() => dir.delete(recursive: true));
+    final db = MangaDatabase(p.join(dir.path, 'manga.db'));
+    await db.open();
+    addTearDown(db.close);
+    final category = await db.createCategory('短篇');
+    final settings = (await db.moduleSettings()).copyWith(defaultCategoryId: category);
+    expect(await db.lastBackupExport(), isNull);
+    expect(await db.lastSidecarExport(), isNull);
+    await db.recordSidecarExport();
+    final exported = (await db.lastSidecarExport())!;
+    expect(exported.isUtc, isTrue);
+    expect(await db.lastBackupExport(), isNull);
+    final previous = await db.saveModuleSettings(settings);
+    expect(previous.defaultCategoryId, isNull);
+    await db.recordBackupExport();
+    final standard = (await db.lastBackupExport())!;
+    expect(standard.isUtc, isTrue);
+    expect((await db.overview()).lastExportAt, standard.millisecondsSinceEpoch);
+    expect(await db.moduleSettings(), settings);
+    await db.deleteCategory(category);
+    await db.close();
+    await db.open(mustExist: true);
+    expect(await db.lastSidecarExport(), exported);
+    expect(await db.lastBackupExport(), standard);
+    expect((await db.moduleSettings()).defaultCategoryId, isNull);
+    expect(jsonEncode((await db.extractSidecarPayload()).toJson()), isNot(contains('lastSidecarExportAt')));
+    final updated = (await db.moduleSettings()).copyWith(downloadWifiOnly: true);
+    final (_, beforeUpdate) = await (db.recordSidecarExport(), db.saveModuleSettings(updated)).wait;
+    expect(beforeUpdate.downloadWifiOnly, isFalse);
+    expect(await db.lastSidecarExport(), isNotNull);
+    expect(await db.lastBackupExport(), standard);
+    expect((await db.moduleSettings()).downloadWifiOnly, isTrue);
+  });
+
   test('口令往返，头和原包摘要受认证，每次盐与随机数不同', () async {
     expect(const MangaSidecarCodec().pbkdf2Iterations, 310000);
     final encoded = await _codec.encode(_payload, backupSha256: _hash, passphrase: _passphrase);
@@ -399,6 +435,7 @@ void main() {
     expect(list.items.map((item) => item.referenceUrl), [null, null, urls.last]);
     expect(list.toPublicShareText(), isNot(contains('private')));
     final sidecar = await workspace.exportSidecar(backup, useSyncKey: true);
+    expect(await workspace.lastSidecarExport(), isNull, reason: '仅生成临时侧车，尚未由系统交付');
     final report = await workspace.inspectSidecar(
       sidecar,
       useSyncKey: true,

@@ -182,55 +182,6 @@ Future<void> openActivityChapter(
   }
 }
 
-Widget mangaActivityEmpty(
-  BuildContext context,
-  IconData icon,
-  String title, {
-  String? subtitle,
-  Widget? action,
-}) {
-  final palette = CampusPalette.of(context);
-  final text = Theme.of(context).textTheme;
-  return Align(
-    alignment: const Alignment(0, -0.16),
-    child: Padding(
-      padding: const EdgeInsets.symmetric(horizontal: CampusGap.section, vertical: CampusGap.large),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 340),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 64,
-              height: 64,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: palette.primary.withValues(alpha: 0.10),
-                border: Border.all(color: palette.outlineSubtle),
-              ),
-              child: Center(child: CampusIcon(icon, size: 28, color: palette.primary)),
-            ),
-            const SizedBox(height: CampusGap.large),
-            Text(title, style: text.titleLarge, textAlign: TextAlign.center),
-            if (subtitle != null && subtitle.isNotEmpty) ...[
-              const SizedBox(height: CampusGap.small),
-              BalancedText(
-                subtitle,
-                style: text.bodyMedium?.copyWith(color: palette.onSurfaceVariant),
-                textAlign: TextAlign.center,
-              ),
-            ],
-            if (action != null) ...[
-              const SizedBox(height: CampusGap.section),
-              action,
-            ],
-          ],
-        ),
-      ),
-    ),
-  );
-}
-
 class MangaHistoryView extends StatefulWidget {
   const MangaHistoryView({
     super.key,

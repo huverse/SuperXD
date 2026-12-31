@@ -180,6 +180,8 @@ const _moduleSchema = '''CREATE TABLE IF NOT EXISTS manga_app_pref(
   id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL
 )''';
 
+const _sidecarExportKey = 'lastSidecarExportAt';
+
 const _updateColumns = [
   'skip_unstarted INTEGER NOT NULL DEFAULT 0',
   'refresh_metadata INTEGER NOT NULL DEFAULT 0',
@@ -430,24 +432,38 @@ final class MangaDatabase {
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
-  Future<MangaModuleSettings> moduleSettings() => _moduleSettings(raw);
+  Future<MangaModuleSettings> moduleSettings() async => MangaModuleSettings.fromJson(await _moduleJson(raw));
 
-  static Future<MangaModuleSettings> _moduleSettings(DatabaseExecutor db) async {
+  static Future<Map<String, Object?>> _moduleJson(DatabaseExecutor db) async {
     final rows = await db.query('manga_app_pref', where: 'id=1');
-    if (rows.isEmpty) return const MangaModuleSettings();
+    if (rows.isEmpty) return {};
     try {
       final data = jsonDecode(rows.single['settings'] as String);
-      if (data is Map<String, Object?>) return MangaModuleSettings.fromJson(data);
+      if (data is Map<String, Object?>) return data;
     } on FormatException {
       throw const FormatException('漫画设置损坏');
     }
     throw const FormatException('漫画设置损坏');
   }
 
-  Future<void> saveModuleSettings(MangaModuleSettings value) => _saveModuleSettings(raw, value);
+  /// 在同一事务内返回写入前的设置，供工作区判断封面中继授权是否有变。
+  Future<MangaModuleSettings> saveModuleSettings(MangaModuleSettings value) => raw.transaction((tx) async {
+    final previous = await _moduleJson(tx);
+    await _saveModuleSettings(tx, value, previous);
+    return MangaModuleSettings.fromJson(previous);
+  });
 
-  static Future<void> _saveModuleSettings(DatabaseExecutor db, MangaModuleSettings value) async {
-    final row = {'id': 1, 'settings': jsonEncode(value.toJson())};
+  static Future<void> _saveModuleSettings(
+    DatabaseExecutor db,
+    MangaModuleSettings value,
+    Map<String, Object?> previous,
+  ) {
+    // 侧车交付时间不进入可编辑设置。事务内取最新值，旧页面保存和删除分类均不得回滚它。
+    return _saveModuleJson(db, {...value.toJson(), _sidecarExportKey: ?previous[_sidecarExportKey]});
+  }
+
+  static Future<void> _saveModuleJson(DatabaseExecutor db, Map<String, Object?> data) async {
+    final row = {'id': 1, 'settings': jsonEncode(data)};
     checkMangaRow(row);
     await db.insert('manga_app_pref', row, conflictAlgorithm: ConflictAlgorithm.replace);
   }
@@ -1256,12 +1272,13 @@ final class MangaDatabase {
         whereArgs: [id],
       );
       // SQLite 可能复用刚删除的最大分类编号，避免把规则转给下一位同号分类。
-      final settings = await _moduleSettings(tx);
+      final previous = await _moduleJson(tx);
+      final settings = MangaModuleSettings.fromJson(previous);
       if (settings.defaultCategoryId == id || settings.autoDownloadExcludedCategories.contains(id)) {
         await _saveModuleSettings(tx, settings.copyWith(
           defaultCategoryId: settings.defaultCategoryId == id ? null : settings.defaultCategoryId,
           autoDownloadExcludedCategories: settings.autoDownloadExcludedCategories.difference({id}),
-        ));
+        ), previous);
       }
       final prefs = await tx.query('manga_update_pref', columns: ['excluded_categories'], where: 'id=1');
       if (prefs.isNotEmpty) {

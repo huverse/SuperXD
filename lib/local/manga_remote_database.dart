@@ -552,6 +552,23 @@ extension MangaRemoteDatabase on MangaDatabase {
     return rows.isEmpty ? null : _offlineChapter(rows.single);
   }
 
+  /// 按 offline_book 游标聚合本页再取书名。非收藏、已清空下载记录的离线书仍可管理。
+  Future<List<({int mangaId, String title, int chapters})>> offlineBooks({
+    int afterMangaId = 0,
+    int limit = 30,
+  }) async {
+    RangeError.checkValueInInterval(limit, 1, 100, 'limit');
+    final rows = await raw.rawQuery('''
+      SELECT b.manga_id,m.title,b.chapters FROM (
+        SELECT manga_id,COUNT(*) AS chapters FROM offline_chapter
+        WHERE manga_id>? GROUP BY manga_id ORDER BY manga_id LIMIT ?
+      ) b JOIN manga m ON m.id=b.manga_id ORDER BY b.manga_id''', [afterMangaId, limit]);
+    return [
+      for (final row in rows)
+        (mangaId: row['manga_id'] as int, title: row['title'] as String, chapters: row['chapters'] as int),
+    ];
+  }
+
   Future<List<MangaOfflineChapter>> offlineChapters({int? mangaId}) async {
     final result = <MangaOfflineChapter>[];
     var after = 0;

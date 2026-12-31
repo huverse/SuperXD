@@ -771,7 +771,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
 
   Future<Uri?> exportBackup(MangaExportOptions options) async {
     late final Future<void> Function() finish;
-    final uri = await _withExport(
+    return _withExport(
       () async {
         final staged = await workspace.stageBackupDelivery(options);
         finish = staged.finish;
@@ -780,55 +780,48 @@ class MangaService extends ChangeNotifier implements ToolboxService {
       _publisher.publishExternal,
       extension: '.tachibk',
       afterDelivery: () => finish(),
+      recordExport: workspace.recordBackupExport,
     );
-    if (uri != null && _shutdown == null) {
-      try {
-        await workspace.recordBackupExport();
-      } catch (error, stack) {
-        // 文件已交付，摘要记录失败不能让用户误以为需要再导出一次。
-        campusLog('[Manga] action=recordBackupExport errorType=${error.runtimeType}\n$stack');
-      }
-    }
-    return uri;
   }
 
   Future<Uri?> exportSidecar(
     File standardBackupFile, {
     String? passphrase,
     bool useSyncKey = false,
-  }) => _publish(
+  }) => _withExport(
     () => workspace.exportSidecar(
       standardBackupFile,
       passphrase: passphrase,
       useSyncKey: useSyncKey,
     ),
+    _publisher.publishExternal,
     extension: '.sxdsidecar',
+    recordExport: workspace.recordSidecarExport,
   );
 
-  Future<Uri?> exportReaderPage(int chapterId, int pageIndex) =>
-      _publish(() => workspace.stageReaderPageForExport(chapterId, pageIndex));
+  Future<Uri?> exportReaderPage(int chapterId, int pageIndex) => _withExport(
+    () => workspace.stageReaderPageForExport(chapterId, pageIndex),
+    _publisher.publishExternal,
+  );
 
   Future<bool> shareReaderPage(int chapterId, int pageIndex) => _withExport(
     () => workspace.stageReaderPageForExport(chapterId, pageIndex),
     ChannelFilePublisher.shareImage,
   );
 
-  Future<Uri?> _publish(
-    Future<File> Function() stage, {
-    String? extension,
-  }) => _withExport(stage, _publisher.publishExternal, extension: extension);
-
   Future<T> _withExport<T>(
     Future<File> Function() stage,
     Future<T> Function({required String source, required String filename, required String mimeType}) deliver, {
     String? extension,
     Future<void> Function()? afterDelivery,
+    Future<void> Function()? recordExport,
   }) async {
     if (_shutdown != null) throw const ToolboxException('漫画服务已关闭');
     if (_publishing != null) throw const ToolboxException('已有文件正在导出');
     final pending = _publishing = Completer<void>();
     try {
       final file = await stage();
+      final T result;
       try {
         // 页图后缀由工作区探测原始内容后生成，不沿用归档里的文件名。
         final suffixType = extension ?? path.extension(file.path);
@@ -844,7 +837,7 @@ class MangaService extends ChangeNotifier implements ToolboxService {
         final utc = DateTime.now().toUtc().toIso8601String();
         final stamp = utc.split('.').first.replaceAll(':', '');
         final suffix = const Uuid().v4().substring(0, 8);
-        return await deliver(
+        result = await deliver(
           source: file.path,
           filename: 'SuperXD-${stamp}Z-$suffix$suffixType',
           mimeType: mime,
@@ -865,6 +858,15 @@ class MangaService extends ChangeNotifier implements ToolboxService {
           );
         }
       }
+      // 只有系统确认交付才记时。关闭工作区也要等记时收尾，记录失败不推翻已交付的文件。
+      if (result != null && recordExport != null) {
+        try {
+          await recordExport();
+        } catch (error, stack) {
+          campusLog('[Manga] action=recordExport errorType=${error.runtimeType}\n$stack');
+        }
+      }
+      return result;
     } finally {
       _publishing = null;
       pending.complete();

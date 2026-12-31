@@ -644,9 +644,14 @@ extension _WebDav on _RemoteWorkspace {
       }
     }
     dav.check();
-    int count(Object? value) => value is int && value >= 0 && value <= 0x7fffffff ? value : 0;
+    // UI 以创建时间判断是否有可比较的摘要。缺项时不能把未知数量当成空书库。
+    int? count(Object? value) => value is int && value >= 0 && value <= 0x7fffffff ? value : null;
+    final books = count(manifest['mangaCount']);
+    final chapters = count(manifest['chapterCount']);
     final fingerprint = manifest['keyFingerprint'];
     final created = manifest['createdAtUtc'];
+    final instant = created is String && created.length <= 40 ? DateTime.tryParse(created) : null;
+    final known = instant != null && instant.isUtc && books != null && chapters != null;
     final counts = await _gate(_db.syncCounts);
     return MangaSyncOutcome(
       status: MangaSyncStatus.conflict,
@@ -655,9 +660,9 @@ extension _WebDav on _RemoteWorkspace {
         localEtag: last?.etag,
         remoteSnapshotSha256: remote?.snapshotSha256,
         confirmationVersion: _davVersion(remote, compat: dav.config.allowWeakEtagCompat),
-        remoteCreatedAt: created is String && created.length <= 40 ? DateTime.tryParse(created)?.toUtc() : null,
-        remoteMangaCount: count(manifest['mangaCount']),
-        remoteChapterCount: count(manifest['chapterCount']),
+        remoteCreatedAt: known ? instant : null,
+        remoteMangaCount: known ? books : 0,
+        remoteChapterCount: known ? chapters : 0,
         remoteKeyFingerprint: fingerprint is String && RegExp(r'^[0-9a-f]{16}$').hasMatch(fingerprint)
             ? fingerprint
             : '',

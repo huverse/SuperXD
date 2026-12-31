@@ -451,15 +451,28 @@ final class MangaOfflineStore {
           );
           if (await storage.exists(target)) throw const MangaException(MangaErrorCode.conflict, '外部目录已有同名章节');
         }
-        if (asCbz) {
-          await storage.writeFile(target, File(temp));
-        } else {
-          await storage.writeDirectory(target, Directory(temp));
+        // 提供方可能已经发布，回读元数据失败也不能当作图片损坏而批量再写一份。
+        var written = false;
+        try {
+          if (asCbz) {
+            await storage.writeFile(target, File(temp));
+          } else {
+            await storage.writeDirectory(target, Directory(temp));
+          }
+          written = true;
+          final stamp = await _stamp(target, asCbz, size, pageCount);
+          revision = '$prefix$stamp:$revision';
+          await _delete(temp);
+          return target.join('/');
+        } catch (error, stack) {
+          if (error is MangaExternalWriteUnconfirmed || !written && error is MangaRemoteException && const {
+            MangaErrorCode.conflict, MangaErrorCode.externalStorageUnavailable,
+            MangaErrorCode.noSpace, MangaErrorCode.notPublished,
+          }.contains(error.code)) {
+            rethrow;
+          }
+          Error.throwWithStackTrace(const MangaExternalWriteUnconfirmed(), stack);
         }
-        final stamp = await _stamp(target, asCbz, size, pageCount);
-        revision = '$prefix$stamp:$revision';
-        await _delete(temp);
-        return target.join('/');
       });
       if (!keepStaging) await clearStaging(chapterId);
       _used += size;
@@ -474,7 +487,12 @@ final class MangaOfflineStore {
         publishedAt: DateTime.now().toUtc(),
       );
     } catch (_) {
-      await _delete(renamed ? path : temp);
+      try {
+        await _delete(renamed ? path : temp);
+      } catch (error, stack) {
+        // 清理失败由开库对账回收，保留原发布错误和重试限制。
+        campusLog('[MangaOffline] action=cleanup_publish errorType=${error.runtimeType}\n$stack');
+      }
       rethrow;
     }
   });

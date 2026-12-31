@@ -1095,6 +1095,31 @@ void main() {
       displayName: '样本库',
     );
 
+    test('藏书统计保留零章和缺摘要的在架书，排除未收藏，完读按可见章计算', () async {
+      Future<(int, int, int, int)> totals() async {
+        final row = await db.statsSummary();
+        return (row.books, row.finished, row.chapters, row.readChapters);
+      }
+
+      expect(await totals(), (0, 0, 0, 0));
+      await _seed(db, '未收藏', favorite: false);
+      final empty = await db.raw.insert('manga', {'source_id': '0', 'remote_url': 'empty'});
+      await MangaDatabase.recompute(db.raw, empty);
+      await db.raw.insert('manga', {'source_id': '0', 'remote_url': 'missing'});
+      final done = await _seed(db, '已读完');
+      final partial = await _seed(db, '未读完', completed: true);
+      await db.markAllRead({done}, true);
+      final first = (await db.chapters(partial)).singleWhere((c) => c.chapterNumber == 1);
+      await db.setChapter(first.id, read: true);
+      expect(await totals(), (4, 1, 6, 4));
+      await db.setExcludedScanlators(partial, {'甲'});
+      expect(await totals(), (4, 1, 5, 4));
+      await db.setExcludedScanlators(partial, {'甲', '乙'});
+      expect(await totals(), (4, 2, 4, 4));
+      await db.setExcludedScanlators(partial, {'甲', '乙', ''});
+      expect(await totals(), (4, 1, 3, 3));
+    });
+
     test('章节排位与四种双向排序一致，过滤、跨书及不存在的目标保留实际总数', () async {
       final id = await _seed(db, '目录');
       final other = (await db.chapters(await _seed(db, '别册'))).first.id;

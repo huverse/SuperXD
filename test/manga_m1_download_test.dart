@@ -12,6 +12,7 @@ import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_chapter_download.dart';
+import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_paged_list.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
@@ -49,7 +50,16 @@ class _Queue extends Fake implements MangaWorkspacePort, MangaDownloadReceiptPor
   Future<bool> verifyMangaPin(String pin) async => pin == '2468';
 
   @override
-  Stream<List<MangaDownloadTask>> watchDownloads() => events.stream;
+  Future<MangaDownloadPreferences> downloadPreferences() async => const MangaDownloadPreferences();
+
+  @override
+  Future<MangaDownloadQuotaUsage> downloadQuota() async => const MangaDownloadQuotaUsage(quotaBytes: 2 << 30, usedBytes: 0);
+
+  @override
+  Stream<List<MangaDownloadTask>> watchDownloads() async* {
+    yield const [];
+    yield* events.stream;
+  }
 
   @override
   Future<void> enqueueDownloads(Iterable<int> chapterIds, {void Function(Set<int>)? onAdded}) async {
@@ -63,12 +73,19 @@ class _Queue extends Fake implements MangaWorkspacePort, MangaDownloadReceiptPor
   Future<void> cancelDownload(int chapterId) async => cancelled.add(chapterId);
 
   @override
-  Future<void> retryDownload(int chapterId) async => retries.add(chapterId);
+  Future<void> retryDownload(int chapterId, {MangaDownloadTask? expected}) async {
+    expect(expected?.chapterId, chapterId);
+    expect(expected?.needsAttention, isTrue);
+    retries.add(chapterId);
+  }
 
   @override
   Future<List<MangaSourceDescriptor>> allSources() async {
     await checkingSources?.future;
     return const [
+      MangaSourceDescriptor(
+        instanceId: 'plugin', sourceId: MihonSourceId(81), kind: MangaRuntimeKind.javascript, name: '合成扩展',
+      ),
       MangaSourceDescriptor(
         instanceId: 'first', sourceId: MihonSourceId(71), kind: MangaRuntimeKind.https, name: '合成书库甲',
       ),
@@ -137,11 +154,17 @@ class _Queue extends Fake implements MangaWorkspacePort, MangaDownloadReceiptPor
     sessionWrites.add(sourceId);
   }
 
-  void report(MangaDownloadStatus status, {MangaDownloadFailureReason? reason, String instance = 'second'}) {
+  void report(
+    MangaDownloadStatus status, {
+    MangaDownloadFailureReason? reason,
+    String instance = 'second',
+    int mangaId = 8,
+    DateTime? updatedAt,
+  }) {
     events.add([
       MangaDownloadTask(
-        chapterId: 7, mangaId: 8, instanceId: instance, title: '雾谷', chapterName: '第七章',
-        status: status, updatedAt: DateTime.utc(2026), failureReason: reason,
+        chapterId: 7, mangaId: mangaId, instanceId: instance, title: '雾谷', chapterName: '第七章',
+        status: status, updatedAt: updatedAt ?? DateTime.utc(2026), failureReason: reason,
       ),
     ]);
   }
@@ -151,7 +174,13 @@ void main() {
   late _Queue workspace;
   late MangaService service;
 
-  Future<void> open(WidgetTester tester, {bool downloadable = true, bool paged = false, bool pin = false}) async {
+  Future<void> open(
+    WidgetTester tester, {
+    bool downloadable = true,
+    bool paged = false,
+    bool pin = false,
+    bool queue = false,
+  }) async {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     workspace = _Queue();
     service = MangaService(workspace: workspace, publisher: FakePublisher(), challengeBridge: workspace);
@@ -163,7 +192,7 @@ void main() {
       runtime: runtime,
       child: MangaChapterDownloadButton(chapterId: 7, offline: false, downloadable: downloadable),
     );
-    final page = Scaffold(
+    final page = queue ? MangaDownloadsPage(service: service, runtime: runtime) : Scaffold(
       body: !paged ? button : MangaPagedList<int>(
         service: service,
         searching: false,
@@ -322,9 +351,14 @@ void main() {
     expect(workspace.retries, [7]);
   });
 
-  for (final scenario in ['宽限期', '超时解锁', '列表刷新', '恢复备份', '更换任务实例', '扩展变化']) {
-    testWidgets('单章原生验证在暂停时返回，前台 PIN 放行后复核原实例：$scenario', (tester) async {
-      await open(tester, pin: true, paged: scenario == '列表刷新');
+  for (final (entry, scenario) in [
+    for (final entry in ['单章', '队列'])
+      for (final scenario in ['宽限期', '超时解锁', '列表刷新', '恢复备份', '更换任务实例', '更换漫画', '改变失败原因', '扩展变化'])
+        (entry, scenario),
+  ]) {
+    testWidgets('$entry原生验证在暂停时返回，前台 PIN 放行后复核原实例：$scenario', (tester) async {
+      final queue = entry == '队列';
+      await open(tester, pin: true, paged: !queue && scenario == '列表刷新', queue: queue);
       Future<void> unlock() async {
         for (final digit in '2468'.split('')) {
           await tester.tap(find.text(digit));
@@ -338,7 +372,7 @@ void main() {
         ..challenge = Completer<void>()
         ..report(MangaDownloadStatus.failed, reason: MangaDownloadFailureReason.challengeRequired);
       await tester.pumpAndSettle();
-      await tap(tester, find.byTooltip('验证图源'));
+      await tap(tester, find.byTooltip(queue ? '进行验证' : '验证图源'));
       await tester.tap(find.text('进行验证'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 600));
@@ -371,6 +405,12 @@ void main() {
         if (scenario == '更换任务实例') {
           workspace.report(MangaDownloadStatus.failed, reason: MangaDownloadFailureReason.challengeRequired, instance: 'first');
         }
+        if (scenario == '更换漫画') {
+          workspace.report(MangaDownloadStatus.failed, reason: MangaDownloadFailureReason.challengeRequired, mangaId: 9);
+        }
+        if (scenario == '改变失败原因') {
+          workspace.report(MangaDownloadStatus.failed, reason: MangaDownloadFailureReason.unauthorized);
+        }
         if (scenario == '扩展变化') service.refreshExtensions();
         await tester.pumpAndSettle();
         await unlock();
@@ -378,7 +418,7 @@ void main() {
       expect(service.mangaUnlocked, isTrue);
       expect(workspace.retries, isEmpty);
       if (scenario == '宽限期' || scenario == '超时解锁' || scenario == '列表刷新') {
-        if (scenario == '列表刷新') expect(workspace.loads, 2);
+        if (!queue && scenario == '列表刷新') expect(workspace.loads, 2);
         expect(workspace.sessionWrites, ['second']);
         expect(workspace.instances, List.filled(4, 'second'));
         expect(find.text('重试下载？'), findsOneWidget);
@@ -389,6 +429,72 @@ void main() {
         expect(workspace.instances, ['second', 'second']);
         expect(find.text('重试下载？'), findsNothing);
       }
+    });
+  }
+
+  for (final legacy in [true, false]) {
+    testWidgets('队列登录引导不直接入队，确认期间失败原因变更禁止重试 legacy=$legacy', (tester) async {
+      await open(tester, queue: true);
+      if (legacy) {
+        workspace.report(MangaDownloadStatus.failed, reason: MangaDownloadFailureReason.unauthorized);
+      } else {
+        workspace.report(MangaDownloadStatus.authRequired);
+      }
+      await tester.pumpAndSettle();
+      await tap(tester, find.byTooltip('更新登录'));
+      expect(find.text('更新认证'), findsOneWidget);
+      expect(workspace.retries, isEmpty);
+      workspace.report(MangaDownloadStatus.failed, reason: MangaDownloadFailureReason.challengeRequired);
+      await tester.pumpAndSettle();
+      await tap(tester, find.text('已处理，重试'));
+      expect(workspace.retries, isEmpty);
+      expect(workspace.edited, isEmpty);
+    });
+  }
+
+  testWidgets('队列扩展任务仅引导更新扩展登录信息，处理后才允许重试', (tester) async {
+    await open(tester, queue: true);
+    workspace.report(MangaDownloadStatus.authRequired, instance: 'plugin');
+    await tester.pumpAndSettle();
+    await tap(tester, find.byTooltip('更新登录'));
+    expect(find.textContaining('合成扩展'), findsOneWidget);
+    expect(workspace.retries, isEmpty);
+    await tap(tester, find.text('已处理，重试'));
+    expect(workspace.edited, isEmpty);
+    expect(workspace.retries, [7]);
+  });
+
+  for (final entry in ['队列', '单章']) {
+    testWidgets('$entry验证完成后等待确认时切换失败原因，旧重试无效', (tester) async {
+      final queue = entry == '队列';
+      await open(tester, queue: queue);
+      service.reportAccess(Object(), unlocked: true);
+      workspace.report(MangaDownloadStatus.failed, reason: MangaDownloadFailureReason.challengeRequired);
+      await tester.pumpAndSettle();
+      await tap(tester, find.byTooltip(queue ? '进行验证' : '验证图源'));
+      await tap(tester, find.text('进行验证'));
+      expect(workspace.sessionWrites, ['second']);
+      expect(find.text('重试下载？'), findsOneWidget);
+      workspace.report(MangaDownloadStatus.failed, reason: MangaDownloadFailureReason.unauthorized);
+      await tester.pumpAndSettle();
+      await tap(tester, find.text('重试下载'));
+      expect(workspace.retries, isEmpty);
+      expect(find.byTooltip(queue ? '更新登录' : '重新登录图源'), findsOneWidget);
+    });
+
+    testWidgets('$entry同章再次发生相同的登录失败也需要重新确认', (tester) async {
+      final queue = entry == '队列';
+      await open(tester, queue: queue);
+      workspace.report(MangaDownloadStatus.authRequired);
+      await tester.pumpAndSettle();
+      await tap(tester, find.byTooltip(queue ? '更新登录' : '重新登录图源'));
+      workspace.report(MangaDownloadStatus.authRequired, updatedAt: DateTime.utc(2026, 1, 1, 1));
+      await tester.pumpAndSettle();
+      await tap(tester, find.text('已处理，重试'));
+      expect(workspace.retries, isEmpty);
+      await tap(tester, find.byTooltip(queue ? '更新登录' : '重新登录图源'));
+      await tap(tester, find.text('已处理，重试'));
+      expect(workspace.retries, [7]);
     });
   }
 

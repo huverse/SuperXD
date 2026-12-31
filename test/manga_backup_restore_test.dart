@@ -1019,6 +1019,9 @@ void main() {
       await db.open(mustExist: true);
       const settings = MangaModuleSettings(coverRelayEnabled: true, coverRelayConsentGiven: true);
       await db.saveModuleSettings(settings);
+      await db.recordSidecarExport();
+      final stamp = await db.lastSidecarExport();
+      expect(stamp, isNotNull);
       await db.savePluginPreferences(feed.sourceId, {'basePath': 'local/only/route'}, routeSelection: true);
       // 模拟目录水位已提交，尚未撤回安装和替换普通缓存时中断。
       final old = (await db.pluginRepos()).single;
@@ -1050,16 +1053,18 @@ void main() {
       await service.restoreBackup(plan, preferRemote: true, sidecar: MangaSidecarPayload.fromJson({
         ...const MangaSidecarPayload().toJson(),
         'coverRelayEnabled': false, 'coverRelayConsentGiven': false,
+        'lastSidecarExportAt': DateTime.utc(1990).toIso8601String(),
         for (final table in before.keys) table: <Object?>[],
       }));
       expect(await db.moduleSettings(), settings);
+      expect(await db.lastSidecarExport(), stamp);
       for (final entry in before.entries) {
         expect(await db.raw.query(entry.key), entry.value);
       }
       final output = await service.exportBackup(const MangaExportOptions());
       final encoded = utf8.decode(gzip.decode(await output.readAsBytes()), allowMalformed: true);
       final sidecar = jsonEncode((await db.extractSidecarPayload()).toJson());
-      for (final deviceOnly in [identity, 'local/only/route', 'coverRelayEnabled', 'coverRelayConsentGiven']) {
+      for (final deviceOnly in [identity, 'local/only/route', 'coverRelayEnabled', 'coverRelayConsentGiven', 'lastSidecarExportAt']) {
         expect(encoded, isNot(contains(deviceOnly)));
         expect(sidecar, isNot(contains(deviceOnly)));
       }

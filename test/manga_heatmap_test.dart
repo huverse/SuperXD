@@ -63,6 +63,21 @@ void main() {
   Future<void> bind(MangaTrackerProvider provider, {int mediaId = 42}) =>
       db.upsertTrackerEntry(MangaTrackerEntryView(mangaId: mangaId, provider: provider, mediaId: mediaId, title: '样本'));
 
+  test('提交阅读进度后藏书摘要更新，清空历史不抹掉章节已读状态', () async {
+    final id = await chapter(1);
+    await MangaDatabase.recompute(db.raw, mangaId);
+    final initial = await db.statsSummary();
+    expect((initial.books, initial.finished, initial.chapters, initial.readChapters), (1, 0, 1, 0));
+    expect(await read(id, completed: true), MangaWriteOutcome.applied);
+    final completed = await db.statsSummary();
+    expect((completed.finished, completed.readChapters), (1, 1));
+    expect((await db.readingHeatmap(midnight)).activeDays, 1);
+    await db.clearHistory();
+    expect((await db.readingHeatmap(midnight)).activeDays, 0);
+    final cleared = await db.statsSummary();
+    expect((cleared.finished, cleared.readChapters), (1, 1));
+  });
+
   test('v4 升级按校园日分批回填，忽略未读历史，重开不重复累计', () async {
     await db.raw.execute('DROP TRIGGER manga_unlink_intent');
     await db.raw.execute('DROP TRIGGER manga_rebind_intent');

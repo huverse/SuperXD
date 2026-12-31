@@ -24,9 +24,9 @@ import 'package:superxd/playground/playground_store.dart';
 import 'package:superxd/router.dart';
 import 'package:superxd/theme/campus_batch_bar.dart';
 import 'package:superxd/theme/campus_glass_button.dart';
-import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_surface.dart';
 import 'package:superxd/theme/campus_navigation_bar.dart';
+import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/native_glass.dart';
@@ -355,12 +355,17 @@ void _integration() {
     await _tap(tester, find.text('漫画'));
     await _see(tester, find.text('书架还是空的'));
     await _tap(tester, find.text('更多'));
-    final clear = find.text('清除漫画数据');
     await _see(tester, find.text('下载队列'));
-    await tester.drag(find.text('下载队列'), const Offset(0, -500));
+    await tester.drag(find.text('下载队列'), const Offset(0, -650));
     await tester.pumpAndSettle();
-    expect(tester.getTopLeft(find.byType(CampusNavigationBar)).dy - tester.getBottomLeft(clear).dy, greaterThanOrEqualTo(12));
+    expect(find.text('清除漫画数据'), findsNothing);
+    final last = find.text('公开书单分享');
+    expect(tester.getTopLeft(find.byType(CampusNavigationBar)).dy - tester.getBottomLeft(last).dy, greaterThanOrEqualTo(12));
+    await _tap(tester, find.text('设置'));
+    await _tap(tester, find.text('高级'));
+    final clear = find.text('清除全部漫画数据');
     await _tap(tester, clear);
+    await _see(tester, find.text('清除漫画数据？'));
     await _tap(tester, find.text('取消'));
     expect(runtime.peekService<MangaService>('manga'), isNotNull);
     await _tap(tester, clear);
@@ -439,8 +444,8 @@ void _integration() {
     };
     const menu = ['检查更新', '重扫本地漫画', '随机来一本', '批量选择', '封面布局'];
     const more = [
-      '仅限已下载', '无痕模式', '设置', '下载队列', '分类管理', '阅读统计', '追踪服务',
-      'WebDAV 加密同步', '导入与备份', '公开书单分享', '后台维护与自动备份', '清除漫画数据',
+      '仅限已下载', '无痕模式', '下载队列', '分类管理', '阅读统计', '导入与备份',
+      'WebDAV 加密同步', '追踪服务', '设置', '扩展仓库', '后台维护', '公开书单分享',
     ];
     final seen = {...menu, ...more};
     expect(seen, hasLength(menu.length + more.length));
@@ -500,7 +505,7 @@ void _integration() {
     await _tap(tester, find.text('无痕模式'));
     await _see(tester, find.bySemanticsLabel('更多，无痕模式已开启'));
     expect((await _resolve(tester, service().workspace.readerPreferences())).incognito, isTrue);
-    final toggle = find.descendant(of: find.byType(CampusSwitchTile), matching: find.text('仅限已下载'));
+    final toggle = find.descendant(of: find.byType(CampusSettingRow), matching: find.text('仅限已下载'));
     await _tap(tester, toggle);
     await _until(tester, () => find.text('仅限已下载').hitTestable().evaluate().length == 2, '开关与模式条均显示');
     expect(tester.widget<CampusNavigationBar>(find.byType(CampusNavigationBar)).selected, 4);
@@ -509,6 +514,23 @@ void _integration() {
     await _see(tester, find.byTooltip('筛选与排序'));
     await _tap(tester, find.byTooltip('筛选与排序'));
     await _see(tester, find.text('由更多页控制'));
+  });
+
+  checkPage('更新和更多打开空队列后均可直接切书架，收藏概览不退出漫画', (tester) async {
+    await open(tester);
+    for (final branch in ['更新', '更多']) {
+      await _tap(tester, find.text(branch));
+      if (branch == '更新') await _tap(tester, find.byTooltip('更新操作'));
+      await _tap(tester, find.text('下载队列'));
+      await _see(tester, find.text('暂无下载任务'));
+      await _tap(tester, find.text('去书架'));
+      await _see(tester, cover(_title));
+      expect(tester.widget<CampusNavigationBar>(find.byType(CampusNavigationBar)).selected, 0);
+    }
+    await _tap(tester, find.text('更多'));
+    await _tap(tester, find.text('藏书'));
+    await _see(tester, cover(_title));
+    expect(tester.widget<CampusNavigationBar>(find.byType(CampusNavigationBar)).selected, 0);
   });
 
   checkPage('五栏共享已确认的双模式，点胶囊正文定位更多开关，关闭后保留另一模式', (tester) async {
@@ -530,12 +552,13 @@ void _integration() {
     }
     await _tap(tester, find.text('仅限已下载'));
     await tester.pumpAndSettle();
-    final toggle = find.widgetWithText(CampusSwitchTile, '仅限已下载');
+    final toggle = find.widgetWithText(CampusSettingRow, '仅限已下载');
     expect(toggle.hitTestable(), findsOneWidget);
-    expect(tester.widget<CampusSwitchTile>(toggle).value, isTrue);
+    final control = find.descendant(of: toggle, matching: find.byType(Switch));
+    expect(tester.widget<Switch>(control).value, isTrue);
     await _tap(tester, find.byTooltip('关闭仅限已下载'));
     await _until(tester, () => offline.evaluate().isEmpty, '已关闭离线限制');
-    expect(tester.widget<CampusSwitchTile>(toggle).value, isFalse);
+    expect(tester.widget<Switch>(control).value, isFalse);
     expect(private, findsOneWidget);
     expect((await _resolve(tester, service().workspace.readerPreferences())).incognito, isTrue);
     expect((await _resolve(tester, service().workspace.preferences())).downloadedOnly, isFalse);
@@ -919,8 +942,17 @@ void _integration() {
     await open(tester, seed: false);
     await _tap(tester, find.text('更多'));
     await _tap(tester, find.text('导入与备份'));
-    await _tap(tester, find.text('选择备份'));
+    await _see(tester, find.text('恢复备份'));
+    for (final kind in ['备份', '侧车']) {
+      expect(tester.getCenter(find.text('导出$kind')).dx, lessThan(tester.getCenter(find.text('恢复$kind')).dx));
+    }
+    await _tap(tester, find.text('恢复备份'));
     await _see(tester, find.text('备份预检'));
+    for (final heading in ['将恢复', '需要留意', '不会生效']) {
+      expect(find.text(heading), findsOneWidget);
+    }
+    expect(find.textContaining('影子库'), findsNothing);
+    expect(find.textContaining('临时空间'), findsOneWidget);
     expect(find.textContaining('待审仓库 1 个'), findsOneWidget);
     expect(find.textContaining('敏感偏好 1 项'), findsOneWidget);
     expect(find.textContaining('待审测试仓库'), findsOneWidget);
@@ -929,7 +961,7 @@ void _integration() {
     await _tap(tester, find.text('取消'));
     await _until(tester, () => cache.listSync(recursive: true).whereType<File>().isEmpty, '取消后清理暂存备份');
     expect(await _resolve(tester, service().workspace.library()), isEmpty);
-    await _tap(tester, find.text('选择备份'));
+    await _tap(tester, find.text('恢复备份'));
     await _tap(tester, find.text('确认恢复'));
     await _see(tester, find.text('恢复完成'));
     await _tap(tester, find.text('知道了'));
@@ -998,7 +1030,7 @@ void _integration() {
     final session = beginSelection();
     await open(tester, seed: false);
     await _tap(tester, find.text('导入本地漫画'));
-    for (final (label, file) in [('图片', 'page.png'), ('导入归档', '《星图》第2话.zip')]) {
+    for (final (label, file) in [('图片', 'page.png'), ('归档文件', '《星图》第2话.zip')]) {
       selectFiles(session, [file]);
       await _tap(tester, find.text(label));
       await _see(tester, find.text('漫画名'));
@@ -1022,7 +1054,9 @@ void _integration() {
         await _tap(tester, find.text('更多'));
         await _tap(tester, find.text('导入与备份'));
       } else {
-        await _see(tester, find.text(label));
+        // 等到文件选择器副本和导入操作均已收尾再退页。
+        await _see(tester, find.text('共 1 本，1 章'));
+        expect(find.text(label), findsOneWidget);
       }
     }
     await _tap(tester, find.byTooltip('返回'));
@@ -1073,14 +1107,14 @@ void _integration() {
       File('test/fixtures/manga_native/page.png').copySync(p.join(folder.path, '01.png'));
       return {'path': folder.path, 'root': session.path, 'name': '第66话', 'fileCount': 1};
     });
-    await _tap(tester, find.text('导入文件夹'));
+    await _tap(tester, find.text('文件夹'));
     await _see(tester, find.text('第66话（1 个文件）'));
     expect(tester.widget<TextField>(importFields).controller!.text, '第66话');
     expect(find.text('自动识别多本漫画'), findsOneWidget);
     await tester.binding.handlePopRoute();
     await _until(tester, () => !session.existsSync(), '取消后释放目录');
     expect(await _resolve(tester, service().workspace.library()), isEmpty);
-    await _tap(tester, find.text('导入文件夹'));
+    await _tap(tester, find.text('文件夹'));
     await _see(tester, find.text('漫画名'));
     await tester.enterText(importFields, '星河');
     await tester.pump();
@@ -1179,7 +1213,7 @@ void _integration() {
     });
     await _tap(tester, find.text('更多'));
     await _tap(tester, find.text('导入与备份'));
-    await _tap(tester, find.text('选择备份'));
+    await _tap(tester, find.text('恢复备份'));
     await _see(tester, find.descendant(of: find.byType(ListView), matching: find.text('预检失败，请检查备份文件')));
     expect(find.text('确认恢复'), findsNothing);
     expect(copy.parent.existsSync(), isFalse);

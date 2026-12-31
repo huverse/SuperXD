@@ -83,7 +83,7 @@ class _Editor extends Fake implements MangaWorkspacePort, MangaServerEditorPort,
 
 class _Vault extends Fake implements MangaRemoteVaultPort {
   final memory = MemoryMangaRemoteVault();
-  bool reject = false, uncertain = false, unavailable = false;
+  bool reject = false, uncertain = false, unavailable = false, failFinish = false;
   int saves = 0;
 
   @override
@@ -91,7 +91,10 @@ class _Vault extends Fake implements MangaRemoteVaultPort {
   @override
   Future<void> prepareWrite(MangaServerWrite write) => memory.prepareWrite(write);
   @override
-  Future<void> finishWrite() => memory.finishWrite();
+  Future<void> finishWrite() async {
+    if (failFinish) throw TimeoutException('未收到写入完成回执');
+    await memory.finishWrite();
+  }
   @override
   Future<void> removeUnpublished(String instanceId) => memory.removeUnpublished(instanceId);
 
@@ -315,6 +318,43 @@ void main() {
     } finally {
       reply.complete(http.Response('', 401));
     }
+  });
+
+  test('只改显示名时写入回执丢失，批量重试保留原失败，核对成功后才放行', () async {
+    final vault = _Vault();
+    var requests = 0;
+    final workspace = await gateway(vault, MockClient((request) async {
+      requests++;
+      if (request.url.path == '/api/v1/series/s1/books') {
+        return http.Response('{"content":[{"id":"b1","name":"chapter","number":1}],"last":true}', 200);
+      }
+      throw const SocketException('模拟断网');
+    }));
+    final old = _config(_secret);
+    await workspace.saveRemoteServer(old);
+    final id = await workspace.syncRemoteManga(old.instanceId, const MangaRemoteMangaItem(id: 's1', title: '星海'));
+    final chapter = (await workspace.chapters(id)).single.id;
+    await workspace.enqueueDownloads([chapter]);
+    Future<MangaDownloadTask> failure() async => (await workspace.watchDownloads()
+        .firstWhere((tasks) => tasks.single.canBatchRetry)
+        .timeout(const Duration(seconds: 10))).single;
+    final original = await failure();
+    final before = requests;
+    final next = MangaRemoteServerConfig(
+      instanceId: old.instanceId, displayName: '新书库名', origin: old.origin, kind: old.kind,
+      username: old.username, authKind: old.authKind, secret: old.secret,
+    );
+    vault.failFinish = true;
+    await expectLater(workspace.saveRemoteServer(next),
+        throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.writeUnknown)));
+    await workspace.retryFailedDownloads();
+    expect((await workspace.downloads()).single.sameTargetAs(original), isTrue);
+    expect(requests, before);
+    vault.failFinish = false;
+    expect(await (workspace as MangaServerEditorPort).checkRemoteServer(next), isTrue);
+    await workspace.retryFailedDownloads();
+    await failure();
+    expect(requests, greaterThan(before));
   });
 
   test('安全存储写后失联冻结图源，核对同名配置按真实凭据与授权代次，禁止重复保存', () async {

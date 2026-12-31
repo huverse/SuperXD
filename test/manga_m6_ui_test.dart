@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -22,11 +23,13 @@ import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_smart_reach.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
 import 'package:superxd/theme/native_glass.dart';
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_backup_page.dart';
 import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_pin_lock.dart';
@@ -80,12 +83,33 @@ class _Library extends Fake implements MangaWorkspacePort {
   MangaWebDavConfig? saved;
   MangaWebDavConfig? tested;
   bool failSchedule = false;
+  bool configured = true;
+  bool autoSync = false;
+  bool failNextRead = false;
+  MangaSyncStatus lastStatus = MangaSyncStatus.idle;
+  MangaSyncConflict conflict = MangaSyncConflict(
+    remoteEtag: '"remote"',
+    localEtag: '"local"',
+    remoteMangaCount: 3,
+    remoteChapterCount: 21,
+    remoteCreatedAt: DateTime.utc(2026, 5),
+    localMangaCount: 2,
+    localChapterCount: 18,
+  );
+
+  @override
+  Future<DateTime?> lastBackupExport() async => null;
+
+  @override
+  Future<DateTime?> lastSidecarExport() async => null;
 
   @override
   Future<void> testWebDavConnection(MangaWebDavConfig config) async => tested = config;
 
   @override
   Future<void> saveWebDavConfig(MangaWebDavConfig config) async {
+    configured = true;
+    autoSync = config.autoSyncEnabled;
     saved = config;
     if (failSchedule) throw MangaScheduleException(StateError('schedule'));
   }
@@ -116,6 +140,7 @@ class _Library extends Fake implements MangaWorkspacePort {
   Future<void> importSyncKey(String recoveryCode) async {
     fingerprint = MangaSyncKey.parse(recoveryCode).fingerprint;
     imported.add(recoveryCode);
+    autoSync = false;
   }
 
   bool restored = false;
@@ -123,12 +148,24 @@ class _Library extends Fake implements MangaWorkspacePort {
   String? digest;
 
   @override
-  Future<MangaWebDavSummary> webDavSummary() async => MangaWebDavSummary(
-    serverOrigin: 'https://books.example.org',
-    configured: true,
-    keyFingerprint: fingerprint,
-    username: 'reader',
-  );
+  Future<MangaWebDavSummary> webDavSummary() async {
+    if (failNextRead) {
+      failNextRead = false;
+      throw StateError('summary');
+    }
+    if (!configured) return MangaWebDavSummary(keyFingerprint: fingerprint);
+    return MangaWebDavSummary(
+      serverOrigin: saved?.serverUrl ?? 'https://books.example.org',
+      configured: true,
+      keyFingerprint: fingerprint,
+      lastStatus: lastStatus,
+      username: saved?.username ?? 'reader',
+      remotePath: saved?.remotePath ?? mangaWebDavDefaultPath,
+      autoSyncEnabled: autoSync,
+      allowPrivateNetwork: saved?.allowPrivateNetwork ?? false,
+      allowWeakEtagCompat: saved?.allowWeakEtagCompat ?? false,
+    );
+  }
 
   @override
   Future<MangaSyncOutcome> syncWebDav({
@@ -139,19 +176,11 @@ class _Library extends Fake implements MangaWorkspacePort {
   }) async {
     resolutions.add(resolution);
     directions.add((pushOnly, pullOnly));
-    if (resolution != null) return const MangaSyncOutcome(status: MangaSyncStatus.downloaded);
-    return MangaSyncOutcome(
-      status: MangaSyncStatus.conflict,
-      conflict: MangaSyncConflict(
-        remoteEtag: '"remote"',
-        localEtag: '"local"',
-        remoteMangaCount: 3,
-        remoteChapterCount: 21,
-        remoteCreatedAt: DateTime.utc(2026, 5),
-        localMangaCount: 2,
-        localChapterCount: 18,
-      ),
-    );
+    if (resolution != null) {
+      expect(confirmedConflict, same(conflict));
+      return const MangaSyncOutcome(status: MangaSyncStatus.downloaded);
+    }
+    return MangaSyncOutcome(status: MangaSyncStatus.conflict, conflict: conflict);
   }
 
   final queries = <String>[];
@@ -340,7 +369,7 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('同步显示指纹、匿名密码框，两端快照冲突等待明确合并', (tester) async {
+  Future<void> openSync(WidgetTester tester) async {
     await open(
       tester,
       Scaffold(
@@ -353,6 +382,166 @@ void main() {
       ),
     );
     await tap(tester, '打开');
+  }
+
+  testWidgets('首次配置按服务器、密钥、保存、同步推进，密钥回读失败重试保留全部草稿', (tester) async {
+    library.configured = false;
+    library.fingerprint = '';
+    await openSync(tester);
+    await tap(tester, '填写服务器');
+    final fields = find.byType(TextField);
+    final draft = ['https://draft.example.org', '/draft/', 'reader', 'synthetic-password'];
+    for (var i = 0; i < draft.length; i++) {
+      await tester.enterText(fields.at(i), draft[i]);
+      await tester.pumpAndSettle();
+    }
+    await tester.enterText(fields.at(1), '/demo%/');
+    await tester.pumpAndSettle();
+    expect(find.text('填写服务器'), findsOneWidget);
+    await tester.enterText(fields.at(1), draft[1]);
+    await tester.enterText(fields.last, draft.last);
+    await tester.pumpAndSettle();
+    final show = find.byTooltip('显示密码');
+    expect(tester.getSize(show), const Size.square(48));
+    await tester.tap(show);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(fields.last).obscureText, isFalse);
+    await tester.tap(find.byTooltip('隐藏密码'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(fields.last).obscureText, isTrue);
+    await tap(tester, '设置加密密钥');
+    expect(find.text('生成密钥').hitTestable(), findsOneWidget);
+    await tap(tester, '生成密钥');
+    expect(library.saved, isNull);
+    expect(library.imported, isEmpty);
+    library.failNextRead = true;
+    await tap(tester, '我已保存');
+    expect(library.imported, hasLength(1));
+    await tap(tester, '重试');
+    expect(library.saved, isNull);
+    for (var i = 0; i < draft.length; i++) {
+      expect(tester.widget<TextField>(fields.at(i)).controller!.text, draft[i]);
+    }
+    await tap(tester, '保存配置');
+    final saved = library.saved!;
+    expect([saved.serverUrl, saved.remotePath, saved.username, saved.password], draft);
+    expect(tester.widget<TextField>(fields.last).controller!.text, isEmpty);
+    expect(find.text('立即同步').hitTestable(), findsOneWidget);
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    expect(find.byType(MangaSyncPage), findsNothing);
+    expect(display.guards, [true, false]);
+  });
+
+  testWidgets('改密钥关闭自动同步，尚未提交的服务器草稿不随指纹回读被覆盖', (tester) async {
+    library.autoSync = true;
+    await openSync(tester);
+    await tap(tester, '服务器配置');
+    await tester.enterText(find.byType(TextField).last, 'synthetic-password');
+    await tap(tester, '密钥管理');
+    await tap(tester, '导入恢复码');
+    await tap(tester, '确认替换');
+    final code = MangaSyncKey.generate().recoveryCode;
+    await tester.enterText(find.byType(TextField).last, code);
+    await tap(tester, '导入');
+    expect(library.imported.single, code);
+    expect(library.saved, isNull);
+    await tap(tester, '保存配置');
+    expect(library.saved!.autoSyncEnabled, isFalse);
+    expect(library.saved!.password, 'synthetic-password');
+  });
+
+  testWidgets('WebDAV 顶栏和系统返回都可取消放弃草稿，确认后离开并解除快照保护', (tester) async {
+    await openSync(tester);
+    await tap(tester, '服务器配置');
+    await tester.enterText(find.byType(TextField).last, 'synthetic-password');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    expect(find.text('放弃未保存的配置？'), findsOneWidget);
+    await tap(tester, '继续编辑');
+    expect(display.guards, [true]);
+    expect(tester.widget<TextField>(find.byType(TextField).last).controller!.text, 'synthetic-password');
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('放弃未保存的配置？'), findsOneWidget);
+    await tap(tester, '放弃');
+    expect(find.byType(MangaSyncPage), findsNothing);
+    expect(library.saved, isNull);
+    expect(display.guards, [true, false]);
+  });
+
+  testWidgets('iOS 侧滑一次只触发一个原生放弃草稿确认，取消保留配置', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    const native = MethodChannel('superxd/native_ui');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final alerts = <String>[];
+    messenger.setMockMethodCallHandler(native, (call) async {
+      if (call.method != 'alert') return null;
+      alerts.add(call.arguments['title'] as String);
+      return alerts.length - 1;
+    });
+    try {
+      await openSync(tester);
+      await tap(tester, '服务器配置');
+      await tester.enterText(find.byType(TextField).last, 'synthetic-password');
+      await tester.pumpAndSettle();
+      for (var n = 1; n <= 2; n++) {
+        await tester.dragFrom(const Offset(4, 150), const Offset(315, 0));
+        await tester.pumpAndSettle();
+        expect(alerts, List.filled(n, '放弃未保存的配置？'));
+        expect(find.byType(MangaSyncPage), n == 1 ? findsOneWidget : findsNothing);
+      }
+      expect(library.saved, isNull);
+      expect(display.guards, [true, false]);
+    } finally {
+      messenger.setMockMethodCallHandler(native, null);
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  testWidgets('远端摘要未知且无校验时不能接收远端，本机覆盖仍需明确确认', (tester) async {
+    library.conflict = const MangaSyncConflict(remoteEtag: '', localMangaCount: 2, localChapterCount: 18);
+    await openSync(tester);
+    await tap(tester, '立即同步');
+    expect(find.text('未知'), findsNWidgets(3));
+    expect(find.text('合并两端'), findsNothing);
+    expect(find.text('以远端为准'), findsNothing);
+    await tap(tester, '以本机为准');
+    expect(library.resolutions, [null]);
+    await tap(tester, '覆盖');
+    expect(library.resolutions, [null, MangaSyncResolution.keepLocalForcePush]);
+  });
+
+  testWidgets('WebDAV 异常提示区分密钥不匹配、失败和冲突，详情位于胶囊下方', (tester) async {
+    for (final (status, label, detail) in [
+      (MangaSyncStatus.keyMismatch, '密钥不匹配', '请导入对应的恢复码'),
+      (MangaSyncStatus.failed, '同步失败', '请检查配置与网络'),
+      (MangaSyncStatus.conflict, '快照冲突', '远端已变更，请核对'),
+    ]) {
+      library.lastStatus = status;
+      await open(tester, MangaSyncPage(key: ValueKey(status), service: service, runtime: runtime));
+      final target = find.byType(EndpointStatusPill);
+      final pill = tester.widget<EndpointStatusPill>(target);
+      final palette = CampusPalette.of(tester.element(target));
+      expect(pill.label, label);
+      expect(pill.tone, status == MangaSyncStatus.conflict ? palette.attentionText : palette.danger);
+      expect(tester.getTopLeft(find.text(detail)).dy, greaterThanOrEqualTo(tester.getBottomLeft(target).dy));
+    }
+  });
+
+  testWidgets('冲突覆盖二次确认前书库已恢复，只取消原冲突，不提交旧的覆盖授权', (tester) async {
+    await openSync(tester);
+    await tap(tester, '立即同步');
+    await tap(tester, '以本机为准');
+    service.refresh(restored: true);
+    await tester.pumpAndSettle();
+    await tap(tester, '覆盖');
+    expect(library.resolutions, [null, MangaSyncResolution.cancel]);
+  });
+
+  testWidgets('同步显示指纹、匿名密码框，两端快照冲突等待明确合并', (tester) async {
+    await openSync(tester);
     expect(display.guards, [true]);
     expect(find.byType(CampusPrivacyGuard), findsOneWidget);
     expect(find.byType(TextField), findsNothing);
@@ -363,13 +552,23 @@ void main() {
     expect(find.textContaining('0123456789abcdef'), findsOneWidget);
     await tap(tester, '服务器配置');
     expect(tester.widget<TextField>(find.byType(TextField).last).obscureText, isTrue);
+    for (final tooltip in ['同步操作', '配置操作']) {
+      expect(tester.getSize(find.byTooltip(tooltip)).shortestSide, greaterThanOrEqualTo(48));
+    }
     await tap(tester, '立即同步');
     expect(find.text('快照冲突'), findsOneWidget);
+    expect(find.textContaining('ETag  '), findsNothing);
+    expect(find.text('本机'), findsOneWidget);
+    expect(find.text('远端'), findsOneWidget);
+    expect(find.text('2 本'), findsOneWidget);
+    expect(find.text('18'), findsOneWidget);
+    await tap(tester, '校验信息');
     expect(find.textContaining('ETag  "remote"'), findsOneWidget);
     expect(find.textContaining('ETag  "local"'), findsOneWidget);
-    expect(find.textContaining('3 本，21 章'), findsOneWidget);
+    expect(find.text('3 本'), findsOneWidget);
+    expect(find.text('21'), findsOneWidget);
     expect(library.resolutions, [null]);
-    await tap(tester, '以远端合并');
+    await tap(tester, '合并两端');
     expect(library.resolutions, [null, MangaSyncResolution.applyRemoteMerge]);
     await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
@@ -388,7 +587,7 @@ void main() {
     await tester.pumpAndSettle();
     await tap(tester, '推送');
     expect(library.directions.last, (true, false));
-    await tap(tester, '用本机覆盖远端');
+    await tap(tester, '以本机为准');
     expect(find.text('确认覆盖远端？'), findsOneWidget);
     expect(library.resolutions.last, isNull);
     await tap(tester, '取消');
@@ -402,9 +601,10 @@ void main() {
     expect(find.textContaining('同时写入'), findsOneWidget);
     await tap(tester, '保存配置');
     expect(library.saved!.allowWeakEtagCompat, isTrue);
-    await tap(tester, '兼容弱 ETag 网盘');
+    expect(find.textContaining('同时写入'), findsOneWidget);
     await tester.enterText(find.byType(TextField).first, 'https://other.example.org');
     await tester.enterText(find.byType(TextField).last, 'synthetic-password');
+    await tester.pumpAndSettle();
     await tap(tester, '保存配置');
     expect(library.saved!.allowWeakEtagCompat, isFalse);
     expect(library.saved!.serverUrl, 'https://other.example.org');
@@ -435,10 +635,11 @@ void main() {
     }
 
     void expectEnabled(bool enabled) {
-      for (final label in ['测试连接', '保存配置']) {
-        final button = find.ancestor(of: find.text(label), matching: find.bySubtype<ButtonStyleButton>());
-        expect(tester.widget<ButtonStyleButton>(button).enabled, enabled, reason: label);
-      }
+      final test = find.ancestor(of: find.text('测试连接'), matching: find.bySubtype<ButtonStyleButton>());
+      expect(tester.widget<ButtonStyleButton>(test).enabled, enabled);
+      final label = !enabled ? '填写服务器' : find.text('请先保存配置。').evaluate().isEmpty ? '立即同步' : '保存配置';
+      final main = find.ancestor(of: find.text(label), matching: find.bySubtype<ButtonStyleButton>());
+      expect(tester.widget<ButtonStyleButton>(main).enabled, isTrue, reason: label);
     }
 
     for (final (index, value) in [(0, 'https://other.example.org'), (1, '/new/'), (2, 'other')]) {
@@ -473,7 +674,7 @@ void main() {
   testWidgets('冲突中使用远端先核对覆盖范围再执行', (tester) async {
     await open(tester, MangaSyncPage(service: service, runtime: runtime));
     await tap(tester, '立即同步');
-    await tap(tester, '使用远端');
+    await tap(tester, '以远端为准');
     expect(find.textContaining('保留本机独有书目'), findsOneWidget);
     expect(library.resolutions, [null]);
     await tap(tester, '覆盖');
@@ -534,6 +735,7 @@ void main() {
     await tap(tester, '确认替换');
     final code = find.textContaining('SXDM-');
     expect(code, findsOneWidget);
+    expect(tester.getSize(find.byTooltip('关闭')).shortestSide, greaterThanOrEqualTo(48));
     expect(tester.renderObject<RenderParagraph>(code).didExceedMaxLines, isFalse);
     await tester.tapAt(const Offset(8, 8));
     await tester.drag(find.text('保存一次性恢复码'), const Offset(0, 360));
@@ -628,6 +830,18 @@ void main() {
     expect(library.imported, isEmpty);
     await enterSync();
     expect(find.textContaining('SXDM-'), findsNothing);
+    await tap(tester, '服务器配置');
+    await tester.enterText(find.byType(TextField).last, 'synthetic-password');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    expect(find.text('放弃未保存的配置？'), findsOneWidget);
+    await lock();
+    await tester.tap(find.descendant(of: find.byType(MangaPinLockView), matching: find.byTooltip('返回')));
+    await tester.pumpAndSettle();
+    expect(find.byType(MangaSyncPage, skipOffstage: false), findsNothing);
+    expect(find.text('放弃未保存的配置？', skipOffstage: false), findsNothing);
+    expect(library.saved, isNull);
   });
 
   testWidgets('WebDAV 展开的配置、密码提示和密钥指纹在窄屏与大字号下完整呈现', (tester) async {
@@ -640,7 +854,7 @@ void main() {
       for (final scale in [1.0, 1.3, 2.0]) {
         tester.platformDispatcher.textScaleFactorTestValue = scale;
         await tester.pumpAndSettle();
-        for (final label in ['留空沿用原密码', '密钥指纹  0123456789abcdef', '保存配置', '导入恢复码']) {
+        for (final label in ['留空沿用原密码', '密钥指纹  0123456789abcdef', '立即同步', '导入恢复码']) {
           final title = tester.renderObject<RenderParagraph>(find.text(label));
           expect(title.didExceedMaxLines, isFalse, reason: '$label $width × $scale');
         }
@@ -673,14 +887,15 @@ void main() {
     await tester.enterText(fields.at(2), '');
     await tester.pumpAndSettle();
     expect(find.textContaining('明文传输'), findsOneWidget);
-    await tap(tester, '保存配置');
+    await tap(tester, '填写服务器');
     expect(library.saved, isNull);
     await tap(tester, '允许私有网络');
     await tap(tester, '测试连接');
     expect(library.tested?.serverUrl, address);
     expect(library.tested?.allowPrivateNetwork, isTrue);
     await tester.enterText(fields.first, 'http://10.0.0.5:8080');
-    await tap(tester, '保存配置');
+    await tester.pumpAndSettle();
+    await tap(tester, '填写服务器');
     expect(library.saved, isNull);
   });
 
@@ -982,10 +1197,12 @@ void main() {
     expect(find.text('直连追踪服务'), findsOneWidget);
     expect(find.text('自托管增强同步'), findsOneWidget);
     expect(find.text('迁移记录保留'), findsOneWidget);
-    expect(find.text('连接账号'), findsNWidgets(6));
+    expect(find.text('连接'), findsNWidgets(6));
+    expect(find.text('复用自托管连接，在书目详情手动回写进度。'), findsOneWidget);
+    expect(find.text('只保留备份中的追踪记录，不参与同步。'), findsOneWidget);
     for (final provider in MangaTrackerProvider.values) {
       expect(find.text(provider.displayName), findsOneWidget);
-      if (provider.preservedOnly) expect(find.text(provider.unavailableReason), findsOneWidget);
+      if (provider.preservedOnly) expect(find.text(provider.authorizationLimit), findsOneWidget);
     }
   });
 
@@ -1019,7 +1236,8 @@ void main() {
 
   testWidgets('恢复侧车只在预检后确认，摘要不匹配时明确提示', (tester) async {
     await previewSidecar(tester);
-    expect(find.text('标准备份摘要不匹配'), findsOneWidget);
+    expect(find.text('摘要不匹配'), findsOneWidget);
+    expect(find.textContaining('与所选标准备份不配套'), findsOneWidget);
     library.failSchedule = true;
     final before = service.restoreRevision;
     await tap(tester, '仍然恢复');

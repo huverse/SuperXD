@@ -59,12 +59,13 @@ enum MangaTrackerProvider {
   bool get supportsEnhancedRemoteSync => this == komga || this == kavita || this == suwayomi;
   bool get supportsSync => supportsAuth || supportsEnhancedRemoteSync;
   bool get preservedOnly => !supportsSync;
-  String get unavailableReason => switch (this) {
-    kitsu => '需要密码授权，不收集第三方密码。完整保留备份追踪记录。',
-    hikka => '暂无免密钥的公开 OAuth 授权。完整保留备份追踪记录。',
-    comick => '上游授权尚不稳定。完整保留备份追踪记录。',
+  String get authorizationLimit => switch (this) {
+    kitsu => '需要密码授权，不收集第三方密码。',
+    hikka => '暂无免密钥的公开 OAuth 授权。',
+    comick => '上游授权尚不稳定。',
     _ => '',
   };
+  String get unavailableReason => preservedOnly ? '$authorizationLimit完整保留备份追踪记录。' : '';
   bool get supportsPrivate => this == bangumi || this == mangaBaka || this == aniList || this == mangaUpdates;
   bool get supportsDates => this == mangaBaka || this == aniList || this == myAnimeList;
   bool get supportsDecimalChapter => this == mangaBaka || this == aniList || this == mangaUpdates;
@@ -221,7 +222,7 @@ final class MangaTrackerEntryView {
   );
 }
 
-/// null 表示该字段不变，自动同步仅提交进度。
+/// 日期未填写时沿用最新远端值，明确清空须单独标记。自动同步仅提交进度。
 final class MangaTrackerUpdateDraft {
   const MangaTrackerUpdateDraft({
     this.status,
@@ -229,15 +230,23 @@ final class MangaTrackerUpdateDraft {
     this.score,
     this.startedAt,
     this.finishedAt,
+    this.clearStartedAt = false,
+    this.clearFinishedAt = false,
     this.private,
-  });
+  }) : assert(!clearStartedAt || startedAt == null),
+       assert(!clearFinishedAt || finishedAt == null);
 
   final int? status;
   final double? lastChapterRead;
   final double? score;
   final DateTime? startedAt;
   final DateTime? finishedAt;
+  final bool clearStartedAt;
+  final bool clearFinishedAt;
   final bool? private;
+
+  bool get editsStart => clearStartedAt || startedAt != null;
+  bool get editsFinish => clearFinishedAt || finishedAt != null;
 }
 
 final class MangaTrackerSyncOutcome {

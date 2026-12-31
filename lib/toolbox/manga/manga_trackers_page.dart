@@ -1,38 +1,53 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'package:superxd/domain/campus_clock.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
-import 'package:superxd/theme/campus_glass_controls.dart';
+import 'package:superxd/theme/campus_glass_button.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_search_field.dart';
+import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/dot_separated_text.dart';
+import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/theme/scroll_edge_fade.dart';
+import 'package:superxd/toolbox/endpoint_route_sheet.dart';
 import 'package:superxd/toolbox/manga/manga_brand_icons.dart';
+import 'package:superxd/toolbox/manga/manga_chapter_download.dart' show mangaCanAct;
+import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_setting_controls.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/toolbox_runtime.dart';
 
-class MangaTrackersPage extends StatefulWidget {
+class MangaTrackersPage extends StatelessWidget {
   const MangaTrackersPage({super.key, required this.service, required this.runtime});
   final MangaService service;
   final ToolboxRuntime runtime;
   MangaRecord? get book => null;
 
   @override
-  State<MangaTrackersPage> createState() => _TrackersState();
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: service,
+    builder: (context, _) => _TrackerList(
+      key: ValueKey((service, book?.id, service.restoreRevision)),
+      service: service,
+      runtime: runtime,
+      book: book,
+    ),
+  );
 }
 
 class MangaBookTrackPage extends MangaTrackersPage {
@@ -55,14 +70,58 @@ Widget _providerHeading(BuildContext context, MangaTrackerProvider provider) => 
   ],
 );
 
-class _TrackersState extends State<MangaTrackersPage> {
+class _TrackerList extends StatefulWidget {
+  const _TrackerList({required super.key, required this.service, required this.runtime, required this.book});
+
+  final MangaService service;
+  final ToolboxRuntime runtime;
+  final MangaRecord? book;
+
+  @override
+  State<_TrackerList> createState() => _TrackersState();
+}
+
+class _TrackersState extends State<_TrackerList> {
   Future<_Records>? _data;
+  late final int _revision;
+
+  // 弹层、浏览器回调和原生确认可能跨过恢复或锁屏。恢复和切换书目会销毁本 State。
+  bool _owner() => mounted && widget.service.restoreRevision == _revision;
+
+  bool Function() _guard() {
+    final lock = widget.service.lockRevision;
+    return () => mounted && mangaCanAct(context, widget.service, _revision, lockRevision: lock);
+  }
+
+  // 按钮背后的账号和绑定可能已被另一入口替换。只读当前账号和单书记录，复核后再提交。
+  Future<bool> _sameTarget(
+    MangaTrackerProvider provider,
+    MangaTrackerAccountSummary? account,
+    MangaTrackerEntryView? entry,
+  ) async {
+    final workspace = widget.service.workspace;
+    if (widget.book case final book?) {
+      final latest = (await workspace.trackerEntries(book.id)).where((r) => r.provider == provider).firstOrNull;
+      if (latest?.mediaId != entry?.mediaId || latest?.libraryId != entry?.libraryId ||
+          latest?.syncState != entry?.syncState) {
+        return false;
+      }
+    }
+    if (!provider.supportsAuth) return true;
+    final latest = (await workspace.trackerAccounts()).where((r) => r.provider == provider).firstOrNull;
+    return latest?.accountId == account?.accountId && latest?.connectedAt == account?.connectedAt &&
+        latest?.needsReauth == account?.needsReauth;
+  }
+
+  static const _changed = '追踪记录已变化，请核对后重试';
+
   MangaTrackerProvider? _busy;
   late final StreamSubscription<MangaOAuthEvent> _oauth;
 
   @override
   void initState() {
     super.initState();
+    _revision = widget.service.restoreRevision;
     _oauth = widget.service.oauthEvents.listen((event) {
       if (mounted && event.connected == true) setState(() { _data = null; });
     });
@@ -84,18 +143,19 @@ class _TrackersState extends State<MangaTrackersPage> {
   });
 
   Future<void> _run(MangaTrackerProvider provider, Future<String?> Function() action) async {
-    if (_busy != null) return;
+    final current = _guard();
+    if (_busy != null || !current()) return;
     setState(() => _busy = provider);
     try {
       final message = await action();
       if (message != null && mounted) {
         _data = null;
         if (widget.book != null) widget.service.refresh();
-        showCampusToast(context, message);
+        if (current()) showCampusToast(context, message);
       }
     } catch (error, stack) {
       _data = null;
-      if (mounted) {
+      if (mounted && current()) {
         showMangaError(context, error, stack, message: mangaTrackerError(error, '追踪操作失败，请核对账号和连接'));
       } else {
         campusLog('[Manga] action=tracker errorType=${error.runtimeType}\n$stack');
@@ -110,19 +170,21 @@ class _TrackersState extends State<MangaTrackersPage> {
     final connected = await pushMangaPrivate<bool>(
       context,
       widget.runtime.displayOrientation,
-      _Authorization(service: widget.service, provider: provider),
+      _Authorization(service: widget.service, provider: provider, owner: _owner),
     );
     return connected == true ? '追踪账号已连接' : null;
   }
 
-  Future<void> _remove(BuildContext anchor, MangaTrackerProvider provider) async {
+  Future<void> _remove(BuildContext anchor, MangaTrackerProvider provider, MangaTrackerAccountSummary? account,
+      [MangaTrackerEntryView? entry]) async {
+    final current = _guard();
     final unlink = widget.book != null;
     final label = unlink ? '解除绑定' : '断开账号';
     final remove = await showCampusMenu<bool>(
       anchor,
       items: [CampusMenuItem(value: true, label: label, icon: CampusIcons.unbind, destructive: true)],
     );
-    if (!mounted || remove != true) return;
+    if (!mounted || !current() || remove != true) return;
     await _run(provider, () async {
       final confirm = await showCampusConfirm(
         context,
@@ -131,7 +193,9 @@ class _TrackersState extends State<MangaTrackersPage> {
         destructive: true,
         action: label,
       );
-      if (!mounted || !confirm) return null;
+      if (!confirm || !current()) return null;
+      if (!await _sameTarget(provider, account, entry)) return _changed;
+      if (!current()) return null;
       final workspace = widget.service.workspace;
       if (unlink) {
         await workspace.unlinkTracker(widget.book!.id, provider);
@@ -142,26 +206,35 @@ class _TrackersState extends State<MangaTrackersPage> {
     });
   }
 
-  Future<String?> _bind(MangaTrackerProvider provider) async {
+  Future<String?> _bind(MangaTrackerProvider provider, MangaTrackerAccountSummary? account) async {
+    final current = _guard();
+    final service = widget.service;
+    final lock = service.lockRevision;
+    bool owner() => _owner() && service.lockRevision == lock && (!service.mangaPinEnabled || service.mangaUnlocked);
     final book = widget.book!;
     final item = await showCampusSheet<MangaTrackerSearchItem>(
       context: context,
-      builder: (_) => _Search(service: widget.service, provider: provider, title: book.title),
+      builder: (_) => _Search(service: service, provider: provider, title: book.title, owner: owner),
     );
-    if (!mounted || item == null) return null;
+    if (!current() || item == null) return null;
+    if (!await _sameTarget(provider, account, null)) return _changed;
+    if (!current()) return null;
     await widget.service.workspace.bindTracker(book.id, item);
     return '已绑定追踪记录';
   }
 
-  Future<String?> _sync(MangaTrackerEntryView entry, {bool push = false}) async {
+  Future<String?> _sync(MangaTrackerEntryView entry, MangaTrackerAccountSummary? account, {bool push = false}) async {
+    final current = _guard();
     MangaTrackerUpdateDraft? draft;
     if (push) {
       draft = await showCampusSheet<MangaTrackerUpdateDraft>(
         context: context,
         builder: (_) => _Edit(entry: entry),
       );
-      if (!mounted || draft == null) return null;
+      if (!current() || draft == null) return null;
     }
+    if (!await _sameTarget(entry.provider, account, entry)) return _changed;
+    if (!current()) return null;
     final result = await widget.service.workspace.syncTrackerEntry(entry.mangaId, entry.provider, draft: draft, push: push);
     if (result.message.isNotEmpty) return result.message;
     return switch (result.outcome) {
@@ -187,85 +260,119 @@ class _TrackersState extends State<MangaTrackersPage> {
       '自托管增强同步': MangaTrackerProvider.values.where((p) => p.supportsEnhancedRemoteSync),
       '迁移记录保留': MangaTrackerProvider.values.where((p) => p.preservedOnly),
     };
+    const notes = {
+      '自托管增强同步': '复用自托管连接，在书目详情手动回写进度。',
+      '迁移记录保留': '只保留备份中的追踪记录，不参与同步。',
+    };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         for (final group in groups.entries)
           if (group.value.isNotEmpty) ...[
-            Semantics(header: true, child: Text(group.key, style: Theme.of(context).textTheme.titleMedium)),
-            const SizedBox(height: CampusGap.small),
-            CampusSurface(
-              padding: EdgeInsets.zero,
-              margin: const EdgeInsets.only(bottom: CampusGap.large),
-              child: Column(
-                children: [
-                  for (final (index, provider) in group.value.indexed) ...[
-                    if (index > 0) Divider(indent: CampusGap.large, height: 1, color: CampusPalette.of(context).outlineSubtle),
-                    _accountRow(provider, accounts[provider]),
-                  ],
-                ],
+            MangaDateHeader(group.key),
+            if (notes[group.key] case final note?)
+              Padding(
+                padding: const EdgeInsets.only(bottom: CampusGap.small),
+                child: BalancedText(note, style: Theme.of(context).textTheme.bodyMedium),
               ),
-            ),
+            CampusSettingGroup(rows: [
+              for (final provider in group.value) _accountRow(provider, accounts[provider]),
+            ]),
           ],
       ],
     );
   }
 
+  Widget _working() => Semantics(label: '处理中', liveRegion: true, child: const CampusLoader(size: 24));
+
   Widget _accountRow(MangaTrackerProvider provider, MangaTrackerAccountSummary? account) {
-    final status = switch (account) {
-      MangaTrackerAccountSummary(needsReauth: true) => '待重新授权',
-      MangaTrackerAccountSummary(authMode: MangaTrackerAuthMode.oauth2) => 'OAuth',
-      MangaTrackerAccountSummary() => '个人令牌',
-      null => '',
+    final reauth = account?.needsReauth == true;
+    final connect = provider.supportsAuth && (account == null || reauth);
+    final palette = CampusPalette.of(context);
+    final text = Theme.of(context).textTheme;
+    final secondary = text.bodyMedium?.copyWith(color: palette.onSurfaceVariant);
+    final description = switch (account) {
+      MangaTrackerAccountSummary(needsReauth: true) => account.displayName,
+      MangaTrackerAccountSummary(authMode: MangaTrackerAuthMode.oauth2) => '${account.displayName}（OAuth）',
+      MangaTrackerAccountSummary() => '${account.displayName}（个人令牌）',
+      null => provider.authorizationLimit,
     };
-    final description = account != null
-        ? '${account.displayName}（$status）'
-        : provider.supportsEnhancedRemoteSync
-        ? '复用自托管连接，在书目详情手动回写进度。'
-        : provider.unavailableReason;
-    return Padding(
-      key: ValueKey(provider),
-      padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.medium),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: CampusGap.tight,
+    final working = _busy == provider;
+    final action = connect && !working;
+    final row = Container(
+      constraints: const BoxConstraints(minHeight: 60),
+      padding: EdgeInsets.fromLTRB(CampusGap.large, CampusGap.small,
+          account == null ? CampusGap.large : CampusGap.tight, CampusGap.small),
+      child: Row(
         children: [
-          Wrap(
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: CampusGap.small,
-            runSpacing: CampusGap.small,
-            children: [
-              _providerHeading(context, provider),
-              if (_busy == provider)
-                Semantics(label: '处理中', liveRegion: true, child: const CampusLoader(size: 24))
-              else ...[
-                if (provider.supportsAuth && account?.needsReauth != false)
-                  OutlinedButton.icon(
-                    onPressed: _busy == null ? () => _run(provider, () => _authorize(provider)) : null,
-                    icon: const CampusIcon(CampusIcons.login),
-                    label: Text(account == null ? '连接账号' : '重新授权'),
-                  ),
-                if (account != null)
-                  Builder(
-                    builder: (anchor) => IconButton(
-                      tooltip: '账号操作',
-                      onPressed: _busy == null ? () => _remove(anchor, provider) : null,
-                      icon: const CampusIcon(CampusIcons.manage),
-                    ),
-                  ),
+          MangaTrackerBrandIcon(provider, size: 24),
+          const SizedBox(width: CampusGap.medium),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Wrap(
+                  spacing: CampusGap.small,
+                  runSpacing: CampusGap.tight,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(provider.displayName, style: text.bodyLarge),
+                    if (action && reauth)
+                      EndpointStatusPill('待重新授权', tone: palette.attentionText, icon: CampusIcons.key)
+                    else if (action)
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text('连接', style: text.bodyMedium?.copyWith(color: palette.primary)),
+                          CampusIcon(CampusIcons.next, size: 20, color: palette.primary),
+                        ],
+                      ),
+                  ],
+                ),
+                if (description.isNotEmpty) BalancedText(description, style: secondary),
               ],
-            ],
+            ),
           ),
-          if (description.isNotEmpty) BalancedText(description, style: Theme.of(context).textTheme.bodyMedium),
+          if (working) _working(),
         ],
       ),
+    );
+    return Row(
+      key: ValueKey(provider),
+      children: [
+        Expanded(
+          child: connect
+              ? Semantics(
+                  button: true,
+                  enabled: _busy == null,
+                  child: InkWell(
+                    onTap: _busy == null ? () => _run(provider, () => _authorize(provider)) : null,
+                    child: row,
+                  ),
+                )
+              : row,
+        ),
+        if (account != null && !working)
+          Padding(
+            padding: const EdgeInsets.only(right: CampusGap.large),
+            child: Builder(
+              builder: (anchor) => IconButton(
+                constraints: mangaIconTarget,
+                tooltip: '账号操作',
+                onPressed: _busy == null ? () => _remove(anchor, provider, account) : null,
+                icon: const CampusIcon(CampusIcons.manage),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
   Widget _bookCard(MangaTrackerProvider provider, _Records records) {
     final entry = records.entries.where((r) => r.provider == provider).firstOrNull;
-    final connected = records.accounts.any((r) => r.provider == provider && !r.needsReauth);
+    final account = records.accounts.where((r) => r.provider == provider).firstOrNull;
+    final connected = account?.needsReauth == false;
     final color = CampusPalette.of(context).onSurfaceVariant;
     Widget button(String label, IconData icon, Future<String?> Function() apply) => OutlinedButton.icon(
       onPressed: _busy != null ? null : () => _run(provider, apply),
@@ -282,12 +389,13 @@ class _TrackersState extends State<MangaTrackersPage> {
             children: [
               Expanded(child: _providerHeading(context, provider)),
               if (_busy == provider)
-                Semantics(liveRegion: true, child: const Text('处理中'))
+                _working()
               else if (entry != null)
                 Builder(
                   builder: (anchor) => IconButton(
+                    constraints: mangaIconTarget,
                     tooltip: '追踪操作',
-                    onPressed: _busy == null ? () => _remove(anchor, provider) : null,
+                    onPressed: _busy == null ? () => _remove(anchor, provider, account, entry) : null,
                     icon: const CampusIcon(CampusIcons.manage),
                   ),
                 ),
@@ -297,7 +405,7 @@ class _TrackersState extends State<MangaTrackersPage> {
           if (provider.preservedOnly) BalancedText(provider.unavailableReason, style: TextStyle(color: color)),
           if (provider.supportsEnhancedRemoteSync) Text('复用自托管连接，在书目详情手动回写进度。', style: TextStyle(color: color)),
           if (provider.supportsAuth && !connected)
-            Text('请先在「更多」的「追踪服务」中连接账号', style: TextStyle(color: color)),
+            button('连接服务', CampusIcons.login, () => _authorize(provider)),
           if (entry != null) ...[
             if (!connected) const SizedBox(height: CampusGap.small),
             Text(entry.title, style: Theme.of(context).textTheme.bodyLarge),
@@ -315,18 +423,18 @@ class _TrackersState extends State<MangaTrackersPage> {
               style: Theme.of(context).textTheme.bodyMedium,
             ),
             const SizedBox(height: CampusGap.small),
-            DecoratedBox(
-              decoration: BoxDecoration(
-                color: CampusPalette.of(context).outlineSubtle.withValues(alpha: .35),
-                borderRadius: BorderRadius.circular(CampusGap.large),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: CampusGap.small, vertical: CampusGap.tight),
-                child: Text(
-                  entry.preservedOnly ? '仅保留迁移记录' : entry.syncState.label,
-                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurface),
-                ),
-              ),
+            EndpointStatusPill(
+              entry.preservedOnly ? '仅保留迁移记录' : entry.syncState.label,
+              tone: entry.preservedOnly ? color : switch (entry.syncState) {
+                MangaTrackerSyncState.failed => CampusPalette.of(context).danger,
+                MangaTrackerSyncState.unknown => CampusPalette.of(context).attentionText,
+                _ => color,
+              },
+              icon: entry.preservedOnly ? CampusIcons.history : switch (entry.syncState) {
+                MangaTrackerSyncState.synced => CampusIcons.check,
+                MangaTrackerSyncState.pending => CampusIcons.sync,
+                _ => CampusIcons.warning,
+              },
             ),
           ],
           if (provider.supportsAuth && connected) ...[
@@ -336,11 +444,11 @@ class _TrackersState extends State<MangaTrackersPage> {
               runSpacing: CampusGap.tight,
               children: [
                 if (entry == null)
-                  button('搜索并绑定', CampusIcons.search, () => _bind(provider))
+                  button('搜索并绑定', CampusIcons.search, () => _bind(provider, account))
                 else ...[
-                  button('拉取进度', CampusIcons.download, () => _sync(entry)),
+                  button('拉取进度', CampusIcons.download, () => _sync(entry, account)),
                   if (entry.syncState != MangaTrackerSyncState.unknown)
-                    button('编辑并推送', CampusIcons.send, () => _sync(entry, push: true)),
+                    button('编辑并推送', CampusIcons.send, () => _sync(entry, account, push: true)),
                 ],
               ],
             ),
@@ -360,7 +468,9 @@ class _TrackersState extends State<MangaTrackersPage> {
     saving: _busy != null,
     content: (records) => SingleChildScrollView(
       key: const PageStorageKey('manga-tracker-list'),
-      padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
+      padding: campusScrollPadding(context, EdgeInsets.fromLTRB(
+        CampusGap.large, widget.book == null ? 0 : CampusGap.large, CampusGap.large, CampusGap.large,
+      )),
       child: widget.book == null
           ? _accounts(records)
           : Column(
@@ -374,36 +484,22 @@ class _TrackersState extends State<MangaTrackersPage> {
                   ),
                 ),
                 if (records.accounts.every((a) => a.needsReauth) && records.entries.isEmpty)
-                  CampusSurface(
-                    padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.section),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      spacing: CampusGap.medium,
-                      children: [
-                        CampusIcon(CampusIcons.bookmark, size: 36, color: CampusPalette.of(context).onSurfaceVariant),
-                        BalancedText(
-                          '请先在「更多」的「追踪服务」中连接账号',
-                          textAlign: TextAlign.center,
-                          style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: CampusPalette.of(context).onSurfaceVariant),
-                        ),
-                        FilledButton.tonalIcon(
-                          onPressed: () async {
-                            await Navigator.push(
-                              context,
-                              CampusPageRoute<void>(
-                                builder: (_) => MangaTrackersPage(service: widget.service, runtime: widget.runtime),
-                              ),
-                            );
-                            if (mounted) {
-                              setState(() {
-                                _data = null;
-                              });
-                            }
-                          },
-                          icon: const CampusIcon(CampusIcons.open, size: 18),
-                          label: const Text('前往追踪服务'),
-                        ),
-                      ],
+                  mangaActivityEmpty(
+                    context,
+                    CampusIcons.bookmark,
+                    '还没有连接追踪服务',
+                    action: FilledButton.tonalIcon(
+                      onPressed: () async {
+                        await Navigator.push(
+                          context,
+                          CampusPageRoute<void>(
+                            builder: (_) => MangaTrackersPage(service: widget.service, runtime: widget.runtime),
+                          ),
+                        );
+                        if (mounted) setState(() { _data = null; });
+                      },
+                      icon: const CampusIcon(CampusIcons.login, size: 18),
+                      label: const Text('连接服务'),
                     ),
                   ),
                 for (final provider in MangaTrackerProvider.values)
@@ -417,7 +513,8 @@ class _TrackersState extends State<MangaTrackersPage> {
 }
 
 class _Authorization extends StatefulWidget {
-  const _Authorization({required this.service, required this.provider});
+  const _Authorization({required this.service, required this.provider, required this.owner});
+  final bool Function() owner;
   final MangaService service;
   final MangaTrackerProvider provider;
 
@@ -438,6 +535,9 @@ class _AuthorizationState extends State<_Authorization> {
     _ => throw StateError('此服务不支持直接授权'),
   };
 
+  // [人工决策-2026-12-31 22:14:51] D5 内置有效客户端时优先浏览器授权，其余先提供令牌。
+  late final _builtIn = widget.provider.supportsOAuthPkce &&
+      widget.service.workspace.hasBuiltInClientId(widget.provider);
   final _id = TextEditingController();
   final _redirect = TextEditingController();
   final _token = TextEditingController();
@@ -449,7 +549,7 @@ class _AuthorizationState extends State<_Authorization> {
   void initState() {
     super.initState();
     _oauth = widget.service.oauthEvents.listen((event) {
-      if (!mounted || event.provider != widget.provider || _callback == null) return;
+      if (!mounted || !widget.owner() || event.provider != widget.provider || _callback == null) return;
       if (event.connected == true && ModalRoute.of(context)?.isCurrent == true) {
         // 提示由回调入口展示一次。只收起仍在栈顶的本次授权页。
         Navigator.pop(context);
@@ -471,8 +571,13 @@ class _AuthorizationState extends State<_Authorization> {
     super.dispose();
   }
 
+  // 浏览器往返可能触发 PIN。解锁后允许发起新动作，单次提交的迟到结果不操作其他路由。
+  bool _canSubmit(int lock) => mounted && widget.owner() &&
+      mangaCanAct(context, widget.service, widget.service.restoreRevision, lockRevision: lock);
+
   Future<void> _submit(_Step step) async {
-    if (_busy != null) return;
+    final lock = widget.service.lockRevision;
+    if (_busy != null || !_canSubmit(lock)) return;
     FocusScope.of(context).unfocus();
     final provider = widget.provider;
     final workspace = widget.service.workspace;
@@ -480,6 +585,10 @@ class _AuthorizationState extends State<_Authorization> {
     final callback = step == _Step.complete ? Uri.tryParse(_redirect.text.trim()) : null;
     if (step == _Step.token && token.isEmpty || step == _Step.complete && (callback == null || !callback.hasScheme)) {
       showCampusToast(context, step == _Step.token ? '请填写个人访问令牌' : '请粘贴完整回调地址');
+      return;
+    }
+    if (step == _Step.start && !_builtIn && _id.text.trim().isEmpty) {
+      showCampusToast(context, '请填写客户端 ID');
       return;
     }
     setState(() => _busy = step);
@@ -497,15 +606,19 @@ class _AuthorizationState extends State<_Authorization> {
         case _Step.token:
           await workspace.connectTrackerToken(provider, token);
       }
-      if (mounted) Navigator.pop(context, true);
+      if (mounted && _canSubmit(lock)) Navigator.pop(context, true);
     } catch (error, stack) {
       if (step != _Step.token) _callback = null;
       final message = switch (step) {
-        _Step.start => '请检查客户端 ID 和系统浏览器',
+        _Step.start => _builtIn ? '请检查网络和系统浏览器' : '请检查客户端 ID 和系统浏览器',
         _Step.complete => '授权未完成，请重新发起授权',
         _Step.token => '验证失败，请检查个人访问令牌',
       };
-      if (mounted) showMangaError(context, error, stack, message: mangaTrackerError(error, message));
+      if (mounted && _canSubmit(lock)) {
+        showMangaError(context, error, stack, message: mangaTrackerError(error, message));
+      } else {
+        campusLog('[Manga] action=tracker_auth errorType=${error.runtimeType}\n$stack');
+      }
     } finally {
       if (mounted) {
         _redirect.clear();
@@ -528,11 +641,84 @@ class _AuthorizationState extends State<_Authorization> {
     ),
   );
 
+  _Step get _primary => _callback != null ? _Step.complete : _builtIn ? _Step.start : _Step.token;
+
   Widget _button(_Step step, String label, IconData icon) => Padding(
-    padding: const EdgeInsets.only(top: CampusGap.medium),
+    padding: EdgeInsets.only(top: _builtIn && step == _Step.start ? 0 : CampusGap.medium),
     child: FilledButton(
+      style: step == _primary ? campusProminent : null,
       onPressed: _busy == null ? () => _submit(step) : null,
       child: CampusBusyContent(busy: _busy == step, label: label, busyLabel: '验证中', icon: CampusIcon(icon)),
+    ),
+  );
+
+  Widget _oauthCard() => CampusSurface(
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (!_builtIn) ...[
+          Text('OAuth 2.0', style: Theme.of(context).textTheme.titleMedium),
+          _field('客户端 ID', _id, sensitive: false),
+        ],
+        _button(_Step.start, _callback == null ? '浏览器授权' : '重新授权', CampusIcons.open),
+        if (_callback != null) ...[
+          const SizedBox(height: CampusGap.medium),
+          BalancedText('未自动返回时，请在 10 分钟内粘贴以 $_callback 开头的完整回调地址。'),
+          _field('回调地址', _redirect),
+          _button(_Step.complete, '完成授权', CampusIcons.check),
+        ],
+      ],
+    ),
+  );
+
+  // 仅前两家提供个人令牌页面。其他服务打开各自的授权文档，不向浏览器附带输入内容。
+  String get _tokenPage => switch (widget.provider) {
+    MangaTrackerProvider.bangumi => 'https://next.bgm.tv/demo/access-token',
+    MangaTrackerProvider.mangaBaka => 'https://$mangaBakaHost/my/settings/developer',
+    MangaTrackerProvider.aniList => 'https://docs.anilist.co/guide/auth/',
+    MangaTrackerProvider.myAnimeList => 'https://myanimelist.net/apiconfig/references/authorization',
+    MangaTrackerProvider.shikimori => 'https://shikimori.io/oauth',
+    MangaTrackerProvider.mangaUpdates => 'https://api.mangaupdates.com/',
+    _ => throw StateError('此服务不支持个人令牌'),
+  };
+
+  Future<void> _getToken() async {
+    final lock = widget.service.lockRevision;
+    if (!_canSubmit(lock)) return;
+    FocusScope.of(context).unfocus();
+    try {
+      if (await launchUrl(Uri.parse(_tokenPage), mode: LaunchMode.externalApplication)) return;
+    } catch (error, stack) {
+      campusLog('[Manga] action=tracker_token_page errorType=${error.runtimeType}\n$stack');
+    }
+    if (mounted && _canSubmit(lock)) showCampusToast(context, '无法打开浏览器');
+  }
+
+  Widget _tokenCard() => CampusSurface(
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: CampusGap.small,
+          runSpacing: CampusGap.tight,
+          children: [
+            Text('个人令牌', style: Theme.of(context).textTheme.titleMedium),
+            OutlinedButton.icon(
+              onPressed: _busy == null ? _getToken : null,
+              label: const Text('获取令牌'),
+              icon: const CampusIcon(CampusIcons.open),
+            ),
+          ],
+        ),
+        if (widget.provider == MangaTrackerProvider.mangaUpdates)
+          BalancedText('打开官方 API 文档，按登录说明获取会话令牌。', style: Theme.of(context).textTheme.bodyMedium)
+        else if (widget.provider != MangaTrackerProvider.bangumi && widget.provider != MangaTrackerProvider.mangaBaka)
+          BalancedText('打开官方 OAuth 指南，按授权流程获取访问令牌。', style: Theme.of(context).textTheme.bodyMedium),
+        _field('个人访问令牌', _token),
+        _button(_Step.token, '验证并连接', CampusIcons.key),
+      ],
     ),
   );
 
@@ -543,6 +729,7 @@ class _AuthorizationState extends State<_Authorization> {
       appBar: AppBar(
         title: const Text('追踪授权'),
         leading: IconButton(
+          constraints: mangaIconTarget,
           tooltip: '返回',
           onPressed: _busy == null ? () => Navigator.pop(context) : null,
           icon: const CampusIcon(CampusIcons.back),
@@ -553,44 +740,23 @@ class _AuthorizationState extends State<_Authorization> {
           bottom: false,
           child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 620),
+              constraints: const BoxConstraints(maxWidth: 720),
               child: ListView(
                 padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
                 children: [
                   _providerHeading(context, widget.provider),
                   const SizedBox(height: CampusGap.small),
-                  Text('直连 $_host，令牌仅存本机安全存储。', style: Theme.of(context).textTheme.bodyMedium),
-                  Text('手动搜索与同步会发送搜索词、书目编号或追踪记录。', style: Theme.of(context).textTheme.bodyMedium),
+                  BalancedText('直连 $_host，令牌仅存本机安全存储。', style: Theme.of(context).textTheme.bodyMedium),
+                  BalancedText('手动搜索与同步会发送搜索词、书目编号或追踪记录。', style: Theme.of(context).textTheme.bodyMedium),
                   const SizedBox(height: CampusGap.medium),
-                  CampusSurface(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Text('个人令牌', style: Theme.of(context).textTheme.titleMedium),
-                        _field('个人访问令牌', _token),
-                        _button(_Step.token, '验证并连接', CampusIcons.key),
-                      ],
-                    ),
-                  ),
-                  if (widget.provider.supportsOAuthPkce) ...[
+                  if (_builtIn) ...[
+                    _oauthCard(),
                     const SizedBox(height: CampusGap.medium),
-                    CampusSurface(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Text('OAuth 2.0', style: Theme.of(context).textTheme.titleMedium),
-                          const Text('未内置客户端 ID 时请填写自有 ID。'),
-                          _field('客户端 ID', _id, sensitive: false),
-                          _button(_Step.start, _callback == null ? '浏览器授权' : '重新授权', CampusIcons.open),
-                          if (_callback != null) ...[
-                            const SizedBox(height: CampusGap.medium),
-                            Text('未自动返回时，请在 10 分钟内粘贴以 $_callback 开头的完整回调地址。'),
-                            _field('回调地址', _redirect),
-                            _button(_Step.complete, '完成授权', CampusIcons.check),
-                          ],
-                        ],
-                      ),
-                    ),
+                  ],
+                  _tokenCard(),
+                  if (widget.provider.supportsOAuthPkce && !_builtIn) ...[
+                    const SizedBox(height: CampusGap.medium),
+                    _oauthCard(),
                   ],
                 ],
               ),
@@ -603,7 +769,8 @@ class _AuthorizationState extends State<_Authorization> {
 }
 
 class _Search extends StatefulWidget {
-  const _Search({required this.service, required this.provider, required this.title});
+  const _Search({required this.service, required this.provider, required this.title, required this.owner});
+  final bool Function() owner;
   final MangaService service;
   final MangaTrackerProvider provider;
   final String title;
@@ -623,7 +790,7 @@ class _SearchState extends State<_Search> {
   }
 
   Future<void> _search() async {
-    if (_busy) return;
+    if (_busy || !widget.owner() || ModalRoute.isCurrentOf(context) != true) return;
     FocusScope.of(context).unfocus();
     final query = _query.text.trim();
     if (query.isEmpty) {
@@ -637,7 +804,11 @@ class _SearchState extends State<_Search> {
     try {
       _items = await widget.service.workspace.searchTracker(widget.provider, query);
     } catch (error, stack) {
-      if (mounted) showMangaError(context, error, stack, message: mangaTrackerError(error, '搜索失败，请检查授权与连接'));
+      if (mounted && widget.owner() && ModalRoute.isCurrentOf(context) == true) {
+        showMangaError(context, error, stack, message: mangaTrackerError(error, '搜索失败，请检查授权与连接'));
+      } else {
+        campusLog('[Manga] action=tracker_search errorType=${error.runtimeType}\n$stack');
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -692,6 +863,7 @@ class _SearchState extends State<_Search> {
               style: Theme.of(context).textTheme.bodyMedium,
             ),
             trailing: IconButton(
+              constraints: mangaIconTarget,
               tooltip: '绑定',
               onPressed: () => Navigator.pop(context, item),
               icon: const CampusIcon(CampusIcons.add),
@@ -717,21 +889,94 @@ class _EditState extends State<_Edit> {
       ? 3
       : 1;
   late bool _private = widget.entry.private;
-  late String _chapter = _number(widget.entry.lastChapterRead);
+  late final _chapter = TextEditingController(text: _number(widget.entry.lastChapterRead));
   late String _score = _number(widget.entry.score);
-  late String _start = _date(widget.entry.startedAt);
-  late String _finish = _date(widget.entry.finishedAt);
+  late DateTime? _start = widget.entry.startedAt;
+  late DateTime? _finish = widget.entry.finishedAt;
+  bool _startEdited = false;
+  bool _finishEdited = false;
 
-  DateTime? _day(String text) {
-    if (!RegExp(r'^\d{4}-\d\d-\d\d$').hasMatch(text)) return null;
-    final day = DateTime.tryParse('${text}T00:00:00Z');
-    return day != null && formatCampusDate(day) == text ? day : null;
+  @override
+  void dispose() {
+    _chapter.dispose();
+    super.dispose();
+  }
+
+  void _stepChapter(int delta) {
+    final chapter = double.tryParse(_chapter.text.trim());
+    if (chapter == null || !chapter.isFinite || chapter < 0 || chapter > 2147483647) {
+      showCampusToast(context, '请填写有效章节号');
+      return;
+    }
+    final value = _number((chapter + delta).clamp(0, 2147483647).toDouble());
+    _chapter.value = TextEditingValue(text: value, selection: TextSelection.collapsed(offset: value.length));
+  }
+
+  void _changeDate(bool start, DateTime? day) {
+    setState(() {
+      if (start) {
+        _start = day;
+        _startEdited = true;
+      } else {
+        _finish = day;
+        _finishEdited = true;
+      }
+    });
+  }
+
+  Future<void> _pickDate(String label, bool start, DateTime? value) async {
+    FocusScope.of(context).unfocus();
+    final today = campusNow();
+    // 迁移记录的非正时间戳表示未填，首个可保存的日界要晚于 UTC 纪元。
+    final epoch = campusInstant(DateTime.fromMillisecondsSinceEpoch(0, isUtc: true));
+    final first = DateTime(epoch.year, epoch.month, epoch.day + 1);
+    final last = DateTime(2100, 12, 31);
+    final current = campusInstant(value);
+    final day = DateTime(current.year, current.month, current.day);
+    final initial = day.isBefore(first) || day.isAfter(last) ? today : day;
+    final picked = campusNativeDatePicker
+        ? await showNativeDatePicker(
+            title: label, confirm: '确定', initial: initial, first: first, last: last, timeZone: campusTimeZone,
+          )
+        : await showDatePicker(
+            context: context,
+            helpText: label,
+            initialDate: initial,
+            currentDate: today,
+            firstDate: first,
+            lastDate: last,
+            cancelText: '取消',
+            confirmText: '确定',
+            switchToInputEntryModeIcon: const Icon(CampusIcons.edit),
+            switchToCalendarEntryModeIcon: const Icon(CampusIcons.todaySelected),
+          );
+    if (!mounted || picked == null) return;
+    _changeDate(start, campusMoment(formatCampusDate(picked), 0));
+  }
+
+  Widget _dateRow(String label, {required bool start}) {
+    final value = start ? _start : _finish;
+    final edited = start ? _startEdited : _finishEdited;
+    return CampusSettingRow(
+      title: label,
+      icon: CampusIcons.today,
+      status: value == null ? (edited ? '将清空' : '未设置') : _date(value),
+      onTap: () => _pickDate(label, start, value),
+      trailing: value == null
+          ? null
+          : IconButton(
+              constraints: mangaIconTarget,
+              tooltip: '清空$label',
+              onPressed: () => _changeDate(start, null),
+              icon: const CampusIcon(CampusIcons.close),
+            ),
+    );
   }
 
   void _submit() {
-    final chapter = double.tryParse(_chapter);
+    final chapter = double.tryParse(_chapter.text.trim());
     final score = double.tryParse(_score);
-    if (chapter == null || !chapter.isFinite || chapter < 0) {
+    if (chapter == null || !chapter.isFinite || chapter < 0 || chapter > 2147483647) {
       showCampusToast(context, '请填写有效章节号');
       return;
     }
@@ -740,13 +985,8 @@ class _EditState extends State<_Edit> {
       showCampusToast(context, '请检查评分范围与精度');
       return;
     }
-    final start = _day(_start);
-    final finish = _day(_finish);
-    if (_provider.supportsDates &&
-        ((_start.isNotEmpty && start == null) ||
-            (_finish.isNotEmpty && finish == null) ||
-            (start != null && finish != null && finish.isBefore(start)))) {
-      showCampusToast(context, '请检查日期格式和先后顺序');
+    if (_provider.supportsDates && _start != null && _finish != null && _date(_finish).compareTo(_date(_start)) < 0) {
+      showCampusToast(context, '请检查日期的先后顺序');
       return;
     }
     Navigator.pop(
@@ -756,28 +996,49 @@ class _EditState extends State<_Edit> {
         lastChapterRead: chapter,
         score: _provider == MangaTrackerProvider.mangaUpdates ? null : score,
         private: _private,
-        startedAt: _provider.supportsDates ? start : null,
-        finishedAt: _provider.supportsDates ? finish : null,
+        startedAt: _startEdited ? _start : null,
+        finishedAt: _finishEdited ? _finish : null,
+        clearStartedAt: _startEdited && _start == null,
+        clearFinishedAt: _finishEdited && _finish == null,
       ),
     );
   }
 
-  Widget _input(String label, String initial, ValueChanged<String> change, {bool date = false}) => Padding(
+  Widget _chapterInput() => Padding(
     padding: EdgeInsets.only(top: campusFieldGap(context)),
-    child: TextFormField(
-      initialValue: initial,
-      decoration: InputDecoration(labelText: label),
-      keyboardType: date ? TextInputType.datetime : const TextInputType.numberWithOptions(decimal: true),
-      onChanged: (v) => change(v.trim()),
+    child: Row(
+      children: [
+        IconButton(
+          constraints: mangaIconTarget,
+          tooltip: '减一章',
+          onPressed: () => _stepChapter(-1),
+          icon: const CampusIcon(CampusIcons.operatorSubtract),
+        ),
+        Expanded(
+          child: TextFormField(
+            controller: _chapter,
+            decoration: const InputDecoration(labelText: '已读章节'),
+            textAlign: TextAlign.center,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          ),
+        ),
+        IconButton(
+          constraints: mangaIconTarget,
+          tooltip: '加一章',
+          onPressed: () => _stepChapter(1),
+          icon: const CampusIcon(CampusIcons.operatorAdd),
+        ),
+      ],
     ),
   );
 
   @override
   Widget build(BuildContext context) => MangaSheet(
     title: '编辑追踪进度',
+    initialMaxFraction: .84,
     leading: MangaTrackerBrandIcon(_provider),
     child: SingleChildScrollView(
-      padding: const EdgeInsets.all(CampusGap.large),
+      padding: const EdgeInsets.fromLTRB(CampusGap.large, 0, CampusGap.large, CampusGap.small),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -790,29 +1051,41 @@ class _EditState extends State<_Edit> {
               onChanged: (v) => setState(() => _status = v),
             ),
           ),
-          _input('已读章节', _chapter, (v) => _chapter = v),
-          if (!_provider.supportsDecimalChapter || _provider == MangaTrackerProvider.aniList) const Text('推送时只发送章节号的整数部分。'),
+          _chapterInput(),
+          if (!_provider.supportsDecimalChapter || _provider == MangaTrackerProvider.aniList)
+            BalancedText('推送时只发送章节号的整数部分。', style: Theme.of(context).textTheme.bodyMedium),
           if (_provider != MangaTrackerProvider.mangaUpdates)
-            _input('评分（0–${_provider.maxScore}）', _score, (v) => _score = v),
-          if (_provider.supportsDates) ...[
-            _input('开始日期', _start, (v) => _start = v, date: true),
-            _input('完成日期', _finish, (v) => _finish = v, date: true),
             Padding(
-              padding: const EdgeInsets.only(top: CampusGap.small),
-              child: BalancedText('日期格式为 YYYY-MM-DD，留空则保持不变。', style: Theme.of(context).textTheme.bodyMedium),
+              padding: EdgeInsets.only(top: campusFieldGap(context)),
+              child: TextFormField(
+                initialValue: _score,
+                decoration: InputDecoration(labelText: '评分（0–${_provider.maxScore}）'),
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                onChanged: (value) => _score = value.trim(),
+              ),
             ),
+          if (_provider.supportsDates || _provider.supportsPrivate) ...[
+            const SizedBox(height: CampusGap.medium),
+            CampusSettingGroup(rows: [
+              if (_provider.supportsDates) ...[
+                _dateRow('开始日期', start: true),
+                _dateRow('完成日期', start: false),
+              ],
+              if (_provider.supportsPrivate)
+                mangaSettingToggle(
+                  '私密',
+                  CampusIcons.lock,
+                  _private,
+                  (v) => setState(() => _private = v),
+                  subtitle: _provider == MangaTrackerProvider.mangaUpdates
+                      ? '勾选私密前，请先在 MangaUpdates 中将目标列表设为非公开。'
+                      : null,
+                ),
+            ]),
           ],
-          if (_provider == MangaTrackerProvider.mangaUpdates) const Text('勾选私密前，请先在 MangaUpdates 中将目标列表设为非公开。'),
-          if (_provider.supportsPrivate)
-            CampusSwitchTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('私密'),
-              value: _private,
-              onChanged: (v) => setState(() => _private = v),
-            ),
-          const SizedBox(height: CampusGap.medium),
-          BalancedText('推送将写入 ${_provider.displayName}，可能覆盖原有进度。', style: Theme.of(context).textTheme.bodyMedium),
           const SizedBox(height: CampusGap.small),
+          BalancedText('推送将写入 ${_provider.displayName}，可能覆盖原有进度。', style: Theme.of(context).textTheme.bodyMedium),
+          const SizedBox(height: CampusGap.tight),
           FilledButton.icon(onPressed: _submit, icon: const CampusIcon(CampusIcons.send), label: const Text('推送')),
         ],
       ),

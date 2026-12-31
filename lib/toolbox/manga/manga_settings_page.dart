@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
+import 'package:superxd/domain/manga_models.dart' show ContentRating;
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -12,12 +13,11 @@ import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/domain/manga_text_normalize.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
-import 'package:superxd/theme/campus_glass_controls.dart';
-import 'package:superxd/theme/campus_glass_menu.dart';
 import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_search_field.dart';
+import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -27,15 +27,14 @@ import 'package:superxd/theme/scroll_edge_fade.dart';
 import 'package:superxd/toolbox/manga/manga_backup_page.dart';
 import 'package:superxd/toolbox/manga/manga_chapter_download.dart' show mangaCanAct;
 import 'package:superxd/toolbox/manga/manga_detail_page.dart';
-import 'package:superxd/toolbox/manga/manga_downloads_page.dart';
 import 'package:superxd/toolbox/manga/manga_extensions_page.dart';
-import 'package:superxd/toolbox/manga/manga_history_view.dart';
 import 'package:superxd/toolbox/manga/manga_import.dart';
 import 'package:superxd/toolbox/manga/manga_library_settings.dart';
-import 'package:superxd/toolbox/manga/manga_maintenance_page.dart';
+import 'package:superxd/toolbox/manga/manga_maintenance_controls.dart';
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_pin_lock.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
+import 'package:superxd/toolbox/manga/manga_setting_controls.dart';
 import 'package:superxd/toolbox/manga/manga_trackers_page.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_settings_sheet.dart';
@@ -47,53 +46,117 @@ part 'package:superxd/toolbox/manga/manga_storage_settings.dart';
 
 const mangaTrackerSummary = 'Bangumi 等进度同步';
 
-enum _Section {
-  library('书架', CampusIcons.library, [
-    '网格布局', '竖屏列数', '横屏列数', '卡片与顶栏', '未读角标', '已下载角标', '本地角标', '语言角标',
-    '快捷续读按钮', '显示分类标签栏', '显示藏书数量', '收藏与更新', '默认入架分类', '智能周期跳过',
-    '跳过已完结', '跳过有未读章', '跳过未开始阅读', '同步刷新元数据', '排除分类',
-  ]),
-  reader('阅读器', CampusIcons.course, [
-    '默认阅读模式', '默认屏幕方向', '双页模式', '双页封面独立单页', '宽图处理', '缩放模式', '缩放起点',
-    '缩放后先平移', '自动裁边', '显示与交互', '反转点击热区', '始终显示底部信息栏', '翻页过渡动画', '刘海屏铺满显示',
-    '长按图片菜单', '双击缩放倍率', '进度条位置', '音量键翻页', '反转音量键', '屏幕常亮', '沉浸全屏',
-    '低内存模式', '自动滚动默认间隔', '条漫与连续竖向', '左右留白边距', '允许双指缩出', '独立点击热区',
-    '章节导航', '跳过已读章节', '跳过重复话号章节', '跳过筛选隐藏章节', '色彩与显示', '灰阶', '反色',
-    '自定义亮度', '阅读背景', '墨水屏翻页刷新', '滤镜与显示', '颜色滤镜', '颜色混合', '不透明度', '红', '绿', '蓝',
-  ]),
-  download('下载', CampusIcons.download, [
-    '下载队列', '配额上限', '最大并发数', '失败重试次数', '仅 Wi-Fi 下载', '保存为 CBZ',
-    '离线清理', '读后删除', '延迟时间', '自动更新与下载', '自动更新书架', '更新间隔', '新章自动下载', '排除分类',
-  ]),
-  browse('浏览与图源', CampusIcons.compass, [
-    '管理扩展仓库', '默认图源语言', '自动切至最快线路', '测速', '封面大陆中继', 'wsrv', '内容分级上限', '全局搜索', '全局搜源并发数',
-  ]),
-  tracking('追踪', CampusIcons.bookmark, ['进度同步', '读完自动同步进度', '仅 Wi-Fi 同步', '管理追踪账号', '直连', '增强', '迁移记录']),
-  storage('数据与存储', CampusIcons.folder, [
-    '存储位置', '目录结构', '外部目录', '选择外部存储目录', '更换存储目录', '应用私有目录', '恢复默认私有目录',
-    '文件 App', '选择其他目录', '启用公共下载目录', 'local', 'downloads', 'autobackup', '外部副本',
-    '存储占用', '本地漫画', '离线章节', '封面缓存', '读图缓存上限', '自动备份', '数据库', '总计',
-    '缓存清理', '清理读图页缓存', '清理封面缓存', '回收数据库空间',
-    '本地管理', '导入归档', '导入文件夹', '重新扫描本地目录', '导入与备份', '恢复', '备份与侧车',
-    '自动私有备份', '自动备份并保存外部副本', '备份间隔', '保留份数', 'tachibk', 'sxdsidecar',
-  ]),
-  privacy('安全与隐私', CampusIcons.privacy, [
-    '无痕模式', '防截屏策略', '截图', '漫画独立密码锁', '设置密码', '修改密码', '切后台自动锁定', '关闭密码锁', 'PIN',
-  ]),
-  advanced('高级', CampusIcons.filter, [
-    '会话与书架', '清除全部图源验证会话', '重置书架筛选与排序', '本机索引', '重建中文与拼音搜索索引',
-    '重建书架章节统计摘要', '清除全部漫画数据', '清除数据',
-  ]);
+abstract interface class _Setting {
+  String get label;
+}
 
-  const _Section(this.label, this.icon, this.keywords);
+final mangaQuotaOptions = Map<int, String>.unmodifiable({
+  for (final bytes in [512 << 20, for (final gib in const [1, 2, 4, 8, 16]) gib << 30]) bytes: mangaByteSize(bytes),
+});
+
+Future<bool> confirmMangaDeleteAfterRead(BuildContext context) => showCampusConfirm(
+  context,
+  title: '开启读后删除？',
+  message: '读完后自动删除离线副本（含外部下载），保留有书签、已固定和正在阅读的章节。',
+  action: '开启',
+  destructive: true,
+);
+
+enum _Section {
+  library('书架', CampusIcons.library),
+  reader('阅读器', CampusIcons.course),
+  download('下载', CampusIcons.download),
+  browse('浏览与图源', CampusIcons.compass),
+  tracking('追踪', CampusIcons.bookmark),
+  storage('数据与存储', CampusIcons.folder),
+  privacy('安全与隐私', CampusIcons.privacy),
+  advanced('高级', CampusIcons.filter);
+
+  const _Section(this.label, this.icon);
   final String label;
   final IconData icon;
-  final List<String> keywords;
 }
 
 final _searchSeparator = RegExp(r'[\s‐‑–-]');
 String _searchKey(String text) => normalizeMangaSearchText(text).replaceAll(_searchSeparator, '');
-final _index = {for (final s in _Section.values) s: [s.label, ...s.keywords].map(_searchKey).join('\n')};
+
+/// 只在这里补充同义词。搜索和实际控件共用分区、标题与独立的枚举标识。
+const _aliases = <Object, List<String>>{
+  _Item.quota: ['离线配额', '暂存', '下载预留', '保留余量'],
+  _Item.fastest: ['测速'],
+  _Item.relay: ['wsrv'],
+  _Item.trackers: ['直连', '增强', '迁移记录', 'Bangumi'],
+  _Item.secure: ['截图'],
+  _Item.pin: ['PIN'],
+  MangaReaderSetting.filterColor: ['滤镜与显示'],
+  _StorageItem.usage: ['总计', '漫画内容', '备份与数据库'],
+  _StorageItem.location: ['外部目录', '应用私有目录'],
+  _StorageItem.structure: ['local', 'downloads', 'autobackup'],
+  _StorageItem.publicDirectory: ['文件 App'],
+  _StorageItem.pageCache: ['清理读图页缓存'],
+  _StorageItem.coverCache: ['清理封面缓存'],
+  _StorageItem.database: ['回收数据库空间'],
+  _StorageItem.backup: ['恢复', 'tachibk', 'sxdsidecar'],
+};
+
+// 一项有多个平台或状态标题时，精确输入哪个就展示哪个。是否可用仍以详情页为准。
+const _changePin = '修改密码';
+const _iosCapture = '防截屏';
+const _iosDirectory = '使用「文件」App 目录';
+const _changeDirectory = '更换存储目录';
+const _otherDirectory = '选择其他目录';
+final _alternateTitles = <Object, List<String>>{
+  _Item.pin: [_changePin],
+  _Item.secure: [_iosCapture],
+  _StorageItem.publicDirectory: [_iosDirectory],
+  _StorageItem.pickDirectory: [_changeDirectory, _otherDirectory],
+  MangaMaintenanceSetting.autoBackup: [MangaMaintenanceSetting.autoBackup.labelFor(MangaStorageMode.external)],
+};
+
+class _SearchEntry {
+  _SearchEntry(this.item, this.section, String group, this.label)
+      : path = '${section.label} › $group',
+        name = _searchKey(label),
+        titles = {for (final t in _alternateTitles[item] ?? const <String>[]) _searchKey(t): t},
+        keywords = [section.label, group, ...?_aliases[item]].map(_searchKey).join('\n');
+
+  final Object item;
+  final _Section section;
+  final String path;
+  final String label;
+  final String name;
+  final Map<String, String> titles;
+  final String keywords;
+
+  String titleFor(String query) => titles[query] ?? (name.contains(query)
+      ? label
+      : titles.entries.where((e) => e.key.contains(query)).firstOrNull?.value ?? label);
+}
+
+_SearchEntry _maintenanceEntry(MangaMaintenanceSetting item) {
+  final (section, group) = switch (item.group) {
+    MangaMaintenanceGroup.update => (_Section.download, _Item.downloadExcluded.group),
+    MangaMaintenanceGroup.tracking => (_Section.tracking, '进度同步'),
+    MangaMaintenanceGroup.backup => (_Section.storage, _StorageItem.backup.group),
+  };
+  return _SearchEntry(item, section, group, item.label);
+}
+
+final _index = [
+  for (final i in _Item.values) _SearchEntry(i, i.section, i.group, i.label),
+  for (final i in MangaReaderSetting.values) _SearchEntry(i, _Section.reader, i.section.label, i.label),
+  for (final i in _StorageItem.values) _SearchEntry(i, _Section.storage, i.group, i.label),
+  for (final i in MangaMaintenanceSetting.values) _maintenanceEntry(i),
+];
+
+/// 请求归属搜索页。宽窄切换即使重建详情，也只消费每次点击一次。
+final class MangaSettingTarget {
+  MangaSettingTarget._(this._item, this._request);
+
+  final Object _item;
+  final int _request;
+  bool _consumed = false;
+}
 
 class MangaSettingsPage extends StatefulWidget {
   const MangaSettingsPage({super.key, required this.runtime, required this.service, required this.onClearData});
@@ -107,8 +170,24 @@ class MangaSettingsPage extends StatefulWidget {
 }
 
 class _SettingsHub extends State<MangaSettingsPage> {
+  _Section _selected = _Section.library;
+  MangaSettingTarget? _target;
+  int _request = 0;
+  bool _busy = false;
+  bool _pushed = false;
+  void _writing(bool value) => setState(() => _busy = value);
   final _search = TextEditingController();
   late var _summaries = readMangaData(_read);
+
+  @override
+  void didUpdateWidget(MangaSettingsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.service, oldWidget.service)) {
+      _summaries = readMangaData(_read);
+      _busy = false;
+      _target = null;
+    }
+  }
 
   @override
   void dispose() {
@@ -154,34 +233,92 @@ class _SettingsHub extends State<MangaSettingsPage> {
     _summaries = readMangaData(_read);
   });
 
-  Future<void> _open(_Section section) async {
-    FocusScope.of(context).unfocus();
+  _SettingsPage _detail(_Section section, MangaSettingTarget? target, {required bool embedded}) {
     final runtime = widget.runtime;
     final service = widget.service;
-    final page = switch (section) {
-      _Section.library => MangaLibrarySettingsPage(runtime: runtime, service: service),
-      _Section.reader => MangaReaderGlobalSettingsPage(runtime: runtime, service: service),
-      _Section.download => MangaDownloadSettingsPage(runtime: runtime, service: service),
-      _Section.browse => MangaBrowseSettingsPage(runtime: runtime, service: service),
-      _Section.tracking => MangaTrackerSettingsPage(runtime: runtime, service: service),
-      _Section.storage => MangaStorageSettingsPage(runtime: runtime, service: service),
-      _Section.privacy => MangaSecuritySettingsPage(runtime: runtime, service: service),
-      _Section.advanced => MangaAdvancedSettingsPage(runtime: runtime, service: service, onClearData: widget.onClearData),
+    final saved = embedded ? _refresh : null;
+    return switch (section) {
+      _Section.library => MangaLibrarySettingsPage(
+        runtime: runtime, service: service, embedded: embedded, target: target, onSaved: saved,
+      ),
+      _Section.reader => MangaReaderGlobalSettingsPage(
+        runtime: runtime, service: service, embedded: embedded, target: target, onSaved: saved,
+      ),
+      _Section.download => MangaDownloadSettingsPage(
+        runtime: runtime, service: service, embedded: embedded, target: target, onSaved: saved,
+      ),
+      _Section.browse => MangaBrowseSettingsPage(
+        runtime: runtime, service: service, embedded: embedded, target: target, onSaved: saved,
+      ),
+      _Section.tracking => MangaTrackerSettingsPage(
+        runtime: runtime, service: service, embedded: embedded, target: target, onSaved: saved,
+      ),
+      _Section.storage => MangaStorageSettingsPage(
+        runtime: runtime, service: service, embedded: embedded, target: target, onSaved: saved,
+      ),
+      _Section.privacy => MangaSecuritySettingsPage(
+        runtime: runtime, service: service, embedded: embedded, target: target, onSaved: saved,
+      ),
+      _Section.advanced => MangaAdvancedSettingsPage(
+        runtime: runtime, service: service, embedded: embedded, target: target, onSaved: saved,
+        onClearData: widget.onClearData,
+      ),
     };
-    await Navigator.push(context, CampusPageRoute<void>(builder: (_) => page));
-    if (mounted && ModalRoute.of(context)?.isCurrent == true) _refresh();
   }
 
-  Widget _list(BuildContext context, AsyncSnapshot<Map<_Section, String>> snapshot) {
+  Future<void> _open(_Section section, bool wide, [_SearchEntry? match]) async {
+    if (_busy || !mounted) return;
+    FocusScope.of(context).unfocus();
+    final target = match == null ? null : MangaSettingTarget._(match.item, ++_request);
+    if (wide) {
+      setState(() {
+        _selected = section;
+        _target = target;
+      });
+      return;
+    }
+    // 独立详情仍在栈顶时展开窗口，不提前挂载可能读到旧偏好的右栏。
+    final page = _detail(section, target, embedded: false);
+    _pushed = true;
+    try {
+      await Navigator.push(context, CampusPageRoute<void>(builder: (_) => page));
+    } finally {
+      _pushed = false;
+      if (mounted && ModalRoute.of(context)?.isCurrent == true) _refresh();
+    }
+  }
+
+  Widget _list(AsyncSnapshot<Map<_Section, String>> snapshot, bool wide) {
     final query = _searchKey(_search.text);
     final labels = snapshot.data;
-    final matches = _Section.values.where((s) =>
-        _index[s]!.contains(query) || _searchKey(labels?[s] ?? '').contains(query)).toList();
+    // 完整标题先于包含它的词条，两个分区中的同名操作都保留。
+    final matches = query.isEmpty ? const <_SearchEntry>[] : [
+      for (final i in _index) if (i.name == query) i,
+      for (final i in _index) if (i.name != query && i.name.contains(query)) i,
+      for (final i in _index) if (!i.name.contains(query) && (i.keywords.contains(query) || i.titles.keys.any((t) => t.contains(query)))) i,
+    ];
+    final summaries = query.isEmpty || matches.isNotEmpty ? const <_Section>[] : [
+      for (final section in _Section.values)
+        if (_searchKey(labels?[section] ?? '').contains(query)) section,
+    ];
     const groups = [
       [_Section.library, _Section.reader, _Section.download],
       [_Section.browse, _Section.tracking],
       [_Section.storage, _Section.privacy, _Section.advanced],
     ];
+    Widget entry(_Section section, [_SearchEntry? match]) {
+      final selected = wide && section == _selected && match?.item == _target?._item;
+      final row = CampusSettingRow(
+        key: ValueKey(match?.item ?? section),
+        icon: section.icon,
+        title: match?.titleFor(query) ?? section.label,
+        subtitle: match?.path ?? labels?[section] ?? '—',
+        onTap: () => _open(section, wide, match),
+      );
+      return selected
+          ? Semantics(selected: true, child: ColoredBox(color: CampusPalette.of(context).selectedFill, child: row))
+          : row;
+    }
     return Column(
       children: [
         Padding(
@@ -191,33 +328,35 @@ class _SettingsHub extends State<MangaSettingsPage> {
             hint: '搜索设置',
             enableIMEPersonalizedLearning: !widget.service.confirmedIncognito,
             onSubmitted: (_) {
-              if (matches.length == 1) unawaited(_open(matches.single));
+              if (matches.length == 1) unawaited(_open(matches.single.section, wide, matches.single));
+              if (summaries.length == 1) unawaited(_open(summaries.single, wide));
             },
           ),
         ),
         Expanded(
           child: CampusScrollFade(
             child: ListView(
+              key: ValueKey(query),
+              primary: false,
               keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
               padding: campusScrollPadding(context, const EdgeInsets.all(CampusGap.large)),
               children: [
                 if (snapshot.hasError) CampusLoadError(message: '当前设置读取失败', onRetry: _refresh),
-                if (matches.isEmpty)
-                  mangaActivityEmpty(context, CampusIcons.search, '没有匹配的设置', subtitle: '试试换个关键词'),
-                for (final group in query.isEmpty ? groups : [matches])
-                  if (group.isNotEmpty)
+                if (query.isEmpty)
+                  for (final group in groups)
                     Padding(
                       padding: const EdgeInsets.only(bottom: CampusGap.medium),
-                      child: mangaSettingGroup(context, [
-                        for (final s in group)
-                          MangaSettingRow(
-                            icon: s.icon,
-                            label: s.label,
-                            subtitle: labels?[s] ?? '—',
-                            onTap: () => _open(s),
-                          ),
-                      ]),
-                    ),
+                      child: CampusSettingGroup(rows: [for (final section in group) entry(section)]),
+                    )
+                else if (summaries.isNotEmpty)
+                  CampusSettingGroup(rows: [for (final section in summaries) entry(section)])
+                else if (matches.isEmpty)
+                  mangaActivityEmpty(
+                    context, CampusIcons.search, '没有匹配的设置',
+                    action: mangaAction('查看全部设置', CampusIcons.settings, _search.clear),
+                  )
+                else
+                  CampusSettingGroup(rows: [for (final match in matches) entry(match.section, match)]),
               ],
             ),
           ),
@@ -226,48 +365,77 @@ class _SettingsHub extends State<MangaSettingsPage> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: mangaAppBar(context, '设置', onBack: () => Navigator.pop(context), incognito: widget.service.confirmedIncognito),
-    body: SafeArea(
-      bottom: false,
-      child: Center(
+  Widget _layout(BuildContext context, AsyncSnapshot<Map<_Section, String>> snapshot) {
+    final loading = snapshot.connectionState != ConnectionState.done;
+    if (loading && !snapshot.hasData) return const CampusLoading(label: '读取设置');
+    // [人工决策-2026-12-31 22:31:35] D9 先按窗口宽度分栏，再分别限制目录和详情宽度。
+    return LayoutBuilder(builder: (context, box) {
+      final wide = box.maxWidth >= 840 && !_pushed;
+      final list = CampusReloadGuard(
+        loading: loading || _busy,
+        child: ListenableBuilder(listenable: _search, builder: (context, _) => _list(snapshot, wide)),
+      );
+      return Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 620),
-          child: FutureBuilder(
-            future: _summaries,
-            builder: (context, snapshot) {
-              final loading = snapshot.connectionState != ConnectionState.done;
-              if (loading && !snapshot.hasData) return const CampusLoading(label: '读取设置');
-              return CampusReloadGuard(
-                loading: loading,
-                child: ListenableBuilder(
-                  listenable: _search, builder: (context, _) => _list(context, snapshot),
+          constraints: BoxConstraints(maxWidth: wide ? 940 : 620),
+          // 写入中窗口变窄时保留原详情，直到它完成保存、回读并解除目录门禁。
+          child: Row(
+            children: [
+              SizedBox(
+                key: wide ? const ValueKey('manga-settings-master') : null,
+                width: wide ? 320 : box.maxWidth.clamp(0, 620).toDouble(),
+                child: list,
+              ),
+              if (wide || _busy)
+                Offstage(
+                  offstage: !wide,
+                  child: SizedBox(
+                    width: (box.maxWidth - 320).clamp(520, 620).toDouble(),
+                    child: _detail(_selected, _target, embedded: true),
+                  ),
                 ),
-              );
-            },
+            ],
           ),
+        ),
+      );
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: !_busy,
+    child: Scaffold(
+      appBar: mangaAppBar(
+        context, '设置',
+        onBack: () {
+          if (!_busy) Navigator.pop(context);
+        },
+        incognito: widget.service.confirmedIncognito,
+      ),
+      body: SafeArea(
+        bottom: false,
+        child: FutureBuilder(
+          key: ObjectKey(widget.service),
+          future: _summaries,
+          builder: _layout,
         ),
       ),
     ),
   );
 }
 
-Widget mangaSettingGroup(BuildContext context, List<Widget> rows) => CampusSurface(
-  padding: EdgeInsets.zero,
-  child: Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      for (final (index, row) in rows.indexed) ...[
-        if (index != 0) Divider(height: 1, indent: 52, color: CampusPalette.of(context).outlineSubtle),
-        row,
-      ],
-    ],
-  ),
-);
-
 abstract class _SettingsPage extends StatefulWidget {
-  const _SettingsPage({super.key, required this.runtime, required this.service});
+  const _SettingsPage({
+    super.key,
+    required this.runtime,
+    required this.service,
+    this.target,
+    this.embedded = false,
+    this.onSaved,
+  });
+  final MangaSettingTarget? target;
+  final bool embedded;
+  final VoidCallback? onSaved;
   final ToolboxRuntime runtime;
   final MangaService service;
 }
@@ -280,6 +448,12 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
   MangaWorkspacePort get workspace => widget.service.workspace;
   Future<T>? _initial;
   T? _current;
+  Object? get initialItem => null;
+
+  void _setWriting(bool writing) {
+    if (widget.embedded) context.findAncestorStateOfType<_SettingsHub>()?._writing(writing);
+  }
+
   String? _busy;
   bool get saving => _busy != null;
 
@@ -290,6 +464,10 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
     _initial = null;
     _current = null;
     _busy = null;
+    _consumed = null;
+    _timer?.cancel();
+    _rows.clear();
+    _fade.value = null;
   }
 
   bool Function() _guardSettings(MangaService service) {
@@ -299,26 +477,48 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
         mangaCanAct(context, service, restore, lockRevision: lock);
   }
 
+  Future<V?> _choose<V>(Future<V?> Function() open) async {
+    if (saving || !mounted) return null;
+    final service = widget.service;
+    final lock = service.lockRevision;
+    final restore = service.restoreRevision;
+    _setWriting(true);
+    try {
+      final result = await open();
+      if (!mounted || !identical(widget.service, service) ||
+          !mangaCanAct(context, service, restore, lockRevision: lock)) {
+        return null;
+      }
+      return result;
+    } finally {
+      if (mounted && identical(widget.service, service)) _setWriting(false);
+    }
+  }
+
   // 先等写入，再取回工作区确认的设置。保留当前列表和滚动位置，失败时回读权威值。
   Future<void> run(Future<void> Function() task, {String? label, bool notify = true}) async {
     if (_busy != null || !mounted) return;
     final service = widget.service;
     bool sameService() => identical(service, widget.service);
+    final lock = service.lockRevision;
+    final restore = service.restoreRevision;
+    bool current() => mounted && sameService() && mangaCanAct(context, service, restore, lockRevision: lock);
     setState(() => _busy = label ?? '');
+    _setWriting(true);
     try {
       await task();
       if (notify && mounted && sameService()) service.refresh();
     } on MangaProtectionSaved catch (error, stack) {
       campusLog('[Manga] action=settingsCleanup errorType=${error.cause.runtimeType}\n$stack');
-      if (mounted && sameService()) showCampusToast(context, '防截屏策略已保存，缓存或队列调整失败');
+      if (mounted && current()) showCampusToast(context, '防截屏策略已保存，缓存或队列调整失败');
     } on MangaScheduleException catch (error, stack) {
-      if (mounted && sameService()) {
+      if (mounted && current()) {
         showMangaError(context, error.cause, stack, message: '设置已保存，排程更新失败');
       } else {
         campusLog('[Manga] action=settings_schedule errorType=${error.cause.runtimeType}\n$stack');
       }
     } catch (error, stack) {
-      if (mounted && sameService() && !service.applyingPrivacy) {
+      if (mounted && current()) {
         showMangaError(context, error, stack, message: mangaRemoteError(error, '操作未完成，请核对当前设置'));
       } else {
         campusLog('[Manga] action=settings errorType=${error.runtimeType}\n$stack');
@@ -337,7 +537,11 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
             _initial = null;
           }
         }
-        if (mounted && sameService()) setState(() => _busy = null);
+        if (mounted && sameService()) {
+          setState(() => _busy = null);
+          _setWriting(false);
+          widget.onSaved?.call();
+        }
       }
     }
   }
@@ -354,33 +558,41 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       if (heading.isNotEmpty) MangaDateHeader(heading),
-      mangaSettingGroup(context, rows),
+      CampusSettingGroup(rows: rows),
     ],
   );
 
-  Widget toggle(String label, IconData icon, bool value, ValueChanged<bool> change, {String? subtitle}) => CampusSwitchTile(
-    title: BalancedText(label),
-    subtitle: subtitle == null ? null : Text(subtitle),
-    leading: CampusIcon(icon, color: CampusPalette.of(context).primary),
-    value: value,
-    onChanged: change,
-  );
+  List<Widget> maintenanceRows(MangaMaintenanceGroup group, MangaMaintenancePreferences prefs, {MangaStorageMode? storageMode}) =>
+      mangaMaintenanceRows(
+        group: group,
+        prefs: prefs,
+        storageMode: storageMode,
+        onEdit: saveMaintenance,
+        busy: saving,
+        anchor: anchor,
+      );
 
-  Widget choice<V>(String label, IconData icon, V value, Map<V, String> options, ValueChanged<V> change) =>
-      _SettingChoiceRow<V>(label: label, icon: icon, value: value, options: options, onChanged: change);
+  Widget toggle(_Setting item, IconData icon, bool value, ValueChanged<bool> change, {String? subtitle}) =>
+      anchor(item, mangaSettingToggle(item.label, icon, value, change, subtitle: subtitle));
 
-  Widget action(String label, IconData icon, Future<void> Function() task, {String? summary, String? subtitle, bool notify = true}) => MangaSettingRow(
-    label: label,
+  Widget choice<V>(
+    _Setting item, IconData icon, V value, Map<V, String> options, ValueChanged<V> change, {String? subtitle}
+  ) => anchor(item, mangaSettingChoice<V>(item.label, icon, value, options, change, subtitle: subtitle));
+
+  Widget action(
+    _Setting item, IconData icon, Future<void> Function() task, {
+    String? title, String? summary, String? subtitle, bool notify = true,
+  }) => anchor(item, CampusSettingRow(
+    title: title ?? item.label,
     icon: icon,
-    summary: summary,
-    wrapSummary: summary != null,
+    status: summary,
     subtitle: subtitle,
-    onTap: () => run(task, label: label, notify: notify),
-    trailing: _busy == label ? const CampusLoader(size: 20) : null,
-  );
+    onTap: () => run(task, label: item.label, notify: notify),
+    busy: _busy == item.label,
+  ));
 
   Widget multi<V>(
-    String label,
+    _Setting item,
     IconData icon,
     Map<V, String> options,
     Set<V> selected,
@@ -388,20 +600,24 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
     String emptyLabel = '未选择',
   }) {
     final current = selected.where(options.containsKey).toSet();
-    return MangaSettingRow(
-      label: label,
+    return anchor(item, CampusSettingRow(
+      title: item.label,
       icon: icon,
-      summary: current.isEmpty ? emptyLabel : current.length == 1 ? options[current.first] : '已选 ${current.length} 项',
-      wrapSummary: true,
+      status: current.isEmpty ? emptyLabel : current.length == 1 ? options[current.first] : '已选 ${current.length} 项',
       onTap: () async {
         final choices = options.entries.toList(growable: false);
         final values = {...current};
-        final result = await showCampusSheet<Set<V>>(
+        final result = await _choose<Set<V>>(() => showCampusSheet<Set<V>>(
           context: context,
-          builder: (sheet) => MangaSheet(
-            title: label,
-            child: StatefulBuilder(
-              builder: (context, update) => Column(
+          builder: (sheet) => StatefulBuilder(
+            builder: (context, update) => MangaSheet(
+              title: item.label,
+              trailing: TextButton.icon(
+                icon: const CampusIcon(CampusIcons.erase),
+                label: const Text('清空'),
+                onPressed: values.isEmpty ? null : () => update(values.clear),
+              ),
+              child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -411,13 +627,19 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
                       itemCount: choices.length,
                       itemBuilder: (_, index) {
                         final entry = choices[index];
-                        return toggle(entry.value, icon, values.contains(entry.key), (v) => update(() {
-                          if (v) {
-                            values.add(entry.key);
-                          } else {
-                            values.remove(entry.key);
-                          }
-                        }));
+                        final selected = values.contains(entry.key);
+                        return MergeSemantics(
+                          child: Semantics(
+                            selected: selected,
+                            child: CampusSettingRow(
+                              title: entry.value,
+                              trailing: selected ? const CampusIcon(CampusIcons.check) : const SizedBox(width: CampusGap.section),
+                              onTap: () => update(() {
+                                if (!values.remove(entry.key)) values.add(entry.key);
+                              }),
+                            ),
+                          ),
+                        );
                       },
                     ),
                   ),
@@ -433,93 +655,118 @@ abstract class _SettingsState<W extends _SettingsPage, T extends Object> extends
               ),
             ),
           ),
-        );
+        ));
         if (mounted && result != null && (current.length != result.length || !current.containsAll(result))) {
           change(result);
         }
       },
+    ));
+  }
+
+  final _scroll = ScrollController();
+  final _rows = <Object, GlobalKey>{};
+  final _fade = ValueNotifier<Object?>(null);
+  Timer? _timer;
+  int? _consumed;
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    _timer?.cancel();
+    _fade.dispose();
+    super.dispose();
+  }
+
+  Widget anchor(Object item, Widget child) {
+    final key = _rows[item];
+    if (key == null) return child;
+    return ValueListenableBuilder<Object?>(
+      valueListenable: _fade,
+      child: KeyedSubtree(key: key, child: child),
+      builder: (context, selected, child) {
+        final active = selected == item;
+        final reduce = MediaQuery.disableAnimationsOf(context);
+        final color = CampusPalette.of(context).selectedFill;
+        return TweenAnimationBuilder<Color?>(
+          duration: active || reduce ? Duration.zero : const Duration(milliseconds: 200),
+          tween: ColorTween(end: active ? color : Colors.transparent),
+          child: child,
+          builder: (context, fill, child) => ColoredBox(
+            key: active ? const ValueKey('manga-setting-highlight') : null,
+            color: fill ?? Colors.transparent,
+            child: child,
+          ),
+        );
+      },
     );
+  }
+
+  void _locate() {
+    final target = widget.target;
+    final request = target?._request ?? 0;
+    final item = target?._item ?? initialItem;
+    if (item == null || _consumed == request || target?._consumed == true) return;
+    _consumed = request;
+    _timer?.cancel();
+
+    // 只给目标和可能回退的上级挂锚点，阅读器的项在子组件中才会完成布局。
+    final candidates = <Object>[];
+    Object? candidate = item;
+    while (candidate != null) {
+      candidates.add(candidate);
+      _rows.putIfAbsent(candidate, GlobalKey.new);
+      candidate = switch (candidate) {
+        _Item i => i.parent,
+        _StorageItem i => i.parent,
+        MangaReaderSetting i => i.parent,
+        MangaMaintenanceSetting i => i.parent,
+        _ => null,
+      };
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _consumed != request || !_scroll.hasClients || widget.target != target) return;
+      for (final candidate in candidates) {
+        final row = _rows[candidate]?.currentContext;
+        if (row == null) continue;
+        target?._consumed = true;
+        unawaited(Scrollable.ensureVisible(row, alignment: 1 / 3, duration: Duration.zero));
+        _fade.value = candidate;
+        _timer = Timer(const Duration(milliseconds: 1200), () => _fade.value = null);
+        break;
+      }
+    });
   }
 
   @override
   Widget build(BuildContext context) => MangaToolPage<T>(
     title: title,
     maxWidth: 620,
+    embedded: widget.embedded,
     saving: saving,
     future: _initial ??= readMangaData(load),
     retry: () => setState(() {
       _initial = null;
     }),
-    content: (data) => IgnorePointer(
-      ignoring: _busy != null,
-      child: ListView(
-        padding: campusScrollPadding(context, const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small)),
-        children: sections(_current ?? data),
+    content: (data) => MangaSettingMenuScope(
+      choose: _choose,
+      child: IgnorePointer(
+        ignoring: _busy != null,
+        child: LayoutBuilder(builder: (context, bounds) {
+          _locate();
+          return SingleChildScrollView(
+            key: PageStorageKey(title),
+            controller: _scroll,
+            padding: campusScrollPadding(context, const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small)),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ...sections(_current ?? data),
+                if (widget.target != null || initialItem != null) SizedBox(height: bounds.maxHeight * 2 / 3),
+              ],
+            ),
+          );
+        }),
       ),
     ),
-  );
-}
-
-String mangaByteSize(int bytes) {
-  if (bytes == 0) return '0 B';
-  final (scale, unit) = switch (bytes) {
-    >= 1 << 30 => (30, 'GiB'),
-    >= 1 << 20 => (20, 'MiB'),
-    >= 1 << 10 => (10, 'KiB'),
-    _ => (0, 'B'),
-  };
-  return '${mangaSizeNumber(bytes, scale)} $unit';
-}
-
-String mangaSizeNumber(int bytes, int scale) => (bytes / (1 << scale)).toStringAsFixed(1).replaceFirst(RegExp(r'\.0$'), '');
-
-/// 把弹出菜单锚定在右侧下拉箭头，确保在右半屏贴近当前值展开而非左漂。
-class _SettingChoiceRow<V> extends StatefulWidget {
-  const _SettingChoiceRow({
-    required this.label,
-    required this.icon,
-    required this.value,
-    required this.options,
-    required this.onChanged,
-  });
-
-  final String label;
-  final IconData icon;
-  final V value;
-  final Map<V, String> options;
-  final ValueChanged<V> onChanged;
-
-  @override
-  State<_SettingChoiceRow<V>> createState() => _SettingChoiceRowState<V>();
-}
-
-class _SettingChoiceRowState<V> extends State<_SettingChoiceRow<V>> {
-  final _anchor = GlobalKey();
-
-  Future<void> _open() async {
-    final target = _anchor.currentContext ?? context;
-    final result = await showCampusMenu<V>(
-      target,
-      selected: widget.value,
-      items: [for (final item in widget.options.entries) CampusMenuItem(value: item.key, label: item.value)],
-    );
-    if (mounted && result != null && result != widget.value) widget.onChanged(result);
-  }
-
-  @override
-  Widget build(BuildContext context) => MangaSettingRow(
-    label: widget.label,
-    icon: widget.icon,
-    summary: widget.options[widget.value],
-    wrapSummary: true,
-    trailing: SizedBox(
-      key: _anchor,
-      height: kMinInteractiveDimension,
-      child: Center(
-        widthFactor: 1,
-        child: CampusIcon(CampusIcons.expand, size: 20, color: CampusPalette.of(context).onSurfaceVariant),
-      ),
-    ),
-    onTap: _open,
   );
 }

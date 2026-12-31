@@ -20,6 +20,7 @@ import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
 import 'package:superxd/domain/manga_route_probe.dart';
 import 'package:superxd/domain/manga_settings_models.dart';
+import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/domain/manga_tracker_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/domain/network_policy.dart';
@@ -36,6 +37,7 @@ import 'package:superxd/theme/campus_navigation_bar.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_search_field.dart';
 import 'package:superxd/theme/campus_segmented.dart';
+import 'package:superxd/theme/campus_setting_row.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/native_glass.dart';
@@ -458,6 +460,10 @@ class _Workspace extends Fake with MangaBatchWrites implements EndpointRouteProv
 
   @override
   Future<List<MangaBackupReviewItem>> reviewItems({int offset = 0, int limit = 100}) async => const [];
+  @override
+  Future<DateTime?> lastBackupExport() async => null;
+  @override
+  Future<DateTime?> lastSidecarExport() async => null;
   @override
   Future<MangaRecord> manga(int mangaId) async => MangaRecord(
     id: mangaId,
@@ -974,18 +980,61 @@ class _CategoryWorkspace extends _Workspace {
 }
 
 class _QueueWorkspace extends Fake implements MangaWorkspacePort {
-  final events = StreamController<List<MangaDownloadTask>>();
+  final events = StreamController<List<MangaDownloadTask>>.broadcast();
+  final moves = <(int, int)>[];
+  final bookMoves = <(int, bool)>[];
+  final cancellations = <int>[];
+  final retries = <int>[];
+  int retryBatches = 0;
+  int subscriptions = 0;
+  Completer<void>? moving;
   final tasks = [
     for (var i = 1; i <= 3; i++)
       MangaDownloadTask(
-        chapterId: i, mangaId: 7, instanceId: 'js_99', title: '星图', chapterName: '第$i话',
+        chapterId: i, mangaId: i == 2 ? 8 : 7, instanceId: 'js_99', title: i == 2 ? '云海' : '星图', chapterName: '第$i话',
         updatedAt: DateTime.utc(2026), completedPages: i == 1 ? 12 : 0, totalPages: 25,
         status: i == 1 ? MangaDownloadStatus.downloading : MangaDownloadStatus.queued,
       ),
   ];
 
   @override
-  Stream<List<MangaDownloadTask>> watchDownloads() => events.stream;
+  Stream<List<MangaDownloadTask>> watchDownloads() {
+    subscriptions++;
+    return events.stream;
+  }
+  @override
+  Future<List<MangaDownloadTask>> downloads() async => tasks.toList();
+  @override
+  Future<void> retryFailedDownloads() async => retryBatches++;
+  @override
+  Future<void> retryDownload(int chapterId, {MangaDownloadTask? expected}) async => retries.add(chapterId);
+  @override
+  Future<void> moveMangaDownloads(int mangaId, {required bool toTop}) async {
+    bookMoves.add((mangaId, toTop));
+    tasks.setAll(0, groupMangaDownloadOrder(tasks, mangaId, toTop: toTop));
+    events.add(tasks.toList());
+  }
+  @override
+  Future<void> cancelMangaDownloads(int mangaId) async {
+    cancellations.add(mangaId);
+    for (final (i, task) in tasks.indexed) {
+      if (task.mangaId == mangaId && !task.isFinished) {
+        tasks[i] = task.copyWith(status: MangaDownloadStatus.cancelled);
+      }
+    }
+    events.add(tasks.toList());
+  }
+  @override
+  Future<MangaModuleSettings> moduleSettings() async => const MangaModuleSettings();
+  @override
+  Future<MangaMaintenancePreferences> maintenancePreferences() async => const MangaMaintenancePreferences();
+  @override
+  Future<List<MangaCategory>> categories() async => const [];
+  @override
+  Future<MangaStorageLocation> storageLocation() async =>
+      const MangaStorageLocation(mode: MangaStorageMode.external, available: false);
+  @override
+  Future<MangaStorageBreakdown> storageBreakdown() async => const MangaStorageBreakdown();
   @override
   Future<MangaDownloadPreferences> downloadPreferences() async => const MangaDownloadPreferences();
   @override
@@ -996,14 +1045,18 @@ class _QueueWorkspace extends Fake implements MangaWorkspacePort {
   Future<void> resumeAllDownloads() async => _setStatus(MangaDownloadStatus.queued);
   @override
   Future<void> moveDownload(int chapterId, int delta) async {
-    final from = tasks.indexWhere((task) => task.chapterId == chapterId);
-    tasks.insert((from + delta).clamp(0, tasks.length - 1), tasks.removeAt(from));
+    moves.add((chapterId, delta));
+    await moving?.future;
+    tasks.setAll(0, moveMangaDownloadOrder(tasks, chapterId, delta));
     events.add(tasks.toList());
   }
 
   void _setStatus(MangaDownloadStatus status) {
     for (var i = 0; i < tasks.length; i++) {
-      tasks[i] = tasks[i].copyWith(status: status);
+      final current = tasks[i];
+      if (status == MangaDownloadStatus.paused ? current.running : current.status == MangaDownloadStatus.paused) {
+        tasks[i] = current.copyWith(status: status);
+      }
     }
     events.add(tasks.toList());
   }
@@ -1236,7 +1289,7 @@ void main() {
       await tester.pumpAndSettle();
       final offset = scroll.position.pixels;
       expect(offset, greaterThan(0));
-      final advanced = find.widgetWithText(MangaSettingRow, '高级');
+      final advanced = find.widgetWithText(CampusSettingRow, '高级');
       await tester.tap(advanced);
       await tester.pumpAndSettle();
       expect(find.byType(MangaAdvancedSettingsPage), findsOneWidget);
@@ -1244,13 +1297,13 @@ void main() {
       await tester.tap(find.byTooltip('返回'));
       await tester.pumpAndSettle();
       expect(find.byType(CampusLoading), findsNothing);
-      expect(tester.widget<MangaSettingRow>(advanced).subtitle, '无筛选 · 升序');
+      expect(tester.widget<CampusSettingRow>(advanced).subtitle, '无筛选 · 升序');
       expect(advanced.hitTestable(), findsNothing);
       expect(tester.state<ScrollableState>(list), same(scroll));
       expect(scroll.position.pixels, offset);
       pending.complete(const MangaLibraryPreferences(descending: true));
       await tester.pumpAndSettle();
-      expect(tester.widget<MangaSettingRow>(advanced).subtitle, '无筛选 · 降序');
+      expect(tester.widget<CampusSettingRow>(advanced).subtitle, '无筛选 · 降序');
       expect(advanced.hitTestable(), findsOneWidget);
       expect(tester.state<ScrollableState>(list), same(scroll));
       expect(scroll.position.pixels, offset);
@@ -2636,13 +2689,22 @@ void main() {
 
   const hubAddress = 'https://huverse.github.io/superxd-plugins-hub/catalog.json';
 
+  Future<void> openRepositories(WidgetTester tester) async {
+    await tap(tester, '更多');
+    // 窄屏大字号时管理组尚在懒加载区域，先从首屏滚到管理组。
+    if (find.text('扩展仓库').evaluate().isEmpty) {
+      await tester.drag(find.text('下载队列'), const Offset(0, -450));
+      await tester.pumpAndSettle();
+    }
+    await tap(tester, '扩展仓库');
+  }
+
   testWidgets('仓库详情刷新期间屏蔽关闭、返回、遮罩和下滑，成功后原位补齐已验签指纹', (tester) async {
     workspace
       ..cached = false
       ..repos.add(Uri.parse('https://repo.example.com/catalog.json'));
     await open(tester);
-    await tap(tester, '更多');
-    await tap(tester, '扩展仓库');
+    await openRepositories(tester);
     await tap(tester, 'repo.example.com');
     await tap(tester, '公钥指纹');
     expect(find.text('刷新仓库后可查看签名公钥'), findsOneWidget);
@@ -2680,8 +2742,7 @@ void main() {
       ..repos.add(Uri.parse('https://repo.example.com/catalog.json'))
       ..repoRefreshError = MangaRepoErrors.invalidCatalog;
     await open(tester);
-    await tap(tester, '更多');
-    await tap(tester, '扩展仓库');
+    await openRepositories(tester);
     await tap(tester, '合成仓库');
     await tap(tester, '刷新目录');
     final rejected = find.text('校验未通过，已拒绝新目录');
@@ -2776,8 +2837,7 @@ void main() {
     hub.record(hub.mirrorKey(EndpointHubMirrorId.pages, 'manga/catalog'), rttMs: 8,
         failureClass: EndpointFailureClass.signatureOrHashInvalid);
     await open(tester, narrow: true);
-    await tap(tester, '更多');
-    await tap(tester, '扩展仓库');
+    await openRepositories(tester);
     await tap(tester, '合成仓库');
     expect(find.text('校验未通过，已拒绝新目录'), findsOneWidget);
     await tap(tester, '下载线路');
@@ -2907,8 +2967,7 @@ void main() {
     expect(workspace.repos, [Uri.parse(address)]);
     expect(workspace.pinnedKey, key);
     expect(findDotted('第三方 · 已固定公钥 · v2 · 指纹 ${key.fingerprint.substring(0, 4)}…${key.fingerprint.substring(60)}'), findsOneWidget);
-    await tap(tester, '更多');
-    await tap(tester, '扩展仓库');
+    await openRepositories(tester);
     await tap(tester, '合成仓库');
     expect(find.text('第三方 · 已固定公钥'), findsOneWidget);
     expect(find.text('下载线路'), findsNothing);
@@ -2943,8 +3002,7 @@ void main() {
   testWidgets('从更多刷新仓库，在吊销生效后保存目录失败，回到扩展栏仍能看到吊销结果', (tester) async {
     final plugins = await extensions(tester, setup: (plugins) => plugins.failAfterRevocation = true);
     expect(find.text('已吊销'), findsNothing);
-    await tap(tester, '更多');
-    await tap(tester, '扩展仓库');
+    await openRepositories(tester);
     await tap(tester, '刷新仓库', tooltip: true);
     expect(plugins.refreshed, 1);
     expect(plugins.installed['sample.books']!.revoked, isTrue);
@@ -4467,48 +4525,255 @@ void main() {
     expect(find.bySemanticsLabel('离线缓存，0 B'), findsOneWidget);
     await tester.ensureVisible(find.text('追踪服务'));
     await tester.pumpAndSettle();
-    expect(find.text('未绑定'), findsOneWidget);
+    expect(find.text('已连接 0 个'), findsOneWidget);
     expect(find.text('Bangumi 等进度同步'), findsOneWidget);
-    expect(find.textContaining('已连'), findsNothing);
-    final row = find.ancestor(of: find.text('追踪服务'), matching: find.byType(MangaSettingRow));
-    final summaryCenterY = tester.getCenter(find.descendant(of: row, matching: find.text('未绑定'))).dy;
+    expect(find.textContaining('绑定'), findsNothing);
+    final row = find.widgetWithText(CampusSettingRow, '追踪服务');
+    // 窄屏状态超过余宽 45% 时允许换行，在能并排时核对行尾中心。
+    tester.view.physicalSize = const Size(720, 960);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(row);
+    await tester.pumpAndSettle();
+    final summaryCenterY = tester.getCenter(find.descendant(of: row, matching: find.text('已连接 0 个'))).dy;
     final chevronCenterY = tester.getCenter(find.descendant(of: row, matching: find.byIcon(CampusIcons.next))).dy;
     expect((summaryCenterY - chevronCenterY).abs(), lessThanOrEqualTo(1.5));
   });
 
-  testWidgets('下载队列实时显示页数，全部暂停、继续队列、置顶置底与拖动调序', (tester) async {
-    final queue = _QueueWorkspace();
+  Future<MangaService> openQueue(WidgetTester tester, _QueueWorkspace queue, {Size size = const Size(360, 760)}) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     addTearDown(queue.events.close);
     final service = MangaService(workspace: queue, publisher: _Publisher());
     addTearDown(service.dispose);
     tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(360, 760);
+    tester.view.physicalSize = size;
     addTearDown(tester.view.reset);
-    queue.events.add(queue.tasks.toList());
     await tester.pumpWidget(
       MaterialApp(
         theme: campusTheme(),
         home: MangaDownloadsPage(runtime: MangaTestRuntime(service), service: service),
       ),
     );
-    await tester.pumpAndSettle();
-    expect(findDotted('下载中 · 12 / 25 页'), findsOneWidget);
-    queue.tasks[0] = queue.tasks[0].copyWith(completedPages: 13);
+    await tester.pump();
+    expect(queue.events.hasListener, isTrue);
     queue.events.add(queue.tasks.toList());
     await tester.pumpAndSettle();
-    expect(findDotted('下载中 · 13 / 25 页'), findsOneWidget);
-    await tap(tester, '全部暂停');
-    expect(find.text('继续'), findsNWidgets(3));
-    await tap(tester, '继续队列');
-    expect(find.text('暂停'), findsNWidgets(3));
-    await tester.tap(find.byTooltip('任务操作').first);
+    return service;
+  }
+
+  Future<void> taskMenu(WidgetTester tester, int chapterId) async {
+    final menu = find.descendant(of: find.byKey(ValueKey(chapterId)), matching: find.byTooltip('任务操作'));
+    await tester.ensureVisible(menu);
     await tester.pumpAndSettle();
-    await tap(tester, '置底');
-    expect(queue.tasks.map((task) => task.chapterId), [2, 3, 1]);
-    await tester.tap(find.byTooltip('任务操作').last);
+    await tester.tap(menu);
     await tester.pumpAndSettle();
-    await tap(tester, '置顶');
-    expect(queue.tasks.map((task) => task.chapterId), [1, 2, 3]);
+  }
+
+  testWidgets('已结束仅收纳各代首份快照的终态，取消后重新入队及再次结束都留在原位', (tester) async {
+    final queue = _QueueWorkspace();
+    queue.tasks[0] = queue.tasks[0].copyWith(status: MangaDownloadStatus.cancelled);
+    queue.tasks[2] = queue.tasks[2].copyWith(status: MangaDownloadStatus.published);
+    final service = await openQueue(tester, queue, size: const Size(390, 1080));
+    expect(find.text('已结束'), findsOneWidget);
+    expect(find.text('第1话'), findsNothing);
+    expect(find.text('第2话'), findsOneWidget);
+    expect(find.text('第3话'), findsNothing);
+    queue.tasks[0] = queue.tasks[0].copyWith(status: MangaDownloadStatus.queued);
+    queue.events.add(queue.tasks.toList());
+    await tester.pumpAndSettle();
+    final first = tester.getTopLeft(find.text('第1话'));
+    final second = tester.getTopLeft(find.text('第2话'));
+    expect(first.dy, lessThan(second.dy));
+    queue.tasks[0] = queue.tasks[0].copyWith(status: MangaDownloadStatus.cancelled);
+    queue.tasks[1] = queue.tasks[1].copyWith(status: MangaDownloadStatus.published);
+    queue.events.add(queue.tasks.toList());
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(find.text('第1话')), first);
+    expect(tester.getTopLeft(find.text('第2话')), second);
+    expect(find.text('第3话'), findsNothing);
+    await tap(tester, '已结束');
+    expect(find.text('第3话'), findsOneWidget);
+    service.refresh(restored: true);
+    await tester.pump();
+    expect(queue.subscriptions, 2);
+    queue.events.add(queue.tasks.toList());
+    await tester.pumpAndSettle();
+    expect(find.text('已结束'), findsOneWidget);
+    expect(find.byTooltip('任务操作'), findsNothing);
+    await tap(tester, '已结束');
+    expect(find.byTooltip('任务操作'), findsNWidgets(3));
+    queue.events.add(const []);
+    await tester.pumpAndSettle();
+    expect(find.text('已结束'), findsNothing);
+    expect(find.text('暂无下载任务'), findsOneWidget);
+  });
+
+  testWidgets('首份空快照冻结空集合，同代加载重试不会收走新完成任务', (tester) async {
+    final queue = _QueueWorkspace();
+    final completed = queue.tasks.first.copyWith(status: MangaDownloadStatus.published);
+    queue.tasks.clear();
+    await openQueue(tester, queue);
+    expect(find.text('暂无下载任务'), findsOneWidget);
+    queue.events.add([completed]);
+    await tester.pumpAndSettle();
+    expect(find.text('第1话'), findsOneWidget);
+    queue.events.addError(StateError('合成订阅异常'), StackTrace.current);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('重试'));
+    await tester.pump();
+    expect(queue.subscriptions, 2);
+    queue.events.add([completed]);
+    await tester.pumpAndSettle();
+    expect(find.text('第1话'), findsOneWidget);
+    expect(find.text('已结束'), findsNothing);
+  });
+
+  testWidgets('队列按书操作传书号，取消本书须确认且重锁后旧确认失效', (tester) async {
+    final queue = _QueueWorkspace();
+    final service = await openQueue(tester, queue);
+    service
+      ..mangaPinEnabled = true
+      ..reportAccess(queue, unlocked: true);
+    await taskMenu(tester, 2);
+    await tap(tester, '本书置顶');
+    expect(queue.tasks.map((task) => task.chapterId), [2, 1, 3]);
+    await taskMenu(tester, 2);
+    await tap(tester, '本书置底');
+    expect(queue.bookMoves, [(8, true), (8, false)]);
+    expect(queue.tasks.map((task) => task.chapterId), [1, 3, 2]);
+    expect(queue.moves, isEmpty);
+    await taskMenu(tester, 3);
+    await tap(tester, '取消本书全部');
+    expect(queue.cancellations, isEmpty);
+    await tap(tester, '取消');
+    expect(queue.cancellations, isEmpty);
+    await taskMenu(tester, 1);
+    await tap(tester, '取消本书全部');
+    service
+      ..reportAccess(queue, unlocked: false)
+      ..reportAccess(queue, unlocked: true);
+    await tap(tester, '取消下载');
+    expect(queue.cancellations, isEmpty);
+    await taskMenu(tester, 1);
+    await tap(tester, '取消本书全部');
+    await tap(tester, '取消下载');
+    expect(queue.cancellations, [7]);
+  });
+
+  testWidgets('队列取消本书确认期间发起章已发布，仍取消同书剩余章节并保留离线章', (tester) async {
+    final queue = _QueueWorkspace();
+    await openQueue(tester, queue);
+    await taskMenu(tester, 1);
+    await tap(tester, '取消本书全部');
+    expect(find.text('取消本书全部下载？'), findsOneWidget);
+    queue.tasks[0] = queue.tasks[0].copyWith(status: MangaDownloadStatus.published);
+    queue.events.add(queue.tasks.toList());
+    await tester.pumpAndSettle();
+    expect(queue.cancellations, isEmpty);
+    await tap(tester, '取消下载');
+    expect(queue.cancellations, [7]);
+    expect(queue.tasks.map((task) => task.status), [
+      MangaDownloadStatus.published, MangaDownloadStatus.queued, MangaDownloadStatus.cancelled,
+    ]);
+    expect(find.byTooltip('打开'), findsOneWidget);
+    expect(find.text('已取消'), findsOneWidget);
+  });
+
+  testWidgets('队列仅有认证及验证失败时隐藏全部重试，旧确认不能重试已换原因的任务', (tester) async {
+    final queue = _QueueWorkspace();
+    queue.tasks[0] = queue.tasks[0].copyWith(status: MangaDownloadStatus.authRequired);
+    queue.tasks[1] = queue.tasks[1].copyWith(
+      status: MangaDownloadStatus.failed, failureReason: MangaDownloadFailureReason.challengeRequired,
+    );
+    queue.tasks[2] = queue.tasks[2].copyWith(
+      status: MangaDownloadStatus.failed, failureReason: MangaDownloadFailureReason.timeout,
+    );
+    await openQueue(tester, queue, size: const Size(390, 1040));
+    expect(find.text('3章需要处理'), findsOneWidget);
+    expect(find.text('1章可批量重试'), findsOneWidget);
+    expect(find.byTooltip('更新登录'), findsOneWidget);
+    expect(find.byTooltip('进行验证'), findsOneWidget);
+    await tap(tester, '全部重试');
+    expect(queue.retryBatches, 1);
+    expect(queue.retries, isEmpty);
+    await tap(tester, '重试', tooltip: true);
+    expect(find.text('重试下载'), findsOneWidget);
+    queue.tasks[2] = queue.tasks[2].copyWith(failureReason: MangaDownloadFailureReason.unauthorized);
+    queue.events.add(queue.tasks.toList());
+    await tester.pumpAndSettle();
+    await tap(tester, '重试下载');
+    expect(queue.retries, isEmpty);
+    expect(find.byTooltip('更新登录'), findsNWidgets(2));
+    expect(find.text('3章需要处理'), findsOneWidget);
+    expect(find.text('全部重试'), findsNothing);
+  });
+
+  for (final (reason, action, title, status) in [
+    (MangaDownloadFailureReason.noSpace, '调高配额', '配额上限', '空间不足'),
+    (MangaDownloadFailureReason.externalStorageUnavailable, '检查目录', '存储位置', '目录失效'),
+    (MangaDownloadFailureReason.conflict, '检查目录', '存储位置', '目录冲突'),
+    (MangaDownloadFailureReason.writeUnknown, '检查目录', '存储位置', '待核对'),
+  ]) {
+    testWidgets('队列 ${reason.name} 不依赖 90% 预警，$action 直接定位$title', (tester) async {
+      final queue = _QueueWorkspace();
+      queue.tasks[0] = queue.tasks[0].copyWith(status: MangaDownloadStatus.failed, failureReason: reason);
+      await openQueue(tester, queue);
+      expect(find.text('全部重试'), findsNothing);
+      expect(find.text(status), findsOneWidget);
+      await tap(tester, action, tooltip: true);
+      final highlight = find.byKey(const ValueKey('manga-setting-highlight'));
+      expect(find.descendant(of: highlight, matching: find.text(title)).hitTestable(), findsOneWidget);
+      if (reason == MangaDownloadFailureReason.noSpace) {
+        expect(find.byType(MangaDownloadSettingsPage), findsOneWidget);
+      } else {
+        expect(find.byType(MangaStorageSettingsPage), findsOneWidget);
+        expect(find.text('授权已失效，请重新选择目录'), findsOneWidget);
+      }
+      expect(queue.retries, isEmpty);
+      expect(queue.retryBatches, 0);
+    });
+  }
+
+  testWidgets('读屏上下移跨过本页新终态，调序失败只回滚尚未被新快照替换的乐观顺序', (tester) async {
+    final queue = _QueueWorkspace();
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    tester.platformDispatcher.accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(accessibleNavigation: true);
+    await openQueue(tester, queue, size: const Size(390, 1040));
+    queue.tasks[1] = queue.tasks[1].copyWith(status: MangaDownloadStatus.published);
+    queue.events.add(queue.tasks.toList());
+    await tester.pumpAndSettle();
+    double y(int chapter) => tester.getTopLeft(find.text('第$chapter话')).dy;
+    final second = y(2);
+    for (final fresh in [false, true]) {
+      final gate = queue.moving = Completer<void>();
+      await taskMenu(tester, 1);
+      expect(find.text('上移'), findsNothing);
+      await tester.tap(find.text('下移'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(queue.moves.last, (1, 1));
+      expect(y(3), lessThan(y(1)));
+      expect(y(2), second);
+      if (fresh) {
+        queue.events.add(queue.tasks.reversed.toList());
+        await tester.pump();
+      }
+      gate.completeError(StateError('合成调序失败'));
+      await tester.pumpAndSettle();
+      expect(y(3) < y(1), fresh);
+      expect(y(2), second);
+    }
+    queue.moving = null;
+    queue.tasks.setAll(0, queue.tasks.reversed.toList());
+    await taskMenu(tester, 1);
+    expect(find.text('下移'), findsNothing);
+    await tap(tester, '上移');
+    expect(queue.moves.last, (1, -1));
+    expect(y(1), lessThan(y(3)));
+    expect(y(2), second);
+  });
+
+  Future<TestGesture> beginQueueDrag(WidgetTester tester) async {
     final handles = find.byType(ReorderableDragStartListener);
     final delta = tester.getCenter(handles.at(1)) - tester.getCenter(handles.first);
     final gesture = await tester.startGesture(tester.getCenter(handles.first));
@@ -4517,6 +4782,62 @@ void main() {
     await tester.pump();
     await gesture.moveBy(delta / 2);
     await tester.pump();
+    return gesture;
+  }
+
+  for (final state in ['源章节完成', '锁屏再解锁']) {
+    testWidgets('队列拖动时$state，松手不改变其他任务顺序', (tester) async {
+      final queue = _QueueWorkspace();
+      final service = await openQueue(tester, queue);
+      service
+        ..mangaPinEnabled = true
+        ..reportAccess(queue, unlocked: true);
+      final gesture = await beginQueueDrag(tester);
+      if (state == '源章节完成') {
+        queue.tasks[0] = queue.tasks[0].copyWith(status: MangaDownloadStatus.published);
+        queue.events.add(queue.tasks.toList());
+      } else {
+        service
+          ..reportAccess(queue, unlocked: false)
+          ..reportAccess(queue, unlocked: true);
+      }
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(queue.moves, isEmpty);
+      expect(queue.tasks.map((task) => task.chapterId), [1, 2, 3]);
+      expect(find.byTooltip('打开'), state == '源章节完成' ? findsOneWidget : findsNothing);
+      expect(tester.getTopLeft(find.text('第1话')).dy, lessThan(tester.getTopLeft(find.text('第2话')).dy));
+    });
+  }
+
+  testWidgets('下载队列实时显示页数，全部暂停、继续队列、置顶置底与拖动调序', (tester) async {
+    final queue = _QueueWorkspace();
+    await openQueue(tester, queue);
+    expect(find.text('下载中'), findsOneWidget);
+    expect(find.text('12 / 25 页'), findsOneWidget);
+    final second = tester.getTopLeft(find.text('第2话'));
+    queue.tasks[0] = queue.tasks[0].copyWith(completedPages: 13);
+    queue.events.add(queue.tasks.toList());
+    await tester.pumpAndSettle();
+    expect(find.text('13 / 25 页'), findsOneWidget);
+    expect(tester.getTopLeft(find.text('第2话')), second);
+    await tap(tester, '全部暂停');
+    expect(find.byTooltip('继续'), findsNWidgets(3));
+    expect(tester.getTopLeft(find.text('第2话')), second);
+    await tap(tester, '继续队列');
+    expect(find.byTooltip('暂停'), findsNWidgets(3));
+    await tester.tap(find.byTooltip('任务操作').first);
+    await tester.pumpAndSettle();
+    expect(find.text('下移'), findsNothing);
+    expect(find.text('查看漫画'), findsOneWidget);
+    await tap(tester, '置底');
+    expect(queue.tasks.map((task) => task.chapterId), [2, 3, 1]);
+    await tester.tap(find.byTooltip('任务操作').last);
+    await tester.pumpAndSettle();
+    await tap(tester, '置顶');
+    expect(queue.tasks.map((task) => task.chapterId), [1, 2, 3]);
+    final gesture = await beginQueueDrag(tester);
     await gesture.up();
     await tester.pumpAndSettle();
     expect(queue.tasks.map((task) => task.chapterId), [2, 1, 3]);

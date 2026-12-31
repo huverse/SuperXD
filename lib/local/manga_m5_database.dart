@@ -114,6 +114,42 @@ void _recordDailyProgress(Batch batch, MangaReaderProgressCommit commit, Map<Str
 typedef MangaTrackerIntent = ({int mangaId, int trackerId, double targetChapter, MangaTrackerSyncState state});
 
 extension MangaM5Database on MangaDatabase {
+  Future<MangaStatsSummary> statsSummary() async {
+    final row = (await raw.rawQuery('''
+      SELECT COUNT(*) AS books,
+        COUNT(CASE WHEN s.total_count>0 AND s.unread_count=0 THEN 1 END) AS finished,
+        COALESCE(SUM(s.total_count),0) AS chapters,
+        COALESCE(SUM(s.read_count),0) AS read_chapters
+      FROM manga m LEFT JOIN manga_library_summary s ON s.manga_id=m.id
+      WHERE m.favorite=1''')).single;
+    return MangaStatsSummary(
+      books: row['books'] as int,
+      finished: row['finished'] as int,
+      chapters: row['chapters'] as int,
+      readChapters: row['read_chapters'] as int,
+    );
+  }
+
+  Future<DateTime?> lastBackupExport() async {
+    final rows = await raw.query('manga_update_pref', columns: ['last_export_at'], where: 'id=1');
+    final ms = rows.firstOrNull?['last_export_at'] as int? ?? 0;
+    return ms > 0 ? DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true) : null;
+  }
+
+  Future<DateTime?> lastSidecarExport() async {
+    final value = (await MangaDatabase._moduleJson(raw))[_sidecarExportKey];
+    if (value == null) return null;
+    final date = value is String ? DateTime.tryParse(value) : null;
+    if (date == null || !date.isUtc) throw const FormatException('侧车导出时间损坏');
+    return date;
+  }
+
+  Future<void> recordSidecarExport() => raw.transaction((tx) async {
+    final data = await MangaDatabase._moduleJson(tx);
+    data[_sidecarExportKey] = DateTime.now().toUtc().toIso8601String();
+    await MangaDatabase._saveModuleJson(tx, data);
+  });
+
   Future<MangaReadingHeatmap> readingHeatmap(DateTime now, {int days = 366}) async {
     final count = days.clamp(1, 366);
     final today = campusInstant(now);
