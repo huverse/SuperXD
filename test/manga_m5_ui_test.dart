@@ -75,6 +75,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   }
 
   final accounts = <MangaTrackerAccountSummary>[];
+  Completer<void>? connecting;
   final entries = <MangaTrackerEntryView>[];
   MangaTrackerUpdateDraft? sent;
   int pulls = 0;
@@ -106,6 +107,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   @override
   Future<MangaTrackerAccountSummary> connectTrackerToken(MangaTrackerProvider provider, String token) async {
     expect(token, 'synthetic');
+    await connecting?.future;
     return _connect(provider, MangaTrackerAuthMode.personalToken);
   }
 
@@ -128,6 +130,7 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   @override
   Future<MangaTrackerAccountSummary> completeTrackerOAuth(MangaTrackerProvider provider, Uri callbackUri, {bool fromDeepLink = false}) async {
     if (callbackUri.queryParameters['state'] != 'fixture') throw StateError('无效回调');
+    await connecting?.future;
     return _connect(provider, MangaTrackerAuthMode.oauth2);
   }
 
@@ -359,7 +362,40 @@ void main() {
     expect(workspace.accounts, isEmpty);
   });
 
-  testWidgets('浏览器授权由本人粘贴完整回调', (tester) async {
+  testWidgets('令牌提交后失焦，凭据回执只处理一次，回到前台刷新账号列表', (tester) async {
+    final change = tester.binding.handleAppLifecycleStateChanged;
+    change(AppLifecycleState.resumed);
+    final gate = workspace.connecting = Completer<void>();
+    display.ready.complete();
+    await open(tester, MangaTrackersPage(service: service, runtime: runtime));
+    await tap(tester, '连接');
+    await tester.enterText(find.byType(TextField).first, 'synthetic');
+    await tester.tap(find.text('验证并连接'));
+    await tester.pump();
+    change(AppLifecycleState.inactive);
+    try {
+      gate.complete();
+      await tester.pump();
+      expect(workspace.accounts, hasLength(1));
+      expect(find.byType(CampusPrivacyGuard), findsOneWidget);
+      expect(find.text('验证并连接'), findsNothing);
+      expect(find.text('已连接'), findsOneWidget);
+    } finally {
+      change(AppLifecycleState.resumed);
+    }
+    await tester.pumpAndSettle();
+    expect(find.byType(CampusPrivacyGuard), findsNothing);
+    expect(find.text('已连接'), findsOneWidget);
+    expect(find.byTooltip('账号操作'), findsOneWidget);
+    expect(workspace.accounts, hasLength(1));
+  });
+
+  testWidgets('浏览器授权由本人粘贴完整回调，失焦期间完成授权，解锁后安全返回', (tester) async {
+    final change = tester.binding.handleAppLifecycleStateChanged;
+    change(AppLifecycleState.resumed);
+    service
+      ..mangaPinEnabled = true
+      ..reportAccess(workspace, unlocked: true);
     display.ready.complete();
     workspace._connect(_bangumi, MangaTrackerAuthMode.personalToken);
     await open(tester, MangaTrackersPage(service: service, runtime: runtime), narrow: true);
@@ -369,7 +405,22 @@ void main() {
     await tap(tester, '浏览器授权');
     expect(find.textContaining('superxd-manga://oauth/mangabaka'), findsOneWidget);
     await tester.enterText(find.byType(TextField).last, 'superxd-manga://oauth/mangabaka?code=example&state=fixture');
-    await tap(tester, '完成授权');
+    final gate = workspace.connecting = Completer<void>();
+    await tester.ensureVisible(find.text('完成授权'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('完成授权'));
+    await tester.pump();
+    change(AppLifecycleState.inactive);
+    service.reportAccess(workspace, unlocked: false);
+    gate.complete();
+    await tester.pump();
+    change(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(find.byType(CampusPrivacyGuard), findsOneWidget);
+    service.reportAccess(workspace, unlocked: true);
+    await tester.pumpAndSettle();
+    expect(find.byType(CampusPrivacyGuard), findsNothing);
+    expect(find.text('账号甲（OAuth）'), findsOneWidget);
     expect(workspace.accounts.last.provider, _baka);
     expect(workspace.accounts.last.authMode, MangaTrackerAuthMode.oauth2);
     expect(display.guards.last.$2, isFalse);

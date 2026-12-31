@@ -450,7 +450,7 @@ class _MangaAccessGuardState extends State<MangaAccessGuard> {
     _locked = true;
     _inactive();
     final delay = Duration(minutes: _settings!.lockTimeoutMinutes);
-    widget.service.reportAccess(_owner, unlocked: false);
+    widget.service.reportAccess(_owner, unlocked: false, hidden: true);
     _hiddenAt = DateTime.now().toUtc();
     if (delay > Duration.zero) _grace = Timer(delay, () => _grace = null);
     _showCover();
@@ -998,7 +998,7 @@ class _MangaHomeState extends State<_MangaHome> implements MangaShellHost {
     }
   }
 
-  void _import() => unawaited(importLocalManga(context, widget.service));
+  void _import() => unawaited(importLocalManga(context, widget.service, serviceOf: () => widget.service));
 
   void _browse() => _select(_Section.browse);
 

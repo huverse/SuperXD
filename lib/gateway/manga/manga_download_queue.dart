@@ -348,7 +348,9 @@ final class MangaDownloadQueue {
 
   Future<void> releaseServer(String instanceId, {required bool restore}) => _serial.synchronized(() async {
     final held = _held.remove(instanceId);
-    if (!restore || held == null || _closing != null) return;
+    if (held == null || _closing != null) return;
+    // 只改显示名时不会暂停在途章，但冻结期间空出的槽位可能已跳过排队章。
+    if (!restore) return _schedule();
     final now = DateTime.now().toUtc();
     final changes = [
       for (final id in held.keys)
@@ -357,7 +359,7 @@ final class MangaDownloadQueue {
     ];
     await _save(changes);
     _automatic.addAll(changes.map((task) => task.chapterId).where((id) => held[id]!));
-    if (changes.isNotEmpty) await _schedule();
+    await _schedule();
   });
 
   Future<void> cancelServer(String instanceId, {bool keepFailures = false}) => _stop(
@@ -566,7 +568,7 @@ final class MangaDownloadQueue {
     };
     final retry = error is MangaRemoteException && code == MangaErrorCode.rateLimited ? error.retryAt : null;
     final reason = MangaDownloadFailureReason.fromCode(code);
-    final unknown = reason == MangaDownloadFailureReason.other && code != MangaErrorCode.network;
+    final unknown = reason == MangaDownloadFailureReason.other;
     return task.copyWith(
       status: code == MangaErrorCode.unauthorized ? MangaDownloadStatus.authRequired : MangaDownloadStatus.failed,
       failureReason: reason,

@@ -244,6 +244,35 @@ void main() {
     expect(jsonDecode(requests.last.body), {'progress_chapter': 12.5});
   });
 
+  test('MangaBaka 回读逐项核对私密、评分与状态，不能仅凭日期和章号报成功', () async {
+    await bind(_baka);
+    final data = <String, Object?>{
+      'id': 19, 'series_id': 11, 'progress_chapter': 3, 'state': 'reading', 'is_private': false, 'rating': 70,
+    };
+    requests.clear();
+    intercept = (req) {
+      if (req.method == 'GET') return _json({'data': data});
+      final sent = jsonDecode(req.body) as Map<String, Object?>;
+      expect(sent['is_private'], isTrue);
+      data['start_date'] = sent['start_date'];
+      return http.Response('', 204);
+    };
+    final result = await workspace.syncTrackerEntry(mangaId, _baka, push: true, draft: MangaTrackerUpdateDraft(
+      startedAt: campusMoment('2026-01-02', 0), private: true, status: 1, score: 80,
+    ));
+    expect(result.message, contains('私密'));
+    expect(result.outcome, MangaWriteOutcome.unknown);
+    Future<MangaWriteOutcome> pull() async => (await workspace.syncTrackerEntry(mangaId, _baka)).outcome;
+    data['is_private'] = true;
+    expect(await pull(), MangaWriteOutcome.unknown);
+    data['rating'] = 80;
+    data['state'] = 'completed';
+    expect(await pull(), MangaWriteOutcome.unknown);
+    data['state'] = 'reading';
+    expect(await pull(), MangaWriteOutcome.applied);
+    expect(requests.where((r) => r.method == 'PATCH'), hasLength(1));
+  });
+
   test('MangaBaka 清空后先核对远端，回读限流时不报告失败也不重放', () async {
     await bind(_baka);
     var written = false;

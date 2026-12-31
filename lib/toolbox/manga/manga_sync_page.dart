@@ -20,6 +20,7 @@ import 'package:superxd/theme/campus_tokens.dart';
 import 'package:superxd/theme/campus_transitions.dart';
 import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/toolbox/endpoint_route_sheet.dart';
+import 'package:superxd/toolbox/manga/manga_chapter_download.dart' show mangaCanAct;
 import 'package:superxd/toolbox/manga/manga_parts.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_setting_controls.dart';
@@ -281,21 +282,38 @@ class _MangaSyncPageState extends State<_SyncEditor> {
 
   Future<String?> _key({required bool generate, required bool replace}) async {
     final revision = _revision;
-    if (replace) {
-      final ok = await showCampusConfirm(
-        context,
-        title: '替换当前密钥？',
-        // 长文案：密钥更换会影响旧文件恢复和自动同步，必须确认。
-        message: '自动同步将关闭。没有原恢复码，将无法再打开以旧密钥加密的备份和远端快照。',
-        action: '确认替换',
-        destructive: true,
-      );
-      if (!ok || !mounted || !_current || _revision != revision) return null;
-    }
-    final workspace = widget.service.workspace;
+    final service = widget.service;
+    final originalKey = _saved?.keyFingerprint;
+    Future<bool> confirmReplacement() => showCampusConfirm(
+      context,
+      title: '替换当前密钥？',
+      // 长文案：密钥更换会影响旧文件恢复和自动同步，必须确认。
+      message: '自动同步将关闭。没有原恢复码，将无法再打开以旧密钥加密的备份和远端快照。',
+      action: '确认替换',
+      destructive: true,
+    );
+    if (replace && (!await confirmReplacement() || !mounted || !_current || _revision != revision)) return null;
+    final workspace = service.workspace;
     if (!generate) {
-      final code = await showMangaSecretSheet(context, title: '导入恢复码', label: '恢复码');
-      if (code == null || !mounted || !_current || _revision != revision) return null;
+      int? submitted;
+      bool valid(BuildContext route) => mounted && identical(widget.service, service) &&
+          mangaCanAct(route, service, revision.$2, lockRevision: submitted);
+      final code = await showMangaSecretSheet(
+        context, title: '导入恢复码', label: '恢复码',
+        canSubmit: (sheet) {
+          if (!valid(sheet)) return false;
+          submitted = service.lockRevision;
+          return true;
+        },
+      );
+      if (code == null || submitted == null || !mounted || !valid(context)) return null;
+      final key = (await workspace.webDavSummary()).keyFingerprint;
+      if (!mounted || !valid(context)) return null;
+      if (key.isNotEmpty && (!replace || submitted != revision.$1 || key != originalKey)) {
+        if (!await confirmReplacement() || !mounted || !valid(context)) return null;
+        if ((await workspace.webDavSummary()).keyFingerprint != key) return '密钥已变化，请重新导入';
+        if (!mounted || !valid(context)) return null;
+      }
       await workspace.importSyncKey(code.trim());
       _auto = false;
       return '恢复码已导入';
@@ -801,7 +819,7 @@ class _ConflictSheetState extends State<_ConflictSheet> {
     if (ModalRoute.isCurrentOf(context) == true) Navigator.pop(context, choice);
   }
 
-  Widget _comparison() {
+  Widget _comparison({required bool compact}) {
     final conflict = widget.conflict;
     final known = conflict.remoteCreatedAt != null;
     final text = Theme.of(context).textTheme;
@@ -813,7 +831,7 @@ class _ConflictSheetState extends State<_ConflictSheet> {
       ('时间', '上次同步\n${time(widget.summary.lastSyncedAt)}', known ? '创建于\n${time(conflict.remoteCreatedAt)}' : '未知'),
     ];
     Widget cell(String label, {bool header = false}) => Padding(
-      padding: const EdgeInsets.symmetric(vertical: CampusGap.tight),
+      padding: EdgeInsets.symmetric(vertical: compact ? 1 : CampusGap.tight),
       child: header
           ? Semantics(header: true, child: Text(label, style: text.titleMedium))
           : BalancedText(label, style: text.bodyMedium),
@@ -911,25 +929,42 @@ class _ConflictSheetState extends State<_ConflictSheet> {
   Widget build(BuildContext context) {
     final conflict = widget.conflict;
     final canReceive = conflict.remoteEtag.isNotEmpty || conflict.remoteSnapshotSha256?.isNotEmpty == true;
+    final choices = [
+      if (canReceive) ...[
+        _choice(MangaSyncResolution.applyRemoteMerge, '合并两端', '推荐，合并到本机', CampusIcons.mergeSchedule),
+        _choice(MangaSyncResolution.useRemote, '以远端为准', '同一本书的进度和笔记用远端的', CampusIcons.download),
+      ],
+      _choice(MangaSyncResolution.keepLocalForcePush, '以本机为准', '替换远端快照', CampusIcons.send),
+    ];
     return MangaSheet(
       title: '快照冲突',
       initialMaxFraction: .88,
-      child: SingleChildScrollView(
+      child: Padding(
         padding: const EdgeInsets.fromLTRB(CampusGap.large, CampusGap.tight, CampusGap.large, CampusGap.large),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: CampusGap.small,
-          children: [
-            _comparison(),
-            _details(),
-            if (canReceive) ...[
-              _choice(MangaSyncResolution.applyRemoteMerge, '合并两端', '推荐，合并到本机', CampusIcons.mergeSchedule),
-              _choice(MangaSyncResolution.useRemote, '以远端为准', '同一本书的进度和笔记用远端的', CampusIcons.download),
+        child: LayoutBuilder(builder: (context, box) {
+          // 矮屏或大字时允许选项随内容滚动，取消始终留在弹层底部。
+          final size = MediaQuery.textScalerOf(context).scale(16);
+          final pinChoices = box.maxHeight >= 480 && box.maxWidth >= 240 && size <= 21;
+          final compact = pinChoices && box.maxWidth < 300 && size > 19;
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: CampusGap.small,
+            children: [
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: CampusGap.small,
+                    children: [_comparison(compact: compact), _details(), if (!pinChoices) ...choices],
+                  ),
+                ),
+              ),
+              if (pinChoices) ...choices,
+              mangaAction('取消', CampusIcons.close, () => _choose(MangaSyncResolution.cancel)),
             ],
-            _choice(MangaSyncResolution.keepLocalForcePush, '以本机为准', '替换远端快照', CampusIcons.send),
-            mangaAction('取消', CampusIcons.close, () => _choose(MangaSyncResolution.cancel)),
-          ],
-        ),
+          );
+        }),
       ),
     );
   }

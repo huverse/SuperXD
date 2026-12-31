@@ -382,7 +382,7 @@ class _SettingsHub extends State<MangaSettingsPage> {
           child: Row(
             children: [
               SizedBox(
-                key: wide ? const ValueKey('manga-settings-master') : null,
+                key: const ValueKey('manga-settings-master'),
                 width: wide ? 320 : box.maxWidth.clamp(0, 620).toDouble(),
                 child: list,
               ),

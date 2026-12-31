@@ -870,6 +870,9 @@ void main() {
       final path = p.join(root.path, 'legacy-binding.db');
       final legacy = await openDatabase(path, version: 13, onCreate: (db, _) async {
         await db.execute('CREATE TABLE manga(id INTEGER PRIMARY KEY)');
+        await db.execute('''CREATE TABLE manga_track_intent(
+          manga_id INTEGER NOT NULL, tracker_id INTEGER NOT NULL, target_chapter REAL NOT NULL,
+          state TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(manga_id,tracker_id))''');
         await db.execute('''CREATE TABLE remote_binding(
           manga_id INTEGER NOT NULL, chapter_id INTEGER NOT NULL, PRIMARY KEY(manga_id,chapter_id))''');
         await db.execute('INSERT INTO remote_binding VALUES(1,0),(1,2)');

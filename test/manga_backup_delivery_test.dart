@@ -14,6 +14,7 @@ import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_maintenance_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_ports.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_storage_location.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/local/manga_sync_vault.dart';
@@ -22,6 +23,7 @@ import 'package:superxd/local/manga_workspace.dart';
 import 'package:superxd/theme/campus_surface.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/toolbox/manga/manga_backup_page.dart';
+import 'package:superxd/toolbox/manga/manga_page.dart';
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/toolbox_models.dart';
 
@@ -184,8 +186,15 @@ void main() {
         await tester.until(() => publisher.calls == (sidecar ? 1 : 2), '等待系统开始读取导出文件');
         expect(find.text('导出中'), findsOneWidget);
         expect(pending, findsNWidgets(sidecar ? 2 : 1));
-        gate.complete();
-        await tester.see(find.text(label));
+        final change = tester.binding.handleAppLifecycleStateChanged;
+        change(AppLifecycleState.resumed);
+        change(AppLifecycleState.inactive);
+        try {
+          gate.complete();
+          await tester.see(find.text(label));
+        } finally {
+          change(AppLifecycleState.resumed);
+        }
         final time = await tester.resolve(sidecar ? workspace.lastSidecarExport() : workspace.lastBackupExport());
         expect(time, isNotNull);
         final stamp = '上次导出  ${formatCampusRelative(time!.toIso8601String())}';
@@ -200,6 +209,96 @@ void main() {
       await tester.resolve(service.close());
     }
   });
+
+  for (final action in ['归档文件', '恢复备份', '导出侧车']) {
+    testWidgets('$action 系统选择器跨 hidden，五分钟内自动解锁后重新确认，再处理所选文件', (tester) async {
+      final change = tester.binding.handleAppLifecycleStateChanged;
+      change(AppLifecycleState.resumed);
+      await tester.binding.setSurfaceSize(const Size(400, 960));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final root = Directory.systemTemp.createTempSync('manga-picker-return-');
+      addTearDown(() => root.delete(recursive: true));
+      final session = root.createTempSync('pick-');
+      final archive = action == '归档文件';
+      final sidecar = action == '导出侧车';
+      final file = File(p.join(session.path, archive ? '《星图》第2话.zip' : 'sample.tachibk'));
+      if (archive) {
+        File('test/fixtures/manga_native/page.zip').copySync(file.path);
+      } else {
+        await tester.resolve(const MangaTachibkCodec().encode(Backup(backupManga: [
+          BackupManga(source: const MihonSourceId(1), url: '/sample', title: '示例漫画', favorite: true),
+        ])).pipe(file.openWrite()));
+      }
+      final vault = MemoryMangaSyncKeyVault();
+      await vault.write(MangaSyncKey.generate());
+      final workspace = await tester.resolve(openLocalMangaWorkspace(
+        Directory(p.join(root.path, 'manga')), syncKeyVault: vault,
+      ));
+      final picker = _BackupPicker(multiple: archive);
+      final publisher = FakePublisher();
+      final service = MangaService(workspace: workspace, publisher: publisher, filePicker: picker);
+      final runtime = MangaTestRuntime(service);
+      try {
+        await tester.resolve(workspace.saveModuleSettings(const MangaModuleSettings(lockTimeoutMinutes: 5)));
+        await tester.resolve(workspace.setMangaPin('2468'));
+        await tester.pumpWidget(MaterialApp(
+          theme: campusTheme(),
+          home: MangaAccessGuard(
+            service: service, runtime: runtime, onLeave: () {},
+            builder: (_) => MangaBackupPage(service: service, runtime: runtime),
+          ),
+        ));
+        for (final digit in '2468'.split('')) {
+          await tester.tapWhenReady(find.text(digit));
+        }
+        await tester.tapWhenReady(find.text('解锁'));
+        await tester.tapWhenReady(find.text(action));
+        if (sidecar) await tester.tapWhenReady(find.text('使用同步密钥'));
+        await tester.until(() => picker.calls == 1, '等待系统选择器');
+        final previous = service.lockRevision;
+        change(AppLifecycleState.inactive);
+        change(AppLifecycleState.hidden);
+        try {
+          expect(service.mangaUnlocked, isFalse);
+          picker.result.complete([MangaPickedFile(file: file, name: p.basename(file.path), sessionDirectory: session)]);
+          await tester.pump();
+          expect(find.text('继续处理'), findsNothing);
+        } finally {
+          change(AppLifecycleState.inactive);
+          change(AppLifecycleState.resumed);
+        }
+        await tester.see(find.text('继续处理'));
+        expect(service.mangaUnlocked, isTrue);
+        expect(service.lockRevision, greaterThan(previous));
+        expect(find.text('备份预检'), findsNothing);
+        expect(find.text('导入'), findsNothing);
+        expect(publisher.calls, 0);
+        expect(file.existsSync(), isTrue);
+        await tester.tapWhenReady(find.text('继续处理'));
+        if (sidecar) {
+          await tester.see(find.text('使用同步密钥'));
+          expect(publisher.calls, 0);
+          await tester.tapWhenReady(find.text('使用同步密钥'));
+          await tester.see(find.descendant(of: find.byType(ListView), matching: find.text('已导出加密侧车')));
+          expect(publisher.calls, 1);
+          expect(await tester.resolve(workspace.lastSidecarExport()), isNotNull);
+        } else if (archive) {
+          await tester.tapWhenReady(find.text('导入'));
+          await tester.until(() => !session.existsSync(), '归还归档副本');
+          expect(await tester.resolve(workspace.localMangaTitles()), isNotEmpty);
+        } else {
+          await tester.tapWhenReady(find.text('确认恢复'));
+          await tester.see(find.text('恢复完成'));
+          expect(service.restoreRevision, 1);
+          expect((await tester.resolve(workspace.library())).single.title, '示例漫画');
+        }
+        expect(session.existsSync(), isFalse);
+      } finally {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.resolve(service.close());
+      }
+    });
+  }
 
   testWidgets('归档预检完成后重锁再解锁，旧导入确认不能入库并归还选择副本', (tester) async {
     final root = Directory.systemTemp.createTempSync('manga-import-access-');
@@ -460,7 +559,15 @@ void main() {
         }
         await tester.pump();
         expect(find.textContaining('外部副本已保存'), findsNothing);
-        gate.complete();
+        final change = tester.binding.handleAppLifecycleStateChanged;
+        change(AppLifecycleState.resumed);
+        change(AppLifecycleState.inactive);
+        try {
+          gate.complete();
+          await tester.see(find.text('导出备份'));
+        } finally {
+          change(AppLifecycleState.resumed);
+        }
         final message = fail ? '系统导出异常' : '系统未返回保存位置';
         final result = find.descendant(of: find.byType(ListView), matching: find.textContaining(message));
         await tester.see(result);

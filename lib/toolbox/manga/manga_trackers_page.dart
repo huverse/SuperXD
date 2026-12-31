@@ -170,7 +170,12 @@ class _TrackersState extends State<_TrackerList> {
     final connected = await pushMangaPrivate<bool>(
       context,
       widget.runtime.displayOrientation,
-      _Authorization(service: widget.service, provider: provider, owner: _owner),
+      _Authorization(
+        service: widget.service, provider: provider, owner: _owner,
+        onConnected: () {
+          if (_owner()) _data = null;
+        },
+      ),
     );
     return connected == true ? '追踪账号已连接' : null;
   }
@@ -513,7 +518,8 @@ class _TrackersState extends State<_TrackerList> {
 }
 
 class _Authorization extends StatefulWidget {
-  const _Authorization({required this.service, required this.provider, required this.owner});
+  const _Authorization({required this.service, required this.provider, required this.owner, required this.onConnected});
+  final VoidCallback onConnected;
   final bool Function() owner;
   final MangaService service;
   final MangaTrackerProvider provider;
@@ -543,6 +549,7 @@ class _AuthorizationState extends State<_Authorization> {
   final _token = TextEditingController();
   Uri? _callback;
   _Step? _busy;
+  bool _connected = false;
   late final StreamSubscription<MangaOAuthEvent> _oauth;
 
   @override
@@ -550,9 +557,9 @@ class _AuthorizationState extends State<_Authorization> {
     super.initState();
     _oauth = widget.service.oauthEvents.listen((event) {
       if (!mounted || !widget.owner() || event.provider != widget.provider || _callback == null) return;
-      if (event.connected == true && ModalRoute.of(context)?.isCurrent == true) {
-        // 提示由回调入口展示一次。只收起仍在栈顶的本次授权页。
-        Navigator.pop(context);
+      if (event.connected == true) {
+        // 深链的提示和账号刷新由回调入口处理。
+        unawaited(_finishConnection(fromCallback: true));
         return;
       }
       setState(() {
@@ -575,12 +582,24 @@ class _AuthorizationState extends State<_Authorization> {
   bool _canSubmit(int lock) => mounted && widget.owner() &&
       mangaCanAct(context, widget.service, widget.service.restoreRevision, lockRevision: lock);
 
+  Future<void> _finishConnection({bool fromCallback = false}) async {
+    if (!mounted || _connected) return;
+    setState(() => _connected = true);
+    _redirect.clear();
+    _token.clear();
+    if (!widget.owner()) return;
+    final service = widget.service;
+    if (!_canSubmit(service.lockRevision) && !await waitMangaForeground(context, service)) return;
+    if (mounted && _canSubmit(service.lockRevision)) Navigator.pop(context, fromCallback ? null : true);
+  }
+
   Future<void> _submit(_Step step) async {
     final lock = widget.service.lockRevision;
-    if (_busy != null || !_canSubmit(lock)) return;
+    if (_busy != null || _connected || !_canSubmit(lock)) return;
     FocusScope.of(context).unfocus();
     final provider = widget.provider;
     final workspace = widget.service.workspace;
+    final connected = widget.onConnected;
     final token = step == _Step.token ? _token.text.trim() : '';
     final callback = step == _Step.complete ? Uri.tryParse(_redirect.text.trim()) : null;
     if (step == _Step.token && token.isEmpty || step == _Step.complete && (callback == null || !callback.hasScheme)) {
@@ -606,7 +625,9 @@ class _AuthorizationState extends State<_Authorization> {
         case _Step.token:
           await workspace.connectTrackerToken(provider, token);
       }
-      if (mounted && _canSubmit(lock)) Navigator.pop(context, true);
+      // 凭据已提交，即使通知栏遮住授权页，也立即作废上一页缓存，禁止重复提交。
+      connected();
+      await _finishConnection();
     } catch (error, stack) {
       if (step != _Step.token) _callback = null;
       final message = switch (step) {
@@ -623,7 +644,7 @@ class _AuthorizationState extends State<_Authorization> {
       if (mounted) {
         _redirect.clear();
         _token.clear();
-        setState(() => _busy = null);
+        if (!_connected) setState(() => _busy = null);
       }
     }
   }
@@ -648,7 +669,12 @@ class _AuthorizationState extends State<_Authorization> {
     child: FilledButton(
       style: step == _primary ? campusProminent : null,
       onPressed: _busy == null ? () => _submit(step) : null,
-      child: CampusBusyContent(busy: _busy == step, label: label, busyLabel: '验证中', icon: CampusIcon(icon)),
+      child: CampusBusyContent(
+        busy: _busy == step && !_connected,
+        label: _busy == step && _connected ? '已连接' : label,
+        busyLabel: '验证中',
+        icon: CampusIcon(icon),
+      ),
     ),
   );
 
@@ -724,14 +750,14 @@ class _AuthorizationState extends State<_Authorization> {
 
   @override
   Widget build(BuildContext context) => PopScope(
-    canPop: _busy == null,
+    canPop: _busy == null || _connected,
     child: Scaffold(
       appBar: AppBar(
         title: const Text('追踪授权'),
         leading: IconButton(
           constraints: mangaIconTarget,
           tooltip: '返回',
-          onPressed: _busy == null ? () => Navigator.pop(context) : null,
+          onPressed: _busy == null || _connected ? () => Navigator.pop(context) : null,
           icon: const CampusIcon(CampusIcons.back),
         ),
       ),

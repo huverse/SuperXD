@@ -533,6 +533,7 @@ enum MangaDownloadFailureReason {
   challengeRequired(MangaErrorCode.challengeRequired, '图源要求验证'),
   noSpace(MangaErrorCode.noSpace, '离线空间不足，请清理或调高配额'),
   rateLimited(MangaErrorCode.rateLimited, '图源限流，请稍后重试'),
+  network(MangaErrorCode.network, '网络连接失败，请检查网络后重试'),
   timeout(MangaErrorCode.timeout, '下载超时'),
   restricted(MangaErrorCode.restricted, '图源访问受限'),
   corrupt(MangaErrorCode.corrupt, '下载内容不完整或格式异常'),
@@ -608,18 +609,23 @@ final class MangaDownloadTask {
   bool get isFinished => status == MangaDownloadStatus.published || status == MangaDownloadStatus.cancelled;
   bool get needsAttention => status == MangaDownloadStatus.authRequired || status == MangaDownloadStatus.failed;
 
-  bool sameTargetAs(MangaDownloadTask? latest) => latest != null &&
-      chapterId == latest.chapterId && mangaId == latest.mangaId && instanceId == latest.instanceId &&
+  bool _sameChapter(MangaDownloadTask latest) =>
+      chapterId == latest.chapterId && mangaId == latest.mangaId && instanceId == latest.instanceId;
+
+  bool sameUnfinishedAs(MangaDownloadTask? latest) =>
+      latest != null && _sameChapter(latest) && !isFinished && !latest.isFinished;
+
+  bool sameTargetAs(MangaDownloadTask? latest) => latest != null && _sameChapter(latest) &&
       status == latest.status && failureReason == latest.failureReason &&
       (!needsAttention || updatedAt == latest.updatedAt);
 
-  /// 旧记录的未知提示也会映射为 other，只有已知普通失败的固定提示可批量重试。
+  /// 旧版外部发布丢失回执也会留下 other 的固定提示，只允许单项核对。
   bool get canBatchRetry {
     if (status != MangaDownloadStatus.failed) return false;
     final reason = failureReason;
     if (reason == null || error != reason.message) return false;
     return reason == MangaDownloadFailureReason.timeout ||
-        reason == MangaDownloadFailureReason.corrupt || reason == MangaDownloadFailureReason.other;
+        reason == MangaDownloadFailureReason.corrupt || reason == MangaDownloadFailureReason.network;
   }
 
   /// 后续调序可能将这条内存快照落库，重开后仍须保留相同引导和批量重试限制。

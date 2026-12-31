@@ -68,6 +68,9 @@ MangaDownloadTask _task(int id, MangaDownloadStatus status, [MangaDownloadFailur
 class _Workspace extends Fake implements MangaWorkspacePort, MangaFilePickerPort {
   final events = StreamController<List<MangaDownloadTask>>.broadcast();
   final retries = <int>[];
+  final cancelled = <int>[];
+  @override
+  Future<void> cancelDownload(int chapterId) async => cancelled.add(chapterId);
   final moves = <(int, int)>[];
   var tasks = [_task(1, MangaDownloadStatus.downloading), _task(2, MangaDownloadStatus.paused)];
   var usage = const MangaDownloadQuotaUsage(quotaBytes: 2 << 30, usedBytes: 1 << 30);
@@ -424,6 +427,51 @@ void main() {
     expect(problems, isEmpty);
   });
 
+  testWidgets('排队时打开取消确认，下载中仍可取消，解析期间的调序也不丢失', (tester) async {
+    addTearDown(tester.view.reset);
+    final queued = _task(1, MangaDownloadStatus.queued);
+    workspace.replaceFirst(queued);
+    await open(tester, queue(), size: const Size(420, 1000));
+    final menu = _inside(_taskRow(1), _button('任务操作'));
+    await _tap(tester, menu);
+    await _tap(tester, find.text('取消下载'));
+    expect(find.text('取消下载？'), findsOneWidget);
+    workspace.replaceFirst(queued.copyWith(status: MangaDownloadStatus.downloading));
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('取消下载'));
+    expect(workspace.cancelled, [1]);
+    workspace.replaceFirst(queued.copyWith(status: MangaDownloadStatus.resolving));
+    await tester.pumpAndSettle();
+    await _tap(tester, menu);
+    workspace.replaceFirst(queued.copyWith(status: MangaDownloadStatus.downloading));
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('置底'));
+    expect(workspace.moves.single, (1, MangaDownloadPreferences.maxTasks));
+  });
+
+  testWidgets('系统读屏直接下移，越过刚结束的章节，终态不提供移动动作', (tester) async {
+    addTearDown(tester.view.reset);
+    workspace.tasks.insert(1, _task(3, MangaDownloadStatus.paused));
+    await open(tester, queue(), size: const Size(420, 1200), accessible: true);
+    final labels = WidgetsLocalizations.of(tester.element(_taskRow(1)));
+    final down = CustomSemanticsAction.getIdentifier(CustomSemanticsAction(label: labels.reorderItemDown));
+    Future<void> move() async {
+      final node = tester.getSemantics(_taskRow(1));
+      expect(node.getSemanticsData().customSemanticsActionIds, contains(down));
+      node.owner!.performAction(node.id, SemanticsAction.customAction, down);
+      await tester.pumpAndSettle();
+      expect(workspace.moves.last, (1, 1));
+    }
+    await move();
+    workspace.tasks = [workspace.tasks.first, _task(3, MangaDownloadStatus.published), workspace.tasks.last];
+    workspace.events.add(workspace.tasks);
+    await tester.pumpAndSettle();
+    expect(tester.getSemantics(_taskRow(3)).getSemanticsData().customSemanticsActionIds, isEmpty);
+    await move();
+    expect(workspace.moves, hasLength(2));
+    expect(tester.getTopLeft(_taskRow(1)).dy, greaterThan(tester.getTopLeft(_taskRow(2)).dy));
+  });
+
   testWidgets('L1.2 读屏按相邻未结束章移动，越过常驻终态时提交非零位移', (tester) async {
     addTearDown(tester.view.reset);
     workspace.tasks.insert(1, _task(3, MangaDownloadStatus.queued));
@@ -512,8 +560,7 @@ void main() {
     for (final width in [320.0, 720.0, 839.0, 840.0, 1160.0]) {
       await open(tester, settings(), scale: width == 320 ? 2 : 1.3, size: Size(width, 740));
       final wide = width >= 840;
-      expect(master, wide ? findsOneWidget : findsNothing);
-      if (wide) expect(tester.getSize(master).width, 320);
+      expect(tester.getSize(master).width, wide ? 320 : width.clamp(0, 620));
       await tester.enterText(find.byType(TextField), '保留份数');
       await tester.pumpAndSettle();
       final result = wide ? _inside(master, _row('保留份数')) : _row('保留份数');
@@ -616,6 +663,38 @@ void main() {
     expect(find.text('替换当前密钥？'), findsOneWidget);
     await _tap(tester, find.text('取消'));
     await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('320 Maple 1.3 长日期展开校验信息，四个冲突按钮完整，取消固定在滚动区外', (tester) async {
+    addTearDown(tester.view.reset);
+    workspace.dav = MangaWebDavSummary(
+      configured: true, serverUrl: 'https://books.example.org', keyFingerprint: '0123456789abcdef',
+      lastSyncedAt: DateTime.utc(2026, 12, 28, 1, 12),
+    );
+    await open(tester, sync(), size: _small, scale: 1.3);
+    await _tap(tester, find.text('立即同步'));
+    final sheet = find.byType(MangaSheet);
+    final cancel = mangaActionButton('取消');
+    final button = tester.getRect(cancel);
+    expect(find.ancestor(of: cancel, matching: find.byType(SingleChildScrollView)), findsNothing);
+    for (final expand in [false, true]) {
+      if (expand) {
+        await _tap(tester, find.text('校验信息'));
+        final scroll = Scrollable.of(tester.element(find.text('校验信息')), axis: Axis.vertical).position;
+        scroll.jumpTo(scroll.maxScrollExtent);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('ETag  "remote"').hitTestable(), findsOneWidget);
+      }
+      expect(tester.getRect(cancel), button);
+      expect(tester.getRect(sheet).bottom - button.bottom, greaterThanOrEqualTo(16));
+      for (final label in ['合并两端', '以远端为准', '以本机为准', '取消']) {
+        final target = mangaActionButton(label);
+        expect(target.hitTestable(), findsOneWidget);
+        final rect = tester.getRect(target);
+        expect(tester.getRect(sheet).intersect(rect), rect);
+        expect(tester.getRect(_inside(sheet, find.byType(SingleChildScrollView))).bottom, lessThanOrEqualTo(rect.top));
+      }
+    }
   });
 
   testWidgets('L1.9、12 窄屏真实字体下三段预检和侧车不匹配确认可见可点，取消释放副本', (tester) async {

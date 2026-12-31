@@ -275,6 +275,7 @@ void main() {
       await tester.pumpAndSettle();
       await tap(tester, find.byTooltip('重试下载'));
       expect(find.text(reason.message), findsOneWidget);
+      if (reason == MangaDownloadFailureReason.other) expect(find.text('重试前请先核对外部目录'), findsOneWidget);
       expect(workspace.retries, isEmpty);
       await tap(tester, find.text('重试下载'));
       expect(workspace.retries, [7]);

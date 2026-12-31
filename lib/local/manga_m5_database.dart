@@ -1,5 +1,7 @@
 part of 'package:superxd/local/manga_database.dart';
 
+const _verificationColumn = 'verification TEXT';
+
 const _m5Schema = [
   '''CREATE TABLE IF NOT EXISTS manga_reading_daily(
     day TEXT PRIMARY KEY NOT NULL, duration_ms INTEGER NOT NULL, pages_read INTEGER NOT NULL,
@@ -18,7 +20,7 @@ const _m5Schema = [
   '''CREATE TABLE IF NOT EXISTS manga_track_intent(
     manga_id INTEGER NOT NULL, tracker_id INTEGER NOT NULL, target_chapter REAL NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('pending','unknown','failed')),
-    updated_at INTEGER NOT NULL, PRIMARY KEY(manga_id,tracker_id)
+    $_verificationColumn, updated_at INTEGER NOT NULL, PRIMARY KEY(manga_id,tracker_id)
   )''',
   '''CREATE INDEX IF NOT EXISTS manga_intent_queue ON manga_track_intent(updated_at,manga_id,tracker_id)
     WHERE state<>'failed' ''',
@@ -78,6 +80,7 @@ String _mergeIntent({bool replaceTarget = false}) =>
   ON CONFLICT(manga_id,tracker_id) DO UPDATE SET
     target_chapter=${replaceTarget ? 'excluded.target_chapter' : 'MAX(target_chapter,excluded.target_chapter)'},
     updated_at=excluded.updated_at,
+    verification=CASE WHEN excluded.state='pending' THEN verification ELSE excluded.verification END,
     state=CASE WHEN state='unknown' AND excluded.state='pending' THEN state ELSE excluded.state END''';
 
 final _directTrackerIds = MangaTrackerProvider.values.where((p) => p.supportsAuth).map((p) => p.syncId).join(',');
@@ -111,7 +114,14 @@ void _recordDailyProgress(Batch batch, MangaReaderProgressCommit commit, Map<Str
   }
 }
 
-typedef MangaTrackerIntent = ({int mangaId, int trackerId, double targetChapter, MangaTrackerSyncState state});
+// 日期为 null 表示未提交，空串表示明确清空。核对的章号不随在途阅读推进。
+typedef MangaTrackerVerification = ({
+  double chapter, String? start, String? finish, int? status, double? score, bool? private,
+});
+
+typedef MangaTrackerIntent = ({
+  int mangaId, int trackerId, double targetChapter, MangaTrackerSyncState state, MangaTrackerVerification? verification,
+});
 
 extension MangaM5Database on MangaDatabase {
   Future<MangaStatsSummary> statsSummary() async {
@@ -405,7 +415,22 @@ extension MangaM5Database on MangaDatabase {
     trackerId: row['tracker_id'] as int,
     targetChapter: (row['target_chapter'] as num).toDouble(),
     state: MangaTrackerSyncState.values.byName(row['state'] as String),
+    verification: _verification(row['verification'] as String?),
   );
+
+  static MangaTrackerVerification? _verification(String? encoded) {
+    if (encoded == null) return null;
+    final data = jsonDecode(encoded) as Map<String, Object?>;
+    if (data['start'] == null && data['finish'] == null) throw const FormatException('待核对日期缺失');
+    return (
+      chapter: (data['chapter'] as num).toDouble(),
+      start: data['start'] as String?,
+      finish: data['finish'] as String?,
+      status: data['status'] as int?,
+      score: (data['score'] as num?)?.toDouble(),
+      private: data['private'] as bool?,
+    );
+  }
 
   Future<void> upsertTrackerIntent(
     int mangaId,
@@ -413,20 +438,36 @@ extension MangaM5Database on MangaDatabase {
     double targetChapter, {
     MangaTrackerSyncState state = MangaTrackerSyncState.pending,
     bool replaceTarget = false,
+    MangaTrackerVerification? verification,
   }) {
     if (!targetChapter.isFinite || targetChapter < 0 || state == MangaTrackerSyncState.synced) {
       throw const FormatException('追踪进度无效');
     }
     return raw.execute(
       '''
-      INSERT INTO manga_track_intent(manga_id,tracker_id,target_chapter,state,updated_at)
-      SELECT manga_id,tracker_id,?,?,? FROM manga_track WHERE manga_id=? AND tracker_id=?
+      INSERT INTO manga_track_intent(manga_id,tracker_id,target_chapter,state,updated_at,verification)
+      SELECT manga_id,tracker_id,?,?,?,? FROM manga_track WHERE manga_id=? AND tracker_id=?
       ${_mergeIntent(replaceTarget: replaceTarget)}''',
-      [targetChapter, state.name, DateTime.now().millisecondsSinceEpoch, mangaId, trackerId],
+      [
+        targetChapter, state.name, DateTime.now().millisecondsSinceEpoch,
+        verification == null ? null : jsonEncode({
+          'chapter': verification.chapter, 'start': verification.start, 'finish': verification.finish,
+          'status': verification.status, 'score': verification.score, 'private': verification.private,
+        }),
+        mangaId, trackerId,
+      ],
     );
   }
 
-  Future<void> clearTrackerIntent(int mangaId, int trackerId, {double? throughChapter}) async {
+  Future<void> clearTrackerIntent(int mangaId, int trackerId, {double? throughChapter, bool verified = false}) async {
+    if (verified && throughChapter != null) {
+      // 写入期间有更高章号入队，只移除已核实的日期等字段，留下新的进度。
+      await raw.update(
+        'manga_track_intent', {'state': 'pending', 'verification': null},
+        where: 'manga_id=? AND tracker_id=? AND target_chapter>? AND verification IS NOT NULL',
+        whereArgs: [mangaId, trackerId, throughChapter],
+      );
+    }
     await raw.delete(
       'manga_track_intent',
       where: 'manga_id=? AND tracker_id=?${throughChapter == null ? '' : ' AND target_chapter<=?'}',

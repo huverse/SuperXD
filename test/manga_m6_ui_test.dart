@@ -757,6 +757,42 @@ void main() {
     expect(library.imported, isEmpty);
   });
 
+  testWidgets('首次导入恢复码，切后台复制后解锁，主动提交才安装密钥', (tester) async {
+    final change = tester.binding.handleAppLifecycleStateChanged;
+    change(AppLifecycleState.resumed);
+    library
+      ..configured = false
+      ..fingerprint = '';
+    await open(tester, MangaAccessGuard(
+      runtime: runtime, service: service, onLeave: () {},
+      builder: (_) => MangaSyncPage(service: service, runtime: runtime),
+    ));
+    Future<void> unlock() async {
+      for (final digit in '2468'.split('')) {
+        await tap(tester, digit);
+      }
+      await tap(tester, '解锁');
+    }
+
+    await unlock();
+    await tap(tester, '密钥管理');
+    await tap(tester, '导入恢复码');
+    change(AppLifecycleState.inactive);
+    change(AppLifecycleState.hidden);
+    await tester.pump();
+    change(AppLifecycleState.inactive);
+    change(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('漫画已锁定'), findsOneWidget);
+    await unlock();
+    final copied = MangaSyncKey.generate().recoveryCode;
+    await tester.enterText(find.byType(TextField).last, copied);
+    expect(library.imported, isEmpty);
+    await tap(tester, '导入');
+    expect(library.imported.single == copied, isTrue);
+    expect(find.textContaining(MangaSyncKey.parse(copied).fingerprint), findsOneWidget);
+  });
+
   testWidgets('恢复码待确认时退后台，PIN 锁屏返回清栈不启用新密钥', (tester) async {
     final change = tester.binding.handleAppLifecycleStateChanged;
     change(AppLifecycleState.resumed);
@@ -842,6 +878,20 @@ void main() {
     expect(find.byType(MangaSyncPage, skipOffstage: false), findsNothing);
     expect(find.text('放弃未保存的配置？', skipOffstage: false), findsNothing);
     expect(library.saved, isNull);
+
+    await enterSync();
+    await tap(tester, '导入恢复码');
+    await tap(tester, '确认替换');
+    await lock();
+    await unlock();
+    final copied = MangaSyncKey.generate().recoveryCode;
+    await tester.enterText(find.byType(TextField).last, copied);
+    await tap(tester, '导入');
+    expect(library.imported, isEmpty);
+    expect(find.text('替换当前密钥？'), findsOneWidget);
+    await tap(tester, '确认替换');
+    expect(library.imported.single == copied, isTrue);
+    expect(find.textContaining(MangaSyncKey.parse(copied).fingerprint), findsOneWidget);
   });
 
   testWidgets('WebDAV 展开的配置、密码提示和密钥指纹在窄屏与大字号下完整呈现', (tester) async {

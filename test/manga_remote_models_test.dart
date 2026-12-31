@@ -23,7 +23,7 @@ void main() {
     for (final reason in MangaDownloadFailureReason.values) {
       final failed = task.copyWith(status: MangaDownloadStatus.failed, failureReason: reason);
       expect(failed.canBatchRetry, const {
-        MangaDownloadFailureReason.timeout, MangaDownloadFailureReason.corrupt, MangaDownloadFailureReason.other,
+        MangaDownloadFailureReason.timeout, MangaDownloadFailureReason.corrupt, MangaDownloadFailureReason.network,
       }.contains(reason));
       final warning = failed.unsavedFailure().copyWith(position: 2);
       final reloaded = task.copyWith(status: MangaDownloadStatus.failed, error: warning.error);

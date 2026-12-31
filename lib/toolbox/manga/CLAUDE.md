@@ -13,7 +13,7 @@
 - manga_cover.dart 管封面、大小藏书印、选择及半选标记与详情头图。角标按剩余空间整枚保留，语言短标见 manga_ui.dart。
 - manga_metrics.dart 供更多和阅读统计共用，按实际字宽调整列数，读屏保留完整值。
 - manga_more_view.dart 概览直达书架、存储与统计，展示模式开关、队列异常和各工具入口。高级设置确认清除后先退子路由，再复核服务与授权。
-- manga_settings_page.dart 按控件定义逐项搜索，定位可见目标或上级开关，宽屏双栏独立滚动。manga_settings_sections.dart 管书架、阅读器、下载、浏览与图源、追踪、安全与隐私和高级设置。
+- manga_settings_page.dart 按控件定义逐项搜索，定位可见目标或上级开关，宽屏双栏独立滚动，切宽保留目录位置和搜索焦点。manga_settings_sections.dart 管书架、阅读器、下载、浏览与图源、追踪、安全与隐私和高级设置。
 - manga_setting_controls.dart 统一设置开关与选单。manga_maintenance_controls.dart 在设置与维护页共用开关、间隔和保留份数，按锁内最新偏好处理新章下载与书架更新联动。
 - manga_storage_settings.dart 按平台管理目录授权，重选后重扫本地漫画。占用条将六项明细合为三段，下载暂存随离线章节计一次。支持分别清理缓存与回收数据库空间。
 - manga_pin_lock.dart 管圆形数字键盘、实体键盘与手动确认。模块、密码页和阅读器各持窗口租约。防窥信号作废在途校验，回前台复核锁定时限。关闭密码与清除验证会话均复核服务、锁定和恢复代次。
@@ -21,11 +21,11 @@
 - manga_service.dart 的 MangaOAuthInbox 限时暂存最多 16 条去重的追踪回调与仓库链接，协议同意、漫画放行、开屏结束且应用在前台时消费。锁定或无法核对时不发全局授权提示，manga_trackers_page.dart 仍接收授权结果并保留手动输入。
 - manga_page.dart 的 openMangaAddRepoLink 经 MangaAccessGuard 解锁后才检查仓库。手动添加与链接共用 manga_extensions_page.dart 的 promptAddMangaExtensionRepo，新第三方仓库验签并经一次指纹确认固定公钥。确认添加与同址刷新都回传原预览，插件中心固定目录和公钥。
 - manga_page.dart 经 MangaAccessGuard 解锁后处理 MangaBookTarget。优先查 Bangumi 书籍编号，再查无编号冲突的同名收藏。未命中时由 manga_global_search_page.dart 预填书名，用户点击搜索才向图源提交。
-- manga_trackers_page.dart 按内置客户端可用性排列授权入口，管理连接、逐书绑定、日期与进度推送。解绑仍确认。授权页入场前关闭恢复快照，退场后解除。
+- manga_trackers_page.dart 按内置客户端可用性排列授权入口，管理连接、逐书绑定、日期与进度推送。解绑仍确认。授权页入场前关闭恢复快照，退场后解除。授权成功即作废列表缓存，前台解锁后返回。
 - manga_brand_icons.dart 按追踪服务与自托管类型展示 Mihon 原图，OPDS 用通用书本。矢量按需无损解压，来源见 assets/third_party_notices.txt。
 - manga_plugin_icon.dart 用 MangaCover 显示本机图标，目录行离屏取消，旧包回退拼图。浏览、搜源和迁移复用图源标识。深浅色与取消测试见 manga_plugin_icon_test.dart。
 - manga_plugin_icon.dart 的 MangaIconProbe 异步量不透明主体，用于放大居中，并决定是否画内发丝线。只缓存数值，条数、并发与倍率上限见类内常量。度量失败按原样展示，显示失败的占位图保持原尺寸、居中且无描边。不套 MangaIconFrame，避免双框。
-- manga_sync_page.dart 按配置进度引导 WebDAV 设置。密钥回读保留服务器草稿，地址、目录与账号一致才复用密码。未保存返回、恢复码放弃和冲突覆盖分别确认，锁屏清栈优先。敏感页经 manga_ui.dart 的 pushMangaPrivate 保护。
+- manga_sync_page.dart 按配置进度引导 WebDAV 设置。密钥回读保留服务器草稿，地址、目录与账号一致才复用密码。未保存返回、恢复码放弃和冲突覆盖分别确认，冲突取消固定在滚动区外。恢复码导入按提交时的解锁代次复核当前密钥，锁屏清栈优先。敏感页经 manga_ui.dart 的 pushMangaPrivate 保护。
 - manga_share_sheet.dart 用外置搜索和候选选区，末次校验通过后才启用分享及碰一碰。失败回退已验证的卡片与选区，恢复书库使单书卡片过期。上限见 domain 的 share_card.dart。
 - manga_shared_list_page.dart 只展示公开文字和域名，链接菜单仅复制。主动搜源时经 MangaAccessGuard 解锁并应用防截屏策略。
 - manga_stats_page.dart 分别加载藏书汇总与阅读热力图。全年概览定位到周，逐日网格保留触摸和读屏选区。日统计见 lib/local/CLAUDE.md。
@@ -55,7 +55,7 @@
 - 体检与面板按完整线路键核对兜底读数。未测速、未测完与联网受限分开统计。浏览和迁移入口保存图源偏好或切换线路时只清除对应图源的结果，取消批量菜单不清除。
 - manga_route_sheet.dart 经 MangaEndpointPort 接入共用选线面板，支持单条复测、自动切换与切回。自托管和无线路图源只诊断入口。manga_catalog.dart 只在前台目录临时失败且网关核准后尝试一次换线和重读。连续换线合并到最新候选，模式变化不重读。交互见 manga_route_sheet_test.dart。
 - manga_server_editor.dart 按类型配置自托管实例，采用六阶段底部状态机（空闲/连接中可停止/需网页验证/保存中禁退/已连接/结果未知核对），字段内联校验并滚至首错，改地址立即清空已存凭据，公网域名解析至局域网时引导开启私网访问，敏感输入禁用学习。manga_catalog.dart 管目录网格与列表、热门与最新切换、游标翻页、筛选和会话清除确认，与全局搜源共用目录下钻、封面及入架状态。OPDS 授权变化后作废原实例旧目录栈，从根目录重读。动态筛选缓存见 lib/gateway/CLAUDE.md。
-- manga_downloads_page.dart 将首次快照中的终态折叠，本页新结束的任务留在原位。支持按章和按书调序、取消、普通失败批量重试、按异常引导、配额预警和离线清理，下载设置直达同一详情页。
+- manga_downloads_page.dart 将首次快照中的终态折叠，本页新结束的任务留在原位。单章取消和调序允许下载阶段变化，系统读屏调序跳过终态。支持按书调序与取消、普通失败批量重试、按异常引导、配额预警和离线清理，下载设置直达同一详情页。
 - 详情、单章按钮与队列按服务和 restoreRevision 隔离快照、订阅和操作，详情另核对书目编号。切换后旧确认失效，普通书库刷新不重置选择，离线删除经 beginOfflineDelete/endOfflineDelete 与首页下载监听合并刷新。锁屏或非前台路由退场后删除与首页读取异常只记脱敏日志。
 - manga_ui.dart 由当前前台操作直接打开独立无痕验证窗口，MangaInteraction 等待前台解锁，核对服务、恢复与扩展代次和原实例后重试原操作一次。迁移预览不保存验证会话，锁定作废旧预览，主动验证可跨一次锁屏。
 - manga_ui.dart 提供声明式偏好与筛选表单、即时内容分级、本机数据加载页、HTTP 状态码与标准原因提示和封面组件。表单显示标签和提示，提交原值。无痕及敏感输入关闭输入法个性化学习。布尔筛选可恢复不限并省略该键，偏好保留二态开关。
@@ -80,8 +80,8 @@
 - 混选时确认前后核对完整选区和离线交集，仅对交集删除与核对结果。确认说明外部目录下载与阅读记录保留。整书和多选删除抛错后核对目标，索引移除不保证文件清理成功。核对失败暂停相关多选下载、删除和仅限已下载的续读，静默回读、手动刷新或队列通知成功后剔除已移除的目标，保留其余选择的排序位置和书签。删除写入不自动重试。
 - manga_history_view.dart 按校园日分组。顶栏搜索由壳层接管返回，点封面看详情，点正文续读。单章与整书移除、长按整书多选见人工决策。清空含时长和热力图，桌面卡片失败只重试同步。
 - manga_categories_page.dart 管分类增删改名。拖动把手与读屏菜单共用有序快照和整组重排，默认分类固定，失败回读权威顺序。
-- manga_import.dart 供书架空态、本地图源和导入页共用，mangaBackupGuard 复核文件选择、预检和确认操作的服务、锁屏与恢复代次。单选归档预填书名与章名，多选明确合并为一本。手输、推断、选择和自动分书按实际目录键提示追加，确认面板原地等待写入。
-- manga_backup_page.dart 共用导入行、私有与标准备份三段预检。分开显示系统导出时间和外部副本结果。侧车先选标准包再选增强档，预检后一次确认并提示摘要差异。双入口见页首人工决策。
+- manga_import.dart 供书架空态、本地图源和导入页共用，mangaBackupGuard 复核服务、锁屏与恢复代次。系统选择器跨后台锁定后须重新确认所选文件与侧车授权。单选归档预填书名与章名，多选明确合并为一本。手输、推断、选择和自动分书按实际目录键提示追加，确认面板原地等待写入。
+- manga_backup_page.dart 共用导入行、私有与标准备份三段预检。分开显示系统导出时间和外部副本结果，失焦时保留同一书库的交付回执。侧车先选标准包再选增强档，预检后一次确认并提示摘要差异。双入口见页首人工决策。
 - 取图用完调用 discard，选文件和文件夹经 MangaService.filePicker，完成、取消或失败后仅回收本次选择的会话目录。桌面原件不清理。
 
 # 阅读器 reader

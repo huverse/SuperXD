@@ -249,7 +249,7 @@ final class MangaDatabase {
   MangaDatabase(this.dbPath, {String? baseDirectory})
     : baseDirectory = baseDirectory ?? p.dirname(dbPath);
 
-  static const schemaVersion = 15;
+  static const schemaVersion = 16;
   final String dbPath;
   final String baseDirectory;
   Database? _database;
@@ -321,6 +321,7 @@ final class MangaDatabase {
             await _addColumns(database, 'manga', const [_chapterFilterColumn]);
             await _install(database, _chapterFilterSchema);
           }
+          if (from < 16) await _addColumns(database, 'manga_track_intent', const [_verificationColumn]);
         },
       ),
     );

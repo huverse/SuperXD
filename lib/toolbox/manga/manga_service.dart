@@ -131,6 +131,8 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   // 原生确认可能比锁屏遮罩更晚返回。重新解锁也不沿用锁定前的批量授权。
   final _lockRevision = ValueNotifier(0);
   int get lockRevision => _lockRevision.value;
+  int? _hiddenLock;
+  bool get lockedByBackground => _hiddenLock == lockRevision;
   ValueListenable<int> get lockChanges => _lockRevision;
   ValueChanged<bool>? _onUnlock;
   Completer<bool>? _pendingUnlock;
@@ -151,13 +153,16 @@ class MangaService extends ChangeNotifier implements ToolboxService {
   }
 
   // 漫画首页、收到的书单搜源和仓库链接可能同时在栈中，离页时移除本入口。
-  void reportAccess(Object owner, {required bool? unlocked}) {
+  void reportAccess(Object owner, {required bool? unlocked, bool hidden = false}) {
     if (unlocked == null) {
       if (_access.remove(owner) != null && _access.isEmpty) _readerRevision++;
     } else {
       final locking = !unlocked && mangaPinEnabled && mangaUnlocked;
       _access[owner] = unlocked;
-      if (locking) _lockRevision.value++;
+      if (locking) {
+        _hiddenLock = hidden ? lockRevision + 1 : null;
+        _lockRevision.value++;
+      }
     }
     if (!_access.containsValue(false)) {
       _finishUnlock(mangaUnlocked);

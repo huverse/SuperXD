@@ -1060,6 +1060,28 @@ Future<Map<String, String>?> showMangaSourceForm(
   return result;
 }
 
+/// 系统选择器和授权回执可能先于宿主恢复。等待只恢复可见性，操作仍须单独复核。
+Future<bool> waitMangaForeground(BuildContext context, MangaService service) async {
+  final route = ModalRoute.of(context);
+  if (route == null || !route.isCurrent) return false;
+  if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+    final resumed = Completer<void>();
+    final listener = AppLifecycleListener(onResume: () {
+      if (!resumed.isCompleted) resumed.complete();
+    });
+    try {
+      await Future.any([resumed.future, route.popped]).timeout(const Duration(minutes: 3));
+    } on TimeoutException {
+      return false;
+    } finally {
+      listener.dispose();
+    }
+  }
+  if (!context.mounted || !route.isCurrent) return false;
+  if (service.mangaPinEnabled && !service.mangaUnlocked && !await service.waitForChallengeUnlock()) return false;
+  return context.mounted && route.isCurrent && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+}
+
 /// 空串专指用本机同步密钥，取消返回 null。等待弹层彻底退出才解除保护。
 Future<String?> showMangaSecretSheet(
   BuildContext context, {
@@ -1068,6 +1090,7 @@ Future<String?> showMangaSecretSheet(
   String? hint,
   DisplayOrientationPort? display,
   bool allowSyncKey = false,
+  bool Function(BuildContext sheet)? canSubmit,
 }) async {
   final owner = Object();
   ModalRoute<Object?>? route;
@@ -1101,7 +1124,7 @@ Future<String?> showMangaSecretSheet(
                   mangaAction(allowSyncKey ? '使用口令' : '导入', CampusIcons.key, () {
                     if (secret.trim().isEmpty) {
                       showCampusToast(sheet, '请填写$label');
-                    } else {
+                    } else if (canSubmit?.call(sheet) ?? true) {
                       Navigator.pop(sheet, secret);
                     }
                   }, primary: true),

@@ -292,6 +292,20 @@ void main() {
       expect((await push(clear)).outcome, MangaWriteOutcome.unknown);
       expect(writes, hasLength(4));
       expect((await workspace.trackerEntries(book)).single.syncState, MangaTrackerSyncState.unknown);
+      await workspace.saveMaintenancePreferences(const MangaMaintenancePreferences(autoTrack: true, wifiOnly: false));
+      Future<MangaTrackerSyncOutcome> pull() => workspace.syncTrackerEntry(book, provider);
+      // 完整但与期望不符也不能被普通拉取或后台进度覆盖。
+      expect((await pull()).outcome, MangaWriteOutcome.unknown);
+      for (final partial in ani ? <Object>[{'year': 2026, 'month': null, 'day': null}, {'year': null}]
+          : <Object>['2026', '2026-01']) {
+        dates[start] = partial;
+        await expectLater(pull(), throwsA(isA<MangaRemoteException>()));
+        final priorReads = reads;
+        expect(await workspace.flushTrackerIntents(), 0);
+        expect(reads, priorReads + 1);
+        expect((await workspace.trackerEntries(book)).single.syncState, MangaTrackerSyncState.unknown);
+        expect(writes, hasLength(4));
+      }
       if (ani) {
         for (final invalid in [
           {'year': 2026, 'month': null, 'day': null},
@@ -314,6 +328,44 @@ void main() {
       expect((await workspace.trackerEntries(book)).single.startedAt, isNull);
     });
   }
+
+  test('AniList 日期生效而私密未生效，普通拉取和维护均只核对，不重发', () async {
+    final values = <String, Object?>{'startedAt': null, 'private': false, 'score': 80};
+    var writes = 0;
+    var missing = false;
+    handle = (req) {
+      if (req.body.contains('mutation SaveMediaListEntry')) {
+        writes++;
+        final fields = jsonDecode(req.body)['variables'] as Map<String, Object?>;
+        expect(fields['private'], isTrue);
+        values['startedAt'] = fields['startedAt'];
+      }
+      return direct(req, progress: missing ? null : 3, dates: values);
+    };
+    final dir = await Directory('${base.path}/local/书名/第3话').create(recursive: true);
+    await File('test/fixtures/manga_native/page.png').copy('${dir.path}/1.png');
+    await workspace.scanLocal();
+    final book = (await workspace.library()).single.id;
+    await workspace.connectTrackerToken(_ani, _token);
+    await workspace.bindTracker(book, (await workspace.searchTracker(_ani, '书目')).single);
+    await workspace.saveMaintenancePreferences(const MangaMaintenancePreferences(autoTrack: true, wifiOnly: false));
+    final result = await workspace.syncTrackerEntry(book, _ani, push: true, draft: MangaTrackerUpdateDraft(
+      startedAt: campusMoment('2026-01-04', 0), private: true, score: 80,
+    ));
+    expect(result.outcome, MangaWriteOutcome.unknown);
+    expect(result.message, contains('私密'));
+    expect((await workspace.syncTrackerEntry(book, _ani)).outcome, MangaWriteOutcome.unknown);
+    expect(await workspace.flushTrackerIntents(), 0);
+    expect((await workspace.trackerEntries(book)).single.syncState, MangaTrackerSyncState.unknown);
+    missing = true;
+    expect((await workspace.syncTrackerEntry(book, _ani)).outcome, MangaWriteOutcome.unknown);
+    expect((await workspace.trackerEntries(book)).single.syncState, MangaTrackerSyncState.unknown);
+    missing = false;
+    values['private'] = true;
+    expect(await workspace.flushTrackerIntents(), 1);
+    expect((await workspace.trackerEntries(book)).single.private, isTrue);
+    expect(writes, 1);
+  });
 
   for (final (provider, host, auth) in [
     (_ani, 'graphql.anilist.co', 'https://anilist.co/api/v2/oauth/authorize'),

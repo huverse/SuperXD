@@ -180,6 +180,29 @@ void main() {
     expect((await db.pendingTrackerIntents()).single.targetChapter, 2);
   });
 
+  test('旧追踪意向升级保留进度，日期待核对跨重开和后续阅读，核实后只余较高进度', () async {
+    await db.saveMaintenancePreferences(const MangaMaintenancePreferences(autoTrack: true));
+    await bind(MangaTrackerProvider.aniList);
+    final id = MangaTrackerProvider.aniList.syncId;
+    await db.upsertTrackerIntent(mangaId, id, 2);
+    await db.raw.execute('ALTER TABLE manga_track_intent DROP COLUMN verification');
+    await db.raw.setVersion(15);
+    await db.close();
+    await db.open(mustExist: true);
+    expect((await db.trackerIntent(mangaId, id))!.targetChapter, 2);
+    const MangaTrackerVerification expected = (
+      chapter: 3, start: '', finish: '2026-01-03', private: true, score: 80, status: 1,
+    );
+    await db.upsertTrackerIntent(mangaId, id, 3, state: MangaTrackerSyncState.unknown, verification: expected);
+    await db.close();
+    await db.open(mustExist: true);
+    await read(await chapter(4), completed: true);
+    expect((await db.trackerIntent(mangaId, id))!.verification, expected);
+    await db.clearTrackerIntent(mangaId, id, throughChapter: 3, verified: true);
+    final remaining = (await db.trackerIntent(mangaId, id))!;
+    expect((remaining.state, remaining.targetChapter, remaining.verification), (MangaTrackerSyncState.pending, 4, null));
+  });
+
   test('追踪只排入直连服务，合并保持最远章号与待核对，重绑或解绑清除旧目标', () async {
     await db.saveMaintenancePreferences(const MangaMaintenancePreferences(autoTrack: true));
     for (final provider in MangaTrackerProvider.values) {

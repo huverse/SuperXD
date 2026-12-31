@@ -12,6 +12,7 @@ import 'package:superxd/domain/manga_challenge.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_plugin_models.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
+import 'package:superxd/domain/manga_settings_models.dart';
 import 'package:superxd/domain/manga_workspace_port.dart';
 import 'package:superxd/gateway/manga/manga_gateway_workspace.dart';
 import 'package:superxd/local/manga_remote_vault.dart';
@@ -318,6 +319,45 @@ void main() {
     } finally {
       reply.complete(http.Response('', 401));
     }
+  });
+
+  test('并发一，改名回执丢失期间前章结束，解除冻结立即调度排队章', () async {
+    final vault = _Vault();
+    final started = Completer<void>(), release = Completer<void>();
+    const wait = Duration(seconds: 10);
+    final workspace = await gateway(vault, MockClient((request) async {
+      if (request.url.path.endsWith('/books')) {
+        return http.Response('{"content":[{"id":"a","name":"A","number":1},{"id":"b","name":"B","number":2}],"last":true}', 200);
+      }
+      if (request.url.path.endsWith('/pages')) return http.Response('[{"number":1}]', 200);
+      if (!started.isCompleted) started.complete();
+      await release.future.timeout(wait);
+      return http.Response.bytes(await File('test/fixtures/manga_native/page.png').readAsBytes(), 200);
+    }));
+    await workspace.saveModuleSettings(const MangaModuleSettings(downloadConcurrency: 1));
+    final old = _config(_secret);
+    await workspace.saveRemoteServer(old);
+    final id = await workspace.syncRemoteManga(old.instanceId, const MangaRemoteMangaItem(id: 's1', title: '星海'));
+    final chapters = await workspace.chapters(id);
+    await workspace.enqueueDownloads(chapters.map((c) => c.id).toList());
+    await started.future.timeout(wait);
+    final next = MangaRemoteServerConfig(
+      instanceId: old.instanceId, displayName: '新书库名', origin: old.origin, kind: old.kind,
+      username: old.username, authKind: old.authKind, secret: old.secret,
+    );
+    vault.failFinish = true;
+    try {
+      await expectLater(workspace.saveRemoteServer(next),
+          throwsA(isA<MangaRemoteException>().having((e) => e.code, 'code', MangaErrorCode.writeUnknown)));
+    } finally {
+      release.complete();
+    }
+    final frozen = await workspace.watchDownloads().firstWhere((tasks) => !tasks.first.running).timeout(wait);
+    expect(frozen.last.status, MangaDownloadStatus.queued);
+    vault.failFinish = false;
+    expect(await (workspace as MangaServerEditorPort).checkRemoteServer(next), isTrue);
+    final done = await workspace.watchDownloads().firstWhere((tasks) => !tasks.last.running).timeout(wait);
+    expect(done.last.status, MangaDownloadStatus.published);
   });
 
   test('只改显示名时写入回执丢失，批量重试保留原失败，核对成功后才放行', () async {

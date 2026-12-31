@@ -202,6 +202,30 @@ void main() {
     expect((await tester.resolve(runtime.manga.workspace.maintenancePreferences())).backupKeepCount, 5);
   });
 
+  check('同一查询在 840 与 839 间切换，左栏滚动位置与搜索焦点保留', (tester, runtime) async {
+    tester.view.physicalSize = const Size(840, 740);
+    await openHub(tester, runtime);
+    await search(tester, '阅读器');
+    final master = find.byKey(const ValueKey('manga-settings-master'));
+    final field = find.descendant(of: master, matching: find.byType(EditableText));
+    final scroll = find.descendant(of: master, matching: find.byWidgetPredicate(
+      (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+    ));
+    final focus = tester.widget<EditableText>(field).focusNode;
+    focus.requestFocus();
+    final position = tester.state<ScrollableState>(scroll).position;
+    expect(position.maxScrollExtent, greaterThan(160));
+    position.jumpTo(160);
+    await tester.pump();
+    for (final width in [839.0, 840.0]) {
+      tester.view.physicalSize = Size(width, 740);
+      await tester.pumpAndSettle();
+      expect(tester.state<ScrollableState>(scroll).position.pixels, 160);
+      expect(tester.widget<EditableText>(field).focusNode, same(focus));
+      expect(focus.hasFocus, isTrue);
+    }
+  });
+
   check('双栏左侧切换分区，右侧保留各自位置，写入后更新摘要', (tester, runtime) async {
     tester.view.physicalSize = const Size(840, 740);
     await openHub(tester, runtime);
@@ -249,7 +273,7 @@ void main() {
     await tester.pump();
     tester.view.physicalSize = const Size(839, 740);
     await tester.pump();
-    expect(master, findsNothing);
+    expect(tester.getSize(master).width, 620);
     expect(detail, findsNothing);
     tester.view.physicalSize = const Size(840, 740);
     await tester.see(detail);
@@ -271,7 +295,7 @@ void main() {
     expect(service.saving, isTrue);
     tester.view.physicalSize = const Size(839, 740);
     await tester.pump();
-    expect(master, findsNothing);
+    expect(tester.getSize(master).width, 620);
     expect(_row('仅 Wi-Fi 下载').hitTestable(), findsNothing);
     expect(_row('下载').hitTestable(), findsNothing);
     service.gate.complete();
@@ -330,7 +354,7 @@ void main() {
     await tester.tapWhenReady(find.descendant(of: sheet, matching: find.text('清空')));
     tester.view.physicalSize = const Size(839, 740);
     await tester.pump();
-    expect(master, findsNothing);
+    expect(tester.getSize(master).width, 620);
     expect(sheet, findsOneWidget);
     expect((await tester.resolve(workspace.moduleSettings())).defaultSourceLanguages, languages);
     await tester.tapWhenReady(find.descendant(of: sheet, matching: find.text('完成')));

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 
 import 'package:superxd/domain/campus_log.dart';
 import 'package:superxd/domain/manga_remote_models.dart';
@@ -93,7 +94,7 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
   // [人工决策-2026-12-31 22:31:56] 仅折叠本次进入时已结束的任务，之后新完成的留在原位。
   Set<int>? _initialFinished;
   bool _expanded = false;
-  ({int chapterId, int lock})? _dragging;
+  ({MangaDownloadTask task, int index, int lock})? _dragging;
   MangaDownloadQuotaUsage? _usage;
   bool _failed = false;
   _QueueAction? _operation;
@@ -107,6 +108,7 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
   void initState() {
     super.initState();
     widget.service.addListener(_checkRestore);
+    SemanticsBinding.instance.addSemanticsEnabledListener(_semanticsChanged);
     _bind(initial: true);
   }
 
@@ -118,6 +120,10 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
       widget.service.addListener(_checkRestore);
     }
     _checkRestore(initial: true);
+  }
+
+  void _semanticsChanged() {
+    if (mounted) setState(() {});
   }
 
   void _checkRestore({bool initial = false}) {
@@ -141,6 +147,7 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
   @override
   void dispose() {
     widget.service.removeListener(_checkRestore);
+    SemanticsBinding.instance.removeSemanticsEnabledListener(_semanticsChanged);
     unawaited(_watch?.cancel().catchError(_logError));
     super.dispose();
   }
@@ -384,12 +391,18 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
     });
   }
 
-  void _drop(int generation, List<MangaDownloadTask> visible, int from, int to) {
+  void _drop(int generation, List<MangaDownloadTask> visible, int from, int to, int lock) {
     final drag = _dragging;
     _dragging = null;
-    if (drag == null || !_canAct(generation, drag.lock) || from == to || from < 0 || to < 0 ||
-        from >= visible.length || to >= visible.length ||
-        visible[from].chapterId != drag.chapterId || visible[from].isFinished) {
+    if (!_canAct(generation, drag?.lock ?? lock) || from == to || from < 0 || to < 0 ||
+        from >= visible.length || to >= visible.length) {
+      return;
+    }
+    final task = visible[from];
+    if (!task.sameUnfinishedAs(_latest(task.chapterId)) || drag != null && !drag.task.sameUnfinishedAs(task)) return;
+    // 系统读屏动作直接调用 onReorderItem，没有指针起拖事件。
+    if (drag == null) {
+      unawaited(_reorder(generation, task.chapterId, delta: to - from));
       return;
     }
     // 拖动期间的发布也会留在可见列表。只计实际越过的未结束任务数。
@@ -398,7 +411,7 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
     for (var index = from + step; index != to + step; index += step) {
       if (!visible[index].isFinished) delta += step;
     }
-    if (delta != 0) unawaited(_reorder(generation, drag.chapterId, delta: delta));
+    if (delta != 0) unawaited(_reorder(generation, task.chapterId, delta: delta));
   }
 
   Future<void> _actions(BuildContext anchor, int generation, MangaDownloadTask task) async {
@@ -407,7 +420,8 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
     final service = _loadedService;
     final restore = _loadedRestore;
     final lock = service.lockRevision;
-    bool current() => _canAct(generation, lock) && task.sameTargetAs(_latest(id));
+    bool current({bool unfinished = false}) => _canAct(generation, lock) &&
+        (unfinished ? task.sameUnfinishedAs(_latest(id)) : task.sameTargetAs(_latest(id)));
     // 按书操作锁定书和图源。等待确认时发起章刚好发布，其他未结束章节仍须受理。
     int? activeChapter() {
       if (!_canAct(generation, lock)) return null;
@@ -447,7 +461,11 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
     );
     if (action == null || !mounted) return;
     final byBook = action == _TaskAction.bookTop || action == _TaskAction.bookBottom || action == _TaskAction.cancelBook;
-    final targetId = byBook ? activeChapter() : current() ? id : null;
+    final unfinished = switch (action) {
+      _TaskAction.cancel || _TaskAction.top || _TaskAction.bottom || _TaskAction.up || _TaskAction.down => true,
+      _ => false,
+    };
+    final targetId = byBook ? activeChapter() : current(unfinished: unfinished) ? id : null;
     if (targetId == null) return;
     switch (action) {
       case _TaskAction.detail:
@@ -474,7 +492,7 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
       case _TaskAction.cancel || _TaskAction.delete:
         final published = action == _TaskAction.delete;
         final ok = await confirmMangaRemoveDownload(context, published: published);
-        if (!ok || !current()) return;
+        if (!ok || !current(unfinished: !published)) return;
         await _run(generation, id, (workspace) async {
           if (published) {
             service.beginOfflineDelete();
@@ -797,30 +815,65 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
 
   Widget _list(List<MangaDownloadTask> tasks, {required bool reorderable}) {
     final generation = _generation;
-    final movable = tasks.where((t) => !t.isFinished).length;
+    final lock = _loadedService.lockRevision;
+    final movable = <int, int>{};
+    for (final task in tasks) {
+      if (!task.isFinished) movable[task.chapterId] = movable.length;
+    }
+    // SDK 会给每一行添加移动动作。混有常驻终态时，读屏列表只给未结束章提供相邻动作。
+    final accessible = MediaQuery.accessibleNavigationOf(context) || SemanticsBinding.instance.semanticsEnabled;
+    final mixed = reorderable && movable.length != tasks.length && accessible;
+    final drag = reorderable && !mixed && movable.length > 1;
     Widget row(BuildContext context, int index) {
       final task = tasks[index];
-      return CampusCardRow(
+      final card = CampusCardRow(
         key: ValueKey(task.chapterId),
         first: index == 0,
         last: index + 1 == tasks.length,
         child: Column(
           children: [
             if (index > 0) Divider(indent: CampusGap.large, height: 1, color: CampusPalette.of(context).outlineSubtle),
-            _task(generation, task, index, !task.isFinished && movable > 1),
+            _task(generation, task, index, !task.isFinished && drag),
           ],
         ),
+      );
+      if (!mixed || task.isFinished) return card;
+      final position = movable[task.chapterId]!;
+      final labels = WidgetsLocalizations.of(context);
+      VoidCallback move(int delta) => () {
+        if (_canAct(generation, lock) && task.sameUnfinishedAs(_latest(task.chapterId))) {
+          unawaited(_reorder(generation, task.chapterId, delta: delta));
+        }
+      };
+      return Semantics(
+        container: true,
+        customSemanticsActions: {
+          if (position > 0) ...{
+            CustomSemanticsAction(label: labels.reorderItemToStart): move(-movable.length),
+            CustomSemanticsAction(label: labels.reorderItemUp): move(-1),
+          },
+          if (position + 1 < movable.length) ...{
+            CustomSemanticsAction(label: labels.reorderItemDown): move(1),
+            CustomSemanticsAction(label: labels.reorderItemToEnd): move(movable.length),
+          },
+        },
+        child: card,
       );
     }
     return SliverPadding(
       padding: const EdgeInsets.symmetric(horizontal: CampusGap.large),
       sliver: CampusSliverCard(
-        sliver: reorderable
+        sliver: drag
             ? SliverReorderableList(
                 key: ValueKey('downloads-$generation'),
                 itemCount: tasks.length,
-                onReorderStart: (from) => _dragging = (chapterId: tasks[from].chapterId, lock: _loadedService.lockRevision),
-                onReorderItem: (from, to) => _drop(generation, tasks, from, to),
+                onReorderStart: (from) => _dragging = (task: tasks[from], index: from, lock: _loadedService.lockRevision),
+                onReorderEnd: (slot) {
+                  // 原位松手时 SDK 不会再发 onReorderItem，不能把下一次读屏操作误判为拖动。
+                  final from = _dragging?.index;
+                  if (from != null && (slot == from || slot == from + 1)) _dragging = null;
+                },
+                onReorderItem: (from, to) => _drop(generation, tasks, from, to, lock),
                 proxyDecorator: (child, _, _) => Material(
                   color: CampusPalette.of(context).surface,
                   borderRadius: BorderRadius.circular(CampusGap.section),
@@ -934,7 +987,10 @@ class _MangaDownloadsPageState extends State<MangaDownloadsPage> {
       child: SafeArea(
         bottom: false,
         child: Center(
-          child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 720), child: _body()),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 720),
+            child: ListenableBuilder(listenable: widget.service.lockChanges, builder: (_, _) => _body()),
+          ),
         ),
       ),
     ),

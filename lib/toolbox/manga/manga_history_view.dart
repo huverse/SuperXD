@@ -663,7 +663,7 @@ class MangaHistoryViewState extends State<MangaHistoryView> {
       runSpacing: CampusGap.small,
       children: [
         if (widget.bookCount > 0) mangaAction('去书架', CampusIcons.library, widget.onLibrary, primary: true),
-        mangaAction('导入本地漫画', CampusIcons.folder, () => importLocalManga(context, widget.service)),
+        mangaAction('导入本地漫画', CampusIcons.folder, () => importLocalManga(context, widget.service, serviceOf: () => widget.service)),
         mangaAction('接入图源', CampusIcons.compass, widget.onBrowse),
       ],
     ),

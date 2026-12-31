@@ -40,6 +40,7 @@ final class _UnconfirmedStorage extends Fake implements MangaExternalStoragePort
   final bool failRollback;
   final Completer<void>? release;
   final entered = Completer<void>();
+  final publishedPaths = <String>{};
   int writes = 0;
   int removals = 0;
   int size = 0;
@@ -49,11 +50,12 @@ final class _UnconfirmedStorage extends Fake implements MangaExternalStoragePort
       const MangaStorageLocation(mode: MangaStorageMode.external, bindingId: 'test');
 
   @override
-  Future<bool> exists(List<String> relativePath) async => writes > 0;
+  Future<bool> exists(List<String> relativePath) async => publishedPaths.contains(relativePath.join('/'));
 
   @override
   Future<void> writeFile(List<String> relativePath, File sourceFile) async {
     writes++;
+    publishedPaths.add(relativePath.join('/'));
     size = await sourceFile.length();
     if (!entered.isCompleted) entered.complete();
     await release?.future.timeout(_wait);
@@ -633,7 +635,7 @@ void main() {
       (MangaErrorCode.corrupt, MangaDownloadFailureReason.corrupt, '下载内容不完整或格式异常'),
       (MangaErrorCode.externalStorageUnavailable, MangaDownloadFailureReason.externalStorageUnavailable, '外部存储目录不可用，请检查授权'),
       (MangaErrorCode.conflict, MangaDownloadFailureReason.conflict, '外部目录已有同名章节'),
-      (MangaErrorCode.network, MangaDownloadFailureReason.other, '下载失败，请检查图源和剩余空间'),
+      (MangaErrorCode.network, MangaDownloadFailureReason.network, '网络连接失败，请检查网络后重试'),
     ];
     for (final (code, reason, message) in cases) {
       final status = code == MangaErrorCode.unauthorized ? MangaDownloadStatus.authRequired : MangaDownloadStatus.failed;
@@ -656,9 +658,10 @@ void main() {
     final retry = [
       MangaDownloadFailureReason.timeout.message,
       MangaDownloadFailureReason.corrupt.message,
-      MangaDownloadFailureReason.other.message,
+      MangaDownloadFailureReason.network.message,
     ];
     final skip = [
+      MangaDownloadFailureReason.other.message,
       MangaDownloadFailureReason.unauthorized.message,
       MangaDownloadFailureReason.challengeRequired.message,
       MangaDownloadFailureReason.noSpace.message,
@@ -743,6 +746,25 @@ void main() {
       await verify();
     });
   }
+
+  test('旧版外部改名后丢失回执，升级后 other 只能单项核对，批量重试不再写入', () async {
+    final storage = _UnconfirmedStorage(const MangaExternalWriteUnconfirmed());
+    await open(externalStorage: storage);
+    final chapter = (await seed()).single;
+    await run([chapter.id], target: MangaDownloadStatus.failed);
+    expect(storage.writes, 1);
+    // 旧版将丢失回执与断网写成同一提示，提供方仍保留原文件。
+    await reopenWith((db) => db.saveDownloadTasks([
+      storedTask(chapter, 0, error: '下载失败，请检查图源和剩余空间'),
+    ]), externalStorage: storage);
+    final task = (await workspace.downloads()).single;
+    expect(task.needsAttention, isTrue);
+    expect(task.failureReason, MangaDownloadFailureReason.other);
+    expect(task.canBatchRetry, isFalse);
+    await workspace.retryFailedDownloads();
+    expect((await workspace.downloads()).single.sameTargetAs(task), isTrue);
+    expect(storage.writes, 1);
+  });
 
   test('批量重试跳过凭据写入待核对的实例，撤销时不复活已取消任务', () async {
     await open();

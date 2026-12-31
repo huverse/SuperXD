@@ -21,15 +21,48 @@ import 'package:superxd/toolbox/manga/manga_chapter_download.dart' show mangaCan
 import 'package:superxd/toolbox/manga/manga_service.dart';
 import 'package:superxd/toolbox/manga/manga_ui.dart';
 
-typedef MangaBackupGuard = bool Function({bool restored, BuildContext? sheet});
+MangaBackupGuard mangaBackupGuard(BuildContext context, MangaService Function() serviceOf) =>
+    MangaBackupGuard._(context, serviceOf, serviceOf());
 
-/// 文件选择和预检都不延长解锁资格。弹层有自己的路由，恢复成功后只接受本次推进的修订。
-MangaBackupGuard mangaBackupGuard(BuildContext context, MangaService Function() serviceOf) {
-  final service = serviceOf();
-  final revision = service.restoreRevision;
-  final lock = service.lockRevision;
-  return ({bool restored = false, BuildContext? sheet}) => context.mounted && identical(service, serviceOf()) &&
-      mangaCanAct(sheet ?? context, service, restored ? revision + 1 : revision, lockRevision: lock);
+/// 普通确认严格绑定锁代次。只有系统选择器返回的文件允许在解锁后重新询问。
+final class MangaBackupGuard {
+  MangaBackupGuard._(this.context, this.serviceOf, this.service)
+      : revision = service.restoreRevision, _lock = service.lockRevision;
+
+  final BuildContext context;
+  final MangaService Function() serviceOf;
+  final MangaService service;
+  final int revision;
+  int _lock;
+
+  bool get sameLibrary => context.mounted && identical(service, serviceOf()) && service.restoreRevision == revision;
+
+  bool call({bool restored = false, BuildContext? sheet}) => context.mounted && identical(service, serviceOf()) &&
+      mangaCanAct(sheet ?? context, service, restored ? revision + 1 : revision, lockRevision: _lock);
+
+  Future<bool> acceptSelection({bool directory = false}) async {
+    if (call()) return true;
+    if (_lock != service.lockRevision && !service.lockedByBackground) return false;
+    if (!sameLibrary || !context.mounted || !await waitMangaForeground(context, service)) return false;
+    if (call()) return true;
+    if (!sameLibrary || !service.lockedByBackground || !context.mounted ||
+        !mangaCanAct(context, service, revision)) {
+      return false;
+    }
+    final lock = service.lockRevision;
+    final approved = await showCampusConfirm(
+      context,
+      title: directory ? '继续处理所选文件夹？' : '继续处理所选文件？',
+      message: '选择期间漫画已锁定，请重新确认后继续。',
+      action: '继续处理',
+    );
+    if (!approved || !sameLibrary || !context.mounted ||
+        !mangaCanAct(context, service, revision, lockRevision: lock)) {
+      return false;
+    }
+    _lock = lock;
+    return true;
+  }
 }
 
 Future<T?> withMangaSelection<T>(
@@ -115,8 +148,8 @@ class MangaImportOption extends StatelessWidget {
 }
 
 // [人工决策-2026-12-19 18:49:45] 书架空态直接选归档或图片，与更多里的导入共用文件选择、校验和临时副本回收。
-Future<String?> importLocalManga(BuildContext context, MangaService service) async {
-  final current = mangaBackupGuard(context, () => service);
+Future<String?> importLocalManga(BuildContext context, MangaService service, {MangaService Function()? serviceOf}) async {
+  final current = mangaBackupGuard(context, serviceOf ?? () => service);
   if (!current()) return null;
   final kind = await showCampusSheet<MangaImportKind>(
     context: context,
@@ -137,7 +170,7 @@ Future<String?> importLocalManga(BuildContext context, MangaService service) asy
   );
   if (kind == null || !context.mounted || !current()) return null;
   try {
-    return await importMangaFiles(context, service, kind, showProgress: true);
+    return await importMangaFiles(context, service, kind, showProgress: true, guard: current);
   } catch (error, stack) {
     if (context.mounted && current()) {
       showMangaError(context, error, stack, message: kind.failure(error));
@@ -154,13 +187,14 @@ Future<String?> importMangaFiles(
   MangaImportKind kind, {
   bool showProgress = false,
   MangaService Function()? serviceOf,
+  MangaBackupGuard? guard,
 }) async {
-  final current = mangaBackupGuard(context, serviceOf ?? () => service);
+  final current = guard ?? mangaBackupGuard(context, serviceOf ?? () => service);
   if (!current()) return null;
   final workspace = service.workspace;
 
   Future<MangaImportResult?> confirm(List<MangaPickedFile> files, [MangaPickedDirectory? directory]) async {
-    if (!current()) return null;
+    if (!await current.acceptSelection(directory: directory != null)) return null;
     final titles = await workspace.localMangaTitles();
     if (!context.mounted || !current()) return null;
     final fileNames = [for (final item in files) item.name];

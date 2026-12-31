@@ -156,7 +156,8 @@ Future<bool> confirmMangaDownloadRetry(
   if (!verify && reason != MangaDownloadFailureReason.unauthorized) {
     // 限流提示包含队列保存的冷却截止时间。其它原因只用领域枚举的固定文案。
     final message = reason == MangaDownloadFailureReason.rateLimited ? task.error : null;
-    return confirm('下载失败', message ?? reason.message, '重试下载');
+    final title = reason == MangaDownloadFailureReason.other ? '重试前请先核对外部目录' : '下载失败';
+    return confirm(title, message ?? reason.message, '重试下载');
   }
   final workspace = service.workspace;
   final instance = task.instanceId;

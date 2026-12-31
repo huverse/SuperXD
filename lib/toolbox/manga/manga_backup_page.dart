@@ -163,7 +163,7 @@ class _MangaBackupPageState extends State<_Backup> {
     final service = widget.service;
     final workspace = service.workspace;
     final backup = await withMangaSelection<MangaBackupPlan>(service, (files) async {
-      if (!current()) return null;
+      if (!await current.acceptSelection()) return null;
       return workspace.inspectBackup(files.single.file);
     });
     if (backup == null) return;
@@ -212,10 +212,11 @@ class _MangaBackupPageState extends State<_Backup> {
     if (options == null || !current()) return;
     setState(() => _backupResult = null);
     final uri = await widget.service.exportBackup(options);
-    if (!mounted || !current()) return;
+    // 交付已完成，同一书库保留卡片回执。前台授权仅控制即时提示。
+    if (!mounted || !current.sameLibrary) return;
     if (uri == null) {
       _backupResult = _exportSummary('系统未返回保存位置，请先核对导出目录');
-      showCampusToast(context, _backupResult!);
+      if (current()) showCampusToast(context, _backupResult!);
       return;
     }
     _backupResult = _exportSummary('已导出漫画备份');
@@ -226,14 +227,14 @@ class _MangaBackupPageState extends State<_Backup> {
       CampusOs.ohos => '已保存到系统下载目录',
       CampusOs.other => '已保存 .tachibk 文件',
     };
-    showCampusToast(context, _exportSummary(location));
+    if (current()) showCampusToast(context, _exportSummary(location));
   }
 
   // [人工决策-2026-12-24 17:20:00] 解密前说明选择顺序，预检后统一确认，摘要不匹配在同一处警告。
   Future<void> _sidecar(MangaBackupGuard current, {required bool export}) async {
     final service = widget.service;
     final workspace = service.workspace;
-    final secret = await showMangaSecretSheet(
+    Future<String?> authorize() => showMangaSecretSheet(
       context,
       title: export ? '加密侧车' : '解密侧车',
       label: '独立口令',
@@ -241,19 +242,27 @@ class _MangaBackupPageState extends State<_Backup> {
       allowSyncKey: true,
       display: widget.runtime.displayOrientation,
     );
+    final secretLock = service.lockRevision;
+    var secret = await authorize();
     if (!current() || secret == null) return;
-    final phrase = secret.isEmpty ? null : secret;
+    Future<bool> acceptSidecar() async {
+      if (!await current.acceptSelection()) return false;
+      if (service.lockRevision != secretLock) secret = await authorize();
+      return secret != null && current();
+    }
+    String? getPhrase() => secret!.isEmpty ? null : secret;
     if (export) {
       final delivered = await withMangaSelection<bool>(service, (files) async {
-        if (!current()) return null;
+        if (!await acceptSidecar()) return null;
+        final phrase = getPhrase();
         return await service.exportSidecar(files.single.file, passphrase: phrase, useSyncKey: phrase == null) != null;
       });
-      if (delivered == null || !current()) return;
+      if (delivered == null || !current.sameLibrary) return;
       if (delivered) _sidecarTime = _exportTime(sidecar: true);
       _sidecarResult = delivered ? '已导出加密侧车' : '系统未返回保存位置，请先核对导出目录';
     } else {
       final sha = await withMangaSelection<String>(service, (files) async {
-        if (!current()) return null;
+        if (!await current.acceptSelection()) return null;
         final plan = await workspace.inspectBackup(files.single.file);
         try {
           return plan.plan.input.sha256;
@@ -263,7 +272,8 @@ class _MangaBackupPageState extends State<_Backup> {
       });
       if (!current() || sha == null) return;
       final restored = await withMangaSelection<String>(service, (files) async {
-        if (!current()) return null;
+        if (!await acceptSidecar()) return null;
+        final phrase = getPhrase();
         final report = await workspace.inspectSidecar(
           files.single.file,
           passphrase: phrase,
@@ -297,7 +307,7 @@ class _MangaBackupPageState extends State<_Backup> {
       if (restored == null || !current(restored: true)) return;
       _sidecarResult = restored;
     }
-    if (mounted) showCampusToast(context, _sidecarResult!);
+    if (mounted && current(restored: !export)) showCampusToast(context, _sidecarResult!);
   }
 
   Future<void> _cardManager(MangaBackupGuard current) async {
@@ -327,7 +337,7 @@ class _MangaBackupPageState extends State<_Backup> {
         case _Action.sidecar || _Action.encrypt:
           await _sidecar(current, export: action == _Action.encrypt);
         case _Action.archive || _Action.directory || _Action.images:
-          final result = await importMangaFiles(context, widget.service, action.kind!, serviceOf: () => widget.service);
+          final result = await importMangaFiles(context, widget.service, action.kind!, guard: current);
           if (result != null && current()) _localResult = result;
       }
     } catch (error, stack) {
@@ -344,7 +354,7 @@ class _MangaBackupPageState extends State<_Backup> {
         showMangaError(context, error, stack, message: message);
       } else {
         campusLog('[Manga] action=${action.name} errorType=${error.runtimeType}\n$stack');
-        return;
+        if (!current.sameLibrary || action != _Action.export && action != _Action.encrypt) return;
       }
       if (action == _Action.backup || action == _Action.export) {
         _backupResult = message;
