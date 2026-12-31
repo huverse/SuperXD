@@ -88,6 +88,9 @@ class _Workspace extends Fake implements MangaWorkspacePort {
   Future<MangaBookReaderSettings> bookReaderSettings(int mangaId) async => book;
 
   @override
+  Future<void> saveBookReaderSettings(int mangaId, MangaBookReaderSettings value) async => book = value;
+
+  @override
   bool canReuseReaderPrefetch(MangaReaderChapterSession session) => !indexedDownloads.contains(session.chapter.id);
 
   @override
@@ -558,6 +561,26 @@ void main() {
     await reader.close();
   });
 
+  testWidgets('调速入口只记录本章实际启动，暂停和失败留章保留，成功切章重置', (tester) async {
+    setupReader();
+    reader.toggleAutoScroll();
+    expect(reader.autoScrollUsed, isFalse);
+    await reader.load();
+    reader.toggleAutoScroll();
+    reader.pauseAutoScroll();
+    expect(reader.autoScrollUsed, isTrue);
+    workspace.indexedDownloads.add(3);
+    workspace.movedDownloads.add(3);
+    await reader.changeChapter(true);
+    expect(reader.session!.chapter.id, 2);
+    expect(reader.autoScrollUsed, isTrue);
+    workspace.movedDownloads.clear();
+    await reader.changeChapter(true);
+    expect(reader.session!.chapter.id, 3);
+    expect(reader.autoScrollUsed, isFalse);
+    await reader.close();
+  });
+
   testWidgets('自动翻页采用本书间隔，读到末章最后一页即停止', (tester) async {
     setupReader();
     workspace.lastChapter = true;
@@ -723,6 +746,47 @@ void main() {
     expect((await tester.resolve(db.history())).single.readDuration, greaterThan(0));
     expect(errors, isEmpty);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('恢复撤销在途邻章预读和排队的本书设置', (tester) async {
+    setupReader();
+    await reader.load();
+    workspace.blockedChapter = 3;
+    final pending = workspace.waitingForProgress = Completer<void>();
+    reader.reportAnchor(_anchor(4));
+    final progress = reader.flushProgress();
+    await reader.updateBook(reader.book.copyWith(autoScrollSeconds: 9));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(workspace.prefetched, [3]);
+    service.refresh(restored: true);
+    await tester.pump();
+    expect(workspace.canceledChapter, 3);
+    pending.complete();
+    await progress;
+    await reader.close();
+    expect(workspace.book.autoScrollSeconds, isNull);
+    expect(workspace.released, [2]);
+  });
+
+  testWidgets('恢复事务尚未返回时本书设置防抖到期，进锁复核代次后不得覆盖恢复结果', (tester) async {
+    setupReader();
+    await reader.load();
+    final restoreGate = Completer<void>();
+    final restoredBook = const MangaBookReaderSettings(autoScrollSeconds: 4);
+    await reader.updateBook(reader.book.copyWith(autoScrollSeconds: 9));
+    final restoring = service.restorePreferences(() async {
+      workspace.book = restoredBook;
+      await restoreGate.future;
+    });
+    // 240ms 防抖在恢复事务仍持锁、restoreRevision 尚未推进时到期。
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(reader.expired, isFalse);
+    restoreGate.complete();
+    await restoring;
+    await tester.pump();
+    await reader.close();
+    expect(workspace.book.autoScrollSeconds, 4);
+    expect(errors, isEmpty);
   });
 
   for (final restore in [true, false]) {

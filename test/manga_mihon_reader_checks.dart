@@ -17,7 +17,6 @@ import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
 import 'package:superxd/theme/campus_glass_controls.dart';
 import 'package:superxd/theme/campus_glass_menu.dart';
-import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_theme.dart';
 import 'package:superxd/theme/campus_transitions.dart';
@@ -543,12 +542,15 @@ void _checks() {
     await tester.see(find.text('星际航线'));
     final chapterRect = tester.getRect(find.text(chapters.first.name));
     expect(tester.getTopLeft(find.text('星际航线')).dy, lessThan(chapterRect.top));
-    // 章节切换小三角紧贴章名同行，避免悬空在书名右侧。
-    final headerButton = find.byTooltip('章节目录');
-    final chevronRect = tester.getRect(find.descendant(of: headerButton, matching: find.byIcon(CampusIcons.expand)));
-    expect((chevronRect.center.dy - chapterRect.center.dy).abs(), lessThanOrEqualTo(4));
-    expect(chevronRect.left - chapterRect.right, inInclusiveRange(0, 12));
-    await tester.tapWhenReady(headerButton);
+    final directory = find.byTooltip('章节目录');
+    expect(tester.getTopLeft(directory).dy, greaterThan(chapterRect.bottom));
+    expect(find.ancestor(of: find.text(chapters.first.name), matching: find.byType(InkWell)), findsNothing);
+    await tester.tap(find.text(chapters.first.name));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('章节目录'), findsNothing);
+    expect(reader.overlayVisible, isTrue);
+    expect(reader.pageIndex, 0);
+    await tester.tapWhenReady(directory);
     await tester.see(find.text('章节目录'));
     await tester.see(row(4));
     for (var i = 0; i < chapters.length; i++) {

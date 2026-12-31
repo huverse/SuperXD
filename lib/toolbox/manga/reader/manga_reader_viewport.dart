@@ -6,6 +6,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 
+import 'package:superxd/domain/manga_library_models.dart';
 import 'package:superxd/domain/manga_models.dart';
 import 'package:superxd/domain/manga_reader_geometry.dart';
 import 'package:superxd/domain/manga_reader_models.dart';
@@ -13,6 +14,7 @@ import 'package:superxd/theme/campus_icons.dart';
 import 'package:superxd/theme/campus_loading.dart';
 import 'package:superxd/theme/campus_palette.dart';
 import 'package:superxd/theme/campus_tokens.dart';
+import 'package:superxd/theme/campus_typesetting.dart';
 import 'package:superxd/theme/native_glass.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_controller.dart';
 import 'package:superxd/toolbox/manga/reader/manga_reader_layout.dart';
@@ -59,6 +61,9 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
     });
   late final _motion = AnimationController(vsync: this)..addListener(_motionTick);
   late ValueChanged<double> _applyMotion;
+  final _dragOffset = ValueNotifier(Offset.zero);
+  late final _rebound = AnimationController(vsync: this, duration: _turnDuration)..addListener(_reboundTick);
+  Offset _released = Offset.zero;
   Animation<Offset> _slide = const AlwaysStoppedAnimation(Offset.zero);
   double _lastScroll = 0;
   double _scaleStart = 1;
@@ -76,12 +81,19 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
   Offset _pinchFocus = Offset.zero;
   bool _pinching = false;
   bool _cancelled = false;
+  bool _gestureExpired = false;
+  (int, int)? _tapGeneration;
+  bool _animatePages = false;
+  MangaReadingMode? _gestureMode;
   bool _dragged = false;
   bool _canDragUp = false;
   bool _canDragDown = false;
+  bool _canFollowUp = false;
+  bool _canFollowDown = false;
   Duration? _lastDragTime;
   bool? _edge;
   int _generation = -1;
+  List<ReaderPagePlacement>? _pendingFrame;
   int _shownGeneration = -1;
   final _shown = <(int, PageHalf?)>{};
   int? _lastPage;
@@ -98,17 +110,20 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
     _shownGeneration = -1;
     _layout = MangaReaderLayout(_reader);
     _reader.onStep = _step;
-    _reader.addListener(_syncAuto);
-    _syncAuto();
+    _reader.addListener(_syncReader);
+    _syncReader();
   }
 
   void _detach(MangaReaderController reader) {
     reader.onStep = null;
-    reader.removeListener(_syncAuto);
+    reader.removeListener(_syncReader);
     _autoTicker.stop();
   }
 
-  Widget _retry(int index, Color background) {
+  // 文字直接落在纸面上。灰底 #777777 取黑色，白色在这档达不到 4.5:1。
+  Color _ink(Color background) => background.computeLuminance() < .18 ? Colors.white : Colors.black;
+
+  Widget _retry(int index, Color background, Size available) {
     final verify = widget.onVerify != null && _reader.pageChallenge(index) != null;
     final palette = CampusPalette.of(context);
     final dark = background.computeLuminance() <= .5;
@@ -118,22 +133,91 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
         : background.computeLuminance() <= .05
         ? Colors.white.withValues(alpha: .16)
         : Colors.black.withValues(alpha: .55);
-    return FilledButton.tonalIcon(
-      style: FilledButton.styleFrom(
-        foregroundColor: foreground,
-        iconColor: foreground,
-        backgroundColor: fill,
-      ),
-      onPressed: verify ? () => widget.onVerify!(index) : () => _reader.retryPage(index),
-      icon: CampusIcon(verify ? CampusIcons.web : CampusIcons.sync),
-      label: Text(verify ? '进行验证' : '重新加载'),
+    final message = '第${index + 1}页加载失败';
+    final action = verify ? '进行验证' : '重新加载';
+    final icon = verify ? CampusIcons.web : CampusIcons.sync;
+    final labelStyle = Theme.of(context).textTheme.bodyMedium!.copyWith(color: _ink(background));
+    final buttonStyle = Theme.of(context).filledButtonTheme.style?.textStyle?.resolve(const {});
+    final height = math.max(kMinInteractiveDimension, campusTextHeight(context, action, style: buttonStyle) + 14);
+    final iconOnly = available.width < campusTextWidth(context, action, style: buttonStyle) + 56 ||
+        available.height < height;
+    final showLabel = available.width >= 160 && available.width >= campusTextWidth(context, message, style: labelStyle) &&
+        available.height >= height + CampusGap.medium + campusTextHeight(context, message, style: labelStyle);
+    final style = FilledButton.styleFrom(
+      foregroundColor: foreground,
+      iconColor: foreground,
+      backgroundColor: fill,
+      backgroundBuilder: (_, _, child) => child!,
+      fixedSize: iconOnly ? const Size.square(kMinInteractiveDimension) : null,
+      padding: iconOnly ? EdgeInsets.zero : null,
     );
+    void retry() {
+      if (verify) {
+        widget.onVerify!(index);
+      } else {
+        _reader.retryPage(index);
+      }
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      spacing: CampusGap.medium,
+      children: [
+        if (showLabel) ExcludeSemantics(child: Text(message, style: labelStyle)),
+        MergeSemantics(
+          child: Semantics(
+            label: message,
+            child: iconOnly
+                ? Tooltip(
+                    message: action,
+                    child: FilledButton.tonal(style: style, onPressed: retry, child: CampusIcon(icon)),
+                  )
+                : FilledButton.tonalIcon(style: style, onPressed: retry, icon: CampusIcon(icon), label: Text(action)),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Rect _indicatorBounds(ReaderPagePlacement page) {
+    final visible = page.bounds.intersect(Offset.zero & _layout.size);
+    final hinge = widget.hinge;
+    if (hinge == null || visible.right <= hinge.left || visible.left >= hinge.right) return visible;
+    // 单页和条漫仍可铺满画布，按钮选择可见交集中较宽的一侧。
+    return hinge.left - visible.left > visible.right - hinge.right
+        ? Rect.fromLTRB(visible.left, visible.top, hinge.left, visible.bottom)
+        : Rect.fromLTRB(hinge.right, visible.top, visible.right, visible.bottom);
+  }
+
+  Iterable<Widget> _indicators(Color bg) sync* {
+    final areas = <int, Rect>{};
+    for (final page in _layout.pages) {
+      if (!page.bounds.overlaps(Offset.zero & _layout.size)) continue;
+      final failed = _reader.pageFailed(page.index);
+      if (!failed && _ready(page)) continue;
+      final visible = _indicatorBounds(page);
+      // 两个半页可能同时入屏。只在能完整容纳触区的较大交集中呈现一次。
+      if (visible.isEmpty || visible.shortestSide < (failed ? kMinInteractiveDimension : 32)) continue;
+      final other = areas[page.index];
+      if (other == null || visible.width * visible.height > other.width * other.height) {
+        areas[page.index] = visible;
+      }
+    }
+    for (final MapEntry(key: index, value: visible) in areas.entries) {
+      yield Positioned.fromRect(
+        key: ValueKey(index),
+        rect: visible,
+        child: _reader.pageFailed(index)
+            ? ColoredBox(color: bg, child: Center(child: _retry(index, bg, visible.size)))
+            : Center(child: CampusLoader(size: 32, color: _ink(bg).withValues(alpha: .72))),
+      );
+    }
   }
 
   @override
   void didUpdateWidget(MangaReaderViewport oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (_reader != oldWidget.controller) {
+      _invalidateGesture();
       _detach(oldWidget.controller);
       _attach();
     }
@@ -146,6 +230,8 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
     _fling.dispose();
     _turn.dispose();
     _motion.dispose();
+    _rebound.dispose();
+    _dragOffset.dispose();
     _flash?.cancel();
     super.dispose();
   }
@@ -196,7 +282,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
   }
 
   void _onDoubleTap() {
-    if (_edge != null || _quickZoom || _consumeTap) return;
+    if (_edge != null || _quickZoom || _consumeTap || _gestureExpired) return;
     if (_consumedFirstTap) {
       _tapZone(_doubleTap);
       return;
@@ -207,6 +293,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
   }
 
   void _stopMotion() {
+    _clearFollow();
     _fling.stop();
     if (_turn.isAnimating) _turn.value = 1;
     if (_motion.isAnimating) {
@@ -219,7 +306,40 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
     }
   }
 
-  void _syncAuto() {
+  bool get _following => _dragOffset.value != Offset.zero || _rebound.isAnimating;
+
+  void _paintDrag(Offset value) {
+    if (_dragOffset.value == value) return;
+    _dragOffset.value = value;
+    if (value != Offset.zero) return;
+    // 归零只重绘，不一定重排。回弹被新指打断或手势转向也要重新核验，重排后由新一帧接管。
+    _scheduleSubmit();
+  }
+
+  void _clearFollow() {
+    _rebound.stop();
+    _paintDrag(Offset.zero);
+  }
+
+  void _invalidateGesture() {
+    _tapGeneration = null;
+    _clearFollow();
+    if (_pointers > 0) _gestureExpired = true;
+  }
+
+  void _reboundTick() {
+    _paintDrag(_released * (1 - Curves.easeOutCubic.transform(_rebound.value)));
+    if (_rebound.isCompleted) _scheduleSubmit();
+  }
+
+  void _syncReader() {
+    // 改模式或跳页和抬手可以发生在同一帧，不能等到下一次排版才使旧手势失效。
+    if ((_pointers > 0 || _following || _tapGeneration != null) &&
+        (_reader.loading || _generation != _reader.jumpGeneration || _gestureMode != _reader.mode ||
+            (_animatePages && !_prefs.pageTransitions))) {
+      _invalidateGesture();
+      if (_reader.loading) _resetPull();
+    }
     if (_reader.continuousAutoScroll == _autoTicker.isActive) return;
     if (_reader.continuousAutoScroll) {
       _fling.stop();
@@ -245,9 +365,25 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
     if (distance < desired) _reader.pauseAutoScroll();
   }
 
+  // 按键或读屏接管后抬手不再回弹。先用真实边界判断能否跨章。
+  void _resetPull() {
+    if (!_layout.continuous || _layout.overscrollBeyondInline == 0) return;
+    setState(() {
+      _layout.setOverscroll(0);
+      _layout.layout(
+        _layout.size,
+        MediaQuery.devicePixelRatioOf(context),
+        hingeWidth: widget.hinge?.width ?? 0,
+        hingeLeft: widget.hinge?.left,
+      );
+    });
+  }
+
   void _step(bool forward, {bool edgeSwipe = false}) {
     _reader.hideOverlay();
+    _invalidateGesture();
     _stopMotion();
+    _resetPull();
     if (_edge == forward) {
       _reader.pauseAutoScroll();
       unawaited(_reader.changeChapter(forward));
@@ -267,7 +403,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
     if (animate && !_fling.isAnimating && !_motion.isAnimating) {
       // 只平移新画面的绘制层，不为过渡额外固定上一组瓦片。
       // 竖向折痕两侧单独排版，沿折痕移动，避免过渡时把内容推入另一屏。
-      final from = _layout.vertical || (widget.hinge != null && MangaReaderLayout.usesDoublePages(_reader, _layout.size))
+      final from = _layout.vertical || widget.hinge != null
           ? Offset(0, forward ? .1 : -.1)
           : Offset(forward != _layout.rtl ? .1 : -.1, 0);
       _slide = Tween(begin: from, end: Offset.zero).chain(CurveTween(curve: Curves.easeOutCubic)).animate(_turn);
@@ -295,7 +431,10 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
   bool get _consumeTap => _stoppedFlingOnDown || _consumedAutoScrollTap;
 
   void _tap(TapUpDetails details) {
-    if (!_dragged && !_quickCandidate && !_consumeTap) _tapZone(details.localPosition);
+    // 双击识别窗口内即使已经抬手，跳页、换章或重排也要作废这次单击。
+    if (_tapGeneration != (_reader.jumpGeneration, _layout.generation)) return;
+    _tapGeneration = null;
+    if (!_gestureExpired && !_dragged && !_quickCandidate && !_consumeTap) _tapZone(details.localPosition);
   }
 
   void _tapZone(Offset tap) {
@@ -316,7 +455,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
   }
 
   void _longPress(LongPressStartDetails details) {
-    if (_quickCandidate || _quickZoom || _consumeTap) return;
+    if (_gestureExpired || _quickCandidate || _quickZoom || _consumeTap) return;
     for (final page in _layout.pages) {
       if (page.bounds.contains(details.localPosition) && _allowPageActions(page)) {
         widget.onPageActions(page.index);
@@ -331,6 +470,8 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
   void _pointerDown(PointerDownEvent event) {
     _quickZoom = false;
     if (++_pointers > 1) {
+      _clearFollow();
+      _cancelled = true;
       _quickCandidate = false;
       _dragged = true;
       _reader.hideOverlay();
@@ -338,6 +479,9 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
       return;
     }
     _down = event.localPosition;
+    _gestureMode = _reader.mode;
+    _tapGeneration = (_reader.jumpGeneration, _layout.generation);
+    _gestureExpired = _reader.loading || _generation != _reader.jumpGeneration;
     _dragged = false;
     _cancelled = false;
     _stoppedFlingOnDown = _layout.continuous && _fling.isAnimating;
@@ -349,6 +493,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
   }
 
   void _pointerMove(PointerMoveEvent event) {
+    if (_gestureExpired) return;
     final delta = event.localPosition - _down;
     // 缩放识别器的接管阈值高于阅读栏收起阈值。
     if (!_dragged && delta.distance > 10) {
@@ -372,11 +517,12 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
   void _pointerEnd(PointerEvent event) {
     _pointers--;
     // 捏合后剩余的一指可继续平移，不能将两指的间距当成翻页位移。
-    _cancelled |= _pointers > 0 || event is PointerCancelEvent;
+    _cancelled |= _gestureExpired || _pointers > 0 || event is PointerCancelEvent;
     _lastUp = _cancelled || _dragged || _pointers > 0 ? null : event.localPosition;
     _quickCandidate = false;
+    if (_cancelled) _clearFollow();
     if (_pointers == 0 && _layout.completed) setState(() {});
-    if (_quickZoom) {
+    if (_quickZoom && !_gestureExpired) {
       final target = _layout.zoom.clamp(_layout.settledMinZoom, _layout.settledMaxZoom);
       if (target != _layout.zoom) _zoomTo(target, _doubleTap, _springDuration);
     }
@@ -386,6 +532,8 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
     // 分页只在手势开始时已经抵达边缘才允许拖动翻页。
     _canDragUp = _layout.vertical ? _layout.atBottom : _layout.atRight;
     _canDragDown = _layout.vertical ? _layout.atTop : _layout.atLeft;
+    _canFollowUp = _canDragUp && !_layout.willPan(!_layout.rtl);
+    _canFollowDown = _canDragDown && !_layout.willPan(_layout.rtl);
   }
 
   void _start(ScaleStartDetails details) {
@@ -397,7 +545,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
   }
 
   void _update(ScaleUpdateDetails details) {
-    if (_quickZoom) return;
+    if (_gestureExpired || _quickZoom || _consumedAutoScrollTap) return;
     _pinching |= details.pointerCount > 1 || (details.scale - 1).abs() > .02;
     _drag = _pointers == 0 ? _drag + details.focalPointDelta : details.localFocalPoint - _down;
     if (_pinching || _drag.distance > 10) _reader.hideOverlay();
@@ -409,6 +557,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
       _velocity = -details.focalPointDelta.dy * Duration.microsecondsPerSecond / (now - last).inMicroseconds;
     }
     if (_pinching) {
+      _clearFollow();
       _pinchFocus = details.localFocalPoint;
       setState(
         () => _layout.move(
@@ -418,13 +567,28 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
           elastic: true,
         ),
       );
-    } else if (_layout.continuous || _layout.tallContent || _layout.wideContent) {
+    } else if (!_followDrag() && (_layout.continuous || _layout.tallContent || _layout.wideContent)) {
       setState(() => _layout.move(details.focalPointDelta, elastic: true));
     }
   }
 
+  // [人工决策-2026-12-30 22:21:23] 分页沿主轴跟随手指位移的 35%，最多 48dp，仅平移绘制层。
+  bool _followDrag() {
+    if (_layout.continuous || !_animatePages || _layout.zoom != 1 || _cancelled || _quickCandidate) return false;
+    final main = _layout.vertical ? _drag.dy : _drag.dx;
+    final cross = _layout.vertical ? _drag.dx : _drag.dy;
+    final fromEdge = main < 0 ? _canFollowUp : _canFollowDown;
+    if (!fromEdge || main.abs() <= cross.abs() || _layout.willPan((main < 0) != _layout.rtl)) {
+      _paintDrag(Offset.zero);
+      return false;
+    }
+    final distance = (main * .35).clamp(-48.0, 48.0);
+    _paintDrag(_layout.vertical ? Offset(0, distance) : Offset(distance, 0));
+    return true;
+  }
+
   void _end(ScaleEndDetails details) {
-    if (_quickZoom) return;
+    if (_gestureExpired || _quickZoom || _consumedAutoScrollTap) return;
     // ScaleGestureRecognizer 在第一根手指抬起时结束本次缩放。
     if (_pinching) {
       final target = _layout.zoom.clamp(_layout.settledMinZoom, _layout.settledMaxZoom);
@@ -454,9 +618,12 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
       }
       return;
     }
-    if (_cancelled || (_edge == null && !fromEdge) || main.abs() <= cross.abs()) return;
-    if (main.abs() > 44 || velocity.abs() > 500) {
+    if (!_cancelled && (_edge != null || fromEdge) && main.abs() > cross.abs() &&
+        (main.abs() > 44 || velocity.abs() > 500)) {
       _step((main < 0) != _layout.rtl, edgeSwipe: _layout.zoom > 1);
+    } else if (_dragOffset.value != Offset.zero) {
+      _released = _dragOffset.value;
+      unawaited(_rebound.forward(from: 0));
     }
   }
 
@@ -505,8 +672,20 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
     return _layout.continuous || pages.every((page) => _shown.contains((page.index, page.half)));
   }
 
+  void _scheduleSubmit() {
+    final pages = _layout.pages;
+    if (_pendingFrame == pages) return;
+    _pendingFrame = pages;
+    final generation = _generation;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_pendingFrame != pages) return;
+      _pendingFrame = null;
+      _submit(pages, generation);
+    });
+  }
+
   void _submit(List<ReaderPagePlacement> pages, int generation) {
-    if (!mounted || _edge != null || _reader.jumpGeneration != generation ||
+    if (!mounted || _reader.loading || _reader.failed || _edge != null || _reader.jumpGeneration != generation ||
         _layout.pages != pages || _reader.session == null) {
       return;
     }
@@ -518,8 +697,8 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
       visible.update(page.index, (prior) => [...prior, ...page.tiles], ifAbsent: () => page.tiles);
     }
     _reader.requestTiles(visible, velocity: _velocity);
-    // 弹性位移不参与进度或完读，避免抬手切章时把临时拉伸位置写成续读锚点。
-    if (_layout.overscrollBeyondInline != 0) return;
+    // 跟手、回弹和弹性位移期间只调度瓦片。在 _shown 记曝光前拦住，避免误触发读后删除。
+    if (_following || _layout.overscrollBeyondInline != 0) return;
     final completed = _canComplete(pages);
     final focus = _layout.visibleFocus;
     _reader.showPage(focus.index, completed: !_layout.canAdvance);
@@ -539,144 +718,179 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
     );
   }
 
-  Widget _transition(bool forward, Color bg) {
+  ButtonStyle _edgeButtonStyle(Color bg, {bool primary = false}) {
+    final ink = _ink(bg);
+    final pale = bg.computeLuminance() < .5 ? Colors.white.withValues(alpha: .16) : Colors.black.withValues(alpha: .09);
+    return FilledButton.styleFrom(
+      foregroundColor: primary ? bg : ink,
+      iconColor: primary ? bg : ink,
+      backgroundColor: primary ? ink : pale,
+      // 主题的色调胶囊会盖住指定的纸面配色。
+      backgroundBuilder: (_, _, child) => child!,
+    );
+  }
+
+  Widget _enterChapter(bool forward, Color bg, {bool primary = false}) => FilledButton.icon(
+    style: _edgeButtonStyle(bg, primary: primary),
+    onPressed: () {
+      _reader.hideOverlay();
+      unawaited(_reader.changeChapter(forward));
+    },
+    icon: CampusIcon(forward ? CampusIcons.next : CampusIcons.previous),
+    label: Text(forward ? '进入下一章' : '进入上一章'),
+  );
+
+  Widget _chapterSummary(String title, MangaChapterRecord chapter, Color ink) {
+    final group = chapter.scanlatorLabel;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      spacing: CampusGap.tight,
+      children: [
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: CampusGap.tight,
+          children: [
+            Text(title),
+            if (_reader.session!.offlineChapterIds.contains(chapter.id))
+              CampusIcon(CampusIcons.download, size: 18, color: ink, semanticLabel: '已离线'),
+          ],
+        ),
+        Text(
+          chapter.name,
+          textAlign: TextAlign.center,
+          style: const TextStyle(fontSize: CampusFontSize.body, fontWeight: FontWeight.w600, height: 1.25),
+          maxLines: 3,
+          overflow: TextOverflow.ellipsis,
+        ),
+        if (group.isNotEmpty) Text(group, textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis),
+      ],
+    );
+  }
+
+  Widget _pagedTransition(bool forward, Color bg) {
     final session = _reader.session!;
     final chapter = forward ? session.next : session.previous;
     final missing = forward ? session.missingAfter : session.missingBefore;
-    final inline = _layout.continuous;
-    final compact = inline && forward && _prefs.showInfoBar;
-    final dark = bg.computeLuminance() < .18;
-    final ink = dark ? Colors.white : Colors.black;
-    final theme = Theme.of(context);
-    final next = forward ? '下一章' : '上一章';
-    final buttonStyle = FilledButton.styleFrom(
-      foregroundColor: ink,
-      iconColor: ink,
-      backgroundColor: ink.withValues(alpha: dark ? .16 : .09),
-    );
-    Widget badge(String text, {bool small = false}) => DecoratedBox(
-      decoration: ShapeDecoration(
-        color: ink.withValues(alpha: .06),
-        shape: StadiumBorder(side: BorderSide(color: ink.withValues(alpha: .14))),
-      ),
-      child: Padding(
-        padding: small
-            ? const EdgeInsets.symmetric(horizontal: CampusGap.small, vertical: CampusGap.hairline)
-            : const EdgeInsets.symmetric(horizontal: CampusGap.medium, vertical: CampusGap.small),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          spacing: CampusGap.small,
-          children: [
-            if (!small) CampusIcon(CampusIcons.info, size: 18, color: ink),
-            Flexible(child: Text(text, overflow: TextOverflow.ellipsis)),
-          ],
-        ),
-      ),
-    );
-    Widget line(String text) => Align(
-      alignment: inline ? Alignment.centerLeft : Alignment.center,
-      child: Text(
-        text,
-        style: const TextStyle(fontSize: CampusFontSize.body, fontWeight: FontWeight.w600),
-        maxLines: inline ? 1 : null,
-        overflow: inline ? TextOverflow.ellipsis : null,
-        textAlign: inline ? TextAlign.start : TextAlign.center,
-      ),
-    );
+    final ink = _ink(bg);
+    final pane = mangaReaderPane(_layout.size, widget.hinge);
     final content = Column(
       mainAxisSize: MainAxisSize.min,
-      spacing: compact ? CampusGap.tight : CampusGap.small,
+      spacing: CampusGap.section,
       children: [
-        if (chapter == null) ...[
-          badge(forward ? '后面没有章节了' : '前面没有章节了'),
-          const SizedBox(height: CampusGap.small),
-          line(forward ? '已读完：${session.chapter.name}' : '当前：'),
-          if (!forward) line('✓ ${session.chapter.name}'),
-        ] else ...[
-          if (!forward) line('$next：${chapter.name}'),
-          if (compact && missing > 0)
-            Row(
-              spacing: CampusGap.small,
-              children: [
-                Expanded(child: line('已完成：${session.chapter.name}')),
-                badge('中间缺少 $missing 章', small: true),
-              ],
-            )
-          else
-            line('${forward ? '已完成' : '当前'}：${session.chapter.name}'),
-          if (forward) line('$next：${chapter.name}'),
-          if (!compact && missing > 0) badge('中间缺少 $missing 章'),
-        ],
-        if (!inline || chapter != null)
-          Wrap(
-            spacing: CampusGap.medium,
-            runSpacing: CampusGap.small,
-            alignment: WrapAlignment.center,
+        _chapterSummary(forward ? '已读完' : '当前', session.chapter, ink),
+        if (chapter != null)
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            spacing: CampusGap.small,
             children: [
-              if (!inline)
-                FilledButton.tonalIcon(
-                  style: buttonStyle,
-                  onPressed: () => _step(!forward),
-                  icon: const CampusIcon(CampusIcons.back),
-                  label: const Text('返回本章'),
-                ),
-              if (chapter != null)
-                FilledButton.tonalIcon(
-                  style: buttonStyle,
-                  onPressed: () {
-                    _reader.hideOverlay();
-                    unawaited(_reader.changeChapter(forward));
-                  },
-                  icon: CampusIcon(forward ? CampusIcons.next : CampusIcons.previous),
-                  label: Text('进入$next'),
-                ),
+              _chapterSummary(forward ? '下一章' : '上一章', chapter, ink),
+              if (missing > 0) Text('中间缺少 $missing 章'),
             ],
-          ),
-        if (inline && chapter != null)
-          Text(
-            _layout.overscrollBeyondInline.abs() > _chapterThreshold
-                ? '松手进入$next'
-                : forward ? '继续上拉进入下一章' : '继续下拉进入上一章',
-            style: TextStyle(color: ink.withValues(alpha: .78)),
-            overflow: TextOverflow.ellipsis,
-          ),
+          )
+        else
+          Text(forward ? '后面没有章节了' : '前面没有章节了'),
+        Wrap(
+          spacing: CampusGap.medium,
+          runSpacing: CampusGap.small,
+          alignment: WrapAlignment.center,
+          children: [
+            FilledButton.tonalIcon(
+              style: _edgeButtonStyle(bg),
+              onPressed: () => _step(!forward),
+              icon: const CampusIcon(CampusIcons.back),
+              label: const Text('返回本章'),
+            ),
+            if (chapter != null) _enterChapter(forward, bg, primary: true),
+          ],
+        ),
       ],
     );
-    final card = Theme(
-      data: theme.copyWith(
-        colorScheme: theme.colorScheme.copyWith(
-          brightness: dark ? Brightness.dark : Brightness.light,
-          surface: bg,
-          onSurface: ink,
-        ),
+    return Material(
+      color: bg,
+      textStyle: Theme.of(context).textTheme.bodyMedium!.copyWith(color: ink),
+      child: Stack(
+        children: [
+          Positioned.fromRect(
+            rect: pane,
+            child: ClipRect(
+              child: SlideTransition(
+                position: _slide,
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 460),
+                    child: SingleChildScrollView(
+                      primary: false,
+                      padding: const EdgeInsets.all(CampusGap.large),
+                      child: content,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
-      child: Material(
-        color: bg,
-        textStyle: theme.textTheme.bodyMedium!.copyWith(color: ink, height: 1.2),
-        child: Align(
-          // 页尾提示靠近正文，停稳后留出底部手势区。
-          alignment: compact ? Alignment.topCenter : Alignment.center,
-          child: SingleChildScrollView(
-            primary: false,
-            padding: const EdgeInsets.symmetric(horizontal: CampusGap.section, vertical: CampusGap.small),
-            child: content,
+    );
+  }
+
+  Widget _inlineTransition(bool forward, Color bg) {
+    final session = _reader.session!;
+    final chapter = forward ? session.next : session.previous;
+    final missing = forward ? session.missingAfter : session.missingBefore;
+    final next = forward ? '下一章' : '上一章';
+    final ink = _ink(bg);
+    final pane = mangaReaderPane(_layout.size, widget.hinge);
+    Widget line(String label, String name) => Align(
+      alignment: Alignment.centerLeft,
+      child: Text(
+        '$label：$name',
+        style: const TextStyle(fontSize: CampusFontSize.body, fontWeight: FontWeight.w600),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+    );
+    return Positioned(
+      key: ValueKey(forward ? 'manga-reader-inline-footer' : 'manga-reader-inline-header'),
+      left: pane.left,
+      width: pane.width,
+      top: forward ? _layout.inlineFooterTop : _layout.inlineHeaderTop,
+      height: MangaReaderLayout.inlineEdgeHeight,
+      child: MediaQuery.withClampedTextScaling(
+        maxScaleFactor: 1.3,
+        child: Material(
+          color: bg,
+          textStyle: Theme.of(context).textTheme.bodyMedium!.copyWith(color: ink, height: 1.2),
+          child: Align(
+            alignment: forward && _prefs.showInfoBar ? Alignment.topCenter : Alignment.center,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: CampusGap.large, vertical: CampusGap.small),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                spacing: CampusGap.tight,
+                children: [
+                  if (!forward && chapter != null) line(next, chapter.name),
+                  line(forward ? '已读完' : '当前', session.chapter.name),
+                  if (chapter == null)
+                    Text(forward ? '后面没有章节了' : '前面没有章节了')
+                  else ...[
+                    if (forward) line(next, chapter.name),
+                    if (missing > 0) Text('中间缺少 $missing 章', maxLines: 1, overflow: TextOverflow.ellipsis),
+                    _enterChapter(forward, bg),
+                    Text(
+                      _layout.overscrollBeyondInline.abs() > _chapterThreshold
+                          ? '松手进入$next'
+                          : forward ? '继续上拉进入下一章' : '继续下拉进入上一章',
+                      style: TextStyle(color: ink),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ],
+              ),
+            ),
           ),
         ),
       ),
-    );
-    if (!inline) {
-      return ColoredBox(
-        color: bg,
-        child: SlideTransition(position: _slide, child: card),
-      );
-    }
-    return Positioned(
-      key: ValueKey(forward ? 'manga-reader-inline-footer' : 'manga-reader-inline-header'),
-      left: 0,
-      right: 0,
-      top: forward ? _layout.inlineFooterTop : _layout.inlineHeaderTop,
-      height: MangaReaderLayout.inlineEdgeHeight,
-      child: MediaQuery.withClampedTextScaling(maxScaleFactor: 1.3, child: card),
     );
   }
 
@@ -698,6 +912,8 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
     final size = constraints.biggest;
     if (_reader.session == null || size.isEmpty) return const SizedBox.shrink();
     final generation = _reader.jumpGeneration;
+    final previousLayout = _layout.generation;
+    final animate = _prefs.pageTransitions && !MediaQuery.disableAnimationsOf(context);
     if (_generation != generation) {
       _fling.stop();
       _motion.stop();
@@ -721,10 +937,15 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
       hingeLeft: widget.hinge?.left,
       focusJumpInSpread: _reader.focusJumpInSpread,
     );
+    if (_layout.generation != previousLayout || _animatePages != animate || _reader.loading) {
+      _invalidateGesture();
+      _slide = const AlwaysStoppedAnimation(Offset.zero);
+      _turn.stop();
+    }
+    _animatePages = animate;
     if (_layout.continuous) _edge = null;
     final pages = _layout.pages;
-    final indicators = <int>{};
-    if (_edge == null) WidgetsBinding.instance.addPostFrameCallback((_) => _submit(pages, generation));
+    if (_edge == null) _scheduleSubmit();
     final focus = _layout.visibleFocus;
     final bothVisible = !_layout.continuous &&
         pages.length == 2 &&
@@ -758,7 +979,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
           onScaleEnd: _end,
           onLongPressStart: _prefs.longTapMenu ? _longPress : null,
           child: _edge != null
-              ? _transition(_edge!, bg)
+              ? _pagedTransition(_edge!, bg)
               : ColoredBox(
                   color: bg,
                   child: Stack(
@@ -773,6 +994,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
                               painter: MangaReaderPainter(
                                 controller: _reader,
                                 pages: pages,
+                                drag: _dragOffset,
                                 baseImage: _reader.baseImage,
                                 baseSpec: _reader.baseSpec,
                                 fallbackTiles: _reader.paintFallback,
@@ -788,8 +1010,8 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
                             color: Colors.black.withValues(alpha: (-_prefs.brightness).clamp(0, .75)),
                           ),
                         ),
-                      if (_layout.continuous && _layout.inInlineHeader) _transition(false, bg),
-                      if (_layout.continuous && _layout.inInlineFooter) _transition(true, bg),
+                      if (_layout.continuous && _layout.inInlineHeader) _inlineTransition(false, bg),
+                      if (_layout.continuous && _layout.inInlineFooter) _inlineTransition(true, bg),
                       if (bothVisible)
                         for (final page in pages)
                           if (_allowPageActions(page))
@@ -802,21 +1024,7 @@ class _MangaReaderViewportState extends State<MangaReaderViewport> with TickerPr
                                 onLongPressHint: '页面操作',
                               ),
                             ),
-                      for (final page in pages)
-                        if (page.bounds.overlaps(Offset.zero & size) &&
-                            (_reader.pageFailed(page.index) || !_ready(page)) && indicators.add(page.index))
-                          Positioned.fromRect(
-                            key: ValueKey(page.index),
-                            rect: page.bounds.intersect(Offset.zero & size),
-                            child: Center(
-                              child: _reader.pageFailed(page.index)
-                                  ? _retry(page.index, bg)
-                                  : CampusLoader(
-                                      size: 32,
-                                      color: (bg.computeLuminance() > .5 ? Colors.black : Colors.white).withValues(alpha: .72),
-                                    ),
-                            ),
-                          ),
+                      ..._indicators(bg),
                       if (_flash != null) const IgnorePointer(child: ColoredBox(color: Colors.white)),
                     ],
                   ),

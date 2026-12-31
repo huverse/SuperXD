@@ -411,6 +411,12 @@ abstract interface class MangaWorkspacePort
     int offset = 0,
     int limit = 100,
   });
+  /// 与 [chapters] 同序的零基位置和筛选后总数。章节不在结果中时 rank 为 null。
+  Future<({int? rank, int total})> chapterRank(
+    int mangaId,
+    int chapterId, {
+    MangaChapterFilter filter = const MangaChapterFilter(),
+  });
   /// 入架时可同时覆盖分类。null 保持原分类，空集合表示默认分类。
   Future<void> setFavorite(Set<int> mangaIds, bool favorite, {Set<int>? categoryIds});
   Future<void> setNotes(int mangaId, String notes);

@@ -422,14 +422,16 @@ Future<T?> pushMangaPrivate<T>(BuildContext context, DisplayOrientationPort? dis
 }
 
 class MangaSheet extends StatelessWidget {
-  const MangaSheet({super.key, required this.title, this.leading, required this.child});
+  const MangaSheet({super.key, required this.title, this.leading, required this.child, this.initialMaxFraction = .62});
 
   final String title;
   final Widget? leading;
   final Widget child;
+  final double initialMaxFraction;
 
   @override
   Widget build(BuildContext context) => CampusSheetPanel(
+    initialMaxFraction: initialMaxFraction,
     child: Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,

@@ -1095,6 +1095,43 @@ void main() {
       displayName: '样本库',
     );
 
+    test('章节排位与四种双向排序一致，过滤、跨书及不存在的目标保留实际总数', () async {
+      final id = await _seed(db, '目录');
+      final other = (await db.chapters(await _seed(db, '别册'))).first.id;
+      final rows = await db.chapters(id, filter: const MangaChapterFilter(sort: MangaChapterSort.number));
+      final middle = rows[1].id;
+      // 各排序键均有同值项，且四种次序各异，倒序必须连同 ID 一起反转。
+      await db.raw.update('chapter', {'source_order': 0, 'chapter_number': 1}, where: 'id=?', whereArgs: [middle]);
+      await db.raw.update('chapter', {'date_upload': 300}, where: 'id=?', whereArgs: [rows.first.id]);
+      await db.raw.update('chapter', {'date_fetch': 10}, where: 'id=?', whereArgs: [rows.last.id]);
+      await db.setChapter(middle, read: true, bookmark: true);
+      await db.setExcludedScanlators(id, {'甲'});
+      Future<void> compare(MangaChapterFilter filter) async {
+        final ids = (await db.chapters(id, filter: filter)).map((c) => c.id).toList();
+        for (final target in [...rows.map((c) => c.id), other, -1]) {
+          final index = ids.indexOf(target);
+          expect(
+            await db.chapterRank(id, target, filter: filter),
+            (rank: index < 0 ? null : index, total: ids.length),
+            reason: '${filter.sort} descending=${filter.descending} id=$target',
+          );
+        }
+      }
+
+      for (final sort in MangaChapterSort.values) {
+        for (final descending in [false, true]) {
+          await compare(MangaChapterFilter(sort: sort, descending: descending, includeExcluded: true, skipDuplicates: true));
+          await compare(MangaChapterFilter(sort: sort, descending: descending));
+        }
+      }
+      await compare(const MangaChapterFilter(skipRead: true));
+      await compare(const MangaChapterFilter(unread: MangaFilter.exclude, bookmarked: MangaFilter.include));
+      await compare(const MangaChapterFilter(bookmarked: MangaFilter.exclude));
+      await compare(const MangaChapterFilter(unread: MangaFilter.include, bookmarked: MangaFilter.include));
+      await db.setExcludedScanlators(id, {'', '甲', '乙'});
+      expect(await db.chapterRank(id, middle), (rank: null, total: 0));
+    });
+
     test('多书未读下载按选择与章号排序，跳过本地、队列、离线、锁定和未授权的章节', () async {
       await db.saveRemoteServer(remote);
       final local = await _seed(db, '本地书');
@@ -1243,6 +1280,7 @@ void main() {
         MangaReaderPageDescriptor(pageIndex: 0), MangaReaderPageDescriptor(pageIndex: 1),
       ]);
       expect((session.previous!.id, session.next!.id), (first, chapters[3].id));
+      expect(session.offlineChapterIds, {first, second, chapters[3].id});
       await db.setChapter(second, read: true);
       expect((await db.manga(id))!.resume!.chapterId, chapters[3].id);
       await db.setChapter(chapters[3].id, read: true);
