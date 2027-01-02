@@ -113,6 +113,7 @@ abstract final class CampusIcons {
   static const exportCalendar = LucideIcons.calendarArrowUp;
   static const parse = LucideIcons.wandSparkles;
   static const termStart = LucideIcons.calendar1;
+  static const leave = LucideIcons.calendarClock;
   static const jumpToday = LucideIcons.locateFixed;
   static const locateMe = LucideIcons.navigation;
   static const fullscreen = LucideIcons.maximize2;

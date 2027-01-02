@@ -5,7 +5,11 @@ import 'package:superxd/domain/anime_models.dart';
 import 'package:superxd/domain/feature_flags.dart';
 import 'package:superxd/domain/share_card.dart';
 import 'package:superxd/theme/campus_icons.dart';
+import 'package:superxd/toolbox/chaoxing/chaoxing_http.dart';
 import 'package:superxd/toolbox/chaoxing/chaoxing_page.dart';
+import 'package:superxd/toolbox/leave/leave_models.dart';
+import 'package:superxd/toolbox/leave/leave_page.dart';
+import 'package:superxd/toolbox/leave/leave_service.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_shared_list_page.dart';
 import 'package:superxd/toolbox/cinema/anime/anime_shell_page.dart';
 import 'package:superxd/toolbox/cinema/cinema_shell.dart';
@@ -53,6 +57,17 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
     builder: (context) => ChaoxingPage(runtime: runtime),
     openService: ChaoxingService.open,
     clearedData: '学习通账号、密码、收藏位置与设置（再用要重新登录）',
+  ),
+  ToolboxModule(
+    id: LeaveService.serviceId,
+    name: '学习通请假',
+    icon: CampusIcons.leave,
+    builder: (context) => LeavePage(
+      runtime: runtime,
+      readChaoxingSession: () => _readLocalChaoxingSession(runtime),
+    ),
+    openService: LeaveService.open,
+    clearedData: '超星 OA 登录凭据、学籍缓存、默认参数与提交记录',
   ),
   // [人工决策-2026-10-19 23:35:59] 新增快递工具（拼多多身份码与快递查询）：用户选定照做并接受公开仓库接入私有接口的风险、
   // 由移交 SDK 源码改造进 lib/toolbox/express（不原样引入）、复用项目已有 http 与 pretty_qr_code 只补 webview_flutter 与 barcode_widget。
@@ -179,3 +194,28 @@ List<ToolboxModule> toolboxCatalog(ToolboxRuntime runtime) => [
     ],
   ),
 ];
+
+Future<LeaveLocalChaoxingSession?> _readLocalChaoxingSession(ToolboxRuntime runtime) async {
+  try {
+    final chaoxing = await runtime.service<ChaoxingService>(ChaoxingService.serviceId);
+    final records = await chaoxing.accounts.list();
+    final own = records.where((record) => !record.isOtherUser).toList();
+    if (own.isEmpty) return null;
+    final primary = own.where((record) => !record.sessionExpired).firstOrNull ?? own.first;
+    final rawCookies = await chaoxing.accounts.vault.readCookies(primary.phoneNumber);
+    final encryptedPassword = await chaoxing.accounts.vault.readPassword(primary.phoneNumber) ?? '';
+    final session = rawCookies == null ? const <String, String>{} : ChaoxingCookieJar(session: rawCookies).session;
+    final cookieHeader = session.entries.map((entry) => '${entry.key}=${entry.value}').join('; ');
+    final uid = primary.uid > 0 ? '${primary.uid}' : (primary.puid > 0 ? '${primary.puid}' : '');
+    if (cookieHeader.isEmpty && primary.name.isEmpty && encryptedPassword.isEmpty) return null;
+    return (
+      cookies: cookieHeader,
+      uid: uid,
+      name: primary.name,
+      phoneNumber: primary.phoneNumber,
+      encryptedPassword: encryptedPassword,
+    );
+  } catch (_) {
+    return null;
+  }
+}

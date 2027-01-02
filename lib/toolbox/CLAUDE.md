@@ -1,6 +1,6 @@
 # toolbox 百宝箱
 
-定位：设备级工具集，不需要教务登录，只依赖 domain 与 theme，不依赖教务相关的任何层，不读取教务凭据或 cookie；切换账号时下载任务不销毁。顶层模块包括视频解析与下载、学习通签到、快递（拼多多身份码与快递查询）、电影院、漫画、生活（校园生活服务的子模块列表，现在有住理生活与胖乖生活；电影院、生活与住理生活 11-27 起不经功能开关，胖乖生活保留默认开启的远程收回开关，人工决策见 domain/feature_flags.dart）与实验室（id lab，专门收纳测试性功能的子模块列表，本身不挂开关、一个看得见的实验子模块都没有时自动隐藏；当前子模块有手写文档 lab.panache，对接 Panache，开关 toolbox.lab.panache 默认开启、保留远程收回）。工具可以带子模块（规则见 toolbox_module.dart 的人工决策）。学习通的文件与规则在 chaoxing/CLAUDE.md，快递在 express/CLAUDE.md，电影院在 cinema/CLAUDE.md，漫画在 manga/CLAUDE.md，住理生活在 life/zhuli/CLAUDE.md，胖乖生活在 life/pangguai/CLAUDE.md，手写文档在 lab/panache/CLAUDE.md（生活与实验室下面的子模块各自同层互不依赖，test/project_structure_test.dart 守护，生活共用的放生活根目录），download、short_video 两个子目录与生活根目录的共用件登记在本文件。
+定位：设备级工具集，不需要教务登录，只依赖 domain 与 theme，不依赖教务相关的任何层，不读取教务凭据或 cookie；切换账号时下载任务不销毁。顶层模块包括视频解析与下载、学习通签到、快递（拼多多身份码与快递查询）、电影院、漫画、生活（校园生活服务的子模块列表，现在有住理生活与胖乖生活；电影院、生活与住理生活 11-27 起不经功能开关，胖乖生活保留默认开启的远程收回开关，人工决策见 domain/feature_flags.dart）与实验室（id lab，专门收纳测试性功能的子模块列表，本身不挂开关、一个看得见的实验子模块都没有时自动隐藏；当前子模块有手写文档 lab.panache，对接 Panache，开关 toolbox.lab.panache 默认开启、保留远程收回）。工具可以带子模块（规则见 toolbox_module.dart 的人工决策）。学习通的文件与规则在 chaoxing/CLAUDE.md，学习通请假在 leave/CLAUDE.md，快递在 express/CLAUDE.md，电影院在 cinema/CLAUDE.md，漫画在 manga/CLAUDE.md，住理生活在 life/zhuli/CLAUDE.md，胖乖生活在 life/pangguai/CLAUDE.md，手写文档在 lab/panache/CLAUDE.md（生活与实验室下面的子模块各自同层互不依赖，test/project_structure_test.dart 守护，生活共用的放生活根目录），download、short_video 两个子目录与生活根目录的共用件登记在本文件。
 
 # 文件职责
 

@@ -281,6 +281,7 @@ const _quickDefaults = ['/schedule', '/grades', '/toolbox/chaoxing', '/toolbox/l
 const _quickAliases = {
   'short_video': ['去水印', '下载', '抖音', '短视频'],
   'chaoxing': ['签到', '超星'],
+  'chaoxing_leave': ['请假', '销假', '超星', 'OA'],
   'express': ['取件', '驿站', '拼多多'],
   'cinema': ['电影', '看片', '影视'],
   'life.zhuli': ['洗澡', '洗浴', '热水', '水控', '充值'],
